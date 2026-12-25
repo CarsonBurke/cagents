@@ -6,9 +6,15 @@ asks for the newest finished runs, at most once an INTERVAL, and keeps in
 
   number, attempt  the newest run that passed or failed
   passed           the newest commit it is known to have passed at
+  lane_passed      the newest one a Rust lane passed at, where that is later
   opening, detail  what to say of the last failed run; `detail` is null once it passed
   lanes            the Rust lanes whose code that run, or one before it, found
                    failing and that have not passed since
+  failed_at        the commit each of those lanes last failed at
+  unbuilt          those whose tests did not compile there
+  warned           the lanes that failed only for warnings and have not passed since
+  found            each thing that failed, by what makes it the same in another
+                   run, with what `remark` says of it
   recovery         what to say of the run that passed
 
 A cancelled run, or one GitHub replaced with a newer one, says nothing. Each run
@@ -22,15 +28,22 @@ one GitHub's list no longer reaches is still judged. `quiet` says when GitHub
 has said nothing new for too long, from `answered`, when all of it was last read,
 `error`, the first one since, and `judged`, the newest Rust run that ended.
 
+A Rust run's lanes end up to half an hour apart, so `under_way` has, by ID, those
+that go on, with what their failed jobs `said` so far. That stands beside what
+WORKFLOWS last said until the run or a later one is judged, and clears nothing.
+
 One request lists every workflow's runs, conditionally, so that an unchanged
-answer costs no quota. Only a failed run is asked for its jobs and their logs.
+answer costs no quota. Only a failed run is asked for its jobs and their logs,
+and a Rust run that goes on for its jobs, as conditionally.
 """
+import collections
 import contextlib
 import json
 import re
 import subprocess
 import sys
 import time
+from typing import NamedTuple
 
 WORKFLOWS = {
     ".github/workflows/rust-compile.yml": "Rust compile",
@@ -54,9 +67,11 @@ CODE_STEPS = {"Build and lint", "Test", "Check and lint every target", "Check th
 RUST_IGNORES = ("docs/**.md", "website/**", "mobile/**")
 # How many of its runs are remembered.
 RUST_KEPT = 200
+# What is kept of a run that goes on.
+UNDER_WAY = ("id", "path", "run_number", "run_attempt", "head_sha", "html_url", "status")
 FAILED = ("failure", "timed_out", "startup_failure")
 # The least time between two readings, also after one that failed.
-INTERVAL = 5 * 60
+INTERVAL = 2 * 60
 # How long to wait where GitHub limits requests without saying until when.
 LIMITED = 10 * 60
 # The longest wait a saved time is believed for, as a clock can be set back.
@@ -65,6 +80,9 @@ LONGEST_WAIT = 2 * 60 * 60
 QUIET = 4 * 60 * 60
 TIMEOUT = 60
 COMMITS_SHOWN = 30
+SUSPECTS_SHOWN = 5
+# Of one failure's paths and tests, how many are looked up in main's history.
+SEARCHES = 20
 JOBS_SHOWN = 6
 LINES_SHOWN = 25
 LINE_CHARACTERS = 240
@@ -100,6 +118,11 @@ def ask(path, *options):
     return status, headers, body
 
 
+def unless_still(etag):
+    """Options to `ask` for an answer only if it is no longer the one ETAG names."""
+    return ["-H", f"If-None-Match: {etag}"] if etag else []
+
+
 def limited_until(headers, body):
     """When a refused request may be repeated, as GitHub's answer says."""
     now = time.time()
@@ -133,6 +156,43 @@ def rust_verdict(log):
     return None
 
 
+class Finding(NamedTuple):
+    """One thing that failed."""
+    says: str
+    # What makes it the same in another run, or in another lane.
+    same: str
+    # What `git log` takes to list the commits that may have broken it.
+    search: tuple = ()
+
+
+def on_path(path):
+    """The search for the commits that changed PATH."""
+    return "--", path
+
+
+def on_test(test):
+    """The search for the commits that changed a line naming TEST, or () for a name no line would have whole."""
+    name = test.rpartition("::")[2]
+    return ("-G", f"(^|[^[:alnum:]_]){name}([^[:alnum:]_]|$)", "--") if re.fullmatch(r"\w+", name) else ()
+
+
+def verdict_findings(verdict):
+    """What failed by VERDICT, whose lane its code failed or let a test skip its purpose."""
+    found, counted = [], collections.Counter()
+    for entry in verdict["diagnostics"]:
+        if entry["level"] == "error" or verdict["step"] in ("lint", "shipped"):
+            said = f"{entry['level']}: {entry['message']}"
+            # Its line moves with any edit above it, and a file can have the same error twice.
+            counted[same := f"{entry['path']}: {said}"] += 1
+            found.append(Finding(f"{entry['path']}:{entry['line']}: {said}", f"{same} ({counted[same]})", on_path(entry["path"])))
+    found += [Finding(f"test {entry['test']}" + (f" in {entry['target']}" if entry["target"] else ""), f"test {entry['test']}", on_test(entry["test"]))
+              for entry in verdict["failed_tests"]]
+    named = {entry["target"] for entry in verdict["failed_tests"]}
+    found += [Finding(f"harness {target}", f"harness {target}") for target in verdict["failed_targets"] if target not in named]
+    return found + [Finding(f"test {entry['test']} skipped what it is for: {entry['says']}", f"skipped {entry['test']}", on_test(entry["test"]))
+                    for entry in verdict["skipped_tests"]]
+
+
 def verdict_lines(verdict):
     """What failed by VERDICT, or None if it can't be read."""
     try:
@@ -143,14 +203,7 @@ def verdict_lines(verdict):
             return ["not judged: its tests gave no answer", *stopped]
         if verdict["result"] == "none":
             return [f"not judged: it stopped in {verdict['step']}, for a reason outside the code"]
-        found = [f"{entry['path']}:{entry['line']}: {entry['level']}: {entry['message']}"
-                 for entry in verdict["diagnostics"] if entry["level"] == "error" or verdict["step"] in ("lint", "shipped")]
-        found += [f"test {entry['test']}" + (f" in {entry['target']}" if entry["target"] else "")
-                  for entry in verdict["failed_tests"]]
-        named = {entry["target"] for entry in verdict["failed_tests"]}
-        found += [f"harness {target}" for target in verdict["failed_targets"] if target not in named]
-        found += [f"test {entry['test']} skipped what it is for: {entry['says']}" for entry in verdict["skipped_tests"]]
-        found += stopped
+        found = [*(finding.says for finding in verdict_findings(verdict)), *stopped]
         return found or [f"failed in {verdict['step']}"]
     except (KeyError, TypeError):
         return None
@@ -238,57 +291,149 @@ def failure_lines(log):
     return [line[:LINE_CHARACTERS] for line in found]
 
 
-def failed_jobs(repository, run, red):
-    """What failed in RUN: each job, the step it failed in, and what that said;
-    and the Rust lanes whose code failed, not those stopped by something else.
-    A lane of RED, which failed before, stays among them until it passes."""
-    every = fetch(f"repos/{repository}/actions/runs/{run['id']}/jobs?per_page=100")["jobs"]
+PYTHON_TEST = re.compile(r" *(?:FAIL|ERROR): (\w+) \(")
+
+
+def findings(verdict, lines):
+    """What failed in a job by its VERDICT, or without one by the Python tests its failure's LINES name."""
+    if not verdict:
+        return [Finding(line.strip(), f"test {test[1]}", on_test(test[1])) for line in lines if (test := PYTHON_TEST.match(line))]
+    with contextlib.suppress(KeyError, TypeError):
+        if verdict["result"] != "none":
+            return verdict_findings(verdict)
+    return []
+
+
+# As rustc and libtest say it in a whole log.
+DIAGNOSTIC = re.compile(r"^(error|warning)(?:\[\w+\])?: .+\n\s*--> ([^:\n]+):\d+", re.MULTILINE)
+FAILED_RUST_TEST = re.compile(r"^test (\S+) \.\.\. FAILED$", re.MULTILINE)
+
+
+def log_searches(log, warned):
+    """The searches for what failed in a Rust command's LOG, or for its warnings if they are what WARNED fails it for."""
+    level = "warning" if warned else "error"
+    return [*(on_path(path) for said, path in DIAGNOSTIC.findall(log) if said == level), *map(on_test, FAILED_RUST_TEST.findall(log))]
+
+
+def jobs_of(repository, run):
+    return f"repos/{repository}/actions/runs/{run['id']}/jobs?per_page=100"
+
+
+def job_log(repository, job, logs):
+    """The status of JOB's log, what failed by it, and its verdict, from LOGS where it was read before."""
+    if not (read := logs.get(key := str(job["id"]))):
+        status, _, log = ask(f"repos/{repository}/actions/jobs/{key}/logs")
+        if status != 200:
+            return status, [f"its log could not be read: HTTP {status}"], None
+        read = {"lines": failure_lines(log), "verdict": rust_verdict(log)}
+        # Printed last, so one that has it has all.
+        if read["verdict"]:
+            logs[key] = read
+    return 200, read["lines"], read["verdict"]
+
+
+def failed_jobs(repository, run, every, logs):
+    """What failed among EVERY job of RUN: each job, the step it failed in, and what
+    that said; how each Rust lane whose code failed did, as "failed", "unbuilt" or
+    "warned", without those stopped by something else; and each finding, after the lane its job is for."""
     jobs = [job for job in every if job["conclusion"] in FAILED]
-    passed = {job["name"] for job in every if job["conclusion"] == "success"}
     prefix = LANE_JOBS.get(run["path"], "Rust ")
-    lanes = [lane for lane in red if prefix + lane not in passed]
     if not jobs:
-        return ["No job failed: GitHub could not start the run."], lanes
-    said_of = []
+        return ["No job failed: GitHub could not start the run."], {}, []
+    said_of, lanes, found = [], {}, []
     for job in jobs[:JOBS_SHOWN]:
         steps = [step["name"] for step in job.get("steps") or [] if step["conclusion"] in FAILED]
         said_of.append(f"{job['name']}: {'timed out' if job['conclusion'] == 'timed_out' else 'failed'}"
                        + (f" in {', '.join(steps)}" if steps else ""))
         status = verdict = lane = None
+        how = "failed"
         try:
-            status, _, log = ask(f"repos/{repository}/actions/jobs/{job['id']}/logs")
-            lines = failure_lines(log) if status == 200 else [f"its log could not be read: HTTP {status}"]
-            verdict = rust_verdict(log) if status == 200 else None
+            status, lines, verdict = job_log(repository, job, logs)
+            if status != 200 and run["status"] != "completed":
+                # Worth asking again for as long as the run goes on.
+                raise Refused(f"the log of {job['name']}: HTTP {status}")
             if (verdict and verdict.get("result") == "failed" and verdict.get("step") == "lint"
                     and not verdict.get("skipped_tests") and not verdict.get("stopped")):
                 # The job fails in its test step, which reads as a failed test.
+                how = "warned"
                 said_of[-1] = f"{job['name']}: failed only for warnings" + ("; its tests passed" if run["path"] == RUST else "")
         except Refused as error:
-            if error.retry_at:
+            if error.retry_at or run["status"] != "completed":
                 raise
             lines = [f"its log could not be read: {error}"]
         # Passed, where a test skipped what it is for or changed the source.
         if verdict and verdict.get("result") in ("failed", "passed"):
             lane = verdict.get("lane")
+            if verdict.get("step") == "build":
+                how = "unbuilt"
         elif status != 200 and run["path"] in LANE_JOBS and CODE_STEPS & set(steps):
             lane = job["name"].removeprefix(prefix)
         said_of += [f"  {line}" for line in lines]
-        if lane and lane not in lanes:
-            lanes.append(lane)
+        found += [(job["name"].removeprefix(prefix), finding) for finding in findings(verdict, lines)]
+        if lane:
+            lanes.setdefault(lane, how)
     if len(jobs) > JOBS_SHOWN:
         said_of.append("Also failed: " + ", ".join(job["name"] for job in jobs[JOBS_SHOWN:]))
-    return said_of, lanes
+    return said_of, lanes, found
+
+
+def bring(checkout, commit):
+    """Fetches COMMIT where CHECKOUT is older than it."""
+    if subprocess.run(["git", "-C", str(checkout), "cat-file", "-e", f"{commit}^{{commit}}"], capture_output=True).returncode:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            subprocess.run(["git", "-C", str(checkout), "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", commit],
+                           capture_output=True, timeout=TIMEOUT)
+
+
+def found_by(checkout, passed, failed, search):
+    """The commits of main after PASSED up to FAILED that SEARCH finds, newest first."""
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        listed = subprocess.run(["git", "--literal-pathspecs", "-C", str(checkout), "log", "--first-parent", "--no-patch", "--diff-merges=first-parent",
+                                 "--format=%h %s", f"{passed}..{failed}", *search], capture_output=True, text=True, errors="replace", timeout=TIMEOUT)
+        # A path outside the repository, such as a dependency's, is an error.
+        return [] if listed.returncode else listed.stdout.splitlines()
+    return []
+
+
+def suspects(checkout, failed, searches):
+    """A heading and a line for each commit most likely to have broken main at FAILED: SEARCHES
+    has, for each thing that failed, the last commit it passed at and its search.
+    One that accounts for more of them comes first."""
+    counted = collections.Counter()
+    for passed, search in [entry for entry in dict.fromkeys(searches) if all(entry)][:SEARCHES]:
+        counted.update(found_by(checkout, passed, failed, search))
+    more = [f"  and {len(counted) - SUSPECTS_SHOWN} more"] if len(counted) > SUSPECTS_SHOWN else []
+    commits = [f"  {commit[:LINE_CHARACTERS]}" for commit, _ in counted.most_common(SUSPECTS_SHOWN)]
+    # scripts/gh-test-sentinel reads these: reverting one repairs the issue.
+    return ["Likely (changed a file or test named below):", *commits, *more] if commits else []
+
+
+def returned(checkout, seen_at, entry):
+    """Whether what ENTRY says failed had been seen failing at SEEN_AT, and its lane passed on a later commit since."""
+    if not entry["passed"] or seen_at in (entry["sha"], entry["passed"]):
+        return False
+    return not subprocess.run(["git", "-C", str(checkout), "merge-base", "--is-ancestor", seen_at, entry["passed"]],
+                              capture_output=True).returncode
+
+
+def remark(checkout, found):
+    """What to say of the things FOUND failing that an issue on them didn't have."""
+    said = []
+    for run in dict.fromkeys(entry["run"] for entry in found.values()):
+        entries = [entry for entry in found.values() if entry["run"] == run]
+        likely = suspects(checkout, entries[0]["sha"], [(entry["passed"], tuple(entry["search"])) for entry in entries])
+        lines = [*likely, *([""] if likely else []), *(entry["says"][:LINE_CHARACTERS] for entry in entries[:LINES_SHOWN])]
+        if len(entries) > LINES_SHOWN:
+            lines.append(f"and {len(entries) - LINES_SHOWN} more")
+        text = "\n".join(lines).replace("```", "'''")
+        said.append(f"New in GitHub's {run}:\n\n```text\n{text}\n```")
+    return "\n\n".join(said)
 
 
 def commits_since(checkout, passed, failed):
     """The commits of main after PASSED up to FAILED, newest first."""
     if not passed:
         return ["No earlier run is known to have passed."]
-    # The checkout may be older than the run.
-    if subprocess.run(["git", "-C", str(checkout), "cat-file", "-e", f"{failed}^{{commit}}"], capture_output=True).returncode:
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            subprocess.run(["git", "-C", str(checkout), "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", failed],
-                           capture_output=True, timeout=TIMEOUT)
     listed = subprocess.run(["git", "-C", str(checkout), "log", "--first-parent", "--format=%h %s",
                              f"{passed}..{failed}", "--"], capture_output=True, text=True, errors="replace")
     if listed.returncode:
@@ -299,21 +444,42 @@ def commits_since(checkout, passed, failed):
             *(f"  {commit[:LINE_CHARACTERS]}" for commit in commits[:COMMITS_SHOWN]), *more]
 
 
-def judge(checkout, repository, name, run, passed, red):
-    """What to keep of RUN, the newest that passed or failed, where PASSED is
-    the last commit known to have passed and RED the lanes failing since."""
-    sha, url = run["head_sha"], run["html_url"]
-    entry = {"number": run["run_number"], "attempt": run["run_attempt"], "passed": passed}
-    link = f"[{name} run {run['run_number']}]({url})"
-    if run["conclusion"] == "success":
-        return entry | {"passed": sha, "detail": None,
-                        "recovery": f"GitHub's {link} passed at `{sha}`."}
+def link_to(run):
+    return f"[{WORKFLOWS[run['path']]} run {run['run_number']}]({run['html_url']})"
+
+
+def failure(checkout, repository, run, jobs, before, logs):
+    """What to say of RUN, of whose JOBS some failed, with LOGS read before, after what
+    BEFORE says of its workflow. The lanes failing there stay until their job passes."""
+    sha, passed, going = run["head_sha"], before.get("passed"), run["status"] != "completed"
     compare = f" [Changes since it last passed](https://github.com/{repository}/compare/{passed}...{sha})." if passed else ""
-    failed, lanes = failed_jobs(repository, run, red)
+    said_of, lanes, found = failed_jobs(repository, run, jobs, logs)
+    prefix = LANE_JOBS.get(run["path"])
+    green = {job["name"].removeprefix(prefix) for job in jobs if prefix and job["conclusion"] == "success"}
+    failed = [lane for lane, how in lanes.items() if how != "warned"]
+    now = {"lanes": failed, "failed_at": dict.fromkeys(failed, sha),
+           **{name: [lane for lane, how in lanes.items() if how == name] for name in ("unbuilt", "warned")}}
+    lane_passed = before.get("lane_passed") or {}
+    bring(checkout, sha)
+    named = {finding.same: {"says": finding.says, "search": [*finding.search], "passed": lane_passed.get(lane, passed),
+                            "sha": sha, "run": f"{link_to(run)} at `{sha}`"} for lane, finding in found}
+    likely = suspects(checkout, sha, [(lane_passed.get(lane, passed), finding.search) for lane, finding in found])
     # What failed can be long, and an issue keeps only the start.
-    detail = [f"Run {run['run_number']}, attempt {run['run_attempt']}, at {sha}", "", *commits_since(checkout, passed, sha), "", *failed]
-    return entry | {"opening": f"GitHub's {link} of main failed at `{sha}`.{compare} This closes once a later run passes.",
-                    "detail": "\n".join(detail), "lanes": lanes}
+    detail = [f"Run {run['run_number']}, attempt {run['run_attempt']}, at {sha}" + (", not finished" if going else ""), "",
+              *likely, *([""] if likely else []), *commits_since(checkout, passed, sha), "", *said_of]
+    return {"sha": sha, "detail": "\n".join(detail), **lanes_after(before, now, green.union(now["warned"])),
+            "found": named, "lane_passed": lane_passed | dict.fromkeys(sorted(green), sha),
+            "opening": f"GitHub's {link_to(run)} of main failed at `{sha}`.{' It has not finished, so more may fail.' if going else ''}"
+                       f"{compare} This closes once a later run passes."}
+
+
+def judge(checkout, repository, run, before, logs):
+    """What to keep of RUN, the newest that passed or failed, after what BEFORE says of its workflow."""
+    entry = {"number": run["run_number"], "attempt": run["run_attempt"], "passed": before.get("passed")}
+    if run["conclusion"] == "success":
+        return entry | {"passed": run["head_sha"], "detail": None,
+                        "recovery": f"GitHub's {link_to(run)} passed at `{run['head_sha']}`."}
+    return entry | failure(checkout, repository, run, fetch(jobs_of(repository, run))["jobs"], before, logs)
 
 
 def on_main(repository, runs, path):
@@ -381,11 +547,33 @@ def unread(repository, runs, known):
     return {run["id"] for run, said in newest if run and later(run, said)}
 
 
-def update(checkout, repository, runs, known, keep):
-    """Brings KNOWN up to date with RUNS, calling KEEP after each change. A
+def last_failures(said):
+    """The lanes failing by what is SAID, each with the commit it last failed at,
+    or None where that was not kept yet."""
+    return {lane: said.get("failed_at", {}).get(lane) for lane in said.get("lanes", [])}
+
+
+def lanes_after(before, now, cleared=()):
+    """The lanes failing by what NOW says, and by what BEFORE said except of those CLEARED since."""
+    failed_at = {lane: at for lane, at in last_failures(before).items() if lane not in cleared} | last_failures(now)
+    warned = [lane for lane in before.get("warned", []) if lane not in cleared] + now.get("warned", [])
+    return {"lanes": list(failed_at), "failed_at": failed_at,
+            "unbuilt": [lane for lane in failed_at if lane in (now if lane in now["lanes"] else before).get("unbuilt", [])],
+            "warned": [lane for lane in dict.fromkeys(warned) if lane not in failed_at]}
+
+
+def read_so_far(noted, run):
+    """The logs of RUN's jobs that NOTED has, from this attempt at it."""
+    entry = noted.get(str(run["id"]), {})
+    return entry.get("logs", {}) if entry.get("run", {}).get("run_attempt") == run["run_attempt"] else {}
+
+
+def update(checkout, repository, runs, known, noted, keep):
+    """Brings KNOWN up to date with RUNS, of which NOTED has the logs read while they
+    went on, calling KEEP after each change. A
     workflow GitHub does not answer for leaves the others their turn."""
     refused = None
-    for path, name in WORKFLOWS.items():
+    for path in WORKFLOWS:
         if not (newest := newest_judged(repository, runs, path)):
             continue
         before = known.get(path) or {}
@@ -393,11 +581,11 @@ def update(checkout, repository, runs, known, keep):
             continue
         passes = [run for run in on_main(repository, runs, path) if run["conclusion"] == "success"
                   and before.get("number", 0) < run["run_number"] < newest["run_number"]]
-        passed = max(passes, key=lambda run: run["run_number"])["head_sha"] if passes else before.get("passed")
+        # One that passed since cleared what failed before it.
+        stood = {"passed": max(passes, key=lambda run: run["run_number"])["head_sha"]} if passes else before
         # A pass keeps the failure's opening, for a report that has yet to be made.
         try:
-            found = judge(checkout, repository, name, newest, passed,
-                          before.get("lanes", []) if before.get("detail") and not passes else [])
+            found = judge(checkout, repository, newest, stood, read_so_far(noted, newest))
         except Refused as error:
             if error.retry_at:
                 raise
@@ -407,6 +595,63 @@ def update(checkout, repository, runs, known, keep):
         keep()
     if refused:
         raise refused
+
+
+def note_under_way(repository, runs, known, noted):
+    """NOTED, the Rust runs that go on by ID, brought up to date with RUNS. One that
+    ended without being judged, as when cancelled, keeps what it said until a later one is."""
+    for run in [run for path in LANE_JOBS for run in on_main(repository, runs, path)]:
+        before = noted.get(key := str(run["id"]), {})
+        if run["status"] == "in_progress" and before.get("run", {}).get("run_attempt") != run["run_attempt"]:
+            noted[key] = {"run": {name: run[name] for name in UNDER_WAY}} | ({"said": before["said"]} if "said" in before else {})
+        elif run["status"] == "completed" and before:
+            before["ended"] = True
+    return {key: entry for key, entry in noted.items()
+            if later(entry["run"], known.get(entry["run"]["path"], {})) and ("said" in entry or not entry.get("ended"))}
+
+
+def read_under_way(checkout, repository, known, noted, keep):
+    """Has each run of NOTED that goes on say what has failed in it so far, calling
+    KEEP after each change. A run nobody answers for is asked again next time."""
+    for entry in noted.values():
+        if entry.get("ended"):
+            continue
+        run, before = entry["run"], known.get(entry["run"]["path"], {})
+        # An earlier run may have ended meanwhile, and what passed there leaves fewer commits to name.
+        since = {name: before.get(name) for name in ("passed", "lane_passed")}
+        still = entry.get("since") == since
+        try:
+            status, headers, body = ask(jobs_of(repository, run), *unless_still(entry.get("etag") if still else None))
+            if status != 200:
+                continue
+            jobs = json.loads(body).get("jobs", [])
+            failed = sorted(job["id"] for job in jobs if job["conclusion"] in FAILED)
+            if failed and not (still and failed == entry.get("failed")):
+                entry["said"] = failure(checkout, repository, run, jobs, since, entry.setdefault("logs", {}))
+        except Refused as error:
+            keep()
+            if error.retry_at:
+                raise
+            continue
+        entry.update(etag=headers.get("etag"), failed=failed, since=since)
+        keep()
+
+
+def standing(known, noted):
+    """What is KNOWN of each workflow, with what the runs of NOTED said since."""
+    stands = dict(known)
+    for entry in sorted(noted.values(), key=lambda entry: entry["run"]["run_number"]):
+        path = entry["run"]["path"]
+        if "said" not in entry or not later(entry["run"], known.get(path, {})):
+            continue
+        before, said = stands.get(path, {}), entry["said"]
+        fails = bool(before.get("detail"))
+        # Not known of what an earlier sentinel wrote.
+        parts = [before.get("found") if fails else {}, said.get("found")]
+        stands[path] = before | said | {**lanes_after(before if fails else {}, said),
+                                        "found": None if None in parts else parts[0] | parts[1],
+                                        "detail": said["detail"] + (f"\n\n{before['detail']}" if fails else "")}
+    return stands
 
 
 def quiet(checkout, directory):
@@ -449,6 +694,7 @@ def read(checkout, directory, repository, not_before=0):
     if state.get("repository") != repository:
         state = {"repository": repository}
     known, now = state.setdefault("workflows", {}), time.time()
+    under_way = state.setdefault("under_way", {})
 
     def keep():
         temporary = path.with_suffix(".new")
@@ -456,14 +702,13 @@ def read(checkout, directory, repository, not_before=0):
         temporary.replace(path)
 
     if now < not_before or now < state.get("again", 0) <= now + LONGEST_WAIT:
-        return known
+        return standing(known, under_way)
     # Saved first, so that it also bounds restarts.
     state["again"] = now + INTERVAL
     keep()
     try:
-        etag = state.get("etag")
         status, headers, body = ask(f"repos/{repository}/actions/runs?branch=main&per_page=100",
-                                    *(["-H", f"If-None-Match: {etag}"] if etag else []))
+                                    *unless_still(state.get("etag")))
         if status == 200:
             listed, going = json.loads(body)["workflow_runs"], state.setdefault("going", [])
             runs = listed + ended_since(repository, listed, going)
@@ -476,11 +721,12 @@ def read(checkout, directory, repository, not_before=0):
                 key=lambda run: run["number"])
             keep()
             try:
-                update(checkout, repository, runs, known, keep)
+                update(checkout, repository, runs, known, under_way, keep)
             finally:
                 # What could not be read is asked for again.
                 done = {run["id"] for run in runs if run["status"] == "completed"} - unread(repository, runs, known)
                 state["going"] = [number for number in going if number not in done]
+                state["under_way"] = under_way = note_under_way(repository, runs, known, under_way)
                 keep()
             # Only now, so that what a failure here left unread is listed again;
             # and not while a run that has left the list goes on, which ends
@@ -491,10 +737,11 @@ def read(checkout, directory, repository, not_before=0):
         state["answered"] = now
         state.pop("error", None)
         keep()
+        read_under_way(checkout, repository, known, under_way, keep)
     except Refused as error:
         state["again"] = max(state["again"], error.retry_at)
         state.setdefault("error", str(error))
         state.setdefault("answered", now)
         keep()
         print(f"main-build-sentinel: GitHub's runs on main could not be read: {error}", file=sys.stderr, flush=True)
-    return known
+    return standing(known, under_way)

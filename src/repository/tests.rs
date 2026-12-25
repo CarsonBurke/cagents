@@ -4748,6 +4748,60 @@ fn reads_carry_the_conservative_settings_and_changes_keep_their_own() {
 }
 
 #[test]
+fn a_hook_finds_a_tool_only_the_shells_path_names() {
+    use super::test_fixture::git::git;
+    static TOOLS: std::sync::OnceLock<OsString> = std::sync::OnceLock::new();
+    let directory = crate::test_fixture::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let tools = root.join("tools");
+    let repository = root.join("repository");
+    fs::create_dir(&tools).unwrap();
+    git(&root, &["init", "-b", "main", "repository"]);
+    git(&repository, &["config", "user.name", "Test"]);
+    git(
+        &repository,
+        &["config", "user.email", "test@example.invalid"],
+    );
+    git(&repository, &["config", "commit.gpgsign", "false"]);
+    let hooks = repository.join(".git/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    git(
+        &repository,
+        &["config", "core.hooksPath", hooks.to_str().unwrap()],
+    );
+    for (program, script) in [
+        (tools.join("cagents-fixture-linter"), "#!/bin/sh\nexit 0\n"),
+        (
+            hooks.join("pre-commit"),
+            "#!/bin/sh\nexec cagents-fixture-linter\n",
+        ),
+    ] {
+        crate::test_fixture::write_script(&program, script).unwrap();
+    }
+    let own = std::env::var_os("PATH").unwrap();
+    let path = std::env::join_paths(std::env::split_paths(&own).chain([tools])).unwrap();
+    TOOLS.set(path).unwrap();
+
+    let commit = |service: &RepositoryService| {
+        service.run_checked(
+            &service.git_mutation(&repository, ["commit", "--allow-empty", "-m", "first"]),
+            &CancellationToken::new(),
+        )
+    };
+    // A shell that hasn't answered changes nothing.
+    let mut service = RepositoryService::new("git", Arc::new(SystemProcessExecutor));
+    let name = OsString::from("PATH");
+    let environment = service.git_mutation(&repository, ["commit"]).environment;
+    assert!(!environment.contains_key(&name));
+    assert!(commit(&service).is_err());
+
+    service.tool_path = || TOOLS.get().cloned();
+    commit(&service).unwrap();
+    let read = service.git_read(&repository, ["status"]);
+    assert!(!read.environment.contains_key(&name));
+}
+
+#[test]
 fn a_bare_project_with_worktrees_reads_as_it_was_opened() {
     use super::test_fixture::git::{git, git_output};
     let directory = crate::test_fixture::tempdir().unwrap();

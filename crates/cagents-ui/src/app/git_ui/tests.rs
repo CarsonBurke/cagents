@@ -56,6 +56,7 @@ fn fixture(directory: &Path) -> Snapshot {
         .collect();
     Snapshot {
         repository,
+        primary: None,
         worktrees,
         unavailable_checkouts: BTreeSet::new(),
         status_reads,
@@ -169,6 +170,7 @@ fn reordered_catalog_membership_preserves_closure_order_and_surviving_heads() {
             worktree_root: Some(root),
             is_bare: false,
         },
+        primary: None,
         heads: records
             .iter()
             .map(|(record, _)| (record.id, head.clone()))
@@ -426,6 +428,7 @@ fn two_worktree_clone(root: &Path) -> (Snapshot, PathBuf, PathBuf, PathBuf) {
     (
         Snapshot {
             repository,
+            primary: None,
             worktrees,
             unavailable_checkouts: BTreeSet::new(),
             status_reads,
@@ -868,7 +871,7 @@ fn a_moved_project_says_so_on_its_row_and_is_read_no_more() {
 
     let row = app.sidebar_model.project(project.id).unwrap();
     let reason = row.unreachable.as_deref().unwrap();
-    assert!(reason.starts_with("No folder found at "), "{reason}");
+    assert!(reason.contains(" isn't there. "), "{reason}");
     assert_eq!(row.worktrees.len(), 1, "its checkouts are not forgotten");
     assert!(app.status.is_none(), "a notice repeats the row");
     assert!(app.refresh_ui.gone.contains_key(&project.id));
@@ -2438,6 +2441,91 @@ printf '{"data":{"repository":{%s}}}\n' "${out%,}"
     assert!(resolve(&snapshot, &recent).is_empty());
 }
 
+/// A branch's answer only says its pull request's checks fail, which stays so
+/// over a cancelled check that a later run replaced.
+#[test]
+fn a_worktrees_pull_request_passes_once_its_cancelled_check_is_replaced() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut snapshot, _, archived) = archived_fixture(&directory.path().join("repo"));
+    // Answers are kept by repository for the whole process.
+    let name = format!("replaced-{}", archived.worktree);
+    let key = GitHubRepoKey::new("github.com", None, "acme", &name).unwrap();
+    snapshot.heads.insert(archived.worktree, key.clone());
+    let row = serde_json::json!({
+        "__typename":"PullRequest","number":7,"title":"Feature","state":"OPEN",
+        "headRepository":{"name":name,"owner":{"login":"acme"}},
+        "headRefName":"feature","headRefOid":archived.validated_head,"baseRefName":"main",
+        "updatedAt":"2026-12-01T10:00:00Z","mergeStateStatus":"UNSTABLE",
+        "url":format!("https://github.com/acme/{name}/pull/7")
+    });
+    let mut summed = row.clone();
+    summed["headRef"] = serde_json::json!({"target":{
+        "oid":archived.validated_head,"statusCheckRollup":{"state":"FAILURE"}
+    }});
+    let run = |conclusion: &str, at: &str| {
+        serde_json::json!({
+            "__typename":"CheckRun","name":"test","status":"COMPLETED","conclusion":conclusion,
+            "detailsUrl":null,"startedAt":at,"completedAt":at,
+            "checkSuite":{"workflowRun":{"event":"push","workflow":{"name":"CI"}}}
+        })
+    };
+    let mut listed = row;
+    listed["commits"] = serde_json::json!({"nodes":[{"commit":{"statusCheckRollup":{
+        "state":"FAILURE","contexts":{
+            "totalCount":2,"pageInfo":{"hasNextPage":false,"endCursor":null},
+            "nodes":[
+                run("CANCELLED", "2026-12-01T10:01:00Z"),
+                run("SUCCESS", "2026-12-01T10:05:00Z"),
+            ]
+        }
+    }}}]});
+    for (file, repository) in [
+        (
+            "branches.json",
+            serde_json::json!({"b0":{"nodes":[summed]}}),
+        ),
+        ("checks.json", serde_json::json!({"p0":listed})),
+    ] {
+        fs::write(
+            directory.path().join(file),
+            serde_json::json!({"data":{"repository":repository}}).to_string(),
+        )
+        .unwrap();
+    }
+    let executable = directory.path().join("gh");
+    let resolve = |script: &str| {
+        fs::write(&executable, script).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let refresh = attached_worktree_pull_requests(
+            &GitHubService::system(&executable),
+            &key,
+            &snapshot.worktrees,
+            &[],
+            &snapshot.heads,
+            &CancellationToken::default(),
+        );
+        refresh
+            .associations
+            .iter()
+            .map(|found| found.pull_request.check_outcome())
+            .collect::<Vec<_>>()
+    };
+    let passing = [Some(crate::work::CheckOutcome::Passing)];
+    assert_eq!(
+        resolve(
+            r#"#!/bin/sh
+case "$*" in
+    *CagentsNumbered*) cat "$(dirname "$0")/checks.json" ;;
+    *) cat "$(dirname "$0")/branches.json" ;;
+esac
+"#
+        ),
+        passing
+    );
+    // The answer kept for the branch has its checks, so it isn't asked again.
+    assert_eq!(resolve("#!/bin/sh\nexit 1\n"), passing);
+}
+
 #[test]
 fn periodic_archive_refresh_keeps_only_unanswered_proofs() {
     let directory = tempfile::tempdir().unwrap();
@@ -3376,6 +3464,7 @@ fn opening_reads_status_after_watch_registration_and_rescan_keeps_clean_siblings
     let project = loaded.project.id;
     let snapshot = Snapshot {
         repository: loaded.repository.unwrap(),
+        primary: loaded.primary,
         worktrees: loaded.worktrees,
         unavailable_checkouts: BTreeSet::new(),
         status_reads: HashMap::new(),
@@ -3567,4 +3656,71 @@ fn reloading_with_unchanged_watches_restores_checkout_status() {
     let checkout = &app.sidebar_model.project(project).unwrap().worktrees[0];
     assert_eq!(checkout.dirty.as_ref().unwrap().unstaged, 1);
     assert_eq!((checkout.ahead, checkout.behind), (Some(1), Some(0)));
+}
+
+/// A submodule's Git directory is kept apart from its checkout, which only
+/// its `core.worktree` names. Listing its worktrees again keeps the checkout
+/// as the main one, also once Git can't name it.
+#[test]
+fn listing_again_keeps_a_separate_main_checkout() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let (metadata, main) = (root.join("metadata"), root.join("main"));
+    fixture(&main);
+    git(
+        &main,
+        &["init", "--separate-git-dir", metadata.to_str().unwrap()],
+    );
+    git(&main, &["config", "core.worktree", "../main"]);
+    let cancellation = CancellationToken::default();
+    let loaded = super::super::load_repository_checkout(&metadata, None, &cancellation).unwrap();
+    let project = loaded.project.id;
+    let snapshot = Snapshot {
+        repository: loaded.repository.unwrap(),
+        primary: loaded.primary,
+        worktrees: loaded.worktrees,
+        unavailable_checkouts: BTreeSet::new(),
+        status_reads: HashMap::new(),
+        heads: loaded.head_repositories,
+        tracks: HashMap::new(),
+        pushed: None,
+        archived: Arc::default(),
+    };
+    let listed = |snapshot: &Snapshot| {
+        snapshot
+            .worktrees
+            .iter()
+            .map(|(record, _)| record.path.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(listed(&snapshot), std::slice::from_ref(&main));
+    let id = snapshot.worktrees[0].0.id;
+    assert_eq!(id, crate::repository::stable_worktree_id(&main));
+
+    let again = |snapshot| {
+        read_local(
+            project,
+            snapshot,
+            git_watch::Change {
+                topology: true,
+                ..Default::default()
+            },
+            CancellationToken::default(),
+        )
+        .unwrap()
+        .0
+    };
+    git(&main, &["config", "--unset", "core.worktree"]);
+    let snapshot = again(snapshot);
+    assert_eq!(snapshot.primary.as_ref(), Some(&main));
+    assert_eq!(listed(&snapshot), std::slice::from_ref(&main));
+    assert_eq!(snapshot.worktrees[0].0.id, id);
+    let interest = Entry::new(snapshot.clone(), 1, None).interest(project, &BTreeMap::new());
+    assert_eq!(interest[&id], git_watch::Interest::Shown);
+
+    // Its marker is gone, so Git would answer for whatever is around it.
+    fs::remove_file(main.join(".git")).unwrap();
+    let snapshot = again(snapshot);
+    assert!(listed(&snapshot).is_empty());
+    assert!(snapshot.unavailable_checkouts.contains(&main));
 }

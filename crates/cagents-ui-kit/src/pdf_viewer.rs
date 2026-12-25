@@ -614,7 +614,7 @@ impl PdfDocument {
             })
             .width(Length::Fill)
             .height(Length::Fill);
-        crate::ui_controls::keyboard_scroll::keyboard_scroll_unreported(pages, self.focus.clone())
+        crate::ui_controls::keyboard_scroll::keyboard_scroll(pages, self.focus.clone())
     }
 }
 
