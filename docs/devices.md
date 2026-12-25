@@ -184,9 +184,10 @@ this opens its own simpler worktree tools instead, and says to run
 **Open project folder** (the sidebar's Projects **+** or the command palette;
 **Open folder on NAME…** in an empty window) chooses a folder on the device:
 pick it, or type its path, and choose the **Open** button, which names the
-folder. The project is published to the remote daemon and the window enters its
-checkout, as a local open does. In the file browser, the folder button beside
-the path does the same for the folder being browsed.
+folder. It starts in the folder that holds the last project in the sidebar, or in
+your home folder there. The project is published to the remote daemon and the
+window enters its checkout, as a local open does. In the file browser, the
+folder button beside the path does the same for the folder being browsed.
 
 VS Code, VSCodium, Cursor and Zed on this computer open the device's files and
 folders over SSH, from the same menus and buttons as in a local window. The
