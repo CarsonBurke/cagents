@@ -10,6 +10,7 @@ mod store;
 use crate::digest::sha256_hex;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    fmt::Write,
     path::{Component, Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
