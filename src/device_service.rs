@@ -3121,8 +3121,27 @@ pub enum ReadFailure {
         /// What the transport reported, for a log rather than a person.
         detail: String,
     },
+    /// The device's service answered nothing about what was asked: it is
+    /// stopping, speaks another protocol, or ran out of time. Only
+    /// [`request_read`] tells this from [`Self::Failed`].
+    Unserved {
+        /// Why, in the words shown to a person.
+        message: String,
+        /// The connection held, but no answer came in time. The service may
+        /// be silent, or what was asked may take it too long.
+        timed_out: bool,
+    },
     /// The daemon's answer, or a failure that sending again would repeat.
     Failed(String),
+}
+
+#[cfg(feature = "ui")]
+impl ReadFailure {
+    /// Whether this says nothing about what was asked, only that nobody
+    /// answered: another read may well succeed once the service is back.
+    pub fn unanswered(&self) -> bool {
+        !matches!(self, Self::Failed(_))
+    }
 }
 
 #[cfg(feature = "ui")]
@@ -3133,7 +3152,7 @@ impl std::fmt::Display for ReadFailure {
             Self::Disconnected { device, .. } => {
                 write!(formatter, "lost the connection to {device}")
             }
-            Self::Failed(message) => formatter.write_str(message),
+            Self::Unserved { message, .. } | Self::Failed(message) => formatter.write_str(message),
         }
     }
 }
@@ -3163,6 +3182,39 @@ fn gave_no_answer(error: &crate::control::ControlError) -> bool {
     match error {
         crate::control::ControlError::NotSent(error) => gave_no_answer(error),
         error => connection_lost(error) || crate::control::is_timeout_error(error),
+    }
+}
+
+/// [`read_failure`] for [`request_read`], which also tells when a device's
+/// service answered nothing about what was asked. The words stay the same.
+#[cfg(feature = "ui")]
+fn request_read_failure(error: crate::control::ControlError) -> ReadFailure {
+    request_read_failure_from(
+        crate::device::selected().map(|device| device.name.as_str()),
+        crate::device::newest_stream_diagnostic,
+        error,
+    )
+}
+
+#[cfg(feature = "ui")]
+fn request_read_failure_from(
+    device: Option<&str>,
+    diagnostic: impl FnOnce() -> Option<String>,
+    error: crate::control::ControlError,
+) -> ReadFailure {
+    use crate::control::ControlError;
+
+    let timed_out = crate::control::is_timeout_error(&error);
+    let unserved = timed_out
+        || error.is_daemon_changing()
+        || matches!(error, ControlError::UnsupportedVersion { .. });
+    if device.is_some() && unserved && !connection_lost(&error) {
+        ReadFailure::Unserved {
+            message: reader_message(error),
+            timed_out,
+        }
+    } else {
+        read_failure_from(device, diagnostic, error)
     }
 }
 
@@ -3197,11 +3249,12 @@ fn read_failure_from(
     }
 }
 
-/// [`request_for_reader`] that tells a lost device connection from the
-/// device's answer, so a read can be sent again and the loss said plainly.
+/// [`request_for_reader`] that tells a lost device connection, and a service
+/// that answered nothing about the operation, from the device's answer, so a
+/// read can be sent again and the loss said plainly.
 #[cfg(feature = "ui")]
 pub fn request_read(operation: Operation) -> Result<Reply, ReadFailure> {
-    request_selected(operation, read_failure)
+    request_selected(operation, request_read_failure)
 }
 
 /// A connection that sends several reads in turn, as a listing read page by

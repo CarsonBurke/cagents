@@ -618,7 +618,9 @@ fn device_checkouts_show_their_changes_through_reloads() {
     assert_eq!(shown(&device, &linked), (Some(3), Some(2)));
     drop(device.app.update(Message::DeviceStatusesRead {
         project_id: device.project_id,
-        result: Err("the connection closed".into()),
+        result: Err(crate::device_service::ReadFailure::Failed(
+            "Git refused".into(),
+        )),
     }));
     assert_eq!(shown(&device, &linked), (Some(3), Some(2)));
 }

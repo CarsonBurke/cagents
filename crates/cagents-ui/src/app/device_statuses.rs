@@ -2,6 +2,7 @@
 //! sidebar show as a local window's do.
 
 use super::*;
+use crate::device_service::ReadFailure;
 use crate::repository::RepositoryRequest;
 
 /// A project's checkouts rest this many times as long as the device took to
@@ -9,7 +10,7 @@ use crate::repository::RepositoryRequest;
 const REST: u32 = 20;
 
 /// How long a device that predates the request isn't asked again, unless
-/// someone refreshes a project.
+/// someone refreshes a project or another cagents may run there by now.
 const OUTDATED_FOR: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Default)]
@@ -18,7 +19,12 @@ pub(super) struct State {
     /// The checkouts a project's last read didn't get to. The next begins
     /// with them, so no checkout of a large project is always left out.
     left_out: HashMap<ProjectId, HashSet<PathBuf>>,
+    /// When the device last said that it predates the request, while it is
+    /// left alone for that.
     outdated: Option<Instant>,
+    /// Whether that was the last thing it answered, which its coming back
+    /// alone doesn't change.
+    too_old: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -27,6 +33,32 @@ enum Read {
     Asked(Instant),
     /// Not asked for again before this time.
     Rests(Instant),
+}
+
+/// How a read of a project's checkouts ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ended {
+    /// The device answered or refused.
+    Settled,
+    /// The device's service ran out of time, or was stopping.
+    Unserved,
+    /// The device predates the request.
+    Outdated,
+    /// The connection was lost before an answer came.
+    CutOff,
+}
+
+impl Ended {
+    fn of<T>(result: &Result<T, ReadFailure>) -> Self {
+        match result {
+            Err(ReadFailure::Disconnected { .. }) => Self::CutOff,
+            Err(ReadFailure::Unserved { .. }) => Self::Unserved,
+            Err(ReadFailure::Failed(error)) if cagents_source_control::predates_request(error) => {
+                Self::Outdated
+            }
+            _ => Self::Settled,
+        }
+    }
 }
 
 impl State {
@@ -70,13 +102,35 @@ impl State {
         true
     }
 
-    fn finished(&mut self, project_id: ProjectId, outdated: bool, now: Instant) {
+    fn finished(&mut self, project_id: ProjectId, ended: Ended, now: Instant) {
+        if ended == Ended::CutOff {
+            // How long it took says nothing of how large the project is, so
+            // it doesn't rest: its next listing asks again.
+            self.projects.remove(&project_id);
+            return;
+        }
         if let Some(read) = self.projects.get_mut(&project_id)
             && let Read::Asked(at) = *read
         {
             *read = Read::Rests(now + now.saturating_duration_since(at) * REST);
         }
-        self.outdated = outdated.then_some(now);
+        // Without an answer, what is known of its version still holds.
+        if ended != Ended::Unserved {
+            self.too_old = ended == Ended::Outdated;
+            self.outdated = self.too_old.then_some(now);
+        }
+    }
+
+    /// The device's service may be another one than before, so what it was
+    /// too old to answer is asked again at each project's next listing.
+    pub(super) fn answers_anew(&mut self) {
+        self.outdated = None;
+    }
+
+    /// Whether a project's checkouts are being read, for tests.
+    #[cfg(test)]
+    pub(super) fn reading(&self, project_id: ProjectId) -> bool {
+        matches!(self.projects.get(&project_id), Some(Read::Asked(_)))
     }
 }
 
@@ -114,14 +168,40 @@ impl Cagents {
         }
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
-                cagents_source_control::answer_repository(request, &CancellationToken::default())?
-                    .into_statuses()
+                cagents_source_control::answer_repository_read(
+                    request,
+                    &CancellationToken::default(),
+                )
+                .and_then(|reply| reply.into_statuses().map_err(ReadFailure::from))
             })
             .await
-            .map_err(|error| error.to_string())
-            .and_then(|result| result);
+            .unwrap_or_else(|error| Err(ReadFailure::Failed(error.to_string())));
             Message::DeviceStatusesRead { project_id, result }
         })
+    }
+
+    /// Asks this window's device what every project's checkouts hold, once
+    /// `updated` from this window, if the cagents it had was too old to say.
+    /// Any other update changes nothing about what the rows show, and reading
+    /// every checkout at once is a lot to ask.
+    pub(super) fn device_updated_statuses(&mut self, updated: &str) -> Task<Message> {
+        if self.sidebar_model.device.as_deref() != Some(updated)
+            || !std::mem::take(&mut self.device_ui.statuses.too_old)
+        {
+            return Task::none();
+        }
+        self.device_ui.statuses.answers_anew();
+        let projects: Vec<ProjectId> = self
+            .sidebar_model
+            .projects
+            .iter()
+            .map(|project| project.id)
+            .collect();
+        Task::batch(
+            projects
+                .into_iter()
+                .map(|project_id| self.read_device_statuses(project_id, false)),
+        )
     }
 
     /// Shows what the device's checkouts hold on their rows. A read that
@@ -130,13 +210,11 @@ impl Cagents {
     pub(super) fn device_statuses_read(
         &mut self,
         project_id: ProjectId,
-        result: Result<Vec<(PathBuf, StatusSnapshot)>, String>,
+        result: Result<Vec<(PathBuf, StatusSnapshot)>, ReadFailure>,
     ) {
-        let outdated =
-            matches!(&result, Err(error) if cagents_source_control::predates_request(error));
         self.device_ui
             .statuses
-            .finished(project_id, outdated, Instant::now());
+            .finished(project_id, Ended::of(&result), Instant::now());
         let statuses = match result {
             Ok(statuses) => statuses,
             Err(error) => {
@@ -202,10 +280,10 @@ mod tests {
         let after = |seconds| start + Duration::from_secs(seconds);
         assert!(state.starts(project, false, start));
         assert!(!state.starts(project, true, after(1)), "still being read");
-        state.finished(project, false, after(2));
+        state.finished(project, Ended::Settled, after(2));
         assert!(!state.starts(project, false, after(41)));
         assert!(state.starts(project, true, after(3)));
-        state.finished(project, false, after(4));
+        state.finished(project, Ended::Settled, after(4));
         assert!(state.starts(project, false, after(24)));
     }
 
@@ -232,7 +310,7 @@ mod tests {
         assert!(state.starts(project, false, start));
         state.wake(project);
         assert!(!state.starts(project, false, start), "still being read");
-        state.finished(project, false, start + Duration::from_secs(5));
+        state.finished(project, Ended::Settled, start + Duration::from_secs(5));
         state.wake(project);
         assert!(state.starts(project, false, start + Duration::from_secs(6)));
     }
@@ -243,9 +321,134 @@ mod tests {
         let (one, other) = (ProjectId::new(), ProjectId::new());
         let start = Instant::now();
         assert!(state.starts(one, false, start));
-        state.finished(one, true, start);
+        state.finished(one, Ended::Outdated, start);
         assert!(!state.starts(other, false, start + Duration::from_secs(60)));
         assert!(state.starts(other, true, start + Duration::from_secs(60)));
         assert!(state.starts(one, false, start + OUTDATED_FOR));
+    }
+
+    /// Its update ends with its service stopping, and it may be noticed to
+    /// answer again before the update is said to have finished. Neither is an
+    /// answer about its version.
+    #[test]
+    fn only_an_answer_ends_a_device_being_too_old() {
+        let mut state = State::default();
+        let project = ProjectId::new();
+        let now = Instant::now();
+        let read = |state: &mut State, ended| {
+            state.wake(project);
+            assert!(state.starts(project, true, now));
+            state.finished(project, ended, now);
+        };
+        read(&mut state, Ended::Outdated);
+        for unanswered in [Ended::Unserved, Ended::CutOff] {
+            read(&mut state, unanswered);
+            assert!(state.too_old && state.outdated.is_some());
+        }
+        state.answers_anew();
+        assert!(state.too_old && state.outdated.is_none());
+        read(&mut state, Ended::Settled);
+        assert!(!state.too_old);
+    }
+
+    /// The device's service answering again may be a newer one, however it
+    /// came to be updated, so it isn't left alone for the rest of the time.
+    #[test]
+    fn a_device_that_answers_anew_is_asked_what_it_was_too_old_for() {
+        let (mut app, project_id) = listed();
+        app.device_statuses_read(project_id, Err(too_old()));
+        list(&mut app, project_id);
+        assert!(!app.device_ui.statuses.reading(project_id), "too old");
+
+        for health in [
+            crate::daemon_health::State::Unreachable {
+                since: std::time::SystemTime::now(),
+            },
+            crate::daemon_health::State::Responsive,
+        ] {
+            drop(app.update(Message::DaemonHealth(health)));
+        }
+        app.device_ui.statuses.wake(project_id);
+        list(&mut app, project_id);
+        assert!(app.device_ui.statuses.reading(project_id));
+    }
+
+    /// Losing the connection partway says nothing of how long the checkouts
+    /// take to read, so the project's next listing asks again. A read that
+    /// ran out of time does, and rests, or it would keep the device busy.
+    #[test]
+    fn only_a_read_that_was_cut_off_is_asked_again_without_a_rest() {
+        let (mut app, project_id) = listed();
+        let started = |app: &mut Cagents, seconds| {
+            let Some(at) = Instant::now().checked_sub(Duration::from_secs(seconds)) else {
+                return false;
+            };
+            let read = Read::Asked(at);
+            app.device_ui.statuses.projects.insert(project_id, read);
+            true
+        };
+        if !started(&mut app, 45) {
+            return;
+        }
+        let cut_off = ReadFailure::Disconnected {
+            device: "amd".into(),
+            detail: "reset".into(),
+        };
+        app.device_statuses_read(project_id, Err(cut_off));
+        list(&mut app, project_id);
+        assert!(app.device_ui.statuses.reading(project_id), "asked again");
+
+        if !started(&mut app, 120) {
+            return;
+        }
+        let timed_out = ReadFailure::Unserved {
+            message: "the daemon did not answer within 120 s".into(),
+            timed_out: true,
+        };
+        app.device_statuses_read(project_id, Err(timed_out));
+        list(&mut app, project_id);
+        assert!(!app.device_ui.statuses.reading(project_id), "rests");
+    }
+
+    fn too_old() -> ReadFailure {
+        ReadFailure::Failed(format!(
+            "{}: unknown variant `Statuses`",
+            cagents_source_control::UNREADABLE_REQUEST
+        ))
+    }
+
+    /// A window showing a device project whose checkouts it just listed, and
+    /// so is reading.
+    fn listed() -> (Cagents, ProjectId) {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let project_id = ProjectId::new();
+        *app.sidebar_model.projects = vec![SidebarProject::new(
+            project_id,
+            RepositoryId(project_id.as_uuid()),
+            "demo".into(),
+            "/srv/device-only/demo/.git".into(),
+            Vec::new(),
+            Vec::new(),
+        )];
+        list(&mut app, project_id);
+        assert!(app.device_ui.statuses.reading(project_id));
+        (app, project_id)
+    }
+
+    /// The device lists the project's checkouts once more.
+    fn list(app: &mut Cagents, project_id: ProjectId) {
+        let generation = app.repository_load.next_generation(project_id);
+        drop(app.device_project_loaded(
+            project_id,
+            generation,
+            Ok(crate::device_service::Navigation {
+                repository: "/srv/device-only/demo/.git".into(),
+                worktrees: vec![crate::device_service::NavigationWorktree {
+                    path: "/srv/device-only/demo".into(),
+                    branch: Some("refs/heads/main".into()),
+                    ..Default::default()
+                }],
+            }),
+        ));
     }
 }
