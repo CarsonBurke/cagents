@@ -162,6 +162,10 @@ fn saved_request_key(id: Uuid) -> String {
     format!("{SAVED_REQUEST_PREFIX}{id}")
 }
 
+fn is_saved_request(event: &Event) -> bool {
+    event.evidence.key.starts_with(SAVED_REQUEST_PREFIX)
+}
+
 /// Whether the unread notice of `unread` stays when `later` arrives for the same
 /// conversation: a failure does as [`Kind::outlasts`] says, and so does a saved
 /// request, which its agent finishing leaves undecided. The person was told of
@@ -234,8 +238,11 @@ struct Pending {
 
 impl Pending {
     fn supersede(&mut self, sessions: &BTreeSet<TerminalId>) {
-        self.events
-            .retain(|target, _| !matches!(target, Target::Session(id) if sessions.contains(id)));
+        // Another turn decides no saved request.
+        self.events.retain(|target, event| {
+            !matches!(target, Target::Session(id) if sessions.contains(id))
+                || is_saved_request(event)
+        });
         for (event, receipt) in &mut self.committed_events {
             if matches!(event.target, Target::Session(id) if sessions.contains(&id)) {
                 receipt.admission.superseded = true;
@@ -2014,7 +2021,7 @@ fn session_settlement_admitted(shared: &Weak<Shared>, event: &Event) -> bool {
     };
     shared.upgrade().is_some_and(|shared| {
         let pending = shared.pending.lock().unwrap_or_else(|p| p.into_inner());
-        pending.started_turns.contains(&session)
+        pending.started_turns.contains(&session) && !is_saved_request(event)
             || pending
                 .cleared_waiting
                 .iter()

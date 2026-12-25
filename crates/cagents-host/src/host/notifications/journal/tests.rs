@@ -1,6 +1,34 @@
 use super::*;
 
 #[test]
+fn a_retained_turn_leaves_a_saved_request_unread() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut journal = Journal::open(&directory.path().join("attention.sqlite3")).unwrap();
+    let session = TerminalId::new();
+    let predecessor = TerminalId::new();
+    let mut asks = event(session, &super::super::saved_request_key(Uuid::new_v4()));
+    asks.evidence.kind = Kind::Waiting;
+    let request = journal.record(asks, false).unwrap().unwrap();
+    let finished = journal
+        .record(event(predecessor, "finished"), false)
+        .unwrap()
+        .unwrap();
+
+    let cleared = journal
+        .acknowledge_retained_turn(session, Uuid::new_v4(), 1, 1, &[predecessor].into())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cleared,
+        [(predecessor.to_string(), finished.id.to_string())]
+    );
+    assert!(journal.list().unwrap().contains(&request));
+    // Someone who looks at the chat has still read it.
+    journal.acknowledge(request.id).unwrap();
+    assert!(!journal.list().unwrap().contains(&request));
+}
+
+#[test]
 fn a_retained_turn_acknowledgement_does_not_replay_over_its_new_outcome() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("attention.sqlite3");

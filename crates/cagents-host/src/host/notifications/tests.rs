@@ -2189,6 +2189,7 @@ fn a_saved_request_waits_until_it_is_decided() {
     let mut deliver = || {
         let mut pending = take_pending(&shared);
         commit_waiting_clears(&mut journal, &pending.cleared_waiting, |_, _| {}).unwrap();
+        pending.flush_started_turns(&mut journal).unwrap();
         while let Some((event, commit)) = pending.next_event() {
             record_attention_committed(&mut journal, event, false, commit).unwrap();
         }
@@ -2217,6 +2218,12 @@ fn a_saved_request_waits_until_it_is_decided() {
         assert_eq!(kept.id, told.id, "told of once");
         assert!(!kept.acknowledged);
     }
+    handle.session_started_turn(session, BTreeSet::new());
+    assert!(!session_settlement_admitted(
+        &Arc::downgrade(&shared),
+        &told.event
+    ));
+    assert!(!deliver().acknowledged, "another turn decides nothing");
 
     handle.settle_saved_request(vec![session], Uuid::new_v4());
     assert!(!deliver().acknowledged, "another was decided");
@@ -2230,7 +2237,10 @@ fn a_saved_request_waits_until_it_is_decided() {
     let another = Uuid::new_v4();
     handle.record(asks(another));
     handle.record(attention_event(session, "finished at once"));
-    assert_eq!(deliver().event.evidence.kind, Kind::Waiting);
+    handle.session_started_turn(session, BTreeSet::new());
+    let queued = deliver();
+    assert_eq!(queued.event.evidence.kind, Kind::Waiting);
+    assert!(!queued.acknowledged);
     handle.record(of("broke".into(), Kind::Failed));
     handle.settle_saved_request(vec![session], another);
     let failed = deliver();
