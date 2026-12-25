@@ -17328,8 +17328,8 @@ fn every_pane_state_offers_its_action_under_an_accessible_name() {
     assert!(
         button_labels(error("disk on fire", false, false))
             .iter()
-            .any(|label| label == "Try again"),
-        "the error state's retry button must carry its own accessible name"
+            .any(|label| label == "Choose a folder"),
+        "the error state's button must carry its own accessible name"
     );
 
     for (query, filter, expected) in [

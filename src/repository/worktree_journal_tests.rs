@@ -688,9 +688,10 @@ fn offline_creation_uses_last_fetched_remote_default_and_hides_managed_trees() {
     assert_eq!(fixture.git(&["rev-parse", "offline/new"]), cached);
     assert!(
         matches!(&report.outcome, Some(WorktreeCreationOutcome::Created { warnings, .. })
-            if warnings.len() == 1
-                && warnings[0].message
-                    == "Couldn't fetch origin/main, so this starts from the copy fetched earlier"),
+        if warnings.iter().map(|warning| warning.message.as_str()).eq([
+            "Couldn't fetch origin/main, so this starts from the copy fetched earlier",
+            "Could not check origin for an existing offline/new; created a new local branch",
+        ])),
         "{report:?}"
     );
     assert!(fixture.git(&["status", "--porcelain", "-uall"]).is_empty());
