@@ -40,7 +40,7 @@ fn attribution_filename(settings: &str) -> String {
     format!(".claude-attribution-{}.json", sha256_hex(settings))
 }
 
-fn write_attribution_file(directory: &Path, settings: &str) -> std::io::Result<String> {
+pub fn write_attribution_file(directory: &Path, settings: &str) -> std::io::Result<String> {
     use std::io::Write;
     if settings.len() as u64 > MAX_SETTINGS_FILE {
         return Err(std::io::Error::other(

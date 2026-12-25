@@ -2,8 +2,9 @@
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use rusqlite::{
@@ -14,7 +15,7 @@ use uuid::Uuid;
 use crate::{
     model::TerminalId,
     notifications::{
-        Event, Notice, Target,
+        Event, Evidence, Notice, Target,
         review::{Census, ScanPoint},
     },
 };
@@ -25,10 +26,50 @@ const KEYS_PER_SESSION: i64 = 32;
 const HAS_PREVIEW: &str =
     "CASE WHEN json_valid(event) THEN json_type(event, '$.content') = 'object' ELSE 0 END";
 
+/// How long a notice that no desktop or phone showed is worth telling of after
+/// a restart. The list in the app keeps it either way.
+pub(super) const NEWS: Duration = Duration::from_secs(60 * 60);
+
+/// Whether the notice `id` was recorded recently enough to be [`NEWS`]. Those
+/// of earlier releases don't say when they were, and are not.
+pub(super) fn is_news(id: Uuid) -> bool {
+    id.get_timestamp().is_some_and(|recorded| {
+        let (seconds, nanos) = recorded.to_unix();
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .is_ok_and(|now| now.saturating_sub(Duration::new(seconds, nanos)) <= NEWS)
+    })
+}
+
 mod rollback;
 
-/// A journal connection, with the notices it last decoded.
-pub(super) struct Journal(Connection, Option<Listed>);
+/// A journal connection, with the notices it last decoded and the durable
+/// lineage identifier of the file it opened, if initialized.
+pub(super) struct Journal(Connection, Option<Listed>, Option<String>);
+
+/// Whether a journal's `current` lineage disagrees with a previously observed
+/// or persisted `known` lineage. Adopting a lineage from `None` (legacy DB or
+/// pre-lineage persisted state) does not indicate a replacement.
+pub(super) fn lineage_changed(known: Option<&str>, current: Option<&str>) -> bool {
+    known.is_some_and(|known| current != Some(known))
+}
+
+fn read_lineage(db: &Connection) -> rusqlite::Result<Option<String>> {
+    let has_table: bool = db.query_row(
+        "SELECT EXISTS (SELECT 1 FROM main.sqlite_schema WHERE name = 'attention_lineage')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_table {
+        return Ok(None);
+    }
+    db.query_row(
+        "SELECT id FROM attention_lineage WHERE singleton = 1",
+        [],
+        |row| row.get(0),
+    )
+    .optional()
+}
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum OpenError {
@@ -86,7 +127,19 @@ fn placeholders(count: usize) -> String {
     sql
 }
 
+impl From<String> for OpenError {
+    fn from(error: String) -> Self {
+        Self::Retryable(error)
+    }
+}
+
 impl Journal {
+    /// As [`Self::open`] for the broker, which alone writes to it. Who keeps it
+    /// open to read does so with a [`Reader`], which finds the repaired file.
+    pub(super) fn open_or_repair(path: &Path) -> Result<Self, OpenError> {
+        crate::host::damaged::open_or_repair(path, |db, _| rollback::count_on(db), Self::open)
+    }
+
     pub fn open(path: &Path) -> Result<Self, OpenError> {
         crate::secure_file::prepare_private_sqlite_file(path).map_err(OpenError::retryable)?;
         // A URI preserves non-UTF8 filesystem names and quotes SQLite's URI
@@ -137,6 +190,7 @@ impl Journal {
             CREATE TABLE IF NOT EXISTS owners (session TEXT PRIMARY KEY, window TEXT NOT NULL, ordinal INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS review_requests_seen (identity TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS portal_group_withdrawals (id TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS device_toasts (id TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS review_watches (repository TEXT PRIMARY KEY, watched INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS review_notice_points (id TEXT PRIMARY KEY, point TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS review_censuses (repository TEXT NOT NULL, viewer TEXT NOT NULL,
@@ -150,13 +204,22 @@ impl Journal {
             CREATE TABLE IF NOT EXISTS retained_attention_turns (
                 session TEXT PRIMARY KEY, actor TEXT NOT NULL, generation INTEGER NOT NULL,
                 outcome_through INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS attention_lineage (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                id TEXT NOT NULL);
             PRAGMA user_version=3;",
         )
         .map_err(OpenError::retryable)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO attention_lineage (singleton, id) VALUES (1, ?1)",
+            [Uuid::new_v4().to_string()],
+        )
+        .map_err(OpenError::retryable)?;
+        let lineage = read_lineage(&tx).map_err(OpenError::retryable)?;
         rollback::install(&tx).map_err(OpenError::retryable)?;
         prune_acknowledged(&tx, 0).map_err(OpenError::retryable)?;
         tx.commit().map_err(OpenError::retryable)?;
-        Ok(Self(connection, None))
+        Ok(Self(connection, None, lineage))
     }
 
     /// The broker remains the sole writer. A reader can observe committed
@@ -184,7 +247,8 @@ impl Journal {
         connection
             .execute_batch("PRAGMA query_only=ON; PRAGMA busy_timeout=100;")
             .map_err(|error| error.to_string())?;
-        Ok(Self(connection, None))
+        let lineage = read_lineage(&connection).map_err(|error| error.to_string())?;
+        Ok(Self(connection, None, lineage))
     }
 
     pub(super) fn unread_predecessor_ids(
@@ -346,12 +410,49 @@ impl Journal {
         Self::open_reader(path)?.list()
     }
 
+    /// The durable lineage identifier of this journal file, if initialized.
+    /// Once assigned on a file, the lineage does not change; if opened on a
+    /// legacy file before the broker created `attention_lineage`, later reads
+    /// pick it up once present.
+    pub(super) fn lineage(&mut self) -> rusqlite::Result<Option<String>> {
+        if self.2.is_none() {
+            self.2 = read_lineage(&self.0)?;
+        }
+        Ok(self.2.clone())
+    }
+
+    fn cached_lineage(&self) -> Option<&str> {
+        self.2.as_deref()
+    }
+
     pub(super) fn latest_ordinal(&mut self) -> rusqlite::Result<i64> {
         self.0
             .query_row("SELECT max(ordinal) FROM attention_notices", [], |row| {
                 row.get::<_, Option<i64>>(0)
             })
             .map(Option::unwrap_or_default)
+    }
+
+    /// The highest ordinal ever allocated by this journal, or the highest
+    /// remaining notice ordinal if higher. Unlike [`Self::latest_ordinal`],
+    /// retiring the newest notice does not lower this watermark.
+    pub(super) fn sequence_watermark(&mut self) -> rusqlite::Result<i64> {
+        let has_sequence: bool = self.0.query_row(
+            "SELECT EXISTS (SELECT 1 FROM main.sqlite_schema WHERE name = 'sqlite_sequence')",
+            [],
+            |row| row.get(0),
+        )?;
+        let seq: i64 = if has_sequence {
+            self.0.query_row(
+                "SELECT coalesce(max(seq), 0) FROM sqlite_sequence WHERE name = 'seen'",
+                [],
+                |row| row.get(0),
+            )?
+        } else {
+            0
+        };
+        let latest = self.latest_ordinal()?;
+        Ok(seq.max(latest))
     }
 
     pub(super) fn unread_events_since(
@@ -366,6 +467,22 @@ impl Journal {
         )?;
         stmt.query_map(params![after, through, MAX_SESSIONS], |row| row.get(0))?
             .collect()
+    }
+
+    /// The latest unread notice after `after` that is no longer [`NEWS`], or
+    /// `after`. Only what came later is worth telling of after a restart.
+    pub(super) fn old_through(&mut self, after: i64) -> rusqlite::Result<i64> {
+        let mut stmt = self.0.prepare(
+            "SELECT ordinal, id FROM attention_notices \
+             WHERE acknowledged = 0 AND ordinal > ?1 ORDER BY ordinal DESC",
+        )?;
+        let mut rows = stmt.query([after])?;
+        while let Some(row) = rows.next()? {
+            if !row.get::<_, String>(1)?.parse::<Uuid>().is_ok_and(is_news) {
+                return row.get(0);
+            }
+        }
+        Ok(after)
     }
 
     /// Like [`Self::unread_events_since`], with each notice's ordinal.
@@ -673,12 +790,17 @@ impl Journal {
             .optional()
             .map_err(|error| error.to_string())?;
         let Some(ordinal) = ordinal else {
-            if matches!(event.target, Target::SessionInbox(_)) {
-                // Same arrival, potentially a successor terminal. Keep
+            if matches!(
+                event.target,
+                Target::SessionInbox(_) | Target::MergedWorktree(_)
+            ) {
+                // Same arrival, potentially a successor terminal, or a merged
+                // worktree back in a state it was in before. Keep
                 // notice identity/dismissal/delivery; refresh routing
-                // metadata without publishing the backlog again.
+                // metadata and words without publishing the backlog again.
                 tx.execute(
-                    "UPDATE attention_notices SET event = ?1 WHERE session = ?2",
+                    "UPDATE attention_notices SET event = ?1 \
+                     WHERE session = ?2 AND event <> ?1",
                     params![&serialized, &session],
                 )
                 .map_err(|error| error.to_string())?;
@@ -742,7 +864,8 @@ impl Journal {
             remember_owner(&tx, &session, window).map_err(|error| error.to_string())?;
         }
         let notice = Notice {
-            id: Uuid::new_v4(),
+            // Which says when it was recorded.
+            id: Uuid::now_v7(),
             event,
             delivered: suppressed || acknowledged,
             acknowledged,
@@ -982,6 +1105,70 @@ impl Journal {
             .map_err(|error| error.to_string())
     }
 
+    /// Whether any of `sessions` has had a notice of `evidence`, read or not.
+    /// A notice that later ones left in place can outlive its evidence.
+    pub fn has_told(&self, sessions: &[TerminalId], evidence: &Evidence) -> Result<bool, String> {
+        let evidence = serde_json::to_string(evidence).map_err(|error| error.to_string())?;
+        for session in sessions {
+            let told: bool = self
+                .0
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM attention_evidence
+                     WHERE session = ?1 AND evidence = ?2)
+                     OR EXISTS(SELECT 1 FROM attention_notices
+                     WHERE session = ?1 AND CASE WHEN json_valid(event)
+                     THEN json_extract(event, '$.evidence') = ?2 ELSE 0 END)",
+                    params![session.to_string(), evidence],
+                    |row| row.get(0),
+                )
+                .map_err(|error| error.to_string())?;
+            if told {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The toasts of devices' notices that may be on this desktop.
+    pub fn device_toasts(&self) -> Result<BTreeSet<Uuid>, String> {
+        let mut stmt = self
+            .0
+            .prepare("SELECT id FROM device_toasts")
+            .map_err(|error| error.to_string())?;
+        stmt.query_map([], |row| row.get::<_, String>(0))
+            .map_err(|error| error.to_string())?
+            .map(|id| {
+                id.map_err(|error| error.to_string())?
+                    .parse()
+                    .map_err(|error: uuid::Error| error.to_string())
+            })
+            .collect()
+    }
+
+    /// Notes the toasts of devices' notices about to be shown, so that a later
+    /// daemon can take them off the desktop.
+    pub fn remember_device_toasts(
+        &mut self,
+        ids: impl IntoIterator<Item = Uuid>,
+    ) -> Result<(), String> {
+        let tx = self.0.transaction().map_err(|error| error.to_string())?;
+        for id in ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO device_toasts(id) VALUES (?1)",
+                [id.to_string()],
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        tx.commit().map_err(|error| error.to_string())
+    }
+
+    pub fn forget_device_toast(&mut self, id: Uuid) -> Result<(), String> {
+        self.0
+            .execute("DELETE FROM device_toasts WHERE id = ?1", [id.to_string()])
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
     pub fn acknowledge_sessions(
         &mut self,
         sessions: &std::collections::BTreeSet<crate::model::TerminalId>,
@@ -1087,6 +1274,24 @@ impl Journal {
         tx.commit().map_err(|error| format_error(&error))
     }
 
+    /// Replaces what `notice` says with its event as it is now, and durably
+    /// withdraws the toast that said otherwise. It stays as read as it was.
+    pub fn restate(&mut self, notice: &Notice) -> Result<(), String> {
+        let event = serde_json::to_string(&notice.event).map_err(|error| error.to_string())?;
+        let id = notice.id.to_string();
+        let tx = self.0.transaction().map_err(|error| error.to_string())?;
+        tx.execute(
+            "UPDATE attention_notices SET event = ?1 WHERE id = ?2",
+            params![event, id],
+        )
+        .map_err(|error| error.to_string())?;
+        if notice.delivered {
+            remember_notice_withdrawal(&tx, &notice.event.target.storage_key(), &id)
+                .map_err(|error| error.to_string())?;
+        }
+        tx.commit().map_err(|error| error.to_string())
+    }
+
     pub fn acknowledge(&mut self, id: Uuid) -> Result<Option<String>, String> {
         let tx = self.0.transaction().map_err(|error| error.to_string())?;
         let key = acknowledge_notice(&tx, id).map_err(|error| error.to_string())?;
@@ -1175,6 +1380,113 @@ impl Journal {
     }
 }
 
+/// Maximum attempts to pair an opened reader connection with a stable
+/// `(dev, ino)` identity when `path` is renamed concurrently mid-open.
+const MAX_OPEN_RETRIES: usize = 4;
+
+/// An open read-only journal returned by [`Reader::at`].
+pub(super) struct Opened<'a> {
+    pub(super) journal: &'a mut Journal,
+    /// Whether a different file took the place of the one this reader last
+    /// opened, or the opened file's lineage changed.
+    pub(super) replaced: bool,
+    /// Whether the opened journal has a different lineage than the one this
+    /// reader previously opened.
+    pub(super) lineage_changed: bool,
+}
+
+/// The journal, kept open only to read it. A repair puts another file in its
+/// place, which is read from then on.
+#[derive(Default)]
+pub(super) struct Reader {
+    /// The `(dev, ino)` identity of the file last opened, retained across
+    /// transient read errors so a replacement while closed is still noticed.
+    last_identity: Option<(u64, u64)>,
+    /// The durable lineage of the file last opened, retained across transient
+    /// read errors so a lineage change is noticed even across inode recycling.
+    last_lineage: Option<String>,
+    /// The open read-only connection for `last_identity`, if any.
+    journal: Option<Journal>,
+}
+
+impl Reader {
+    /// Drops the open connection so the next [`Self::at`] reopens it, while
+    /// keeping the last opened `(dev, ino)` identity and lineage.
+    pub(super) fn reset(&mut self) {
+        self.journal = None;
+    }
+
+    /// The journal at `path` as it is now.
+    pub(super) fn at(&mut self, path: &Path) -> Result<Opened<'_>, String> {
+        let stat = || {
+            std::fs::symlink_metadata(path)
+                .map(|file| (file.dev(), file.ino()))
+                .map_err(|error| error.to_string())
+        };
+        let mut file = match stat() {
+            Ok(file) => file,
+            Err(error) => {
+                self.journal = None;
+                return Err(error);
+            }
+        };
+        // Closed before the next is opened: SQLite names its logs by the path.
+        let current = if self.last_identity == Some(file) {
+            self.journal.take()
+        } else {
+            self.journal = None;
+            None
+        };
+        let (opened, replaced, lineage_changed) = match current {
+            Some(journal) => {
+                if self.last_lineage.is_none()
+                    && let Some(lineage) = journal.cached_lineage()
+                {
+                    self.last_lineage = Some(lineage.to_owned());
+                }
+                (journal, false, false)
+            }
+            None => {
+                let mut opened = None;
+                for _ in 0..MAX_OPEN_RETRIES {
+                    let candidate = Journal::open_reader(path)?;
+                    // Re-check the path after opening so a rename between
+                    // `symlink_metadata` and `open_reader` cannot pair the old
+                    // identity with the replacement file.
+                    let after = stat()?;
+                    if after == file {
+                        opened = Some(candidate);
+                        break;
+                    }
+                    // Close before opening the replacement at the same path.
+                    drop(candidate);
+                    file = after;
+                }
+                let Some(opened) = opened else {
+                    return Err("Notification journal kept changing while opening".into());
+                };
+                let identity_changed = self
+                    .last_identity
+                    .replace(file)
+                    .is_some_and(|previous| previous != file);
+                let changed =
+                    lineage_changed(self.last_lineage.as_deref(), opened.cached_lineage());
+                if let Some(lineage) = opened.cached_lineage() {
+                    self.last_lineage = Some(lineage.to_owned());
+                } else if identity_changed || changed {
+                    self.last_lineage = None;
+                }
+                (opened, identity_changed || changed, changed)
+            }
+        };
+        Ok(Opened {
+            journal: self.journal.insert(opened),
+            replaced,
+            lineage_changed,
+        })
+    }
+}
+
 fn acknowledge_notice(connection: &Connection, id: Uuid) -> rusqlite::Result<Option<String>> {
     let id = id.to_string();
     let row = connection
@@ -1220,17 +1532,27 @@ fn acknowledge_sessions(
     let mut acknowledged = Vec::new();
     for batch in keys.chunks(QUERY_BATCH) {
         let select_sql = format!(
-            "SELECT session, acknowledged FROM attention_notices WHERE session IN ({})",
+            "SELECT session, acknowledged, event FROM attention_notices WHERE session IN ({})",
             placeholders(batch.len())
         );
         let unread: Vec<String> = {
             let mut stmt = db.prepare(&select_sql)?;
             stmt.query_map(params_from_iter(batch.iter()), |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, bool>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?
             .into_iter()
-            .filter_map(|(session, acknowledged)| (!acknowledged).then_some(session))
+            .filter_map(|(session, acknowledged, event)| {
+                // A saved request waits to be decided, whatever turns start.
+                let settled = !acknowledged
+                    && !Event::from_journal(&event)
+                        .is_ok_and(|event| super::is_saved_request(&event));
+                settled.then_some(session)
+            })
             .collect()
         };
         if unread.is_empty() {
@@ -1369,7 +1691,7 @@ impl Reopening {
             .ok_or(OpenError::Permanent(
                 "Notification data directory is unavailable",
             ))
-            .and_then(Journal::open);
+            .and_then(Journal::open_or_repair);
         Self {
             path,
             journal,
@@ -1424,7 +1746,7 @@ impl Reopening {
         if now < self.retry_at()? {
             return None;
         }
-        match Journal::open(path) {
+        match Journal::open_or_repair(path) {
             Ok(journal) => match std::mem::replace(&mut self.journal, Ok(journal)) {
                 Err(OpenError::Retryable(error)) => Some(error),
                 _ => unreachable!("a reopen deadline requires a retryable failure"),

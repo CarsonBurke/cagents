@@ -11,6 +11,16 @@ pub(super) struct Update {
     reconcile: bool,
 }
 
+impl Update {
+    /// What is left of a row that was cut isn't its whole text, even when it
+    /// is as long.
+    pub(super) fn revoke(&mut self, item: &str) {
+        if let Some((_, entries)) = &mut self.child {
+            entries.remove(item);
+        }
+    }
+}
+
 fn text(item: &crate::chat::Item) -> Option<&str> {
     item.logical_copy_body()
 }
@@ -38,7 +48,11 @@ pub(super) fn prepare(state: &mut Snapshot, event: &Event) -> Update {
         Event::SubagentItem { id, .. }
         | Event::SubagentTextDelta { id, .. }
         | Event::SubagentOutputDelta { id, .. }
-        | Event::SubagentItemsRemoved { id, .. } => id,
+        | Event::SubagentItemsRemoved { id, .. }
+        // A step's output can take the place of earlier rows.
+        | Event::ToolSettlement {
+            parent: Some(id), ..
+        } => id,
         _ => {
             return Update {
                 child: None,
@@ -430,6 +444,81 @@ mod tests {
                 page
             );
         }
+    }
+
+    #[test]
+    fn a_step_whose_output_evicts_an_earlier_row_keeps_each_later_copy_with_its_row() {
+        let mut state = Snapshot::default();
+        full(&mut state, "child", "earlier", &"e".repeat(30_000));
+        apply(
+            &mut state,
+            Event::SubagentItem {
+                id: "child".into(),
+                item: Item {
+                    content: ItemContent::Tool {
+                        name: "exec".into(),
+                        input: "build".into(),
+                        output: String::new(),
+                        status: ToolStatus::Running,
+                    },
+                    ..item("step", "")
+                },
+            },
+        );
+        full(&mut state, "child", "one", "one");
+        full(&mut state, "child", "two", "two");
+        let one = source(&state, "child", 2);
+        apply(
+            &mut state,
+            Event::ToolSettlement {
+                parent: Some("child".into()),
+                id: "step".into(),
+                status: ToolStatus::Succeeded,
+                exit_code: None,
+                detail: Some(crate::chat::ToolSettlementDetail::Output(
+                    "o".repeat(40_000),
+                )),
+            },
+        );
+        let rows = &state.subagents[0].items;
+        let rows: Vec<_> = rows.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(rows, ["step", "one", "two"]);
+        assert_eq!(read(&state, &one, 0).unwrap().text, "one");
+        assert_eq!(
+            read(&state, &source(&state, "child", 2), 0).unwrap().text,
+            "two"
+        );
+    }
+
+    #[test]
+    fn a_row_cut_to_the_length_it_had_is_not_copied_as_whole() {
+        // What is left out gives way to a line saying so and to the line that
+        // opens the code again, which can be as long as what they replace.
+        let body = (0..200)
+            .map(|more| {
+                format!(
+                    "{}\n```{}\n{}",
+                    "a".repeat(16 * 1024 - 1),
+                    "i".repeat(5000),
+                    "x".repeat(24 * 1024 + more)
+                )
+            })
+            .find(|body| {
+                let mut row = item("long", body);
+                super::super::child_excerpt::shorten(&mut row, 1);
+                text(&row).unwrap().len() == body.len()
+            })
+            .expect("a body that is as long once cut");
+        let mut state = Snapshot::default();
+        full(&mut state, "child", "earlier", &"e".repeat(22 * 1024));
+        full(&mut state, "child", "long", &body);
+        let long = state.subagents[0].items.last().unwrap();
+        assert_eq!(long.id, "long");
+        let shown = text(long).unwrap();
+        assert_eq!(shown.len(), body.len());
+        assert!(crate::chat::is_excerpt(shown));
+        let sources = &state.text_copy_sources.children["child"];
+        assert!(sources.last().unwrap().is_none());
     }
 
     #[test]

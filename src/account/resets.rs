@@ -151,7 +151,18 @@ pub struct UsageReset {
     pub restriction: Option<ResetRestriction>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_usage: Option<ClaudeResetUsage>,
+    /// When it was last read, in Unix milliseconds, where the snapshot's own
+    /// check could not read it and this is what an earlier one said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_at: Option<u64>,
 }
+
+/// How long a reading that shows a reset usable is enough to spend it
+/// without another check. Claude can refuse another usage read for some
+/// minutes after one, so this has to outlast that, or a reset could be used
+/// neither on the reading nor on a new one. The provider still decides
+/// whether the reset applies.
+pub const RECENT_READING: u64 = 10 * 60_000;
 
 /// Account-info RPC retains its fixed postcard fields. The cache and probe
 /// RPC encode the additional reset metadata as JSON.
@@ -199,6 +210,7 @@ impl<'de> Deserialize<'de> for UsageReset {
             unused_limit_hold: None,
             restriction: None,
             claude_usage: None,
+            read_at: None,
         })
     }
 }
@@ -290,6 +302,27 @@ impl UsageReset {
                 observed_at: at,
             });
         }
+    }
+
+    /// When the provider last said this of the reset, given when its
+    /// snapshot's resets were checked.
+    pub fn last_read(&self, checked_at: Option<u64>) -> Option<u64> {
+        self.read_at.or(checked_at)
+    }
+
+    /// Whether [`Self::last_read`] is recent enough to use the reset on.
+    pub fn read_recently(&self, checked_at: Option<u64>, now: u64) -> bool {
+        self.last_read(checked_at)
+            .and_then(|at| now.checked_sub(at))
+            .is_some_and(|age| age < RECENT_READING)
+    }
+
+    /// Leaves only that it was once offered, until a check reads it again.
+    pub(super) fn forget(&mut self) {
+        self.usable = false;
+        self.unused_limit_hold = None;
+        self.restriction = None;
+        self.claude_usage = None;
     }
 
     /// Whether both rows describe the same grant and remaining credit.
@@ -485,6 +518,9 @@ pub struct InventoryGroup {
     pub availability: ResetAvailability,
     pub next_expiry: Option<i64>,
     pub unknown_expiry: bool,
+    /// The oldest reading that shows them usable, where the last check could
+    /// not read them all.
+    pub read_at: Option<u64>,
 }
 
 impl InventoryGroup {
@@ -514,6 +550,9 @@ fn inventory_groups_by(
     }) {
         let scopes = ordered_scopes(&reset.scopes);
         let availability = classify(reset);
+        let read_at = reset
+            .read_at
+            .filter(|_| availability == ResetAvailability::Usable);
         if let Some(group) = groups
             .iter_mut()
             .find(|group| group.scopes == scopes && group.availability == availability)
@@ -521,6 +560,7 @@ fn inventory_groups_by(
             group.count = group.count.saturating_add(reset.available_count);
             group.next_expiry = group.next_expiry.into_iter().chain(reset.expires_at).min();
             group.unknown_expiry |= reset.expires_at.is_none();
+            group.read_at = group.read_at.into_iter().chain(read_at).min();
         } else {
             groups.push(InventoryGroup {
                 label: if scopes.is_empty() {
@@ -533,6 +573,7 @@ fn inventory_groups_by(
                 availability,
                 next_expiry: reset.expires_at,
                 unknown_expiry: reset.expires_at.is_none(),
+                read_at,
             });
         }
     }
@@ -568,6 +609,16 @@ pub fn inventory_expiry(group: &InventoryGroup, now_secs: i64) -> Option<String>
     };
     Some(format!(
         "{expiry} {}",
+        super::format_local_moment(at, now_secs)
+    ))
+}
+
+/// How old the reading of a usable group is, as `last checked 14:05`, where
+/// the last check could not read it.
+pub fn inventory_age(group: &InventoryGroup, now_secs: i64) -> Option<String> {
+    let at = i64::try_from(group.read_at? / 1000).ok()?;
+    Some(format!(
+        "last checked {}",
         super::format_local_moment(at, now_secs)
     ))
 }
@@ -641,9 +692,15 @@ pub(super) fn unread_reason(detail: Option<&str>) -> Option<&str> {
 
 fn inventory_line(group: InventoryGroup, now_secs: i64) -> String {
     let mut line = inventory_caption(&group.scopes, group.count, group.availability, now_secs);
-    if let Some(expiry) = inventory_expiry(&group, now_secs) {
+    for part in [
+        inventory_age(&group, now_secs),
+        inventory_expiry(&group, now_secs),
+    ]
+    .into_iter()
+    .flatten()
+    {
         line.push_str(" · ");
-        line.push_str(&expiry);
+        line.push_str(&part);
     }
     line
 }
@@ -651,10 +708,80 @@ fn inventory_line(group: InventoryGroup, now_secs: i64) -> String {
 impl UsageSnapshot {
     /// Record that this check could not read every reset, and why. `reason`
     /// is shown and logged, so it names no credential or login.
-    #[cfg(any(test, feature = "ui", feature = "host"))]
     pub(super) fn set_resets_unread(&mut self, reason: String) {
         self.detail = Some(format!("{UNREAD_DETAIL}: {reason}"));
         self.resets_unread = Some(reason);
+    }
+
+    /// Applies the provider's answer to a request sent at `sent_at` to use
+    /// `reset_id`, where these resets, checked at `checked_at`, were read
+    /// before it. A reset just used is then not offered again until a check
+    /// reports it. Returns whether anything changed.
+    pub fn settle_reset(
+        &mut self,
+        reset_id: &str,
+        status: ConsumeStatus,
+        checked_at: Option<u64>,
+        sent_at: u64,
+    ) -> bool {
+        let Some(reset) = self.resets.iter_mut().find(|reset| {
+            reset.id == reset_id && reset.last_read(checked_at).is_none_or(|at| at <= sent_at)
+        }) else {
+            return false;
+        };
+        reset.read_at = match status {
+            ConsumeStatus::Reset | ConsumeStatus::NoCredit => {
+                reset.available_count = match status {
+                    ConsumeStatus::Reset => reset.available_count.saturating_sub(1),
+                    _ => 0,
+                };
+                // Later than the request, so that hearing the same answer
+                // again doesn't count it twice.
+                Some(sent_at.saturating_add(1))
+            }
+            ConsumeStatus::NotLimited | ConsumeStatus::Unconfirmed => {
+                reset.forget();
+                reset.last_read(checked_at)
+            }
+            // The provider may not have been asked.
+            ConsumeStatus::Unavailable => return false,
+        };
+        if status == ConsumeStatus::Unconfirmed && self.unread_resets().is_none() {
+            self.set_resets_unread("The last request to use a reset isn't confirmed".into());
+        }
+        true
+    }
+
+    /// Keeps what `other` learned of a reset after these, checked at
+    /// `checked_at`, were read: a request that used one, in another window or
+    /// before a report that repeats older resets. One that didn't use the
+    /// reset leaves it forgotten at the time it was read.
+    pub fn retain_later_resets(&mut self, checked_at: Option<u64>, other: &Self, now: u64) -> bool {
+        let mut retained = false;
+        let mut forgotten = false;
+        for reset in &mut self.resets {
+            let read_at = reset.last_read(checked_at);
+            let later = other.resets.iter().find(|later| {
+                later.id == reset.id
+                    && later.read_at.is_some_and(|at| {
+                        let forgotten = reset.usable && !later.usable;
+                        read_at.is_none_or(|read| read < at || (read == at && forgotten))
+                            && at <= now.saturating_add(super::schedule::CLOCK_SLACK)
+                    })
+            });
+            if let Some(later) = later {
+                forgotten |= reset.usable && !later.usable;
+                reset.clone_from(later);
+                retained = true;
+            }
+        }
+        if forgotten
+            && self.unread_resets().is_none()
+            && let Some(reason) = other.unread_resets()
+        {
+            self.set_resets_unread(reason.to_owned());
+        }
+        retained
     }
 
     /// Why this reading could not read every reset, if so. Empty where an
@@ -811,6 +938,22 @@ impl UsageSnapshot {
     }
 }
 
+/// The windows in `after` that a reset should have refilled and that read no
+/// better than in `cleared`, how it found them. A provider can take some
+/// minutes to show a refill it has confirmed.
+pub fn unrefilled<'a>(cleared: &[UsageWindow], after: &'a [UsageWindow]) -> Vec<&'a UsageWindow> {
+    after
+        .iter()
+        .filter(|window| {
+            cleared.iter().any(|before| {
+                claude::stable_window_key(&before.key) == claude::stable_window_key(&window.key)
+                    && before.left() < 1.0
+                    && window.left() <= before.left()
+            })
+        })
+        .collect()
+}
+
 /// Verified by the daemon from the connection binding, never from reset input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResetActor {
@@ -880,6 +1023,7 @@ mod tests {
             unused_limit_hold: None,
             restriction: None,
             claude_usage: None,
+            read_at: None,
         };
         let held = UsageReset {
             id: "fable".into(),
@@ -938,6 +1082,7 @@ mod tests {
                     unused_limit_hold: None,
                     restriction: None,
                     claude_usage: None,
+                    read_at: None,
                     ..reset
                 })
                 .collect::<Vec<_>>()
@@ -1084,6 +1229,7 @@ mod tests {
             unused_limit_hold: None,
             restriction: None,
             claude_usage: None,
+            read_at: None,
         };
         assert!(reset.is_available(199));
         assert!(!reset.is_available(200));
@@ -1134,6 +1280,7 @@ mod tests {
                 unused_limit_hold: None,
                 restriction: None,
                 claude_usage: None,
+                read_at: None,
             };
             assert_eq!(
                 reset.confirmation_question("fixture@example.test"),
@@ -1190,6 +1337,7 @@ mod tests {
             unused_limit_hold: None,
             restriction: None,
             claude_usage: None,
+            read_at: None,
         };
         // Claude holds a grant while every limit it clears is unused.
         let mut held = UsageReset {
@@ -1314,6 +1462,7 @@ mod tests {
                 unused_limit_hold: None,
                 restriction: None,
                 claude_usage: None,
+                read_at: None,
             };
             assert_eq!(reset.short_label(), short);
             assert_eq!(
@@ -1349,5 +1498,178 @@ mod tests {
         let full = UsageSnapshot::state(super::super::UsageStatus::Ok, "", 1);
         snapshot.merge_reset_inventory(&full, 1, |_| true);
         assert_eq!(snapshot.resets_unread, None);
+    }
+
+    fn grant(id: &str, available_count: u64) -> UsageReset {
+        UsageReset {
+            id: id.into(),
+            kind: ResetKind::Granted,
+            scopes: vec![ResetScope::AccountWeekly],
+            available_count,
+            expires_at: None,
+            usable: true,
+            unused_limit_hold: None,
+            restriction: None,
+            claude_usage: None,
+            read_at: None,
+        }
+    }
+
+    #[test]
+    fn a_reset_read_by_an_earlier_check_shows_when_and_keeps_it_in_json_only() {
+        const HOUR: u64 = 3_600_000;
+        let old = UsageReset {
+            read_at: Some(HOUR),
+            ..grant("old", 1)
+        };
+        let recent = UsageReset {
+            read_at: Some(2 * HOUR),
+            ..grant("recent", 1)
+        };
+        let json = serde_json::to_value(&old).unwrap();
+        assert_eq!(serde_json::from_value::<UsageReset>(json).unwrap(), old);
+        let plain = serde_json::to_value(grant("old", 1)).unwrap();
+        assert!(plain.get("read_at").is_none());
+        let bytes = postcard::to_stdvec(&old).unwrap();
+        assert_eq!(bytes, postcard::to_stdvec(&grant("old", 1)).unwrap());
+
+        let now = 3 * 3600;
+        let age = super::super::format_local_moment(3600, now);
+        assert_eq!(
+            inventory_lines(&[recent.clone(), old.clone(), grant("new", 1)], true, now),
+            [format!("3 Weekly resets · last checked {age}")],
+            "the oldest reading they stand on"
+        );
+        assert_eq!(
+            inventory_lines(&[grant("new", 1)], true, now),
+            ["1 Weekly reset"]
+        );
+        let unknown = UsageReset {
+            usable: false,
+            ..old
+        };
+        assert_eq!(
+            inventory_lines(&[unknown], true, now),
+            ["1 Weekly reset · couldn't be checked"]
+        );
+    }
+
+    #[test]
+    fn a_reading_is_recent_for_ten_minutes_by_its_own_time() {
+        const NOW: u64 = 1_800_000_000_000;
+        let reset = grant("weekly", 1);
+        assert!(reset.read_recently(Some(NOW), NOW));
+        assert!(reset.read_recently(Some(NOW - RECENT_READING + 1), NOW));
+        assert!(!reset.read_recently(Some(NOW - RECENT_READING), NOW));
+        assert!(!reset.read_recently(Some(NOW + 1), NOW));
+        assert!(!reset.read_recently(None, NOW));
+        let kept = UsageReset {
+            read_at: Some(NOW - RECENT_READING),
+            ..reset
+        };
+        assert!(!kept.read_recently(Some(NOW), NOW));
+    }
+
+    #[test]
+    fn an_answer_to_a_used_reset_changes_only_what_was_read_before_it() {
+        const SENT: u64 = 1000;
+        let settle = |count, status, checked_at| {
+            let mut snapshot = UsageSnapshot::state(super::super::UsageStatus::Limited, "", 0);
+            snapshot.resets = vec![grant("other", 1), grant("used", count)];
+            let changed = snapshot.settle_reset("used", status, checked_at, SENT);
+            assert_eq!(snapshot.resets[0], grant("other", 1));
+            (changed, snapshot.resets.remove(1), snapshot.resets_unread)
+        };
+        let read = Some(SENT - 1);
+        let (changed, last, unread) = settle(1, ConsumeStatus::Reset, read);
+        assert!(changed && !last.is_available(0) && unread.is_none());
+        assert_eq!(last.read_at, Some(SENT + 1));
+        assert!(inventory_lines(&[last], false, 0).is_empty());
+
+        let (_, more, _) = settle(2, ConsumeStatus::Reset, read);
+        assert_eq!((more.available_count, more.usable), (1, true));
+        let (_, none, _) = settle(2, ConsumeStatus::NoCredit, None);
+        assert_eq!(none.available_count, 0);
+        let (_, unused, unread) = settle(1, ConsumeStatus::NotLimited, read);
+        assert_eq!((unused.available_count, unused.usable), (1, false));
+        assert_eq!(unread, None);
+        let (_, uncertain, unread) = settle(1, ConsumeStatus::Unconfirmed, read);
+        assert_eq!((uncertain.available_count, uncertain.usable), (1, false));
+        assert!(unread.is_some());
+
+        // Read after it was sent, or perhaps never sent.
+        for (status, checked_at) in [
+            (ConsumeStatus::Reset, Some(SENT + 1)),
+            (ConsumeStatus::Unavailable, read),
+        ] {
+            assert_eq!(
+                settle(1, status, checked_at),
+                (false, grant("used", 1), None)
+            );
+        }
+        // A lost answer heard on asking again counts once, however often.
+        let mut snapshot = UsageSnapshot::state(super::super::UsageStatus::Limited, "", 0);
+        snapshot.resets = vec![grant("used", 2)];
+        assert!(!snapshot.settle_reset("gone", ConsumeStatus::Reset, read, SENT));
+        for (status, changed, left) in [
+            (ConsumeStatus::Unconfirmed, true, 2),
+            (ConsumeStatus::Reset, true, 1),
+            (ConsumeStatus::Reset, false, 1),
+        ] {
+            assert_eq!(snapshot.settle_reset("used", status, read, SENT), changed);
+            assert_eq!(snapshot.resets[0].available_count, left);
+        }
+    }
+
+    #[test]
+    fn a_reset_refused_elsewhere_is_not_offered_on_the_same_reading() {
+        const READ: Option<u64> = Some(1000);
+        let mut offered = UsageSnapshot::state(super::super::UsageStatus::Limited, "", 0);
+        offered.resets = vec![grant("weekly", 1)];
+        for (status, unread) in [
+            (ConsumeStatus::NotLimited, false),
+            (ConsumeStatus::Unconfirmed, true),
+        ] {
+            let mut asked = offered.clone();
+            assert!(asked.settle_reset("weekly", status, READ, 2000));
+            // The window that asked doesn't take the older offer back.
+            assert!(!asked.clone().retain_later_resets(READ, &offered, 3000));
+
+            let mut other = offered.clone();
+            assert!(other.retain_later_resets(READ, &asked, 3000));
+            assert!(!other.resets[0].usable);
+            assert_eq!(other.unread_resets().is_some(), unread);
+            assert!(!other.retain_later_resets(READ, &asked, 3000));
+
+            let mut checked_since = offered.clone();
+            assert!(!checked_since.retain_later_resets(Some(2500), &asked, 3000));
+            assert!(checked_since.resets[0].usable);
+        }
+    }
+
+    #[test]
+    fn a_window_no_better_than_before_its_reset_is_not_refilled() {
+        let window = |key: &str, used| UsageWindow {
+            key: key.into(),
+            kind: WindowKind::Weekly,
+            label: key.into(),
+            used,
+            resets_at: None,
+            span_secs: None,
+            binding: false,
+        };
+        let cleared = [window("weekly_all", 0.97), window("unused", 0.0)];
+        let behind = |after: &[UsageWindow]| {
+            unrefilled(&cleared, after)
+                .into_iter()
+                .map(|window| window.key.clone())
+                .collect::<Vec<_>>()
+        };
+        for used in [0.97, 0.99] {
+            assert_eq!(behind(&[window("weekly_all", used)]), ["weekly_all"]);
+        }
+        assert!(behind(&[window("weekly_all", 0.0)]).is_empty());
+        // One it doesn't clear, and one that had nothing to refill.
+        assert!(behind(&[window("session", 1.0), window("unused", 0.0)]).is_empty());
     }
 }

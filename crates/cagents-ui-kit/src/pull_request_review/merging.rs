@@ -30,12 +30,19 @@ impl State {
         shown.merged_at.clone_from(&merged.merged_at);
         shown.updated_at.clone_from(&merged.updated_at);
         self.cache_dirty = true;
-        if self.load != LoadState::Ready {
-            return ActionTask::none();
+        match self.load {
+            LoadState::Ready => {
+                // In place of a read already under way, which began before the merge.
+                self.refreshing = true;
+                self.start_load()
+            }
+            LoadState::Loading if !self.cache_loading => {
+                // Supersede the pre-merge initial load so its reply cannot
+                // revert the pull request back to OPEN.
+                self.start_load()
+            }
+            LoadState::Loading | LoadState::Idle | LoadState::Failed(_) => ActionTask::none(),
         }
-        // In place of a read already under way, which began before the merge.
-        self.refreshing = true;
-        self.start_load()
     }
 
     /// Where the open pull request stood when it was last read, if GitHub
@@ -47,11 +54,29 @@ impl State {
     /// Whether there is a merge to offer: of an open pull request, by a shell
     /// that merges.
     fn offers_merging(&self) -> bool {
-        self.merges
+        self.merges && self.is_unsettled()
+    }
+
+    pub(super) fn is_unsettled(&self) -> bool {
+        self.target
+            .as_ref()
+            .is_some_and(|target| target.pull_request.state.0 == "OPEN")
+    }
+
+    /// Whether merging is what the page offers first, rather than reviewing:
+    /// it is the reader's own, which they can't approve, nothing stands
+    /// against it, and no comments wait to be submitted.
+    pub(super) fn merging_leads(&self) -> bool {
+        self.offers_merging()
             && self
-                .target
+                .context
                 .as_ref()
-                .is_some_and(|target| target.pull_request.state.0 == "OPEN")
+                .is_some_and(|context| context.viewer_is_author)
+            && self.has_discussion_authority()
+            && self.pending_count() == 0
+            && self
+                .standing()
+                .is_some_and(|standing| standing.held.is_none() && standing.against.is_empty())
     }
 
     /// Whether GitHub, once read, left open whether it can be merged. That is
@@ -98,7 +123,11 @@ impl State {
         }
         let target = self.target.as_ref()?;
         let asked = self.asked_to_merge()?;
-        let control = button::secondary("Merge");
+        let control = if self.merging_leads() {
+            button::primary("Merge")
+        } else {
+            button::secondary("Merge")
+        };
         let blocked = if self.has_discussion_authority() {
             self.held()
         } else {
@@ -120,6 +149,9 @@ impl State {
         }
         let line =
             |text: String| design::caption(text).wrapping(iced::widget::text::Wrapping::Word);
+        let without_checks = self
+            .standing()
+            .is_some_and(|standing| standing.held.is_none() && standing.without_checks);
         self.standing()
             .map(|standing| said(&standing.against))
             .unwrap_or_default()
@@ -133,6 +165,7 @@ impl State {
             .chain(self.unsaid().then(|| {
                 line("GitHub hasn't said whether this can be merged. Merge asks it.".into()).into()
             }))
+            .chain(without_checks.then(|| line("No checks".into()).into()))
             .collect()
     }
 }
@@ -162,6 +195,8 @@ mod tests {
         let mut loaded = test_support::loaded(Vec::new(), Vec::new());
         loaded.merging = standing;
         test_support::finish_load(&mut state, loaded);
+        // Merging leads only on the reader's own.
+        state.context.as_mut().unwrap().viewer_is_author = true;
         state
     }
 
@@ -180,6 +215,7 @@ mod tests {
         assert!(state.offers_merging());
         assert_eq!(state.held(), None);
         assert_eq!(state.merge_notes().len(), 1);
+        assert!(!state.merging_leads(), "reviewing comes first");
     }
 
     #[test]
@@ -194,8 +230,12 @@ mod tests {
         let unsaid = reviewing(None);
         assert!(unsaid.offers_merging() && unsaid.held().is_none());
         assert_eq!(unsaid.merge_notes().len(), 1);
-        let ready = reviewing(Some(standing(Vec::new(), None)));
+        assert!(!held.merging_leads() && !settling.merging_leads() && !unsaid.merging_leads());
+        let mut ready = reviewing(Some(standing(Vec::new(), None)));
+        assert!(ready.merging_leads());
         assert!(ready.merge_notes().is_empty());
+        ready.context.as_mut().unwrap().viewer_is_author = false;
+        assert!(!ready.merging_leads(), "another's is there to be reviewed");
     }
 
     #[test]
@@ -223,5 +263,75 @@ mod tests {
         state.merges = false;
         state.target = Some(test_support::target(1));
         assert!(!state.offers_merging());
+    }
+
+    #[test]
+    fn merging_while_loading_supersedes_pre_merge_load_without_reverting_to_open() {
+        let mut state = test_support::state().0.with_merging();
+        let target = test_support::target(7);
+        let key = PullRequestKey::new(target.repository.clone(), 7).unwrap();
+        drop(state.update(Action::Open(target)));
+        assert_eq!(state.load, LoadState::Loading);
+        assert!(state.offers_merging());
+
+        let stale_load = state.load_generation;
+        let mut merged = test_support::pull_request(7);
+        merged.state.0 = "MERGED".into();
+        merged.updated_at = "2026-01-01T00:05:00Z".into();
+        drop(state.merged(&key, &merged));
+        assert_eq!(state.target().unwrap().pull_request.state.0, "MERGED");
+        assert!(!state.offers_merging());
+        assert_eq!(state.load, LoadState::Loading);
+        assert!(!state.refreshing);
+        assert_eq!(
+            state.load_generation,
+            stale_load + 1,
+            "the pre-merge initial load is superseded"
+        );
+
+        let mut pre_merge = test_support::loaded(Vec::new(), Vec::new());
+        pre_merge.pull_request = test_support::pull_request(7);
+        pre_merge.pull_request.state.0 = "OPEN".into();
+        drop(state.update(Action::Loaded {
+            generation: state.generation,
+            load: stale_load,
+            result: Ok(Arc::new(pre_merge)),
+        }));
+        assert_eq!(
+            state.target().unwrap().pull_request.state.0,
+            "MERGED",
+            "stale pre-merge load must not revert MERGED to OPEN"
+        );
+        assert!(!state.offers_merging());
+        assert_eq!(state.load, LoadState::Loading);
+
+        let mut post_merge = test_support::loaded(Vec::new(), Vec::new());
+        post_merge.pull_request = merged;
+        test_support::finish_load(&mut state, post_merge);
+        assert_eq!(state.load, LoadState::Ready);
+        assert_eq!(state.target().unwrap().pull_request.state.0, "MERGED");
+        assert!(!state.offers_merging());
+    }
+
+    #[test]
+    fn without_checks_is_noted_without_holding_back_merging() {
+        let mut unchecked = standing(Vec::new(), None);
+        unchecked.without_checks = true;
+        let state = reviewing(Some(unchecked));
+        assert!(state.offers_merging());
+        assert!(state.merging_leads());
+        assert_eq!(state.held(), None);
+        let notes = state.merge_notes();
+        assert_eq!(notes.len(), 1);
+        let texts: Vec<String> = notes
+            .into_iter()
+            .flat_map(super::super::tests::element_texts)
+            .collect();
+        assert_eq!(texts, ["No checks"]);
+
+        let mut held_unchecked = standing(Vec::new(), Some(Held::Conflicts));
+        held_unchecked.without_checks = true;
+        let held_state = reviewing(Some(held_unchecked));
+        assert_eq!(held_state.merge_notes().len(), 1);
     }
 }

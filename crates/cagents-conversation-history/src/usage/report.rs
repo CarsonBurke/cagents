@@ -103,7 +103,7 @@ pub fn report(
     let mut unpriced = HashSet::new();
     for row in rows.iter().filter(|row| chosen(row.row.account)) {
         total.add(row);
-        if !row.priced {
+        if !row.priced && !row.row.tokens.is_empty() {
             unpriced.insert(row.model);
         }
         let located = locator.locate(row.directory);
@@ -393,6 +393,10 @@ fn weigh(recorded: &Recorded) -> Vec<Weighed<'_>> {
                 0.0
             };
         }
+        if !row.priced && row.reported > 0.0 {
+            row.weight = row.reported;
+            row.priced = true;
+        }
     }
     rows
 }
@@ -416,12 +420,10 @@ impl Sum {
             },
         );
         self.reported += row.reported;
-        if !row.row.reported {
-            if row.priced {
-                self.estimated += row.weight;
-            } else {
-                self.unpriced = self.unpriced.saturating_add(used.total());
-            }
+        if !row.priced {
+            self.unpriced = self.unpriced.saturating_add(used.total());
+        } else if !row.row.reported {
+            self.estimated += row.weight;
         }
     }
 

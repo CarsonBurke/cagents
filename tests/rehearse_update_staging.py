@@ -28,7 +28,7 @@ spec.loader.exec_module(scenario)
 def printed_by_stage_only(version):
     """What this checkout's install.sh prints once `--stage-only` has staged VERSION."""
     source=(SCRIPTS.parent/'install.sh').read_text()
-    words=re.search(r'^elif \[ "\$STAGE_ONLY" -eq 1 \]; then\n    printf \'(Staged [^\']*)\\n\' "\$VERSION"$',source,re.M).group(1)
+    words=re.search(r'^elif \[ "\$STAGE_ONLY" -eq 1 \]; then\n    printf \'(Staged [^\']*)\\n\' "\$VERSION"(?: "\$VERSION")*$',source,re.M).group(1)
     return words.replace('%s',version)+'\n'
 
 
@@ -114,7 +114,7 @@ class CandidateStaging(unittest.TestCase):
 
     def test_wrong_printed_command_or_binary_archive_binding_is_rejected(self):
         original=self.log.read_text()
-        self.log.write_text(original.replace('daemon upgrade','daemon stop'))
+        self.log.write_text(original.replace('Run cagents update new','Run cagents update old'))
         with self.assertRaisesRegex(RuntimeError,'exact installed upgrade command'):
             self.stage(True)
         self.log.write_text(original)

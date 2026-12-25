@@ -1481,6 +1481,11 @@ pub struct KeyPress {
     pub text: Option<SmolStr>,
     /// The current [`Status`] of the [`TextEditor`].
     pub status: Status,
+    /// Whether the press repeats a key that is still held down.
+    pub repeat: bool,
+    /// Whether an input method has text under way that it hasn't given to the
+    /// [`TextEditor`] yet.
+    pub composing: bool,
 }
 
 impl<Message> Binding<Message> {
@@ -1493,6 +1498,7 @@ impl<Message> Binding<Message> {
             modifiers,
             text,
             status,
+            ..
         } = event;
 
         if !matches!(status, Status::Focused { .. }) {
@@ -1698,6 +1704,7 @@ impl<Message> Update<Message> {
                 physical_key,
                 modifiers,
                 text,
+                repeat,
                 ..
             }) => {
                 let status = if state.focus.is_some() {
@@ -1715,6 +1722,11 @@ impl<Message> Update<Message> {
                     modifiers: *modifiers,
                     text: text.clone(),
                     status,
+                    repeat: *repeat,
+                    composing: state
+                        .preedit
+                        .as_ref()
+                        .is_some_and(|preedit| !preedit.content.is_empty()),
                 };
 
                 if let Some(key_binding) = key_binding {
