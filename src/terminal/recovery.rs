@@ -1462,14 +1462,10 @@ mod tests {
         let mut deterministic_hosted = picker_hosted.clone();
         deterministic_hosted.id = recovery_terminal_id(fresh_saved.id, &proof_2);
         deterministic_hosted.predecessor = None;
-        let det_match = adoptable_lineage(
-            &fresh_saved,
-            &proof_1,
-            &proof_2,
-            &[descriptor_of(deterministic_hosted.clone())],
-        )
-        .unwrap()
-        .expect("deterministic ID without predecessor should adopt");
+        let det_terminals = [descriptor_of(deterministic_hosted.clone())];
+        let det_match = adoptable_lineage(&fresh_saved, &proof_1, &proof_2, &det_terminals)
+            .unwrap()
+            .expect("deterministic ID without predecessor should adopt");
         assert_eq!(det_match.session.id, deterministic_hosted.id);
 
         deterministic_hosted.predecessor = Some(TerminalId::new());
