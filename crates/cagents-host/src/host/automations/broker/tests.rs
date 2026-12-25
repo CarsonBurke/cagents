@@ -631,7 +631,13 @@ fn a_deleted_folder_starts_nothing_and_is_told_the_same_by_hand_and_on_time() {
     let run_now = || {
         let request = Uuid::new_v4();
         let refusal = handle
-            .run_now(automation.id, automation.execution_revision, request, true)
+            .run_now(
+                automation.id,
+                automation.execution_revision,
+                request,
+                true,
+                None,
+            )
             .unwrap_err()
             .to_string();
         let registry = registry();
@@ -996,6 +1002,7 @@ fn a_first_command_that_never_started_fails_without_blocking_its_automation() {
                 Uuid::new_v4(),
                 None,
                 true,
+                None,
                 &AccountRoute::Saved,
                 200,
             )

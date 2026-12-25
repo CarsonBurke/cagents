@@ -1195,9 +1195,20 @@ fn read_definition(path: &Path, complete: impl FnOnce(&mut Value)) -> Result<Def
         let mut known = serde_json::to_value(&definition).map_err(invalid)?;
         // Left out where they say nothing, and `channel` is `placement` by its
         // earlier name.
-        for field in ["reuse_minutes", "account_chosen", "visibility", "builtin"] {
+        for field in [
+            "reuse_minutes",
+            "account_chosen",
+            "visibility",
+            "builtin",
+            "command",
+        ] {
             if known.get(field).is_none() {
                 known[field] = Value::Null;
+            }
+        }
+        if let Some(command) = known.get_mut("command").and_then(Value::as_object_mut) {
+            for field in ["revision", "input", "question"] {
+                command.entry(field).or_insert(Value::Null);
             }
         }
         known["agent"]["target"]["channel"] = Value::Null;
@@ -2297,7 +2308,7 @@ mod tests {
             question: None,
         });
         automation.definition.prompt = "Look into it\nthen\u{200b} report".into();
-        let human = automation_human(&automation, true, false);
+        let human = automation_human(&automation, true, false, 120_000);
         assert!(
             human.contains("--revision 5 --command-revision 3 --confirm`"),
             "what turns it on names the command it would run"

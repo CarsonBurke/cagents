@@ -1132,6 +1132,10 @@ fn wait_for_run_continues_past_transient_mail_timeout_until_deadline() {
         fn read_wait_mail(&mut self, deadline: Instant) -> Result<Vec<Message>, AppError> {
             (self.mail)(deadline)
         }
+
+        fn automations_running(&mut self, _command: Uuid) -> Option<Vec<String>> {
+            None
+        }
     }
 
     let command = Uuid::from_u128(1);
@@ -1349,6 +1353,10 @@ fn wait_for_run_surfaces_connection_loss_from_mail_poll_at_deadline() {
 
         fn read_wait_mail(&mut self, deadline: Instant) -> Result<Vec<Message>, AppError> {
             (self.mail)(deadline)
+        }
+
+        fn automations_running(&mut self, _command: Uuid) -> Option<Vec<String>> {
+            None
         }
     }
 

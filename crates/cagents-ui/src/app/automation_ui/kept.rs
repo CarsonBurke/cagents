@@ -57,10 +57,12 @@ impl Cagents {
             self.refresh_command_choices();
             let effect = self.commands.pane.update(step);
             self.commands.pane.return_to(left);
-            match effect {
+            let users = self.read_command_users();
+            let effect = match effect {
                 Some(crate::command_ui::Effect::Focus(_)) => Task::none(),
                 effect => self.command_pane_effect(effect),
-            }
+            };
+            Task::batch([users, effect])
         });
         match (automations, command) {
             (None, None) => None,
