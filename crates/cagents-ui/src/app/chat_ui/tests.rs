@@ -1946,6 +1946,75 @@ fn an_untouched_muse_draft_returns_using_its_recorded_recipe() {
     assert!(local_return(&app).1.launch.arguments.is_empty());
 }
 
+/// The mode a new chat shows is only a preview until Codex reports one.
+#[test]
+fn an_untouched_codex_draft_returns_using_its_recorded_recipe() {
+    let (mut app, card, target) = draft_app_for(Provider::Codex);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    Arc::make_mut(&mut runtime.snapshot).permission_mode = Some("workspaceWrite".into());
+    let recorded = local_return_launch(&runtime.session, None).unwrap();
+
+    drop(app.update(Message::ChatUi(Action::Switch(card))));
+    assert_eq!(local_return(&app).1.launch, recorded);
+}
+
+/// A terminal opened before Codex took a chat's new mode would start in the
+/// one before it.
+#[test]
+fn a_codex_chat_waits_for_its_permission_change_before_its_terminal() {
+    let (mut app, card, target, handle) = history_app();
+    publish_live_history(&mut app, target, &handle);
+    assert_eq!(chat_runtime(&app, card).handoff_blocker(), None);
+    drop(app.chat_send(
+        target,
+        Command::SetPermissionMode {
+            mode: "readOnly".into(),
+        },
+        false,
+    ));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.handoff_blocker(), Some(PERMISSION_BLOCKER));
+    assert_eq!(runtime.local_return_blocker(), runtime.transition_blocker());
+
+    // Accepted, but not in effect until Codex reports it.
+    settle(&mut app, card, Ok(()));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.transition_blocker(), None);
+    assert_eq!(runtime.handoff_blocker(), Some(PERMISSION_BLOCKER));
+    assert_eq!(runtime.local_return_blocker(), Some(PERMISSION_BLOCKER));
+    drop(app.update(Message::ChatUi(Action::Switch(card))));
+    assert!(!matches!(
+        app.chat_ui.phases.get(&card),
+        Some(Phase::Returning { .. })
+    ));
+
+    // A change Codex never reports doesn't hold the return for good.
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .commands
+        .age(commands::CHOICE_PATIENCE);
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.handoff_blocker(), None);
+    assert_eq!(runtime.local_return_blocker(), None);
+
+    drop(app.chat_send(
+        target,
+        Command::SetPermissionMode {
+            mode: "workspaceWrite".into(),
+        },
+        false,
+    ));
+    settle(&mut app, card, Ok(()));
+    assert_eq!(
+        chat_runtime(&app, card).handoff_blocker(),
+        Some(PERMISSION_BLOCKER)
+    );
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.permission_mode = Some("workspaceWrite".into());
+    });
+    assert_eq!(chat_runtime(&app, card).handoff_blocker(), None);
+}
+
 #[test]
 fn a_muse_drafts_chosen_mode_is_saved_and_used_for_the_terminal() {
     for (mode, approval) in [("auto", "on-request"), ("manual", "untrusted")] {
@@ -26678,7 +26747,22 @@ fn draft_permission_choice_sets_the_first_turns_launch_policy() {
         draft_permission_mode(&recipe, Provider::Codex).as_deref(),
         Some("yolo")
     );
-    assert!(recipe.arguments.contains(&"--yolo".into()));
+    assert_eq!(
+        &recipe.arguments[2..],
+        ["--dangerously-bypass-approvals-and-sandbox"]
+    );
+    // An update checkpoints the chat, and its terminal resumes it, only from
+    // a launch that names its exact resume.
+    assert!(
+        chat::Launch {
+            provider: Provider::Codex,
+            recipe: recipe.clone(),
+            session_id: Some("d1714898-6c54-4727-8113-0d5b9db7aeb9".into()),
+            draft_model: None,
+        }
+        .terminal_recipe()
+        .is_some()
+    );
     set_draft_permission_mode(&mut recipe, Provider::Codex, "workspaceWrite");
     assert_eq!(
         draft_permission_mode(&recipe, Provider::Codex).as_deref(),
