@@ -399,7 +399,7 @@ mod tests {
     /// Connect `adapter` up to its request for the thread, and give that. The
     /// config it reads beside it selects no permission profile.
     fn connect(adapter: &mut Codex) -> Value {
-        connect_with(adapter, json!({"result":{"config":{}}}))
+        connect_with(adapter, json!({"result":{"config":{},"layers":[]}}))
     }
 
     /// As [`connect`], with the config read answered by `config`.
