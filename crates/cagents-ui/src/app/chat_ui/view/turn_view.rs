@@ -1843,6 +1843,12 @@ impl Runtime {
                     QueueTiming::Held
                 } else if self.update_holds {
                     QueueTiming::AfterUpdate
+                } else if let Some(kind) = self.followups_wait_for_access(&self.snapshot) {
+                    if kind == chat::failure::FailureKind::NoAllowance {
+                        QueueTiming::WithUsage
+                    } else {
+                        QueueTiming::WithSignIn
+                    }
                 } else if self.goes_on_after_limit() {
                     QueueTiming::WithUsage
                 } else if self.provider_stopped() && !self.silently_parked() {
@@ -2062,6 +2068,7 @@ impl Runtime {
                 Some(
                     QueueTiming::AfterUpdate
                     | QueueTiming::WithUsage
+                    | QueueTiming::WithSignIn
                     | QueueTiming::OnceRunning
                     | QueueTiming::OnceConnected
                     | QueueTiming::Held

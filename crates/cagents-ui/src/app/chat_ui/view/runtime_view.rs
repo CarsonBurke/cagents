@@ -1084,7 +1084,10 @@ impl Runtime {
     /// as follow-ups for a provider without a queue, cannot go early, unless
     /// no turn runs and they wait for the reader, or for usage.
     pub(in crate::app::chat_ui) fn send_now_count(&self) -> usize {
-        let held = if self.followups_wait_for_reader() || self.send_now_skips_usage() {
+        let held = if self.followups_wait_for_reader()
+            || (!self.update_holds && self.followups_wait_for_access(&self.snapshot).is_some())
+            || self.send_now_skips_usage()
+        {
             self.followups
                 .iter()
                 .filter(|followup| !self.followup_sending(followup.id))
@@ -1145,7 +1148,9 @@ impl Runtime {
     /// Whether what is queued waits for the reader, as a stop or a refusal
     /// leaves it: no turn is running to send it when it ends.
     pub(in crate::app::chat_ui) fn queue_held(&self) -> bool {
-        (self.snapshot.capabilities.queue_holds || self.followups_wait_for_reader())
+        (self.snapshot.capabilities.queue_holds
+            || self.followups_wait_for_reader()
+            || (!self.update_holds && self.followups_wait_for_access(&self.snapshot).is_some()))
             && !self.snapshot.busy
             && !self.send_now_skips_usage()
             && self.send_now_count() > 0
@@ -1159,6 +1164,7 @@ impl Runtime {
         self.send_now_offered()
             && (self.snapshot.send_now_askable()
                 || self.followups_wait_for_reader()
+                || (!self.update_holds && self.followups_wait_for_access(&self.snapshot).is_some())
                 || self.send_now_skips_usage())
     }
 
@@ -1233,6 +1239,11 @@ impl Runtime {
         } else {
             None
         };
+        let access_wait = if self.followups_wait_for_reader() {
+            None
+        } else {
+            self.followups_wait_for_access(&self.snapshot)
+        };
         match self.snapshot.send_now {
             _ if self.holds_until_connected() => {
                 ("Queued", Some(format!("goes once {provider} connects")))
@@ -1256,6 +1267,12 @@ impl Runtime {
                 queued("not taken yet, try again")
             }
             _ if self.update_holds && !self.followups.is_empty() => queued("held for the update"),
+            _ if access_wait == Some(chat::failure::FailureKind::Authentication) => {
+                queued("waiting for sign-in")
+            }
+            _ if access_wait == Some(chat::failure::FailureKind::NoAllowance) => {
+                queued("waiting for usage")
+            }
             _ if self.queue_held() => queued("waiting for you"),
             // Restored after an update, they may have gone already.
             _ if self.checks_restored_prompts() => queued("checking what was sent"),
