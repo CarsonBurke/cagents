@@ -1833,7 +1833,7 @@ pub(super) fn folded_contents(channels: usize, others: usize, noun: &str) -> Str
 #[derive(Default)]
 pub(super) struct ProjectIdentityDetails<'a> {
     contents: Option<&'a str>,
-    /// What the list draws under this row besides the project's channels.
+    /// What the list draws under this row.
     listed: navigation::Listed,
     scheduled: Option<&'a str>,
     /// What the header's trailing indicator shows, which its name says in

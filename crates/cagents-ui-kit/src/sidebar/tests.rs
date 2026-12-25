@@ -16089,6 +16089,16 @@ fn an_unreadable_projects_header_retries_where_there_is_nothing_to_fold() {
             assert_eq!(presses(&waiting, checkouts, attention), Some(fold.clone()));
         }
     }
+    // It lists no checkouts, and only the channels that need the person.
+    assert_eq!(presses(&listed, Expanded, attention), Some(retry.clone()));
+    let mut quiet = entry.clone();
+    quiet.channels = display_project().channels;
+    quiet.channels.truncate(1);
+    assert!(!quiet.channels[0].needs_attention());
+    assert_eq!(presses(&quiet, Expanded, all), Some(fold.clone()));
+    assert_eq!(presses(&quiet, Expanded, attention), Some(retry.clone()));
+    quiet.channels[0].attention.waiting = 1;
+    assert_eq!(presses(&quiet, Expanded, attention), Some(fold.clone()));
 
     entry.reloading = true;
     assert_eq!(

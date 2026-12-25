@@ -3831,24 +3831,33 @@ impl NavigationListState {
         self.worktree_display(project).shows_checkouts()
     }
 
-    /// What the list draws under `project`'s heading besides its channels,
-    /// and so whether pressing the heading has anything to fold. A
-    /// repository's open pane has a row there, its own or its checkout's,
-    /// unless its checkouts were never read. A folder's has one only where
-    /// the Attention list names it; that list keeps panes at work apart from
-    /// the heading, under Working.
+    /// What the list draws under `project`'s heading, and so whether pressing
+    /// the heading has anything to fold.
     fn listed_under(&self, project: &SidebarProject) -> navigation::Listed {
-        let checkouts = self.shows_checkouts(project.id);
-        navigation::Listed {
-            checkouts,
-            panes: match self.filter {
-                SidebarFilter::Attention => project.panes.iter().any(|card| self.lists_card(card)),
-                SidebarFilter::All => {
-                    self.lists_panes(project)
+        match self.filter {
+            // A repository's open pane has a row there, its own or its
+            // checkout's, unless its checkouts were never read. A folder's
+            // has none.
+            SidebarFilter::All => {
+                let checkouts = self.shows_checkouts(project.id);
+                navigation::Listed {
+                    channels: true,
+                    checkouts,
+                    panes: self.lists_panes(project)
                         || (project.kind == ProjectKind::Git
                             && checkouts
-                            && !project.worktrees.is_empty())
+                            && !project.worktrees.is_empty()),
                 }
+            }
+            // It names the channels and panes that need the person, and keeps
+            // those at work apart from the heading, under Working.
+            SidebarFilter::Attention => navigation::Listed {
+                channels: project
+                    .channels
+                    .iter()
+                    .any(|channel| self.lists_channel(channel)),
+                checkouts: false,
+                panes: project.panes.iter().any(|card| self.lists_card(card)),
             },
         }
     }

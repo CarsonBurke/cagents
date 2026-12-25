@@ -65,10 +65,12 @@ struct Heading {
     listed: Listed,
 }
 
-/// What the list draws under a project's heading besides its channels, which
-/// it always lists.
+/// Which of the project's rows the list draws under its heading, where the
+/// project has them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Listed {
+    /// Its channels have rows.
+    pub channels: bool,
     /// Its checkouts have rows.
     pub checkouts: bool,
     /// An open pane has a row: its own, or its checkout's.
@@ -94,19 +96,22 @@ impl ProjectPrimary {
             // What it last listed folds as any project's does.
             None => {}
         }
-        // Its panes keep a project that could not be read listed, but don't
-        // always have rows of their own. With no row to fold, its header
-        // reads it again.
-        let has_rows = !project.channels.is_empty()
-            || (listed.checkouts && !project.worktrees.is_empty())
-            || (listed.panes && !project.panes.is_empty());
-        if project.read_failure().is_some() && !has_rows {
+        let channels = listed.channels && !project.channels.is_empty();
+        let panes = listed.panes && !project.panes.is_empty();
+        // Its channels and panes keep a project that could not be read
+        // listed, but don't always have rows of their own. With no row to
+        // fold, its header reads it again.
+        if project.read_failure().is_some()
+            && !channels
+            && !panes
+            && (!listed.checkouts || project.worktrees.is_empty())
+        {
             return (!project.reloading).then_some(Self::Retry);
         }
         // The heading stands for the project's own checkout, so with no other
         // row under it there is nothing to fold.
-        let empty = project.channels.is_empty()
-            && (!listed.panes || project.panes.is_empty())
+        let empty = !channels
+            && !panes
             && project.operations.is_empty()
             && (!listed.checkouts
                 || project
