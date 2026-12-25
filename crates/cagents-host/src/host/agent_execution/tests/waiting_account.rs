@@ -120,7 +120,7 @@ impl Waiting {
         agents_may_run(&self.host, 2);
         let store = registry(&self.host).unwrap();
         let mut store = store.lock().unwrap();
-        assert!(store.take_agent_slot(self.accepted.run.id).unwrap());
+        assert!(store.take_agent_slot(self.accepted.run.id, now()).unwrap());
         store.agent_run(self.accepted.run.id).unwrap()
     }
 
