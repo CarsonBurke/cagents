@@ -358,7 +358,7 @@ async fn a_device_pane_reads_and_saves_on_the_device() {
 /// idle delay.
 #[tokio::test]
 async fn an_open_that_waits_on_a_device_save_saves_later_typing_at_once() {
-    use iced::futures::{FutureExt as _, StreamExt as _};
+    use iced::futures::StreamExt as _;
     let device = FixtureDevice::with(&[("notes.md", "plan\n"), ("other.md", "other\n")]);
     let (mut runtime, card) = device_pane(&device);
     open(&mut runtime, card, "notes.md").await;
@@ -399,7 +399,7 @@ async fn an_open_that_waits_on_a_device_save_saves_later_typing_at_once() {
     let followup = runtime.update(finished);
     let mut followup = iced::runtime::task::into_stream(followup).unwrap();
     let mut again = None;
-    while let Some(Some(action)) = followup.next().now_or_never() {
+    while let Some(action) = followup.next().await {
         if let iced::runtime::Action::Output(due @ RepositoryAction::AutoSaveDue { .. }) = action {
             again = Some(due);
         }
