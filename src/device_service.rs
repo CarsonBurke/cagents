@@ -2213,48 +2213,6 @@ pub fn request_editor_save(
     })
 }
 
-/// Sends a fenced editor write on the selected connection. A transport
-/// error can follow publication, so the window retains the submission.
-#[cfg(feature = "ui")]
-pub fn request_versioned_editor_save(
-    operation: Operation,
-    revision: Option<crate::fs_safety::FileRevision>,
-) -> Result<editor::Saved, FileSaveFailure> {
-    let Operation::Write {
-        root,
-        path,
-        expected,
-        content,
-    } = operation
-    else {
-        return Err(FileSaveFailure {
-            message: "This request is not a device file save.".into(),
-            outcome_unknown: false,
-        });
-    };
-    let revision = revision.ok_or_else(|| FileSaveFailure {
-        message: "Reload this file from the device before saving.".into(),
-        outcome_unknown: false,
-    })?;
-    let saved = request_editor_write(editor::Request::Write {
-        root,
-        path,
-        expected,
-        revision,
-        content,
-    })?;
-    if saved.revision.is_some() {
-        Ok(saved)
-    } else {
-        Err(FileSaveFailure {
-            message: saved.durability_error.unwrap_or_else(|| {
-                "Could not confirm the revision after saving on the device.".into()
-            }),
-            outcome_unknown: true,
-        })
-    }
-}
-
 /// A publication can be confirmed even if its response cannot name the
 /// resulting revision. Write-back reads it again and keeps any sync warning.
 #[cfg(feature = "ui")]
