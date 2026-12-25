@@ -681,6 +681,31 @@ impl Cagents {
                 if runtime.selected_path().is_some() || runtime.blocks_navigation())
     }
 
+    /// The editors among `current` that the deletion of the worktree at `path`
+    /// keeps, `closed` being the panes it closes, and that nothing but their
+    /// directory there places in a strip: no channel, and no filing.
+    fn unfiled_editors(
+        &self,
+        current: &HashSet<CardId>,
+        closed: &[CardId],
+        path: &Path,
+    ) -> Vec<CardId> {
+        let channels = self.removal_card_channels();
+        self.durable
+            .cards
+            .iter()
+            .filter(|card| {
+                current.contains(&card.id)
+                    && !closed.contains(&card.id)
+                    && !channels.contains_key(&card.id)
+                    && !self.durable.card_scopes.contains_key(&card.id)
+                    && matches!(&card.kind, CardKind::Repository(view)
+                        if view.worktree.starts_with(path))
+            })
+            .map(|card| card.id)
+            .collect()
+    }
+
     fn worktree_protection_paths(&self) -> BTreeSet<PathBuf> {
         let mut paths = BTreeSet::new();
         if let Some(path) = &self.active_workspace
@@ -2338,9 +2363,16 @@ impl Cagents {
                         // so it moves to the repository rather than stay filed
                         // under a row that no longer exists, where no strip would
                         // show it again.
+                        let unfiled = self.unfiled_editors(&current, &ids, &target.path);
                         let durable = Arc::make_mut(&mut self.durable);
                         for id in &ids {
                             durable.card_scopes.remove(id);
+                        }
+                        // An editor opened in the worktree's own strip was shown
+                        // there by its directory alone.
+                        for id in unfiled {
+                            durable.card_scopes.insert(id, target.repository.clone());
+                            self.worktree_owners.insert(id, target.repository.clone());
                         }
                         for owner in &capture.cards {
                             if current.contains(&owner.state.id)
@@ -2349,6 +2381,8 @@ impl Cagents {
                                 && scope.starts_with(&target.path)
                             {
                                 *scope = target.repository.clone();
+                                self.worktree_owners
+                                    .insert(owner.state.id, target.repository.clone());
                             }
                         }
                         let emptied = self.close_emptied_channels(&ids);

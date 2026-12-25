@@ -2361,6 +2361,59 @@ fn a_deletion_settles_its_panes_after_the_project_was_read_again() {
     });
 }
 
+/// An editor opened in the worktree's own strip is shown there by its directory
+/// alone. Kept, it goes to the main checkout's strip, or its unsaved text would
+/// stay under a worktree no list shows. A channel shows its own panes.
+#[test]
+fn a_deletion_files_a_kept_editor_that_only_its_directory_placed() {
+    removal_callback_test(|| {
+        let (mut app, _root, target) = removal_lsp_app();
+        let unsaved = removal_pane(&mut app, &target, true, "");
+        let in_channel = removal_pane(&mut app, &target, false, "main.rs");
+        let went_elsewhere = removal_pane(&mut app, &target, false, "lib.rs");
+        let empty = removal_file_list(&mut app, &target);
+        let elsewhere = target.repository.with_file_name("elsewhere");
+        // As a window that showed the worktree resolved it.
+        app.worktree_owners.insert(unsaved, target.path.clone());
+        let durable = Arc::make_mut(&mut app.durable);
+        for card in [unsaved, in_channel, went_elsewhere, empty] {
+            durable.card_scopes.remove(&card);
+        }
+        durable.channels = vec![crate::model::ProjectChannel {
+            title_source: Default::default(),
+            id: ChannelId::new(),
+            project_id: target.project,
+            title: "Channel".into(),
+            ordinal: 0,
+            shared: false,
+            cards: vec![in_channel],
+            focused: None,
+            checkout: None,
+        }];
+        let capture = app.capture_worktree_removal(&target);
+        assert_eq!(capture.cards.len(), 4);
+        repository_view(&mut app, went_elsewhere).worktree = elsewhere.clone();
+        let repository = target.repository.clone();
+        drop(app.update(Message::ProjectUi(Action::Deleted {
+            target,
+            capture: Box::new(capture),
+            result: Ok(Box::default()),
+        })));
+
+        let card = app.card_state(unsaved).unwrap();
+        assert!(card.existence.is_open());
+        assert_eq!(app.card_worktree(card), Some(&*repository));
+        let runtime = crate::app::tests::repository_runtime(&app, unsaved);
+        assert_eq!(runtime.editor_text().as_deref(), Some("unsaved\n"));
+        for card in [in_channel, went_elsewhere, empty] {
+            assert_eq!(app.durable.card_scopes.get(&card), None);
+        }
+        assert!(app.card_state(in_channel).unwrap().existence.is_open());
+        assert!(app.card_state(went_elsewhere).unwrap().existence.is_open());
+        assert!(!app.card_state(empty).unwrap().existence.is_open());
+    });
+}
+
 /// By the time the answer comes, someone may have created another worktree at
 /// the same path. A pane there shows that one.
 #[test]
