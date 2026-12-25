@@ -9,7 +9,7 @@ import json
 import sqlite3
 import uuid
 
-RUNS_EACH = 4.5  # As in a store of 1,222 agents with 5,484 runs.
+RUNS_EACH = 4.5  # As in a store after a few months of daily use.
 RESULT_BYTES = 1500
 
 
@@ -43,6 +43,17 @@ def add_past(store, agents):
                 runs += 1
         db.execute("COMMIT")
         return agents, runs
+    finally:
+        db.close()
+
+
+def count_past(store):
+    """How many agents and runs of the past there are now."""
+    db = sqlite3.connect(store, timeout=30.0)
+    try:
+        return tuple(db.execute(f"SELECT count(*) FROM {what}").fetchone()[0] for what in (
+            "agents WHERE closed AND record ->> 'name' LIKE 'past-%'",
+            "agent_runs WHERE idempotency_key LIKE 'past-%'"))
     finally:
         db.close()
 

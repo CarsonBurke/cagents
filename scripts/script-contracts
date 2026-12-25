@@ -524,7 +524,8 @@ JOBS = (
         Suite("update proof providers", "tests/prove_update_providers.py",
               sources=(*PROOF_SCRIPTS, *REHEARSAL_FIXTURES, "tests/fixtures/fake-acp-agent.py",
                        "tests/fixtures/fixture-acp.sh", "tests/fixtures/fixture-omp.sh",
-                       "tests/fixtures/omp-child-errors.py")),
+                       "tests/fixtures/omp-child-errors.py"),
+              reads=("src/chat.rs",)),
         Suite("update proof computers", "tests/computers_ssh.py", sources=("tests/fixtures/computers-ssh.py",)),
     )),
 )

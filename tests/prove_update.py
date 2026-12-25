@@ -60,6 +60,103 @@ class Route(unittest.TestCase):
                     proof.parse_versions(values)
 
 
+class Commands(unittest.TestCase):
+    def traffic(self, cli, seconds=0.3):
+        """What is found when `cli` answers during a switch. Returns the kinds of failures and the traffic."""
+        run = object.__new__(proof.Proof)
+        run.held, run.chats, run.accepted_prompts = {"chat-1": "t"}, {}, {}
+        run.typist = {"id": "t", "answered": [], "unanswered": []}
+        failures = []
+        run.next_token = lambda stem: stem
+        run.record_failure = lambda kind, area, detail, kill_index=None: failures.append((kind, detail))
+        with patch.object(proof.Proof, "cli", lambda _, *command, **__: cli(command)), proof.Traffic(run, 1) as traffic:
+            time.sleep(seconds)
+        self.assertFalse(set(run.typist["answered"]) & set(run.typist["unanswered"]))
+        return failures, traffic
+
+    def test_a_command_that_never_ends_or_breaks_is_a_failure(self):
+        def cli(command):
+            if command[0] == "terminal":
+                raise proof.subprocess.TimeoutExpired("cagents", 60.0)
+            if command[1] == "list":
+                raise RuntimeError("the run is over")
+            return 0, {"ok": True, "data": {"run": {"id": "r"}}}, "", ""
+
+        failures, traffic = self.traffic(cli)
+        self.assertEqual({kind for kind, _ in failures}, {"request_failed"})
+        self.assertIn("type", " ".join(detail for _, detail in failures))
+        self.assertIn("did not end within 60 s", " ".join(detail for _, detail in failures))
+        self.assertIn("the run is over", " ".join(detail for _, detail in failures))
+        self.assertGreater(traffic.summary()["send"]["count"], 0)
+
+    def test_a_full_chat_is_counted_and_nothing_tried_is_a_failure(self):
+        failures, traffic = self.traffic(lambda command: (1, None, "", "chat-1 already has 8 prompts waiting")
+                                         if command[1] == "send" else (0, {"ok": True}, "", ""))
+        self.assertEqual(failures, [])
+        self.assertGreater(traffic.summary()["refused_as_full"], 0)
+        with patch.object(proof.Traffic, "repeat", lambda *_: None):
+            failures, _ = self.traffic(None, 0.0)
+        self.assertEqual([kind for kind, _ in failures], ["nothing_asked"] * 3)
+
+    def test_a_command_may_not_wait_much_longer_than_they_take(self):
+        traffic = proof.Traffic(None, 1)
+        traffic.fail = lambda kind, detail: failures.append((kind, detail))
+        for longest, expected in ((0.55, []), (0.65, ["command_waited_too_long"])):
+            failures = []
+            traffic.done = [("look", 0.0, took, 0, "") for took in (0.1, 0.1, 0.15, 0.2, longest)]
+            traffic.check_waits(300)
+            self.assertEqual([kind for kind, _ in failures], expected)
+
+
+class Ending(unittest.TestCase):
+    def test_after_the_end_only_the_first_thread_runs_commands(self):
+        run = object.__new__(proof.Proof)
+        run.commands, run.under_way, run.stopping = threading.Condition(), 0, False
+        begun, may_end, said = threading.Event(), threading.Event(), []
+
+        def cli(*_, **__):
+            if threading.current_thread() is not threading.main_thread():
+                begun.set()
+                may_end.wait(10.0)
+            said.append(threading.current_thread() is threading.main_thread())
+
+        with patch.object(proof.torture.TortureRun, "cli", cli):
+            slow = threading.Thread(target=run.cli)
+            slow.start()
+            begun.wait(10.0)
+            threading.Timer(0.1, may_end.set).start()
+            run.stop()
+            self.assertEqual(said, [False])  # it waited for the one under way
+            refused = []
+
+            def late():
+                try:
+                    run.cli()
+                except RuntimeError as error:
+                    refused.append(str(error))
+
+            thread = threading.Thread(target=late)
+            thread.start()
+            thread.join()
+            slow.join()
+            run.cli()
+        self.assertEqual((said, refused), ([False, True], ["the run is over"]))
+
+    def test_the_version_that_serves_is_known_by_its_program(self):
+        run = object.__new__(proof.Proof)
+        here = Path(proof.os.readlink("/proc/self/exe")).resolve()
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
+            for name in ("a", "b", "c"):
+                Path(folder, name).mkdir()
+                Path(folder, name, "cagentsd").symlink_to(here if name != "a" else "/bin/sh")
+            run.versions = {name: Path(folder, name) for name in ("a", "b", "c")}
+            pid = proof.os.getpid()
+            self.assertEqual([run.version_of(pid, name) for name in ("a", "b", "c")], ["b", "b", "c"])
+            run.versions = {"a": Path(folder, "a")}
+            with self.assertRaises(RuntimeError):
+                run.version_of(pid, "a")
+
+
 class Environment(unittest.TestCase):
     def test_a_service_that_is_asked_to_update_has_its_supervisor(self):
         for way, expected in (("update", {}), ("kill", {"CAGENTS_DAEMON_SUPERVISOR": "off"})):
@@ -90,6 +187,7 @@ class Past(unittest.TestCase):
                            (f"r{number}", f"k{number}", state, json.dumps({"id": f"r{number}", "agent": "a"})))
             db.commit()
             self.assertEqual(proof.add_past(store, 10), (10, 45))
+            self.assertEqual(proof.count_past(store), (10, 45))
             rows = db.execute("SELECT id, session_id, closed, record FROM agents WHERE id != 'a'").fetchall()
             self.assertEqual(len({row[1] for row in rows}), 10)
             for id, session, closed, record in rows:
@@ -332,6 +430,7 @@ class Installed(unittest.TestCase):
         windows = self.windows()
         windows.seen = [(0.0, ["a"]), (1.0, []), (2.0, ["cagents"]), (4.0, ["a"]), (4.1, ["a"])]
         self.assertEqual((windows.longest_without_ms(), windows.longest_without_ms("a")), (2000, 4000))
+        self.assertEqual(windows.longest_without_ms("never there"), 4100)
 
     def test_the_titles_are_the_compositors(self):
         windows = self.windows()

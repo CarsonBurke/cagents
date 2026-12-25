@@ -59,7 +59,7 @@ def load_torture():
 
 sys.path.insert(0, str(SCRIPTS_DIR))
 import prove_update_providers as counting
-from prove_update_past import add_past
+from prove_update_past import add_past, count_past
 
 torture = load_torture()
 REHEARSE = SCRIPTS_DIR / "rehearse-update"
@@ -269,8 +269,8 @@ class Striker(threading.Thread):
         self.struck_at = time.monotonic()
         for name, pid in targets.items():
             status = torture.read_proc_stat(pid)
-            if status:
-                torture.signal_owned_process({"pid": pid, "start_ticks": status[2]}, signal.SIGKILL, self.root)
+            if status and torture.signal_owned_process({"pid": pid, "start_ticks": status[2]}, signal.SIGKILL,
+                                                       self.root):
                 self.killed[name] = pid
 
 
@@ -308,6 +308,11 @@ class Watch:
             if answered >= after and answer and answer.get("serving") and answer.get("pid") != but:
                 return answered, answer
         return None
+
+    def last_from(self, pid):
+        """When this service last answered."""
+        return max((answered for _, answered, answer in self.answers if answer and answer.get("pid") == pid),
+                   default=None)
 
     def longest_wait_ms(self):
         """The longest time without a service that serves, as a client that asks again sees it."""
@@ -349,44 +354,48 @@ class Traffic:
 
     Each goes through the command line, one after another, and none may fail."""
 
+    KINDS = ("type", "send", "look")
+
     def __init__(self, proof, kill_index):
         self.proof, self.kill_index = proof, kill_index
         self.stopped = threading.Event()
         self.done = []  # (what, started at, ended at, exit status, what it said)
-        self.threads = [threading.Thread(target=self.repeat, args=work, daemon=True)
-                        for work in ((self.type, 0.1), (self.send, 0.5), (self.look, 0.05))]
+        self.full = 0  # prompts that a chat with enough to do refused, as it does without an update
+        self.threads = [threading.Thread(target=self.repeat, args=(what, getattr(self, what), pause), daemon=True)
+                        for what, pause in zip(self.KINDS, (0.1, 0.5, 0.05), strict=True)]
 
-    def repeat(self, action, pause):
+    def repeat(self, what, action, pause):
         number = 0
         while not self.stopped.is_set():
             number += 1
             started = time.monotonic()
-            what, (rc, out, _, err) = action(number)
-            self.done.append((what, started, time.monotonic(), rc, err.strip() or json.dumps(out)))
+            try:
+                rc, said = action(number)
+            except Exception as error:  # what nobody hears of would count as gone well
+                rc, said = None, repr(error)
+            self.done.append((what, started, time.monotonic(), rc, said))
             self.stopped.wait(pause)
 
     def type(self, number):
-        line = f"typed-{self.kill_index}-{number}"
-        result = self.proof.cli("terminal", "write", self.proof.typist["id"], line + "\n", check=False)
-        self.proof.typist["answered" if result[0] == 0 else "unanswered"].append(line)
-        return "type", result
+        return self.proof.type_line(f"typed-{self.kill_index}-{number}")
 
     def send(self, number):
         names = sorted(self.proof.held) or sorted(self.proof.chats)
         name = names[number % len(names)]
         token = self.proof.next_token(f"during-{name}")
         prompt = f"Sent during switch {self.kill_index} [torture-prompt: {token} steps=1 sleep=0.1]"
-        result = self.proof.cli("agent", "send", name, "--idempotency-key", f"ik-{token}", prompt, check=False)
-        rc, out, raw, err = result
+        rc, out, said = self.proof.tried("agent", "send", name, "--idempotency-key", f"ik-{token}", prompt)
         if rc == 0 and out and out.get("ok"):
             self.proof.accepted_prompts[token] = {"agent": name, "run_id": out["data"]["run"]["id"],
                                                   "idempotency_key": f"ik-{token}", "prompt": prompt}
-        elif torture.is_earlier_messages_error(out, err) or QUEUE_FULL.search(err):
-            result = (0, out, raw, err)  # as it says
-        return "send", result
+        elif torture.is_earlier_messages_error(out, said) or QUEUE_FULL.search(said):
+            self.full += 1
+            rc = 0  # as it says
+        return rc, said
 
     def look(self, _):
-        return "look", self.proof.cli("agent", "list", check=False)
+        rc, _, said = self.proof.tried("agent", "list")
+        return rc, said
 
     def __enter__(self):
         for thread in self.threads:
@@ -401,12 +410,23 @@ class Traffic:
         for thread in self.threads:
             thread.join(timeout=70.0)
             if thread.is_alive():
-                self.proof.record_failure("request_never_ended", "switch", "a command still runs after 70 s",
-                                          kill_index=self.kill_index)
+                self.fail("request_never_ended", "a command still runs after 70 s")
+        for what in set(self.KINDS) - {what for what, *_ in self.done}:
+            self.fail("nothing_asked", f"no {what} was tried during the switch")
         for (what, said), times in refusals(self.done).items():
-            self.proof.record_failure("request_failed", "switch",
-                                      f"{what} {len(times)} times within {times[-1] - times[0]:.1f} s: {said[:400]}",
-                                      kill_index=self.kill_index)
+            self.fail("request_failed",
+                      f"{what} {len(times)} times within {times[-1] - times[0]:.1f} s: {said[:400]}")
+
+    def fail(self, kind, detail):
+        self.proof.record_failure(kind, "switch", detail, kill_index=self.kill_index)
+
+    def check_waits(self, limit_ms):
+        """No command may take much longer than such a command takes: twice that and `limit_ms`."""
+        for what in self.KINDS:
+            took = sorted((ended - started) * 1000.0 for kind, started, ended, *_ in self.done if kind == what)
+            if took and took[-1] > 2 * took[len(took) // 2] + limit_ms:
+                self.fail("command_waited_too_long",
+                          f"one {what} took {took[-1]:.0f} ms, where half of them took {took[len(took) // 2]:.0f} or less")
 
     def first_success(self, after):
         """When a command that began after `after` was first answered well."""
@@ -418,8 +438,8 @@ class Traffic:
         for what, started, ended, *_ in self.done:
             count, longest = kinds.get(what, (0, 0.0))
             kinds[what] = (count + 1, max(longest, ended - started))
-        return {what: {"count": count, "longest_ms": round(longest * 1000.0)}
-                for what, (count, longest) in sorted(kinds.items())}
+        return {"refused_as_full": self.full, **{what: {"count": count, "longest_ms": round(longest * 1000.0)}
+                                                 for what, (count, longest) in sorted(kinds.items())}}
 
 
 class Windows(threading.Thread):
@@ -457,13 +477,12 @@ class Windows(threading.Thread):
 
     def longest_without_ms(self, title=None):
         """The longest time without a window, or without one that shows what `title` says."""
-        longest, last = 0.0, None
+        longest, last = 0.0, self.seen[0][0] if self.seen else None
         for at, titles in self.seen:
             if title in titles if title else titles:
-                if last is not None:
-                    longest = max(longest, at - last)
+                longest = max(longest, at - last)
                 last = at
-        if last is not None and last != self.seen[-1][0]:
+        if last is not None:
             longest = max(longest, self.seen[-1][0] - last)
         return round(longest * 1000.0)
 
@@ -573,6 +592,8 @@ class Proof(torture.TortureRun):
 
     def __init__(self, options):
         self.versions = parse_versions(options.version)
+        if options.way == "update" and any(path.name != "bin" for path in self.versions.values()):
+            raise ValueError("--way update takes the bin folders of installed versions")
         self.route = repeat_route(parse_route(options.route, self.versions), options.rounds)
         options.kills = len(self.route) - 1
         options.binaries = str(self.versions[self.route[0]])
@@ -582,7 +603,32 @@ class Proof(torture.TortureRun):
         self.modes = {}  # chat -> the permission mode it was changed to
         self.idle = set()  # chats without a turn during the switch
         self.others = OtherChats(self, options.providers, options.other_chats)
+        self.past = None  # how many old agents and runs were put into the store
+        self.commands = threading.Condition()
+        self.under_way = 0  # commands of other threads than the first
+        self.stopping = False
         self.run_on(self.route[0])
+
+    def cli(self, *args, **options):
+        """A command. After `stop` only the first thread's: another's could start the service again."""
+        if threading.current_thread() is threading.main_thread():
+            return super().cli(*args, **options)
+        with self.commands:
+            if self.stopping:
+                raise RuntimeError("the run is over")
+            self.under_way += 1
+        try:
+            return super().cli(*args, **options)
+        finally:
+            with self.commands:
+                self.under_way -= 1
+                self.commands.notify_all()
+
+    def stop(self):
+        """End what other threads do, before the teardown."""
+        with self.commands:
+            self.stopping = True
+            self.commands.wait_for(lambda: not self.under_way, timeout=130.0)
 
     def setup(self):
         super().setup()
@@ -610,6 +656,7 @@ class Proof(torture.TortureRun):
         steps = max(2, self.options.hold // 4)
         longest = self.options.hold / steps
         targets = [name for name in sorted(self.chats) if name not in self.pending_approvals and name not in self.idle]
+        self.to_work = len(targets) + len(self.others.chats)
         self.others.hold(kill_index, steps, longest)
         # Of different lengths, so that some end while no service is there to see it.
         self.held = self.send_all("hold", {
@@ -621,6 +668,23 @@ class Proof(torture.TortureRun):
             if started.issuperset(self.held.values()):
                 return
             time.sleep(0.2)
+        waiting = [name for name, token in self.held.items() if token not in started]
+        self.record_failure("turn_never_started", "chats", f"not within 45 s: {', '.join(waiting)}",
+                            kill_index=kill_index)
+
+    def tried(self, *command):
+        """A command that may fail. Returns its exit status, None if it never ended, its answer and what it said."""
+        try:
+            rc, out, _, err = self.cli(*command, check=False)
+        except subprocess.TimeoutExpired as error:
+            return None, None, f"it did not end within {error.timeout:.0f} s"
+        return rc, out, err.strip() or json.dumps(out)
+
+    def type_line(self, line):
+        """Type a line into the terminal that writes down what it gets."""
+        rc, _, said = self.tried("terminal", "write", self.typist["id"], line + "\n")
+        self.typist["answered" if rc == 0 else "unanswered"].append(line)
+        return rc, said
 
     def send_all(self, kind, work, kill_index):
         """One prompt to each chat, with what its turn is to do. Returns the accepted ones' tokens by chat."""
@@ -671,7 +735,7 @@ class Proof(torture.TortureRun):
         """Each of them is still in it, as its provider sees it. Returns how many are."""
         tokens = self.send_all("still", {name: "steps=1 sleep=0.1" for name in self.modes}, kill_index)
         found = self.started_in(tokens, self.options.hold + 60.0)
-        for name in tokens:
+        for name in self.modes:
             if found.get(name) != self.modes[name]:
                 self.record_failure(
                     "permission_mode_differs", "chats",
@@ -688,13 +752,21 @@ class Proof(torture.TortureRun):
 
     def before_snapshots(self, kill_index):
         self.verify_others()
+        self.get_ready(kill_index)
         self.hold_turns(kill_index)
+
+    def get_ready(self, kill_index):
+        """What takes longer than a turn and comes before the switch."""
 
     def service_ended(self, leg, monotonic):
         """Note when the old service went, and whose turns it left."""
         leg["ended_at"] = time.time() - (time.monotonic() - monotonic)
         tokens = [*self.held.values(), *self.others.held.values()]
         leg["turns_in_hand"] = len(turns_in_hand(self.whole_ledger(), tokens, leg["ended_at"]))
+        leg["chats_to_work"] = self.to_work
+        if not leg["turns_in_hand"]:
+            self.record_failure("nothing_at_work", "harness", "every turn was over when the service changed; a longer "
+                                "--hold helps", kill_index=leg["leg"])
 
     def allow_runs(self):
         """Every chat has a turn at once, which is more than the default limit."""
@@ -719,7 +791,7 @@ class Proof(torture.TortureRun):
         self.others.seed()
         self.change_modes()
         if self.options.past:
-            add_past(self.workspace_db_path, self.options.past)
+            self.past = add_past(self.workspace_db_path, self.options.past)
 
     def start_daemon(self, **options):
         folder = self.runtime_subdir
@@ -739,15 +811,24 @@ class Proof(torture.TortureRun):
         return way(leg, target, pinned_pid, pinned_fd)
 
     def kill_and_start(self, leg, target, pinned_pid, pinned_fd):
-        """The hard stop: the old service is gone without a word, and the new one starts."""
+        """The hard stop: the old service is gone without a word, and the new one starts.
+
+        Nobody asks for anything in between, as every command would fail."""
+        self.type_across(leg, "before")
         started = self.stop_keeper()
         killed = torture.kill_pidfd(pinned_pid, pinned_fd)
         ended = started or killed
         self.run_on(target)
         new_pid = self.start_daemon()
         served = time.monotonic()
+        self.type_across(leg, "after")
         self.service_ended(leg, ended)
         return ended, served, new_pid
+
+    def type_across(self, leg, when):
+        rc, said = self.type_line(f"typed-{leg['leg']}-{when}")
+        if rc != 0:
+            self.record_failure("request_failed", "switch", f"type {when} it: {said[:400]}", kill_index=leg["leg"])
 
     def stop_keeper(self):
         """End the supervisor first, or it starts the old version again."""
@@ -797,6 +878,7 @@ class Proof(torture.TortureRun):
                 pid = self.settled(watch)
             else:
                 usable, pid = self.switched(watch, pressed, pinned_pid)
+        self.pressed(leg)
         leg["traffic"] = traffic.summary()
         limit = USABLE_MS if strike else FIRST_ANSWER_MS
         leg["longest_wait_ms"] = watch.longest_wait_ms()
@@ -804,13 +886,20 @@ class Proof(torture.TortureRun):
             self.record_failure("client_waited_too_long", "startup",
                                 f"{leg['longest_wait_ms']} ms without a serving service, not {limit}",
                                 kill_index=leg["leg"])
+        traffic.check_waits(limit)
         leg["press_to_serving_ms"] = round((usable - pressed) * 1000.0, 1)
-        self.run_on(self.version_of(pid))
+        self.run_on(self.version_of(pid, target))
         leg["ended_on"] = self.version
+        if self.version != target and not strike:
+            self.record_failure("another_version_serves", "startup", f"{self.version} serves, not {target}",
+                                kill_index=leg["leg"])
         checked, pidfd = torture.verify_owned_daemon(self.root, self.runtime_subdir, self.daemon_bin)
         os.close(pidfd)
-        self.service_ended(leg, pressed)
+        self.service_ended(leg, max(pressed, watch.last_from(pinned_pid) or pressed))
         return pressed, usable, checked
+
+    def pressed(self, leg):
+        """The switch is over, and what asked for it should be too."""
 
     def switched(self, watch, pressed, old):
         while time.monotonic() < pressed + self.patience:
@@ -860,9 +949,13 @@ class Proof(torture.TortureRun):
             return pid
         raise RuntimeError("the service didn't settle within 30 s of a strike")
 
-    def version_of(self, pid):
+    def version_of(self, pid, expected):
+        """The version whose program this service runs: `expected`, if that is one of them."""
         program = Path(os.readlink(f"/proc/{pid}/exe")).resolve()
-        return next(name for name, path in self.versions.items() if (path / "cagentsd").resolve() == program)
+        names = [name for name, path in self.versions.items() if (path / "cagentsd").resolve() == program]
+        if not names:
+            raise RuntimeError(f"the service runs {program}, which is no version of this route")
+        return expected if expected in names else names[0]
 
     def verify_post_restart(self, kill_index, old_pid, new_pid):
         # After a strike the version from before may simply go on.
@@ -891,6 +984,17 @@ class Proof(torture.TortureRun):
                 continue
             for issue in issues:
                 self.record_failure("conversation_differs", "chats", f"{name}: {issue}")
+        if self.past and (left := count_past(self.workspace_db_path)) != self.past:
+            self.record_failure("past_differs", "chats", f"{self.past} old agents and runs were there, now {left}")
+        self.verify_version()
+
+    def verify_version(self):
+        """The last switch still holds. A version that isn't healthy can be given up a while after it."""
+        try:
+            pid, pidfd = torture.verify_owned_daemon(self.root, self.runtime_subdir, self.daemon_bin)
+            os.close(pidfd)
+        except (OSError, RuntimeError, ValueError) as error:
+            self.record_failure("another_version_serves", "startup", f"{self.version} serves no longer: {error}")
 
     def conversation(self, agent):
         """Everything a chat shows, oldest first."""
@@ -928,8 +1032,13 @@ class InstalledProof(Proof):
         self.command = Path(root) / "home/.local/bin/cagents"
         self.install_log = Path(root) / "logs/proof.log"
         options = argparse.Namespace(**{**vars(options), "root": root})
-        self.rehearse_in(root, "init")
-        self.rehearse_in(root, "install", options.install, old, f"{options.install}/install.sh")
+        try:
+            self.rehearse_in(root, "init")
+            self.rehearse_in(root, "install", options.install, old, f"{options.install}/install.sh")
+        except BaseException:
+            if not options.keep:
+                shutil.rmtree(root, ignore_errors=True)
+            raise
         options.version = [f"{old}={self.tree / old / 'bin'}"]
         options.route = f"{old},{old}"
         super().__init__(options)
@@ -938,7 +1047,10 @@ class InstalledProof(Proof):
         self.versions[new] = self.tree / new / "bin"
         self.gone_from = set()  # the versions that were updated or gone back from
         self.pressing = None
+        self.ready_after_ms = {}  # version -> how long its preparation took
+        self.has_desktop = False
         self.windows = None
+        self.shown = None  # what the window shows, while a switch is watched
 
     def rehearse_in(self, root, *arguments, timeout=300.0):
         result = subprocess.run([str(REHEARSE), "--root", str(root), *map(str, arguments)],
@@ -982,6 +1094,7 @@ class InstalledProof(Proof):
 
     def seed_workload(self):
         if self.options.windows:
+            self.has_desktop = True  # from here on, as it goes on without whoever started it
             self.rehearse("desktop", "start", "--limit", "1200", timeout=1500.0)
             self.windows = Windows(self.root)
         super().seed_workload()
@@ -1007,10 +1120,40 @@ class InstalledProof(Proof):
         self.legs.append(leg)
         if "prepare" in self.asks():
             leg["way"] = "by itself"
-            if target not in self.gone_from:
-                self.wait_until_ready(leg, target)
+            if target in self.ready_after_ms:
+                leg["ready_after_ms"] = self.ready_after_ms[target]
+            self.watch_windows(leg)
             return self.update(leg, target, pinned_pid, pinned_fd)
+        self.watch_windows(leg)
         return self.through_its_updater(leg, target, pinned_pid, pinned_fd)
+
+    def watch_windows(self, leg):
+        if self.has_desktop:
+            self.rehearse("shot", f"before-{leg['leg']}")
+            self.windows = Windows(self.root)
+            self.shown = self.windows.now()[0]
+            self.windows.start()
+
+    def verify_post_restart(self, kill_index, old_pid, new_pid):
+        super().verify_post_restart(kill_index, old_pid, new_pid)
+        if self.shown is None:
+            return
+        shown, self.shown = self.shown, None
+        time.sleep(3.0)
+        self.rehearse("shot", f"after-{kill_index}")
+        self.windows.stopped.set()
+        self.windows.join(timeout=5.0)
+        leg = self.legs[-1]
+        leg["without_window_ms"] = self.windows.longest_without_ms()
+        leg["without_its_pane_ms"] = self.windows.longest_without_ms(shown)
+        if (shows := self.windows.now()) != [shown]:
+            self.record_failure("window_differs", "windows", f"showed {shown!r}, now {shows}", kill_index=kill_index)
+
+    def get_ready(self, kill_index):
+        """The next version is there before the turns begin, which are over sooner than a download."""
+        target = self.route[kill_index]
+        if target not in self.gone_from and "prepare" in self.asks():
+            self.wait_until_ready(target)
 
     def asks(self):
         """What any version may ask of the running service. Up to 0.2.19 it hangs up instead of answering."""
@@ -1019,15 +1162,15 @@ class InstalledProof(Proof):
         except (ConnectionError, ValueError):
             return ()
 
-    def wait_until_ready(self, leg, target):
-        """The service gets the next version by itself, while everybody works."""
+    def wait_until_ready(self, target):
+        """The service gets the next version by itself."""
         since, said = time.monotonic(), []
         while time.monotonic() < since + 300.0:
             status = ask(self.socket_path, {"ask": "status"}).get("status") or {}
             coming = status.get("next") or {}
             if coming.get("version") == target:
                 self.versions[target] = Path(coming["tree"]) / "bin"
-                leg["ready_after_ms"] = round((time.monotonic() - since) * 1000.0)
+                self.ready_after_ms[target] = round((time.monotonic() - since) * 1000.0)
                 return
             preparing = status.get("preparing")
             if preparing and (not said or preparing != said[-1]):
@@ -1039,27 +1182,31 @@ class InstalledProof(Proof):
         """What the button does, from a terminal. It ends once the new version serves."""
         command = ("update", "--back") if target in self.gone_from else ("update",)
         self.gone_from.add(self.version)
-        pressed = time.monotonic()
+        pressed, leg = time.monotonic(), self.legs[-1]
 
         def run():
-            rc, out, _, err = self.cli(*command, check=False, timeout=120.0)
-            self.legs[-1]["said"] = {"ms": round((time.monotonic() - pressed) * 1000.0), "rc": rc,
-                                     "out": out, "err": err.strip()[-600:]}
+            try:
+                rc, out, _, err = self.cli(*command, check=False, timeout=120.0)
+            except (RuntimeError, subprocess.TimeoutExpired) as error:
+                rc, out, err = None, None, str(error)
+            leg["said"] = {"ms": round((time.monotonic() - pressed) * 1000.0), "rc": rc,
+                           "out": out, "err": err.strip()[-600:]}
             if rc != 0:
-                self.record_failure("update_failed", "switch", err.strip()[-600:], kill_index=self.legs[-1]["leg"])
+                self.record_failure("update_failed", "switch", err.strip()[-600:], kill_index=leg["leg"])
 
         self.pressing = threading.Thread(target=run, daemon=True)
         self.pressing.start()
         return pressed, 1
 
+    def pressed(self, leg):
+        if self.pressing:
+            self.pressing.join()  # its command has a time limit
+            self.pressing = None
+
     def through_its_updater(self, leg, target, pinned_pid, pinned_fd):
         """The way up to 0.2.19: a worker outside the service runs the new installer."""
         kill_index = leg["leg"]
         assets = Path(self.options.feed) / f"download/v{target}"
-        if self.windows:
-            self.rehearse("shot", "before")
-            shown = self.windows.now()[0]
-            self.windows.start()
         ended = []
         waiter = threading.Thread(target=lambda: (select.select([pinned_fd], [], []), ended.append(time.monotonic())),
                                   daemon=True)
@@ -1079,16 +1226,6 @@ class InstalledProof(Proof):
         self.service_ended(leg, ended[0])
         leg["old_ended_ms"] = round((ended[0] - pressed) * 1000.0)
         leg["without_service_ms"] = round((served - ended[0]) * 1000.0)
-        if self.windows:
-            time.sleep(3.0)
-            self.rehearse("shot", "after")
-            self.windows.stopped.set()
-            self.windows.join(timeout=5.0)
-            leg["without_window_ms"] = self.windows.longest_without_ms()
-            leg["without_its_pane_ms"] = self.windows.longest_without_ms(shown)
-            if (shows := self.windows.now()) != [shown]:
-                self.record_failure("window_differs", "windows", f"showed {shown!r}, now {shows}",
-                                    kill_index=kill_index)
         self.run_on(target)
         checked, pidfd = torture.verify_owned_daemon(self.root, self.runtime_subdir, self.daemon_bin)
         os.close(pidfd)
@@ -1100,6 +1237,7 @@ class InstalledProof(Proof):
             self.windows.stopped.set()
             if self.windows.is_alive():
                 self.windows.join(timeout=5.0)
+        if self.has_desktop:
             try:
                 self.rehearse("desktop", "stop")
             except (RuntimeError, subprocess.TimeoutExpired) as error:
@@ -1114,8 +1252,14 @@ class Computers:
     NAMES = ("desk", "laptop", "server")
 
     def __init__(self, options):
-        self.proofs = [ComputerProof(argparse.Namespace(**vars(options)), name, self)
-                       for name in self.NAMES[:options.computers]]
+        self.proofs = []
+        try:
+            for name in self.NAMES[:options.computers]:
+                self.proofs.append(ComputerProof(argparse.Namespace(**vars(options)), name, self))
+        except BaseException:
+            for proof in self.proofs:
+                proof.teardown()
+            raise
         self.together = threading.Barrier(len(self.proofs))
         self.pressed = {}  # leg -> when
         self.has_pressed = threading.Condition()
@@ -1155,6 +1299,7 @@ class ComputerProof(InstalledProof):
     def __init__(self, options, name, computers):
         super().__init__(options)
         self.name, self.computers = name, computers
+        self.host = f"{name}.invalid"  # which no real ssh could find
 
     def setup(self):
         super().setup()
@@ -1166,12 +1311,12 @@ class ComputerProof(InstalledProof):
     def seed_workload(self):
         super().seed_workload()
         others = self.computers.others(self.name)
-        (self.root / "computers.json").write_text(json.dumps({other.name: other.env() for other in others}),
+        (self.root / "computers.json").write_text(json.dumps({other.host: other.env() for other in others}),
                                                   encoding="utf-8")
         config = self.home / ".config/cagents"
         config.mkdir(parents=True, exist_ok=True)
         (config / "devices.json").write_text(json.dumps(
-            {"devices": [{"name": other.name, "host": other.name} for other in others]}), encoding="utf-8")
+            {"devices": [{"name": other.name, "host": other.host} for other in others]}), encoding="utf-8")
         self.computers.meet()  # everybody's service runs
         for other in others:
             self.cli("device", "link", other.name, timeout=60.0)
@@ -1182,13 +1327,18 @@ class ComputerProof(InstalledProof):
     def give_up(self):
         self.computers.together.abort()
 
+    def stop(self):
+        self.give_up()
+        super().stop()
+
     def hold_turns(self, kill_index):
+        self.computers.meet()  # everybody has the next version ready
         super().hold_turns(kill_index)
         self.computers.meet()  # everybody is at work
 
     def press(self, target):
         leg = self.legs[-1]["leg"]
-        self.computers.meet()  # everybody has it ready
+        self.computers.meet()  # everybody is about to change
         if self is not self.computers.proofs[0]:
             return self.computers.wait_for_press(leg), 0
         pressed, asked = super().press(target)
@@ -1243,6 +1393,8 @@ def main(argv=None):
         parser.error("--rounds, --hold and --other-chats are at least 1, and --past isn't negative")
     if unknown := sorted(set(options.providers) - set(counting.PROVIDERS)):
         parser.error(f"--providers doesn't know {', '.join(unknown)}")
+    if options.strikes is not None and options.strikes < 1:
+        parser.error("--strikes begins with 1")
     if options.strikes and options.way != "update":
         parser.error("--strikes are for --way update; --way kill is one already")
     for sig in (signal.SIGTERM, signal.SIGHUP):
@@ -1251,6 +1403,8 @@ def main(argv=None):
         parser.error("name a --route of --version directories, or a release to --install and its --feed")
     if options.route and not options.version:
         parser.error("--route needs --version")
+    if options.install and options.root:
+        parser.error("--install makes a root of its own")
     if not options.install and (options.windows or options.back or options.computers):
         parser.error("--windows, --back and --computers need --install")
     try:
@@ -1261,12 +1415,15 @@ def main(argv=None):
             proofs = [InstalledProof(options) if options.install else Proof(options)]
     except (ValueError, FileNotFoundError) as error:
         parser.error(str(error))
+    except (RuntimeError, subprocess.TimeoutExpired) as error:
+        print(f"prove-update: {error}", file=sys.stderr)
+        return 1
     for proof in proofs:
         print(f"prove-update: seed={proof.seed} root={proof.root} route={' > '.join(proof.route)}",
               file=sys.stderr, flush=True)
+    # The first one in this thread, which is the one that hears that the time is over.
+    beside = [threading.Thread(target=carry_out, args=(proof,), daemon=True) for proof in proofs[1:]]
     try:
-        # The first one in this thread, which is the one that hears that the time is over.
-        beside = [threading.Thread(target=carry_out, args=(proof,), daemon=True) for proof in proofs[1:]]
         for thread in beside:
             thread.start()
         carry_out(proofs[0])
@@ -1278,6 +1435,11 @@ def main(argv=None):
     finally:
         for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
             signal.signal(sig, signal.SIG_IGN)
+        for proof in proofs:
+            proof.stop()
+        for thread in beside:
+            if thread.is_alive():
+                thread.join(timeout=90.0)
         for proof in proofs:
             proof.teardown()
     reports = [proof.report() for proof in proofs]
@@ -1305,14 +1467,16 @@ def carry_out(proof):
 
 def tell(report):
     for leg in report["legs"]:
-        print(f"{leg['from']:>12} > {leg['to']:<12} {leg['way']:<8} turns in hand {leg.get('turns_in_hand', '-'):>3}  "
+        print(f"{leg['from']:>12} > {leg['to']:<12} {leg['way']:<8} turns in hand "
+              f"{leg.get('turns_in_hand', '-'):>3}/{leg.get('chats_to_work', '-')}  "
               f"first answer {leg.get('first_answer_ms', '-')} ms  usable {leg.get('usable_ms', '-')} ms  "
               f"failures {leg.get('failures', '-')}"
               + (f"  wait {leg['longest_wait_ms']} ms" if "longest_wait_ms" in leg else "")
               + "".join(f"  {name.replace('_', ' ')} {leg[name]}" for name in
                         ("ready_after_ms", "press_to_serving_ms", "update_ms", "old_ended_ms", "without_service_ms",
                          "without_window_ms") if name in leg)
-              + (f"  killed {leg['strike']}, ended on {leg.get('ended_on')}" if "strike" in leg else ""))
+              + (f"  struck {leg['strike']}, killed {'+'.join(leg['killed']) or 'nothing'}" if "strike" in leg else "")
+              + (f"  ended on {leg['ended_on']}" if leg.get("ended_on", leg["to"]) != leg["to"] else ""))
     print(f"seed={report['seed']} terminals={report['terminals']} chats={report['chats']} "
           f"prompts={report['accepted_prompts']} mails={report['accepted_chat_mails']} "
           f"approvals={report['answered_approvals']} failures={report['failure_count']}")

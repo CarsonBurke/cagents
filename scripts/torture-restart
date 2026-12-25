@@ -1198,27 +1198,30 @@ def kill_pidfd(pid, pidfd, *, timeout=15.0):
 
 
 def signal_owned_process(proc, sig, root):
-    """Pin a discovered root process via pidfd, re-verify start_ticks + environ, then signal."""
+    """Pin a discovered root process via pidfd, re-verify start_ticks + environ, then signal.
+
+    Returns whether the signal was sent."""
     pid = proc["pid"]
     try:
         fd = os.pidfd_open(pid)
     except OSError:
-        return
+        return False
     try:
         stat_info = read_proc_stat(pid)
         if stat_info is None or stat_info[2] != proc["start_ticks"]:
-            return
+            return False
         try:
             env_parts = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
         except OSError:
-            return
+            return False
         home_marker = f"HOME={root}/home".encode()
         rt_marker = f"XDG_RUNTIME_DIR={root}/rt".encode()
         if home_marker not in env_parts and rt_marker not in env_parts:
-            return
+            return False
         signal.pidfd_send_signal(fd, sig)
+        return True
     except (ProcessLookupError, PermissionError, OSError):
-        pass
+        return False
     finally:
         os.close(fd)
 
