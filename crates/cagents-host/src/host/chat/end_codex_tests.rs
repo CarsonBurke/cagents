@@ -387,3 +387,93 @@ fn only_options_a_conversation_does_not_save_keep_it_a_terminal() {
         assert_eq!(own(named).as_deref(), Some(option), "{named:?}");
     }
 }
+
+/// #9751: a hand-started Codex ended for chat records its verified terminal
+/// environment on the host so a window started with a different `OPENAI_API_KEY`
+/// cannot override the terminal's account key.
+#[test]
+fn a_codex_ended_for_chat_records_its_terminal_environment_over_the_windows_key() {
+    const NAME: &str = "host::chat::end_codex::tests::a_codex_ended_for_chat_records_its_terminal_environment_over_the_windows_key";
+    if isolated(NAME).is_some() {
+        return;
+    }
+    // SAFETY: this isolated child has started no thread that reads it.
+    unsafe { std::env::set_var("OPENAI_API_KEY", "from-daemon") };
+    let (host, _, path) = fixture();
+    let home = Home::new(path.parent().unwrap());
+    host.lock().unwrap().register_client(CLIENT);
+    let thread = uuid::Uuid::new_v4().to_string();
+    home.record(&thread, COMPLETE);
+
+    // A shell-only key that differs from the daemon's is still refused before
+    // Codex is stopped and records no takeover environment.
+    home.export("export OPENAI_API_KEY=from-shell");
+    let (refused_id, refused_handle) = home.run(&host, &[&thread]);
+    let refusal = end_codex(&host, refused_id, false).unwrap_err();
+    assert_eq!(refusal.message, SHELL);
+    assert!(!refused_handle.is_completed());
+    let refused_recipe = LaunchRecipe {
+        program: "codex".into(),
+        arguments: vec!["resume".into(), thread.clone()],
+        working_directory: path.parent().unwrap().join("project"),
+        environment: BTreeMap::from([(
+            "HOME".into(),
+            path.parent()
+                .unwrap()
+                .join("home")
+                .to_string_lossy()
+                .into_owned(),
+        )]),
+        unset_environment: Default::default(),
+    };
+    assert!(
+        host.lock()
+            .unwrap()
+            .terminal_conversation_origin(Provider::Codex, &thread, &refused_recipe)
+            .is_none(),
+        "a refused end_codex must record no terminal conversation origin"
+    );
+    home.export("");
+
+    // A Codex sharing the daemon's key ends cleanly and records that exact
+    // verified environment for the chat that takes over its conversation.
+    let (id, handle) = home.run(&host, &[&thread]);
+    let hint = end_codex(&host, id, false).unwrap();
+    assert!(handle.is_completed());
+    let recipe = crate::model::agent_recovery::recipe_from_hint(&hint).unwrap();
+    let origin = host
+        .lock()
+        .unwrap()
+        .terminal_conversation_origin(Provider::Codex, &thread, &recipe)
+        .expect("end_codex records the terminal's verified environment");
+    assert!(
+        !format!("{origin:?}").contains("from-daemon"),
+        "recorded terminal environment must stay redacted in debug output"
+    );
+    let crate::host::state::TerminalConversationOrigin::Exact(environment) = origin else {
+        panic!("end_codex must record an exact verified environment");
+    };
+    assert_eq!(
+        environment.0.get("OPENAI_API_KEY").map(String::as_str),
+        Some("from-daemon")
+    );
+    let launch = chat::Launch {
+        provider: Provider::Codex,
+        recipe,
+        session_id: Some(thread),
+        draft_model: None,
+    };
+    let window = BTreeMap::from([("OPENAI_API_KEY".into(), "from-window".into())]);
+    let prepared =
+        prepare_native_process_launch(&launch, None, &window, Some(&environment.0)).unwrap();
+    assert_eq!(
+        prepared
+            .recipe
+            .environment
+            .get("OPENAI_API_KEY")
+            .map(String::as_str),
+        Some("from-daemon")
+    );
+
+    crate::host::finish_chat_shutdown(&host).unwrap();
+}

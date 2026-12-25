@@ -37491,8 +37491,46 @@ fn a_codex_ended_for_chat_continues_its_conversation_in_its_place() {
         };
         assert_eq!(session.launch.provider, Provider::Codex);
         assert_eq!(session.launch.session_id.as_deref(), Some(KNOWN_THREAD));
+        assert!(
+            app.chat_ui.terminal_origin_cards.contains(&chat),
+            "taking over an ended Codex terminal must withhold the window's environment"
+        );
         assert_eq!(app.terminal_close_state.completed_release, Some(card));
     }
+}
+
+/// #9751: a chat opened from a hand-started Codex terminal withholds this
+/// window's environment (unlike an ordinary new chat), and clears that tracking
+/// once the card is tombstoned.
+#[test]
+fn a_codex_ended_for_chat_withholds_the_windows_environment() {
+    let executor = crate::app::tests::current_thread_runtime();
+    let _entered = executor.enter();
+    let (mut app, directory, card, id) = codex_typed_into_a_shell();
+
+    let ordinary = live_chat_in(
+        &mut app,
+        Provider::Codex,
+        directory.path(),
+        Some("ordinary"),
+    );
+    assert!(
+        !app.chat_ui.terminal_origin_cards.contains(&ordinary),
+        "ordinary chats keep inheriting the window's environment"
+    );
+
+    let _ = app.update(Message::ChatUi(Action::Switch(card)));
+    let _ = app.update(Message::ChatUi(Action::CodexEnded(
+        card,
+        id,
+        Ok(codex_hint()),
+    )));
+    let chat = app.workspace.focused().unwrap();
+    assert_ne!(chat, card);
+    assert!(app.chat_ui.terminal_origin_cards.contains(&chat));
+
+    app.chat_ui.discard_card_entries(chat);
+    assert!(!app.chat_ui.terminal_origin_cards.contains(&chat));
 }
 
 /// #7770: Codex takes a while to end, and the person may type elsewhere by

@@ -1167,7 +1167,28 @@ impl Cagents {
         reopening: Option<resume_ui::Reopening>,
         read_history: bool,
     ) -> (CardId, Task<Message>) {
-        self.insert_chat_card_as(
+        self.insert_resumed_chat_card_with_origin(
+            session,
+            beside,
+            user_title,
+            draft_from,
+            reopening,
+            read_history,
+            false,
+        )
+    }
+
+    pub(in crate::app) fn insert_resumed_chat_card_with_origin(
+        &mut self,
+        session: chat::Session,
+        beside: Option<CardId>,
+        user_title: Option<String>,
+        draft_from: Option<CardId>,
+        reopening: Option<resume_ui::Reopening>,
+        read_history: bool,
+        from_terminal: bool,
+    ) -> (CardId, Task<Message>) {
+        self.insert_chat_card_inner(
             session,
             beside,
             false,
@@ -1175,6 +1196,7 @@ impl Cagents {
             user_title,
             reopening,
             read_history,
+            from_terminal,
         )
     }
 
@@ -1187,6 +1209,29 @@ impl Cagents {
         user_title: Option<String>,
         reopening: Option<resume_ui::Reopening>,
         read_history: bool,
+    ) -> (CardId, Task<Message>) {
+        self.insert_chat_card_inner(
+            session,
+            beside,
+            ephemeral,
+            draft_from,
+            user_title,
+            reopening,
+            read_history,
+            false,
+        )
+    }
+
+    fn insert_chat_card_inner(
+        &mut self,
+        session: chat::Session,
+        beside: Option<CardId>,
+        ephemeral: bool,
+        draft_from: Option<CardId>,
+        user_title: Option<String>,
+        reopening: Option<resume_ui::Reopening>,
+        read_history: bool,
+        from_terminal: bool,
     ) -> (CardId, Task<Message>) {
         let beside = beside.and_then(|source| {
             let index = self.workspace.order().position(|id| id == source)?;
@@ -1221,6 +1266,9 @@ impl Cagents {
             if let Some(name) = self.chrome_ui.agent_names.get(&terminal).cloned() {
                 self.chrome_ui.agent_names.insert(card_id, name);
             }
+        }
+        if !read_history && (from_terminal || continued.is_some()) {
+            self.chat_ui.terminal_origin_cards.insert(card_id);
         }
         let save_title = user_title.is_some();
         let card = CardState {
@@ -4338,6 +4386,7 @@ impl Cagents {
         );
         let sender = self.chat_ui.sender.clone();
         let endpoint = self.card_endpoint(card);
+        let withhold_window_environment = self.chat_ui.terminal_origin_cards.contains(&card);
         cosmic::task::future(async move {
             let retired = Arc::new(Mutex::new(None));
             let collected = Arc::clone(&retired);
@@ -4371,7 +4420,7 @@ impl Cagents {
                                 let _ = sender.try_send((target, wake));
                             }
                         };
-                        Self::connect_chat_actor(
+                        Self::connect_chat_actor_with_environment(
                             admission,
                             endpoint,
                             session,
@@ -4382,6 +4431,7 @@ impl Cagents {
                             pane_start,
                             resume_origin,
                             attach_history_resume,
+                            withhold_window_environment,
                             wake,
                         )
                         .map(|handle| {

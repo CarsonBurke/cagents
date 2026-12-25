@@ -1235,6 +1235,12 @@ enum AttachmentTarget {
     Exact,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WindowEnvironment {
+    Inherit,
+    Withhold,
+}
+
 impl ClientHandle {
     /// A handle whose snapshot the UI can render without a daemon.
     ///
@@ -1660,6 +1666,31 @@ impl ClientHandle {
         )
     }
 
+    /// Like [`Self::connect`], without overlaying this window's environment
+    /// over the daemon's. Used when taking over a terminal's conversation so a
+    /// window started with a different API key does not replace the terminal's
+    /// account settings.
+    pub fn connect_without_window_environment(
+        endpoint: DeviceEndpoint,
+        session: Session,
+        intent: Intent,
+        wake: impl Fn(Wake) + Send + Sync + 'static,
+    ) -> Result<Self, StartFailure> {
+        Self::connect_on_with_pane_and_environment(
+            endpoint,
+            chat_stream(endpoint, intent)?,
+            session,
+            intent,
+            None,
+            false,
+            None,
+            None,
+            None,
+            WindowEnvironment::Withhold,
+            wake,
+        )
+    }
+
     pub fn connect_in_pane(
         endpoint: DeviceEndpoint,
         pane: ipc::PaneChatStart,
@@ -1750,6 +1781,30 @@ impl ClientHandle {
             None,
             None,
             Some(PaneConnection::Resume(origin)),
+            wake,
+        )
+    }
+
+    /// Like [`Self::resume_in_pane`], without overlaying this window's
+    /// environment over the daemon's.
+    pub fn resume_in_pane_without_window_environment(
+        endpoint: DeviceEndpoint,
+        origin: ipc::PaneResumeOrigin,
+        session: Session,
+        intent: Intent,
+        wake: impl Fn(Wake) + Send + Sync + 'static,
+    ) -> Result<Self, StartFailure> {
+        Self::connect_on_with_pane_and_environment(
+            endpoint,
+            chat_stream(endpoint, intent)?,
+            session,
+            intent,
+            None,
+            false,
+            None,
+            None,
+            Some(PaneConnection::Resume(origin)),
+            WindowEnvironment::Withhold,
             wake,
         )
     }
@@ -2071,6 +2126,35 @@ impl ClientHandle {
         pane: Option<PaneConnection>,
         wake: impl Fn(Wake) + Send + Sync + 'static,
     ) -> Result<Self, StartFailure> {
+        Self::connect_on_with_pane_and_environment(
+            endpoint,
+            stream,
+            session,
+            intent,
+            source,
+            terminate_source,
+            account_recovery,
+            attachment,
+            pane,
+            WindowEnvironment::Inherit,
+            wake,
+        )
+    }
+
+    fn connect_on_with_pane_and_environment(
+        endpoint: DeviceEndpoint,
+        stream: impl Into<ChatStream>,
+        session: Session,
+        intent: Intent,
+        source: Option<HostSessionProof>,
+        terminate_source: bool,
+        account_recovery: Option<(Session, Option<(u64, SwitchCancel)>)>,
+        attachment: Option<AttachmentTarget>,
+        pane: Option<PaneConnection>,
+        window_environment: WindowEnvironment,
+        wake: impl Fn(Wake) + Send + Sync + 'static,
+    ) -> Result<Self, StartFailure> {
+        let allow_window_environment = window_environment == WindowEnvironment::Inherit;
         let (pane, resume_origin) = match pane {
             Some(PaneConnection::FirstSend(pane)) => (Some(pane), None),
             Some(PaneConnection::Resume(origin)) => (None, Some(origin)),
@@ -2278,13 +2362,14 @@ impl ClientHandle {
                 source,
                 wake.as_ref(),
                 capabilities,
+                allow_window_environment,
             )?)
         } else if intent == Intent::Resume {
             // Only this daemon's own proof names the ended actor it still
             // holds. A card from an earlier incarnation has no actor here to
             // retire, and its ordinary restore already resumes it from disk.
             AttachRequest::baseline(if session.proof.as_ref() != Some(&proof) {
-                restore(
+                restore_with_environment(
                     &mut stream,
                     &mut codec,
                     &mut attach_request,
@@ -2296,6 +2381,7 @@ impl ClientHandle {
                     capabilities,
                     resume_origin,
                     wake.as_ref(),
+                    allow_window_environment,
                 )?
             } else {
                 resume_retained(
@@ -2309,6 +2395,7 @@ impl ClientHandle {
                     resume_origin,
                     wake.as_ref(),
                     capabilities,
+                    allow_window_environment,
                 )?
             })
         } else if intent == Intent::Start
@@ -2348,7 +2435,8 @@ impl ClientHandle {
                 ),
             };
             resumed_from = Some(session);
-            let execution_environment = native_environment(&prepared, true, capabilities);
+            let execution_environment =
+                native_environment(&prepared, allow_window_environment, capabilities);
             AttachRequest::baseline(ClientRequest::ChatStart {
                 session: prepared,
                 source: None,
@@ -2374,8 +2462,11 @@ impl ClientHandle {
                     wake.as_ref(),
                 )?;
             }
-            let execution_environment =
-                native_environment(&session, source.is_none(), capabilities);
+            let execution_environment = native_environment(
+                &session,
+                allow_window_environment && source.is_none(),
+                capabilities,
+            );
             AttachRequest::baseline(match pane {
                 Some(pane) => ClientRequest::ChatStartInPane {
                     pane,
@@ -2390,7 +2481,7 @@ impl ClientHandle {
                 },
             })
         } else {
-            AttachRequest::baseline(restore(
+            AttachRequest::baseline(restore_with_environment(
                 &mut stream,
                 &mut codec,
                 &mut attach_request,
@@ -2402,6 +2493,7 @@ impl ClientHandle {
                 capabilities,
                 resume_origin,
                 wake.as_ref(),
+                allow_window_environment,
             )?)
         };
         let baseline = match &request {
