@@ -13075,9 +13075,7 @@ fn the_working_header_counts_agents_waiting_for_their_background() {
     for compact in [false, true] {
         let names = accessible_names(&renderer, project_list(&model, &state, compact, false));
         assert!(
-            names
-                .iter()
-                .any(|name| name.ends_with(" Working, 1 agent working")),
+            names.iter().any(|name| name == "Working, 1 agent working"),
             "compact={compact}: {names:?}"
         );
     }
