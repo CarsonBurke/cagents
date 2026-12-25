@@ -546,6 +546,19 @@ where
         }
     }
 
+    /// The accessibility nodes of the field's own menu while it is open over
+    /// the window, for the widget that makes the field's nodes to add. `tree`
+    /// is this widget's own, and `offset` moves what it lays out to where the
+    /// window shows it. A menu that is a popup of its own has its own tree.
+    #[cfg(feature = "a11y")]
+    pub fn open_menu_nodes(&self, tree: &Tree, offset: Vector) -> iced_accessibility::A11yTree
+    where
+        Message: Clone + 'static,
+    {
+        let menu = &tree.state.downcast_ref::<State>().menu_bar_state;
+        crate::widget::text_context_menu::overlay_nodes(self, tree, menu, offset)
+    }
+
     fn uses_popup_context_menu(&self) -> bool {
         #[cfg(all(wayland_platform, feature = "winit"))]
         if matches!(
@@ -772,7 +785,11 @@ where
         operation.container(Some(&self.id), layout.bounds());
         let state = tree.state.downcast_mut::<State>();
 
-        operation.focusable(Some(&self.id), layout.bounds(), state);
+        if self.on_input.is_some() || self.manage_value {
+            operation.focusable(Some(&self.id), layout.bounds(), state);
+        } else {
+            operation.focusable(Some(&self.id), layout.bounds(), &mut PassedOver(state));
+        }
         operation.text_input(Some(&self.id), layout.bounds(), state);
     }
 
@@ -1736,10 +1753,8 @@ pub fn update<'a, Message: Clone + 'static>(
                                     state.cursor.select_all(value);
                                 }
                             } else {
-                                state.cursor.select_range(
-                                    value.previous_start_of_word(position),
-                                    value.next_end_of_word(position),
-                                );
+                                let (start, end) = value.word_at(position);
+                                state.cursor.select_range(start, end);
                             }
                         }
                         state.dragging_state = Some(DraggingState::Selection);
@@ -3172,6 +3187,32 @@ impl operation::Focusable for State {
         if let Some(focus) = self.is_focused.as_mut() {
             focus.needs_update = true;
         }
+    }
+}
+
+/// The focus of a disabled [`TextInput`]: keyboard traversal passes it over,
+/// while operations still find it and focus aimed at it by id reaches it.
+struct PassedOver<'a>(&'a mut State);
+
+impl operation::Focusable for PassedOver<'_> {
+    #[inline]
+    fn is_focused(&self) -> bool {
+        operation::Focusable::is_focused(self.0)
+    }
+
+    #[inline]
+    fn focus(&mut self) {
+        operation::Focusable::focus(self.0);
+    }
+
+    #[inline]
+    fn unfocus(&mut self) {
+        operation::Focusable::unfocus(self.0);
+    }
+
+    #[inline]
+    fn is_focus_stop(&self) -> bool {
+        false
     }
 }
 

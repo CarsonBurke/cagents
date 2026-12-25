@@ -758,9 +758,10 @@ impl ResumePane {
     /// have been replaced there by Start a new conversation.
     pub(super) fn captured(
         db: &Connection,
+        cookie_cache: &schema::CookieCache,
         origin: &PaneResumeOrigin,
     ) -> Result<Option<Self>, String> {
-        schema::require_current(db)?;
+        schema::require_current_with_cache(db, cookie_cache)?;
         let identity = Registry::identity_in(db)?;
         if is_saved_resume_source(&origin.source) {
             if identity == origin.registry
@@ -804,9 +805,10 @@ impl ResumePane {
 
     pub(super) fn captured_open(
         db: &Connection,
+        cookie_cache: &schema::CookieCache,
         origin: &PaneResumeOrigin,
     ) -> Result<Self, String> {
-        let pane = Self::captured(db, origin)?;
+        let pane = Self::captured(db, cookie_cache, origin)?;
         if let Some(pane) = pane
             && views::store::saved_chat_pane(db, origin.source.id)?
                 .is_some_and(|saved| saved.id == origin.card)

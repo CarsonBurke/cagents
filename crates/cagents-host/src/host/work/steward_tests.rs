@@ -10,8 +10,15 @@ use crate::{
         items::ItemRef,
         steward::{Mode, Queue, Request, State},
     },
-    host::{agent_execution::mailbox::Courier, automations::merges, candidates::steward::process},
-    terminal_ipc::ProtocolError,
+    host::{
+        agent_execution::mailbox::Courier,
+        automations::merges,
+        candidates::{
+            steward::process,
+            tests::{USER, act_line, acts, as_agent, close_shell, shell_in},
+        },
+    },
+    terminal_ipc::{ProtocolError, ProtocolErrorCode},
     work::ItemKey,
 };
 
@@ -81,7 +88,12 @@ fn the_pull_request_a_run_opened_last_is_noted_as_github_is_read() {
     registry
         .lock()
         .unwrap()
-        .mark_for_steward(&[branch(&daemon, "fix/login")], Mode::Soft, now_unix_ms())
+        .mark_for_steward(
+            &[branch(&daemon, "fix/login")],
+            Mode::Soft,
+            None,
+            now_unix_ms(),
+        )
         .unwrap();
     // A run has it.
     rusqlite::Connection::open(daemon.root.join("registry.sqlite3"))
@@ -153,4 +165,49 @@ fn what_github_said_a_while_ago_is_asked_again_before_a_run() {
     // The poller backs off by itself.
     assert_eq!(read(synced(600_000, Some("Offline"))), (true, false));
     assert_eq!(read(Forge::NotGitHub), (true, false));
+}
+
+#[test]
+fn a_full_agent_changes_the_queue_as_itself_and_a_limited_one_does_not() {
+    let daemon = Daemon::new();
+    daemon.host.lock().unwrap().register_client(USER);
+    let (shell, authority) = shell_in(&daemon.host, &daemon.login());
+    let full = as_agent(&authority, shell, true);
+    let limited = as_agent(&authority, shell, false);
+    let marked = |mode| Request::Mark {
+        items: vec![branch(&daemon, "fix/login")],
+        mode,
+    };
+    let ask = |authority: &Authority, request| process(&daemon.host, authority, request);
+    let refused = |request| {
+        let error = ask(&limited, request).unwrap_err();
+        assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
+        assert!(error.message.contains("Full approvals"), "{error:?}");
+    };
+
+    refused(marked(Mode::Merge));
+    let queue = ask(&full, marked(Mode::Merge)).unwrap();
+    let [entry] = queue.entries.as_slice() else {
+        panic!("one is marked: {queue:?}");
+    };
+    assert_eq!((entry.mode, entry.queued_by), (Mode::Merge, Some(shell)));
+    let id = entry.id;
+    let moved = Request::Move { id, before: None };
+    refused(moved.clone());
+    let log = acts(|| {
+        ask(&full, moved).unwrap();
+    });
+    assert_eq!(log, [act_line("move_in_steward_queue", id, "done")]);
+    let removed = Request::Remove { ids: vec![id] };
+    refused(removed.clone());
+    let log = acts(|| {
+        assert!(ask(&full, removed).unwrap().entries.is_empty());
+    });
+    assert_eq!(log, [act_line("remove_from_steward_queue", id, "done")]);
+
+    let queue = ask(&Authority::default(), marked(Mode::Soft)).unwrap();
+    assert_eq!(queue.entries[0].queued_by, None);
+    close_shell(&daemon.host, shell);
+    let ended = ask(&full, marked(Mode::Merge)).unwrap_err();
+    assert_eq!(ended.code, ProtocolErrorCode::PermissionDenied);
 }

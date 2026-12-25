@@ -3,10 +3,10 @@
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
-use super::{ExecutionError, Registry, automations::HELD};
+use super::{ExecutionError, Registry, automations::HELD, records::readable};
 use crate::{
     agent_execution::{Agent, HostedSession, Origin, Run, State},
-    automations::{Firing, LifecycleCause, SUBAGENTS_AT_WORK, Trigger},
+    automations::{Firing, FiringState, LifecycleCause, SUBAGENTS_AT_WORK, Trigger},
     model::RunId,
     notifications::{Content, Event, Evidence, Kind, Target, presentation},
 };
@@ -28,6 +28,10 @@ fn ready() -> String {
                        AND instr(json_extract(f.record, '$.diagnostic'), '{SUBAGENTS_AT_WORK}')=1))"
     )
 }
+
+/// What the notice of a run that paused its automation says first beneath its
+/// name.
+pub(in crate::host) const ITS_AUTOMATION_IS_PAUSED: &str = "Its automation is paused.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(in crate::host) struct AutomationAttentionReceipt {
@@ -251,6 +255,24 @@ impl Registry {
         Ok(!super::views::shows_agent(&self.db, &agent)?)
     }
 
+    /// Whether the pause of its automation that `run` caused is over, so that
+    /// its notice should no longer tell of it.
+    pub(in crate::host) fn automation_pause_is_over(&self, run: RunId) -> Result<bool, String> {
+        let firing: Option<String> = self
+            .db
+            .query_row(
+                "SELECT record FROM automation_firings WHERE run_id=?1",
+                [run.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        // One that history no longer keeps is long past.
+        firing.map_or(Ok(true), |firing| {
+            pause_is_over(&self.db, &decode::<Firing>(&firing)?)
+        })
+    }
+
     /// Snapshot for inspection/tests. Transfer must use the short transaction
     /// below: another execution connection can commit behind this mutex.
     #[cfg(test)]
@@ -346,12 +368,12 @@ fn read_pending(db: &Connection, limit: usize) -> Result<Vec<PendingAutomationAt
         .prepare(&format!(
             "SELECT a.run, a.revision, a.event,
                  (SELECT record FROM automation_firings WHERE run_id=a.run)
-             FROM {} ORDER BY a.ordinal LIMIT ?1",
+             FROM {} ORDER BY a.ordinal",
             ready()
         ))
         .map_err(|error| error.to_string())?;
     let rows = query
-        .query_map([limit.clamp(1, MAX_PAGE)], |row| {
+        .query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -360,53 +382,64 @@ fn read_pending(db: &Connection, limit: usize) -> Result<Vec<PendingAutomationAt
             ))
         })
         .map_err(|error| error.to_string())?;
-    rows.map(|row| {
-        let (run, revision, event, firing) = row.map_err(|error| error.to_string())?;
-        let run = run
-            .parse::<RunId>()
-            .map_err(|_| "Stored automation attention identity is invalid")?;
-        let revision = revision
-            .parse::<u64>()
-            .map_err(|_| "Stored automation attention revision is invalid")?;
-        let mut event: Event = decode(&event)?;
-        event.validate()?;
-        let key = if event.evidence.kind == Kind::Waiting {
-            format!("{run}:waiting:{revision}")
-        } else {
-            run.to_string()
-        };
-        if event.target != Target::AgentRun(run)
-            || event.content.is_some()
-            || event.destination.is_some()
-            || event.evidence.key != key
-            || !matches!(
-                event.evidence.kind,
-                Kind::Waiting
-                    | Kind::Succeeded
-                    | Kind::Failed
-                    | Kind::Interrupted
-                    | Kind::Cancelled
-            )
-        {
-            return Err("Stored automation attention is not an exact run edge".into());
+    // One that can't be read keeps its row and takes no place in the page.
+    rows.filter_map(|row| match row {
+        Ok((run, revision, event, firing)) => {
+            let edge = read_edge(db, &run, &revision, &event, firing);
+            readable("automation_run_attention", &run, edge).map(Ok)
         }
-        // Only the journal knows whether it may keep this, so it is never
-        // stored here. An alert without a name still opens its run.
-        event.content = firing
-            .and_then(|firing| decode::<Firing>(&firing).ok())
-            .and_then(|firing| {
-                let mut content = name_run(&firing)?;
-                if let Some(paused) = pause_of(db, &firing, event.evidence.kind) {
-                    content.preview = presentation::plain_preview(&paused);
-                }
-                Some(content)
-            });
-        Ok(PendingAutomationAttention {
-            receipt: AutomationAttentionReceipt { run, revision },
-            event,
-        })
+        Err(error) => Some(Err(error.to_string())),
     })
+    .take(limit.clamp(1, MAX_PAGE))
     .collect()
+}
+
+fn read_edge(
+    db: &Connection,
+    run: &str,
+    revision: &str,
+    event: &str,
+    firing: Option<String>,
+) -> Result<PendingAutomationAttention, String> {
+    let run = run
+        .parse::<RunId>()
+        .map_err(|_| "Stored automation attention identity is invalid")?;
+    let revision = revision
+        .parse::<u64>()
+        .map_err(|_| "Stored automation attention revision is invalid")?;
+    let mut event: Event = decode(event)?;
+    event.validate()?;
+    let key = if event.evidence.kind == Kind::Waiting {
+        format!("{run}:waiting:{revision}")
+    } else {
+        run.to_string()
+    };
+    if event.target != Target::AgentRun(run)
+        || event.content.is_some()
+        || event.destination.is_some()
+        || event.evidence.key != key
+        || !matches!(
+            event.evidence.kind,
+            Kind::Waiting | Kind::Succeeded | Kind::Failed | Kind::Interrupted | Kind::Cancelled
+        )
+    {
+        return Err("Stored automation attention is not an exact run edge".into());
+    }
+    // Only the journal knows whether it may keep this, so it is never
+    // stored here. An alert without a name still opens its run.
+    event.content = firing
+        .and_then(|firing| decode::<Firing>(&firing).ok())
+        .and_then(|firing| {
+            let mut content = name_run(&firing)?;
+            if let Some(paused) = pause_of(db, &firing, event.evidence.kind) {
+                content.preview = presentation::plain_preview(&paused);
+            }
+            Some(content)
+        });
+    Ok(PendingAutomationAttention {
+        receipt: AutomationAttentionReceipt { run, revision },
+        event,
+    })
 }
 
 /// Which automation a run is of, and what it was started for where one
@@ -427,6 +460,7 @@ fn name_run(firing: &Firing) -> Option<Content> {
 /// That a run which ended as `kind` paused its automation, and what to do: the
 /// automation sends no notice of its own for a run that has one. Told from what
 /// pauses it rather than from its state, which is written after the run's.
+/// `None` too once the person has dealt with the pause.
 fn pause_of(db: &Connection, firing: &Firing, kind: Kind) -> Option<String> {
     let what_to_do = match kind {
         Kind::Interrupted => {
@@ -437,7 +471,54 @@ fn pause_of(db: &Connection, firing: &Firing, kind: Kind) -> Option<String> {
         Kind::Failed => LifecycleCause::StartPaused.why_paused(Some(firing.stopped_by?))?,
         _ => return None,
     };
-    Some(format!("Its automation is paused. {what_to_do}"))
+    if pause_is_over(db, firing).is_ok_and(|over| over) {
+        return None;
+    }
+    Some(format!("{ITS_AUTOMATION_IS_PAUSED} {what_to_do}"))
+}
+
+/// Whether the person dealt with the pause of its automation that `firing`
+/// caused: enabled or removed that, or edited what it runs. Off as `firing`
+/// left it, or blocked, it is still paused, whatever it is called by now.
+fn pause_is_over(db: &Connection, firing: &Firing) -> Result<bool, String> {
+    let stands: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM automations
+                 WHERE id=?1 AND deleted_ms IS NULL AND enabled=0
+                   AND (json_extract(record,'$.execution_revision')=?2
+                        OR ?3 AND json_extract(record,'$.blocked') IS NOT NULL))",
+            params![
+                firing.automation.to_string(),
+                firing.revision,
+                firing.state == FiringState::Interrupted
+            ],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if stands {
+        return Ok(false);
+    }
+    let paused: Option<u64> = db
+        .query_row(
+            "SELECT MAX(sequence) FROM automation_lifecycle
+             WHERE automation=?1 AND json_extract(record,'$.firing')=?2
+               AND json_extract(record,'$.cause') IN ('start_paused','run_interrupted')",
+            params![firing.automation.to_string(), firing.id.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    let Some(paused) = paused else {
+        // The pause is written as its run is found to have ended. After that
+        // its receipt is gone only once many others have followed it.
+        return Ok(!firing.state.is_active());
+    };
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM automation_attention_resolution
+                       WHERE automation=?1 AND sequence>?2)",
+        params![firing.automation.to_string(), paused],
+        |row| row.get(0),
+    )
+    .map_err(|error| error.to_string())
 }
 
 fn decode<T: serde::de::DeserializeOwned>(value: &str) -> Result<T, String> {
@@ -1351,9 +1432,12 @@ mod tests {
                     }
                 }
                 // Schema 69 adds whether a run was asked to stop, which one under
-                // way may have been, and the mode an agent had.
+                // way may have been, and the mode an agent had. Schema 72 adds
+                // its sandbox setting and whether an agent started it.
                 if table == "agent_policies" {
                     for policy in &mut after {
+                        assert_eq!(policy.pop(), Some(rusqlite::types::Value::Null));
+                        assert_eq!(policy.pop(), Some(rusqlite::types::Value::Null));
                         assert_eq!(policy.pop(), Some(rusqlite::types::Value::Null));
                     }
                 }

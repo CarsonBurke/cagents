@@ -417,6 +417,76 @@ fn a_chat_lists_the_automations_it_requested_runs_or_shares_a_channel_with() {
     );
 }
 
+/// A run held for its account changes alone, without the automation whose
+/// summary was saved while it ran.
+#[test]
+fn a_run_held_for_its_account_is_not_listed_as_running() {
+    use crate::{
+        automations::{FiringState, Trigger},
+        host::model::automations::{AccountWait, firing_waits},
+    };
+    let fixture = fixture();
+    let definition = definition(&fixture, "Held", None);
+    let mut registry = fixture.registry;
+    let chat = TerminalId::new();
+    registry
+        .fresh_agent_authority(&terminal(chat, None))
+        .unwrap();
+    let automation = registry
+        .create_automation(definition, 10, identity())
+        .unwrap();
+    let started = registry
+        .claim_automation(
+            automation.id,
+            automation.execution_revision,
+            None,
+            Trigger::Manual {
+                request: uuid::Uuid::new_v4(),
+            },
+            None,
+            true,
+            None,
+            11,
+        )
+        .unwrap()
+        .accepted
+        .unwrap();
+    registry
+        .bind_agent(started.agent.id, None, terminal(chat, None))
+        .unwrap();
+    let run = registry
+        .update_agent_run(
+            started.run.id,
+            started.run.revision,
+            Update::Started {
+                provider_key: "turn".into(),
+            },
+            12,
+        )
+        .unwrap();
+    registry.reconcile_automation_run(run.id, 12).unwrap();
+    let listed = |registry: &Registry| {
+        let related = registry
+            .chat_automations(Lineage(chat), chat, None)
+            .unwrap();
+        assert_eq!(related.automations.len(), 1);
+        let row = &related.automations[0];
+        assert_eq!(row.id, automation.id);
+        assert!(row.active_firing.is_some());
+        row.last_state
+    };
+    assert_eq!(listed(&registry), Some(FiringState::Running));
+
+    let wait = AccountWait {
+        why: "Waiting for usage: Work is out until Friday.".into(),
+        sign_in: None,
+    };
+    let tx = registry.db.transaction().unwrap();
+    assert!(firing_waits(&tx, &run, &wait, 13).unwrap());
+    tx.commit().unwrap();
+    assert_eq!(listed(&registry), Some(FiringState::Accepted));
+}
+
 #[test]
 fn an_automation_saved_before_requested_by_still_loads() {
     let fixture = fixture();

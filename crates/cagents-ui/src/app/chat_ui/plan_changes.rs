@@ -73,18 +73,27 @@ impl Runtime {
 impl Cagents {
     /// Answers the plan that waits with the changes written in the composer,
     /// or `None` when the composer holds something else: a message, or a
-    /// command cagents answers itself.
+    /// command cagents answers itself. One the provider runs says nothing of
+    /// the plan, and stays in the composer until that is answered.
     pub(super) fn send_plan_changes(&mut self, target: Target) -> Option<Task<Message>> {
         let runtime = self.chat_runtime(target)?;
         let plan = runtime.plan_to_change()?.request.clone();
         let text = runtime.composer.text();
-        if resume_invocation(&text).is_some()
-            || matches!(
-                slash_invocation(&text, &runtime.snapshot),
-                Some(SlashInvocation::Permissions | SlashInvocation::PermissionsArguments)
-            )
-        {
+        if resume_invocation(&text).is_some() {
             return None;
+        }
+        match slash_invocation(&text, &runtime.snapshot) {
+            Some(SlashInvocation::Permissions | SlashInvocation::PermissionsArguments) => {
+                return None;
+            }
+            Some(SlashInvocation::Command(_) | SlashInvocation::Compact) => {
+                return Some(self.decline_send(
+                    target,
+                    SendRefusal::SubmissionRejected,
+                    "Answer the plan first, then use this command.",
+                ));
+            }
+            None => {}
         }
         if !runtime.composer_has_draft() {
             return Some(Task::none());
@@ -285,6 +294,38 @@ mod tests {
         );
         // While that is on its way the composer is for messages again.
         assert!(chat.runtime().plan_to_change().is_none());
+    }
+
+    /// A command says nothing of the plan, so it doesn't turn it down. Other
+    /// words that begin with a slash do.
+    #[test]
+    fn a_command_does_not_answer_the_plan() {
+        for (text, command) in [
+            ("/compact", true),
+            ("/review the parser", true),
+            ("/src/parser.rs stays as it is", false),
+        ] {
+            let mut chat = Chat::new();
+            let mut snapshot = (*chat.runtime().snapshot).clone();
+            snapshot.generation += 1;
+            snapshot.capabilities.compact = true;
+            snapshot.commands.push(chat::SlashCommand {
+                name: "review".into(),
+                description: String::new(),
+            });
+            show_chat_snapshot_for_test(&mut chat.app, chat.card, snapshot);
+            chat.asks(vec![plan("plan", "# One")]);
+            chat.types(text);
+            chat.sends();
+            let runtime = chat.runtime();
+            assert_eq!(runtime.commands.answering("plan"), !command, "{text}");
+            assert_eq!(runtime.commands.is_idle(), command, "{text}");
+            if command {
+                assert!(runtime.composer_note().unwrap().contains("the plan first"));
+            }
+            let kept = if command { text } else { "" };
+            assert_eq!(chat.draft().0, kept);
+        }
     }
 
     #[test]

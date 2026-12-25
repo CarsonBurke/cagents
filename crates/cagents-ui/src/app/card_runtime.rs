@@ -122,6 +122,11 @@ pub(super) struct BrowserRuntime {
     /// [`browser_view::reports_typing`]: super::browser_view::reports_typing
     pub(super) typing: Option<ChromeControl>,
     pub(super) address_error: bool,
+    /// Its page's certificate can't be verified, and the person let it stand.
+    pub(super) unverified: bool,
+    /// Its page can't load more until it is reloaded, and the person hasn't
+    /// put that off.
+    pub(super) cut_off: bool,
     /// The pointer's shape over the page, from engines that report it.
     pub(super) cursor: Option<cosmic::iced::mouse::Interaction>,
     pub(super) load_state: Option<String>,
@@ -361,25 +366,6 @@ impl CardRuntime {
             Self::Browser(_) => false,
         }
     }
-
-    /// Whether the user may discard unsaved changes on this pane to close it.
-    pub(super) fn can_abandon_unsaved_changes(&self) -> bool {
-        match self {
-            Self::Repository(runtime) => runtime.can_abandon_unsaved_changes(),
-            Self::Loading
-            | Self::Failed(_)
-            | Self::Completed
-            | Self::Terminal(_)
-            | Self::Chat(_)
-            | Self::PullRequests(_)
-            | Self::Settings
-            | Self::Accounts
-            | Self::Automations
-            | Self::Work => false,
-            #[cfg(target_os = "linux")]
-            Self::Browser(_) => false,
-        }
-    }
 }
 
 /// The pull request card: a review beside a standalone repository runtime
@@ -407,6 +393,16 @@ pub(super) struct PullRequestPane {
     pub(super) from_candidates: Option<u64>,
     /// Lines of it on their way to the chat of whoever made it.
     pub(super) asking_about: Vec<AskedLines>,
+    /// The file last chosen was opened from its row with the keyboard; see
+    /// [`super::Cagents::return_to_file_row`].
+    pub(super) opened_file: Option<OpenedFile>,
+}
+
+/// A file opened from its row in a pull request pane's file list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct OpenedFile {
+    /// Whether its diff takes the keyboard once it is drawn.
+    pub(super) owed: bool,
 }
 
 impl PullRequestPane {
@@ -699,6 +695,8 @@ pub(super) fn workspace_destination(action: &SidebarAction) -> Option<WorkspaceD
 pub(super) struct SourceControlMutation {
     pub(super) id: uuid::Uuid,
     pub(super) kind: MutationKind,
+    /// The operation the worktree was in the middle of as this began.
+    pub(super) during: Option<crate::repository::OperationKind>,
     pub(super) commit_revision: Option<u64>,
     pub(super) cancellation: CancellationToken,
     pub(super) wait: sidebar::MutationWait,
@@ -755,7 +753,6 @@ mod tests {
             assert_eq!(runtime.restart_blocker(), None);
             assert!(!runtime.blocks_navigation());
             assert!(!runtime.is_saving());
-            assert!(!runtime.can_abandon_unsaved_changes());
         }
     }
 }

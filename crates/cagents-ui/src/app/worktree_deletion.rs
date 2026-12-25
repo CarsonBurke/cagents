@@ -18,6 +18,12 @@ use crate::{
 static REVIEWS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 static DELETIONS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
+/// Takes every review's turn, so that none is asked for.
+#[cfg(test)]
+pub(super) async fn every_review_turn() -> tokio::sync::SemaphorePermit<'static> {
+    REVIEWS.acquire_many(4).await.unwrap()
+}
+
 /// Runs blocking `work` once one of `turns` is free.
 async fn in_turn<T: Send + 'static>(
     turns: &tokio::sync::Semaphore,
@@ -28,13 +34,38 @@ async fn in_turn<T: Send + 'static>(
     tokio::task::spawn_blocking(work).await
 }
 
-/// [`review`], in its turn. `creations` holds this window's worktree
-/// creations, one of which may have stopped before unlocking its worktree.
+/// Cancels its token when it goes.
+#[derive(Default)]
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// [`in_turn`] for `work` that ends early once nobody wants its answer:
+/// dropping this gives the turn back at once and cancels the token `work`
+/// was given.
+async fn while_wanted<T: Send + 'static>(
+    turns: &tokio::sync::Semaphore,
+    work: impl FnOnce(&CancellationToken) -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    let wanted = CancelOnDrop::default();
+    let cancel = wanted.0.clone();
+    in_turn(turns, move || work(&cancel)).await
+}
+
+/// [`review`], in its turn, until this is dropped. `creations` holds this
+/// window's worktree creations, one of which may have stopped before
+/// unlocking its worktree.
 pub(super) async fn reviewed(subject: Subject, creations: Option<Arc<StateStore>>) -> Answer {
-    in_turn(&REVIEWS, move || {
-        review_unlocked(&subject, review, |subject| {
-            creations.is_some_and(|store| clear_abandoned_lock(subject, &store))
-        })
+    while_wanted(&REVIEWS, move |cancel| {
+        review_unlocked(
+            &subject,
+            |subject| review(subject, cancel),
+            |subject| creations.is_some_and(|store| clear_abandoned_lock(subject, &store, cancel)),
+        )
     })
     .await
     .unwrap_or_else(|error| Answer::unknown(&error.to_string()))
@@ -186,6 +217,12 @@ impl Checks {
     pub(super) fn answer(&self, worktree: WorktreeId) -> Option<&Answer> {
         self.checks.get(&worktree)?.1.as_ref()
     }
+
+    /// The number of the question about `worktree` that waits for its answer.
+    pub(super) fn pending(&self, worktree: WorktreeId) -> Option<u64> {
+        let (number, answer) = self.checks.get(&worktree)?;
+        answer.is_none().then_some(*number)
+    }
 }
 
 /// Why a confirmed deletion stopped, and whether its row may simply run it
@@ -220,7 +257,8 @@ pub struct Done {
     /// By which its creation is released; `None` for a device's worktree or
     /// one whose folder was already gone.
     pub(super) worktree: Option<RemovedWorktree>,
-    /// The unsaved work the person was told would be saved.
+    /// The unsaved work the person was told would be saved, or commits the
+    /// worktree had moved away from.
     pub(super) saved: Option<Saved>,
     pub(super) branch: BranchOutcome,
 }
@@ -230,6 +268,8 @@ pub struct Done {
 pub(super) enum BranchOutcome {
     #[default]
     Kept,
+    /// It had none, or its device is too old to say whether it had.
+    Unstated,
     Deleted,
     /// Why it was kept although its deletion was confirmed.
     DeletionFailed(String),
@@ -237,26 +277,55 @@ pub(super) enum BranchOutcome {
     Unknown,
 }
 
-/// Where a finished deletion saved a worktree's unsaved work, and what it was.
+/// What a finished deletion saved of a worktree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Held {
+    /// Uncommitted changes.
+    Changes,
+    /// Commits no branch holds, with any uncommitted changes.
+    Work,
+    /// Unsaved work that no snapshot can hold. A snapshot was made all the
+    /// same: of commits it had moved away from, or by an older daemon.
+    Remainder,
+    /// Only commits it had moved away from; nothing in it was unsaved.
+    MovedAwayFrom,
+}
+
+/// Where a finished deletion saved what a worktree held, and what it was.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Saved {
-    /// Commits no branch holds, which the snapshot's first parent keeps.
-    commits: bool,
+    held: Held,
+    /// The ignored files that went with the folder, by name, which no snapshot
+    /// keeps; `None` when there were none.
+    pub(super) ignored: Option<String>,
     /// `None` when the answer that named it was lost.
     pub(super) refname: Option<String>,
 }
 
 impl Saved {
     pub(super) fn from_review(review: &Review, refname: Option<String>) -> Option<Self> {
-        let inspection = review.inspection()?;
-        let Verdict::Unsaved { unreachable, .. } = inspection.verdict else {
-            return None;
+        let inspection = review.inspection();
+        let keeps_work = inspection.is_some_and(|inspection| inspection.snapshot_keeps_work());
+        let held = match inspection.map(|inspection| &inspection.verdict) {
+            Some(Verdict::Unsaved {
+                unreachable: true, ..
+            }) if keeps_work => Held::Work,
+            Some(_) if keeps_work => Held::Changes,
+            // No review promised these, so only a snapshot tells of them.
+            _ if refname.is_none() => return None,
+            Some(Verdict::Unsaved { .. }) => Held::Remainder,
+            _ => Held::MovedAwayFrom,
         };
-        let files = inspection.staged + inspection.modified + inspection.untracked > 0;
-        (files || unreachable).then_some(Self {
-            commits: unreachable,
+        Some(Self {
+            held,
+            ignored: inspection.and_then(left_out),
             refname,
         })
+    }
+
+    /// Whether it surely has unsaved work.
+    pub(super) fn unsaved(&self) -> bool {
+        matches!(self.held, Held::Changes | Held::Work)
     }
 }
 
@@ -281,19 +350,23 @@ fn review_unlocked(
 
 /// Unlocks the worktree if a creation in `store` locked it and stopped
 /// before unlocking it. Any other lock stays. Blocks.
-fn clear_abandoned_lock(subject: &Subject, store: &StateStore) -> bool {
+fn clear_abandoned_lock(
+    subject: &Subject,
+    store: &StateStore,
+    cancellation: &CancellationToken,
+) -> bool {
     // A device's worktree is not in a repository Git can open here.
     if subject.device_main.is_some() {
         return false;
     }
     let git = RepositoryService::system("git");
-    let cancellation = CancellationToken::new();
     let (repository, path) = (&subject.repository, &subject.path);
-    let cleared = match git.classify_worktree_lock(store, repository, path, &cancellation) {
+    let cleared = match git.classify_worktree_lock(store, repository, path, cancellation) {
         Ok(WorktreeLockStatus::Stale(creation)) => {
-            git.unlock_stale_worktree(store, repository, path, creation, &cancellation)
+            git.unlock_stale_worktree(store, repository, path, creation, cancellation)
         }
         Ok(_) => return false,
+        Err(_) if cancellation.is_cancelled() => return false,
         Err(error) => Err(error),
     };
     cleared
@@ -307,12 +380,13 @@ fn clear_abandoned_lock(subject: &Subject, store: &StateStore) -> bool {
         .is_ok()
 }
 
-/// Asks the daemon what deleting the worktree would lose. Blocks.
-pub(super) fn review(subject: &Subject) -> Answer {
+/// Asks the daemon what deleting the worktree would lose, until `cancel`
+/// ends the wait. Blocks.
+fn review(subject: &Subject, cancel: &CancellationToken) -> Answer {
     review_with(
         subject,
-        crate::device_service::request_worktree_deletion,
-        crate::device_service::request_worktree_removal_check,
+        |request| crate::device_service::request_worktree_deletion_unless(request, cancel),
+        |main, name| crate::device_service::request_worktree_removal_check(main, name, cancel),
     )
 }
 
@@ -334,7 +408,7 @@ fn review_with(
         Ok(Some(_)) => Answer::unknown("cagents gave an unexpected answer"),
         Ok(None) => {
             let Some(main) = &subject.device_main else {
-                return Answer::Refused(OUTDATED_SERVICE.into());
+                return Answer::Refused(outdated_service());
             };
             let Some(name) = project_ui::device_worktree_name(main, &subject.path) else {
                 return Answer::Refused(project_ui::DEVICE_WORKTREE_OUTSIDE.into());
@@ -358,8 +432,9 @@ fn review_with(
     }
 }
 
-const OUTDATED_SERVICE: &str = "cagents' background service is older than this window and can't \
-     check what would be lost. Restart it, then try again.";
+fn outdated_service() -> String {
+    crate::device_service::selected_outdated("can't check what would be lost")
+}
 
 /// Deletes the worktree on the person's `consent`. Blocks.
 pub(super) fn delete(subject: &Subject, consent: &Consent) -> Result<Done, Failure> {
@@ -398,7 +473,10 @@ fn delete_on_older_device(
         .as_deref()
         .ok_or_else(|| Failure::reconfirm(WORKTREE_CHANGED))?;
     project_ui::delete_device_worktree(subject, main, identity.cloned(), remove, is_listed)
-        .map(|()| Done::default())
+        .map(|()| Done {
+            branch: BranchOutcome::Unstated,
+            ..Done::default()
+        })
         .map_err(|reason| {
             // A device daemon may word it as an older release did.
             if is_worktree_changed(&reason) {
@@ -427,6 +505,17 @@ fn delete_reviewed(
         discard: review.loses_content(),
         delete_branch,
     }));
+    let branch = match &review.content {
+        Content::Inspected(inspection) | Content::WithDiscards { inspection, .. } => {
+            &inspection.branch
+        }
+        Content::Missing { branch, .. } | Content::Disconnected { branch, .. } => branch,
+    };
+    let not_deleted = if branch.is_some() {
+        BranchOutcome::Kept
+    } else {
+        BranchOutcome::Unstated
+    };
     match ask(request) {
         Ok(Some(Reply::Deleted(deleted))) => Ok(Done {
             worktree: deleted.worktree,
@@ -434,19 +523,19 @@ fn delete_reviewed(
             branch: match (deleted.deleted_branch, deleted.branch_error) {
                 (Some(_), _) => BranchOutcome::Deleted,
                 (None, Some(error)) => BranchOutcome::DeletionFailed(error),
-                (None, None) => BranchOutcome::Kept,
+                (None, None) => not_deleted,
             },
         }),
         Ok(Some(Reply::Changed { reason })) => Err(Failure::reconfirm(reason)),
         Ok(Some(Reply::Reviewed(_))) => Err(Failure::retry("cagents gave an unexpected answer.")),
-        Ok(None) => Err(Failure::reconfirm(OUTDATED_SERVICE)),
+        Ok(None) => Err(Failure::reconfirm(outdated_service())),
         // A lost answer may follow a finished deletion.
         Err(WorktreeDeletionError::Unanswered(_)) if is_listed() == Ok(false) => Ok(Done {
             saved: Saved::from_review(review, None),
             branch: if delete_branch {
                 BranchOutcome::Unknown
             } else {
-                BranchOutcome::Kept
+                not_deleted
             },
             ..Done::default()
         }),
@@ -511,6 +600,52 @@ pub(super) fn landed_branch(review: &Review) -> Option<&str> {
     })
 }
 
+/// Whether `answer` has nothing for the person to read or choose before the
+/// worktree goes: no work that isn't on a branch, no ignored files that may be
+/// theirs, no discard to undo, no agent at work, no terminal, no refusal, and
+/// no branch that could go too. This names all that is fine, so whatever else a
+/// review may come to say has to be shown first.
+pub(super) fn nothing_to_show(answer: &Answer) -> bool {
+    let Answer::Reviewed(review) = answer else {
+        return false;
+    };
+    let Review {
+        content: Content::Inspected(inspection),
+        merged_pull_request: _,
+        // They stay on the branch.
+        unpushed: _,
+        sessions,
+    } = &**review
+    else {
+        return false;
+    };
+    let crate::worktree_content::Inspection {
+        path: _,
+        branch: _,
+        head: _,
+        verdict,
+        landed_in: _,
+        staged,
+        modified,
+        untracked,
+        untracked_bytes: _,
+        filtered,
+        nested,
+        ignored: _,
+        ignored_total: _,
+        token,
+    } = inspection;
+    *verdict == Verdict::CommitsKept
+        && [staged, modified, untracked].into_iter().all(|n| *n == 0)
+        && filtered.is_empty()
+        && nested.is_empty()
+        && notable_ignored(inspection).is_none()
+        && token.is_some()
+        && sessions
+            .iter()
+            .all(|session| session.kind == SessionKind::Chat && !session.working)
+}
+
 /// Whether the branch goes too unless the person says otherwise: its pull
 /// request merged at the very commit the worktree is on.
 pub(super) fn deletes_branch_by_default(review: &Review) -> bool {
@@ -530,8 +665,8 @@ pub(super) enum Telling {
 pub(super) fn consequences(review: &Review, telling: Telling) -> Consequences {
     let mut said = Consequences::default();
     let inspection = match &review.content {
-        Content::Inspected(inspection) => inspection,
-        Content::Missing { branch, .. } => {
+        Content::Inspected(inspection) | Content::WithDiscards { inspection, .. } => inspection,
+        Content::Missing { branch, .. } | Content::Disconnected { branch, .. } => {
             said.kept.push(match branch {
                 Some(branch) => format!(
                     "Its folder isn't there. This removes Git's record of it and keeps the \
@@ -540,9 +675,14 @@ pub(super) fn consequences(review: &Review, telling: Telling) -> Consequences {
                 None => "Its folder isn't there. This removes Git's record of it.".to_owned(),
             });
             said.lost.push(
-                "If you moved the folder or its disk isn't connected, cancel: Git needs the \
-                 record to use it again."
-                    .to_owned(),
+                if matches!(review.content, Content::Disconnected { .. }) {
+                    "It may be on a disk that isn't connected. If so, cancel and connect the \
+                     disk: Git needs the record to use it again."
+                } else {
+                    "If you moved the folder or its disk isn't connected, cancel: Git needs the \
+                     record to use it again."
+                }
+                .to_owned(),
             );
             return said;
         }
@@ -645,6 +785,9 @@ pub(super) fn consequences(review: &Review, telling: Telling) -> Consequences {
     if let Some(ignored) = notable_ignored(inspection) {
         said.lost.push(ignored);
     }
+    if let Content::WithDiscards { discarded, .. } = &review.content {
+        said.lost.push(discarded.clone());
+    }
     said
 }
 
@@ -668,6 +811,30 @@ fn notable_ignored(inspection: &crate::worktree_content::Inspection) -> Option<S
         .then(|| format!("Ignored files will be lost: {}.", named(&notable, unlisted)))
 }
 
+/// The names of all ignored files, those a person may have made first, since
+/// tools make the others again.
+fn left_out(inspection: &crate::worktree_content::Inspection) -> Option<String> {
+    let total = inspection.ignored_total as usize;
+    if total == 0 {
+        return None;
+    }
+    let disposable = crate::repository::default_disposable_ignored_directories();
+    let (mut names, _) = crate::repository::ignored_beyond(
+        &disposable,
+        &inspection.ignored,
+        inspection.ignored_total,
+    );
+    for entry in &inspection.ignored {
+        if !names.contains(&entry.path.as_str()) {
+            names.push(&entry.path);
+        }
+    }
+    Some(named(
+        &names,
+        total.saturating_sub(inspection.ignored.len()),
+    ))
+}
+
 fn short_ref(name: &str) -> &str {
     ["refs/remotes/", "refs/heads/", "refs/tags/"]
         .iter()
@@ -679,6 +846,7 @@ fn short_ref(name: &str) -> &str {
 /// group's list says it of each.
 pub(super) fn group_consequences<'a>(reviews: impl Iterator<Item = &'a Review>) -> Consequences {
     let (mut saved, mut unpushed, mut ignored, mut missing) = (0, 0, 0, 0);
+    let mut discarded = 0;
     for review in reviews {
         let Some(inspection) = review.inspection() else {
             missing += 1;
@@ -692,6 +860,7 @@ pub(super) fn group_consequences<'a>(reviews: impl Iterator<Item = &'a Review>) 
                 && review.unpushed.is_some_and(|commits| commits > 0),
         );
         ignored += usize::from(notable_ignored(inspection).is_some());
+        discarded += usize::from(matches!(review.content, Content::WithDiscards { .. }));
     }
     let has = |n: usize, what: &str| {
         format!(
@@ -714,6 +883,12 @@ pub(super) fn group_consequences<'a>(reviews: impl Iterator<Item = &'a Review>) 
         said.lost.push(format!(
             "{} that will be lost, named above.",
             has(ignored, "ignored files")
+        ));
+    }
+    if discarded > 0 {
+        said.lost.push(format!(
+            "{} that Undo can't put back afterwards, named above.",
+            has(discarded, "discarded files")
         ));
     }
     if unpushed > 0 {
@@ -843,49 +1018,124 @@ pub(super) fn older_device_note(several: bool) -> String {
     )
 }
 
-/// How the window reports a finished deletion and what became of its
-/// `branch`, with the unsaved work every recent one `saved`. Several can
-/// finish together, so it names whose work that is.
-pub(super) fn report(saved: &[(String, Saved)], branch: &BranchOutcome) -> TransientNotice {
-    let deleted = match branch {
-        BranchOutcome::DeletionFailed(error) => {
-            return with_retrieval(
-                TransientNotice::warning(
-                    Raised::Asked,
-                    format!(
-                        "Worktree deleted, but its branch was kept: {}.",
-                        error.trim_end_matches('.')
-                    ),
-                ),
-                saved,
-            );
+/// A worktree a finished deletion removed, as its notice names it.
+#[derive(Debug, Clone)]
+pub(super) struct Gone {
+    pub(super) project: ProjectId,
+    /// Its name in the sidebar.
+    pub(super) label: String,
+    pub(super) branch: BranchOutcome,
+    /// The snapshot of what it held. A worktree made and deleted again has
+    /// the same name, but another snapshot.
+    pub(super) snapshot: Option<String>,
+}
+
+/// How the window reports that `latest` is gone, together with the `earlier`
+/// ones deleted alongside it and what any of them `saved`. Several finish one
+/// after another, so each report is of all of them so far. What went wrong is
+/// of the latest alone.
+pub(super) fn report(
+    earlier: &[Gone],
+    latest: &Gone,
+    saved: &[(String, Saved)],
+) -> TransientNotice {
+    let label = &latest.label;
+    let problem = match &latest.branch {
+        BranchOutcome::DeletionFailed(error) => Some(format!(
+            "Deleted worktree {label}, but its branch was kept: {}.",
+            error.trim_end_matches('.')
+        )),
+        BranchOutcome::Unknown => Some(format!(
+            "Deleted worktree {label}, but cagents couldn't confirm that its branch was too."
+        )),
+        BranchOutcome::Kept | BranchOutcome::Unstated | BranchOutcome::Deleted => None,
+    };
+    if let Some(problem) = problem {
+        return with_retrieval(TransientNotice::warning(Raised::Asked, problem), saved);
+    }
+    let deleted = if earlier.is_empty() {
+        match latest.branch {
+            BranchOutcome::Deleted => format!("Deleted worktree {label} and its branch."),
+            BranchOutcome::Kept if saved.is_empty() => {
+                format!("Deleted worktree {label}; branch kept.")
+            }
+            _ => format!("Deleted worktree {label}."),
         }
-        BranchOutcome::Unknown => {
-            return with_retrieval(
-                TransientNotice::warning(
-                    Raised::Asked,
-                    "Worktree deleted, but cagents couldn't confirm that its branch was too.",
-                ),
-                saved,
-            );
+    } else {
+        let all = || earlier.iter().chain([latest]);
+        let labels: Vec<_> = all().map(|gone| gone.label.as_str()).collect();
+        let (n, names) = (labels.len(), named(&labels, 0));
+        let branches = all()
+            .filter(|gone| gone.branch == BranchOutcome::Deleted)
+            .count();
+        let kept = all().all(|gone| {
+            matches!(
+                gone.branch,
+                BranchOutcome::Kept | BranchOutcome::DeletionFailed(_)
+            )
+        });
+        if branches == n {
+            format!("Deleted {n} worktrees and their branches: {names}.")
+        } else if branches > 0 {
+            format!(
+                "Deleted {n} worktrees: {names}. {} deleted too.",
+                count(branches, "branch was", "branches were")
+            )
+        } else if saved.is_empty() && kept {
+            format!("Deleted {n} worktrees: {names}; branches kept.")
+        } else {
+            format!("Deleted {n} worktrees: {names}.")
         }
-        BranchOutcome::Kept => "Worktree deleted",
-        BranchOutcome::Deleted => "Worktree and branch deleted",
     };
     let message = match saved {
-        [] if *branch == BranchOutcome::Kept => format!("{deleted}; branch kept."),
-        [] => format!("{deleted}."),
-        [(label, one)] => format!(
-            "{deleted}. Unsaved {} from {label} {} in a Git snapshot.",
-            if one.commits { "work" } else { "changes" },
-            if one.commits { "is" } else { "are" },
-        ),
-        several => format!(
-            "{deleted}. Unsaved work from {} worktrees is in Git snapshots.",
-            several.len()
-        ),
+        [] => deleted,
+        [(label, one)] => {
+            // Named already when it is the only one.
+            let alone = earlier.is_empty() && *label == latest.label;
+            let from = if alone {
+                String::new()
+            } else {
+                format!(" from {label}")
+            };
+            let kept = match one.held {
+                Held::Changes => format!("Unsaved changes{from} are"),
+                Held::Work => format!("Unsaved work{from} is"),
+                Held::Remainder => {
+                    let whose = if alone { "it" } else { label.as_str() };
+                    format!("What Git could save of {whose} is")
+                }
+                Held::MovedAwayFrom => {
+                    let whose = if alone { "it" } else { label.as_str() };
+                    format!("Commits {whose} had moved away from are")
+                }
+            };
+            format!("{deleted} {kept} in a Git snapshot.")
+        }
+        several => {
+            let n = several.len();
+            let unsaved = several.iter().filter(|(_, saved)| saved.unsaved()).count();
+            let kept = if several
+                .iter()
+                .any(|(_, saved)| saved.held == Held::Remainder)
+            {
+                format!("What Git could save of {n} of them is")
+            } else if unsaved == n {
+                format!("Unsaved work from {n} of them is")
+            } else if unsaved == 0 {
+                format!("Commits {n} of them had moved away from are")
+            } else {
+                format!("Work from {n} of them is")
+            };
+            format!("{deleted} {kept} in Git snapshots.")
+        }
     };
-    with_retrieval(TransientNotice::success(Raised::Asked, message), saved)
+    let notice = TransientNotice::success(Raised::Asked, message);
+    if saved.is_empty() {
+        // The next report names these too, so it takes this one's place.
+        notice.with_key(NoticeKey::WorktreesDeleted)
+    } else {
+        with_retrieval(notice, saved)
+    }
 }
 
 /// Adds how to get back what finished deletions saved, which no later notice
@@ -909,7 +1159,7 @@ pub(super) fn with_retrieval(
         |device| format!("cagents --device={}", device.name),
     );
     let details = [
-        lines("To bring a worktree back with its work, run:", &|saved| {
+        lines("To bring a worktree back, run:", &|saved| {
             let refname = saved.refname.as_ref()?;
             let name = refname.rsplit('/').next().unwrap_or(refname);
             Some(format!("{program} work restore {name}"))

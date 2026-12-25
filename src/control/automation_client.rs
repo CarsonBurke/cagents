@@ -210,7 +210,7 @@ fn baseline_lacks(operation: &Request) -> Option<&'static str> {
         Request::PromptAnswering
         | Request::SetSessionPrompts { .. }
         | Request::PromptDecisions { .. } => Some(ANSWERING),
-        Request::Create { definition }
+        Request::Create { definition, .. }
         | Request::Edit { definition, .. }
         | Request::Propose { definition, .. } => {
             if definition.when.answers_prompts() {

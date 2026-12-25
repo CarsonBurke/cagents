@@ -1485,6 +1485,44 @@ pub(crate) mod tests {
         host.lock().unwrap().register_client(1);
         host
     }
+
+    #[test]
+    fn a_page_being_opened_to_read_keeps_its_account_from_removal() {
+        use crate::host::chat::capacity::Holder;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("account");
+        std::fs::create_dir(&path).unwrap();
+        let home = Home::capture(path.clone()).unwrap();
+        let mut session = crate::chat::fresh_session(
+            Provider::Claude,
+            crate::model::TerminalId::new(),
+            root.path().into(),
+            &Account::system(Provider::Claude),
+        )
+        .unwrap();
+        let variable = crate::account::home_variable(Provider::Claude).unwrap();
+        session.launch.recipe.unset_environment.remove(variable);
+        session
+            .launch
+            .recipe
+            .environment
+            .insert(variable.into(), path.to_str().unwrap().into());
+        let host = host();
+        for holder in [Holder::Owner, Holder::Reader] {
+            host.lock()
+                .unwrap()
+                .chat_spawning
+                .hold(session.id, session.clone(), holder);
+            let account = Account::system(Provider::Claude);
+            let refused = removal::ensure_unoccupied(&host, &account, &home, &[]).unwrap_err();
+            assert!(
+                refused.message.contains("still starting on this account"),
+                "{holder:?}: {refused:?}"
+            );
+        }
+    }
+
     #[test]
     fn startup_account_home_absence_can_be_repaired_but_replacement_is_invalid() {
         let root = tempfile::tempdir().unwrap();
@@ -2291,7 +2329,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn automatic_worktree_cleanup_refuses_while_account_operands_are_reserved() {
+    fn the_account_lifecycle_is_idle_only_while_nothing_is_reserved() {
         let root = tempfile::tempdir().unwrap();
         let homes = Homes::at(root.path().join("homes"));
         let store = Store::at(root.path().join("registry"));
@@ -2305,21 +2343,8 @@ pub(crate) mod tests {
         let gate = host.lock().unwrap().control_gate.clone();
         let _writer = gate.try_exclusive().unwrap();
         assert!(ensure_idle(&host).unwrap_err().retryable);
-        let error = host
-            .lock()
-            .unwrap()
-            .allow_automatic_worktree_cleanup(1, &[])
-            .unwrap_err();
-        assert!(error.contains("account operation"));
         drop(reservation);
         assert!(ensure_idle(&host).is_ok());
-        assert_eq!(
-            host.lock()
-                .unwrap()
-                .allow_automatic_worktree_cleanup(1, &[])
-                .unwrap_err(),
-            "A window has not established directory protection"
-        );
     }
     #[test]
     fn empty_codex_home_never_proves_foreign_home_for_a_reserved_working_directory() {

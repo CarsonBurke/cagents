@@ -103,7 +103,10 @@ struct Metadata {
 
 /// The room an image's preview wants in a table: columns of them share the
 /// reading measure evenly.
-const PREVIEW: Measure = Measure { line: 60, word: 24 };
+const PREVIEW: Measure = Measure {
+    line: 3_600,
+    word: 1_410,
+};
 
 /// How much room a cell's content wants. A table cell holds inline text, which
 /// the parser gives as paragraphs, and at most an image among it.
@@ -111,9 +114,7 @@ fn measure_of_items(items: &[markdown::Item]) -> Measure {
     let mut measure = Measure::default();
     for item in items {
         let next = match item {
-            markdown::Item::Paragraph(text) | markdown::Item::Heading(_, text) => {
-                text.with_str(Measure::of_text)
-            }
+            markdown::Item::Paragraph(text) | markdown::Item::Heading(_, text) => text.measure(),
             // A preview wants room to be judged, whatever its name's length.
             markdown::Item::Image { url, .. }
                 if matches!(
@@ -123,7 +124,7 @@ fn measure_of_items(items: &[markdown::Item]) -> Measure {
             {
                 PREVIEW
             }
-            markdown::Item::Image { alt, .. } => alt.with_str(Measure::of_text),
+            markdown::Item::Image { alt, .. } => alt.measure(),
             markdown::Item::CodeBlock { code, .. } => Measure::of_text(code),
             markdown::Item::Quote(items) => measure_of_items(items),
             markdown::Item::List { bullets, .. } => bullets
@@ -1190,10 +1191,19 @@ mod tests {
         assert_eq!(
             document.columns(&[0]),
             [
-                Measure { line: 2, word: 2 },
-                Measure { line: 10, word: 10 },
-                // A wide character counts two.
-                Measure { line: 35, word: 20 },
+                Measure {
+                    line: 126,
+                    word: 126
+                },
+                // Inline code, with its room.
+                Measure {
+                    line: 590,
+                    word: 590
+                },
+                Measure {
+                    line: 1_829,
+                    word: 978
+                },
             ],
         );
         assert!(document.columns(&[0, 1]).is_empty(), "a row is no table");

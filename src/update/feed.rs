@@ -18,6 +18,7 @@
 //! Generation 1, up to 0.2.3, reads `release-metadata.json` and accepts one
 //! signature; 0.2.4 begins generation 2.
 use super::*;
+use crate::install::signature::{self, Purpose};
 use std::{collections::BTreeMap, os::unix::net::UnixStream};
 
 pub(super) struct VerifiedAssets {
@@ -75,6 +76,54 @@ pub(super) struct Feed {
     keys: Vec<signature::TrustedKey>,
 }
 
+/// Where this build's updates come from and whose signatures it trusts, for
+/// the service, which reads the feed in its own way.
+pub struct Source {
+    /// An `https://` address or a `file:///` folder with the public layout.
+    pub base: String,
+    /// The name of the signed metadata this build reads.
+    pub metadata: &'static str,
+    pub repository: &'static str,
+    pub target: &'static str,
+    pub keys: Vec<signature::TrustedKey>,
+}
+
+/// # Errors
+///
+/// Why this build cannot update itself, as a sentence for a person.
+pub fn source() -> Result<Source, String> {
+    Ok(Source {
+        keys: trusted_keys()?,
+        base: base()?,
+        metadata: GENERATIONS[GENERATION - 1].0,
+        repository: REPOSITORY,
+        target: NATIVE.target,
+    })
+}
+
+fn trusted_keys() -> Result<Vec<signature::TrustedKey>, String> {
+    let keys = signature::trusted_keys().map_err(|error| error.to_string())?;
+    if keys.is_empty() {
+        return Err("This build cannot verify releases, so it does not offer updates.".into());
+    }
+    Ok(keys)
+}
+
+fn base() -> Result<String, String> {
+    let base = match std::env::var(FEED_OVERRIDE) {
+        Ok(base) if cfg!(feature = "development") || signature::rehearsal_build() => base,
+        _ => PUBLIC_FEED.to_owned(),
+    };
+    let base = base.trim_end_matches('/');
+    if base.starts_with("file:///") || base.starts_with("https://") {
+        Ok(base.to_owned())
+    } else {
+        Err(format!(
+            "{FEED_OVERRIDE} must be an https:// or file:/// URL."
+        ))
+    }
+}
+
 #[derive(Deserialize)]
 struct Metadata {
     schema_version: u32,
@@ -111,24 +160,12 @@ impl Feed {
     /// The feed this build reads, or why it cannot update itself: a plain
     /// sentence for the About page rather than a failure to retry.
     pub(super) fn configured() -> Result<Self, String> {
-        let keys = signature::trusted_keys().map_err(|error| error.to_string())?;
-        if keys.is_empty() {
-            return Err("This build cannot verify releases, so it does not offer updates.".into());
-        }
+        let keys = trusted_keys()?;
         if !curl_available() {
             return Err("Install curl to receive updates.".into());
         }
-        let base = match std::env::var(FEED_OVERRIDE) {
-            Ok(base) if cfg!(feature = "development") || signature::rehearsal_build() => base,
-            _ => PUBLIC_FEED.to_owned(),
-        };
-        let base = base.trim_end_matches('/').to_owned();
+        let base = base()?;
         let local = base.starts_with("file:///");
-        if !local && !base.starts_with("https://") {
-            return Err(format!(
-                "{FEED_OVERRIDE} must be an https:// or file:/// URL."
-            ));
-        }
         Ok(Self { base, local, keys })
     }
 
@@ -209,7 +246,7 @@ impl Feed {
         };
         let signature = String::from_utf8(signature)
             .map_err(|_| invalid("the release signature is malformed"))?;
-        signature::verify(&metadata, &signature, &self.keys)?;
+        signature::verify(Purpose::Release, &metadata, &signature, &self.keys)?;
         let release = self.parse_for(&metadata, platform, required_protocol)?;
         if release.version != version {
             return Err(invalid(
@@ -665,6 +702,11 @@ mod tests {
     use crate::digest::sha256_hex;
 
     #[test]
+    fn other_computers_are_told_the_platform_that_releases_are_named_for() {
+        assert_eq!(NATIVE.target, crate::install::network::TARGET);
+    }
+
+    #[test]
     fn a_large_release_gets_time_for_a_slow_connection() {
         assert_eq!(download_time(40 << 20), Duration::from_secs(15 * 60));
         // 256 MiB at 64 KiB/s.
@@ -879,7 +921,7 @@ mod tests {
         }
         let bytes = serde_json::to_vec(&value).unwrap();
         let signer = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
-        let (key, signature) = signature::sign_for_test(&signer, &bytes);
+        let (key, signature) = signature::sign_for_test(Purpose::Release, &signer, &bytes);
         for directory in [&release_dir, &latest_dir] {
             fs::write(directory.join(METADATA), &bytes).unwrap();
             fs::write(directory.join(SIGNATURE), &signature).unwrap();
@@ -967,7 +1009,12 @@ mod tests {
         );
         let untrusted = Feed {
             keys: vec![
-                signature::sign_for_test(&ed25519_dalek::SigningKey::from_bytes(&[8; 32]), b"").0,
+                signature::sign_for_test(
+                    Purpose::Release,
+                    &ed25519_dalek::SigningKey::from_bytes(&[8; 32]),
+                    b"",
+                )
+                .0,
             ],
             ..feed
         };
@@ -1000,7 +1047,7 @@ mod tests {
         let bytes = serde_json::to_vec(&value).unwrap();
         let signature: String = signers
             .iter()
-            .map(|signer| signature::sign_for_test(signer, &bytes).1)
+            .map(|signer| signature::sign_for_test(Purpose::Release, signer, &bytes).1)
             .collect();
         for (metadata, sig) in names {
             fs::write(directory.join(metadata), &bytes).unwrap();
@@ -1013,7 +1060,7 @@ mod tests {
         Feed {
             base: format!("file://{}", root.display()),
             local: true,
-            keys: vec![signature::sign_for_test(signer, b"").0],
+            keys: vec![signature::sign_for_test(Purpose::Release, signer, b"").0],
         }
     }
 
@@ -1061,9 +1108,10 @@ mod tests {
         assert_eq!(announced["version"], "0.2.4");
         let tagged = root.path().join("download/v0.2.4");
         signature::verify(
+            Purpose::Release,
             &fs::read(tagged.join(GENERATIONS[0].0)).unwrap(),
             &fs::read_to_string(tagged.join(GENERATIONS[0].1)).unwrap(),
-            &[signature::sign_for_test(&old, b"").0],
+            &[signature::sign_for_test(Purpose::Release, &old, b"").0],
         )
         .unwrap();
 

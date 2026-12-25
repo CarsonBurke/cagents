@@ -140,6 +140,7 @@ pub(super) fn terminal_save_notice_view(
             widget::row::with_children(retry.into_iter().chain([copy]))
                 .spacing(space::XS)
                 .align_y(Alignment::Center)
+                .wrap()
                 .into(),
         ),
     )
@@ -158,7 +159,7 @@ pub(super) fn complete(
 ) -> Result<(TerminalDescriptor, Option<Failure>), String> {
     if endpoint.is_remote()
         && session.transcript_path.is_none()
-        && !crate::account::login::is_sign_in(&session.launch)
+        && crate::terminal::records_output(&session.launch)
     {
         client
             .prepare_terminal_transcript(session.id, Some(reservation.pane.id))
