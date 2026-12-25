@@ -477,6 +477,27 @@ mod steward {
     }
 
     #[test]
+    fn an_item_whose_run_stops_after_its_automation_was_off_says_why() {
+        let mut queue = Queue::new(1);
+        queue.mark(&["a", "b"], Mode::Soft);
+        let claim = queue.take();
+        let run = stopped_at_work(&mut queue.registry, &claim);
+        queue.enabled(false);
+        assert_eq!(queue.entry("a").state, State::Running);
+        queue.enabled(true);
+        stopped_by_limit(&mut queue.registry, run);
+        assert!(!queue.registry.agent_run_is_held(run).unwrap());
+        let agent = claim.firing.agent.unwrap();
+        queue.let_go(run, agent);
+        let entry = queue.entry("a");
+        assert_eq!(entry.state, State::Failed);
+        let note = entry.note.unwrap();
+        assert!(note.contains("paused and resumed"), "{note}");
+        assert_eq!(queue.waiting(), ["b"]);
+        assert!(queue.take().accepted.is_some(), "the next one starts");
+    }
+
+    #[test]
     fn a_finished_item_carries_what_its_agent_said_and_what_ended_with_its_chat() {
         use crate::agent_execution::{ResultSummary, State as RunState, Update};
         let mut queue = Queue::new(1);

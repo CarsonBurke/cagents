@@ -1065,6 +1065,7 @@ impl Cagents {
                         self.reclaim_replaced_closed_chat_draft(pane.id, source, canonical);
                         self.adopt_shared_chat_identity(pane.id, source, canonical);
                     }
+                    self.return_detached_chat(pane.id, &pane.kind);
                     let card = CardState {
                         id: pane.id,
                         generation: self.durable.generation,
@@ -1448,9 +1449,11 @@ impl Cagents {
     /// lists: storage holds its tombstone, and an identity is never reopened.
     /// A fenced pane has a close of its own, and so does a chat whose
     /// started conversation is stopping, or that the daemon refused to stop.
+    /// A chat a save only left out was not closed.
     pub(super) fn closed_here(&self, id: CardId) -> bool {
         self.card_state(id).is_some_and(|card| {
-            matches!(&card.existence, Existence::Closed { tombstone }
+            !cagents_window_store::chat_may_return(card)
+                && matches!(&card.existence, Existence::Closed { tombstone }
                 if tombstone.operation_id.is_some()
                     || (!self.shared_views.quarantined.contains(&id)
                         && !self.chat_close_returns_through_stop(id)))
@@ -1752,6 +1755,10 @@ impl Cagents {
     /// reopening the same actor in a future visible run.
     pub(super) fn detach_automation_pane(&mut self, id: CardId) {
         self.keep_unsent_on_automation_hide(id);
+        if let Some(CardKind::Chat(session)) = self.card_state(id).map(|card| &card.kind) {
+            let session = session.clone();
+            self.shared_views.detached_chats.insert(id, session);
+        }
         self.detach_shared_pane(id);
         self.shared_views.attached.remove(&id);
         self.shared_views.retained.remove(&id);
@@ -1762,6 +1769,22 @@ impl Cagents {
         durable.pending_chat_admissions.remove(&id);
         durable.worktree_focus.retain(|_, focused| *focused != id);
         self.worktree_owners.remove(&id);
+    }
+
+    /// Lets a hidden run's chat return as `kind` holds it now, which may be
+    /// another conversation than the one storage last saved for it.
+    pub(in crate::app) fn return_detached_chat(&mut self, id: CardId, kind: &CardKind) {
+        let left_out = self
+            .card_state(id)
+            .filter(|card| cagents_window_store::chat_may_return(card))
+            .and_then(|card| match &card.kind {
+                CardKind::Chat(session) => Some(session.clone()),
+                _ => None,
+            });
+        let saved = self.shared_views.detached_chats.remove(&id).or(left_out);
+        if let (Some(saved), CardKind::Chat(canonical)) = (saved, kind) {
+            self.adopt_shared_chat_identity(id, &saved, canonical);
+        }
     }
 
     /// Whether a pane missing from its shared view should close here. Only a
@@ -1799,6 +1822,7 @@ impl Cagents {
     /// The pane leaves the strip later, in one edit with everything else the
     /// projection changes there: see `SharedViews::strip_detached`.
     pub(super) fn detach_shared_pane(&mut self, id: CardId) {
+        self.note_front_going(id);
         self.clear_retained_editor_change(id);
         self.shared_views.pending_reveals.remove(&id);
         self.shared_views.defaults.remove(&id);
@@ -1863,8 +1887,8 @@ impl Cagents {
     /// read, and any navigation already in flight, where the reader left them.
     ///
     /// `front` is the pane in front before the first pane was detached. Nobody
-    /// here asked for the one that takes its place, unless they moved it away,
-    /// or for the first in a strip, unless they have just opened the strip.
+    /// here asked for the one that takes its place, unless they moved it away or
+    /// closed it, or for the first in a strip, unless they have just opened the strip.
     pub(super) fn finish_shared_viewport_projection(
         &mut self,
         front: Option<CardId>,

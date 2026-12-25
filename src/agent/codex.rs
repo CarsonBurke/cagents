@@ -5,6 +5,7 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
     provider: Provider::Codex,
     executable: "codex",
     aliases: &[],
+    packaged_program: |_| false,
     label: "Codex",
     recognizes_script: |path| {
         matches!(

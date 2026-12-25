@@ -722,15 +722,29 @@ pub(super) fn save_card(
         }
     }
 
+    let resurrection = || {
+        StoreError::InvalidState(Violation::new(
+            CARD_RESURRECTION,
+            format!("tombstoned card {card_id} cannot be resurrected"),
+        ))
+    };
+    // A chat an earlier snapshot only left out, as the pane of an automation's
+    // finished run is when its next run takes the place, was closed by nobody,
+    // so the window can show it again.
+    let returns = stored.is_some_and(|stored| {
+        card.existence.is_open()
+            && stored.snapshot_absence
+            && !stored.unreadable
+            && stored.kind == PersistedCardKind::Chat
+            && kind == PersistedCardKind::Chat
+    });
     if let Some(stored) = stored {
         if stored.existence == StoredExistence::Closed
             && !matches!(card.existence, Existence::Closed { .. })
+            && !returns
             && !(card.existence.is_open() && stored.snapshot_absence && stored.unreadable)
         {
-            return Err(StoreError::InvalidState(Violation::new(
-                CARD_RESURRECTION,
-                format!("tombstoned card {card_id} cannot be resurrected"),
-            )));
+            return Err(resurrection());
         }
         if expected != stored.generation {
             return Err(StoreError::StaleGeneration {
@@ -761,7 +775,16 @@ pub(super) fn save_card(
     if let CardKind::Chat(session) = &card.kind {
         // A conversation offered exactly as stored cannot have changed its
         // identity, so only a changed one is compared with the stored row.
-        validate_chat_identity(transaction, card.id, session, stored.filter(|_| !unchanged))?;
+        validate_chat_identity(transaction, card.id, session, stored.filter(|_| !unchanged))
+            // One returning with another conversation stays closed, which
+            // fails no save barrier, rather than being refused as an edit.
+            .map_err(|error| {
+                if returns && error.refuses_content() {
+                    resurrection()
+                } else {
+                    error
+                }
+            })?;
     }
     if unchanged {
         return Ok(SavedCard {
@@ -879,13 +902,9 @@ fn save_closed_card(
                 "storage refused a closed card's final content; storing its tombstone alone"
             );
             let generation = match stored {
-                Some(stored)
-                    if stored.snapshot_absence
-                        && stored.unreadable
-                        && is_explicit_close(&card.existence) =>
-                {
-                    // The user closed the projection before it could repair
-                    // this row. A later offer must respect that close.
+                Some(stored) if stored.snapshot_absence && is_explicit_close(&card.existence) => {
+                    // The user closed the projection before it could repair or
+                    // reopen this row. A later offer must respect that close.
                     write_card_tombstone(transaction, card.id, stored, &card.existence, timestamp)?
                 }
                 Some(stored) => {
@@ -938,6 +957,12 @@ pub fn is_snapshot_absence(existence: &Existence) -> bool {
             if tombstone.operation_id.is_none()
                 && tombstone.reason.as_deref() == Some(SNAPSHOT_ABSENCE_REASON)
     )
+}
+
+/// Whether `card` is a chat the window left out of a snapshot. Nobody closed
+/// it, so it may be shown again under its own identity, and storage takes it.
+pub fn chat_may_return(card: &CardState) -> bool {
+    matches!(card.kind, CardKind::Chat(_)) && is_snapshot_absence(&card.existence)
 }
 
 pub(super) fn is_explicit_close(existence: &Existence) -> bool {

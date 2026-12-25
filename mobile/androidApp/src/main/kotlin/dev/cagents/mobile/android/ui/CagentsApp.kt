@@ -321,6 +321,8 @@ fun CagentsApp(lock: AppLock, app: AppViewModel = viewModel(), escape: EscapeKey
                         onNext = page.onNext,
                         more = page.more,
                         position = page.position,
+                        onUsage = { openUsage(vm.id) },
+                        onStart = { project, about -> newChat = NewWorkTarget.of(project, computer = vm.id, about = about) },
                     )
                 }
             }

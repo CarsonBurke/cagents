@@ -6,31 +6,35 @@ const HEAD: usize = 16 * 1024;
 const TAIL: usize = 24 * 1024;
 /// A step's input, or the command it ran, beside its output.
 const INPUT: usize = 4 * 1024;
-/// How far past where the end would begin to look for a line that starts one.
+/// The most past what is kept that a cut must save, and that it looks through
+/// for a line to fall on.
 const LINE: usize = 4 * 1024;
 /// Read by [`crate::chat::is_excerpt`]. It gives no size: an answer still
 /// being written is cut again as it grows.
 const GAP: &str = "\u{22ef} The middle is not shown \u{22ef}";
 
-/// Cuts `item` down to what a subagent's transcript can hold.
-pub(super) fn shorten(item: &mut Item) {
+/// Cuts `item` down to what a subagent's transcript can hold, or to about one
+/// part in `share` of that.
+pub(super) fn shorten(item: &mut Item, share: usize) {
+    let mut limit = MAX_SUBAGENT_HISTORY_BYTES;
     match &mut item.content {
         ItemContent::Text { text, .. } | ItemContent::Delivery { body: text, .. } => {
-            prose(text);
+            prose(text, HEAD / share, TAIL / share);
         }
         ItemContent::Command {
             command, output, ..
         } => {
-            printed(command, INPUT, INPUT);
-            printed(output, HEAD, TAIL);
+            printed(command, INPUT / share, INPUT / share);
+            printed(output, HEAD / share, TAIL / share);
         }
         ItemContent::Tool { input, output, .. } => {
-            printed(input, INPUT, INPUT);
-            printed(output, HEAD, TAIL);
+            printed(input, INPUT / share, INPUT / share);
+            printed(output, HEAD / share, TAIL / share);
         }
-        _ => {}
+        // Nothing of it can be cut.
+        _ => limit /= share,
     }
-    if item.content.byte_len() > MAX_SUBAGENT_HISTORY_BYTES {
+    if item.content.byte_len() > limit {
         item.content = ItemContent::Text {
             text: "This step is too long to show here.".into(),
             thinking: false,
@@ -48,11 +52,12 @@ fn reach(kept: usize) -> usize {
 /// Where `text` was cut before, if it was, and otherwise where it is to be
 /// cut; and where its end begins.
 fn ends(text: &str, head: usize, tail: usize) -> Option<(usize, bool, usize)> {
-    if text.len() <= head + tail + LINE {
+    let past = LINE.min((head + tail) / 2);
+    if text.len() <= head + tail + past {
         return None;
     }
     // The cut may close code it falls within, past where it was made.
-    let near = text.ceil_char_boundary(head + LINE);
+    let near = text.ceil_char_boundary(head + past);
     let (start, cut) = match text[..near].find(&format!("\n{GAP}\n")) {
         Some(at) => (at, true),
         None => (text.floor_char_boundary(head), false),
@@ -84,8 +89,8 @@ fn printed(text: &mut String, head: usize, tail: usize) {
 }
 
 /// Markdown, cut so that what is left of it reads as it did.
-fn prose(text: &mut String) {
-    let Some((start, cut, end)) = ends(text, HEAD, TAIL) else {
+fn prose(text: &mut String, head: usize, tail: usize) {
+    let Some((start, cut, end)) = ends(text, head, tail) else {
         return;
     };
     let (kept, rest) = (&text[..start], &text[end..]);
@@ -186,7 +191,7 @@ mod tests {
     #[test]
     fn a_long_answer_keeps_its_start_and_end() {
         let mut item = answer(lines(0, 20_000));
-        shorten(&mut item);
+        shorten(&mut item, 1);
         let shown = text(&item);
         assert!(shown.len() < MAX_SUBAGENT_HISTORY_BYTES * 3 / 4);
         assert!(shown.starts_with("Line 0 é\nLine 1 é\n"));
@@ -204,7 +209,7 @@ mod tests {
             };
             text.push_str(&lines(line, line + 1));
             if text.len() > MAX_SUBAGENT_HISTORY_BYTES {
-                shorten(&mut item);
+                shorten(&mut item, 1);
             }
         }
         let shown = text(&item);
@@ -218,13 +223,25 @@ mod tests {
     }
 
     #[test]
+    fn a_smaller_share_is_cut_out_of_a_larger_one() {
+        let mut item = answer(lines(0, 20_000));
+        for share in [1, 2, 4, 8, 16, 32, 64] {
+            shorten(&mut item, share);
+            let shown = text(&item);
+            assert!(shown.len() < MAX_SUBAGENT_HISTORY_BYTES / share);
+            assert!(shown.starts_with("Line 0 é\n") && shown.ends_with("\nLine 19999 é\n"));
+            assert_eq!(shown.matches(GAP).count(), 1);
+        }
+    }
+
+    #[test]
     fn code_the_cut_falls_within_stays_code() {
         // Indented as in a list, whose code an unindented fence would end.
         for indent in ["", "    "] {
             let fence = format!("{indent}```");
             let code = lines(0, 20_000).replace("Line", &format!("{indent}Line"));
             let mut item = answer(format!("1. Here:\n\n{fence}rust\n{code}{fence}\n\nDone.\n"));
-            shorten(&mut item);
+            shorten(&mut item, 1);
             let shown = text(&item);
             assert_eq!(
                 shown.matches("```").count(),
@@ -241,7 +258,7 @@ mod tests {
         let block = |line: usize| format!("  ```rust\n{}  ```\n\n", lines(line, line + 900));
         let whole: String = (0..20).map(|block_at| block(block_at * 900)).collect();
         let mut item = answer(whole);
-        shorten(&mut item);
+        shorten(&mut item, 1);
         let (start, end) = text(&item).split_once(GAP).unwrap();
         assert!(start.ends_with("é\n  ```\n\n"));
         assert!(end.starts_with("\n\n  ```rust\nLine "));
@@ -265,7 +282,7 @@ mod tests {
             output: lines(0, 20_000),
             status: crate::chat::ToolStatus::Succeeded,
         };
-        shorten(&mut item);
+        shorten(&mut item, 1);
         let ItemContent::Tool { input, output, .. } = &item.content else {
             panic!("{item:?}");
         };
@@ -276,7 +293,7 @@ mod tests {
             query: "x".repeat(MAX_SUBAGENT_HISTORY_BYTES + 1),
             results: Vec::new(),
         };
-        shorten(&mut item);
+        shorten(&mut item, 1);
         assert_eq!(text(&item), "This step is too long to show here.");
     }
 }
