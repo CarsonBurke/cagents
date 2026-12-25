@@ -284,6 +284,49 @@ class ReleaseMetadata(unittest.TestCase):
                 # What an older updater looks up by name is as it was.
                 self.assertNotIn(names[0], (output / "SHA256SUMS").read_text())
 
+    def test_the_metadata_of_a_complete_bundle_gets_its_final_notes_without_the_bundle(self):
+        version = "0.2.20"
+        linux, macos, files = self.desktop_inputs(version)
+        for target in ("x86_64-unknown-linux-gnu", "aarch64-apple-darwin"):
+            for kind in ("files.json", "pieces"):
+                (files / f"cagents-{version}-{target}.{kind}").write_bytes(b"made of the archive")
+        bundle, alone = self.root / "complete", self.root / "release-metadata.json"
+        run("assemble", "--linux", str(linux), "--macos", str(macos), "--files", str(files), "--output", str(bundle),
+            "--version", version, "--source-commit", COMMIT)
+        original = (bundle / "release-metadata.json").read_bytes()
+        alone.write_bytes(original)
+        exact = ("--metadata", str(alone), "--version", version, "--source-commit", COMMIT)
+        self.assertEqual(run("check-listed", *exact).stdout.strip(), hashlib.sha256(original).hexdigest())
+        notes = self.root / "notes.md"
+        notes.write_text("- Final notes\n")
+        digest = run("renote", *exact, "--notes", str(notes)).stdout.strip()
+        self.assertEqual(digest, hashlib.sha256(alone.read_bytes()).hexdigest())
+        self.assertEqual(json.loads(alone.read_bytes()), json.loads(original) | {"notes": "- Final notes\n"})
+        # Beside the bundle's own files it is their metadata, compared with each.
+        shutil.copyfile(alone, bundle / "release-metadata.json")
+        whole = ("check", "--dir", str(bundle), "--version", version, "--source-commit", COMMIT, "--require-assets", "desktop")
+        self.assertEqual(run(*whole).stdout.strip(), digest)
+        (bundle / "install.sh").write_bytes(b"another")
+        self.assertIn("does not match", run(*whole, check=False).stderr)
+
+        listed = json.loads(alone.read_bytes())
+        for change, message in (
+            (listed | {"version": "0.2.21"}, "0.2.21"),
+            (listed | {"source_commit": "b" * 40}, "another source commit"),
+            (listed | {"assets": {name: asset for name, asset in listed["assets"].items() if name != "install.sh"}},
+             "missing assets (install.sh)"),
+            (listed | {"assets": listed["assets"] | {"extra": {"size": 1, "sha256": "0" * 64}}}, "unexpected assets (extra)"),
+            (listed | {"assets": listed["assets"] | {"install.sh": {"size": 1, "sha256": "short"}}}, "install.sh without"),
+        ):
+            with self.subTest(message=message):
+                alone.write_bytes(metadata.encode(change))
+                for command in (("check-listed", *exact), ("renote", *exact, "--notes", str(notes))):
+                    refused = run(*command, check=False)
+                    self.assertEqual(refused.returncode, 1)
+                    self.assertIn(message, refused.stderr)
+        alone.write_text(json.dumps(listed, indent=7))
+        self.assertIn("not written as release metadata is", run("check-listed", *exact, check=False).stderr)
+
     def test_check_refuses_a_changed_added_or_removed_file(self):
         self.write()
         for change, message in (

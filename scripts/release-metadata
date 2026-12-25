@@ -242,24 +242,31 @@ def check_manifest(directory: Path, name: str, members: set[str], assets: dict) 
     require_inventory(seen, members, name)
 
 
-def check_actions_assets(directory: Path, metadata: dict, profile: str) -> None:
-    version, assets = metadata["version"], metadata["assets"]
+def actions_manifests(version: str, profile: str) -> dict[str, set[str]]:
+    """The checksum files of a bundle Actions builds, with what each names."""
     editor = {f"ceditor-{version}-{TARGET}.tar.gz"}
     linux = {f"cagents-{version}-{TARGET}.tar.gz", f"cagents_{version}_amd64.deb",
              f"cagents-{version}-sizes.txt", "install.sh",
              *editor, "SHA256SUMS-ceditor", *appimage_names(version)}
     manifests = {"SHA256SUMS": linux, "SHA256SUMS-ceditor": editor}
-    expected = linux | {"SHA256SUMS"}
     if profile == "desktop":
-        macos = macos_checksum_members(version)
-        expected |= macos | {DARWIN_CHECKSUMS} | desktop_file_lists(version)
-        manifests[DARWIN_CHECKSUMS] = macos
-    require_inventory(set(assets), expected, f"the Actions {profile} bundle")
+        manifests[DARWIN_CHECKSUMS] = macos_checksum_members(version)
+    return manifests
+
+
+def actions_assets(version: str, profile: str) -> set[str]:
+    manifests = actions_manifests(version, profile)
+    return set(manifests).union(*manifests.values(), desktop_file_lists(version) if profile == "desktop" else ())
+
+
+def check_actions_assets(directory: Path, metadata: dict, profile: str) -> None:
+    version, assets = metadata["version"], metadata["assets"]
+    require_inventory(set(assets), actions_assets(version, profile), f"the Actions {profile} bundle")
     if profile == "desktop":
         dmg, alias = dmg_names(version)
         if assets[dmg] != assets[alias]:
             raise Refused(f"{alias} differs from {dmg}")
-    for name, members in manifests.items():
+    for name, members in actions_manifests(version, profile).items():
         check_manifest(directory, name, members, assets)
 
 
@@ -350,11 +357,10 @@ def unique_json_object(fields: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def verified_bundle(directory: Path, version: str | None, source_commit: str | None,
-                    required_assets: str | None) -> tuple[dict, str]:
-    path = directory / METADATA
+def read_document(path: Path, version: str | None, source_commit: str | None) -> tuple[dict, bytes]:
+    """The metadata in PATH, whose files are not compared with it."""
     if path.is_symlink() or not path.is_file():
-        raise Refused(f"{directory} has no regular {METADATA}")
+        raise Refused(f"{path.parent} has no regular {path.name}")
     raw = read_metadata_bytes(path)
     try:
         metadata = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_json_object)
@@ -371,6 +377,38 @@ def verified_bundle(directory: Path, version: str | None, source_commit: str | N
     if (not isinstance(notes, str) or isinstance(protocol, bool) or not isinstance(protocol, int)
             or not isinstance(metadata.get("assets"), dict)):
         raise Refused(f"{METADATA} lacks its notes, protocol or assets")
+    return metadata, raw
+
+
+def listed_bundle(path: Path, version: str, source_commit: str) -> tuple[dict, str]:
+    """The metadata in PATH of a complete desktop bundle that is somewhere else.
+    Whoever publishes it compares every file with the size and digest here."""
+    metadata, raw = read_document(path, version, source_commit)
+    if encode(metadata) != raw:
+        raise Refused(f"{path} is not written as release metadata is")
+    require_inventory(set(metadata["assets"]), actions_assets(version, "desktop"), "the Actions desktop bundle")
+    for name, asset in metadata["assets"].items():
+        if (not isinstance(asset, dict) or set(asset) != {"size", "sha256"} or type(asset["size"]) is not int
+                or asset["size"] <= 0 or not re.fullmatch(r"[0-9a-f]{64}", str(asset["sha256"]))):
+            raise Refused(f"{path} lists {name} without its size or digest")
+    return metadata, hashlib.sha256(raw).hexdigest()
+
+
+def renote(path: Path, version: str, source_commit: str, text: str) -> str:
+    """Replace only the notes in the metadata of a complete bundle."""
+    metadata, _ = listed_bundle(path, version, source_commit)
+    if len(text.encode()) > NOTES_LIMIT:
+        raise Refused(f"release notes exceed {NOTES_LIMIT} bytes")
+    raw = encode(metadata | {"notes": text})
+    require_metadata_size(raw, path)
+    path.write_bytes(raw)
+    return hashlib.sha256(raw).hexdigest()
+
+
+def verified_bundle(directory: Path, version: str | None, source_commit: str | None,
+                    required_assets: str | None) -> tuple[dict, str]:
+    metadata, raw = read_document(directory / METADATA, version, source_commit)
+    protocol, notes = metadata["protocol"], metadata["notes"]
     expected = build(directory, metadata.get("version", ""), metadata.get("source_commit", ""), protocol, notes)
     # JSON preserves the type distinctions that Python equality collapses.
     if encode(metadata) != encode(expected):
@@ -865,6 +903,13 @@ def main() -> int:
     check_parser.add_argument("--version")
     check_parser.add_argument("--source-commit")
     check_parser.add_argument("--require-assets", choices=("linux", "desktop"))
+    for command in ("check-listed", "renote"):
+        listed_parser = commands.add_parser(command)
+        listed_parser.add_argument("--metadata", type=Path, required=True)
+        listed_parser.add_argument("--version", required=True)
+        listed_parser.add_argument("--source-commit", required=True)
+        if command == "renote":
+            listed_parser.add_argument("--notes", type=Path, required=True)
     assemble_parser = commands.add_parser("assemble")
     assemble_parser.add_argument("--linux", type=Path, required=True)
     assemble_parser.add_argument("--macos", type=Path, required=True)
@@ -911,6 +956,11 @@ def main() -> int:
             _, metadata_hash = check(arguments.dir, arguments.version, arguments.source_commit,
                                      arguments.require_assets)
             print(metadata_hash)
+        elif arguments.command == "check-listed":
+            print(listed_bundle(arguments.metadata, arguments.version, arguments.source_commit)[1])
+        elif arguments.command == "renote":
+            print(renote(arguments.metadata, arguments.version, arguments.source_commit,
+                         arguments.notes.read_text(encoding="utf-8")))
         elif arguments.command == "assemble":
             print(assemble(arguments.linux, arguments.macos, arguments.files, arguments.output,
                            arguments.version, arguments.source_commit))
