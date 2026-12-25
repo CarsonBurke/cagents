@@ -1413,4 +1413,15 @@ mod tests {
         answer_start(&mut app, attempt, Ok(handle));
         assert_eq!(sent(&app, card), Some("Kept words"));
     }
+
+    /// Its agent may be at work already, started where this window can't see
+    /// it.
+    #[test]
+    fn ending_a_chat_that_shows_its_page_while_it_connects_asks_first() {
+        let (mut app, card, ..) = resumed_to_page(Provider::Claude);
+        let session = chat_runtime(&app, card).session.id;
+        assert_eq!(app.chat_working_session(card), Some((session, false)));
+        assert!(app.ask_before_chat_close(card).is_some());
+        assert!(app.dialogs.chat_close_confirm.is_some());
+    }
 }
