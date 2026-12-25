@@ -968,11 +968,13 @@ pub enum Message {
     AutomationUi(crate::automation_ui::Action),
     AutomationPaneOpened(automation_pane::Opened),
     AutomationPaneHoverReady(CardId),
-    /// Whether the automation keeps the run whose pane came into view.
+    /// Whether the automation keeps the run whose pane came into view, or
+    /// `None` if the daemon could not be asked.
     AutomationPaneSeen {
         card: CardId,
         registry: uuid::Uuid,
-        kept: bool,
+        request: uuid::Uuid,
+        kept: Option<bool>,
     },
     /// The person left a background run's pane that was held only for them.
     AutomationPaneLeft,

@@ -3358,9 +3358,10 @@ impl Cagents {
             Message::AutomationPaneSeen {
                 card,
                 registry,
+                request,
                 kept,
             } => {
-                self.automation_pane_seen(card, registry, kept);
+                self.automation_pane_seen(card, registry, request, kept);
                 Task::none()
             }
             Message::AutomationPaneLeft => self.reconcile_shared_views(),

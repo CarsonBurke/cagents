@@ -17,6 +17,11 @@ pub(super) struct State {
     opened: HashSet<CardId>,
     /// The background runs' panes in view, which their automations keep.
     reading: HashSet<CardId>,
+    /// Automation chats the daemon said are not kept by a background run, so
+    /// scrolling them back into view does not ask again.
+    not_kept: HashSet<CardId>,
+    /// In-flight ownership checks for automation panes that came into view.
+    looking: HashMap<CardId, uuid::Uuid>,
     pub(super) offscreen_keyboard: Option<CardId>,
 }
 
@@ -70,22 +75,53 @@ impl State {
         self.pending.contains_key(&card) || self.opened.contains(&card)
     }
 
+    /// Drops any cached or in-flight visibility check for `card`, so a later
+    /// run or reopened pane asks the daemon again when shown.
+    pub(super) fn forget_seen(&mut self, card: CardId) {
+        self.not_kept.remove(&card);
+        self.looking.remove(&card);
+    }
+
     pub(super) fn observe_agent(&mut self, agent: &crate::agent_execution::Agent) {
-        if !(self.opened.is_empty() && self.reading.is_empty())
+        if !(self.opened.is_empty()
+            && self.reading.is_empty()
+            && self.not_kept.is_empty()
+            && self.looking.is_empty())
             && (agent.closed || !matches!(agent.origin, Origin::Automation { .. }))
         {
             let card = CardId::from_uuid(agent.id.as_uuid());
             self.opened.remove(&card);
             self.reading.remove(&card);
+            self.not_kept.remove(&card);
+            self.looking.remove(&card);
         }
     }
 
     pub(super) fn observe_agents(&mut self, agents: &[crate::agent_execution::Agent]) {
-        if !(self.opened.is_empty() && self.reading.is_empty()) {
+        if !(self.opened.is_empty()
+            && self.reading.is_empty()
+            && self.not_kept.is_empty()
+            && self.looking.is_empty())
+        {
             for agent in agents {
                 self.observe_agent(agent);
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn seen_reply(
+        &self,
+        card: CardId,
+        registry: uuid::Uuid,
+        kept: Option<bool>,
+    ) -> Option<Message> {
+        Some(Message::AutomationPaneSeen {
+            card,
+            registry,
+            request: *self.looking.get(&card)?,
+            kept,
+        })
     }
 
     #[cfg(test)]
@@ -230,26 +266,37 @@ impl Cagents {
         state.protects(card) || state.reading.contains(&card) && self.automation_pane_in_view(card)
     }
 
-    /// Asks whether the automation keeps the run in `card`, which came into
-    /// view, so that it stays there for as long as it is, focused or not.
-    /// Unlike [`Self::claim_automation_pane`], this never makes it the
-    /// person's.
-    pub(super) fn look_at_automation_pane(&self, card: CardId) -> Task<Message> {
-        let registry = self.workspace_model.identity;
+    fn automation_pane_to_look_at(&self, card: CardId) -> Option<uuid::Uuid> {
         let state = &self.shared_views.automation_interaction;
-        if registry == crate::workspace_model::NO_REGISTRY
+        if self.workspace_model.identity == crate::workspace_model::NO_REGISTRY
             || state.protects(card)
             || state.reading.contains(&card)
+            || state.not_kept.contains(&card)
+            || state.looking.contains_key(&card)
             || !matches!(
                 self.automation_pane_source(card),
                 Some(HostedSession::Chat(_))
             )
         {
-            return Task::none();
+            return None;
         }
-        let Some(automation) = self.automation_for_card(card) else {
+        self.automation_for_card(card)
+    }
+
+    /// Asks whether the automation keeps the run in `card`, which came into
+    /// view, so that it stays there for as long as it is, focused or not.
+    /// Unlike [`Self::claim_automation_pane`], this never makes it the
+    /// person's.
+    pub(super) fn look_at_automation_pane(&mut self, card: CardId) -> Task<Message> {
+        let Some(automation) = self.automation_pane_to_look_at(card) else {
             return Task::none();
         };
+        let registry = self.workspace_model.identity;
+        let request = uuid::Uuid::new_v4();
+        self.shared_views
+            .automation_interaction
+            .looking
+            .insert(card, request);
         let context = transport::Context::capture();
         iced::Task::future(async move {
             let kept = tokio::task::spawn_blocking(move || {
@@ -264,28 +311,103 @@ impl Cagents {
             })
             .await
             .ok()
-            .flatten()
-            .unwrap_or(false);
+            .flatten();
             Message::AutomationPaneSeen {
                 card,
                 registry,
+                request,
                 kept,
             }
         })
         .map(cosmic::Action::App)
     }
 
-    /// Holds a pane still in view that its automation keeps.
-    pub(super) fn automation_pane_seen(&mut self, card: CardId, registry: uuid::Uuid, kept: bool) {
-        if kept
-            && self.workspace_model.identity == registry
-            && self.automation_pane_in_view(card)
-            && self.automation_pane_source(card).is_some()
-            && !self.shared_views.automation_interaction.protects(card)
+    /// Checks automation panes already in view that were not asked when they
+    /// entered it, such as panes restored with the window before the registry
+    /// connected.
+    pub(super) fn look_at_visible_automation_panes(&mut self) -> Task<Message> {
+        if self.workspace_model.identity == crate::workspace_model::NO_REGISTRY
+            || (self.workspace_model.agents.is_empty()
+                && self.shared_views.withdrawn_automation_agents.is_empty())
         {
+            return Task::none();
+        }
+        let candidates: Vec<CardId> = self
+            .workspace
+            .focused()
+            .into_iter()
+            .chain(
+                self.workspace
+                    .mounted_visibility()
+                    .filter_map(|(card, visibility)| {
+                        (visibility == VisibilityClass::Visible).then_some(card)
+                    }),
+            )
+            .filter(|card| self.automation_pane_to_look_at(*card).is_some())
+            .collect();
+        if candidates.is_empty() {
+            return Task::none();
+        }
+        let mut tasks = Vec::with_capacity(candidates.len());
+        for card in candidates {
+            let task = self.look_at_automation_pane(card);
+            if task.units() > 0 {
+                tasks.push(task);
+            }
+        }
+        if tasks.is_empty() {
+            Task::none()
+        } else {
+            Task::batch(tasks)
+        }
+    }
+
+    /// Drops any cached non-background answer for `card` after an execution
+    /// edge for its agent, and re-checks immediately if `card` is in view.
+    pub(super) fn recheck_automation_pane(&mut self, card: CardId) -> Task<Message> {
+        self.shared_views.automation_interaction.forget_seen(card);
+        if self.automation_pane_in_view(card) {
+            self.look_at_automation_pane(card)
+        } else {
+            Task::none()
+        }
+    }
+
+    /// Records whether the automation keeps a pane that came into view: holds
+    /// a background run while it stays in view, and remembers an ordinary
+    /// automation chat so scrolling it back into view does not ask the daemon
+    /// again.
+    pub(super) fn automation_pane_seen(
+        &mut self,
+        card: CardId,
+        registry: uuid::Uuid,
+        request: uuid::Uuid,
+        kept: Option<bool>,
+    ) {
+        let state = &mut self.shared_views.automation_interaction;
+        if self.workspace_model.identity != registry || state.looking.get(&card) != Some(&request) {
+            return;
+        }
+        state.looking.remove(&card);
+        let Some(kept) = kept else {
+            return;
+        };
+        if self.automation_pane_source(card).is_none()
+            || self.shared_views.automation_interaction.protects(card)
+        {
+            return;
+        }
+        if kept {
+            if self.automation_pane_in_view(card) {
+                self.shared_views
+                    .automation_interaction
+                    .reading
+                    .insert(card);
+            }
+        } else {
             self.shared_views
                 .automation_interaction
-                .reading
+                .not_kept
                 .insert(card);
         }
     }
@@ -386,6 +508,10 @@ impl Cagents {
             return None;
         }
         let request = uuid::Uuid::new_v4();
+        self.shared_views
+            .automation_interaction
+            .looking
+            .remove(&card);
         self.shared_views.automation_interaction.pending.insert(
             card,
             Pending {
@@ -497,10 +623,13 @@ impl Cagents {
                 return Task::batch(tasks);
             }
         };
+        state.looking.remove(&opened.card);
         if opened.kept {
+            state.not_kept.remove(&opened.card);
             state.reading.insert(opened.card);
         } else {
             state.reading.remove(&opened.card);
+            state.not_kept.remove(&opened.card);
             state.opened.insert(opened.card);
         }
         let mut tasks = Vec::new();

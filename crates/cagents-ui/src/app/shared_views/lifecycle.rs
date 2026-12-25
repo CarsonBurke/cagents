@@ -1133,6 +1133,9 @@ impl Cagents {
                     }
                     // A pane arriving from another window starts here unseen
                     // and unstarted, whatever this window last held for it.
+                    self.shared_views
+                        .automation_interaction
+                        .forget_seen(pane.id);
                     self.set_presence(pane.id, Exposure::Offscreen, Residency::Cold);
                     tasks.push(self.attach_shared_pane(pane));
                 }
@@ -1829,6 +1832,7 @@ impl Cagents {
             self.shared_views.detached_chats.insert(id, session);
         }
         self.detach_shared_pane(id);
+        self.shared_views.automation_interaction.forget_seen(id);
         self.shared_views.attached.remove(&id);
         self.shared_views.retained.remove(&id);
         let durable = Arc::make_mut(&mut self.durable);
@@ -2082,7 +2086,11 @@ impl Cagents {
         } else {
             self.apply_viewport(update, true, DurableChange::None)
         };
-        Task::batch([viewport, self.lifecycle_sweep()])
+        Task::batch([
+            viewport,
+            self.look_at_visible_automation_panes(),
+            self.lifecycle_sweep(),
+        ])
     }
 
     pub(super) fn is_automation_agent_card(&self, card: CardId) -> bool {

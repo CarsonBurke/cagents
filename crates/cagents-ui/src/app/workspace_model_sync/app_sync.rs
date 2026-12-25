@@ -456,6 +456,9 @@ impl Cagents {
                 .collect::<Vec<_>>();
             for agent in withdrawn {
                 self.forget_agent_presentation(agent.id);
+                self.shared_views
+                    .automation_interaction
+                    .forget_seen(CardId::from_uuid(agent.id.as_uuid()));
                 self.remember_withdrawn_automation_agent(agent);
             }
         }
@@ -2016,6 +2019,7 @@ impl Cagents {
             changed = true;
         }
         let mut restored_agents = Vec::new();
+        let mut recheck_automation_panes = Vec::new();
         let mut removed_agents = Vec::new();
         let mut withdrawn_agents = Vec::new();
         let mut worked_on = HashSet::new();
@@ -2034,6 +2038,9 @@ impl Cagents {
             self.shared_views
                 .automation_interaction
                 .observe_agent(&agent);
+            if execution_edge && !agent.closed && automation_agent(&agent) {
+                recheck_automation_panes.push(CardId::from_uuid(agent.id.as_uuid()));
+            }
             match model.agents.iter_mut().find(|held| held.id == agent.id) {
                 Some(held) if *held == agent => {}
                 Some(held) => {
@@ -2063,8 +2070,17 @@ impl Cagents {
         for id in restored_agents {
             self.forget_withdrawn_automation_agent(id);
         }
+        for card in recheck_automation_panes {
+            let look = self.recheck_automation_pane(card);
+            if look.units() > 0 {
+                tasks.push(look);
+            }
+        }
         for id in &removed_agents {
             self.forget_agent_presentation(*id);
+            self.shared_views
+                .automation_interaction
+                .forget_seen(CardId::from_uuid(id.as_uuid()));
         }
         for agent in withdrawn_agents {
             if execution_edge && automation_agent(&agent) {

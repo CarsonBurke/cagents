@@ -6133,12 +6133,17 @@ fn a_background_run_in_view_stays_without_being_focused() {
             app.workspace.visibility(pane.id),
             Some(VisibilityClass::Visible)
         );
-        assert_ne!(app.look_at_automation_pane(pane.id).units(), 0);
-        drop(app.update(Message::AutomationPaneSeen {
-            card: pane.id,
-            registry: model.identity,
-            kept,
-        }));
+        let seen = app
+            .shared_views
+            .automation_interaction
+            .seen_reply(pane.id, model.identity, Some(kept))
+            .expect("bringing the pane into view asks whether its automation keeps it");
+        assert_eq!(
+            app.look_at_automation_pane(pane.id).units(),
+            0,
+            "an in-flight check is not duplicated"
+        );
+        drop(app.update(seen));
         assert!(!app.shared_views.automation_interaction.protects(pane.id));
 
         model.sequence += 1;
@@ -6152,6 +6157,219 @@ fn a_background_run_in_view_stays_without_being_focused() {
         drop(app.update(Message::AutomationPaneLeft));
         assert!(app.card_state(pane.id).is_none());
     }
+}
+
+#[test]
+fn a_restored_background_run_pane_stays_when_its_run_ends_until_left() {
+    for focused in [false, true] {
+        let (mut app, mut model, mut pane, destination) = mounted_automation_chat();
+        let elsewhere = model.agents[0].spec.target.channel().unwrap();
+        pane.width_fraction = 0.4;
+        let mut sibling = pane.clone();
+        sibling.id = CardId::new();
+        sibling.title = "Ordinary chat".into();
+        let CardKind::Chat(session) = &mut sibling.kind else {
+            unreachable!("the run pane is a chat");
+        };
+        session.id = crate::model::TerminalId::new();
+        session.launch.session_id = Some("ordinary-chat".into());
+
+        model.sequence += 1;
+        model.views[0].revision += 1;
+        model.views[0].panes = vec![sibling.clone(), pane.clone()];
+        drop(app.apply_workspace_model_update(ModelUpdate::Read(model.clone())));
+        let saved_focus = if focused { pane.id } else { sibling.id };
+        drop(app.workspace.focus(saved_focus).unwrap());
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.focused = Some(saved_focus);
+        if let Some(channel) = durable
+            .channels
+            .iter_mut()
+            .find(|channel| channel.id == destination)
+        {
+            channel.focused = Some(saved_focus);
+        }
+        let restored_state = app.persistent_workspace();
+
+        let mut restored = super::super::tests::context_inspector_test_app(false);
+        restored.durable = restored_state;
+        restored.sidebar_model = app.sidebar_model.clone();
+        restored.workspace = Cagents::rebuild_workspace(&restored.durable);
+        restored.workspace.resize_viewport(1100.0);
+        restored.chat_ui = super::super::chat_ui::State::for_workspace(&restored.durable);
+        restored.shared_views = super::super::shared_views::State::for_workspace(&restored.durable);
+        drop(restored.restore_worktree_scope());
+        drop(restored.initialize_runtimes());
+        assert_eq!(restored.workspace.focused(), Some(saved_focus));
+        assert_eq!(
+            restored.workspace.visibility(pane.id),
+            Some(VisibilityClass::Visible)
+        );
+        assert!(
+            restored
+                .shared_views
+                .automation_interaction
+                .seen_reply(pane.id, model.identity, Some(true))
+                .is_none(),
+            "before the registry connects, the restored pane has not been asked about"
+        );
+
+        let connected_task = restored.apply_workspace_model_update(connected(model.clone()));
+        assert_ne!(connected_task.units(), 0);
+        let seen = restored
+            .shared_views
+            .automation_interaction
+            .seen_reply(pane.id, model.identity, Some(true))
+            .expect("connecting a restored window asks about its visible automation pane");
+        drop(restored.update(seen));
+        assert!(
+            !restored
+                .shared_views
+                .automation_interaction
+                .protects(pane.id),
+            "restoring and viewing the run does not claim it"
+        );
+
+        // The run ends while the restored pane is still in view, never clicked.
+        model.sequence += 1;
+        model.views[0].revision += 1;
+        model.views[0]
+            .panes
+            .retain(|candidate| candidate.id != pane.id);
+        drop(restored.apply_workspace_model_update(ModelUpdate::Read(model.clone())));
+        assert!(restored.card_state(pane.id).is_some());
+        assert!(restored.workspace.card(pane.id).is_some());
+
+        // Leaving the pane releases it once its run has ended.
+        drop(restored.navigate_to_channel(elsewhere));
+        assert!(restored.workspace.card(pane.id).is_none());
+        drop(restored.update(Message::AutomationPaneLeft));
+        assert!(restored.card_state(pane.id).is_none());
+        assert!(!restored.cards.contains_key(&pane.id));
+    }
+}
+
+#[test]
+fn an_ordinary_automation_chat_is_not_reasked_when_scrolled_back_into_view() {
+    let (mut app, mut model, pane, destination) = mounted_automation_chat();
+    let elsewhere = model.agents[0].spec.target.channel().unwrap();
+    let agent = model.agents[0].clone();
+    assert_eq!(
+        app.workspace.visibility(pane.id),
+        Some(VisibilityClass::Visible)
+    );
+
+    // A failed check does not cache "not kept": coming back into view retries.
+    let failed = app
+        .shared_views
+        .automation_interaction
+        .seen_reply(pane.id, model.identity, None)
+        .expect("first view asks whether the automation keeps it");
+    drop(app.update(failed));
+    drop(app.navigate_to_channel(elsewhere));
+    drop(app.navigate_to_channel(destination));
+    let seen = app
+        .shared_views
+        .automation_interaction
+        .seen_reply(pane.id, model.identity, Some(false))
+        .expect("a failed check is retried when the pane comes back into view");
+    drop(app.update(seen));
+    assert!(!app.shared_views.automation_interaction.protects(pane.id));
+    assert!(app.automation_pane_needs_open(pane.id));
+
+    // Once the daemon says the automation does not keep it, leaving and
+    // returning does not ask again.
+    for _ in 0..2 {
+        drop(app.navigate_to_channel(elsewhere));
+        assert!(app.workspace.visibility(pane.id).is_none());
+        drop(app.navigate_to_channel(destination));
+        assert_eq!(
+            app.workspace.visibility(pane.id),
+            Some(VisibilityClass::Visible)
+        );
+        assert!(
+            app.shared_views
+                .automation_interaction
+                .seen_reply(pane.id, model.identity, Some(false))
+                .is_none(),
+            "an ordinary automation chat is not re-asked when scrolled back into view"
+        );
+        assert_eq!(app.look_at_automation_pane(pane.id).units(), 0);
+    }
+
+    // An execution edge for a reused conversation re-checks it in view, so a
+    // later background run in the same conversation is still held.
+    model.sequence += 1;
+    let rechecked = app.apply_workspace_model_update(ModelUpdate::Changed {
+        sequence: model.sequence,
+        edit: ModelEdit::AgentsChanged,
+        changes: EdgeChanges {
+            identity: Some(model.identity),
+            effects: EditEffects {
+                agents: vec![agent],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    });
+    assert_ne!(rechecked.units(), 0);
+    let kept = app
+        .shared_views
+        .automation_interaction
+        .seen_reply(pane.id, model.identity, Some(true))
+        .expect("a new execution edge re-checks a reused automation pane in view");
+    drop(app.update(kept));
+
+    model.sequence += 1;
+    model.views[0].revision += 1;
+    model.views[0].panes.clear();
+    drop(app.apply_workspace_model_update(ModelUpdate::Read(model)));
+    assert!(app.card_state(pane.id).is_some());
+
+    drop(app.navigate_to_channel(elsewhere));
+    drop(app.update(Message::AutomationPaneLeft));
+    assert!(app.card_state(pane.id).is_none());
+}
+
+#[test]
+fn a_remembered_ordinary_automation_chat_still_claims_on_focus_and_rechecks_after_reopen() {
+    let (mut app, mut model, pane, _) = mounted_automation_chat();
+    let seen = app
+        .shared_views
+        .automation_interaction
+        .seen_reply(pane.id, model.identity, Some(false))
+        .expect("first view asks whether the automation keeps it");
+    drop(app.update(seen));
+    assert_eq!(app.look_at_automation_pane(pane.id).units(), 0);
+
+    // Withdrawing and reopening a reused conversation clears the cached answer.
+    model.sequence += 1;
+    model.views[0].revision += 1;
+    model.views[0].panes.clear();
+    drop(app.apply_workspace_model_update(ModelUpdate::Read(model.clone())));
+    assert!(app.card_state(pane.id).is_none());
+
+    model.sequence += 1;
+    model.views[0].revision += 1;
+    model.views[0].panes.push(pane.clone());
+    drop(app.apply_workspace_model_update(ModelUpdate::Read(model.clone())));
+    let reseen = app
+        .shared_views
+        .automation_interaction
+        .seen_reply(pane.id, model.identity, Some(false))
+        .expect("a reopened automation pane asks again");
+    drop(app.update(reseen));
+    assert_eq!(app.look_at_automation_pane(pane.id).units(), 0);
+
+    // Focusing an ordinary automation chat still claims it via Open.
+    drop(app.update(Message::FocusCard(pane.id)));
+    let opened = app
+        .shared_views
+        .automation_interaction
+        .reply(pane.id, model.identity)
+        .expect("focusing a remembered ordinary automation chat still claims it");
+    drop(app.update(Message::AutomationPaneOpened(opened)));
+    assert!(app.shared_views.automation_interaction.protects(pane.id));
 }
 
 /// The next run of a reused conversation can wait while the person still has

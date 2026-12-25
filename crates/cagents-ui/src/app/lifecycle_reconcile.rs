@@ -233,6 +233,9 @@ impl Cagents {
         }
         if focus_changed {
             tasks.push(self.acknowledge_active_pane());
+            if let Some(card) = focused {
+                tasks.push(self.look_at_automation_pane(card));
+            }
         }
         if self.chrome_ui.tabs_focus != focused {
             self.chrome_ui.tabs_focus = focused;
