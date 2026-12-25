@@ -3336,6 +3336,19 @@ impl State {
         }
     }
 
+    /// The line anchor of the open draft comment when it sits on the current
+    /// pull request's changes rather than above every file.
+    pub(crate) fn line_composer_anchor(&self) -> Option<&Anchor> {
+        let composer = self.discussion.composer.as_ref()?;
+        if !self.has_discussion_authority() || self.composer_stale(composer) {
+            return None;
+        }
+        match &composer.destination {
+            Destination::Line(anchor) => Some(anchor),
+            Destination::File(_) | Destination::Reply(_) | Destination::Edit(_) => None,
+        }
+    }
+
     /// The comment being written, when words in it wait to be sent. One with
     /// nothing new in it has nothing to lose, and one that was sent waits for
     /// GitHub, not for the reader.
