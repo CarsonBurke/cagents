@@ -395,7 +395,22 @@ impl Cagents {
             | pull_request_review::Action::ReviewChanges(number) => Some(*number),
             _ => None,
         };
+        // A step past a file's last change closes a comment nothing is written
+        // in, and leaves any other with its file. What had the keyboard goes
+        // with it.
+        let leaves = !crate::interaction::pointer_pressed_last()
+            && matches!(
+                &action,
+                pull_request_review::Action::NextChange
+                    | pull_request_review::Action::PreviousChange
+            )
+            && pane.review.writes_comment_here();
+        let file = leaves.then(|| pane.review.selected().cloned());
         let (review_task, applied) = pane.review.apply_action(card, action, &mut pane.runtime);
+        let comment_left = file.is_some_and(|file| {
+            let shown = pane.review.selected();
+            shown.is_some() && shown != file.as_ref()
+        });
         pane.keep_origin();
         // A draft can keep the pane from opening another. The person asked
         // for that one, not for what is new in this.
@@ -500,15 +515,15 @@ impl Cagents {
         self.cancel_stale_pr_creations();
         tasks.push(self.complete_closed_projects());
         tasks.push(self.pull_request_read(card));
-        if from_row {
+        if from_row || comment_left {
             tasks.push(self.read_opened_file(card));
         }
         Task::batch(tasks)
     }
 
-    /// Moves the keyboard from a file's row to the diff it opened. Until that
-    /// is drawn the pane's title holds it, and [`Self::settle_opened_file`]
-    /// hands it on.
+    /// Moves the keyboard from a file's row, or a comment's controls that were
+    /// left for the file, to the diff it opened. Until that is drawn the
+    /// pane's title holds it, and [`Self::settle_opened_file`] hands it on.
     fn read_opened_file(&mut self, card: CardId) -> Task<Message> {
         if !self.card_holds_keyboard(card) {
             return Task::none();
@@ -1453,6 +1468,45 @@ mod tests {
         assert_eq!(shown.review.changes_read(&shown.runtime).units(), 0);
         repository_widget::test_support::finish_comparison(&mut shown.runtime, "old\n", "new\n");
         assert_ne!(shown.review.changes_read(&shown.runtime).units(), 0);
+    }
+
+    /// A step past a file's last change closes a comment nothing is written in.
+    /// The keyboard goes from its box to the next file's diff.
+    #[test]
+    fn a_step_out_of_an_empty_comment_takes_the_keyboard_along() {
+        use pull_request_review::discussion_ui::Action as Discussion;
+
+        for comments in [true, false] {
+            let (mut app, _) = pull_request_test_app(&[7]);
+            drop(app.workspace.resize_viewport(3000.0));
+            let card = open_review(&mut app);
+            app.workspace.focus(card).unwrap();
+            let action = Action::SelectFile(RepoPath::parse("a.rs").unwrap());
+            drop(app.update(Message::PullRequestReview { card, action }));
+            let Some(CardRuntime::PullRequests(shown)) = app.cards.get_mut(&card) else {
+                panic!("a pull request pane");
+            };
+            repository_widget::test_support::finish_comparison(
+                &mut shown.runtime,
+                "old\n",
+                "new\n",
+            );
+            shown.opened_file = None;
+            if comments {
+                let action = Action::Discussion(Discussion::BeginFile("a.rs".into()));
+                drop(app.update(Message::PullRequestReview { card, action }));
+            }
+            let action = Action::NextChange;
+            drop(app.update(Message::PullRequestReview { card, action }));
+            let shown = pane(&app, card);
+            assert_eq!(
+                shown.review.selected(),
+                RepoPath::parse("b.rs").ok().as_ref()
+            );
+            // Without a comment the keyboard stays where it was.
+            let owed = shown.opened_file.map(|opened| opened.owed);
+            assert_eq!(owed, comments.then_some(true));
+        }
     }
 
     /// Presses Escape on a control in `pane`, or outside every pane, as the

@@ -3015,6 +3015,16 @@ impl State {
             .any(|file| file.entry.path.as_path() == Path::new(path))
     }
 
+    /// Whether a comment is open to write in on the selected file, or above it
+    /// for want of a place of its own.
+    pub fn writes_comment_here(&self) -> bool {
+        self.discussion.composer.as_ref().is_some_and(|composer| {
+            self.adrift(composer)
+                || (self.draft_path().zip(self.selected.as_ref()))
+                    .is_some_and(|(path, selected)| selected.as_path() == Path::new(path))
+        })
+    }
+
     /// Closes the open comment if nothing is written in it, so that it doesn't
     /// keep the reader from writing one somewhere else.
     pub(super) fn close_unwritten_comment(&mut self) {
