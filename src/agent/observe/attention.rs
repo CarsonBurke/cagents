@@ -14,6 +14,9 @@ const MAX_FILES: usize = 4096;
 const MAX_LINE: usize = 256 * 1024;
 const MAX_READ: u64 = 8 * 1024 * 1024;
 const SCHEDULE_LOOKBACK: u64 = 256 * 1024;
+/// How Claude Code records its menu for a reached usage limit. It asks the
+/// model nothing, so it leaves the limit as what ended the turn.
+const LIMIT_MENU: &str = "<command-name>/rate-limit-options</command-name>";
 
 #[derive(Clone, Copy)]
 pub(super) enum Format {
@@ -294,6 +297,11 @@ fn boundary(line: &[u8], format: Format, claude_session: Option<&str>) -> Option
                 && crate::agent::claude::stop_record(&value["message"])
             {
                 Some(Boundary::ClaudeWentOn)
+            } else if value["message"]["content"]
+                .as_str()
+                .is_some_and(|text| text.contains(LIMIT_MENU))
+            {
+                None
             } else {
                 crate::agent::claude::root_input(&value).then_some(Boundary::ClaudeInput)
             }
@@ -657,8 +665,25 @@ mod tests {
         assert!(tails.read(&file, Format::Claude).unwrap().is_none());
         error["isSidechain"] = false.into();
         writeln!(file, "{error}").unwrap();
-        let evidence = tails.read(&file, Format::Claude).unwrap().unwrap();
+        let mut command = serde_json::json!({
+            "type": "user", "uuid": "menu", "message": {
+                "role": "user",
+                "content": format!("{LIMIT_MENU}\n<command-args></command-args>")
+            }
+        });
+        writeln!(file, "{command}").unwrap();
+        let edges = tails
+            .read_for_process(&file, Format::Claude, (1, 1))
+            .unwrap();
+        assert!(!edges.claude_input);
+        let evidence = edges.notice.unwrap();
         assert_eq!(evidence.kind, Kind::Failed);
         assert_eq!(evidence.key, "claude:limit");
+
+        // The user stops Claude after it went on.
+        error["uuid"] = "stopped".into();
+        command["message"]["content"] = "[Request interrupted by user]".into();
+        writeln!(file, "{error}\n{command}").unwrap();
+        assert!(tails.read(&file, Format::Claude).unwrap().is_none());
     }
 }
