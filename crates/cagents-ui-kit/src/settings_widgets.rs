@@ -10,13 +10,11 @@ use cosmic::{
 };
 use std::borrow::Cow;
 
+mod switch_row;
+
 /// The narrowest a setting's name may become beside its control before the
 /// control moves beneath it.
 const LABEL_MIN_WIDTH: f32 = 140.0;
-
-/// Room kept clear beneath a switch, so the line under its name ends where
-/// the switch begins.
-const SWITCH_COLUMN: f32 = 2.0 * design::STATUS_ICON_SIZE as f32 + space::M;
 
 /// The height of a setting's line, whichever control ends it.
 const ROW_LINE_HEIGHT: f32 = design::PRIMARY_CONTROL_SIZE;
@@ -82,28 +80,25 @@ impl<'a, Message: Clone + 'a> Setting<'a, Message> {
     }
 
     /// One row: the name, with what the choice depends on beneath it, and
-    /// the control at the end of the line. The control moves beneath the
-    /// name where the line can't hold both. The parts are shown together
-    /// when the keyboard focuses the control.
+    /// the control at the end of the line, centred on the two. The control
+    /// moves beneath the name where the line can't hold both. The parts are
+    /// shown together when the keyboard focuses the control.
     fn view(self, query: &str) -> Element<'a, Message> {
         use design::rhythm;
         let gap = |height: f32| -> Element<'a, Message> {
             iced::widget::Space::new().height(height).into()
         };
         let mut children = Vec::new();
-        if self.label_in_control {
+        if self.switch && !self.detail.is_empty() {
+            children.push(switch_row::switch_row(
+                self.control,
+                design::description(self.detail).into(),
+            ));
+        } else if self.label_in_control {
             children.push(self.control);
             if !self.detail.is_empty() {
                 children.push(gap(rhythm::LABEL_TO_DESCRIPTION));
-                children.push(
-                    widget::container(design::description(self.detail))
-                        .padding(iced::Padding {
-                            right: if self.switch { SWITCH_COLUMN } else { 0.0 },
-                            ..iced::Padding::ZERO
-                        })
-                        .width(Length::Fill)
-                        .into(),
-                );
+                children.push(design::description(self.detail).into());
             }
         } else {
             let name: Element<'a, Message> = if query.trim().is_empty() {
@@ -438,7 +433,7 @@ fn card<'a, Message: 'a>(settings: Vec<Element<'a, Message>>) -> Element<'a, Mes
         .into()
 }
 
-/// A setting with one label beside its switch and supporting detail below.
+/// A setting whose label and supporting detail sit beside its switch.
 pub fn toggle<'a, Message: Clone + 'static>(
     label: &'static str,
     detail: impl Into<Cow<'a, str>>,
@@ -570,21 +565,28 @@ mod tests {
                     &renderer,
                     &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 600.0)),
                 );
-                assert_eq!(
-                    node.children().len(),
-                    3,
-                    "one control row, the rhythm gap and its detail"
-                );
-                assert_eq!(
-                    node.children()[1].size().height,
-                    design::rhythm::LABEL_TO_DESCRIPTION
-                );
                 assert_eq!(node.size().width, width);
-                let switch = &node.children()[0];
-                let label = &switch.children()[0];
-                let control = &switch.children()[1];
-                assert!(label.bounds().x + label.size().width <= control.bounds().x);
-                assert!(control.bounds().x + control.size().width <= width);
+                let [row] = node.children() else {
+                    panic!("one row holds the switch and its detail");
+                };
+                let [switch, detail] = row.children() else {
+                    panic!("a switch and its detail");
+                };
+                let [label, control] = switch.children() else {
+                    panic!("a name and its switch");
+                };
+                let (label, control, detail) = (label.bounds(), control.bounds(), detail.bounds());
+                assert_eq!(
+                    detail.y,
+                    label.y + label.height + design::rhythm::LABEL_TO_DESCRIPTION
+                );
+                assert!(label.x + label.width <= control.x);
+                assert!(detail.x + detail.width <= control.x);
+                assert!(control.x + control.width <= width);
+                // The switch is centred on its row, as any other control is.
+                assert!((control.center_y() - row.size().height / 2.0).abs() < 0.5);
+                // Pressing the detail turns the switch too.
+                assert_eq!(switch.size(), row.size());
 
                 let accessible = setting.as_widget().a11y_nodes(
                     Layout::new(&node),
@@ -781,6 +783,10 @@ mod tests {
             assert_eq!(control.x + control.width, width, "at {width}");
             if beside {
                 assert!(name.x + name.width <= control.x, "{name:?} {control:?}");
+                assert!(
+                    (name.center_y() - control.center_y()).abs() < 0.5,
+                    "{name:?} {control:?}"
+                );
             } else {
                 assert!(name.y + name.height <= control.y, "{name:?} {control:?}");
             }

@@ -28,7 +28,10 @@ Pane membership has two writers:
   window's store (`SessionRuntime::initialize_window`), then saves
   independently. A reused slot restores the old copy, never a fresh one.
   Text typed outside chats and not sent (`unsent_text`) stays out of the
-  copy, and a stale device window's store that holds any is kept.
+  copy, and a stale device window's store that holds any is kept. Messages
+  waiting in a chat for its next turn or an update (`chat_update_held`,
+  `chat_reader_held`) stay out too, so only the window they were written in
+  sends them.
 
 The window's `cards` table carries the same descriptor the daemon's pane
 carries (`shared_kind` strips only browser scroll and the repository project),

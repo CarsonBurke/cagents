@@ -41,6 +41,8 @@ impl State {
         }
     }
 
+    /// Reports how the last change stands. While there was none to report,
+    /// nothing is said to have been saved.
     pub(super) fn refresh_feedback(&mut self, has_in_flight_save: bool) {
         self.feedback = if let Some(error) = &self.save_error {
             Some(SettingsFeedback::Error(error.clone()))
@@ -49,8 +51,16 @@ impl State {
         } else if !self.pending.is_empty() || has_in_flight_save {
             Some(SettingsFeedback::Pending)
         } else {
-            Some(SettingsFeedback::Saved)
+            self.feedback.is_some().then_some(SettingsFeedback::Saved)
         };
+    }
+
+    /// Withdraws a report that a change was saved, as the person moves on
+    /// from it. One of a change that isn't saved stays.
+    pub(super) fn dismiss_saved(&mut self) {
+        if matches!(self.feedback, Some(SettingsFeedback::Saved)) {
+            self.feedback = None;
+        }
     }
 }
 
@@ -62,9 +72,11 @@ mod settings_state_tests {
     fn refresh_feedback_prioritizes_save_error_invalid_pending_and_saved() {
         let mut state = State::from_settings(&AppSettings::default());
         state.refresh_feedback(false);
-        assert!(matches!(state.feedback, Some(SettingsFeedback::Saved)));
+        assert!(state.feedback.is_none(), "nothing was changed yet");
 
         state.refresh_feedback(true);
+        assert!(matches!(state.feedback, Some(SettingsFeedback::Pending)));
+        state.dismiss_saved();
         assert!(matches!(state.feedback, Some(SettingsFeedback::Pending)));
 
         state.invalid.insert(SettingsField::UiScale, "bad".into());
@@ -82,6 +94,8 @@ mod settings_state_tests {
         state.invalid.clear();
         state.refresh_feedback(false);
         assert!(matches!(state.feedback, Some(SettingsFeedback::Saved)));
+        state.dismiss_saved();
+        assert!(state.feedback.is_none());
     }
 }
 
