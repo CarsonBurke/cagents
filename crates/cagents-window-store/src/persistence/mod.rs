@@ -66,10 +66,10 @@ pub use transcripts::{
     MigrationInspectionBudget, MigrationPane, read_labeled_migration_sessions_with_budget,
 };
 pub use transcripts::{
-    PriorTerminalTranscript, TranscriptClaims, TranscriptListing, TranscriptOwners,
-    TranscriptPruneReport, TranscriptRetention, read_claimed_transcript_names,
-    read_claimed_transcript_names_for_pruning, read_navigable_session_ids,
-    releasable_chat_close_receipts, transcript_name,
+    PriorTerminalTranscript, TRANSCRIPT_PRUNE_GRACE, TranscriptClaims, TranscriptListing,
+    TranscriptOwners, TranscriptPruneReport, TranscriptRetention, collect_window_transcript_owners,
+    read_claimed_transcript_names, read_claimed_transcript_names_for_pruning,
+    read_navigable_session_ids, releasable_chat_close_receipts, transcript_name,
 };
 #[cfg(test)]
 use transcripts::{

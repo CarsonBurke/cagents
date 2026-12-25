@@ -7,9 +7,12 @@ use rusqlite::{Connection, OptionalExtension};
 
 use tempfile::tempdir;
 
-use crate::model::{
-    CardId, CardKind, CardState, Existence, LaunchRecipe, TerminalContinuity, TerminalId,
-    TerminalSession, Tombstone, WorkspaceId,
+use crate::{
+    model::{
+        CardId, CardKind, CardState, Existence, LaunchRecipe, TerminalContinuity, TerminalId,
+        TerminalSession, Tombstone, WorkspaceId,
+    },
+    persistence::TranscriptOwners,
 };
 
 use super::*;

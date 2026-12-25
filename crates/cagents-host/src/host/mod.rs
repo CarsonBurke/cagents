@@ -70,6 +70,7 @@ mod taking_up;
 pub(crate) mod torture_fault;
 #[doc(hidden)]
 pub use torture_fault::init_from_env as init_torture_fault_from_env;
+mod transcript_prune;
 mod try_out;
 mod unfinished;
 mod update_board;
@@ -724,6 +725,12 @@ const TRANSCRIPT_COLLECTION_RETRY: std::time::Duration = std::time::Duration::fr
 /// active sweep.
 struct DeferredMaintenance {
     wake: Arc<wake::Wake>,
+}
+
+impl DeferredMaintenance {
+    fn wake(&self) -> Arc<wake::Wake> {
+        Arc::clone(&self.wake)
+    }
 }
 
 impl Drop for DeferredMaintenance {
@@ -2473,6 +2480,12 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         }
         if let Err(error) = start_transcript_collection(Arc::downgrade(&host)) {
             tracing::warn!(%error, "saved transcript cleanup service could not start");
+        }
+        if let Err(error) = transcript_prune::start(
+            Arc::downgrade(&host),
+            deferred_maintenance.as_ref().unwrap().wake(),
+        ) {
+            tracing::warn!(%error, "terminal transcript pruning service could not start");
         }
         let collect_host = Arc::downgrade(&host);
         let runtime_root = paths.directory.clone();
