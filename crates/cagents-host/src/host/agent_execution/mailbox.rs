@@ -732,7 +732,7 @@ fn to_agent(
         return Ok(AgentDelivery::Conversation(Some(Handoff::Held {
             agent: agent.id,
             reason: format!(
-                "The person closed its conversation; it receives the message once that is open again. The person, whoever started it or an agent with Full approvals opens it with `cagents resume {}`",
+                "The person closed its conversation; it receives the message once that is open again. The person, whoever started it or an agent on this computer with Full approvals opens it with `cagents resume {}`",
                 agent.id
             ),
         })));

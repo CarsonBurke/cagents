@@ -581,7 +581,7 @@ pub(super) fn resume(
     let agent = open_agent(&agents, id).cloned();
     if !asker.may_resume(agent.as_ref()) {
         return Err(format!(
-            "Session {id} is not yours to resume: a session may resume only the agents it started, unless it runs on this computer with Full approvals. Ask the person to resume it"
+            "Session {id} is not yours to resume: a session may resume only the agents it started, unless it runs on this computer with Full approvals. Ask the person to run `cagents resume {id}`"
         ));
     }
     // An agent's own start resumes it too. Serialize the provider start
@@ -620,12 +620,7 @@ pub(super) fn resume(
     // This request already holds the shared control admission; taking it
     // again could wait behind a queued exclusive request that waits on it.
     open_for_work(host)?;
-    if !asker.owns(agent.as_ref())
-        && let Origin::Child { parent } = origin
-    {
-        // Its agent keeps its owner, so nothing else says who reopened it.
-        super::terminals::attribute(parent, "Resume", Some(id));
-    }
+    asker.attribute(agent.as_ref(), id);
     let reopened = reopen(host, &source, Basis::Explicit(&origin))?;
     drop(starting_gate);
     let starting = match reopened.starting {
@@ -1363,6 +1358,7 @@ fn retry_codex_pair(
         .as_ref()
         .map(|gate| gate.lock().unwrap_or_else(|p| p.into_inner()));
     open_for_work(host)?;
+    asker.attribute(open_agent(agents, source.id), source.id);
     finish_codex_pair(host, registry, &source, started).map(|reopened| Some((source.id, reopened)))
 }
 
@@ -1658,6 +1654,16 @@ impl<'a> Asker<'a> {
 
     fn owns(self, agent: Option<&Agent>) -> bool {
         agent.is_some_and(|agent| agent.origin == *self.origin)
+    }
+
+    /// Records that an agent reopens `session`, which isn't one it started:
+    /// what it reopens keeps its owner, so nothing else says who did.
+    fn attribute(self, agent: Option<&Agent>, session: TerminalId) {
+        if !self.owns(agent)
+            && let Origin::Child { parent } = self.origin
+        {
+            super::terminals::attribute(*parent, "Resume", Some(session));
+        }
     }
 }
 
