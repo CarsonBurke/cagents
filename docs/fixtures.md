@@ -578,6 +578,25 @@ a cut link does once SSH notices, and refuses new ones while it exists.
 `freeze` instead stops open connections carrying anything either way until it
 is removed.
 
+A link that a sleep or a change of network took says nothing: writing
+`devices/fixture-device/silence-open` ends what the connections open at that
+moment carry, for good and without closing them, while later ones work. Write
+it again to silence those too.
+
+To have the app believe the computer slept, write how many seconds to
+`slept-seconds` in the fixture; for another sleep, write a larger number. Only
+the app sees it (`tests/fixtures/slept-clock.c`). The two together are a laptop
+woken to a dead link:
+
+```sh
+evidence env sh -c 'touch "$CAGENTS_EVIDENCE_FIXTURE/devices/fixture-device/silence-open"
+    echo 3600 >"$CAGENTS_EVIDENCE_FIXTURE/slept-seconds"'
+```
+
+Leave `silence-open` out for a link that survived. The kernel's own timers
+don't move, so the app can notice a pretended sleep a few seconds later than a
+real one; measure from the line it logs as it does.
+
 To have SSH turn the connection away for what it can't ask, write what it
 would print to `devices/fixture-device/refuses`, such as `Host key
 verification failed.` or `me@fixture-device: Permission denied
