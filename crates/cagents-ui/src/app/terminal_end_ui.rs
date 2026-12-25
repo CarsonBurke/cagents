@@ -20,11 +20,11 @@ const RETAINED_ATTACH_TIMEOUT: Duration = Duration::from_secs(5);
 /// a host that stays unreachable either.
 const RETAINED_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 
-/// How long after a process ends Enter on its final screen is still taken as
-/// typing meant for the process. A command's Enter can arrive a moment after
-/// the process exits -- the reader typed ahead, or pressed it twice -- and
-/// must not launch a new one.
-const ENTER_RELAUNCH_GRACE_MS: i64 = 750;
+/// How long after a window sees a process end Enter on its final screen is
+/// still taken as typing meant for the process. A command's Enter can arrive
+/// a moment after the process exits -- the reader typed ahead, or pressed it
+/// twice -- and must not launch a new one.
+const ENTER_RELAUNCH_GRACE: Duration = Duration::from_millis(750);
 
 /// How long a program's last output and anything it started get to end after
 /// it, before the pane says that something still runs.
@@ -377,11 +377,10 @@ fn attach_retained(
     Ok(Some(TerminalSurface::from(handle)))
 }
 
-/// An end well ahead of now was recorded by another computer, whose clock runs
-/// ahead of this one's. Waiting for this clock to reach it could leave Enter
-/// dead for minutes.
-fn enter_relaunches(ended_at_unix_ms: i64, now_unix_ms: i64) -> bool {
-    now_unix_ms.abs_diff(ended_at_unix_ms) >= ENTER_RELAUNCH_GRACE_MS.unsigned_abs()
+/// Whether Enter was meant for the final screen of a terminal this window saw
+/// end at `seen`. One that had ended before the window showed it has none.
+fn enter_relaunches(seen: Option<Instant>, now: Instant) -> bool {
+    seen.is_none_or(|seen| now.duration_since(seen) >= ENTER_RELAUNCH_GRACE)
 }
 
 /// Where a terminal action originated, including the launch in that pane.
@@ -695,13 +694,25 @@ impl Cagents {
         self.ended_terminal(card).is_some() && chat_ui::conversion(session).is_ok()
     }
 
+    /// Records that this window has just seen `card`'s terminal end, if it has
+    /// ended. When the end was is another matter: a device says that by its
+    /// own clock, which can be off from this computer's by minutes.
+    pub(super) fn terminal_end_seen(&mut self, card: CardId) {
+        let Some(terminal) = self.ended_terminal(card).map(|session| session.id) else {
+            return;
+        };
+        let now = Instant::now();
+        let seen = &mut self.terminal_recovery.ends_seen;
+        seen.retain(|_, seen| !enter_relaunches(Some(*seen), now));
+        seen.insert(terminal, now);
+    }
+
     /// Relaunches an ended terminal from Enter on its final screen, unless the
     /// key followed the end too closely to have been meant for it.
     pub(super) fn relaunch_from_ended_screen(&mut self, card: CardId) -> Task<Message> {
         let settled = self.ended_terminal(card).is_some_and(|session| {
-            terminal_end_report(session)
-                .at_unix_ms
-                .is_none_or(|at| enter_relaunches(at, unix_millis()))
+            let seen = self.terminal_recovery.ends_seen.get(&session.id);
+            enter_relaunches(seen.copied(), Instant::now())
         });
         let Some(relaunch) = self
             .ended_terminal(card)
@@ -1389,10 +1400,7 @@ mod tests {
         session.launch.arguments = arguments.iter().map(|arg| (*arg).into()).collect();
         session.resume_hint =
             Some(serde_json::json!({"version": version, "recipe": session.launch}).to_string());
-        // Long enough ago that Enter on its final screen was meant for it.
-        let mut exit = terminal_exit(0, None);
-        exit.occurred_at_unix_ms = 1;
-        transition_terminal_to_relaunchable(session, exit);
+        transition_terminal_to_relaunchable(session, terminal_exit(0, None));
         (app, card, terminal)
     }
 
@@ -1484,17 +1492,48 @@ mod tests {
         assert_eq!(session.id, terminal);
     }
 
+    /// Whatever the clock that timed the end says: a device's can run ahead of
+    /// this computer's, or behind it.
     #[test]
     fn enter_typed_ahead_of_the_end_does_not_relaunch() {
-        assert!(!enter_relaunches(10_000, 10_000));
-        assert!(!enter_relaunches(
-            10_000,
-            10_000 + ENTER_RELAUNCH_GRACE_MS - 1
-        ));
-        assert!(enter_relaunches(10_000, 10_000 + ENTER_RELAUNCH_GRACE_MS));
-        // A device's clock a little ahead of this one, and far ahead.
-        assert!(!enter_relaunches(10_000, 9_900));
-        assert!(enter_relaunches(10_000 + 30_000, 10_000));
+        const HOUR_MS: i64 = 60 * 60 * 1000;
+        // Its command can't run again, so relaunching opens a new terminal.
+        let arguments = [
+            "--resume",
+            "a1b2c3d4-1111-4111-8111-123456789abc",
+            "--unknown",
+        ];
+        for clock_off_by in [-HOUR_MS, 0, HOUR_MS] {
+            let (mut app, card, terminal) = ended_claude(&arguments, 2);
+            let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
+                panic!("terminal fixture");
+            };
+            let mut exit = terminal_exit(0, None);
+            exit.occurred_at_unix_ms += clock_off_by;
+            transition_terminal_to_relaunchable(session, exit);
+            let before = app.durable.cards.len();
+
+            app.terminal_end_seen(card);
+            drop(app.relaunch_from_ended_screen(card));
+            assert_eq!(app.durable.cards.len(), before, "{clock_off_by}");
+
+            let seen = app.terminal_recovery.ends_seen.get_mut(&terminal).unwrap();
+            *seen = seen.checked_sub(ENTER_RELAUNCH_GRACE).unwrap();
+            drop(app.relaunch_from_ended_screen(card));
+            assert_eq!(app.durable.cards.len(), before + 1, "{clock_off_by}");
+        }
+    }
+
+    /// The final screen's own report repeats an end this window already has.
+    #[test]
+    fn an_end_is_first_seen_once() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        app.retire_ended_terminal(card, 1, None, false);
+        assert_eq!(app.terminal_recovery.ends_seen.len(), 1);
+        app.terminal_recovery.ends_seen.clear();
+        app.retire_ended_terminal(card, 1, None, false);
+        assert!(app.terminal_recovery.ends_seen.is_empty());
     }
 
     #[test]
