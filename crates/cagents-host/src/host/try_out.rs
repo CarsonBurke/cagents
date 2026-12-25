@@ -5,7 +5,12 @@
 //! them to this version's layout, and reads what a start and the first windows
 //! read. The service that uses the originals goes on; they are only read.
 //!
-//! It judges this version and not the files: a database that is damaged is
+//! An update can also be taken back without losing what was saved since, and
+//! only this computer's own data proves that. So the installed version is then
+//! asked `cagentsd --try-out DIR --back` of the same copies: it opens what the
+//! new one left there, reads it, and changes it.
+//!
+//! Both judge the version and not the files: a database that is damaged is
 //! repaired by the next start of any version, so it doesn't count, unless it
 //! is the one without which nothing can start.
 
@@ -17,14 +22,15 @@ use std::{
 };
 
 use rusqlite::{
-    Connection, OpenFlags,
+    Connection, OpenFlags, OptionalExtension,
     backup::{Backup, StepResult},
 };
 use serde::Serialize;
+use tempfile::TempDir;
 
 use super::{
-    candidates, model, notifications, prepare_workspace, schedules, unfinished, work,
-    worktree_creation,
+    candidates, damaged::quoted, model, notifications, prepare_workspace, schedules, unfinished,
+    work, worktree_creation,
 };
 use crate::{damaged_database, secure_file};
 
@@ -68,7 +74,7 @@ impl std::fmt::Display for Outcome {
     }
 }
 
-/// A database that a start does without if it can't use it.
+/// A database that a start opens.
 struct Store {
     name: PathBuf,
     /// What it holds, for the person.
@@ -85,6 +91,13 @@ pub fn try_out(directory: &Path) -> Outcome {
     };
     let (data, directory) = (dirs.data_dir().to_owned(), directory.to_owned());
     within(LIMIT, move || try_out_in(&data, &directory))
+}
+
+/// Tries this version on the copies in `directory` as another version left
+/// them.
+pub fn try_back(directory: &Path) -> Outcome {
+    let directory = directory.to_owned();
+    within(LIMIT, move || try_back_in(&directory))
 }
 
 /// What `work` finds, unless it takes longer than `limit` or panics.
@@ -117,48 +130,96 @@ fn try_out_in(data: &Path, directory: &Path) -> Outcome {
             return Outcome::refused(format!("The copies have no place to go: {error}"));
         }
     };
-    let refused = |holds: &str, error: String| {
-        Outcome::refused(format!("The new version can't open {holds}: {error}"))
+    try_each(
+        data,
+        "The new version can't open",
+        |name| copy_of(&data.join(name), &directory.join(name)),
+        |_, _| Ok(()),
+    )
+}
+
+fn try_back_in(directory: &Path) -> Outcome {
+    // The databases refuse a path that leads through a link.
+    let directory = directory.canonicalize();
+    let (directory, own) = match directory.and_then(|directory| {
+        let own = TempDir::with_prefix_in("own-", &directory)?;
+        Ok((directory, own))
+    }) {
+        Ok(found) => found,
+        Err(error) => {
+            return Outcome::refused(format!("The copies can't be read: {error}"));
+        }
     };
+    try_each(
+        &directory,
+        "The installed version couldn't go on with",
+        |name| {
+            let copy = directory.join(name);
+            match copy.try_exists() {
+                Ok(there) => Ok(there.then_some(copy)),
+                Err(error) => Err(error.to_string()),
+            }
+        },
+        |store, copy| {
+            let own = own.path().join(&store.name);
+            (store.read)(&own)?;
+            try_deleting(copy, &own)
+        },
+    )
+}
+
+/// Reads each database of `data` in the copy that `copy` has of it, and then
+/// has `change` try that. What fails is told the person after `cant`.
+fn try_each(
+    data: &Path,
+    cant: &str,
+    copy: impl Fn(&Path) -> Result<Option<PathBuf>, String>,
+    change: impl Fn(&Store, &Path) -> Result<(), String>,
+) -> Outcome {
+    let refused = |holds: &str, error: String| Outcome::refused(format!("{cant} {holds}: {error}"));
     let stores = match stores(data) {
         Ok(stores) => stores,
         Err(error) => return refused("the saved windows", error.to_string()),
     };
+    let mut layouts = None;
     for store in stores {
-        let Store { name, holds, read } = store;
-        let original = data.join(&name);
-        let tried = copy_of(&original, &directory.join(name)).and_then(|copy| match copy {
-            Some(copy) => read(&copy),
-            None => Ok(()),
+        let is_workspace = store.name == Path::new(model::FILE_NAME);
+        let tried = copy(&store.name).and_then(|copy| {
+            let Some(copy) = copy else { return Ok(()) };
+            let layout = || {
+                if is_workspace {
+                    model::Registry::stored_schema_at(&copy)
+                } else {
+                    Ok(None)
+                }
+            };
+            let before = layout()?;
+            (store.read)(&copy)?;
+            change(&store, &copy)?;
+            if let Some((before, after)) = before.zip(layout()?) {
+                layouts = Some(Layouts { before, after });
+            }
+            Ok(())
         });
         if let Err(error) = tried {
+            let original = data.join(&store.name);
             match damaged_database::find(&original) {
-                Ok(Some(damage)) => {
+                Ok(Some(damage)) if !is_workspace => {
                     tracing::warn!(%damage, database = %original.display(), "a damaged database wasn't tried");
                 }
-                _ => return refused(holds, error),
+                _ => return refused(store.holds, error),
             }
         }
     }
-    let tried = copy_of(
-        &data.join(model::FILE_NAME),
-        &directory.join(model::FILE_NAME),
-    )
-    .and_then(|copy| match copy {
-        Some(copy) => workspace(&copy),
-        None => Ok(None),
-    });
-    match tried {
-        Ok(store) => Outcome {
-            ok: true,
-            reason: None,
-            store,
-        },
-        Err(error) => refused("your projects and agents", error),
+    Outcome {
+        ok: true,
+        reason: None,
+        store: layouts,
     }
 }
 
-/// Every database but the projects' own, which needs one of these beside it.
+/// Every database, the projects' own last: it needs one of the others beside
+/// it.
 fn stores(data: &Path) -> io::Result<Vec<Store>> {
     fn store(
         name: impl Into<PathBuf>,
@@ -210,6 +271,11 @@ fn stores(data: &Path) -> io::Result<Vec<Store>> {
             stores.push(store(name, "a saved window", window_layout));
         }
     }
+    stores.push(store(
+        model::FILE_NAME,
+        "your projects and agents",
+        workspace,
+    ));
     Ok(stores)
 }
 
@@ -239,14 +305,7 @@ fn copy_of(from: &Path, to: &Path) -> Result<Option<PathBuf>, String> {
 
 fn copy(from: &Path, to: &Path) -> rusqlite::Result<()> {
     let from = damaged_database::open_read_only(from)?;
-    let mut to = Connection::open_with_flags(
-        secure_file::sqlite_path(to),
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX
-            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    // Nobody needs the copy after a power cut.
-    to.pragma_update(None, "synchronous", "OFF")?;
+    let mut to = open_copy(to)?;
     let backup = Backup::new(&from, &mut to)?;
     // All of it in one step, which a writer can't make start again.
     while backup.step(-1)? != StepResult::Done {
@@ -255,20 +314,68 @@ fn copy(from: &Path, to: &Path) -> rusqlite::Result<()> {
     Ok(())
 }
 
+fn open_copy(path: &Path) -> rusqlite::Result<Connection> {
+    let copy = Connection::open_with_flags(
+        secure_file::sqlite_path(path),
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    // Nobody needs the copy after a power cut.
+    copy.pragma_update(None, "synchronous", "OFF")?;
+    Ok(copy)
+}
+
+/// Deletes everything that this version knows of in the copy at `path`, and
+/// takes it back. That is the change another version's additions can stand in
+/// the way of, since they may refer to it. `own` is a new database as this
+/// version makes it.
+fn try_deleting(path: &Path, own: &Path) -> Result<(), String> {
+    let held = tables(own).and_then(|known| kept_after_deleting(path, &known));
+    match held.map_err(|error| error.to_string())? {
+        None => Ok(()),
+        Some(table) => Err(format!("{table} refers to what it deletes")),
+    }
+}
+
+fn tables(path: &Path) -> rusqlite::Result<Vec<String>> {
+    let db = damaged_database::open_read_only(path)?;
+    let mut tables = db.prepare(
+        "SELECT name FROM pragma_table_list
+         WHERE schema = 'main' AND type = 'table' AND substr(name, 1, 7) <> 'sqlite_'",
+    )?;
+    tables.query_map([], |row| row.get(0))?.collect()
+}
+
+/// A table that still refers to a row of `known` once those are empty.
+fn kept_after_deleting(path: &Path, known: &[String]) -> rusqlite::Result<Option<String>> {
+    let mut copy = open_copy(path)?;
+    copy.pragma_update(None, "foreign_keys", "ON")?;
+    // Never committed.
+    let deleting = copy.transaction()?;
+    // The tables also refer to each other.
+    deleting.pragma_update(None, "defer_foreign_keys", "ON")?;
+    for table in known {
+        deleting.execute(&format!("DELETE FROM {}", quoted(table)), [])?;
+    }
+    deleting
+        .query_row(
+            "SELECT \"table\" FROM pragma_foreign_key_check LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+}
+
 /// Opens the copy of the projects' database at `path` as the service does when
 /// it takes over, and reads what it and the first window then ask for.
-fn workspace(path: &Path) -> Result<Option<Layouts>, String> {
-    let before = model::Registry::stored_schema_at(path)?;
+fn workspace(path: &Path) -> Result<(), String> {
     let (connections, _) = prepare_workspace(model::Registry::at(path)?, false, true)
         .map_err(|error| error.to_string())?;
     if !connections.durable() {
         return Err("messages between agents are unavailable".into());
     }
-    read_listed(&model::Registry::at(path)?)?;
-    let after = model::Registry::stored_schema_at(path)?;
-    Ok(before
-        .zip(after)
-        .map(|(before, after)| Layouts { before, after }))
+    read_listed(&model::Registry::at(path)?)
 }
 
 /// Reads what the service and its windows list: projects, channels, panes,
