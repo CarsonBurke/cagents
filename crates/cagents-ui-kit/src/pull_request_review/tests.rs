@@ -3885,7 +3885,7 @@ fn going_on_from_a_half_written_comment_leads_back_to_it() {
     // the worktree or to none, or not be able to show the comment.
     let back = |state: &State| state.review_action(Discussion::ShowComposer);
     let leave = crate::repository_widget::RepositoryAction::BackToFiles { card };
-    drop(runtime.update(leave));
+    drop(runtime.update(leave.clone()));
     assert_eq!(runtime.selected_path(), None);
     assert_eq!(state.selected, Some(path("c.rs")));
     assert!(leads_back(&state, &runtime));
@@ -3893,6 +3893,44 @@ fn going_on_from_a_half_written_comment_leads_back_to_it() {
     let _ = state.apply_action(card, action, &mut runtime);
     assert_eq!(runtime.selected_path(), Some(Path::new("c.rs")));
     assert!(!leads_back(&state, &runtime));
+
+    // So it does in a review shown from the cache.
+    drop(runtime.update(leave.clone()));
+    let context = state.context.take();
+    assert!(leads_back(&state, &runtime));
+    let action = back(&state);
+    let _ = state.apply_action(card, action, &mut runtime);
+    assert_eq!(runtime.selected_path(), Some(Path::new("c.rs")));
+    state.context = context;
+
+    // The answer to "Find its line again" doesn't open the file over what the
+    // person went on to.
+    let answer = |state: &State| {
+        Action::Discussion(Discussion::Reanchored {
+            generation: state.generation,
+            composer_revision: state.discussion.composer_revision(),
+            context: state.context.clone().unwrap(),
+            result: Ok(discussion::Anchor {
+                path: "c.rs".into(),
+                side: crate::github::ReviewDiffSide::Right,
+                start_line: 10,
+                line: 10,
+            }),
+            away: false,
+        })
+    };
+    drop(runtime.update(leave));
+    let action = answer(&state);
+    let _ = state.apply_action(card, action, &mut runtime);
+    assert_eq!(runtime.selected_path(), None);
+    assert!(leads_back(&state, &runtime));
+    let action = back(&state);
+    let _ = state.apply_action(card, action, &mut runtime);
+    drop(state.update(Action::SelectFile(path("d.rs"))));
+    let _ = state.apply_repository_effects(card, &mut runtime);
+    let action = answer(&state);
+    let _ = state.apply_action(card, action, &mut runtime);
+    assert_eq!(runtime.selected_path(), Some(Path::new("c.rs")));
 
     let current = state.range.as_ref().unwrap().basis();
     let mut earlier = current.clone();
@@ -3978,6 +4016,10 @@ fn the_shortcut_marks_only_the_file_on_screen() {
     assert!(state.files.iter().all(|file| !file.viewed));
     assert_eq!(state.selected, Some(path("b.rs")));
     assert_eq!(state.notice.as_deref(), Some(NOT_UNDER_REVIEW));
+    drop(runtime.update(crate::repository_widget::RepositoryAction::BackToFiles { card }));
+    let _ = state.apply_action(card, Action::MarkViewedAndAdvance, &mut runtime);
+    assert!(state.files.iter().all(|file| !file.viewed));
+    assert_eq!(state.notice.as_deref(), Some(NO_FILE_OPEN));
 
     let _ = state.apply_action(card, Action::SelectFile(path("b.rs")), &mut runtime);
     assert!(state.notice.is_none(), "it is on screen again");

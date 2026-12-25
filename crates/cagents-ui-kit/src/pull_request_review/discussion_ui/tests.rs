@@ -549,6 +549,7 @@ fn a_fenced_reanchor_receipt_can_finish_while_an_unrelated_modal_is_open() {
         composer_revision: state.discussion.composer_revision,
         context: state.context.clone().unwrap(),
         result: Ok(mapped.clone()),
+        away: false,
     });
     assert!(
         callback.allowed_while_modal(),
@@ -576,6 +577,7 @@ fn late_reanchor_cannot_retarget_a_replacement_reply() {
         composer_revision,
         context,
         result: Ok(anchor()),
+        away: false,
     }));
     let composer = state.discussion.composer.as_ref().unwrap();
     assert_eq!(
@@ -600,6 +602,7 @@ fn selecting_another_gutter_anchor_invalidates_an_inflight_mapping() {
         composer_revision,
         context,
         result: Ok(anchor()),
+        away: false,
     }));
     assert_eq!(
         state.discussion.composer.as_ref().unwrap().destination,
@@ -626,6 +629,7 @@ fn same_draft_mapping_preserves_text_typed_while_git_runs() {
         composer_revision,
         context,
         result: Ok(mapped.clone()),
+        away: false,
     }));
     let composer = state.discussion.composer.as_ref().unwrap();
     assert_eq!(composer.destination, Destination::Line(mapped));
@@ -1545,6 +1549,7 @@ fn putting_a_moved_comment_on_the_latest_changes_goes_to_it() {
         composer_revision: state.discussion.composer_revision,
         context: state.context.clone().unwrap(),
         result: Ok(anchor()),
+        away: false,
     });
     assert_eq!(went_to(&mut state), reveals_line_7());
     // The person may be typing elsewhere: it gets the keyboard only if that
@@ -1571,6 +1576,7 @@ fn putting_a_moved_comment_on_the_latest_changes_goes_to_it() {
         composer_revision: state.discussion.composer_revision,
         context: state.context.clone().unwrap(),
         result: Ok(anchor()),
+        away: false,
     };
     for action in [answer, Action::Reanchor] {
         state.notice = None;
@@ -1907,6 +1913,63 @@ fn a_draft_whose_comment_is_not_returned_says_why() {
     );
     let says = format!("You wrote this as {wrote}. Switch back to that account to send it.");
     assert!(texts.contains(&says), "{texts:?}");
+
+    // Back on it, what the other account was shown isn't what this one is.
+    read_discussion(&mut state, PullRequestConversation::default());
+    state.context.as_mut().unwrap().viewer = wrote;
+    assert_eq!(lost(&state), Some(Lost::Unread));
+    let edited = draft(&state);
+    drop(state.update_discussion(Action::Cancel));
+    drop(state.update_discussion(Action::Undo));
+    assert_eq!(draft(&state), edited, "it stays an edit");
+    read_discussion(&mut state, PullRequestConversation::default());
+    assert_eq!(lost(&state), Some(Lost::Gone));
+}
+
+/// A box says why it can't be sent before it is tried, on every kind of
+/// draft. What GitHub didn't return can still be answered, but not edited.
+#[test]
+fn a_draft_that_cannot_be_sent_is_not_offered_to_be() {
+    let sends = |state: &State, name: &str| {
+        let element = || state.annotation("file.rs", Some(7), Some(7), false);
+        let above = || state.leading_annotation("file.rs", [9, 9]);
+        [
+            crate::pull_request_review::tests::press_named(element, name),
+            crate::pull_request_review::tests::press_named(above, name),
+        ]
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|action| {
+            matches!(action, super::super::Action::Discussion(Action::Fenced { action, .. })
+                if matches!(*action, Action::Save | Action::SaveNow))
+        })
+    };
+    let cut = || PullRequestConversation {
+        threads_truncated: true,
+        ..Default::default()
+    };
+    for (action, name, unread) in [
+        (Action::Begin(anchor()), "Comment", true),
+        (Action::BeginFile("file.rs".into()), "Comment", true),
+        (Action::Reply("thread".into()), "Comment", true),
+        (Action::Edit("comment".into()), "Save comment", false),
+    ] {
+        let mut state = ready();
+        read_discussion(&mut state, pending_comment());
+        drop(state.update_discussion(action));
+        write_draft(&mut state, "Agreed");
+        assert!(sends(&state, name), "{name}");
+
+        let context = state.context.as_mut().unwrap();
+        let wrote = std::mem::replace(&mut context.viewer, "another".into());
+        assert!(!sends(&state, name), "{name} as another account");
+        state.context.as_mut().unwrap().viewer = wrote;
+        assert!(sends(&state, name), "{name} back on the account");
+
+        read_discussion(&mut state, cut());
+        assert_eq!(sends(&state, name), unread, "{name} not returned");
+    }
 }
 
 #[test]

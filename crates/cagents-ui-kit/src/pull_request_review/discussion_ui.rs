@@ -52,6 +52,9 @@ pub enum Action {
         composer_revision: u64,
         context: ReviewContext,
         result: Result<Anchor, String>,
+        /// Whether the person has gone to a file that isn't the review's by
+        /// now, or to none; [`State::apply_action`] knows.
+        away: bool,
     },
     PrepareDiscard,
     ConfirmDiscard,
@@ -121,7 +124,8 @@ impl Composer {
 enum Lost {
     /// Its file isn't one the pull request changes.
     Unlisted,
-    /// GitHub returned only part of the discussions, without it.
+    /// GitHub returned only part of the discussions, without it, or was asked
+    /// as another account.
     Unread,
     /// It was deleted.
     Gone,
@@ -309,6 +313,9 @@ const CHECKING_OUT: &str = "This pull request is still being checked out. Try ag
 pub(super) struct DiscussionState {
     revision: u64,
     conversation: Option<Arc<PullRequestConversation>>,
+    /// The account `conversation` was read as. Another one's pending comments
+    /// aren't in it.
+    read_as: Option<String>,
     threads: HashMap<String, FileThreads>,
     markdown: HashMap<String, Arc<[markdown::Item]>>,
     /// The fences of every comment in [`Self::markdown`].
@@ -376,6 +383,7 @@ impl Default for DiscussionState {
         Self {
             revision: 0,
             conversation: None,
+            read_as: None,
             threads: HashMap::new(),
             markdown: HashMap::new(),
             fences: crate::code_fence::Fences::default(),
@@ -446,6 +454,11 @@ impl DiscussionState {
 
     pub(super) fn has_conversation(&self) -> bool {
         self.conversation.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn composer_revision(&self) -> u64 {
+        self.composer_revision
     }
 
     /// Whether a draft is saved as being sent, or is about to be.
@@ -1092,6 +1105,8 @@ impl State {
                             .fences
                             .sync(self.syntax_theme, self.discussion.markdown.values());
                         self.discussion.conversation = Some(conversation);
+                        self.discussion.read_as =
+                            (self.context.as_ref()).map(|context| context.viewer.clone());
                         let edited = (self.discussion.composer.as_ref())
                             .and_then(|composer| match &composer.destination {
                                 Destination::Edit(id) => self.comment(id),
@@ -1398,6 +1413,7 @@ impl State {
                 composer_revision,
                 context,
                 result,
+                away,
             } => {
                 if generation != self.generation
                     || composer_revision != self.discussion.composer_revision
@@ -1426,10 +1442,13 @@ impl State {
                                 "Found its line in the latest changes. Check it before posting."
                                     .into(),
                             );
-                            // The person may be typing elsewhere by now.
-                            let place = (self.discussion.composer.as_ref())
-                                .and_then(|composer| self.place(composer));
-                            self.bring_composer(place, None);
+                            // The person may be typing elsewhere by now, or
+                            // reading a file this must not take from them.
+                            if !away {
+                                let place = (self.discussion.composer.as_ref())
+                                    .and_then(|composer| self.place(composer));
+                                self.bring_composer(place, None);
+                            }
                         }
                     }
                     Err(error) => self.notice = Some(error),
@@ -1684,6 +1703,7 @@ impl State {
                             composer_revision,
                             context,
                             result,
+                            away: false,
                         })
                     },
                     |action| action,
@@ -2851,7 +2871,13 @@ impl State {
         match runtime.comment_room() {
             CommentRoom::Shown if on_it => CommentRoom::Shown,
             // The selected file may show it, unless that is the one on screen.
-            room if on_it && !self.opening_waits && !self.is_left_in(runtime) => room,
+            room if on_it
+                && self.selected.is_some()
+                && !self.opening_waits
+                && !self.is_left_in(runtime) =>
+            {
+                room
+            }
             _ => CommentRoom::Elsewhere,
         }
     }
@@ -2891,20 +2917,27 @@ impl State {
         if let Some(thread) = thread {
             return (self.context.is_some() && !self.lists(&thread.path)).then_some(Lost::Unlisted);
         }
-        // A pending review shows to the account that is writing it only.
+        // A pending review shows to the account that is writing it only. Back
+        // on that one, what the other was shown says nothing yet.
         let wrote = &composer.authority.context.viewer;
-        Some(
-            if (self.context.as_ref()).is_some_and(|context| context.viewer != *wrote) {
-                Lost::OtherAccount
-            } else if unread {
-                Lost::Unread
-            } else {
-                Lost::Gone
-            },
-        )
+        Some(if self.written_as_another(composer) {
+            Lost::OtherAccount
+        } else if unread || self.discussion.read_as.as_ref() != Some(wrote) {
+            Lost::Unread
+        } else {
+            Lost::Gone
+        })
     }
 
-    /// What a draft shown above every file for having `lost` its place says.
+    /// Whether `composer` was written with another account than the one signed
+    /// in, which can't send it.
+    fn written_as_another(&self, composer: &Composer) -> bool {
+        (self.context.as_ref())
+            .is_some_and(|context| context.viewer != composer.authority.context.viewer)
+    }
+
+    /// Why `composer` can't be sent, or shows above every file, for having
+    /// `lost` its place or its account.
     fn lost_draft(&self, composer: &Composer, lost: Lost) -> String {
         let edits = matches!(composer.destination, Destination::Edit(_));
         match (lost, edits) {
@@ -2925,7 +2958,7 @@ impl State {
                 }
             }
             (Lost::Unread, true) => {
-                "GitHub didn’t return the comment this edits, so it can’t be shown here.".into()
+                "GitHub didn’t return the comment this edits, so your edit can’t be saved here. Copy it before you cancel it.".into()
             }
             (Lost::Unread, false) => {
                 "GitHub didn’t return the discussion this answers, so it can’t be shown here."
@@ -3322,13 +3355,14 @@ impl State {
                 crate::ui_controls::button::secondary("Copy")
                     .on_press_maybe(written.then_some(Action::CopyComposer))
             };
+            let other = self.written_as_another(composer);
             if stale {
                 let (explanation, update) = moved_draft(&composer.destination);
                 rows.push(design::caption(explanation).into());
                 rows.push(
                     widget::row::with_children(vec![
                         crate::ui_controls::button::secondary(update)
-                            .on_press_maybe(enabled.then_some(Action::Reanchor))
+                            .on_press_maybe((enabled && !other).then_some(Action::Reanchor))
                             .into(),
                         copy().into(),
                     ])
@@ -3337,18 +3371,29 @@ impl State {
                     .into(),
                 );
             }
-            let lost = self.lost(composer);
-            // GitHub still takes a reply on a file that isn't changed.
-            let gone = matches!(lost, Some(Lost::Gone | Lost::OtherAccount));
+            let editing = matches!(composer.destination, Destination::Edit(_));
+            let lost = if other {
+                Some(Lost::OtherAccount)
+            } else {
+                self.lost(composer)
+            };
+            // GitHub still takes a reply on a file that isn't changed, or to a
+            // discussion it didn't return. An edit has to be known as one's own.
+            let gone = match lost {
+                Some(Lost::Gone | Lost::OtherAccount) => true,
+                Some(Lost::Unread) => editing,
+                Some(Lost::Unlisted) | None => false,
+            };
             if let Some(lost) = lost {
                 rows.push(
                     design::caption(self.lost_draft(composer, lost))
                         .wrapping(iced::widget::text::Wrapping::Word)
                         .into(),
                 );
-                rows.push(copy().into());
+                if !stale {
+                    rows.push(copy().into());
+                }
             }
-            let editing = matches!(composer.destination, Destination::Edit(_));
             let commit = if editing || has_pending_review {
                 Action::Save
             } else {

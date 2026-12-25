@@ -123,7 +123,8 @@ pub enum CommentRoom {
     Covered,
     /// The pane isn't on a file that would show them.
     Elsewhere,
-    /// The comparison couldn't be read, so there is nowhere to show them.
+    /// There is no comparison, or it couldn't be read, so there is nowhere to
+    /// show them.
     Failed,
 }
 

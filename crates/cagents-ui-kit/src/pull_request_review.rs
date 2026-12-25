@@ -150,7 +150,15 @@ pub struct ReviewTarget {
 /// Why a file isn't marked while the viewer shows another, or an earlier
 /// version of it.
 const NOT_UNDER_REVIEW: &str =
-    "The diff on screen isn’t the one under review. Choose a file to go back to it.";
+    "What’s on screen isn’t what’s under review. Choose a file to go back to it.";
+/// The same while the viewer shows no file.
+const NO_FILE_OPEN: &str = "No file is open. Choose the one to mark viewed.";
+/// Why a file isn't opened over one with edits that aren't saved.
+const UNSAVED_EDITS: &str =
+    "The open file has unsaved edits. Save or discard them, then try again.";
+/// The same while they are being saved.
+const EDITS_SAVING: &str =
+    "The open file’s edits are still being saved. Try again once that’s done.";
 
 /// Why the pull request can't be checked out while it is read.
 const CHECKOUT_WAITS: &str = "The pull request is still being read. Check it out once that’s done.";
@@ -502,6 +510,21 @@ pub enum Effect {
     /// Say that something the person asked for was refused, where nothing in
     /// the review may show it.
     Refused(String),
+}
+
+impl Effect {
+    /// Whether it shows a file.
+    fn opens(&self) -> bool {
+        matches!(self, Self::OpenFile { .. })
+    }
+
+    /// Whether it scrolls the file on screen to a discussion.
+    fn scrolls(&self) -> bool {
+        matches!(
+            self,
+            Self::RevealFileDiscussion | Self::RevealLineDiscussion { .. }
+        )
+    }
 }
 
 /// What a person has to say to an agent about a pull request.
@@ -1742,17 +1765,16 @@ impl State {
     /// Takes the effects to carry out on `runtime`. What scrolls the selected
     /// file opens it first where `runtime` has gone from it, as by Back or to a
     /// file of the worktree.
+    /// Nothing opens over edits that aren't saved, nor scrolls there.
     fn effects_on(&mut self, runtime: &crate::repository_widget::RepositoryRuntime) -> Vec<Effect> {
         let mut effects = self.take_effects();
-        let scrolls = |effect: &Effect| {
-            matches!(
-                effect,
-                Effect::RevealFileDiscussion | Effect::RevealLineDiscussion { .. }
-            )
-        };
-        let opens = |effect: &Effect| matches!(effect, Effect::OpenFile { .. });
-        if effects.iter().any(scrolls)
-            && !effects.iter().any(opens)
+        if runtime.blocks_navigation() {
+            effects.retain(|effect| !effect.opens() && !effect.scrolls());
+            self.discussion.focus_waits = false;
+            return effects;
+        }
+        if effects.iter().any(Effect::scrolls)
+            && !effects.iter().any(Effect::opens)
             && self.is_left_in(runtime)
             && let Some(index) = (self.selected.as_ref()).and_then(|path| self.file_index(path))
         {
@@ -1786,20 +1808,44 @@ impl State {
     pub fn apply_action(
         &mut self,
         card: crate::model::CardId,
-        action: Action,
+        mut action: Action,
         runtime: &mut crate::repository_widget::RepositoryRuntime,
     ) -> (ActionTask, AppliedRepositoryEffects) {
+        // What answers a read is no press, and is refused without a word.
+        let pressed = !action.allowed_while_modal();
+        let left = self.is_left_in(runtime);
+        let shows_file = runtime.selected_path().is_some();
+        if let Action::Discussion(discussion_ui::Action::Reanchored { away, .. }) = &mut action {
+            *away = left && !(shows_file && runtime.reviews_pull_request());
+        }
         // Back goes to another file or version than the one this would mark.
-        let task = if matches!(action, Action::MarkViewedAndAdvance) && self.is_left_in(runtime) {
-            self.notice = Some(NOT_UNDER_REVIEW.into());
-            ActionTask::none()
-        } else if runtime.shows_earlier_rows() && self.marks_shown(&action, runtime) {
-            self.notice = Some(viewed::STILL_READ.into());
-            ActionTask::none()
-        } else {
-            let action = self.step_past_changes(action, runtime);
-            self.update(action)
-        };
+        let task =
+            if matches!(action, Action::MarkViewedAndAdvance) && self.context.is_some() && left {
+                let why = if shows_file {
+                    NOT_UNDER_REVIEW
+                } else {
+                    NO_FILE_OPEN
+                };
+                self.notice = Some(why.into());
+                ActionTask::none()
+            } else if runtime.shows_earlier_rows() && self.marks_shown(&action, runtime) {
+                self.notice = Some(viewed::STILL_READ.into());
+                ActionTask::none()
+            } else {
+                let action = self.step_past_changes(action, runtime);
+                self.update(action)
+            };
+        if pressed
+            && runtime.blocks_navigation()
+            && self.effects.iter().any(|it| it.opens() || it.scrolls())
+        {
+            let why = if runtime.is_saving() {
+                EDITS_SAVING
+            } else {
+                UNSAVED_EDITS
+            };
+            self.notice = Some(why.into());
+        }
         let mut applied = self.apply_repository_effects(card, runtime);
         applied.focus = self.changes_read(runtime);
         (task, applied)
@@ -1896,7 +1942,7 @@ impl State {
     /// which hasn't just changed, or none.
     fn is_left_in(&self, runtime: &crate::repository_widget::RepositoryRuntime) -> bool {
         self.selected.as_ref().is_some_and(|selected| {
-            self.context.is_some()
+            self.range.is_some()
                 && !self.opening_waits
                 && (runtime.selected_path() != Some(selected.as_path())
                     || !self.is_current(runtime.selected_diff_basis()))
@@ -3466,7 +3512,9 @@ impl State {
         self.selected = Some(path);
         if matches!(
             self.notice.as_deref(),
-            Some(NOT_UNDER_REVIEW | viewed::STILL_READ)
+            Some(
+                NOT_UNDER_REVIEW | NO_FILE_OPEN | UNSAVED_EDITS | EDITS_SAVING | viewed::STILL_READ
+            )
         ) {
             self.notice = None;
         }
