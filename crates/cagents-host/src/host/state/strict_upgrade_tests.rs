@@ -261,6 +261,7 @@ fn confirmed_carry_failures_preserve_real_owners_through_shutdown() {
             refusal.contains("no recipe restart was authorized"),
             "{refusal}"
         );
+        assert!(refusal.contains("abandon-upgrade --yes"), "{refusal}");
         assert!(missing.lock().unwrap().terminals.is_empty());
         assert_eq!(fs::read_to_string(&launches).unwrap(), "launch\n");
         assert!(store.load().unwrap().unwrap().preserve_carried);

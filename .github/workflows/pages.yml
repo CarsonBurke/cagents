@@ -20,10 +20,11 @@ on:
       - "mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/Theme.kt"
       - "mobile/androidApp/src/main/kotlin/dev/cagents/mobile/android/ui/Navigation.kt"
       - "mobile/androidApp/src/main/res/drawable/**"
-  # The site links each download only once a release has it, so a published
-  # release rebuilds the site from main.
+  # The site links each download only once a release has it, so a release
+  # rebuilds the site from main when everybody is offered it. "released" is
+  # that moment; "published" is when it becomes a prerelease for its canaries.
   release:
-    types: [published]
+    types: [released]
   workflow_dispatch:
 
 permissions:

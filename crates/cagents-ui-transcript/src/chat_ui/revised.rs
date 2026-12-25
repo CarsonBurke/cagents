@@ -33,7 +33,9 @@ impl Default for Stamp {
 ///
 /// Reads go through `Deref`. Writes go through [`Revised::edit`], so a write
 /// that might change nothing should check first: a stamp that moves without a
-/// change only costs whoever derives from it a needless rebuild.
+/// change only costs whoever derives from it a needless rebuild. One that learns
+/// only as it goes whether it changes anything uses
+/// [`Revised::edit_unstamped`].
 #[derive(Clone, Default)]
 pub struct Revised<T> {
     value: T,
@@ -53,8 +55,20 @@ impl<T> Revised<T> {
     }
 
     pub fn edit(&mut self) -> &mut T {
-        self.stamp = Stamp::fresh();
+        self.restamp();
         &mut self.value
+    }
+
+    /// Writes without taking a fresh stamp. Whoever changes the value through
+    /// this must [`restamp`](Self::restamp) it before anything reads the stamp.
+    pub fn edit_unstamped(&mut self) -> &mut T {
+        &mut self.value
+    }
+
+    /// Takes a fresh stamp for changes made through
+    /// [`edit_unstamped`](Self::edit_unstamped).
+    pub fn restamp(&mut self) {
+        self.stamp = Stamp::fresh();
     }
 }
 
@@ -111,6 +125,12 @@ mod tests {
         assert_eq!(set.stamp(), reads, "reading keeps the stamp");
         set.edit().insert("a");
         assert!(seen.insert(set.stamp()), "an edit takes a fresh stamp");
+        let edited = set.stamp();
+        set.edit_unstamped().insert("b");
+        assert_eq!(set.stamp(), edited, "the writer says whether it changed");
+        set.edit_unstamped().remove("b");
+        set.restamp();
+        assert!(seen.insert(set.stamp()));
         let copy = set.clone();
         assert_eq!(copy.stamp(), set.stamp(), "a copy holds the same state");
         let replaced = set.stamp();

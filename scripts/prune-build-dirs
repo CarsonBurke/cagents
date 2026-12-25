@@ -80,6 +80,23 @@ task's owner cleans it: a task's owner may come back to the task by any
 host, and the screenshots are small. The remote route's checkouts of a task
 that no longer exists go after the same time.
 
+--offloaded GIT_DIR does something else instead, on a machine that sends its
+builds to another host. The executables they bring back into a worktree's
+target/ carry none of Cargo's markers, so scripts/cargo-offload lists them,
+with each one's size, times and inode, in the worktree's Git directory. Of the
+linked worktrees of the repository with that Git directory, this removes the
+listed files, a worktree's together, as a daemon starts the programs beside
+it, once --max-idle days have passed since a build last brought any back and
+since each was last written or changed. It never removes a file that isn't
+listed. One that is no longer as it was listed stays, though the others go.
+What a removal that was killed left aside under a listed file's name goes
+too. It follows no symlink, and leaves
+a main checkout, a target that Cargo itself built in, and one on another file
+system alone. Meanwhile it holds the lock that each of the worktree's builds
+shares, so none is running, and no process may have anything inside the
+target. The files are renamed aside, put back if a process came to use the
+target meanwhile, and only then removed.
+
 A directory that
 holds a `.git` or `Cargo.toml` is a checkout, never build output. A main checkout's own build, whose workspace has a `.git`
 directory, seeds new worktrees, so it waits four times as long. Never
@@ -100,6 +117,7 @@ import contextlib
 import ctypes
 import errno
 import fcntl
+import json
 import math
 import os
 import pwd
@@ -549,6 +567,187 @@ def in_use(directory: Path | list[Path], task: Path | None = None) -> int | None
     return None
 
 
+# What scripts/cargo-offload writes in a worktree's Git directory.
+OFFLOADED = "cagents-offloaded.json"
+
+
+class Kept(Exception):
+    """Why a worktree's offloaded executables stay."""
+
+
+def open_beneath(directory: int, parts: tuple[str, ...]) -> int:
+    """The directory `parts` lead to from an open one, through no symlink and
+    on its file system."""
+    device = os.fstat(directory).st_dev
+    current = os.dup(directory)
+    for part in parts:
+        try:
+            below = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=current)
+        finally:
+            os.close(current)
+        current = below
+        if os.fstat(current).st_dev != device:
+            os.close(current)
+            raise OSError(errno.EXDEV, os.strerror(errno.EXDEV), part)
+    return current
+
+
+def offloaded_files(admin: int, cutoff: float) -> dict[tuple[str, ...], list[int]]:
+    """What the list in a worktree's Git directory names, by path in its
+    target, or Kept when it was written after cutoff."""
+    try:
+        descriptor = os.open(OFFLOADED, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=admin)
+    except FileNotFoundError:
+        return {}
+    with os.fdopen(descriptor) as file:
+        info = os.fstat(file.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+            raise Kept("its list is no regular file of this user's")
+        if max(info.st_mtime, info.st_ctime) > cutoff:
+            raise Kept("a build brought executables back lately")
+        listed = json.load(file)
+    if not isinstance(listed, dict):
+        raise ValueError("not a list of files")
+    files = {}
+    for name, state in listed.items():
+        parts = tuple(name.split("/"))
+        if {"", ".", ".."} & set(parts) or "\0" in name or not (
+                isinstance(state, list) and len(state) == 4 and all(type(value) is int for value in state)):
+            raise ValueError(f"no file's path and state: {name!r}")
+        files[parts] = state
+    return files
+
+
+def replace_offloaded(admin: int, files: dict[tuple[str, ...], list[int]]) -> None:
+    """Writes the list anew, whole or not at all."""
+    temporary = f"{OFFLOADED}.{os.getpid()}"
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         0o644, dir_fd=admin)
+    with os.fdopen(descriptor, "w") as file:
+        json.dump({"/".join(parts): state for parts, state in files.items()}, file)
+    os.replace(temporary, OFFLOADED, src_dir_fd=admin, dst_dir_fd=admin)
+
+
+def prune_offloaded(admin: Path, cutoff: float, apply: bool) -> tuple[Path, int, int] | None:
+    """Removes the listed executables from the target of the worktree whose
+    Git directory is admin; see --offloaded in this file's description.
+    Returns the target, how many files went and their bytes, or None when
+    there is nothing listed. Raises Kept when they stay."""
+    with contextlib.ExitStack() as opened:
+        def keep_open(descriptor: int) -> int:
+            opened.callback(os.close, descriptor)
+            return descriptor
+
+        git_directory = keep_open(os.open(admin, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC))
+        if not offloaded_files(git_directory, cutoff):
+            return None
+        try:
+            fcntl.flock(git_directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Kept("a build of it is running") from None
+        # Read again: a build may have ended in between.
+        listed = offloaded_files(git_directory, cutoff)
+        checkout = Path((admin / "gitdir").read_text().strip()).parent
+        if worktree_record(checkout, admin.parent) != admin:
+            raise Kept("its worktree is not where Git has it")
+        top = keep_open(os.open(checkout, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC))
+        target = Path(os.path.realpath(checkout)) / "target"
+        try:
+            root = keep_open(open_beneath(top, ("target",)))
+        except FileNotFoundError:
+            root = None
+        except NotADirectoryError:
+            raise Kept("its target is a symlink or no directory") from None
+        if root is not None and cargo_output_root(target, set(os.listdir(root))):
+            raise Kept("Cargo builds in it here too")
+
+        # Those that hold listed files, and the ones above them.
+        directories: dict[tuple[str, ...], int] = {}
+        found = []  # (path in the target, directory, name there, bytes)
+        for parts, state in listed.items() if root is not None else ():
+            above, name = parts[:-1], parts[-1]
+            try:
+                for depth in range(len(above) + 1):
+                    if above[:depth] not in directories:
+                        directories[above[:depth]] = keep_open(open_beneath(root, above[:depth]))
+                names = os.listdir(directories[above])
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            # Itself, or as an interrupted removal left it.
+            for there in names:
+                leftover = PRUNED.match(there) if there != name else None
+                if there != name and not (leftover and leftover["name"] == name):
+                    continue
+                if leftover and leftover["pid"] != str(os.getpid()) and os.path.exists(f"/proc/{leftover['pid']}"):
+                    raise Kept(f"process {leftover['pid']} may be removing {name}")
+                info = os.stat(there, dir_fd=directories[above], follow_symlinks=False)
+                if max(info.st_mtime, info.st_ctime) > cutoff:
+                    raise Kept(f"{'/'.join((*above, there))} was written or changed lately")
+                # A build that brought the file back since listed that one instead.
+                if stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and (
+                        as_listed(info, state, leftover) or (leftover and name in names)):
+                    found.append((parts, directories[above], there, info.st_blocks * 512))
+        locks = [Path(f"/proc/self/fd/{directory}/{name}") for directory in directories.values()
+                 for name in PROFILE_LOCKS if name in os.listdir(directory)]
+        with held(locks) as free:
+            if not free:
+                raise Kept("a build holds a lock in it")
+            user = in_use(target) if found else None
+            if user is not None:
+                raise Kept(f"process {user} uses it")
+            size = sum(bytes_ for *_, bytes_ in found)
+            if not apply:
+                return target, len(found), size
+            asides = []
+
+            def restore():
+                for parts, directory, name, aside in asides:
+                    if put_back(Path(f"/proc/self/fd/{directory}/{aside}"),
+                                Path(f"/proc/self/fd/{directory}/{name}")):
+                        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+                        # The renames changed its ctime, which the list has.
+                        if as_listed(info, listed[parts], True):
+                            listed[parts] = [*listed[parts][:2], info.st_ctime_ns, info.st_ino]
+                if asides:
+                    replace_offloaded(git_directory, listed)
+
+            try:
+                for parts, directory, name, _ in found:
+                    if name != parts[-1]:
+                        asides.append((parts, directory, name, name))
+                        continue
+                    aside = f".{name}.cagents-pruned-{os.getpid()}"
+                    rename_noreplace(Path(f"/proc/self/fd/{directory}/{name}"),
+                                     Path(f"/proc/self/fd/{directory}/{aside}"))
+                    asides.append((parts, directory, name, aside))
+                    # Renaming changes only its ctime.
+                    if not as_listed(os.stat(aside, dir_fd=directory, follow_symlinks=False),
+                                     listed[parts], True):
+                        raise Kept(f"{name} was replaced meanwhile")
+                user = in_use(target) if found else None
+                if user is not None:
+                    raise Kept(f"process {user} came to use it")
+            except BaseException:
+                restore()
+                raise
+            for _, directory, _, aside in asides:
+                os.unlink(aside, dir_fd=directory)
+        os.unlink(OFFLOADED, dir_fd=git_directory)
+        # Those left empty, the deepest first; any other refuses.
+        for above in sorted(filter(None, directories), key=len, reverse=True):
+            with contextlib.suppress(OSError):
+                os.rmdir(above[-1], dir_fd=directories[above[:-1]])
+        return target, len(found), size
+
+
+def as_listed(info: os.stat_result, state: list[int], renamed) -> bool:
+    """Whether a file is still the one listed, untouched since, but for the
+    change time when this renamed it."""
+    size, modified, changed, inode = state
+    return (info.st_size, info.st_mtime_ns, info.st_ino) == (size, modified, inode) \
+        and bool(renamed or info.st_ctime_ns == changed)
+
+
 RENAME_NOREPLACE = 1
 LIBC = ctypes.CDLL(None, use_errno=True)
 
@@ -960,6 +1159,10 @@ def main() -> int:
     parser.add_argument("--usage", type=Path, metavar="DIR",
                         help="instead of pruning, say what the places builds and native evidence "
                              "fill take on DIR's file system, within --budget seconds (default 15)")
+    parser.add_argument("--offloaded", type=Path, metavar="GIT_DIR",
+                        help="instead, remove the executables that builds on another host brought back "
+                             "over --max-idle days ago into the linked worktrees of the repository whose "
+                             "Git directory this is")
     parser.add_argument("--verbose", action="store_true",
                         help="also say why each build directory in use stays")
     parser.add_argument("--lock", type=Path, default=Path(f"/var/tmp/cagents-prune-build-dirs-{os.getuid()}.lock"),
@@ -1247,6 +1450,29 @@ def main() -> int:
                     print(f"failed to remove {aside}: {error}", file=sys.stderr, flush=True)
                     failed = True
         return count, size
+
+    if arguments.offloaded:
+        worktrees = real(arguments.offloaded) / "worktrees"
+        for name in sorted(os.listdir(worktrees)) if worktrees.is_dir() else ():
+            if deadline_passed():
+                return INCOMPLETE
+            try:
+                gone = prune_offloaded(worktrees / name, idle_cutoff, arguments.apply)
+            except Kept as reason:
+                note(f"keep the offloaded executables of worktree {name}: {reason}")
+                continue
+            except (OSError, ValueError) as error:
+                print(f"kept the offloaded executables of worktree {name}: {error}", file=sys.stderr, flush=True)
+                failed = True
+                continue
+            if gone is not None and gone[1]:
+                target, count, size = gone
+                what = f"{count} executables from another host, brought back over {arguments.max_idle:g} days ago"
+                print(f"{'removed' if arguments.apply else 'would remove'} from {target} "
+                      f"({size / 2**30:.1f} GiB, {what})", flush=True)
+                if arguments.apply:
+                    record(target, size, what)
+        return 1 if failed else 0
 
     # The remote route's checkouts by task name, as the run starts; each is
     # looked at again before it goes.

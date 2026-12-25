@@ -113,7 +113,8 @@ pub enum GlobalShortcut {
     /// Opens the Work pane on the work agents filed for review, while the
     /// settings offer candidates.
     OpenCandidates,
-    /// Opens the next agent to look at: waiting, failed, then unread.
+    /// Opens the next agent to look at: waiting, failed, out of usage,
+    /// unknown outcome, then unread.
     NextDecision,
     EndChat,
     PreviousDecision,
@@ -1071,12 +1072,15 @@ pub struct CardViewContext {
     pub focused: bool,
 }
 
+/// What the ids of panes begin with; the pane follows.
+pub(crate) const CARD_ID: &str = "cagents-workspace-card-";
+
 pub fn card_widget_id(id: CardId) -> widget::Id {
-    widget::Id::new(format!("cagents-workspace-card-{id}"))
+    widget::Id::new(format!("{CARD_ID}{id}"))
 }
 
 pub fn card_focus_id(id: CardId) -> widget::Id {
-    widget::Id::new(format!("cagents-workspace-card-{id}-focus"))
+    widget::Id::new(format!("{CARD_ID}{id}-focus"))
 }
 
 pub fn animation_frames<Message, F>(app_window: window::Id, map: F) -> Subscription<Message>
@@ -1678,6 +1682,118 @@ pub fn focus_if_unheld_or<Message: Clone + Send + 'static>(
         held_elsewhere: false,
         target_mounted: false,
         report: held_elsewhere,
+    })
+}
+
+/// What [`leave_focused_container`] does when keyboard focus is inside one of
+/// its closing containers.
+#[derive(Clone, Debug)]
+pub enum ContainerExit<Message> {
+    /// Focus `target` directly in the same frame, without changing which pane
+    /// is focused in the workspace.
+    Focus(widget::Id),
+    /// Emit `message` so the application can focus the pane and hand it the
+    /// keyboard.
+    Notify(Message),
+}
+
+/// Moves keyboard focus out of whichever closing container in `containers`
+/// currently holds it, leaving focus alone when another control in the window
+/// holds it.
+///
+/// Each entry pairs a container's [`widget::Id`] with what to do when a
+/// focusable descendant inside it holds the keyboard: either focus another
+/// control directly, or report a message to the application. When no widget in
+/// the window holds focus (for example, after clicking a toolbar button blurred
+/// a text field inside the closing container) and `unheld_fallback` is mounted,
+/// focus moves to `unheld_fallback`.
+pub fn leave_focused_container<Message: Clone + Send + 'static>(
+    containers: Vec<(widget::Id, ContainerExit<Message>)>,
+    unheld_fallback: Option<widget::Id>,
+) -> Task<Message> {
+    use cosmic::iced::advanced::widget::operation::{self, Outcome, focusable};
+    use cosmic::iced::core::id::IdEq;
+
+    if containers.is_empty() {
+        return Task::none();
+    }
+
+    struct Probe<Message> {
+        containers: Vec<(widget::Id, ContainerExit<Message>)>,
+        unheld_fallback: Option<widget::Id>,
+        entering: Option<usize>,
+        within: Option<usize>,
+        found: Option<usize>,
+        any_focused: bool,
+        fallback_mounted: bool,
+    }
+
+    impl<Message: Clone + Send + 'static> Operation<Message> for Probe<Message> {
+        fn container(&mut self, id: Option<&widget::Id>, _bounds: Rectangle) {
+            self.entering = id.filter(|_| self.within.is_none()).and_then(|id| {
+                self.containers
+                    .iter()
+                    .position(|(container, _)| IdEq::eq(&id.0, &container.0))
+            });
+        }
+
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            _bounds: Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if let Some(fallback) = &self.unheld_fallback
+                && id.is_some_and(|id| IdEq::eq(&id.0, &fallback.0))
+            {
+                self.fallback_mounted = true;
+            }
+            if state.is_focused() {
+                self.any_focused = true;
+                if self.found.is_none()
+                    && let Some(index) = self.within
+                {
+                    self.found = Some(index);
+                }
+            }
+        }
+
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<Message>)) {
+            let entered = self.entering.take();
+            if entered.is_some() {
+                self.within = entered;
+            }
+            operate(self);
+            if entered.is_some() {
+                self.within = None;
+            }
+        }
+
+        fn finish(&self) -> Outcome<Message> {
+            match self.found.map(|index| &self.containers[index].1) {
+                Some(ContainerExit::Focus(target)) => {
+                    Outcome::Chain(Box::new(focusable::focus(target.clone())))
+                }
+                Some(ContainerExit::Notify(message)) => Outcome::Some(message.clone()),
+                None if !self.any_focused && self.fallback_mounted => self
+                    .unheld_fallback
+                    .as_ref()
+                    .map_or(Outcome::None, |target| {
+                        Outcome::Chain(Box::new(focusable::focus(target.clone())))
+                    }),
+                None => Outcome::None,
+            }
+        }
+    }
+
+    cosmic::iced::advanced::widget::operate(Probe {
+        containers,
+        unheld_fallback,
+        entering: None,
+        within: None,
+        found: None,
+        any_focused: false,
+        fallback_mounted: false,
     })
 }
 
@@ -2569,8 +2685,11 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for CardSurface<'_, Messag
         };
         // Observe before the child can capture the press, but do not capture it
         // ourselves: text selection, caret placement and controls still get it.
+        // One on a resize handle only resizes. The pane it is in may not be
+        // the one being typed in.
         if !shell.is_event_captured()
             && let Event::Mouse(mouse::Event::ButtonPressed(button)) = event
+            && !(*button == mouse::Button::Left && crate::input_trace::on_resize_handle())
             && cursor.is_over(clipped)
             && let Some((primary, other)) = &self.on_pointer_focus
         {

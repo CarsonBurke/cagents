@@ -1063,6 +1063,30 @@ class RemoteControllerTest {
     }
 
     @Test
+    fun onlyAConversationJustOpenedStartsAtItsNewestMessages() = runTest {
+        val controller = controller(ControllerConfig(pingInterval = 10.hours, backgroundGrace = 30.seconds))
+        controller.start()
+        val connection = bridge.acceptWelcomed()
+        controller.open(S)
+        val opened = connection.expect("conversation.watch")
+        assertEquals("false", opened.params["returning"]!!.jsonPrimitive.content)
+        connection.ok(opened)
+
+        controller.setForeground(false)
+        connection.ok(connection.expect("conversation.unwatch"))
+        controller.setForeground(true)
+        val back = connection.expect("conversation.watch")
+        assertEquals("true", back.params["returning"]!!.jsonPrimitive.content)
+        connection.ok(back)
+
+        controller.close(S)
+        controller.open(S)
+        val again = connection.expect("conversation.watch")
+        assertEquals("false", again.params["returning"]!!.jsonPrimitive.content)
+        connection.ok(again)
+    }
+
+    @Test
     fun aQuickSwitchAwayAndBackLeavesConversationsWatched() = runTest {
         val controller = controller(ControllerConfig(pingInterval = 10.hours, backgroundGrace = 30.seconds))
         controller.start()

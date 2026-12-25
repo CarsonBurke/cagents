@@ -58,6 +58,9 @@ pub(in crate::app) struct Table {
     pub(in crate::app) confirm_chats: SavedChats,
     /// The account they are copied to first, rather than staying with it.
     pub(in crate::app) confirm_copy_to: Option<AccountId>,
+    /// The account beside the one being removed, whose row takes the keyboard
+    /// as that one's goes.
+    pub(in crate::app) neighbour: Option<AccountId>,
     pub(in crate::app) add_menu: bool,
     pub(in crate::app) own_codex_config: bool,
     /// The row being renamed, and the name typed so far.
@@ -79,6 +82,7 @@ impl Table {
         self.provider_menu = None;
         self.confirm_remove = None;
         self.add_menu = false;
+        self.neighbour = None;
     }
 
     pub(in crate::app) fn has_popup(&self) -> bool {
@@ -87,17 +91,6 @@ impl Table {
             || self.add_menu
             || self.rename.is_some()
             || self.link.is_some()
-    }
-
-    /// Closes the innermost thing open, as Escape does: a popup, and
-    /// otherwise a rename in progress.
-    pub(in crate::app) fn escape(&mut self) {
-        if self.menu.is_some() || self.provider_menu.is_some() || self.add_menu {
-            self.close_popups();
-        } else if !self.linking {
-            self.rename = None;
-            self.link = None;
-        }
     }
 
     /// Lets go of rows whose account is gone.
@@ -456,6 +449,44 @@ fn rows(state: &State, provider: Provider, sort: Sort) -> Vec<&AccountState> {
     rows
 }
 
+/// Whether `account`'s row has its actions control, and so can take the
+/// keyboard.
+fn has_menu(state: &State, account: &AccountState) -> bool {
+    !account.account.is_brokered() && !state.removing.contains(&account.id)
+}
+
+/// The account whose row takes the keyboard once `id`'s goes: the next one in
+/// its list, or the one before the last.
+pub(super) fn neighbour(state: &State, id: &AccountId) -> Option<AccountId> {
+    let provider = state.account(id)?.account.provider;
+    let rows = rows(state, provider, state.table.sort);
+    let at = rows.iter().position(|account| account.id == *id)?;
+    rows[at + 1..]
+        .iter()
+        .chain(rows[..at].iter().rev())
+        .find(|account| has_menu(state, account))
+        .map(|account| account.id.clone())
+}
+
+/// The control that takes the keyboard from a row that goes: the actions of
+/// the account beside one removed while they are drawn, or else Add account.
+fn leaving_focus(state: &State) -> widget::Id {
+    state
+        .table
+        .neighbour
+        .as_ref()
+        .and_then(|id| state.account(id))
+        .filter(|account| {
+            let provider = account.account.provider;
+            !state.table.collapsed.contains(&provider)
+                && has_menu(state, account)
+                && rows(state, provider, state.table.sort)
+                    .iter()
+                    .any(|row| row.id == account.id)
+        })
+        .map_or_else(add_id, |account| menu_id(&account.id))
+}
+
 #[cfg(test)]
 pub(super) fn providers_for_test(state: &State) -> Vec<Provider> {
     table_layout(state, 1_200.0).0
@@ -530,14 +561,19 @@ fn table(app: &Cagents, width: f32) -> Element<'_, Message> {
     if let Some(turned_off) = turned_off(state) {
         sections.push(turned_off);
     }
+    // Rows go as accounts are archived or removed and sign-ins end, some
+    // time after the press that asked for it.
+    let sections = crate::interaction::region_focus_fallback(
+        widget::column::with_children(sections)
+            .spacing(space::XL)
+            .max_width(MAX_WIDTH),
+        crate::interaction::Watch::Leaving,
+        leaving_focus(state),
+    );
     widget::scrollable(
-        widget::container(
-            widget::column::with_children(sections)
-                .spacing(space::XL)
-                .max_width(MAX_WIDTH),
-        )
-        .padding(Padding::from([space::L, GUTTER]))
-        .center_x(Length::Fill),
+        widget::container(sections)
+            .padding(Padding::from([space::L, GUTTER]))
+            .center_x(Length::Fill),
     )
     .id(scroll_id())
     .direction(iced::widget::scrollable::Direction::Vertical(
@@ -862,38 +898,34 @@ fn add_menu<'a>(state: &'a State, browser_busy: bool) -> Element<'a, Message> {
             .into(),
         );
     }
-    if claude {
-        items.push(
-            crate::ui_controls::popover_item(
-                crate::ui_controls::provider_icon(Provider::Claude),
-                "Existing Claude home",
-                existing_home(Provider::Claude),
-                action(Action::LinkStart(Provider::Claude)),
-            )
-            .into(),
-        );
-    }
-    if codex {
-        items.push(
-            crate::ui_controls::popover_item(
-                crate::ui_controls::provider_icon(Provider::Codex),
-                "Existing Codex home",
-                existing_home(Provider::Codex),
-                action(Action::LinkStart(Provider::Codex)),
-            )
-            .into(),
-        );
-    }
-    if antigravity {
-        items.push(
-            crate::ui_controls::popover_item(
-                crate::ui_controls::provider_icon(Provider::Antigravity),
-                "Existing Antigravity home",
-                existing_home(Provider::Antigravity),
-                action(Action::LinkStart(Provider::Antigravity)),
-            )
-            .into(),
-        );
+    // The form these open holds one home until it is added or refused.
+    let linking = state.table.linking;
+    for (used, provider, title) in [
+        (claude, Provider::Claude, "Existing Claude home"),
+        (codex, Provider::Codex, "Existing Codex home"),
+        (
+            antigravity,
+            Provider::Antigravity,
+            "Existing Antigravity home",
+        ),
+    ] {
+        if used {
+            let start = action(Action::LinkStart(provider));
+            items.push(
+                crate::ui_controls::popover_item(
+                    crate::ui_controls::provider_icon(provider),
+                    title,
+                    if linking {
+                        Cow::Borrowed("Another home is still being added")
+                    } else {
+                        existing_home(provider)
+                    },
+                    start.clone(),
+                )
+                .on_press_maybe((!linking).then_some(start))
+                .into(),
+            );
+        }
     }
     // What follows the rows isn't one of them: the pointer rings none of it.
     let mut items = vec![

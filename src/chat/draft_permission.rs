@@ -75,9 +75,11 @@ pub fn recipe_permission_mode(recipe: &LaunchRecipe, provider: Provider) -> Perm
             {
                 return PermissionPreview::Known(Some("bypassPermissions".into()));
             }
+            // Claude goes by the last one.
             let explicit = arguments
                 .iter()
                 .enumerate()
+                .rev()
                 .find_map(|(index, argument)| {
                     argument
                         .strip_prefix("--permission-mode=")
@@ -356,6 +358,34 @@ mod tests {
         let no_auto =
             r#"{"permissions":{"defaultMode":"bypassPermissions"},"disableAutoMode":"disable"}"#;
         assert_eq!(starts_in(no_auto, "auto").as_deref(), Some("acceptEdits"));
+    }
+
+    /// An agent's launch names the mode it was asked for after the one every
+    /// chat starts with.
+    #[test]
+    fn claude_starts_in_the_last_mode_its_launch_names() {
+        let mode = |arguments: &[&str]| {
+            let recipe = LaunchRecipe {
+                program: "claude".into(),
+                arguments: arguments.iter().map(|&argument| argument.into()).collect(),
+                working_directory: "/".into(),
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            };
+            match recipe_permission_mode(&recipe, Provider::Claude) {
+                PermissionPreview::Known(mode) => mode,
+                PermissionPreview::ReadConfig => None,
+            }
+        };
+        let both = [
+            "--permission-mode",
+            "manual",
+            "--permission-mode",
+            "acceptEdits",
+        ];
+        assert_eq!(mode(&both).as_deref(), Some("acceptEdits"));
+        let both = ["--permission-mode=plan", "--permission-mode", "default"];
+        assert_eq!(mode(&both).as_deref(), Some("manual"));
     }
 
     #[test]

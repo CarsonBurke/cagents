@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     agent::Provider,
     agent_execution::{Destination, Origin, Spec, Submit, Surface, Target},
+    host::chat::capacity::Holder,
     model::{BootId, HostIncarnation, HostSessionId, HostSessionProof, ProjectKind, TerminalId},
     workspace_model::ModelEdit,
 };
@@ -192,6 +193,8 @@ fn only_the_worktrees_own_sessions_take_their_processes_with_them() {
         symlink(program, process.join("exe")).unwrap();
         symlink(directory, process.join("cwd")).unwrap();
     }
+    // Linux cuts a name to 15 bytes, here inside a character.
+    std::fs::write(proc.join("22/stat"), b"22 (long-editor-na\xd0) S 21 0 0\n").unwrap();
     let mut closing = closing_processes(&proc, 10, &worktree).unwrap();
     closing.sort_unstable();
     assert_eq!(closing, [10, 11, 20, 21, 22]);
@@ -266,10 +269,16 @@ fn hosted_and_durable_work_inside_the_worktree_refuses_its_removal() {
         &crate::account::Account::system(Provider::Claude),
     )
     .unwrap();
-    host.lock().unwrap().chat_spawning.insert(id, session);
-    let error = reservation.ensure_unoccupied(&host).unwrap_err();
-    assert!(error.starts_with("A starting chat"), "{error}");
-    host.lock().unwrap().chat_spawning.remove(&id);
+    // A page being opened to read uses the worktree as much as a start does.
+    for holder in [Holder::Owner, Holder::Reader] {
+        host.lock()
+            .unwrap()
+            .chat_spawning
+            .hold(id, session.clone(), holder);
+        let error = reservation.ensure_unoccupied(&host).unwrap_err();
+        assert!(error.starts_with("A starting chat"), "{holder:?}: {error}");
+        host.lock().unwrap().chat_spawning.remove(&id);
+    }
 
     let submit = |directory: PathBuf, key: &str| {
         registry
@@ -429,4 +438,355 @@ fn a_refused_shutdown_stops_removals_nobody_asked_for() {
     assert!(round.is_cancelled());
     drop(reservation);
     shutdown().unwrap();
+}
+
+#[test]
+fn worktree_refusal_names_blocking_chat_agent_and_close_command() {
+    let (root, worktree) = tree();
+    let host = host();
+    let mut registry =
+        super::super::model::Registry::at(&root.path().join("registry.sqlite3")).unwrap();
+    registry
+        .apply(&ModelEdit::OpenProject {
+            repository: root.path().into(),
+            name: "Removal fixture".into(),
+            kind: ProjectKind::Folder,
+        })
+        .unwrap();
+    let accepted = registry
+        .submit_agent(
+            &Origin::User,
+            &Submit {
+                name: Some("metrics".into()),
+                destination: Destination::New(Spec {
+                    provider: Provider::Claude,
+                    account: None,
+                    target: Target {
+                        repository: root.path().into(),
+                        directory: worktree.clone(),
+                        placement: None,
+                    },
+                    surface: Surface::Chat,
+                    model: None,
+                    permission_mode: None,
+                    reasoning_effort: None,
+                }),
+                prompt: "Export metrics".into(),
+                idempotency_key: "metrics-chat".into(),
+            },
+            1,
+        )
+        .unwrap();
+    let chat_id = TerminalId::new();
+    let session = crate::chat::fresh_session(
+        Provider::Claude,
+        chat_id,
+        worktree.clone(),
+        &crate::account::Account::system(Provider::Claude),
+    )
+    .unwrap();
+    registry
+        .bind_agent(
+            accepted.agent.id,
+            None,
+            HostedSession::Chat(session.clone()),
+        )
+        .unwrap();
+    let registry = Arc::new(Mutex::new(registry));
+    host.services()
+        .set_execution_registry(Some(Arc::clone(&registry)));
+
+    let handle = crate::chat::runtime::Handle::fixture_waiting_remote();
+    let stream = super::super::chat::presentation::ChatStream::shared(
+        handle,
+        uuid::Uuid::new_v4(),
+        &session,
+        Default::default(),
+        Default::default(),
+    );
+    host.lock().unwrap().chats.insert(
+        chat_id,
+        super::super::chat::Record {
+            console_recipe: None,
+            paired_terminal: None,
+            source_process: None,
+            completion_observed: false,
+            stream,
+        },
+    );
+
+    let reservation = Reservation::install(&host, &worktree).unwrap();
+    let chat_prefix = short_prefix(chat_id);
+    let agent_prefix = short_prefix(accepted.agent.id);
+
+    // The owner (`RemovalCaller::User`) gets a close command for their own agent.
+    let error = reservation
+        .ensure_unoccupied_for(&host, RemovalCaller::User)
+        .unwrap_err();
+    assert_eq!(
+        error,
+        format!(
+            "A chat is running in this worktree ({chat_prefix}, metrics). \
+             Close it with `cagents agent close {agent_prefix}`, then try again."
+        ),
+        "live chat and its durable agent record must be deduplicated into one named refusal"
+    );
+
+    // Another session asking must NOT be told to close the person's agent.
+    let other_session = RemovalCaller::Session(Lineage(TerminalId::new()));
+    let error = reservation
+        .ensure_unoccupied_for(&host, other_session)
+        .unwrap_err();
+    assert_eq!(
+        error,
+        format!(
+            "The person's agent is running in this worktree ({chat_prefix}, metrics). \
+             Ask the person before removing this worktree, then try again."
+        )
+    );
+    assert!(!error.contains("Close it"), "{error}");
+    assert!(!error.contains("agent close"), "{error}");
+
+    // The session itself asking must NOT be told to close itself.
+    let self_caller = RemovalCaller::Session(Lineage(chat_id));
+    let error = reservation
+        .ensure_unoccupied_for(&host, self_caller)
+        .unwrap_err();
+    assert_eq!(
+        error,
+        format!(
+            "Your own session is running in this worktree ({chat_prefix}, metrics). \
+             Finish here and remove this worktree from outside, then try again."
+        )
+    );
+    assert!(!error.contains("Close it"), "{error}");
+    assert!(!error.contains("agent close"), "{error}");
+
+    // Unknown caller (unattended check) must NOT emit a close command either.
+    let error = reservation.ensure_unoccupied(&host).unwrap_err();
+    assert!(!error.contains("Close it"), "{error}");
+    assert!(!error.contains("agent close"), "{error}");
+}
+
+#[test]
+fn worktree_refusal_never_tells_caller_to_close_persons_chat_or_other_agents() {
+    let (root, worktree) = tree();
+    let host = host();
+    let mut registry =
+        super::super::model::Registry::at(&root.path().join("registry.sqlite3")).unwrap();
+    registry
+        .apply(&ModelEdit::OpenProject {
+            repository: root.path().into(),
+            name: "Removal fixture".into(),
+            kind: ProjectKind::Folder,
+        })
+        .unwrap();
+
+    // A plain chat the person opened (no Agent record).
+    let person_chat_id = TerminalId::new();
+    let person_session = crate::chat::fresh_session(
+        Provider::Claude,
+        person_chat_id,
+        worktree.clone(),
+        &crate::account::Account::system(Provider::Claude),
+    )
+    .unwrap();
+    let registry = Arc::new(Mutex::new(registry));
+    host.services()
+        .set_execution_registry(Some(Arc::clone(&registry)));
+
+    let handle = crate::chat::runtime::Handle::fixture_waiting_remote();
+    let stream = super::super::chat::presentation::ChatStream::shared(
+        handle,
+        uuid::Uuid::new_v4(),
+        &person_session,
+        Default::default(),
+        Default::default(),
+    );
+    host.lock().unwrap().chats.insert(
+        person_chat_id,
+        super::super::chat::Record {
+            console_recipe: None,
+            paired_terminal: None,
+            source_process: None,
+            completion_observed: false,
+            stream,
+        },
+    );
+
+    let reservation = Reservation::install(&host, &worktree).unwrap();
+    let chat_prefix = short_prefix(person_chat_id);
+    for caller in [
+        RemovalCaller::User,
+        RemovalCaller::Session(Lineage(TerminalId::new())),
+        RemovalCaller::Unknown,
+    ] {
+        let error = reservation
+            .ensure_unoccupied_for(&host, caller)
+            .unwrap_err();
+        assert_eq!(
+            error,
+            format!(
+                "The person's chat is running in this worktree ({chat_prefix}). \
+                 Ask the person before removing this worktree, then try again."
+            )
+        );
+        assert!(!error.contains("Close it"), "{error}");
+        assert!(!error.contains("agent close"), "{error}");
+    }
+
+    // Replace with a child agent owned by `owner_lineage`: ONLY `owner_lineage`
+    // gets a close command; another session and `User` are told whose it is.
+    host.lock().unwrap().chats.clear();
+    let owner_lineage = Lineage(TerminalId::new());
+    let child_accepted = registry
+        .lock()
+        .unwrap()
+        .submit_agent(
+            &Origin::Child {
+                parent: owner_lineage,
+            },
+            &Submit {
+                name: Some("worker".into()),
+                destination: Destination::New(Spec {
+                    provider: Provider::Claude,
+                    account: None,
+                    target: Target {
+                        repository: root.path().into(),
+                        directory: worktree.clone(),
+                        placement: None,
+                    },
+                    surface: Surface::Chat,
+                    model: None,
+                    permission_mode: None,
+                    reasoning_effort: None,
+                }),
+                prompt: "Do work".into(),
+                idempotency_key: "child-worker".into(),
+            },
+            1,
+        )
+        .unwrap();
+    let child_prefix = short_prefix(child_accepted.agent.id);
+    let owner_prefix = short_prefix(owner_lineage);
+
+    let owned_err = reservation
+        .ensure_unoccupied_for(&host, RemovalCaller::Session(owner_lineage))
+        .unwrap_err();
+    assert_eq!(
+        owned_err,
+        format!(
+            "Agent work is running in this worktree ({child_prefix}, worker). \
+             Close it with `cagents agent close {child_prefix}`, then try again."
+        )
+    );
+
+    let other_err = reservation
+        .ensure_unoccupied_for(&host, RemovalCaller::Session(Lineage(TerminalId::new())))
+        .unwrap_err();
+    assert_eq!(
+        other_err,
+        format!(
+            "Another session's agent is running in this worktree ({child_prefix}, worker). \
+             It belongs to session {owner_prefix}; ask them before removing this worktree, then try again."
+        )
+    );
+    assert!(!other_err.contains("agent close"), "{other_err}");
+
+    let user_err = reservation
+        .ensure_unoccupied_for(&host, RemovalCaller::User)
+        .unwrap_err();
+    assert_eq!(
+        user_err,
+        format!(
+            "Another session's agent is running in this worktree ({child_prefix}, worker). \
+             It belongs to session {owner_prefix}; ask them before removing this worktree, then try again."
+        )
+    );
+    assert!(!user_err.contains("agent close"), "{user_err}");
+}
+
+#[test]
+fn clean_label_strips_bidi_zero_width_and_escape_characters() {
+    assert_eq!(
+        clean_label("\u{202e}evil\u{200b}title\u{2066}\u{200d}\u{feff}\u{061c}\u{00ad}"),
+        Some("eviltitle".into())
+    );
+    assert_eq!(
+        clean_label("\u{202e}\u{200b}\u{2066}\n\x1b[31mReal\t\u{200c}title\x1b[0m"),
+        Some("Real title".into())
+    );
+    assert_eq!(clean_label("\u{202e}\u{200b}\u{200f}\u{feff}"), None);
+    assert_eq!(
+        clean_label("a\u{200e}b\u{202a}c\u{2069}d"),
+        Some("abcd".into())
+    );
+}
+
+#[test]
+fn occupant_refusal_formatting_covers_ownership_multiple_blockers_and_automations() {
+    assert_eq!(format_occupants(&[]), None);
+
+    let person_terminal = Occupant {
+        owner: "The person's terminal",
+        short_id: Some("a1b2c3d4".into()),
+        label: None,
+        next_step: OccupantNextStep::AskPerson,
+    };
+    assert_eq!(
+        format_occupants(std::slice::from_ref(&person_terminal)).as_deref(),
+        Some(
+            "The person's terminal is running in this worktree (a1b2c3d4). \
+             Ask the person before removing this worktree, then try again."
+        )
+    );
+
+    let chat = Occupant {
+        owner: "A chat",
+        short_id: Some("7584e428".into()),
+        label: Some("metrics".into()),
+        next_step: OccupantNextStep::CloseAgent("99998888".into()),
+    };
+    let third = Occupant {
+        owner: "A chat",
+        short_id: Some("deadbeef".into()),
+        label: None,
+        next_step: OccupantNextStep::CloseAgent("deadbeef".into()),
+    };
+    let fourth = Occupant {
+        owner: "Agent work",
+        short_id: Some("11223344".into()),
+        label: Some("cleanup".into()),
+        next_step: OccupantNextStep::CloseAgent("11223344".into()),
+    };
+    // When all occupants are owned agents, the direct close command applies.
+    assert_eq!(
+        format_occupants(&[chat.clone(), third.clone(), fourth.clone()]).as_deref(),
+        Some(
+            "A chat is running in this worktree (7584e428, metrics; deadbeef; 11223344, cleanup). \
+             Close it with `cagents agent close 99998888`, then try again."
+        )
+    );
+    // When mixed with unowned work, ask the other owners too.
+    assert_eq!(
+        format_occupants(&[chat, person_terminal, third, fourth]).as_deref(),
+        Some(
+            "A chat is running in this worktree (7584e428, metrics; a1b2c3d4; deadbeef; and 1 more). \
+             Close your agent with `cagents agent close 99998888`, and ask the owners of the other running work before trying again."
+        )
+    );
+
+    let automation = Occupant {
+        owner: "An automation",
+        short_id: None,
+        label: None,
+        next_step: OccupantNextStep::CancelAutomation,
+    };
+    assert_eq!(
+        format_occupants(&[automation]).as_deref(),
+        Some(
+            "An automation is running in this worktree. \
+             Cancel its automation's run, then try again."
+        )
+    );
 }

@@ -20,12 +20,18 @@ HANG_GUARD = 60
 # with the real rsync after mapping HOST:PATH to FAKE_HOME/PATH.
 FAKE_SSH = f'''#!{sys.executable}
 import json, os, subprocess, sys
+# As ssh does with what it inherits.
+os.closerange(3, 256)
 args = sys.argv[1:]
+options = []
 while args and args[0] == "-o":
+    options.append(args[1])
     args = args[2:]
 host, command = args[0], args[1:]
 with open(os.environ["FAKE_RECORD"], "a") as out:
-    out.write(json.dumps({{"tool": "ssh", "host": host, "command": command}}) + "\\n")
+    out.write(json.dumps({{"tool": "ssh", "host": host, "command": command, "options": options}}) + "\\n")
+if hold := os.environ.get("FAKE_SSH_HOLD"):
+    open(hold).read()
 home = os.environ["FAKE_HOME"]
 env = {{**os.environ, "HOME": home}}
 sys.exit(subprocess.run(command, cwd=home, env=env, shell=len(command) == 1).returncode)
@@ -37,7 +43,7 @@ home = os.environ["FAKE_HOME"]
 args = [re.sub(r"^[^/:]+:", home + "/", arg) if re.match(r"^[^/:-][^/:]*:", arg) else arg for arg in sys.argv[1:]]
 args = [re.sub(r"^--files-from=:", f"--files-from={{home}}/", arg) for arg in args]
 with open(os.environ["FAKE_RECORD"], "a") as out:
-    out.write(json.dumps({{"tool": "rsync", "args": sys.argv[1:]}}) + "\\n")
+    out.write(json.dumps({{"tool": "rsync", "args": sys.argv[1:], "shell": os.environ.get("RSYNC_RSH")}}) + "\\n")
 sys.exit(subprocess.run([os.environ["REAL_RSYNC"], *args]).returncode)
 '''
 
@@ -94,6 +100,7 @@ class GradleRemoteTest(unittest.TestCase):
             "CAGENTS_BUILD_REMOTE": "buildhost",
         }
         self.env.pop("ANDROID_HOME", None)
+        self.env.pop("RSYNC_RSH", None)
         self.env.pop("ANDROID_DEBUG_KEYSTORE", None)
         self.env.pop("CAGENTS_GRADLE_LOCAL", None)
 
@@ -194,6 +201,33 @@ class GradleRemoteTest(unittest.TestCase):
         lock = self.remote_mobile().parent / ".lock"
         subprocess.run(["flock", "--timeout", str(HANG_GUARD / 4), str(lock), "true"], check=True)
         self.assertNotIn("finished", self.gradle_record.read_text())
+
+    def test_a_connection_keeps_the_checkouts_lock_after_the_command_is_killed(self):
+        hold = self.temp / "hold"
+        os.mkfifo(hold)
+        release = hold.open("r+b", buffering=0)
+        run = subprocess.Popen([str(self.checkout / "scripts/gradle-remote"), ":a"],
+                               env={**self.env, "FAKE_SSH_HOLD": str(hold)},
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(run.wait)
+        self.addCleanup(run.kill)
+        self.addCleanup(release.close)
+        self.wait_until(self.record.exists, "it never connected")
+        run.kill()
+        run.wait(timeout=HANG_GUARD)
+        mobile = str(self.checkout / "mobile")
+        self.assertEqual(subprocess.run(["flock", "-n", mobile, "true"]).returncode, 1,
+                         "another run could change the sources that connection still uses")
+        release.close()
+        subprocess.run(["flock", "--timeout", str(HANG_GUARD / 4), mobile, "true"], check=True)
+
+    def test_a_host_that_vanishes_ends_the_connection(self):
+        self.assertEqual(self.run_script(":a").returncode, 0)
+        for call in map(json.loads, self.record.read_text().splitlines()):
+            if call["tool"] == "ssh":
+                self.assertLessEqual({"ServerAliveInterval=15", "ServerAliveCountMax=4"}, set(call["options"]))
+            else:
+                self.assertEqual(call["shell"], "ssh -o ServerAliveInterval=15 -o ServerAliveCountMax=4")
 
     def test_copies_only_the_debug_keystore_supplied_by_the_fixture(self):
         keystore = self.temp / "fixture-debug.keystore"

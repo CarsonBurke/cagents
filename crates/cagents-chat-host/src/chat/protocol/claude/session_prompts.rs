@@ -571,6 +571,10 @@ impl Claude {
             };
             if let Some(mode) = approved {
                 self.permission_mode(&mode, true, &mut step);
+                self.mode_chosen(&mode, &mut step);
+            } else {
+                // Whoever keeps planning stays in plan mode.
+                self.stay_in_mode(&mut step);
             }
             self.retire(id, &mut step);
             return Ok(step);
@@ -669,6 +673,7 @@ impl Claude {
             });
             self.permission_denied(denial["parent_tool_use_id"].as_str(), &denial, &mut step)?;
         }
+        self.allowed_for_session |= action == "allow_session";
         self.retire(id, &mut step);
         Ok(step)
     }
@@ -784,7 +789,15 @@ impl Claude {
         let decision_reason = clean_permission_text(string(request, "decision_reason"));
         let sentences = [string(request, "description"), decision_reason.as_str()];
         let (description, subject) = if question {
-            (crate::chat::CLAUDE_QUESTION_WAITING.to_owned(), None)
+            (
+                if fields.len() == 1 {
+                    crate::chat::CLAUDE_SINGLE_QUESTION_WAITING
+                } else {
+                    crate::chat::CLAUDE_QUESTION_WAITING
+                }
+                .to_owned(),
+                None,
+            )
         } else {
             if string(request, "agent_id").is_empty() {
                 self.shell_place.saw(
@@ -819,10 +832,10 @@ impl Claude {
         let mut actions = vec![
             choice(
                 "allow",
-                if question {
-                    "Submit answers"
-                } else {
-                    "Allow once"
+                match fields.len() {
+                    _ if !question => "Allow once",
+                    1 => "Submit answer",
+                    _ => "Submit answers",
                 },
             ),
             choice(
@@ -854,7 +867,12 @@ impl Claude {
             },
             id: id.clone(),
             title: if question {
-                "Claude questions".to_owned()
+                if fields.len() == 1 {
+                    "Claude question"
+                } else {
+                    "Claude questions"
+                }
+                .to_owned()
             } else {
                 format!("Claude: {name}")
             },

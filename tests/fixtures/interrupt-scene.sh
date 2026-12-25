@@ -118,7 +118,7 @@ FRAMES
 printf '%s\n' 'The tests pass.' >"$config/fixture-reply.md"
 if converse 'Run the full test suite before I merge.' 'cargo test|test suite|Run the full'; then
     sleep 3
-    if ! "$ne" drive click 'Cancel active turn' >/dev/null 2>&1; then
+    if ! "$ne" drive click 'Stop the turn' >/dev/null 2>&1; then
         log "no stop control; pressing Escape in the composer"
         "$ne" drive key Escape >/dev/null 2>&1
     fi
