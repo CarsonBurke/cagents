@@ -1,9 +1,9 @@
-//! Replaces a running 0.2.19 at once, instead of through its own long update.
+//! Replaces the running version at once, instead of through the long update
+//! that asks, waits and may refuse.
 //!
-//! That release can't hand over what it hosts, so its update asks, waits and
-//! may refuse. But everything it hosts outlives it: a new service finds the
-//! chats and terminals again, as after a crash. So this one starts beside it,
-//! the old one is killed, and the new one goes on.
+//! Since 0.2.19, everything the background service hosts outlives it: a new
+//! service finds the chats and terminals again, as after a crash. So this
+//! version's starts beside it, the old one is killed, and the new one goes on.
 //!
 //! 0.2.19 couldn't open its registry again once this version has. A copy made
 //! between the two brings it back when this version doesn't start here.
@@ -20,9 +20,8 @@ use crate::{
     pinned_process::PinnedProcess,
 };
 
-/// The releases whose service can be killed under what it hosts, each tried
-/// with this version.
-const REPLACEABLE: &[&str] = &["0.2.19"];
+/// The oldest release whose service can be killed under what it hosts.
+const OLDEST_REPLACEABLE: Version = Version::new(0, 2, 19);
 /// How long a killed service may take to be gone.
 const STOP_WAIT: Duration = Duration::from_secs(30);
 /// How long windows that saved themselves may take to close.
@@ -161,7 +160,7 @@ fn declined(error: &dyn std::fmt::Display) {
 /// The version to go back to, if the running service can be replaced at once.
 fn previous_root(candidate: &InstallLayout) -> Option<PathBuf> {
     let owner = installed_daemon_owner(candidate).ok()??;
-    if !REPLACEABLE.contains(&owner.version.as_str()) {
+    if installed_version(&owner.version).ok()? < OLDEST_REPLACEABLE {
         return None;
     }
     let served = served_version_root(candidate).ok()?;
