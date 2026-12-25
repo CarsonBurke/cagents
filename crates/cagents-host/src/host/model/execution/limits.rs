@@ -1500,7 +1500,11 @@ impl Registry {
         self.db
             .execute(
                 "UPDATE agent_runs SET stop_asked = ?2
-                 WHERE state IN ('running', 'waiting') AND stop_asked != ?2
+                 WHERE (state IN ('running', 'waiting')
+                        OR (state = 'accepted'
+                            AND EXISTS(SELECT 1 FROM agent_dispatches d
+                                       WHERE d.run = agent_runs.id)))
+                   AND stop_asked != ?2
                    AND agent IN (SELECT id FROM agents WHERE session_id = ?1)",
                 params![chat.to_string(), asked],
             )
