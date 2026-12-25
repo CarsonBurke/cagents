@@ -11294,10 +11294,11 @@ fn messages_that_wait_for_a_turn_arrive_in_it_together_past_a_question() {
     eventually(|| !steered(root).is_empty(), "the turn never took them");
     let taken = steered(root);
     assert_eq!(taken.len(), 1, "both arrive at once: {taken:?}");
-    assert!(
-        taken[0].find("The first note") < taken[0].find("The second note"),
-        "{taken:?}"
-    );
+    let first_note = taken[0].find("The first note").expect("the first message");
+    let second_note = taken[0]
+        .find("The second note")
+        .expect("the second message");
+    assert!(first_note < second_note, "{taken:?}");
     assert!(!taken[0].contains("Which file?"), "{taken:?}");
     assert_eq!(message_state(&host, question.id), Delivery::Pending);
     assert_eq!(latest_run(&host, agent), first.run.id);

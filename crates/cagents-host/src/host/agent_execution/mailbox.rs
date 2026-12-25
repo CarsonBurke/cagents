@@ -836,6 +836,41 @@ fn takes_into_turn(host: &SharedHost, session: &chat::Session, running: bool) ->
         })
 }
 
+/// Whether an earlier daemon gave `message` to a turn of `session` and ended
+/// before it noted so, which is noted now. The turn may be over, and the
+/// agent isn't told the same again as a run.
+fn given_before(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    session: &chat::Session,
+    message: &Message,
+) -> Result<bool, String> {
+    if !courier_handle(host).is_some_and(|courier| message.created_ms <= courier.0.started_ms) {
+        return Ok(false);
+    }
+    let Some(handle) = host
+        .chat_presentation()
+        .non_completed_handle_for_process(session)
+        // What a helper that is gone was given ended with its turn.
+        .filter(|handle| handle.takes_courier_steers() && !handle.lost_helper())
+    else {
+        return Ok(false);
+    };
+    let name = name(&message.id);
+    if !handle
+        .already_taken(std::slice::from_ref(&name))?
+        .contains(&name)
+    {
+        return Ok(false);
+    }
+    tracing::info!(message = %message.id, session = %session.id, "an agent already had a message");
+    registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .deliver_message(message.id, session.id, super::now())?;
+    Ok(true)
+}
+
 /// Whether `run` was given to its agent and has yet to end.
 fn goes_on(run: &crate::agent_execution::Run) -> bool {
     use crate::agent_execution::State;
@@ -945,6 +980,16 @@ fn to_agent(
     // conversation does. What cagents itself says waits for the turn to end.
     if !ahead_of_prompt && !message.from.is_cagents() && takes_into_turn(host, session, running) {
         return Ok(AgentDelivery::Turn);
+    }
+    match given_before(host, registry, session, message) {
+        Ok(false) => {}
+        Ok(true) => return Ok(AgentDelivery::Managed(None)),
+        Err(reason) => {
+            return Ok(AgentDelivery::Retry(Handoff::Held {
+                agent: agent.id,
+                reason,
+            }));
+        }
     }
     // A busy agent whose provider takes none there gets it too, as a run that
     // waits behind its current work: the order of its runs is then the order
@@ -1932,6 +1977,9 @@ enum UpdateWait {
 
 struct Inner {
     claim_epoch: uuid::Uuid,
+    /// When this courier started, in milliseconds since the epoch. An earlier
+    /// daemon's may have handed over what was sent before.
+    started_ms: u64,
     update_runtime: Option<PathBuf>,
     host: Weak<crate::host::state::HostLock>,
     registry: SharedRegistry,
@@ -2122,6 +2170,7 @@ impl Courier {
         let frames = host.services().delivered_frames();
         let handle = Handle(Arc::new(Inner {
             claim_epoch: uuid::Uuid::new_v4(),
+            started_ms: super::now(),
             update_runtime,
             host: Arc::downgrade(host),
             registry,
