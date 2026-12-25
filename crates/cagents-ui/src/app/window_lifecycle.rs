@@ -1407,12 +1407,18 @@ impl Cagents {
     }
 
     /// Lets autosave write the text of the editor `close` has come to, where
-    /// that is all it needs, and otherwise asks what to do with it.
+    /// that is all it needs, and otherwise asks what to do with it. It asks as
+    /// well where a close has already waited for this text in vain.
     fn save_or_ask(&mut self, mut close: DirtyRepositoryClose) -> Task<Message> {
         let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&close.card) else {
             return self.ask_dirty_close(close);
         };
         let revision = runtime.text_revision();
+        if self.dialogs.close_left_unsaved == Some((close.card, revision))
+            && !runtime.saving_all_text()
+        {
+            return self.ask_dirty_close(close);
+        }
         let Some(save) = runtime.save_for_close(close.card) else {
             return self.ask_dirty_close(close);
         };
@@ -1436,6 +1442,9 @@ impl Cagents {
     /// typing anywhere in it, so the close is given up and they are told.
     fn ask_dirty_close(&mut self, mut close: DirtyRepositoryClose) -> Task<Message> {
         if close.is_saving_first() {
+            if let Some(CardRuntime::Repository(runtime)) = self.cards.get(&close.card) {
+                self.dialogs.close_left_unsaved = Some((close.card, runtime.text_revision()));
+            }
             self.give_up_dirty_close(close.intent, close.card, CloseGivenUp::Unsaved);
             return Task::none();
         }

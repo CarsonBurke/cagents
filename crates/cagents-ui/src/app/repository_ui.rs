@@ -107,7 +107,7 @@ impl Cagents {
             } else {
                 false
             };
-            // A close waiting on this save has to ask after all.
+            // A close waiting on this save is given up; the next one asks.
             if refused
                 && self
                     .dialogs

@@ -23,6 +23,10 @@ pub(super) struct Dialogs {
     pub(super) dirty_repository_close: Option<DirtyRepositoryClose>,
     /// Numbers the closes that waited for a save.
     pub(super) close_saves: u64,
+    /// The editor that last kept a close from going on after it had waited
+    /// for a save, and the version of its text. Closing over that same text
+    /// asks rather than wait for a save that may never begin.
+    pub(super) close_left_unsaved: Option<(CardId, Option<u64>)>,
     pub(super) chat_close_confirm: Option<chat_close::ChatCloseConfirm>,
     pub(super) transient_work_close: Option<window::Id>,
     /// Why the window that [`Self::transient_work_close`] asks about couldn't

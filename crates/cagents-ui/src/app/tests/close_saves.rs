@@ -188,6 +188,35 @@ fn a_pane_stays_open_when_its_file_changed_under_the_close() {
     );
 }
 
+/// A save that never begins ends the wait with a notice. Closing again would
+/// only wait in vain once more, so it asks, until there is new text to save.
+#[test]
+fn a_close_whose_save_never_began_asks_the_next_time() {
+    if isolated_test("app::tests::close_saves::a_close_whose_save_never_began_asks_the_next_time") {
+        return;
+    }
+    let (mut app, card, _fixture) = just_typed();
+    // The save is asked for and never arrives.
+    drop(app.update(Message::CloseCard(card)));
+    assert!(app.dialogs.close_saving_first().is_some());
+    let attempt = app.dialogs.close_saves;
+    drop(app.update(Message::CloseSaveSlow(attempt)));
+    assert!(!app.modal_is_open());
+    assert!(app.dialogs.dirty_repository_close.is_none());
+    assert!(says(&app, "stays open because it has unsaved edits."));
+    assert!(app.card_state(card).unwrap().existence.is_open());
+
+    drop(app.update(Message::CloseCard(card)));
+    assert!(asks(&app));
+    drop(app.update(Message::CancelRepositoryClose));
+    assert!(!asks(&app));
+
+    type_text(&mut app, card, "more\n");
+    drop(app.update(Message::CloseCard(card)));
+    assert!(!asks(&app));
+    assert!(app.dialogs.close_saving_first().is_some());
+}
+
 /// The save the close waited for has only the text of when it was asked for.
 /// The person went on working in the pane, so it stays, and no question opens
 /// under their fingers.
