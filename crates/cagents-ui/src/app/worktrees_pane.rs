@@ -36,6 +36,13 @@ impl Cagents {
                 crate::ui_controls::return_focus(Menu::Worktree(project_id, worktree_id).row_id())
                     .map(cosmic::Action::App),
             ]),
+            Effect::Sidebar(SidebarAction::RetryWorktreeDeletion {
+                project_id,
+                worktree_id,
+            }) => {
+                let (deletion, next) = self.retry_deletion_in_pane(project_id, worktree_id);
+                Task::batch([deletion, next])
+            }
             Effect::Sidebar(action) => self.dispatch(Message::Sidebar(action)),
             Effect::FocusPane(card) => self.focus_attention_card(card),
             Effect::SavePullRequestFilter(filter) => {
@@ -50,6 +57,32 @@ impl Cagents {
                 Task::none()
             }
         }
+    }
+
+    /// Tries a failed deletion again from this pane. The button that does goes
+    /// with the failure, and the row can't be pressed while its worktree is
+    /// going, so the keyboard goes to the project's actions above it, not to
+    /// the sidebar. A reader on the pointer had no keyboard there to lose.
+    pub(super) fn retry_deletion_in_pane(
+        &mut self,
+        project: ProjectId,
+        worktree: WorktreeId,
+    ) -> (Task<Message>, Task<Message>) {
+        let deletion = self.dispatch(Message::ProjectUi(super::project_ui::Action::RetryDelete(
+            worktree,
+        )));
+        let leaves =
+            self.project_ui.is_deleting(worktree) && !crate::interaction::pointer_pressed_last();
+        let next = if leaves {
+            crate::ui_controls::keep_keyboard(
+                Menu::Worktree(project, worktree).row_id(),
+                Menu::Project(project).actions_id(),
+            )
+            .map(cosmic::Action::App)
+        } else {
+            Task::none()
+        };
+        (deletion, next)
     }
 
     /// A card kind's names and mark, with the Work pane named for the

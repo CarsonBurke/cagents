@@ -2192,9 +2192,7 @@ impl Cagents {
                     self.sync_worktree_operation_rows();
                     return Task::none();
                 }
-                // The button that tries again goes with the failure.
-                let (deletion, next) = self.delete_worktree_from_its_row(target, consent);
-                return Task::batch([deletion, next]);
+                return self.start_worktree_deletion(target, consent);
             }
             Action::Deleted {
                 target,
@@ -2470,16 +2468,44 @@ impl Cagents {
         target: Target,
         consent: Consent,
     ) -> (Task<Message>, Task<Message>) {
-        let row = target
-            .worktree
-            .map(|id| crate::sidebar::SelectionRow::Worktree(target.project, id));
-        let beside = self.sidebar_row_beside(row.as_slice());
+        let Some(worktree) = target.worktree else {
+            return (Task::none(), Task::none());
+        };
+        self.leave_worktree_row(target.project, worktree, |app| {
+            app.start_worktree_deletion(target, consent)
+        })
+    }
+
+    /// Tries a failed deletion again from the worktree's row in the sidebar.
+    /// The button that does goes with the failure, so the keyboard goes on as
+    /// in [`Self::delete_worktree_from_its_row`].
+    pub(super) fn retry_deletion_from_its_row(
+        &mut self,
+        project: ProjectId,
+        worktree: WorktreeId,
+    ) -> (Task<Message>, Task<Message>) {
+        self.leave_worktree_row(project, worktree, |app| {
+            app.handle_project_action(Action::RetryDelete(worktree))
+        })
+    }
+
+    /// Runs `start`, and if `worktree` is being deleted after it, takes the
+    /// keyboard from its row in the sidebar to the one beside it.
+    fn leave_worktree_row(
+        &mut self,
+        project: ProjectId,
+        worktree: WorktreeId,
+        start: impl FnOnce(&mut Self) -> Task<Message>,
+    ) -> (Task<Message>, Task<Message>) {
+        let row = crate::sidebar::SelectionRow::Worktree(project, worktree);
+        let beside = self.sidebar_row_beside(&[row]);
         let shown = (self.durable.active_channel, self.active_workspace.clone());
-        let deletion = self.start_worktree_deletion(target, consent);
+        let started = start(self);
         let moved = shown != (self.durable.active_channel, self.active_workspace.clone())
             && self.workspace.focused().is_some();
-        let next = Self::hand_on_from_sidebar_rows(row, beside.filter(|_| !moved));
-        (deletion, next)
+        let leaves = self.project_ui.is_deleting(worktree) && !moved;
+        let next = Self::hand_on_from_sidebar_rows([row], beside.filter(|_| leaves));
+        (started, next)
     }
 
     /// Registers a confirmed deletion on its row and starts it.

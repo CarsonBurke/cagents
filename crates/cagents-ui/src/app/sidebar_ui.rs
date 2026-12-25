@@ -603,8 +603,9 @@ impl Cagents {
             SidebarAction::DismissWorktreeOperation(id) => self.dismiss_worktree_operation(id),
             SidebarAction::EditWorktreeOperation(id) => self.reopen_worktree_operation(id, false),
             SidebarAction::RetryWorktreeOperation(id) => self.reopen_worktree_operation(id, true),
-            SidebarAction::RetryWorktreeDeletion { worktree_id, .. } => {
-                self.handle_project_action(project_ui::Action::RetryDelete(worktree_id))
+            SidebarAction::RetryWorktreeDeletion { project_id, worktree_id } => {
+                let (deletion, next) = self.retry_deletion_from_its_row(project_id, worktree_id);
+                Task::batch([deletion, next])
             }
             SidebarAction::RetryChannelDeletion { channel_id } => {
                 self.handle_channel_ui(channel_ui::Action::RetryFailed(channel_id))

@@ -3519,6 +3519,52 @@ fn a_deleted_worktree_hands_the_keyboard_to_the_row_beside_it() {
     }
 }
 
+/// Retry goes with the failure it is beside. Pressed in the sidebar, it leaves
+/// the keyboard on the row beside; pressed in the Worktrees pane, in that pane.
+#[test]
+fn retrying_a_deletion_keeps_the_keyboard_where_it_was_pressed() {
+    use super::super::tests::Keyboard;
+    use crate::{sidebar::SelectionRow, worktrees_ui::Menu};
+    let repository = PathBuf::from("/repo");
+    let linked = SidebarWorktree::from_durable(
+        WorktreeId::new(),
+        repository.join("worktrees/feature"),
+        None,
+    );
+    let primary = SidebarWorktree::from_durable(WorktreeId::new(), repository.clone(), None);
+    for in_pane in [false, true] {
+        let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
+        app.sidebar_state
+            .set_sidebar_worktrees(settings::SidebarWorktrees::Expanded);
+        drop(app.open_worktrees());
+        app.project_ui
+            .fail_deleting(project, linked.id, linked.path.clone());
+        app.sync_worktree_operation_rows();
+        drop(app.project_workspace(false));
+        let beside = app
+            .sidebar_row_beside(&[SelectionRow::Worktree(project, linked.id)])
+            .expect("the project stays");
+        let mut window = Keyboard::new(&mut app);
+        window.press(keyboard::key::Named::Shift);
+        let (deletion, next) = if in_pane {
+            window.app.retry_deletion_in_pane(project, linked.id)
+        } else {
+            window.app.retry_deletion_from_its_row(project, linked.id)
+        };
+        drop(deletion);
+        assert!(window.app.project_ui.is_deleting(linked.id));
+        // The pressed button has gone, and the keyboard with it.
+        assert_eq!(window.focused(), None);
+        window.run(next);
+        let expected = if in_pane {
+            Menu::Project(project).actions_id()
+        } else {
+            sidebar::selection_row_focus_id(beside)
+        };
+        assert_eq!(window.focused(), Some(expected), "in the pane: {in_pane}");
+    }
+}
+
 /// A removed project's heading is there until its sessions have closed. Then
 /// the next project's has the keyboard, or with none left the toolbar.
 #[test]
