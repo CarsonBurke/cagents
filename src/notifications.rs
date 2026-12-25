@@ -6,7 +6,10 @@
 pub mod presentation;
 pub mod review;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::{
+    ffi::OsStr,
+    path::{Component, Path, PathBuf},
+};
 
 use crate::{
     agent::Provider,
@@ -758,6 +761,65 @@ impl Preferences {
     }
 }
 
+const DIRECTORY_LIMIT: usize = 120;
+
+/// Where cagents and agents keep linked worktrees inside a repository checkout.
+const WORKTREE_PARENTS: [(&str, &[&str]); 2] = [(".worktrees", &[]), (".claude", &["worktrees"])];
+
+fn worktree_segments(directory: &Path) -> Option<(&OsStr, &OsStr)> {
+    let mut previous = None;
+    let mut components = directory.components();
+    while let Some(component) = components.next() {
+        if let Some(Component::Normal(repo)) = previous {
+            for (first, tail) in WORKTREE_PARENTS {
+                if component != Component::Normal(OsStr::new(first)) {
+                    continue;
+                }
+                let mut rest = components.clone();
+                if tail
+                    .iter()
+                    .all(|&folder| rest.next() == Some(Component::Normal(OsStr::new(folder))))
+                    && let Some(Component::Normal(slug)) = rest.next()
+                {
+                    return Some((repo, slug));
+                }
+            }
+        }
+        previous = Some(component);
+    }
+    None
+}
+
+fn sanitize_segment(segment: &OsStr, limit: usize) -> String {
+    segment
+        .to_string_lossy()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(limit)
+        .collect()
+}
+
+fn directory_label(directory: &Path) -> String {
+    if let Some((repo, slug)) = worktree_segments(directory) {
+        let repo = sanitize_segment(repo, DIRECTORY_LIMIT);
+        if !repo.is_empty() {
+            match DIRECTORY_LIMIT.saturating_sub(repo.chars().count() + 1) {
+                0 if slug.to_string_lossy().chars().any(|c| !c.is_control()) => return repo,
+                0 => {}
+                slug_limit => {
+                    let slug = sanitize_segment(slug, slug_limit);
+                    if !slug.is_empty() {
+                        return format!("{repo}/{slug}");
+                    }
+                }
+            }
+        }
+    }
+    directory
+        .file_name()
+        .map_or_else(String::new, |name| sanitize_segment(name, DIRECTORY_LIMIT))
+}
+
 /// Private metadata-only context. Rich excerpts are a separate explicit opt-in.
 pub fn context(event: &Event) -> String {
     if matches!(event.target, Target::Automation { .. }) {
@@ -777,15 +839,8 @@ pub fn context(event: &Event) -> String {
     }
     let directory = event
         .directory
-        .as_ref()
-        .and_then(|directory| directory.file_name())
-        .unwrap_or_default()
-        .to_string_lossy();
-    let directory: String = directory
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(120)
-        .collect();
+        .as_deref()
+        .map_or_else(String::new, directory_label);
     match (event.provider, directory.is_empty()) {
         (Some(provider), true) => provider.label().to_owned(),
         (Some(provider), false) => format!("{} · {directory}", provider.label()),
@@ -1009,6 +1064,174 @@ mod tests {
         assert!(!body.contains("private"));
         assert!(!body.contains('\n'));
         assert!(body.chars().count() < 140);
+    }
+
+    #[test]
+    fn context_distinguishes_linked_worktrees_across_repositories() {
+        let session = |directory: &str| {
+            Event::session(
+                TerminalId::new(),
+                Provider::Claude,
+                PathBuf::from(directory),
+                Evidence {
+                    key: "turn".into(),
+                    kind: Kind::Succeeded,
+                },
+            )
+        };
+        let acme = session("/workspace/acme-api/.worktrees/feat-dark-mode");
+        let billing = session("/workspace/billing-service/.worktrees/feat-dark-mode");
+        assert_eq!(context(&acme), "Claude Code · acme-api/feat-dark-mode");
+        assert_eq!(
+            context(&billing),
+            "Claude Code · billing-service/feat-dark-mode"
+        );
+        assert_ne!(
+            presentation::message(&acme, false).title,
+            presentation::message(&billing, false).title
+        );
+        assert_eq!(
+            presentation::message(&acme, false).title,
+            "Claude Code · acme-api/feat-dark-mode"
+        );
+        assert_eq!(
+            presentation::message(&billing, false).title,
+            "Claude Code · billing-service/feat-dark-mode"
+        );
+
+        let claude_worktree = session("/workspace/acme-api/.claude/worktrees/feat-dark-mode");
+        assert_eq!(
+            context(&claude_worktree),
+            "Claude Code · acme-api/feat-dark-mode"
+        );
+
+        let regular = session("/workspace/acme-api");
+        assert_eq!(context(&regular), "Claude Code · acme-api");
+
+        let without_provider = Event {
+            provider: None,
+            ..acme
+        };
+        assert_eq!(context(&without_provider), "acme-api/feat-dark-mode");
+    }
+
+    #[test]
+    fn context_handles_worktree_path_edge_cases() {
+        let with_directory = |directory: PathBuf| Event {
+            content: None,
+            target: Target::Session(TerminalId::new()),
+            source_session: None,
+            provider: Some(Provider::Claude),
+            directory: Some(directory),
+            destination: None,
+            evidence: Evidence {
+                key: "turn".into(),
+                kind: Kind::Succeeded,
+            },
+        };
+        assert_eq!(context(&with_directory(PathBuf::from("/"))), "Claude Code");
+        assert_eq!(context(&with_directory(PathBuf::new())), "Claude Code");
+        assert_eq!(
+            context(&with_directory(PathBuf::from("/.worktrees/feat"))),
+            "Claude Code · feat"
+        );
+        assert_eq!(
+            context(&with_directory(PathBuf::from(".worktrees/feat"))),
+            "Claude Code · feat"
+        );
+        assert_eq!(
+            context(&with_directory(PathBuf::from(
+                "/workspace/../.worktrees/feat"
+            ))),
+            "Claude Code · feat"
+        );
+        assert_eq!(
+            context(&with_directory(PathBuf::from(
+                "/workspace/acme-api/.worktrees"
+            ))),
+            "Claude Code · .worktrees"
+        );
+        assert_eq!(
+            context(&with_directory(PathBuf::from(
+                "/workspace/acme-api/.worktrees/feat-dark-mode/crates/api"
+            ))),
+            "Claude Code · acme-api/feat-dark-mode"
+        );
+        assert_eq!(
+            context(&with_directory(PathBuf::from(
+                "/workspace/acme-api/.worktrees/feat-dark-mode/"
+            ))),
+            "Claude Code · acme-api/feat-dark-mode"
+        );
+        assert_eq!(
+            context(&with_directory(
+                PathBuf::from("workspace")
+                    .join("acme-api")
+                    .join(".worktrees")
+                    .join("feat-dark-mode")
+            )),
+            "Claude Code · acme-api/feat-dark-mode"
+        );
+        // Control-only components never produce leading or trailing slashes.
+        assert_eq!(
+            context(&with_directory(PathBuf::from(
+                "/workspace/\n/.worktrees/feat"
+            ))),
+            "Claude Code · feat"
+        );
+        assert_eq!(
+            context(&with_directory(PathBuf::from(
+                "/workspace/acme-api/.worktrees/\n"
+            ))),
+            "Claude Code"
+        );
+        // Long repository and worktree names stay bounded without a trailing slash.
+        let near_limit_repo = context(&with_directory(PathBuf::from(format!(
+            "/private/account/{}/.worktrees/feat-dark-mode",
+            "r".repeat(DIRECTORY_LIMIT - 1)
+        ))));
+        assert_eq!(
+            near_limit_repo,
+            format!("Claude Code · {}", "r".repeat(DIRECTORY_LIMIT - 1))
+        );
+        assert!(!near_limit_repo.contains("private"));
+        assert!(!near_limit_repo.ends_with('/'));
+        assert!(near_limit_repo.chars().count() < 140);
+
+        let long_slug = context(&with_directory(PathBuf::from(format!(
+            "/private/account/acme-api/.worktrees/{}\n",
+            "x".repeat(200)
+        ))));
+        assert!(!long_slug.contains("private"));
+        assert!(!long_slug.contains('\n'));
+        assert!(long_slug.starts_with("Claude Code · acme-api/"));
+        assert!(long_slug.chars().count() < 140);
+
+        // Windows-style separator paths never panic even when parsed on Unix.
+        let windows_like = context(&with_directory(PathBuf::from(
+            r"C:\workspace\acme-api\.worktrees\feat-dark-mode",
+        )));
+        assert!(!windows_like.is_empty());
+        assert!(windows_like.chars().count() < 140);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn context_renders_non_utf8_worktree_paths_lossily() {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+        let directory = PathBuf::from(OsString::from_vec(
+            b"/workspace/acme-\xff/.worktrees/feat-\xfe".to_vec(),
+        ));
+        let event = Event::session(
+            TerminalId::new(),
+            Provider::Claude,
+            directory,
+            Evidence {
+                key: "turn".into(),
+                kind: Kind::Succeeded,
+            },
+        );
+        assert_eq!(context(&event), "Claude Code · acme-\u{fffd}/feat-\u{fffd}");
     }
 
     fn automation_event(id: uuid::Uuid, sequence: u64, kind: Kind) -> Event {
