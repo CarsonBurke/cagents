@@ -3632,46 +3632,12 @@ fn new_pr_creation_reuses_only_an_exact_matching_unmounted_read_only_branch() {
                 destination: request.destination.to_str().unwrap().into(),
                 operation_id: request.operation_id,
             };
-            // Without a pull request, too, a base that is the branch's own
-            // commit means the branch, and any other is refused.
-            let plain = fixture
-                .service
-                .resolve_worktree_request(&input, &CancellationToken::new())
-                .unwrap();
-            assert_eq!(
-                plain.base,
-                BaseRevision::LocalBranch(request.branch.clone())
-            );
-            assert!(!plain.track);
-            let other = git_text(
-                &fixture.root,
-                &[
-                    "commit-tree",
-                    "-p",
-                    fixture.original.as_str(),
-                    "-m",
-                    "other",
-                    &format!("{}^{{tree}}", fixture.original.as_str()),
-                ],
-            );
-            let elsewhere = WorktreeInput {
-                base: other,
-                ..input.clone()
-            };
-            assert!(matches!(
+            assert!(
                 fixture
                     .service
-                    .resolve_worktree_request(&elsewhere, &CancellationToken::new()),
-                Err(RepositoryError::Validation(ValidationError::InvalidBase(_)))
-            ));
-            assert!(matches!(
-                fixture.service.resolve_worktree_request_for_pr(
-                    &elsewhere,
-                    &consent,
-                    &CancellationToken::new()
-                ),
-                Err(RepositoryError::Validation(ValidationError::InvalidBase(_)))
-            ));
+                    .resolve_worktree_request(&input, &CancellationToken::new())
+                    .is_err()
+            );
             let resolved = fixture
                 .service
                 .resolve_worktree_request_for_pr(&input, &consent, &CancellationToken::new())

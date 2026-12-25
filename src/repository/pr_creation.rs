@@ -128,10 +128,9 @@ impl WorktreeJournal {
 }
 
 impl<E: ProcessExecutor> RepositoryService<E> {
-    /// Resolve the original PR draft. A read-only checkout takes an existing
-    /// unmounted branch only when it stands at the reviewed commit, and says so
-    /// in the PR's own words otherwise. The worker still requires its exact
-    /// original commit before accepting any Git effect.
+    /// Resolve the original PR draft without turning a matching unmounted
+    /// read-only branch into an ordinary base-override error. The worker still
+    /// requires its exact original commit before accepting any Git effect.
     pub fn resolve_worktree_request_for_pr(
         &self,
         input: &WorktreeInput,
