@@ -480,6 +480,7 @@ fn run(subject: Option<crate::commands::Subject>, input: Option<&str>) -> RunSum
         routing: None,
         accepted_ms: 1,
         state: crate::agent_execution::State::Succeeded,
+        waits_for_slot: false,
     }
 }
 

@@ -460,6 +460,10 @@ pub struct RunSummary {
     pub routing: Option<RoutingDecision>,
     pub accepted_ms: u64,
     pub state: agent_execution::State,
+    /// Every agent slot is taken, so it waits, unsent, until one is free. An
+    /// older daemon never says.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waits_for_slot: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

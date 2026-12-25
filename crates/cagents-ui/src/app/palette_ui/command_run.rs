@@ -443,6 +443,41 @@ impl Flow {
     }
 }
 
+/// What became of a run on `subject`.
+fn headline(outcome: &RunOutcome, subject: Option<&str>) -> String {
+    let run = run_of(outcome);
+    if matches!(outcome, RunOutcome::AwaitingConfirmation(_)) {
+        return "Waiting for your confirmation.".into();
+    }
+    if run.waits_for_slot {
+        return waits_for_slot(subject);
+    }
+    if matches!(outcome, RunOutcome::AlreadyRunning(_)) {
+        return match subject {
+            Some(subject) => format!("Already running on {subject}."),
+            None => "Already running.".into(),
+        };
+    }
+    if run.session == Session::Background || matches!(outcome, RunOutcome::ContinuedInBackground(_))
+    {
+        return "Started in the background. You'll be notified when it finishes.".into();
+    }
+    match subject {
+        Some(subject) => format!("Started on {subject}."),
+        None => "Started.".into(),
+    }
+}
+
+/// What is said of a run accepted while every agent slot was taken.
+fn waits_for_slot(subject: Option<&str>) -> String {
+    match subject {
+        Some(subject) => {
+            format!("Waiting for a free agent slot. It starts on {subject} once there is one.")
+        }
+        None => "Waiting for a free agent slot. The command starts once there is one.".into(),
+    }
+}
+
 fn run_of(outcome: &RunOutcome) -> &crate::commands::RunSummary {
     match outcome {
         RunOutcome::Started(run)
@@ -1325,6 +1360,9 @@ impl Cagents {
                 }
             }
             self.status = Some(match result {
+                Ok(Response::Run(outcome)) if run_of(outcome).waits_for_slot => {
+                    TransientNotice::success(Raised::Asked, waits_for_slot(None))
+                }
                 Ok(Response::Run(_)) => TransientNotice::success(Raised::Asked, "Command started."),
                 Ok(Response::Refused(error)) => TransientNotice::warning(
                     Raised::Asked,
@@ -1553,37 +1591,7 @@ impl Cagents {
                 crate::interaction::key_hints([(&["Escape"][..], "close")])
             }
             Stage::Done(outcome, routing) => {
-                let (headline, run) = match &**outcome {
-                    RunOutcome::Started(run) | RunOutcome::Replayed(run) => (
-                        match flow.subject_phrase() {
-                            Some(subject) => format!("Started on {subject}."),
-                            None => "Started.".to_owned(),
-                        },
-                        run,
-                    ),
-                    RunOutcome::AlreadyRunning(run) => (
-                        match flow.subject_phrase() {
-                            Some(subject) => format!("Already running on {subject}."),
-                            None => "Already running.".to_owned(),
-                        },
-                        run,
-                    ),
-                    RunOutcome::ContinuedInBackground(run) => (
-                        "Started in the background. You'll be notified when it finishes."
-                            .to_owned(),
-                        run,
-                    ),
-                    RunOutcome::AwaitingConfirmation(run) => {
-                        ("Waiting for your confirmation.".to_owned(), run)
-                    }
-                };
-                let headline = if run.session == Session::Background
-                    && matches!(&**outcome, RunOutcome::Started(_) | RunOutcome::Replayed(_))
-                {
-                    "Started in the background. You'll be notified when it finishes.".to_owned()
-                } else {
-                    headline
-                };
+                let headline = headline(outcome, flow.subject_phrase().as_deref());
                 column.push(
                     design::body(headline)
                         .class(cosmic::theme::Text::Custom(design::success_text))

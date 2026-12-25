@@ -609,6 +609,9 @@ fn run(
             summary.id, summary.agent
         )
     };
+    if summary.waits_for_slot {
+        human.push_str("\nNo agent slot is free, so it waits, unsent, and starts once one is.");
+    }
     // A pull request's or issue's URL can choose another project than the one
     // given or the caller's.
     human.push_str(&format!(

@@ -657,7 +657,7 @@ fn check_parent_depth(db: &Connection, origin: &Origin) -> Result<(), String> {
 /// own record says so, in the words its owner reads, so a daemon that words
 /// it otherwise starts it as any queued run. Expects the run's table alias
 /// `r`.
-pub(super) fn awaits_slot() -> String {
+pub(in crate::host::model) fn awaits_slot() -> String {
     format!(
         "r.state = 'accepted'
          AND json_extract(r.record, '$.result.diagnostic') IS '{WAITS_FOR_SLOT}'"

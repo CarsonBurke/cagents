@@ -109,6 +109,7 @@ fn accepted(id: Uuid, state: State) -> Run {
             routing: None,
             accepted_ms: 123,
             state,
+            waits_for_slot: false,
         },
         execution: agent_execution::Run {
             id: run,
@@ -384,6 +385,34 @@ fn edit_by_name_retries_by_the_resolved_command_id() {
     let details = error.details.unwrap();
     assert_eq!(details["command"], json!(id));
     assert_eq!(details["request_id"], json!(key));
+}
+
+#[test]
+fn a_run_without_a_free_agent_slot_says_it_waits() {
+    let id = Uuid::from_u128(1);
+    let mut run = accepted(id, State::Accepted).summary;
+    let mut print = |waits_for_slot| {
+        run.waits_for_slot = waits_for_slot;
+        execute_with(
+            arguments(&[
+                "run",
+                &id.to_string(),
+                "--revision",
+                "4",
+                "--project",
+                "/work",
+            ]),
+            |project| Ok(project.unwrap()),
+            |_, _| Ok(Response::Run(Box::new(RunOutcome::Started(run.clone())))),
+        )
+        .unwrap()
+    };
+    const WAITS: &str = "No agent slot is free, so it waits, unsent";
+    let waiting = print(true);
+    assert!(waiting.human.contains(WAITS), "{}", waiting.human);
+    assert_eq!(waiting.data["run"]["waits_for_slot"], json!(true));
+    let started = print(false);
+    assert!(!started.human.contains(WAITS), "{}", started.human);
 }
 
 #[test]

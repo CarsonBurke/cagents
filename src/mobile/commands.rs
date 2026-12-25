@@ -71,6 +71,7 @@ mod tests {
             routing: None,
             accepted_ms: 1,
             state: State::Accepted,
+            waits_for_slot: false,
         };
         let session = TerminalId::new();
         let pending = RunOutcome::AwaitingConfirmation(summary.clone());
