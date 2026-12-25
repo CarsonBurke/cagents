@@ -4488,6 +4488,8 @@ const CAPACITY_GUIDANCE: &str =
 /// begins, or the person sends something new.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::app::chat_ui) struct StopOnReturn {
+    /// The chat pane's daemon-side `TerminalId` when Stop was pressed.
+    chat_id: TerminalId,
     /// The conversation session ID when Stop was pressed (if known).
     session_id: Option<String>,
     /// The `Snapshot::turn_generation` seen when Stop was pressed.
@@ -4500,14 +4502,15 @@ pub(in crate::app::chat_ui) struct StopOnReturn {
     /// `turn_generation` anew.
     proof: Option<HostSessionProof>,
     /// Latest non-steered user prompt item ID visible when Stop was pressed
-    /// (captured when `!snapshot.has_later`). Detects a newer turn even across
-    /// a recreated actor whose `turn_generation` restarted.
+    /// (captured when `!snapshot.has_later`). Used to confirm turn identity
+    /// across a recreated non-retained actor whose `turn_generation` restarted.
     last_user_item: Option<String>,
 }
 
 impl StopOnReturn {
     pub(in crate::app::chat_ui) fn capture(runtime: &Runtime) -> Self {
         Self {
+            chat_id: runtime.session.id,
             session_id: runtime.session.launch.session_id.clone(),
             turn_generation: runtime.snapshot.turn_generation,
             retained_actor: runtime.session.native_continuity.is_retained_actor(),
@@ -4524,13 +4527,10 @@ impl StopOnReturn {
         if !snapshot.busy || snapshot.exited || snapshot.read_only_reason.is_some() {
             return false;
         }
-        if self.session_id.is_some() && session.launch.session_id != self.session_id {
+        if session.id != self.chat_id {
             return false;
         }
-        if self.last_user_item.is_some()
-            && !snapshot.has_later
-            && last_turn_user_item(snapshot) != self.last_user_item
-        {
+        if self.session_id.is_some() && session.launch.session_id != self.session_id {
             return false;
         }
         let same_actor = (self.proof.is_some() && session.proof == self.proof)
@@ -4539,6 +4539,9 @@ impl StopOnReturn {
             snapshot.turn_generation == self.turn_generation
         } else {
             snapshot.turn_generation <= 1
+                && self.last_user_item.is_some()
+                && !snapshot.has_later
+                && last_turn_user_item(snapshot) == self.last_user_item
         }
     }
 }

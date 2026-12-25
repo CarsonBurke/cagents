@@ -4627,15 +4627,41 @@ mod tests {
         })
     }
 
+    fn test_daemon_proof(daemon: &str) -> crate::model::HostSessionProof {
+        crate::model::HostSessionProof {
+            host_session_id: format!("{daemon}-host").into(),
+            boot_id: format!("{daemon}-boot").into(),
+            host_incarnation: format!("{daemon}-incarnation").into(),
+        }
+    }
+
+    /// Drives automatic reattach through `DELAYS` until the card gives up in
+    /// `Rejoin::Left` with no in-flight start attempt.
+    fn exhaust_reattach_to_left(app: &mut Cagents, card: CardId) {
+        if attempt(app, card).is_some() {
+            refuse(app, card, chat::Recovery::Retry);
+        }
+        for _ in 0..=DELAYS.len() {
+            if app.chat_ui.reattach.gave_up(card) {
+                break;
+            }
+            make_attempt(app, card);
+            refuse(app, card, chat::Recovery::Retry);
+        }
+        assert!(app.chat_ui.reattach.gave_up(card));
+        assert_eq!(chat_runtime(app, card).rejoin, Rejoin::Left);
+        assert!(attempt(app, card).is_none());
+    }
+
     /// Submitting a new prompt while Stop waits for reconnect (either still in
     /// `Rejoin::Quiet` or after leaving `Quiet` to `Rejoin::Left` / Away) drops
     /// the pending Stop immediately so Stop is NOT sent when the chat returns
     /// and the new prompt goes cleanly.
     #[test]
     fn quiet_stop_drops_when_new_prompt_sent_meanwhile() {
-        // Case A: quiet -> away -> give up (`Left`) -> person submits a new
-        // prompt -> reconnects onto the same busy turn -> Stop is NOT sent and
-        // the new prompt goes through.
+        // Case A: quiet -> away -> daemon returns and retries give up (`Left`)
+        // -> person submits a new prompt -> reconnects onto the same busy turn
+        // -> Stop is NOT sent and the new prompt goes through.
         {
             let mut app = test_app();
             let card = busy_chat_quietly_lost(&mut app, Instant::now());
@@ -4648,9 +4674,7 @@ mod tests {
             assert_eq!(chat_runtime(&app, card).rejoin, Rejoin::OutOfReach);
             assert!(chat_runtime(&app, card).stop_waits_for_return());
             drop(app.update(Message::DaemonHealth(Health::Responsive)));
-            app.chat_runtime_mut(target)
-                .unwrap()
-                .set_rejoin(Rejoin::Left);
+            exhaust_reattach_to_left(&mut app, card);
             assert!(chat_runtime(&app, card).stop_waits_for_return());
 
             write(&mut app, card, "Send this instead");
@@ -4663,10 +4687,8 @@ mod tests {
                 "sending a new prompt while away must drop the pending Stop"
             );
             assert!(!runtime.stopping());
+            assert!(attempt(&app, card).is_some());
 
-            if attempt(&app, card).is_none() {
-                make_attempt(&mut app, card);
-            }
             reconnect_with(&mut app, card, |snapshot| {
                 snapshot.busy = true;
                 snapshot.turn_generation = 2;
@@ -4743,9 +4765,9 @@ mod tests {
     /// when the person (or automatic reattach) reconnects onto that exact turn.
     #[test]
     fn quiet_stop_survives_away_and_person_reconnects_sending_stop_once() {
-        // Case 1: quiet -> away (`OutOfReach`) -> `Left` -> person clicks
-        // `Action::Reconnect` -> reconnects onto the same busy turn -> Stop is
-        // sent once and never sent again on a subsequent reconnect.
+        // Case 1: quiet -> away (`OutOfReach`) -> retries exhausted (`Left`) ->
+        // person clicks `Action::Reconnect` -> reconnects onto the same busy
+        // turn -> Stop is sent once and never sent again on a later reconnect.
         {
             let mut app = test_app();
             let lost = Instant::now();
@@ -4769,16 +4791,10 @@ mod tests {
                 ))
             );
 
-            // Even after retries give up and the daemon returns, the person's
-            // manual Reconnect delivers the pending Stop once.
-            if attempt(&app, card).is_some() {
-                refuse(&mut app, card, chat::Recovery::Unreached);
-            }
-            app.chat_ui.reattach.give_up(card);
-            app.chat_runtime_mut(target)
-                .unwrap()
-                .set_rejoin(Rejoin::Left);
+            // Daemon returns, automatic retries give up into `Left`, then the
+            // person manually clicks Reconnect and delivers Stop once.
             drop(app.update(Message::DaemonHealth(Health::Responsive)));
+            exhaust_reattach_to_left(&mut app, card);
             assert!(chat_runtime(&app, card).stop_waits_for_return());
 
             drop(app.update(Message::ChatUi(Action::Reconnect(target))));
@@ -4849,11 +4865,98 @@ mod tests {
                     .is_some_and(commands::PendingCommand::stops_turn)
             );
         }
+
+        // Case 3: hidden-tab reconnect (transcript evicted while hidden) still
+        // matches the same actor and turn_generation and sends Stop once.
+        {
+            let mut app = test_app();
+            let card = busy_chat_quietly_lost(&mut app, Instant::now());
+            let target = chat_runtime(&app, card).target;
+            Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot).items =
+                vec![user_prompt_item("u1", "Long turn prompt")];
+            drop(app.update(Message::ChatUi(Action::Interrupt(target))));
+            assert!(chat_runtime(&app, card).stop_waits_for_return());
+
+            // Hide the tab while away, then reconnect while still hidden.
+            let _ = app.chat_runtime_mut(target).unwrap().set_visible(false);
+            drop(app.update(Message::DaemonHealth(away())));
+            drop(app.update(Message::DaemonHealth(Health::Responsive)));
+            if attempt(&app, card).is_none() {
+                make_attempt(&mut app, card);
+            }
+            let att = app.chat_ui.attempt(card).expect("attempt");
+            let att_target = att.target;
+            let handle = fixture_handle(&app, card, Some(THREAD));
+            let mut snapshot = (*handle.snapshot()).clone();
+            snapshot.ready = true;
+            snapshot.busy = true;
+            snapshot.turn_generation = 2;
+            snapshot.items = vec![user_prompt_item("u1", "Long turn prompt")];
+            snapshot.generation += 1;
+            handle.publish_snapshot_for_test(snapshot);
+            answer_start(&mut app, att_target, Ok(handle));
+
+            let runtime = chat_runtime(&app, card);
+            assert!(runtime.connected());
+            assert!(!runtime.stop_waits_for_return());
+            assert!(
+                runtime
+                    .commands
+                    .in_flight()
+                    .is_some_and(commands::PendingCommand::stops_turn),
+                "hidden-tab reconnect on same actor must still deliver Stop"
+            );
+        }
+
+        // Case 4: immediate-EOF reconnect (`!handle.is_connected()`) preserves
+        // `stop_on_return` when the snapshot still matches the running turn, so
+        // the next reconnect delivers Stop once.
+        {
+            let mut app = test_app();
+            let card = busy_chat_quietly_lost(&mut app, Instant::now());
+            let target = chat_runtime(&app, card).target;
+            drop(app.update(Message::ChatUi(Action::Interrupt(target))));
+            if attempt(&app, card).is_none() {
+                make_attempt(&mut app, card);
+            }
+            let att = app.chat_ui.attempt(card).expect("attempt");
+            let att_target = att.target;
+            let dropped_handle = fixture_handle(&app, card, Some(THREAD));
+            let _ = dropped_handle.set_visible(true);
+            let mut snapshot = (*dropped_handle.snapshot()).clone();
+            snapshot.ready = true;
+            snapshot.busy = true;
+            snapshot.turn_generation = 2;
+            snapshot.generation += 1;
+            dropped_handle.publish_snapshot_for_test(snapshot);
+            dropped_handle.disconnect_for_test();
+            answer_start(&mut app, att_target, Ok(dropped_handle));
+
+            assert!(chat_runtime(&app, card).disconnected);
+            assert!(
+                chat_runtime(&app, card).stop_waits_for_return(),
+                "immediate-EOF reconnect onto same busy turn must keep stop_on_return"
+            );
+            if attempt(&app, card).is_none() {
+                make_attempt(&mut app, card);
+            }
+            reconnect_with(&mut app, card, |snapshot| {
+                snapshot.busy = true;
+                snapshot.turn_generation = 2;
+            });
+            assert!(
+                chat_runtime(&app, card)
+                    .commands
+                    .in_flight()
+                    .is_some_and(commands::PendingCommand::stops_turn)
+            );
+        }
     }
 
     /// A Stop kept across `Quiet -> Away` is dropped silently (and never hits a
     /// later turn) if the original turn ended meanwhile, if a later turn began
-    /// on the same actor, or if a newer prompt arrived on a recreated actor.
+    /// on the same actor, or if a newer prompt (or unproven transcript) arrived
+    /// on a recreated actor.
     #[test]
     fn quiet_stop_survives_away_and_drops_when_turn_ended_or_later_turn_started() {
         // Case A: turn ended meanwhile (idle or exited) -> person reconnects ->
@@ -4873,16 +4976,16 @@ mod tests {
             drop(app.update(Message::DaemonHealth(away())));
             assert_eq!(chat_runtime(&app, card).rejoin, Rejoin::OutOfReach);
             assert!(chat_runtime(&app, card).stop_waits_for_return());
-            if attempt(&app, card).is_some() {
-                refuse(&mut app, card, chat::Recovery::Unreached);
-            }
-            app.chat_ui.reattach.give_up(card);
-            app.chat_runtime_mut(target)
-                .unwrap()
-                .set_rejoin(Rejoin::Left);
+            assert_eq!(
+                chat_runtime(&app, card).composer_note(),
+                None,
+                "leaving Rejoin::Quiet clears the stale quiet stopping note"
+            );
             drop(app.update(Message::DaemonHealth(Health::Responsive)));
+            exhaust_reattach_to_left(&mut app, card);
 
             drop(app.update(Message::ChatUi(Action::Reconnect(target))));
+            assert!(attempt(&app, card).is_some());
             reconnect_with(&mut app, card, |snapshot| {
                 snapshot.busy = false;
                 snapshot.exited = exited;
@@ -4910,16 +5013,11 @@ mod tests {
             drop(app.update(Message::ChatUi(Action::Interrupt(target))));
             drop(app.update(Message::DaemonHealth(away())));
             assert!(chat_runtime(&app, card).stop_waits_for_return());
-            if attempt(&app, card).is_some() {
-                refuse(&mut app, card, chat::Recovery::Unreached);
-            }
-            app.chat_ui.reattach.give_up(card);
-            app.chat_runtime_mut(target)
-                .unwrap()
-                .set_rejoin(Rejoin::Left);
             drop(app.update(Message::DaemonHealth(Health::Responsive)));
+            exhaust_reattach_to_left(&mut app, card);
 
             drop(app.update(Message::ChatUi(Action::Reconnect(target))));
+            assert!(attempt(&app, card).is_some());
             reconnect_with(&mut app, card, |snapshot| {
                 snapshot.busy = true;
                 snapshot.turn_generation = 3;
@@ -4937,8 +5035,9 @@ mod tests {
 
         // Case C: recreated non-retained actor (Codex across daemon restart
         // where proof changes and turn_generation restarts at 1): same user
-        // prompt still stops once; a newer remote user prompt does NOT stop.
-        for remote_new_prompt in [false, true] {
+        // prompt still stops once; a newer remote user prompt or unavailable
+        // live-end items (`has_later`) does NOT stop.
+        for mode in ["same_prompt", "newer_prompt", "unproven_has_later"] {
             let mut app = test_app();
             let card = live_chat_for_provider(&mut app, Provider::Codex, Some(THREAD));
             let target = chat_runtime(&app, card).target;
@@ -4957,26 +5056,25 @@ mod tests {
             drop(app.update(Message::ChatUi(Action::Interrupt(target))));
             drop(app.update(Message::DaemonHealth(away())));
             assert!(chat_runtime(&app, card).stop_waits_for_return());
-            if attempt(&app, card).is_some() {
-                refuse(&mut app, card, chat::Recovery::Unreached);
-            }
-            app.chat_ui.reattach.give_up(card);
-            app.chat_runtime_mut(target)
-                .unwrap()
-                .set_rejoin(Rejoin::Left);
             drop(app.update(Message::DaemonHealth(Health::Responsive)));
+            exhaust_reattach_to_left(&mut app, card);
             drop(app.update(Message::ChatUi(Action::Reconnect(target))));
 
-            let attempt = app.chat_ui.attempt(card).expect("reconnect attempt");
-            let mut session = attempt.session.clone();
-            session.proof = Some(daemon_proof("restarted-daemon"));
-            let items = if remote_new_prompt {
-                vec![
-                    user_prompt_item("u1", "First turn"),
-                    user_prompt_item("u2", "Second prompt from another window"),
-                ]
-            } else {
-                vec![user_prompt_item("u1", "First turn")]
+            let att = app.chat_ui.attempt(card).expect("reconnect attempt");
+            let att_target = att.target;
+            let mut session = att.session.clone();
+            session.proof = Some(test_daemon_proof("restarted-daemon"));
+            let (items, has_later) = match mode {
+                "same_prompt" => (vec![user_prompt_item("u1", "First turn")], false),
+                "newer_prompt" => (
+                    vec![
+                        user_prompt_item("u1", "First turn"),
+                        user_prompt_item("u2", "Second prompt from another window"),
+                    ],
+                    false,
+                ),
+                "unproven_has_later" => (vec![user_prompt_item("u1", "First turn")], true),
+                _ => unreachable!(),
             };
             let restored = Arc::new(ClientHandle::fixture(
                 session,
@@ -4986,20 +5084,17 @@ mod tests {
                     busy: true,
                     turn_generation: 1,
                     items,
+                    has_later,
                     generation: 1,
                     ..Snapshot::default()
                 },
             ));
-            answer_start(&mut app, attempt.target, Ok(restored));
+            let _ = restored.set_visible(true);
+            answer_start(&mut app, att_target, Ok(restored));
             let runtime = chat_runtime(&app, card);
             assert!(runtime.connected());
             assert!(!runtime.stop_waits_for_return());
-            if remote_new_prompt {
-                assert!(
-                    runtime.commands.is_idle(),
-                    "newer prompt on recreated Codex actor must not be stopped"
-                );
-            } else {
+            if mode == "same_prompt" {
                 assert!(
                     runtime
                         .commands
@@ -5007,19 +5102,26 @@ mod tests {
                         .is_some_and(commands::PendingCommand::stops_turn),
                     "same turn on recreated Codex actor must be stopped once"
                 );
+            } else {
+                assert!(
+                    runtime.commands.is_idle(),
+                    "recreated Codex actor ({mode}) must not stop a newer or unproven turn"
+                );
             }
         }
     }
 
     /// A Stop queued while disconnected clears silently when reconnect fails
     /// with a recovery showing nothing live can be stopped (`Blocked`, `Fresh`,
-    /// `Capacity`, or missing CLI).
+    /// `AfterRestart`, `Capacity`, `Account`, or missing CLI).
     #[test]
     fn queued_stop_clears_when_reconnect_cannot_reach_live_turn() {
         for recovery in [
             chat::Recovery::Blocked,
             chat::Recovery::Fresh,
+            chat::Recovery::AfterRestart,
             chat::Recovery::Capacity,
+            chat::Recovery::Account(None),
         ] {
             let mut app = test_app();
             let card = busy_chat_quietly_lost(&mut app, Instant::now());
@@ -5028,11 +5130,36 @@ mod tests {
             if attempt(&app, card).is_none() {
                 make_attempt(&mut app, card);
             }
-            refuse(&mut app, card, recovery.clone());
+            refuse(&mut app, card, recovery);
             let runtime = chat_runtime(&app, card);
             assert!(!runtime.stop_waits_for_return(), "recovery={recovery:?}");
             assert!(!runtime.stopping(), "recovery={recovery:?}");
             assert_eq!(runtime.composer_note(), None, "recovery={recovery:?}");
+        }
+
+        // Missing provider CLI also clears the queued Stop.
+        {
+            let mut app = test_app();
+            let card = busy_chat_quietly_lost(&mut app, Instant::now());
+            let target = chat_runtime(&app, card).target;
+            drop(app.update(Message::ChatUi(Action::Interrupt(target))));
+            if attempt(&app, card).is_none() {
+                make_attempt(&mut app, card);
+            }
+            let att_target = attempt(&app, card).expect("attempt");
+            answer_start(
+                &mut app,
+                att_target,
+                Err(chat::StartFailure {
+                    message: "Claude Code couldn't start: no executable `claude` was found on the PATH cagents starts agents with.".into(),
+                    recovery: chat::Recovery::Retry,
+                }),
+            );
+            let runtime = chat_runtime(&app, card);
+            assert!(runtime.missing_cli_failure.is_some());
+            assert!(!runtime.stop_waits_for_return());
+            assert!(!runtime.stopping());
+            assert_eq!(runtime.composer_note(), None);
         }
     }
 

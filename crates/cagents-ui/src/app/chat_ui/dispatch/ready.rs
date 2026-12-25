@@ -713,6 +713,7 @@ impl Cagents {
                 ) && snapshot.read_only_reason.is_none()
                     && (!snapshot.exited || snapshot.provider_parked)
                     && session.launch.session_id == attempt.session.launch.session_id;
+                let same_chat_id = session.id == attempt.session.id;
                 self.chat_ui.explicit_starts.remove(&target.card);
                 self.resolve_notice(NoticeKey::ChatAttach(target.card));
                 if account_source.is_some()
@@ -800,6 +801,12 @@ impl Cagents {
                 // the handle and any complete queue receipts, before
                 // trying to send the draft on that handle.
                 let disconnected = disconnect.is_some() || reattach;
+                let pending_stop = disconnected
+                    .then(|| {
+                        self.chat_card_runtime_mut(target)
+                            .and_then(Runtime::take_stop_on_return)
+                    })
+                    .flatten();
                 let disconnect_task = disconnect.map_or_else(Task::none, |error| {
                     self.handle_chat_ui_inner(Action::Wake(target, Wake::Disconnected(error)))
                 });
@@ -815,16 +822,14 @@ impl Cagents {
                     || (!disconnected
                         && !snapshot.exited
                         && snapshot.read_only_reason.is_none()
-                        && session.id == attempt.session.id
+                        && same_chat_id
                         && attempt.session.launch.session_id.is_none());
                 let stop_target = if disconnected {
-                    if let Some(runtime) = self.chat_card_runtime_mut(target)
-                        && runtime
-                            .stop_on_return
-                            .as_ref()
-                            .is_some_and(|stop| !stop.matches(&runtime.session, &runtime.snapshot))
+                    if let Some(stop) = pending_stop
+                        && let Some(runtime) = self.chat_card_runtime_mut(target)
+                        && stop.matches(&runtime.session, &runtime.snapshot)
                     {
-                        runtime.clear_stop_on_return();
+                        runtime.stop_on_return = Some(stop);
                     }
                     None
                 } else {
@@ -1249,6 +1254,7 @@ impl Cagents {
                             chat::Recovery::Fresh
                                 | chat::Recovery::Blocked
                                 | chat::Recovery::AfterRestart
+                                | chat::Recovery::Account(_)
                                 | chat::Recovery::AccountSwitchSourceClosed
                                 | chat::Recovery::TerminalHandoffSourceClosed
                         )

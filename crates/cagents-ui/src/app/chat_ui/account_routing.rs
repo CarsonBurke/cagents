@@ -1847,6 +1847,7 @@ impl Cagents {
             let held_for_update = self.chat_held_for_update(target);
             if let Some(runtime) = self.chat_card_runtime_mut(target) {
                 runtime.update_holds = held_for_update;
+                runtime.clear_stop_on_return();
             }
             return self.start_chat_draft_for_account(target, Some(account));
         }
@@ -1865,6 +1866,7 @@ impl Cagents {
         if let Some(refusal) = account_switch_hold(&runtime.snapshot) {
             return self.decline_send(target, SendRefusal::AccountUnavailable, refusal);
         }
+        runtime.clear_stop_on_return();
         let send = AutomaticSend {
             revision,
             mode,
