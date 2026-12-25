@@ -778,8 +778,9 @@ impl<'a> View<'a> {
 
     /// The latest thing that matters about a row's work: an agent there that
     /// waits for the person or can't go on, what stands in the way of landing
-    /// it, commits left behind, what they left unsent, and otherwise what it is about. Work that
-    /// shares its title with other work says which it is first.
+    /// it, commits left behind, what they left unsent, and otherwise what it is
+    /// about. Work that shares its title with other work says which it is
+    /// first.
     fn words(
         &self,
         entry: &Entry<'a>,
@@ -1288,8 +1289,8 @@ impl<'a> Entry<'a> {
 
     /// The one mark that most needs a look, saying all there is on hover:
     /// what keeps the work from landing, checks still running, commits not
-    /// pushed, changes nobody committed, that GitHub is still checking for conflicts, or that its
-    /// checks passed.
+    /// pushed, changes nobody committed, that GitHub is still checking for
+    /// conflicts, or that its checks passed.
     fn status(&self) -> Element<'a, Action> {
         let look = if !self.blocked().is_empty() {
             Some((Icon::Warning, design::destructive_color as Toned))
