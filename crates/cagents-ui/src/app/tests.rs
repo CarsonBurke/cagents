@@ -20281,7 +20281,9 @@ fn a_diffs_stage_acts_on_its_own_worktree_whatever_the_panel_shows() {
             app.source_control_mutations
                 .get(worktree)
                 .map(|mutation| mutation.kind),
-            app.status.is_some(),
+            app.notices
+                .recent()
+                .any(|entry| entry.notice.message.contains("isn’t in an open project")),
         )
     };
     let hunk = |card, runtime: &RepositoryRuntime| RepositoryAction::StageHunk {

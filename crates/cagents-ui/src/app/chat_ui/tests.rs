@@ -4572,7 +4572,11 @@ fn a_closed_updater_pipe_after_surface_open_keeps_the_conversation_and_unsaved_d
         draft,
         "unsent whitespace and UTF-8 must survive the failed report"
     );
-    assert!(app.status.is_some());
+    let said = &app.notices.recent().next().unwrap().notice.message;
+    assert!(
+        said.contains("couldn't confirm this window recovered"),
+        "{said}"
+    );
 }
 
 #[test]

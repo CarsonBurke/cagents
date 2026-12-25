@@ -1914,13 +1914,8 @@ mod tests {
                     app.sidebar_model.project(project).unwrap().worktrees.len(),
                     count
                 );
-                assert!(
-                    app.status
-                        .as_ref()
-                        .unwrap()
-                        .message
-                        .contains("changed while it was being made")
-                );
+                let said = &app.notices.recent().next().unwrap().notice.message;
+                assert!(said.contains("changed while it was being made"), "{said}");
             }
             if matches!(boundary, "submit" | "resolved") {
                 assert!(app.worktree_operations.is_empty());

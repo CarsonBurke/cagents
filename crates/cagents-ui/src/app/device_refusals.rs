@@ -1239,6 +1239,55 @@ mod tests {
         );
     }
 
+    /// What a device window refuses before any handler runs is said by the
+    /// update that refused it, not by whichever one comes next.
+    #[test]
+    fn a_device_window_says_what_it_refuses_at_once() {
+        if crate::repository_widget::test_support::isolated_test(
+            "app::device_refusals::tests::a_device_window_says_what_it_refuses_at_once",
+        ) {
+            return;
+        }
+        crate::device::save(crate::device::Device {
+            name: "refusal-test".into(),
+            host: "build-host".into(),
+            executable: "cagents".into(),
+        })
+        .unwrap();
+        crate::device::select(Some("refusal-test")).unwrap();
+        let (mut app, here, there) = two_projects();
+        for (message, reason) in [
+            (
+                Message::Sidebar(SidebarAction::NewWorktree {
+                    project_id: there,
+                    repository: "/repo/.git".into(),
+                }),
+                "another computer",
+            ),
+            (
+                Message::ProjectUi(project_ui::Action::Command {
+                    project_id: here,
+                    worktree_id: None,
+                    command: ProjectCommand::Remove,
+                }),
+                "from the device menu",
+            ),
+        ] {
+            quiet(&mut app);
+            drop(app.update(message));
+            assert_eq!(app.status, None, "nothing waits for another update");
+            let said: Vec<_> = app
+                .notices
+                .recent()
+                .map(|entry| entry.notice.message.as_str())
+                .collect();
+            assert!(
+                matches!(said.as_slice(), [only] if only.contains(reason)),
+                "{said:?}"
+            );
+        }
+    }
+
     /// A refusal names the device when the window knows its name, and
     /// calls this computer's own ID in a device window this computer.
     #[test]
