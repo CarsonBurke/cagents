@@ -3498,7 +3498,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             worktree.branch.as_deref() == Some(branch.full_ref().as_str())
                 && !missing_registration(worktree, &destination)
         }) {
-            return Err(branch_checked_out(&branch, worktree).into());
+            return Err(branch_checked_out(&branch, worktree, &common_dir).into());
         }
         // Said after it, as the folder in the way is often that worktree's.
         if inspect_destination(&destination) != DestinationResidualState::Absent {

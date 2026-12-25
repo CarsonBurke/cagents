@@ -98,7 +98,7 @@ pub enum DeadRecord {
     /// The folder may be on a disk that isn't connected.
     #[default]
     Unsure,
-    /// Others are where it was, so it was deleted or moved.
+    /// It was deleted or moved.
     Gone,
     /// Git's lock, with its reason, keeps the record.
     Locked(Option<String>),

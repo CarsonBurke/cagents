@@ -2608,20 +2608,20 @@ fn missing_registration(worktree: &WorktreeRecord, destination: &Path) -> bool {
         )
 }
 
-/// The refusal of `branch`, which `worktree` has checked out.
-fn branch_checked_out(branch: &ValidatedBranchName, worktree: &WorktreeRecord) -> ValidationError {
+/// The refusal of `branch`, which `worktree` of the repository `common` has
+/// checked out.
+fn branch_checked_out(
+    branch: &ValidatedBranchName,
+    worktree: &WorktreeRecord,
+    common: &Path,
+) -> ValidationError {
     let path = &worktree.path;
     let record = if worktree.lock.locked {
         DeadRecord::Locked(worktree.lock.reason.clone())
     } else if matches!(
         fs::symlink_metadata(path),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound
-    )
-    // A disk that isn't mounted leaves an empty folder, or none.
-    && path
-        .parent()
-        .and_then(|parent| fs::read_dir(parent).ok()?.next())
-        .is_some_and(|entry| entry.is_ok())
+    ) && crate::worktree_snapshot::is_deleted(path, common)
     {
         DeadRecord::Gone
     } else {

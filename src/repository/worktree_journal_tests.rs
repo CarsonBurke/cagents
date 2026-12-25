@@ -438,10 +438,9 @@ fn a_worktree_deleted_without_git_can_be_created_again_where_it_was() {
         })) if path == destination => record,
         other => panic!("{other:?}"),
     };
-    // Nothing is left beside it, as where a disk isn't mounted.
-    assert_eq!(record(), DeadRecord::Unsure);
-    let sibling = destination.with_file_name("sibling");
-    fs::create_dir(&sibling).unwrap();
+    // The only worktree in the project's folder for them leaves it empty.
+    let folder = destination.parent().unwrap();
+    assert!(fs::read_dir(folder).unwrap().next().is_none());
     assert_eq!(record(), DeadRecord::Gone);
     let shown = destination.to_str().unwrap();
     fixture.git(&["worktree", "lock", "--reason", "on the blue disk", shown]);
@@ -450,7 +449,6 @@ fn a_worktree_deleted_without_git_can_be_created_again_where_it_was() {
         DeadRecord::Locked(Some("on the blue disk".into()))
     );
     fixture.git(&["worktree", "unlock", shown]);
-    fs::remove_dir(&sibling).unwrap();
 
     let mut again = fixture.input("foo");
     again.destination = destination.display().to_string();
@@ -459,6 +457,38 @@ fn a_worktree_deleted_without_git_can_be_created_again_where_it_was() {
     let report = fixture.run(&CancellationToken::new());
     assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
     assert!(destination.join("tracked.txt").is_file());
+}
+
+/// Outside the project, what is left of the folder that held a worktree may be
+/// where a disk that isn't connected is mounted.
+#[test]
+fn a_worktree_missing_outside_the_project_is_gone_only_beside_others() {
+    let fixture = Fixture::new();
+    let disk = fixture
+        .directory
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("disk");
+    let path = disk.join("foo");
+    fixture.git(&["worktree", "add", "-b", "foo", path.to_str().unwrap()]);
+    let record = || match fixture
+        .service
+        .resolve_worktree_request(&fixture.input("foo"), &CancellationToken::new())
+    {
+        Err(RepositoryError::Validation(ValidationError::BranchCheckedOut {
+            missing: true,
+            record,
+            ..
+        })) => record,
+        other => panic!("{other:?}"),
+    };
+    fs::remove_dir_all(&path).unwrap();
+    assert_eq!(record(), DeadRecord::Unsure);
+    fs::create_dir(disk.join("bar")).unwrap();
+    assert_eq!(record(), DeadRecord::Gone);
+    fs::remove_dir_all(&disk).unwrap();
+    assert_eq!(record(), DeadRecord::Unsure);
 }
 
 /// A worktree on a new branch foo whose folder is gone after `work` ran in

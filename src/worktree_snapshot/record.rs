@@ -95,9 +95,28 @@ pub fn record_loss(
 /// worktrees pass for deleted. Only a mount table names a disk that isn't
 /// mounted, and not every one. What Git's record alone holds is still checked.
 fn is_there_or_deleted(folder: &Path, common: &Path) -> bool {
-    if folder.is_dir() {
-        return true;
-    }
+    folder.is_dir() || is_in_checkout(folder, common)
+}
+
+/// Whether the worktree at `path`, which isn't there, was deleted or moved: by
+/// the rule of [`is_there_or_deleted`], except that an empty folder outside
+/// the checkout may be where its disk is mounted.
+///
+/// `.worktrees` may be such a mount point too. Its worktrees then pass for
+/// deleted while the disk isn't connected, as deleting the only worktree there
+/// also leaves it empty. Removing a record touches no file, and only one that
+/// alone holds nothing goes; the worktree has to be made again.
+pub fn is_deleted(path: &Path, common: &Path) -> bool {
+    path.parent().is_some_and(|folder| {
+        is_in_checkout(folder, common)
+            || std::fs::read_dir(folder)
+                .is_ok_and(|mut entries| matches!(entries.next(), Some(Ok(_))))
+    })
+}
+
+/// Whether what there is of `folder`'s path ends inside the folder that holds
+/// the repository `common`, which is there.
+fn is_in_checkout(folder: &Path, common: &Path) -> bool {
     // A link to nowhere is still there, and leads elsewhere.
     let nearest = folder.ancestors().find(|ancestor| {
         !matches!(

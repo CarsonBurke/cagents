@@ -815,7 +815,8 @@ says where, and **Open worktree** takes you there. If that worktree's folder is
 gone, **Remove its record** frees the branch, unless Git's record still holds
 staged changes or something else that would be lost; the dialog then says what. A
 folder that may be on a disk that isn't connected, and a worktree you locked, are
-left alone, and the dialog says what to do.
+left alone, and the dialog says what to do. Inside the project, a missing folder
+counts as gone.
 
 What the new branch started from is also what its changes are compared with
 afterwards. Once another branch shares a later commit with it, such as `main`
