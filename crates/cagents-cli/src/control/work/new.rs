@@ -108,11 +108,13 @@ pub(super) fn new(
         });
     }
     if human_output() {
-        if !outcome.left_out.is_empty() {
+        if let (Some(copied), Some(left_out)) = (&outcome.copied, &outcome.left_out)
+            && !left_out.is_empty()
+        {
             eprintln!(
                 "cagents: Setup copied {} files and left out {}; `--json` says which and why",
-                outcome.copied.len(),
-                outcome.left_out.len()
+                copied.len(),
+                left_out.len()
             );
         }
         if let Some(next) = next {
@@ -206,25 +208,29 @@ fn ask(client: &mut ControlClient, step: &Step, within: Duration) -> Result<Repl
 }
 
 fn answer(reply: Result<Option<String>, ControlError>) -> Result<Reply, Failure> {
-    let reply = reply.map_err(|error| {
-        let refused = matches!(
-            error,
-            ControlError::Remote { .. } | ControlError::NotSent(_)
-        );
-        let error = protocol_error(error);
-        if refused {
-            Failure::Refused(error)
-        } else {
-            Failure::Lost(error)
+    match reply {
+        Ok(Some(reply)) => {
+            Reply::decode(&reply).map_err(|error| Failure::Lost(AppError::new("protocol", error)))
         }
-    })?;
-    let reply = reply.ok_or_else(|| {
-        Failure::Refused(AppError::new(
+        Ok(None) => Err(Failure::Refused(AppError::new(
             "unsupported",
             "The running background service is older than this command. Restart cagents to update it",
-        ))
-    })?;
-    Reply::decode(&reply).map_err(|error| Failure::Lost(AppError::new("protocol", error)))
+        ))),
+        Err(ControlError::NotSent(error)) => Err(Failure::Refused(protocol_error(*error))),
+        Err(error) => {
+            // A fault inside the daemon says nothing about how far it got.
+            let refused = matches!(
+                &error,
+                ControlError::Remote { code, .. } if *code != ProtocolErrorCode::Internal
+            );
+            let error = protocol_error(error);
+            Err(if refused {
+                Failure::Refused(error)
+            } else {
+                Failure::Lost(error)
+            })
+        }
+    }
 }
 
 fn unexpected() -> AppError {
@@ -363,11 +369,13 @@ fn made(
                 format!("No worktree was created for {branch}: {detail}"),
             ))
         }
-        // Refused before it did anything, for what another one has under way.
+        // Refused before it did anything. The journal still holds an earlier
+        // one, which may be under way or have made a worktree that exists.
         (WorktreeOperationState::LeaseConflict, _) => Err(AppError::new(
             "work_new_failed",
             format!(
-                "Nothing was created for {branch}, because an earlier creation of this worktree isn't settled: {detail}"
+                "Nothing was created for {branch}. An earlier creation of the same worktree hasn't ended, or its worktree still exists. Look for it in `{} work list`",
+                program()
             ),
         )),
         _ => Err(AppError::new(
@@ -411,10 +419,12 @@ enum SetupStatus {
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
 struct SetupOutcome {
     status: SetupStatus,
-    copied: Vec<PathBuf>,
-    left_out: Vec<SkippedCopy>,
+    /// This and the next two are unknown when copying failed or its answer
+    /// was lost, as some files may be there.
+    copied: Option<Vec<PathBuf>>,
+    left_out: Option<Vec<SkippedCopy>>,
     /// Patterns that matched no file.
-    missing: Vec<String>,
+    missing: Option<Vec<String>>,
     /// The commands configured, run or not.
     commands: Vec<String>,
     /// What the commands printed, which a person sees as they run.
@@ -427,9 +437,9 @@ impl SetupOutcome {
     fn of(status: SetupStatus) -> Self {
         Self {
             status,
-            copied: Vec::new(),
-            left_out: Vec::new(),
-            missing: Vec::new(),
+            copied: Some(Vec::new()),
+            left_out: Some(Vec::new()),
+            missing: Some(Vec::new()),
             commands: Vec::new(),
             stdout: None,
             stderr: None,
@@ -511,26 +521,43 @@ fn set_up(
         worktree: worktree.to_owned(),
         plan: setup.plan.clone(),
     };
-    let prepared = match ask(client, &step, PREPARE_TIMEOUT) {
+    let (mut outcome, recipe) = prepared(outcome, ask(client, &step, PREPARE_TIMEOUT));
+    match recipe {
+        Some(_) if cagents::device::is_remote() => {
+            outcome.status = SetupStatus::NotRun;
+            outcome
+        }
+        Some(recipe) => run(outcome, &recipe, worktree, human_output()),
+        None => outcome,
+    }
+}
+
+/// What copying the files came to, and the commands to run now, if any.
+fn prepared(
+    mut outcome: SetupOutcome,
+    reply: Result<Reply, Failure>,
+) -> (SetupOutcome, Option<String>) {
+    let prepared = match reply {
         Ok(Reply::SetupPrepared(prepared)) => *prepared,
-        Ok(_) => return failed(outcome, unexpected().message),
-        Err(error) => return failed(outcome, AppError::from(error).message),
+        reply => {
+            let error = reply.map_or_else(AppError::from, |_| unexpected());
+            outcome.copied = None;
+            outcome.left_out = None;
+            outcome.missing = None;
+            return (failed(outcome, error.message), None);
+        }
     };
-    outcome.copied = prepared.copied;
-    outcome.left_out = prepared.skipped_paths;
-    outcome.missing = prepared.missing_patterns;
+    outcome.copied = Some(prepared.copied);
+    outcome.left_out = Some(prepared.skipped_paths);
+    outcome.missing = Some(prepared.missing_patterns);
     if prepared.skipped {
         outcome.status = SetupStatus::Elsewhere;
     } else if prepared.trust_required {
         outcome.status = SetupStatus::NeedsTrust;
-    } else if let Some(recipe) = prepared.command {
-        if cagents::device::is_remote() {
-            outcome.status = SetupStatus::NotRun;
-        } else {
-            return run(outcome, &recipe, worktree, human_output());
-        }
+    } else {
+        return (outcome, prepared.command);
     }
-    outcome
+    (outcome, None)
 }
 
 fn failed(outcome: SetupOutcome, error: String) -> SetupOutcome {

@@ -117,10 +117,13 @@ fn a_creation_that_may_have_done_something_is_not_called_failed() {
         error.message,
         "No worktree was created for feature: Git stopped"
     );
-    // Another creation holds the worktree, so this one never began.
-    assert_eq!(
-        ended(WorktreeOperationState::LeaseConflict).kind,
-        "work_new_failed"
+    // The journal holds an earlier creation, so this one never began.
+    let error = ended(WorktreeOperationState::LeaseConflict);
+    assert_eq!(error.kind, "work_new_failed");
+    assert!(
+        error.message.contains("or its worktree still exists"),
+        "{}",
+        error.message
     );
     let error = ended(WorktreeOperationState::OutcomeUnknown);
     assert_eq!(error.kind, "work_new_unconfirmed");
@@ -131,21 +134,24 @@ fn a_creation_that_may_have_done_something_is_not_called_failed() {
 /// was made.
 #[test]
 fn a_creation_without_a_readable_answer_may_have_made_the_worktree() {
-    let refusal = || {
-        answer(Err(ControlError::Remote {
-            code: cagents::terminal_ipc::ProtocolErrorCode::InvalidRequest,
-            message: "Not allowed.".into(),
-            retryable: false,
-        }))
-        .unwrap_err()
+    let remote = |code| ControlError::Remote {
+        code,
+        message: "Not allowed.".into(),
+        retryable: false,
     };
-    let error = interrupted(refusal(), false);
-    assert_eq!(
-        (error.kind, error.message.as_str()),
-        ("protocol", "Not allowed.")
-    );
+    let refusal = || answer(Err(remote(ProtocolErrorCode::InvalidRequest))).unwrap_err();
+    let unsent = ControlError::NotSent(Box::new(remote(ProtocolErrorCode::PermissionDenied)));
+    for failure in [refusal(), answer(Err(unsent)).unwrap_err()] {
+        let error = interrupted(failure, false);
+        assert_eq!(
+            (error.kind, error.message.as_str()),
+            ("protocol", "Not allowed.")
+        );
+    }
+    let fault = answer(Err(remote(ProtocolErrorCode::Internal))).unwrap_err();
     for (failure, started) in [
         (refusal(), true),
+        (fault, false),
         (answer(Ok(Some("nonsense".into()))).unwrap_err(), false),
         (
             answer(Err(ControlError::ConnectionClosed)).unwrap_err(),
@@ -190,6 +196,32 @@ fn untrusted_commands_are_named_with_what_runs_them() {
     assert!(agent.contains("Only the person can trust them"), "{agent}");
     let device = needs_trust(&commands, "/app", run, true, false);
     assert!(device.contains("in a terminal there"), "{device}");
+}
+
+/// Copying that failed may have left files behind, which isn't none.
+#[test]
+fn files_that_may_have_been_copied_are_unknown() {
+    let start = || SetupOutcome::of(SetupStatus::Done);
+    let lost = answer(Err(ControlError::ConnectionClosed));
+    for reply in [lost, Ok(Reply::Trusted)] {
+        let (outcome, recipe) = prepared(start(), reply);
+        assert_eq!((outcome.status, recipe), (SetupStatus::Failed, None));
+        let outcome = json!(outcome);
+        for unknown in ["copied", "left_out", "missing"] {
+            assert_eq!(outcome[unknown], Value::Null, "{outcome}");
+        }
+    }
+
+    let preparation = cagents::worktree_setup::SetupPreparation {
+        copied: vec![".env".into()],
+        command: Some("make".into()),
+        ..Default::default()
+    };
+    let (outcome, recipe) = prepared(start(), Ok(Reply::SetupPrepared(Box::new(preparation))));
+    assert_eq!(recipe.as_deref(), Some("make"));
+    let outcome = json!(outcome);
+    assert_eq!(outcome["copied"], json!([".env"]));
+    assert_eq!(outcome["missing"], json!([]));
 }
 
 #[test]

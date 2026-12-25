@@ -1197,8 +1197,10 @@ Setup commands get no input, so the command is safe in a `while read` loop.
 The background service makes the worktree. If you press Ctrl+C, it finishes a
 worktree it has started, and its setup is left waiting. A cagents window
 connected from another computer may start that setup or offer to. Otherwise,
-`cagents work setup run PATH` does it. With `--device`, the worktree is made on that device and its
-files are copied there, but its setup commands wait until you run them there.
+`cagents work setup run PATH` does it.
+
+With `--device`, the worktree is made on that device and its files are copied
+there, but its setup commands wait until you run them there.
 
 In a cagents chat or terminal, an agent may make a worktree if it has full
 approval, as for its other changes to projects.
@@ -1213,7 +1215,7 @@ With `--json`, `data` holds:
 | `project` | The project's repository, as `cagents project list` names it |
 | `warnings` | What went wrong without stopping it, such as a failed fetch |
 | `setup.status` | `none` (not configured), `skipped` (`--no-setup`), `done`, `needs_trust`, `not_run` (on a device), `elsewhere` (a cagents window does it) or `failed` |
-| `setup.copied`, `setup.left_out`, `setup.missing` | Files copied, files left out as `path` and `reason`, and patterns that matched nothing |
+| `setup.copied`, `setup.left_out`, `setup.missing` | Files copied, files left out as `path` and `reason`, and patterns that matched nothing. All three are `null` if copying failed or its answer was lost, as some files may be there |
 | `setup.commands` | The configured commands, run or not |
 | `setup.stdout`, `setup.stderr`, `setup.error` | What the commands printed and why setup failed, or `null` |
 

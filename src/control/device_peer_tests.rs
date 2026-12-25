@@ -721,3 +721,54 @@ fn a_named_request_renews_the_device_capability_before_sending() {
     );
     served.join().unwrap();
 }
+
+/// Renewing writes requests of its own, so a count of those written can't
+/// tell that this one wasn't.
+#[test]
+fn a_worktree_step_whose_device_proof_fails_was_not_sent() {
+    use crate::terminal_ipc::capabilities::Capabilities;
+
+    let (client, mut server) = UnixStream::pair().unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let served = thread::spawn(move || {
+        let connect: ClientEnvelope = read_frame(&mut server).unwrap().unwrap();
+        write_frame(
+            &mut server,
+            &Capabilities::supported().with_frame(ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(connect.request_id),
+                proof: proof(),
+                message: ServerMessage::Response {
+                    response: ServerResponse::Connected {
+                        proof: proof(),
+                        resumed: vec![],
+                    },
+                },
+            }),
+        )
+        .unwrap();
+        let challenge: ClientEnvelope = read_frame(&mut server).unwrap().unwrap();
+        let mut reply = challenge_then_capability("unused");
+        respond(&mut server, challenge.request_id, reply(challenge.request));
+        assert!(
+            read_frame::<ClientEnvelope>(&mut server).unwrap().is_none(),
+            "the step went out without a proof"
+        );
+    });
+
+    let mut client = ControlClient::from_stream(client).unwrap();
+    proved(&mut client, CAPABILITY_RENEWAL);
+    let written = client.requests_written;
+    let error = client
+        .worktree_creation_with("{}".into(), Duration::from_secs(5), refuses)
+        .unwrap_err();
+    assert!(client.requests_written > written);
+    assert!(
+        matches!(&error, ControlError::NotSent(error) if matches!(**error, ControlError::Remote { .. })),
+        "{error:?}"
+    );
+    drop(client);
+    served.join().unwrap();
+}

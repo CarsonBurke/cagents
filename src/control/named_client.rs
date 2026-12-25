@@ -68,16 +68,47 @@ impl ControlClient {
     }
 
     /// One step of [`crate::worktree_creation`], as a window's own requests
-    /// carry it. `Ok(None)` from a daemon that predates it.
+    /// carry it. `Ok(None)` from a daemon that predates it. One that failed
+    /// before the daemon could have read it is [`ControlError::NotSent`].
     pub fn worktree_creation(
         &mut self,
         request: String,
         timeout: Duration,
     ) -> Result<Option<String>, ControlError> {
-        self.request_named_until(
-            crate::terminal_ipc::named::WorktreeCreation(request),
-            Instant::now() + timeout,
-        )
+        self.worktree_creation_with(request, timeout, sign_here)
+    }
+
+    pub(super) fn worktree_creation_with(
+        &mut self,
+        request: String,
+        timeout: Duration,
+        sign: Signer,
+    ) -> Result<Option<String>, ControlError> {
+        let request = crate::terminal_ipc::named::WorktreeCreation(request);
+        if !self.supports(crate::terminal_ipc::named::WorktreeCreation::CAPABILITY) {
+            return Ok(None);
+        }
+        let deadline = Instant::now() + timeout;
+        // Renewed apart, as that writes requests of its own, which would
+        // count below as if this one had been written.
+        self.renew_device_peer(sign, Some(deadline))
+            .map_err(|error| ControlError::NotSent(Box::new(error)))?;
+        let written = self.requests_written;
+        let result = self.request_named_at(
+            request,
+            sign,
+            Some(RequestBudget {
+                max_write_time: None,
+                reply: deadline,
+            }),
+        );
+        self.restore_request_timeouts(result).map_err(|error| {
+            if self.requests_written == written {
+                ControlError::NotSent(Box::new(error))
+            } else {
+                error
+            }
+        })
     }
 
     /// Waits for files to change, as a window on another computer does; see
