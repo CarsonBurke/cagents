@@ -189,7 +189,7 @@ fn a_codex_run_by_hand_ends_for_chat_only_at_rest_on_one_conversation() {
 
 /// What the person gave Codex to run with is theirs to change: a chat that
 /// would run its conversation with another setup or account leaves it where
-/// it is. Its permissions are the conversation's own, which its chat has too.
+/// it is.
 #[test]
 fn a_codex_whose_chat_would_run_otherwise_stays_a_terminal() {
     const NAME: &str =
@@ -204,13 +204,18 @@ fn a_codex_whose_chat_would_run_otherwise_stays_a_terminal() {
     host.lock().unwrap().register_client(CLIENT);
     let thread = uuid::Uuid::new_v4().to_string();
     home.record(&thread, COMPLETE);
-    // Takes the option as Codex does, and goes on reading its terminal.
-    home.export("runs=/usr/bin/tee");
-    let (id, handle) = home.run_with(&host, &[&thread], &["-p", "/dev/null"], &[]);
-    let refusal = end_codex(&host, id, false).unwrap_err();
-    assert!(refusal.message.contains("-p"), "{}", refusal.message);
-    assert!(!refusal.retryable);
-    assert!(!handle.is_completed(), "a refusal leaves Codex running");
+    // Each takes the option as Codex does, and goes on reading its terminal.
+    for (runs, option, value) in [
+        ("/usr/bin/tee", "-p", "/dev/null"),
+        ("/bin/cat", "-s", "/dev/stdin"),
+    ] {
+        home.export(&format!("runs={runs}"));
+        let (id, handle) = home.run_with(&host, &[&thread], &[option, value], &[]);
+        let refusal = end_codex(&host, id, false).unwrap_err();
+        assert!(refusal.message.contains(option), "{}", refusal.message);
+        assert!(!refusal.retryable);
+        assert!(!handle.is_completed(), "a refusal leaves Codex running");
+    }
     home.export("");
 
     for (environment, named) in [
@@ -260,8 +265,8 @@ fn a_codex_whose_chat_would_run_otherwise_stays_a_terminal() {
     crate::host::finish_chat_shutdown(&host).unwrap();
 }
 
-/// A sandbox and approvals chosen at Codex's start, or in it, are saved with
-/// its conversation, which goes on with them when nothing names others.
+/// Approvals chosen at Codex's start, or in it, are saved with its
+/// conversation, which goes on with them when nothing names others.
 #[test]
 fn a_codex_with_its_own_permissions_ends_for_chat_and_names_none() {
     const NAME: &str = "host::chat::end_codex::tests::a_codex_with_its_own_permissions_ends_for_chat_and_names_none";
@@ -273,8 +278,9 @@ fn a_codex_with_its_own_permissions_ends_for_chat_and_names_none() {
     host.lock().unwrap().register_client(CLIENT);
     let thread = uuid::Uuid::new_v4().to_string();
     home.record(&thread, COMPLETE);
-    // A value the stand-in reads its terminal from.
-    let (id, handle) = home.run_with(&host, &[&thread], &["-s", "/dev/stdin"], &[]);
+    // Takes the option as Codex does, and goes on reading its terminal.
+    home.export("runs=/usr/bin/tee");
+    let (id, handle) = home.run_with(&host, &[&thread], &["-a", "/dev/null"], &[]);
     let hint = end_codex(&host, id, false).unwrap();
     assert!(handle.is_completed());
     let recipe = crate::model::agent_recovery::recipe_from_hint(&hint).unwrap();
@@ -294,7 +300,10 @@ fn only_options_a_conversation_does_not_save_keep_it_a_terminal() {
         &["--model", "gpt-5", "-a", "never"],
         &["--yolo"],
         &["--dangerously-bypass-approvals-and-sandbox"],
+        &["-s", "danger-full-access"],
         &["-c", "approval_policy=never"],
+        &["-c", "sandbox_mode=\"read-only\""],
+        &["-c", "default_permissions=work"],
         &["--config", "model_reasoning_effort=high"],
         &["resume", "--search"],
     ] {
@@ -303,6 +312,20 @@ fn only_options_a_conversation_does_not_save_keep_it_a_terminal() {
     for (named, option) in [
         (&["--profile=work"][..], "--profile"),
         (&["--yolo", "-p", "work"], "-p"),
+        // Not brought back, and the account's own sandbox may allow more.
+        (&["--sandbox=workspace-write"], "--sandbox"),
+        (&["-a", "never", "-s", "workspace-write"], "-s"),
+        (&["-c", "sandbox_mode=workspace-write"], "-c"),
+        (
+            &["-c", "sandbox_workspace_write.network_access=false"],
+            "-c",
+        ),
+        // Only the name of a profile is saved, not what it is.
+        (&["-c", "permissions.work.network.enabled=false"], "-c"),
+        (
+            &["--config=permissions.work.network.enabled=false"],
+            "--config",
+        ),
         (&["-c", "model_provider=other"], "-c"),
         (&["--config=model_provider=other"], "--config"),
     ] {

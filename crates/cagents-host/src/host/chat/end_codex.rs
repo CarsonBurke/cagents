@@ -145,6 +145,7 @@ impl Conversation {
         }
         // The conversation has its own permissions, among them any chosen since
         // Codex started, and goes on with those when its launch names none.
+        // [`own_setup`] refused what it wouldn't.
         let mut launch = process.recovery.clone();
         crate::agent::codex::clear_permission_mode(&mut launch.arguments);
         let mut recipe = bind_session(&launch, &id).ok_or_else(|| unavailable(OPTIONS))?;
@@ -200,25 +201,40 @@ impl Conversation {
 }
 
 /// The first option in `arguments` that sets Codex up in a way its saved
-/// conversation doesn't keep. It does keep its permissions, model and effort.
+/// conversation doesn't bring back, so that its chat could do more than it.
+///
+/// The conversation brings back its approvals, its model and effort, a
+/// permission profile the account's configuration names, and a sandbox that
+/// allows no writes or everything. Of one that allows writes in the workspace
+/// it doesn't, and takes the account's own sandbox instead.
 fn own_setup(arguments: &[String]) -> Option<String> {
-    let mut arguments = arguments.to_vec();
-    crate::agent::codex::clear_permission_mode(&mut arguments);
-    let mut arguments = arguments.into_iter();
+    let kept_sandbox = |sandbox: &str| matches!(sandbox, "read-only" | "danger-full-access");
+    let mut arguments = arguments.iter();
     while let Some(argument) = arguments.next() {
         let (flag, inline) = match argument.split_once('=') {
-            Some((flag, value)) => (flag, Some(value.to_owned())),
+            Some((flag, value)) => (flag, Some(value)),
             None => (argument.as_str(), None),
         };
-        match flag {
-            "--profile" | "-p" => return Some(flag.into()),
-            "--config" | "-c" => {
-                let value = inline.or_else(|| arguments.next()).unwrap_or_default();
-                if crate::chat::fresh::codex_config_effort(&value).is_none() {
-                    return Some(flag.into());
+        let mut value = || inline.or_else(|| arguments.next().map(String::as_str));
+        let kept = match flag {
+            "--profile" | "-p" => false,
+            "--sandbox" | "-s" => value().is_some_and(kept_sandbox),
+            "--config" | "-c" => value().is_some_and(|setting| {
+                match setting
+                    .split_once('=')
+                    .map(|(key, value)| (key.trim(), value))
+                {
+                    Some(("approval_policy" | "default_permissions", _)) => true,
+                    Some(("sandbox_mode", sandbox)) => {
+                        kept_sandbox(sandbox.trim().trim_matches(['"', '\'']))
+                    }
+                    _ => crate::chat::fresh::codex_config_effort(setting).is_some(),
                 }
-            }
-            _ => {}
+            }),
+            _ => true,
+        };
+        if !kept {
+            return Some(flag.into());
         }
     }
     None

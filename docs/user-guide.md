@@ -2497,10 +2497,11 @@ terminal and try again.
   shell, switching ends that Codex and its chat goes on in the chat view. It asks
   first when a turn is running or waiting for your answer. Commands Codex left running
   in the background end with it, and so does text you haven't sent. The chat keeps
-  the permissions Codex had, also ones you chose while it ran. It can't switch
-  before the first message, while the terminal runs something else, or when you gave
-  Codex a profile, other configuration options, or credentials or a proxy the chat
-  wouldn't have.
+  the permissions Codex had, also ones you chose while it ran, but not web search or
+  folders you added when starting it. It can't switch before the first message, while
+  the terminal runs something else, or when you started Codex with its own workspace
+  sandbox, a profile or other configuration options, or with credentials or a proxy
+  the chat wouldn't have.
 
 The switch keeps the account and environment the terminal had. If cagents can't
 carry credentials or settings over safely, it refuses before it stops the
