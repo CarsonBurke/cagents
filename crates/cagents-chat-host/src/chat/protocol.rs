@@ -993,6 +993,11 @@ pub trait Adapter: Send {
     fn interrupted_turn_ended(&self) -> bool {
         false
     }
+    /// Whether the provider, idle now, is about to begin another turn by itself.
+    /// True only for a moment, so one that never does holds nothing up.
+    fn next_turn_due(&self) -> bool {
+        false
+    }
     /// Whether a settled turn's outcome still waits on a provider reply, such
     /// as the acknowledgement of an interrupt sent before its result arrived.
     /// Closing keeps reading while the outcome is pending.

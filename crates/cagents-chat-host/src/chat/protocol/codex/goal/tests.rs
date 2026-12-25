@@ -967,3 +967,29 @@ fn a_closes_interrupt_is_over_when_its_own_turn_ends() {
     codex.command(Command::Interrupt).unwrap();
     assert!(!codex.interrupted_turn_ended());
 }
+
+#[test]
+fn a_goals_next_turn_is_due_for_a_moment_after_the_last() {
+    let mut codex = adapter();
+    codex.receive(updated("Fix the build", "active")).unwrap();
+    assert!(codex.next_turn_due(), "the goal was just set");
+    codex
+        .receive(turn("turn/started", "one", "inProgress"))
+        .unwrap();
+    assert!(!codex.next_turn_due(), "it is under way");
+    codex
+        .receive(turn("turn/completed", "one", "completed"))
+        .unwrap();
+    assert!(codex.next_turn_due());
+    // What Codex counts meanwhile makes the wait no longer.
+    let ended = codex.goals.next_turn_from;
+    codex.receive(updated("Fix the build", "active")).unwrap();
+    assert_eq!(codex.goals.next_turn_from, ended);
+    codex.goals.next_turn_from = Instant::now().checked_sub(NEXT_TURN_WAIT);
+    assert!(!codex.next_turn_due(), "Codex never went on");
+
+    for status in ["paused", "usageLimited", "complete"] {
+        codex.receive(updated("Fix the build", status)).unwrap();
+        assert!(!codex.next_turn_due(), "{status}");
+    }
+}

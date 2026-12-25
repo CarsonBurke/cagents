@@ -2,10 +2,14 @@
 //! for the model. The rows it writes are the ones other providers' goals get.
 
 use super::*;
+use std::time::{Duration, Instant};
 
 const COMMAND: &str = "goal";
 /// Codex refuses a longer objective.
 const MAX_OBJECTIVE: usize = 4_000;
+/// How long an idle Codex is given to begin its goal's next turn, which takes it
+/// a moment. One that can't leaves the goal active and says nothing.
+const NEXT_TURN_WAIT: Duration = Duration::from_secs(5);
 const NO_GOAL: &str = "No goal is set. Send /goal followed by what to finish.";
 
 pub(super) fn listed() -> chat::SlashCommand {
@@ -98,6 +102,8 @@ pub(super) struct Goals {
     /// A `/goal` here sets Codex to work, which it has yet to report.
     starting: bool,
     latest_turn: Began,
+    /// Since when the goal's next turn may begin.
+    next_turn_from: Option<Instant>,
     /// Rows that arrived before the answer to the `/goal` that caused them.
     held: Vec<Event>,
 }
@@ -144,6 +150,18 @@ impl Goals {
         self.is("active") || self.starting
     }
 
+    /// A turn ended, or the goal was set to go on.
+    pub(super) fn expect_turn(&mut self) {
+        self.next_turn_from = Some(Instant::now());
+    }
+
+    pub(super) fn next_turn_due(&self) -> bool {
+        self.goes_on()
+            && self
+                .next_turn_from
+                .is_some_and(|from| from.elapsed() < NEXT_TURN_WAIT)
+    }
+
     /// Takes the goal Codex reports and returns the row that tells it. Usage
     /// updates change nothing a row says.
     fn observe(&mut self, next: Option<Goal>) -> Option<String> {
@@ -154,6 +172,7 @@ impl Goals {
         }
         let asked = self.asked.take();
         self.starting = false;
+        self.expect_turn();
         let Some(goal) = &self.current else {
             return Some("Goal cleared.".into());
         };
@@ -392,6 +411,9 @@ impl Codex {
         self.call(step, method, params, Pending::Goal(request))?;
         self.goals.asked = asked;
         self.goals.starting |= starts;
+        if starts {
+            self.goals.expect_turn();
+        }
         sent_request(step, method)
     }
 

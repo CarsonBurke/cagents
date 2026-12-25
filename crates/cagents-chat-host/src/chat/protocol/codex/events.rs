@@ -1742,6 +1742,7 @@ impl Codex {
                 if current {
                     if method == "turn/completed" {
                         self.submissions.turn_ended();
+                        self.goals.expect_turn();
                         if self.model_turn.as_deref() == Some(turn_id) {
                             self.model_turn_settled = true;
                         }

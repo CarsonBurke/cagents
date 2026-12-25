@@ -1672,6 +1672,8 @@ impl Actor {
             Ok(IdleCloseOutcome::Unready)
         } else if readiness != UpdateReadiness::Idle {
             decline(idle_close_refusal(readiness, &state))
+        } else if self.adapter.next_turn_due() {
+            Ok(IdleCloseOutcome::Unready)
         } else if retirement
             && (!self.adapter.can_reopen_after_idle_retirement()
                 || self

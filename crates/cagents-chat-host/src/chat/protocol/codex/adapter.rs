@@ -563,6 +563,10 @@ impl Adapter for Codex {
         self.interrupted == InterruptedTurn::Ended
     }
 
+    fn next_turn_due(&self) -> bool {
+        !self.activity.is_busy() && self.goals.next_turn_due()
+    }
+
     fn receive(&mut self, frame: Value) -> Result<Step, String> {
         let reply = frame.get("id").is_some() && frame.get("method").is_none();
         let mut step = self.receive_frame(frame)?;
