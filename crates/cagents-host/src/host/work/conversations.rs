@@ -3480,8 +3480,8 @@ fn locate(
                 }),
             )
         }
-        Provider::Codex => match codex_rollout(&root.join("sessions"), &id) {
-            Some(transcript) => Location::Found(
+        Provider::Codex => match crate::agent::codex_rollout(&root, &id) {
+            Ok(transcript) => Location::Found(
                 id,
                 Source::Located(Located {
                     format: Format::Codex,
@@ -3490,47 +3490,10 @@ fn locate(
                     subagents: None,
                 }),
             ),
-            None => Location::Missed,
+            Err(_) => Location::Missed,
         },
         Provider::Omp | Provider::Antigravity | Provider::Muse => Location::Unchanged,
     }
-}
-
-/// Codex names a thread's rollout `rollout-<time>-<thread id>.jsonl` under
-/// dated directories; the newest are searched first.
-fn codex_rollout(sessions: &Path, id: &str) -> Option<PathBuf> {
-    fn newest_first(directory: &Path) -> Vec<PathBuf> {
-        let mut entries = std::fs::read_dir(directory)
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .collect::<Vec<_>>();
-        entries.sort_by(|a, b| b.cmp(a));
-        entries
-    }
-    let suffix = format!("-{id}.jsonl");
-    let mut visited = 0;
-    for year in newest_first(sessions).into_iter().take(4) {
-        for month in newest_first(&year) {
-            for day in newest_first(&month) {
-                for file in newest_first(&day) {
-                    visited += 1;
-                    if visited > 50_000 {
-                        return None;
-                    }
-                    if file
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(&suffix))
-                    {
-                        return Some(file);
-                    }
-                }
-            }
-        }
-    }
-    None
 }
 
 /// Reads what each of the conversation's transcript files gained since the
