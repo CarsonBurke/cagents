@@ -1568,7 +1568,7 @@ fn prepared_pr_checkout_rechecks_original_branch_source_and_update_admission() {
         app.report_notice(TransientNotice::progress(
             Raised::Background,
             NoticeKey::PrCheckout(card),
-            "Preparing PR checkout…",
+            "Fetching pull request #7 to check it out…",
         ));
         if changed == "closing" {
             drop(app.update(Message::CloseCard(card)));
@@ -23511,7 +23511,7 @@ fn teardown_removed_card_clears_all_per_card_side_tables() {
     app.report_notice(TransientNotice::progress(
         Raised::Background,
         NoticeKey::PrCheckout(card),
-        "Preparing PR checkout…",
+        "Fetching pull request #7 to check it out…",
     ));
     app.terminal_close_state.hidden.insert(card);
     app.terminal_close_state.closed_cards.insert(card);

@@ -197,7 +197,7 @@ pub(super) enum NoticeKey {
     /// Setting up the worktree this creation made on the device, whose answer
     /// was lost. The device's next answer about it replaces or withdraws this.
     DeviceSetup(crate::model::OperationId),
-    /// Preparing to check out the pull request reviewed in this card.
+    /// Fetching the pull request reviewed in this card, to check it out.
     PrCheckout(CardId),
     /// Finding the chat to ask about the lines selected in this card.
     AskedLines(CardId),
