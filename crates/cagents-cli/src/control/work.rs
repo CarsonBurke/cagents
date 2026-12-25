@@ -714,13 +714,477 @@ fn last_lines(stream: &str, said: &str) -> Option<String> {
     )
 }
 
+/// Something currently running or open in a worktree that would refuse its
+/// removal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct PlanBlocker {
+    kind: &'static str,
+    id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    close_command: Option<String>,
+    #[serde(skip)]
+    automation: bool,
+}
+
+enum PlanDecision {
+    DryRun(CommandOutput),
+    Proceed { keep: Keep, token: String },
+}
+
+fn short_prefix(id: impl std::fmt::Display) -> String {
+    id.to_string().chars().take(8).collect()
+}
+
+fn clean_blocker_label(raw: &str) -> Option<String> {
+    let line = raw
+        .lines()
+        .map(super::format::visible)
+        .find(|line| !line.is_empty())?;
+    const MAX_CHARS: usize = 48;
+    let mut chars = line.chars();
+    let shown: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        Some(format!("{}…", shown.trim_end()))
+    } else {
+        Some(shown)
+    }
+}
+
+fn path_in_worktree(candidate: &Path, worktree: &Path) -> bool {
+    if candidate.starts_with(worktree) {
+        return true;
+    }
+    if !cagents::device::is_remote()
+        && let Ok(canonical) = std::fs::canonicalize(candidate)
+    {
+        let worktree = std::fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_owned());
+        return canonical.starts_with(worktree);
+    }
+    false
+}
+
+fn terminal_is_running(session: &TerminalSession) -> bool {
+    !matches!(
+        session.continuity,
+        TerminalContinuity::Exited { .. }
+            | TerminalContinuity::Failed { .. }
+            | TerminalContinuity::RelaunchAvailable {
+                last_exit: Some(_),
+                ..
+            }
+    )
+}
+
+fn plan_blockers(
+    daemon: &mut Daemon,
+    context: &ServiceRequestContext,
+    plan: &RemovalPlan,
+    program: &str,
+) -> Vec<PlanBlocker> {
+    use cagents::agent_execution::{Operation, Reply, directory};
+
+    let mut agents = Vec::new();
+    let mut directory = None;
+    let mut terminals = Vec::new();
+    let mut board_sessions = Vec::new();
+
+    // Stop issuing auxiliary reads after any error so a late reply cannot be
+    // read as the next call's response.
+    if let Ok((_, listed)) = daemon.client.read_workspace_agents() {
+        agents = listed;
+        let operation = Operation::Directory(directory::Scope::All);
+        if let Ok(Reply::Directory(listed)) =
+            daemon.client.agent(context.authority.clone(), operation)
+        {
+            directory = Some(listed);
+            if let Ok(listed) = daemon.client.list() {
+                terminals = listed;
+                let request = Request::Board {
+                    scope: Scope::Project(plan.project.clone()),
+                    fresh: false,
+                };
+                if let Ok(Response::Board(board)) = daemon.send(request, BOARD_TIMEOUT) {
+                    for item in board.items {
+                        if item.worktree.as_ref().is_some_and(|worktree| {
+                            path_in_worktree(&worktree.path, &plan.inspection.path)
+                        }) {
+                            board_sessions.extend(item.sessions);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    collect_plan_blockers(
+        &plan.inspection.path,
+        directory.as_ref(),
+        &terminals,
+        &agents,
+        &board_sessions,
+        program,
+    )
+}
+
+fn collect_plan_blockers(
+    worktree: &Path,
+    directory: Option<&cagents::agent_execution::directory::Directory>,
+    terminals: &[TerminalDescriptor],
+    agents: &[cagents::agent_execution::Agent],
+    board_sessions: &[cagents::work::Session],
+    program: &str,
+) -> Vec<PlanBlocker> {
+    use cagents::agent_execution::{HostedSession, Origin, directory};
+    use std::collections::BTreeSet;
+
+    let mut blockers = Vec::new();
+    let mut seen_sessions = BTreeSet::<TerminalId>::new();
+    let mut seen_agents = BTreeSet::<cagents::model::AgentId>::new();
+    let open_agents: Vec<&cagents::agent_execution::Agent> =
+        agents.iter().filter(|agent| !agent.closed).collect();
+    let running_terminals: BTreeMap<TerminalId, &TerminalDescriptor> = terminals
+        .iter()
+        .filter(|terminal| terminal_is_running(&terminal.session))
+        .map(|terminal| (terminal.session.id, terminal))
+        .collect();
+
+    let agent_for_session = |session_id: TerminalId| {
+        open_agents.iter().copied().find(|agent| {
+            agent
+                .session
+                .as_ref()
+                .is_some_and(|session| session.id() == session_id)
+        })
+    };
+
+    if let Some(directory) = directory {
+        for entry in directory.caller.iter().chain(&directory.sessions) {
+            let inside = entry
+                .worktree
+                .as_deref()
+                .is_some_and(|path| path_in_worktree(path, worktree))
+                || entry
+                    .directory
+                    .as_deref()
+                    .is_some_and(|path| path_in_worktree(path, worktree));
+            if !inside || !seen_sessions.insert(entry.id) {
+                continue;
+            }
+            let agent = entry
+                .delegation
+                .as_ref()
+                .and_then(|delegation| {
+                    open_agents
+                        .iter()
+                        .copied()
+                        .find(|agent| agent.id == delegation.agent)
+                })
+                .or_else(|| agent_for_session(entry.id));
+            if let Some(agent) = agent {
+                seen_agents.insert(agent.id);
+            }
+            let short_id = short_prefix(entry.id);
+            let name = agent
+                .and_then(|agent| agent.name.as_deref())
+                .and_then(clean_blocker_label)
+                .or_else(|| entry.title.as_deref().and_then(clean_blocker_label))
+                .filter(|name| !name.eq_ignore_ascii_case(&short_id));
+            let automation = entry.delegation.as_ref().is_some_and(|delegation| {
+                matches!(delegation.owner, directory::Owner::Automation(_))
+            }) || agent
+                .is_some_and(|agent| matches!(agent.origin, Origin::Automation { .. }));
+            let (kind, close_command) = if automation {
+                ("automation", None)
+            } else {
+                match entry.surface {
+                    directory::Surface::Chat => {
+                        ("chat", Some(format!("{program} agent close {short_id}")))
+                    }
+                    directory::Surface::Terminal => {
+                        if let Some(agent) = agent {
+                            let agent_id = short_prefix(agent.id);
+                            (
+                                "terminal",
+                                Some(format!("{program} agent close {agent_id}")),
+                            )
+                        } else {
+                            (
+                                "terminal",
+                                Some(format!("{program} terminal close {short_id}")),
+                            )
+                        }
+                    }
+                }
+            };
+            blockers.push(PlanBlocker {
+                kind,
+                id: short_id,
+                name,
+                close_command,
+                automation,
+            });
+        }
+    }
+
+    for (&id, terminal) in &running_terminals {
+        if !path_in_worktree(&terminal.session.launch.working_directory, worktree)
+            || !seen_sessions.insert(id)
+        {
+            continue;
+        }
+        let agent = agent_for_session(id);
+        if let Some(agent) = agent {
+            seen_agents.insert(agent.id);
+        }
+        let short_id = short_prefix(id);
+        let name = agent
+            .and_then(|agent| agent.name.as_deref())
+            .and_then(clean_blocker_label)
+            .or_else(|| terminal.title.as_deref().and_then(clean_blocker_label))
+            .filter(|name| !name.eq_ignore_ascii_case(&short_id));
+        let automation =
+            agent.is_some_and(|agent| matches!(agent.origin, Origin::Automation { .. }));
+        let (kind, close_command) = if automation {
+            ("automation", None)
+        } else if let Some(agent) = agent {
+            let agent_id = short_prefix(agent.id);
+            (
+                "terminal",
+                Some(format!("{program} agent close {agent_id}")),
+            )
+        } else {
+            (
+                "terminal",
+                Some(format!("{program} terminal close {short_id}")),
+            )
+        };
+        blockers.push(PlanBlocker {
+            kind,
+            id: short_id,
+            name,
+            close_command,
+            automation,
+        });
+    }
+
+    for session in board_sessions {
+        if !seen_sessions.insert(session.id) {
+            continue;
+        }
+        let agent = agent_for_session(session.id);
+        if let Some(agent) = agent {
+            seen_agents.insert(agent.id);
+        }
+        let short_id = short_prefix(session.id);
+        let is_terminal = running_terminals.contains_key(&session.id);
+        let name = agent
+            .and_then(|agent| agent.name.as_deref())
+            .and_then(clean_blocker_label)
+            .or_else(|| session.title.as_deref().and_then(clean_blocker_label))
+            .or_else(|| {
+                running_terminals
+                    .get(&session.id)
+                    .and_then(|terminal| terminal.title.as_deref())
+                    .and_then(clean_blocker_label)
+            })
+            .filter(|name| !name.eq_ignore_ascii_case(&short_id));
+        let automation =
+            agent.is_some_and(|agent| matches!(agent.origin, Origin::Automation { .. }));
+        let (kind, close_command) = if automation {
+            ("automation", None)
+        } else if is_terminal {
+            if let Some(agent) = agent {
+                let agent_id = short_prefix(agent.id);
+                (
+                    "terminal",
+                    Some(format!("{program} agent close {agent_id}")),
+                )
+            } else {
+                (
+                    "terminal",
+                    Some(format!("{program} terminal close {short_id}")),
+                )
+            }
+        } else {
+            ("chat", Some(format!("{program} agent close {short_id}")))
+        };
+        blockers.push(PlanBlocker {
+            kind,
+            id: short_id,
+            name,
+            close_command,
+            automation,
+        });
+    }
+
+    for &agent in &open_agents {
+        if !seen_agents.insert(agent.id) {
+            continue;
+        }
+        if agent
+            .session
+            .as_ref()
+            .is_some_and(|session| seen_sessions.contains(&session.id()))
+        {
+            continue;
+        }
+        let session_dir = agent.session.as_ref().map(|session| match session {
+            HostedSession::Chat(chat) => chat.launch.recipe.working_directory.as_path(),
+            HostedSession::Terminal(terminal) => terminal.launch.working_directory.as_path(),
+        });
+        let inside = path_in_worktree(&agent.spec.target.directory, worktree)
+            || session_dir.is_some_and(|path| path_in_worktree(path, worktree));
+        if !inside {
+            continue;
+        }
+        let short_id = short_prefix(agent.id);
+        let name = agent
+            .name
+            .as_deref()
+            .and_then(clean_blocker_label)
+            .filter(|name| !name.eq_ignore_ascii_case(&short_id));
+        let automation = matches!(agent.origin, Origin::Automation { .. });
+        let (kind, close_command) = if automation {
+            ("automation", None)
+        } else {
+            ("agent", Some(format!("{program} agent close {short_id}")))
+        };
+        blockers.push(PlanBlocker {
+            kind,
+            id: short_id,
+            name,
+            close_command,
+            automation,
+        });
+    }
+
+    blockers
+}
+
+fn format_plan_blocker(blocker: &PlanBlocker) -> String {
+    let mut line = format!("  {} {}", blocker.kind, blocker.id);
+    if let Some(name) = &blocker.name {
+        line.push_str(&format!(" ({})", super::format::plain(name)));
+    }
+    if let Some(command) = &blocker.close_command {
+        line.push_str(&format!(" — close with `{command}`"));
+    } else if blocker.automation {
+        line.push_str(" — cancel its automation's run");
+    }
+    line
+}
+
+fn plan_human_with_blockers(plan: &RemovalPlan, blockers: &[PlanBlocker]) -> String {
+    let mut text = plan_human(plan);
+    if !blockers.is_empty() {
+        text.push_str("\nBlocked by running work in this worktree:\n");
+        text.push_str(
+            &blockers
+                .iter()
+                .map(format_plan_blocker)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+    }
+    text
+}
+
+fn blockers_refusal(blockers: &[PlanBlocker]) -> &'static str {
+    if blockers.iter().all(|blocker| blocker.automation) {
+        if blockers.len() == 1 {
+            "Cancel the automation run in this worktree, then retry"
+        } else {
+            "Cancel the automation runs in this worktree, then retry"
+        }
+    } else if blockers.len() == 1 {
+        "Close what is running in this worktree, then retry"
+    } else {
+        "Close everything running in this worktree, then retry"
+    }
+}
+
+fn decide_removal(
+    plan: &RemovalPlan,
+    blockers: &[PlanBlocker],
+    arguments: &RemoveArgs,
+    shell_directory: Option<&Path>,
+) -> Result<PlanDecision, AppError> {
+    let shell_inside =
+        shell_directory.is_some_and(|directory| path_in_worktree(directory, &plan.inspection.path));
+    let mut described = plan_human_with_blockers(plan, blockers);
+    if arguments.dry_run {
+        if shell_inside {
+            described.push_str("\nThis shell is inside the worktree; leave it before removing.");
+        }
+        let mut data = json!({ "plan": plan, "removed": null });
+        if !blockers.is_empty() {
+            data["blockers"] = json!(blockers);
+        }
+        return Ok(PlanDecision::DryRun(CommandOutput {
+            command: "work.rm",
+            data,
+            human: described,
+        }));
+    }
+    let keep = if arguments.snapshot {
+        Keep::Snapshot
+    } else if arguments.discard {
+        Keep::Discard
+    } else {
+        Keep::Nothing
+    };
+    plan.permits(keep, arguments.delete_branch)
+        .map_err(|reason| {
+            AppError::new("work_removal_refused", format!("{described}\n\n{reason}"))
+        })?;
+    let token = match (arguments.token.as_deref(), plan.inspection.token.as_deref()) {
+        (Some(expected), Some(current)) if expected != current => {
+            return Err(AppError::new(
+                "work_removal_changed",
+                format!(
+                    "{described}\n\nThe worktree changed since the plan with that token; review this plan and retry"
+                ),
+            ));
+        }
+        (_, Some(current)) => current.to_owned(),
+        (_, None) => return Err(AppError::new("work_removal_refused", described)),
+    };
+    // This command's own working directory would refuse the removal.
+    if shell_inside {
+        return Err(AppError::new(
+            "work_removal_refused",
+            format!("{described}\n\nThis shell is inside the worktree; leave it and retry"),
+        ));
+    }
+    if !blockers.is_empty() {
+        return Err(AppError::new(
+            "work_removal_refused",
+            format!("{described}\n\n{}", blockers_refusal(blockers)),
+        ));
+    }
+    if !arguments.yes {
+        return Err(AppError::new(
+            "work_removal_unconfirmed",
+            format!("{described}\n\nPass --yes to remove it, or --dry-run to only see this plan"),
+        ));
+    }
+    Ok(PlanDecision::Proceed { keep, token })
+}
+
 fn remove(
-    arguments: RemoveArgs,
+    mut arguments: RemoveArgs,
     context: &ServiceRequestContext,
 ) -> Result<CommandOutput, AppError> {
     let mut daemon = Daemon::connect_to_remove(&arguments, context)?;
-    let scope = daemon.scope(arguments.project)?;
-    let item = item_argument(arguments.item.expect("clap requires one without --landed"));
+    let scope = daemon.scope(arguments.project.take())?;
+    let item = item_argument(
+        arguments
+            .item
+            .take()
+            .expect("clap requires one without --landed"),
+    );
     let request = Request::RemovalPlan {
         scope: scope.clone(),
         item: item.clone(),
@@ -734,52 +1198,19 @@ fn remove(
     let Response::RemovalPlan(plan) = daemon.send(request, timeout)? else {
         return Err(AppError::new("work", "Unexpected Work board response"));
     };
+    let program = super::format::program();
+    let blockers = if arguments.dry_run || !arguments.yes {
+        plan_blockers(&mut daemon, context, &plan, &program)
+    } else {
+        Vec::new()
+    };
     // The removal, which reads the worktree again, asks on a connection of its own.
     drop(daemon);
-    let described = plan_human(&plan);
-    if arguments.dry_run {
-        return Ok(CommandOutput {
-            command: "work.rm",
-            data: json!({ "plan": plan, "removed": null }),
-            human: described,
-        });
-    }
-    let keep = if arguments.snapshot {
-        Keep::Snapshot
-    } else if arguments.discard {
-        Keep::Discard
-    } else {
-        Keep::Nothing
-    };
-    plan.permits(keep, arguments.delete_branch)
-        .map_err(|reason| {
-            AppError::new("work_removal_refused", format!("{described}\n\n{reason}"))
-        })?;
-    let token = match (arguments.token, plan.inspection.token.clone()) {
-        (Some(expected), Some(current)) if expected != current => {
-            return Err(AppError::new(
-                "work_removal_changed",
-                format!(
-                    "{described}\n\nThe worktree changed since the plan with that token; review this plan and retry"
-                ),
-            ));
-        }
-        (_, Some(current)) => current,
-        (_, None) => return Err(AppError::new("work_removal_refused", described)),
-    };
-    // This command's own working directory would refuse the removal.
-    if local_directory().is_some_and(|directory| directory.starts_with(&plan.inspection.path)) {
-        return Err(AppError::new(
-            "work_removal_refused",
-            format!("{described}\n\nThis shell is inside the worktree; leave it and retry"),
-        ));
-    }
-    if !arguments.yes {
-        return Err(AppError::new(
-            "work_removal_unconfirmed",
-            format!("{described}\n\nPass --yes to remove it, or --dry-run to only see this plan"),
-        ));
-    }
+    let (keep, token) =
+        match decide_removal(&plan, &blockers, &arguments, local_directory().as_deref())? {
+            PlanDecision::DryRun(output) => return Ok(output),
+            PlanDecision::Proceed { keep, token } => (keep, token),
+        };
     let request = Request::Remove(Box::new(Removal {
         scope,
         item,

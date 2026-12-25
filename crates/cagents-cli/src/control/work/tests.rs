@@ -1745,3 +1745,342 @@ fn work_setup_init_grammar_and_end_to_end_dry_run_write_and_force() {
     assert_eq!(shown.data["requires_trust"], json!(true));
     assert_eq!(shown.data["trusted"], json!(false));
 }
+
+#[test]
+fn work_rm_plan_blockers_collects_and_deduplicates_chats_terminals_and_agents() {
+    use cagents::{
+        agent::{ActivityState, Provider},
+        agent_execution::{
+            Agent, Lineage, Origin, Placement, Spec, Surface as AgentSurface, Target,
+            directory::{
+                Delegation, Directory, Entry, Owner, Relation, Scope as DirScope, Surface,
+            },
+        },
+        model::{AgentId, TerminalExit},
+    };
+
+    let worktree = PathBuf::from("/repo/.worktrees/feat-metrics-export");
+    let sibling = PathBuf::from("/repo/.worktrees/feat-metrics-export-2");
+    let primary = PathBuf::from("/repo");
+
+    let chat_id: TerminalId = "7584e428-1111-4000-8000-000000000001".parse().unwrap();
+    let metrics_agent_id: AgentId = "99998888-1111-4000-8000-000000000001".parse().unwrap();
+    let other_chat_id: TerminalId = "22223333-1111-4000-8000-000000000002".parse().unwrap();
+    let shell_id: TerminalId = "a1b2c3d4-1111-4000-8000-000000000003".parse().unwrap();
+    let visitor_id: TerminalId = "b2c3d4e5-1111-4000-8000-000000000004".parse().unwrap();
+    let exited_id: TerminalId = "eeeeffff-1111-4000-8000-000000000005".parse().unwrap();
+    let durable_agent_id: AgentId = "c3d4e5f6-1111-4000-8000-000000000006".parse().unwrap();
+    let auto_agent_id: AgentId = "d4e5f6a7-1111-4000-8000-000000000007".parse().unwrap();
+    let closed_agent_id: AgentId = "f6a7b8c9-1111-4000-8000-000000000008".parse().unwrap();
+
+    let directory = Directory {
+        caller: None,
+        scope: DirScope::All,
+        sessions: vec![
+            Entry {
+                id: chat_id,
+                surface: Surface::Chat,
+                provider: Some(Provider::Claude),
+                title: Some("Metrics export".into()),
+                channel: None,
+                view_scope: None,
+                channel_repository: None,
+                lineage_channel: None,
+                state: ActivityState::Working,
+                directory: Some(worktree.clone()),
+                worktree: Some(worktree.clone()),
+                project: Some(primary.clone()),
+                project_name: Some("repo".into()),
+                delegation: Some(Delegation {
+                    agent: metrics_agent_id,
+                    owner: Owner::User,
+                    run: None,
+                    run_state: None,
+                }),
+                relation: Relation::Peer,
+                lineage: Lineage(chat_id),
+            },
+            Entry {
+                id: other_chat_id,
+                surface: Surface::Chat,
+                provider: Some(Provider::Claude),
+                title: Some("Sibling work".into()),
+                channel: None,
+                view_scope: None,
+                channel_repository: None,
+                lineage_channel: None,
+                state: ActivityState::Idle,
+                directory: Some(sibling.clone()),
+                worktree: Some(sibling),
+                project: Some(primary.clone()),
+                project_name: Some("repo".into()),
+                delegation: None,
+                relation: Relation::Peer,
+                lineage: Lineage(other_chat_id),
+            },
+        ],
+    };
+
+    let shell = TerminalDescriptor::relaunchable(
+        shell_id,
+        LaunchRecipe::shell(worktree.join("sub")).unwrap(),
+        None,
+    );
+    let visitor = TerminalDescriptor::relaunchable(
+        visitor_id,
+        LaunchRecipe::shell(primary.clone()).unwrap(),
+        None,
+    );
+    let mut exited = TerminalDescriptor::relaunchable(
+        exited_id,
+        LaunchRecipe::shell(worktree.clone()).unwrap(),
+        None,
+    );
+    exited.session.continuity = TerminalContinuity::Exited {
+        last_exit: TerminalExit {
+            code: Some(0),
+            signal: None,
+            occurred_at_unix_ms: 1,
+        },
+    };
+
+    let make_agent = |id: AgentId, name: Option<&str>, origin: Origin, closed: bool| Agent {
+        name: name.map(str::to_owned),
+        id,
+        origin,
+        spec: Spec {
+            provider: Provider::Claude,
+            account: None,
+            target: Target {
+                repository: primary.clone(),
+                directory: worktree.clone(),
+                placement: None,
+            },
+            surface: AgentSurface::Chat,
+            model: None,
+            permission_mode: None,
+            reasoning_effort: None,
+        },
+        placement: Placement::Channel(ChannelId::new()),
+        session: None,
+        console: None,
+        created_ms: 0,
+        closed,
+    };
+    let agents = vec![
+        make_agent(metrics_agent_id, Some("metrics"), Origin::User, false),
+        make_agent(durable_agent_id, Some("export"), Origin::User, false),
+        make_agent(
+            auto_agent_id,
+            Some("nightly"),
+            Origin::Automation {
+                id: uuid::Uuid::new_v4(),
+            },
+            false,
+        ),
+        make_agent(closed_agent_id, Some("done"), Origin::User, true),
+    ];
+
+    let board_sessions = vec![
+        Session {
+            id: chat_id,
+            provider: Some(Provider::Claude),
+            title: Some("Metrics export".into()),
+            state: ActivityState::Working,
+            background: None,
+            standing: None,
+        },
+        Session {
+            id: visitor_id,
+            provider: None,
+            title: None,
+            state: ActivityState::Unknown,
+            background: None,
+            standing: None,
+        },
+    ];
+
+    let blockers = collect_plan_blockers(
+        &worktree,
+        Some(&directory),
+        &[shell, visitor, exited],
+        &agents,
+        &board_sessions,
+        "cagents",
+    );
+    assert_eq!(
+        blockers,
+        vec![
+            PlanBlocker {
+                kind: "chat",
+                id: "7584e428".into(),
+                name: Some("metrics".into()),
+                close_command: Some("cagents agent close 7584e428".into()),
+                automation: false,
+            },
+            PlanBlocker {
+                kind: "terminal",
+                id: "a1b2c3d4".into(),
+                name: None,
+                close_command: Some("cagents terminal close a1b2c3d4".into()),
+                automation: false,
+            },
+            PlanBlocker {
+                kind: "terminal",
+                id: "b2c3d4e5".into(),
+                name: None,
+                close_command: Some("cagents terminal close b2c3d4e5".into()),
+                automation: false,
+            },
+            PlanBlocker {
+                kind: "agent",
+                id: "c3d4e5f6".into(),
+                name: Some("export".into()),
+                close_command: Some("cagents agent close c3d4e5f6".into()),
+                automation: false,
+            },
+            PlanBlocker {
+                kind: "automation",
+                id: "d4e5f6a7".into(),
+                name: Some("nightly".into()),
+                close_command: None,
+                automation: true,
+            },
+        ]
+    );
+}
+
+#[test]
+fn work_rm_preview_and_dry_run_warn_on_blockers_instead_of_suggesting_yes() {
+    let plan = RemovalPlan {
+        project: "/repo/.git".into(),
+        project_name: "repo".into(),
+        item: "feat/metrics-export".into(),
+        inspection: cagents::worktree_content::Inspection {
+            path: "/repo/.worktrees/feat-metrics-export".into(),
+            branch: Some("feat/metrics-export".into()),
+            head: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            verdict: Verdict::CommitsKept,
+            landed_in: None,
+            staged: 0,
+            modified: 0,
+            untracked: 0,
+            untracked_bytes: 0,
+            filtered: Vec::new(),
+            nested: Vec::new(),
+            ignored: Vec::new(),
+            ignored_total: 0,
+            token: Some("tok-1".into()),
+        },
+        merged_pull_request: None,
+    };
+    let blocker = PlanBlocker {
+        kind: "chat",
+        id: "7584e428".into(),
+        name: Some("metrics".into()),
+        close_command: Some("cagents agent close 7584e428".into()),
+        automation: false,
+    };
+    let base_args = |dry_run: bool, yes: bool| RemoveArgs {
+        item: Some("feat/metrics-export".into()),
+        landed: false,
+        project: None,
+        snapshot: false,
+        discard: false,
+        delete_branch: false,
+        dry_run,
+        fetch: false,
+        token: None,
+        yes,
+    };
+
+    // Without --yes: refuses and names the blocking chat instead of telling
+    // the user to pass --yes.
+    let preview = match decide_removal(
+        &plan,
+        std::slice::from_ref(&blocker),
+        &base_args(false, false),
+        None,
+    ) {
+        Err(error) => error,
+        Ok(_) => panic!("blocked preview must be refused"),
+    };
+    assert_eq!(preview.kind, "work_removal_refused");
+    assert!(
+        preview.message.contains("chat 7584e428 (metrics)"),
+        "{}",
+        preview.message
+    );
+    assert!(
+        preview.message.contains("`cagents agent close 7584e428`"),
+        "{}",
+        preview.message
+    );
+    assert!(
+        !preview.message.contains("Pass --yes"),
+        "{}",
+        preview.message
+    );
+
+    // With --dry-run: succeeds and includes the blocking chat in both human
+    // text and structured JSON.
+    let PlanDecision::DryRun(dry_run) = decide_removal(
+        &plan,
+        std::slice::from_ref(&blocker),
+        &base_args(true, false),
+        None,
+    )
+    .unwrap() else {
+        panic!("expected DryRun outcome");
+    };
+    assert!(
+        dry_run.human.contains("chat 7584e428 (metrics)"),
+        "{}",
+        dry_run.human
+    );
+    assert!(
+        dry_run.human.contains("`cagents agent close 7584e428`"),
+        "{}",
+        dry_run.human
+    );
+    assert_eq!(dry_run.data["blockers"][0]["id"], "7584e428");
+    assert_eq!(dry_run.data["blockers"][0]["name"], "metrics");
+
+    // With --dry-run from inside the worktree: warns about the current shell.
+    let PlanDecision::DryRun(inside) = decide_removal(
+        &plan,
+        &[],
+        &base_args(true, false),
+        Some(Path::new("/repo/.worktrees/feat-metrics-export/src")),
+    )
+    .unwrap() else {
+        panic!("expected DryRun outcome");
+    };
+    assert!(
+        inside
+            .human
+            .contains("This shell is inside the worktree; leave it before removing."),
+        "{}",
+        inside.human
+    );
+
+    // Without blockers: unconfirmed still prompts for --yes, and --yes proceeds.
+    let unconfirmed = match decide_removal(&plan, &[], &base_args(false, false), None) {
+        Err(error) => error,
+        Ok(_) => panic!("unconfirmed removal must require --yes"),
+    };
+    assert_eq!(unconfirmed.kind, "work_removal_unconfirmed");
+    assert!(
+        unconfirmed
+            .message
+            .contains("Pass --yes to remove it, or --dry-run to only see this plan"),
+        "{}",
+        unconfirmed.message
+    );
+    let PlanDecision::Proceed { keep, token } =
+        decide_removal(&plan, &[], &base_args(false, true), None).unwrap()
+    else {
+        panic!("confirmed unblocked removal must proceed");
+    };
+    assert_eq!((keep, token), (Keep::Nothing, "tok-1".to_owned()));
+}

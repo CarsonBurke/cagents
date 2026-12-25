@@ -439,3 +439,150 @@ fn a_refused_shutdown_stops_removals_nobody_asked_for() {
     drop(reservation);
     shutdown().unwrap();
 }
+
+#[test]
+fn worktree_refusal_names_blocking_chat_agent_and_close_command() {
+    let (root, worktree) = tree();
+    let host = host();
+    let mut registry =
+        super::super::model::Registry::at(&root.path().join("registry.sqlite3")).unwrap();
+    registry
+        .apply(&ModelEdit::OpenProject {
+            repository: root.path().into(),
+            name: "Removal fixture".into(),
+            kind: ProjectKind::Folder,
+        })
+        .unwrap();
+    let accepted = registry
+        .submit_agent(
+            &Origin::User,
+            &Submit {
+                name: Some("metrics".into()),
+                destination: Destination::New(Spec {
+                    provider: Provider::Claude,
+                    account: None,
+                    target: Target {
+                        repository: root.path().into(),
+                        directory: worktree.clone(),
+                        placement: None,
+                    },
+                    surface: Surface::Chat,
+                    model: None,
+                    permission_mode: None,
+                    reasoning_effort: None,
+                }),
+                prompt: "Export metrics".into(),
+                idempotency_key: "metrics-chat".into(),
+            },
+            1,
+        )
+        .unwrap();
+    let chat_id = TerminalId::new();
+    let session = crate::chat::fresh_session(
+        Provider::Claude,
+        chat_id,
+        worktree.clone(),
+        &crate::account::Account::system(Provider::Claude),
+    )
+    .unwrap();
+    registry
+        .bind_agent(
+            accepted.agent.id,
+            None,
+            HostedSession::Chat(session.clone()),
+        )
+        .unwrap();
+    let registry = Arc::new(Mutex::new(registry));
+    host.services()
+        .set_execution_registry(Some(Arc::clone(&registry)));
+
+    let handle = crate::chat::runtime::Handle::fixture_waiting_remote();
+    let stream = super::super::chat::presentation::ChatStream::shared(
+        handle,
+        uuid::Uuid::new_v4(),
+        &session,
+        Default::default(),
+        Default::default(),
+    );
+    host.lock().unwrap().chats.insert(
+        chat_id,
+        super::super::chat::Record {
+            console_recipe: None,
+            paired_terminal: None,
+            source_process: None,
+            completion_observed: false,
+            stream,
+        },
+    );
+
+    let reservation = Reservation::install(&host, &worktree).unwrap();
+    let error = reservation.ensure_unoccupied(&host).unwrap_err();
+    let prefix = short_prefix(chat_id);
+    assert_eq!(
+        error,
+        format!(
+            "A chat is running in this worktree ({prefix}, metrics). \
+             Close it with `cagents agent close {prefix}`, then try again."
+        ),
+        "live chat and its durable agent record must be deduplicated into one named refusal"
+    );
+}
+
+#[test]
+fn occupant_refusal_formatting_covers_terminals_multiple_blockers_and_automations() {
+    assert_eq!(format_occupants(&[]), None);
+
+    let terminal = Occupant {
+        owner: "A terminal",
+        short_id: Some("a1b2c3d4".into()),
+        label: None,
+        next_step: OccupantNextStep::CloseTerminal("a1b2c3d4".into()),
+    };
+    assert_eq!(
+        format_occupants(std::slice::from_ref(&terminal)).as_deref(),
+        Some(
+            "A terminal is running in this worktree (a1b2c3d4). \
+             Close it with `cagents terminal close a1b2c3d4`, then try again."
+        )
+    );
+
+    let chat = Occupant {
+        owner: "A chat",
+        short_id: Some("7584e428".into()),
+        label: Some("metrics".into()),
+        next_step: OccupantNextStep::CloseAgent("7584e428".into()),
+    };
+    let third = Occupant {
+        owner: "A chat",
+        short_id: Some("deadbeef".into()),
+        label: None,
+        next_step: OccupantNextStep::CloseAgent("deadbeef".into()),
+    };
+    let fourth = Occupant {
+        owner: "Agent work",
+        short_id: Some("11223344".into()),
+        label: Some("cleanup".into()),
+        next_step: OccupantNextStep::CloseAgent("11223344".into()),
+    };
+    assert_eq!(
+        format_occupants(&[chat, terminal, third, fourth]).as_deref(),
+        Some(
+            "A chat is running in this worktree (7584e428, metrics; a1b2c3d4; deadbeef; and 1 more). \
+             Close it with `cagents agent close 7584e428`, then try again."
+        )
+    );
+
+    let automation = Occupant {
+        owner: "An automation",
+        short_id: None,
+        label: None,
+        next_step: OccupantNextStep::CancelAutomation,
+    };
+    assert_eq!(
+        format_occupants(&[automation]).as_deref(),
+        Some(
+            "An automation is running in this worktree. \
+             Cancel its automation's run, then try again."
+        )
+    );
+}
