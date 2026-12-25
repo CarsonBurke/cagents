@@ -2387,3 +2387,84 @@ fn only_row(runtime: &Runtime, item: &chat::Item, reading: Vec<Coordination>) ->
         .and_then(|(_, row)| row)
         .expect("a launch is a row")
 }
+
+/// An unnamed CLI spawn whose prompt came from a file has no inline text on
+/// its tool call, so the row borrows the daemon's task label from the live
+/// child listing instead of falling back to `"an agent"`.
+#[test]
+fn unnamed_file_prompt_cli_spawn_uses_live_child_task_label() {
+    use crate::agent_execution::{
+        Placement, State, Surface,
+        children::{Child, ChildRun},
+    };
+    use crate::chat::coordination::{Agent, Kind, Outcome, Run, Spawn, Text};
+    use crate::model::{AgentId, ChannelId, RunId};
+
+    let (mut runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
+    let agent_id = AgentId::new();
+    let short_id = agent_id.to_string()[..8].to_owned();
+    let item = tool(
+        "Bash",
+        r#"{"command":"cagents agent spawn --provider claude --prompt-file brief.md"}"#,
+        "",
+        ToolStatus::Succeeded,
+    );
+    let reading = Coordination {
+        kind: Kind::Spawn(Spawn {
+            agents: vec![Agent {
+                name: String::new(),
+                kind: String::new(),
+                prompt: Text::File("brief.md".into()),
+                ..Agent::default()
+            }],
+            ..Spawn::default()
+        }),
+        outcome: Outcome {
+            run: Some(Run {
+                agent: short_id,
+                ..Run::default()
+            }),
+            ..Outcome::default()
+        },
+        cli: true,
+        ..Coordination::default()
+    };
+
+    // Before the daemon listing arrives, there is no inline prompt text.
+    let before = only_row(&runtime, &item, vec![reading.clone()]);
+    assert_eq!(before.label, "an agent");
+
+    // Once the live child listing arrives, the spawn row adopts its task label.
+    runtime.set_activity(Arc::new(crate::app::chat_activity::Listing {
+        children: vec![Child {
+            agent: agent_id,
+            name: None,
+            task: Some("Audit settings validation".into()),
+            provider: Provider::Claude,
+            model: None,
+            reasoning_effort: None,
+            surface: Surface::Chat,
+            placement: Placement::Channel(ChannelId::new()),
+            session: None,
+            created_ms: 1,
+            closed: false,
+            run: ChildRun {
+                id: RunId::new(),
+                state: State::Running,
+                accepted_ms: 1,
+                started_ms: Some(1),
+                finished_ms: None,
+                report: String::new(),
+                report_truncated: false,
+                diagnostic: None,
+                input_tokens: 0,
+                output_tokens: 0,
+            },
+        }],
+        children_truncated: false,
+        automations: Vec::new(),
+        automations_truncated: false,
+    }));
+    let after = only_row(&runtime, &item, vec![reading]);
+    assert_eq!(after.label, "Audit settings validation");
+}
