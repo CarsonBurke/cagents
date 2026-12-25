@@ -662,7 +662,8 @@ def carried_on(arguments: argparse.Namespace, before: Published, document: dict)
         raise Refused(f"the published status {label(published)} does not take back {', '.join(unknown)}")
     # A status key signed it, so whoever stole that key may have written it.
     named = {*keep, *arguments.restore, *(entry["version"] for entry in arguments.withdraw)}
-    if left := [version for version in entries if version not in named]:
+    # No build has a version that isn't one, and no command line can name every string.
+    if left := [version for version in entries if version not in named and release.version_key(version) is not None]:
         print(f"The published status {label(published)}, signed by {signer(before.status)}:\n\n"
               f"{glimpse(before.raw) if before.strange else before.status.text}")
         raise Refused("say of each version that the published status takes back whether that still counts, with --keep or "
@@ -961,7 +962,7 @@ def require_kept(document: dict, before: Published | None, ended: list[str]) -> 
     less = {}
     for entry in before.status.document["withdrawn"]:
         version, new = entry["version"], kept.get(entry["version"])
-        if version in ended:
+        if version in ended or release.version_key(version) is None:
             continue
         name = ascii(version) if before.strange else version
         old = entry["targets"] if isinstance(entry.get("targets"), list) else PLATFORMS

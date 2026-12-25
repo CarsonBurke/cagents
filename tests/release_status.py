@@ -646,6 +646,20 @@ class ReleaseStatus(unittest.TestCase):
         self.works("publish", self.signed(self.make("--new-turn", "--withdraw", "0.2.20", "--reason", "It hangs.")), "--yes")
         self.assertEqual(self.document()["number"], 1)
 
+    def test_names_that_no_version_has_keep_nobody_from_a_new_turn(self):
+        thief = json.loads(self.text(OLD, 5, "0.2.20"))
+        for name in ("0.2.20\0", "--yes", "", "v0.2.20"):
+            thief["withdrawn"].append({"version": name, "reason": "It hangs."})
+        self.put(self.by_hand(json.dumps(thief), "status", key=self.delegated(OLD)))
+        refused = self.root / "refused.json"
+        done = self.refuses("--restore: '0.2.20'", "make", "--new-turn", "--output", refused)
+        self.assertNotIn("0.2.20\\x00", done.stderr)
+        first = self.signed(self.make("--new-turn", "--restore", "0.2.20"))
+        done = self.refuses("takes back '0.2.20' on", "publish", first, "--yes")
+        self.assertIn("or publish it with --restore '0.2.20'\n", done.stderr)
+        self.works("publish", first, "--restore", "0.2.20", "--yes")
+        self.assertEqual(self.document()["withdrawn"], [])
+
     def test_the_first_of_a_turn_ends_nothing_that_was_taken_back_since_it_was_made(self):
         go_back = {"version": "0.2.20", "reason": "It hangs.", "go_back": True}
         self.put(self.by_hand(self.text(OLD, 5, go_back)))
