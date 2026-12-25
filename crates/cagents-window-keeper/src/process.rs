@@ -13,8 +13,10 @@ use std::{
     ptr,
 };
 
+use cagents_os::window_words::{TRIED, VARIABLE};
+
 use crate::{
-    KEEPER, NO_KEEPER, TRIED,
+    NO_KEEPER,
     course::{Ended, Start},
     wire,
     words::Words,
@@ -38,7 +40,7 @@ impl Program {
         let (words, its_words) = UnixStream::pair()?;
         let mut command = command(start);
         command.env(
-            KEEPER,
+            VARIABLE,
             format!("{},{}", its_display.as_raw_fd(), its_words.as_raw_fd()),
         );
         let passed = [its_display.as_raw_fd(), its_words.as_raw_fd()];
@@ -202,7 +204,10 @@ pub(crate) fn wait(on: &[(RawFd, bool, bool)], timeout: Option<std::time::Durati
 /// Becomes the program, without a keeper. Returns only if that fails.
 pub(crate) fn become_program(start: &Start) -> io::Error {
     let _ = hear_signals(false);
-    command(start).env_remove(KEEPER).env(NO_KEEPER, "1").exec()
+    command(start)
+        .env_remove(VARIABLE)
+        .env(NO_KEEPER, "1")
+        .exec()
 }
 
 fn command(start: &Start) -> Command {

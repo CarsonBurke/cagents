@@ -29,6 +29,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use cagents_os::window_words::TRIED;
 use serde_json::{Value, json};
 
 mod clipboard;
@@ -48,13 +49,8 @@ use course::{Course, Do, Id, Sight, Start};
 use process::{Program, Signals};
 use proxy::{Proxy, log};
 
-/// Names the two descriptors a program behind a keeper gets: the display's and the words'.
-pub const KEEPER: &str = "CAGENTS_WINDOW_KEEPER";
 /// Set for a program that is to connect to the display by itself.
 pub const NO_KEEPER: &str = "CAGENTS_NO_KEEPER";
-/// Tells a program that comes back which service its successor followed, as it called it, so
-/// that it doesn't ask for that successor once more.
-pub const TRIED: &str = "CAGENTS_WINDOW_TRIED";
 
 /// A program that was told to end has this long.
 const TO_END: Duration = Duration::from_secs(2);
