@@ -1609,7 +1609,7 @@ fn start_with_interrupt(
                 .hosts_chat(source.id);
             // Before it opens, so that it has the mode from the start. Given
             // later, that would pass for the person's choice.
-            let owes = cut_off || (unseen && !resumes);
+            let owes = cut_off || unseen;
             if owes {
                 // What its last process changed to since counts.
                 continuation::last_look(host, source.id);

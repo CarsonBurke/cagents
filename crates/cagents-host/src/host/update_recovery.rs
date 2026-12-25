@@ -463,13 +463,18 @@ pub(super) fn settle_reopened_model(
     settle_in_registry(registry, &boot, &retained)
 }
 
-/// Has the agents whose turns ended with the service an update killed go on
-/// with them, in the permission mode each had there. That service can't have
-/// noted either. `ended` is where the update did. Chats that nothing else has
-/// the windows offer to resume are shown as cut off.
+/// Has every chat of the service an update killed keep the permission mode it
+/// had there, and the agents whose turns ended with it go on with them. `note`
+/// is where the update wrote both down. Nothing has opened a chat again yet, or
+/// sent it anything. Chats that nothing else has the windows offer to resume are
+/// shown as cut off.
 #[cfg(target_os = "linux")]
-pub(super) fn continue_ended(host: &SharedHost, ended: &std::path::Path) -> Result<(), String> {
-    let hosted = crate::update::Hosted::read(ended).map_err(|error| error.to_string())?;
+pub(super) fn continue_ended(host: &SharedHost, note: &std::path::Path) -> Result<(), String> {
+    let hosted = crate::update::Hosted::read(note)
+        .map_err(|error| format!("cannot read what the update noted of its chats: {error}"))?;
+    if let Err(error) = agent_execution::continuation::owe_modes_had(host, &hosted.modes) {
+        tracing::warn!(%error, "cannot save the permission modes chats had before the update");
+    }
     if hosted.ended.is_empty() {
         return Ok(());
     }

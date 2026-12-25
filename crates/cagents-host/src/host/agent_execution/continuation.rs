@@ -50,7 +50,7 @@ use crate::{
     chat::{
         self, Command,
         draft_permission::{PermissionPreview, recipe_permission_mode},
-        permission_mode::{self, skips_approvals, spec_mode},
+        permission_mode::{self, same_mode, skips_approvals},
         runtime,
     },
     host::{
@@ -4561,12 +4561,6 @@ impl Place {
     }
 }
 
-/// Whether both names mean the same permission mode of `provider`.
-fn same_mode(provider: Provider, one: &str, other: &str) -> bool {
-    let means = |mode| permission_mode::meaning(provider, spec_mode(provider, mode));
-    means(one) == means(other)
-}
-
 /// Whether `mode` is known to allow less than what `launched` says a process
 /// starts in. Where that names no mode, the provider's own settings decide,
 /// which can allow anything, so a mode counts that does nothing unasked.
@@ -6073,6 +6067,42 @@ pub(in crate::host) fn owe_ended_modes(
     if noted && let Err(error) = owed_modes::save(host) {
         tracing::warn!(%error, "cannot save the permission modes of chats whose provider ended");
     }
+}
+
+/// Owes each conversation of a service that an update killed the permission
+/// mode it `had` there. Nothing opened any of them yet.
+#[cfg(target_os = "linux")]
+pub(in crate::host) fn owe_modes_had(
+    host: &SharedHost,
+    had: &[crate::update::EndedMode],
+) -> Result<(), String> {
+    let modes = host.services().owed_modes();
+    let until = now();
+    let mut known = Vec::new();
+    for ended in had.iter().filter(|ended| changes_modes(ended.provider)) {
+        let unnamed = ended.chat.to_string();
+        let conversation = ended.conversation.as_ref().unwrap_or(&unnamed);
+        let Some(held) = modes.hold(conversation, CONFIRM) else {
+            tracing::warn!(chat = %ended.chat, "a chat may not have the permission mode it had before the update");
+            continue;
+        };
+        // One that is kept already was noted later.
+        let is_kept = |name: &str| modes.kept(name).is_some();
+        if !ended.as_launched && !is_kept(conversation) && !is_kept(&unnamed) {
+            held.owe(Some(&ended.mode));
+        }
+        // What its provider's record names is older.
+        modes.knows(conversation, until);
+        known.push(ended.chat);
+    }
+    if known.is_empty() {
+        return Ok(());
+    }
+    owed_modes::save(host)?;
+    for chat in known {
+        settle_earlier_mode(host, chat);
+    }
+    Ok(())
 }
 
 /// The computer ends this daemon and the agents with it, as when it shuts
