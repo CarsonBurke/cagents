@@ -278,15 +278,17 @@ impl State {
             self.dirty_recomputes += 1;
         }
         self.content_dirty = !content_matches_str(&self.content, &self.original);
+        if !self.content_dirty {
+            self.edited_older = None;
+        }
         self.content_revision += 1;
     }
 
     /// Puts what a window that is gone left unsaved over the file just
     /// loaded.
     pub(super) fn recover_unsaved(&mut self, left: unsaved::Recovered) {
-        if left.base != blake3::hash(self.original.as_bytes()) {
-            self.notice = Some(CHANGED_SINCE_EDITED.into());
-        }
+        self.edited_older =
+            (left.base != blake3::hash(self.original.as_bytes())).then_some(left.base);
         self.content = text_editor::Content::with_text(&left.text);
         self.sync_content_dirty();
         self.unsaved_copy = UnsavedCopy::recovered(left);
@@ -318,32 +320,39 @@ impl State {
         self.unsaved_copy
             .keep(
                 device_place(self.directory.join(file)),
-                blake3::hash(self.original.as_bytes()),
+                self.edited_older
+                    .unwrap_or_else(|| blake3::hash(self.original.as_bytes())),
                 self.content_revision,
                 || self.content.text(),
             )
-            .map_or_else(Task::none, |writes| Task::future(writes).discard())
+            .map_or_else(Task::none, |writes| iced::Task::future(writes).discard())
     }
 
     pub(super) fn load_file_content(&mut self, text: String) {
         self.content = text_editor::Content::with_text(&text);
         self.original = text;
         self.content_dirty = false;
+        self.edited_older = None;
     }
 
     pub(super) fn clear_file_content(&mut self) {
         self.original.clear();
         self.content = text_editor::Content::new();
         self.content_dirty = false;
+        self.edited_older = None;
     }
 
     pub(super) fn discard_content_changes(&mut self) {
         self.content = text_editor::Content::with_text(&self.original);
         self.content_dirty = false;
+        self.edited_older = None;
     }
 
+    /// The device holds `original` now, saved from here: what is in the
+    /// editor is an edit of that.
     pub(super) fn set_original(&mut self, original: String) {
         self.original = original;
+        self.edited_older = None;
         self.sync_content_dirty();
     }
 

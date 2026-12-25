@@ -7846,14 +7846,79 @@ fn read_in_files(app: &mut Cagents, directory: &std::path::Path, file: &str, tex
     app.device_ui.open = true;
     app.device_ui.directory = directory.to_owned();
     drop(app.update_device(Action::Read(file.into())));
-    drop(app.update_device(Action::EditorLoaded {
-        generation: app.device_ui.generation,
-        result: Ok(editor::Reply::Read(editor::Loaded {
+    let loaded = editor_loaded(
+        app.device_ui.generation,
+        &device_place(directory.join(file)),
+        Ok(editor::Loaded {
             text: text.into(),
             revision: Some(editor_revision(1)),
-        })),
-        unsaved: unsaved::find_other_than(text, &device_place(directory.join(file))),
-    }));
+        }),
+    );
+    drop(app.update_device(loaded));
+}
+
+fn type_in_files(app: &mut Cagents, typed: char) {
+    drop(app.update_device(Action::Edit(text_editor::Action::Edit(
+        text_editor::Edit::Insert(typed),
+    ))));
+}
+
+/// Waits until the open file's unsaved text is on disk.
+fn keep_files_edits(app: &mut Cagents) {
+    assert!(app.device_ui.copy_due);
+    let kept = app.update_device(Action::KeepUnsaved);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(async {
+            use iced::futures::StreamExt as _;
+            let mut writes = iced::runtime::task::into_stream(kept).expect("a copy is written");
+            while writes.next().await.is_some() {}
+        });
+}
+
+/// Runs `edits` in a window of a device's that is then killed, and goes on in
+/// the next window of that device with the same copies. `None` where the test
+/// `name` ran in another process.
+fn after_a_killed_window(name: &str, edits: impl FnOnce()) -> Option<tempfile::TempDir> {
+    const COPIES: &str = "CAGENTS_TEST_UNSAVED_FILES_EDITS";
+    let choose_device = || {
+        crate::device::save(crate::device::Device {
+            name: "files-test".into(),
+            host: "build-host".into(),
+            executable: "cagents".into(),
+        })
+        .unwrap();
+        crate::device::select(Some("files-test")).unwrap();
+    };
+    if let Some(copies) = std::env::var_os(COPIES) {
+        choose_device();
+        unsaved::keep_in(copies.into());
+        edits();
+        // SAFETY: a signal to this process, which nothing runs after.
+        unsafe { libc::raise(libc::SIGKILL) };
+        unreachable!("the window was killed");
+    }
+    if crate::repository_widget::test_support::isolated_test(name) {
+        return None;
+    }
+    let copies = tempfile::tempdir().unwrap();
+    let killed = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([name, "--exact", "--nocapture"])
+        .env(COPIES, copies.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&killed.status),
+        Some(libc::SIGKILL),
+        "{}",
+        String::from_utf8_lossy(&killed.stderr)
+    );
+    choose_device();
+    unsaved::keep_in(copies.path().to_owned());
+    Some(copies)
 }
 
 /// Unsaved edits in Files are there when the file is opened again after the
@@ -7861,39 +7926,36 @@ fn read_in_files(app: &mut Cagents, directory: &std::path::Path, file: &str, tex
 /// closed it over them.
 #[test]
 fn unsaved_edits_in_files_survive_a_kill() {
-    const NAME: &str = "app::device_ui::tests::unsaved_edits_in_files_survive_a_kill";
-    const TYPES_IN: &str = "CAGENTS_TEST_UNSAVED_FILES_EDITS";
-    if let Some(copies) = std::env::var_os(TYPES_IN) {
-        unsaved::keep_in(copies.into());
-        type_in_files_behind_a_worktree_form();
-        // SAFETY: a signal to this process, which nothing runs after.
-        unsafe { libc::raise(libc::SIGKILL) };
-        unreachable!("the window was killed");
-    }
-    if crate::repository_widget::test_support::isolated_test(NAME) {
+    let Some(_copies) = after_a_killed_window(
+        "app::device_ui::tests::unsaved_edits_in_files_survive_a_kill",
+        type_in_files_behind_a_worktree_form,
+    ) else {
         return;
-    }
-    let copies = tempfile::tempdir().unwrap();
-    let typed = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([NAME, "--exact", "--nocapture"])
-        .env(TYPES_IN, copies.path())
-        .output()
-        .unwrap();
-    assert_eq!(
-        std::os::unix::process::ExitStatusExt::signal(&typed.status),
-        Some(libc::SIGKILL),
-        "{}",
-        String::from_utf8_lossy(&typed.stderr)
-    );
-    unsaved::keep_in(copies.path().to_owned());
-
+    };
     let mut app = super::super::tests::context_inspector_test_app(true);
     let project = ListedProject::install(&mut app);
-    let left = || unsaved::find_other_than("", &device_place(project.main.join("notes.txt")));
+    let path = project.main.join("notes.txt");
+    let left = || unsaved::find_other_than("", &device_place(path.clone()));
+    assert_eq!(
+        unsaved::find_other_than("", &unsaved::Place::new(None, path.clone())),
+        None,
+        "this computer's file of that path isn't the one edited"
+    );
     read_in_files(&mut app, &project.main, "notes.txt", "alpha");
     assert_eq!(app.device_ui.content.text(), "!alpha");
     assert!(app.device_ui.dirty());
-    assert_eq!(app.device_ui.notice, None);
+    assert_eq!(app.device_ui.edited_older, None);
+    // A save that fails leaves them to the next window.
+    drop(app.update_device(Action::Save));
+    drop(app.update_device(Action::SaveFailed {
+        generation: app.device_ui.generation,
+        failure: FileSaveFailure {
+            message: "The device is out of space.".into(),
+            outcome_unknown: false,
+        },
+    }));
+    assert!(app.device_ui.dirty());
+    assert!(left().is_some());
     // Saved, they are nobody's edits any more.
     drop(app.update_device(Action::Save));
     assert!(left().is_some());
@@ -7908,9 +7970,7 @@ fn type_in_files_behind_a_worktree_form() {
     let mut app = super::super::tests::context_inspector_test_app(true);
     let project = ListedProject::install(&mut app);
     read_in_files(&mut app, &project.main, "notes.txt", "alpha");
-    drop(app.update_device(Action::Edit(text_editor::Action::Edit(
-        text_editor::Edit::Insert('!'),
-    ))));
+    type_in_files(&mut app, '!');
     drop(app.open_device_branch_worktree(WorktreeSource {
         project_id: project.id,
         repository: project.key.clone(),
@@ -7928,44 +7988,56 @@ fn type_in_files_behind_a_worktree_form() {
         }),
     }));
     assert!(!app.device_ui.open && app.device_ui.dirty());
-    assert!(app.device_ui.copy_due);
-    let kept = app.update_device(Action::KeepUnsaved);
-    tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .start_paused(true)
-        .build()
-        .unwrap()
-        .block_on(async {
-            use iced::futures::StreamExt as _;
-            let mut writes = iced::runtime::task::into_stream(kept).expect("a copy is written");
-            while writes.next().await.is_some() {}
-        });
+    keep_files_edits(&mut app);
 }
 
-/// Edits left of an older version of the file say so before they are saved
-/// over the newer one, and discarded ones stay gone.
+/// Edits of an older version of the file say so until they are saved or
+/// discarded, also once the window that brought them back was killed too.
 #[test]
-fn files_says_that_the_file_changed_since_the_edits_left_of_it() {
-    if crate::repository_widget::test_support::isolated_test(
-        "app::device_ui::tests::files_says_that_the_file_changed_since_the_edits_left_of_it",
-    ) {
-        return;
-    }
-    let copies = tempfile::tempdir().unwrap();
-    unsaved::keep_in(copies.path().to_owned());
+fn files_says_that_the_file_is_newer_than_the_edits_left_of_it() {
     let directory = std::path::Path::new("/remote/project");
-    let place = device_place(directory.join("notes.md"));
-    unsaved::leave_for_test(copies.path(), &place, "older", "# Mine");
+    let Some(copies) = after_a_killed_window(
+        "app::device_ui::tests::files_says_that_the_file_is_newer_than_the_edits_left_of_it",
+        || {
+            // It found edits of "older" and was killed before they were
+            // dealt with.
+            let copies = std::env::var_os("CAGENTS_TEST_UNSAVED_FILES_EDITS").unwrap();
+            let place = device_place(directory.join("notes.md"));
+            unsaved::leave_for_test(copies.as_ref(), &place, "older", "# Mine");
+            let mut app = super::super::tests::context_inspector_test_app(false);
+            read_in_files(&mut app, directory, "notes.md", "newer");
+            type_in_files(&mut app, '!');
+            keep_files_edits(&mut app);
+        },
+    ) else {
+        return;
+    };
+    let older = blake3::hash(b"older");
     let mut app = super::super::tests::context_inspector_test_app(false);
     read_in_files(&mut app, directory, "notes.md", "newer");
-    assert_eq!(app.device_ui.content.text(), "# Mine");
+    assert_eq!(app.device_ui.content.text(), "!# Mine");
     assert!(app.device_ui.dirty() && app.device_ui.preview.is_some());
-    assert_eq!(app.device_ui.notice.as_deref(), Some(CHANGED_SINCE_EDITED));
+    assert_eq!(app.device_ui.edited_older, Some(older));
+    // Neither being refused to leave nor editing on makes them newer.
+    drop(app.update_device(Action::Close));
+    type_in_files(&mut app, '?');
+    assert!(app.device_ui.open);
+    assert_eq!(app.device_ui.edited_older, Some(older));
 
     drop(app.update_device(Action::DiscardChanges));
     assert_eq!(app.device_ui.content.text(), "newer");
-    assert!(!app.device_ui.dirty());
+    assert_eq!(app.device_ui.edited_older, None);
     read_in_files(&mut app, directory, "notes.md", "newer");
     assert_eq!(app.device_ui.content.text(), "newer");
-    assert_eq!(app.device_ui.notice, None);
+    assert!(!app.device_ui.dirty());
+
+    // Saved over the newer version, they are what the device holds.
+    let place = device_place(directory.join("kept.txt"));
+    unsaved::leave_for_test(copies.path(), &place, "older", "mine");
+    read_in_files(&mut app, directory, "kept.txt", "newer");
+    assert_eq!(app.device_ui.edited_older, Some(older));
+    drop(app.update_device(Action::Save));
+    acknowledge_editor_save(&mut app, None);
+    assert!(!app.device_ui.dirty());
+    assert_eq!(app.device_ui.edited_older, None);
 }

@@ -2132,8 +2132,9 @@ the moment an alert is sent can lose or repeat it.
   those of a file on another device. If the app or the computer goes down,
   opening the file again brings them back
   under **Recovered unsaved edits**. **Keep mine** keeps them, **Reload** takes the
-  file on disk, and **Compare** shows how they differ. Copies are deleted
-  after 30 days.
+  file on disk, and **Compare** shows how they differ. The dialog that browses
+  another device's files shows them in the file, to save or discard, and warns if
+  the file is newer. Copies are deleted after 30 days.
 - A read-only file is never written over by autosave. Saving it asks first.
 - **Wrap long lines** is off by default. Markdown and plain text wrap anyway unless
   you turn off **Wrap Markdown and text**. Editor and terminal text default to 14

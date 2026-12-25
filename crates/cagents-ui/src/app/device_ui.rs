@@ -19,8 +19,8 @@ pub(super) use types::{MENU_CONTROL_ID, POPOVER_WIDTH, SidebarRoute, sidebar_rou
 const FILE_LIST_SCROLL: &str = "device.files.scroll";
 /// Shown until the open file is edited again.
 const SAVED_ON_DEVICE: &str = "Saved on device";
-/// Shown over unsaved edits a window that is gone left, where the file isn't
-/// the one they were made to.
+/// Over unsaved edits a window that is gone left, for as long as the file is
+/// newer than what they were made to.
 const CHANGED_SINCE_EDITED: &str = "The file changed on the device after these unsaved edits were made. Saving replaces the newer version; discarding them shows it.";
 /// How long the open file is typed in before its text is read out to keep a
 /// copy of it, so a long file isn't read out on every key.
@@ -113,6 +113,24 @@ fn device_place(path: PathBuf) -> unsaved::Place {
     unsaved::Place::new(selected_device(), path)
 }
 
+/// What a read of `place` answers, with the edits of it that a window that is
+/// gone left unsaved.
+fn editor_loaded(
+    generation: u64,
+    place: &unsaved::Place,
+    read: Result<editor::Loaded, String>,
+) -> Action {
+    let unsaved = read
+        .as_ref()
+        .ok()
+        .and_then(|read| unsaved::find_other_than(&read.text, place));
+    Action::EditorLoaded {
+        generation,
+        result: read.map(editor::Reply::Read),
+        unsaved,
+    }
+}
+
 pub(super) fn file_editor_id() -> widget::Id {
     widget::Id::new("device-file-editor")
 }
@@ -144,6 +162,9 @@ pub(super) struct State {
     /// Whether `content` currently differs from `original`, maintained on
     /// edits and baseline changes so `dirty()` stays O(1) on every frame.
     content_dirty: bool,
+    /// The version of the file `content` is an edit of, where the device holds
+    /// a newer one.
+    edited_older: Option<blake3::Hash>,
     /// Counts what `content` and `original` have been.
     content_revision: u64,
     /// The copy of the open file's unsaved text on this computer.
@@ -756,6 +777,7 @@ impl Default for State {
             unconfirmed_save: None,
             content: text_editor::Content::new(),
             content_dirty: false,
+            edited_older: None,
             content_revision: 0,
             unsaved_copy: UnsavedCopy::default(),
             copied_revision: 0,
@@ -4111,15 +4133,7 @@ impl Cagents {
                                 result: read,
                             };
                         }
-                        let unsaved = read
-                            .as_ref()
-                            .ok()
-                            .and_then(|read| unsaved::find_other_than(&read.text, &place));
-                        Action::EditorLoaded {
-                            generation,
-                            result: read.map(editor::Reply::Read),
-                            unsaved,
-                        }
+                        editor_loaded(generation, &place, read)
                     })
                     .await
                     .unwrap_or_else(|error| {
@@ -5262,7 +5276,15 @@ impl Cagents {
                 "Discard unsaved changes",
                 Action::DiscardChanges,
             ),
-            file_action(Icon::Save, "Save on device", Action::Save),
+            file_action(
+                Icon::Save,
+                if state.edited_older.is_some() {
+                    "Replace the newer version on the device"
+                } else {
+                    "Save on device"
+                },
+                Action::Save,
+            ),
             {
                 let control =
                     crate::ui_controls::icon_button(Icon::PopOut, "Open in this computer's app")
@@ -5314,10 +5336,20 @@ impl Cagents {
                 .height(Length::Fill)
                 .into(),
         };
-        widget::column::with_children(vec![
+        // The warning goes with the header, so the text keeps its place, and
+        // the keyboard, when it goes away.
+        let mut above: Vec<Element<'_, Message>> = vec![
             widget::row::with_children(header)
                 .spacing(space::S)
                 .align_y(Alignment::Center)
+                .into(),
+        ];
+        if state.edited_older.is_some() {
+            above.push(error_note(CHANGED_SINCE_EDITED));
+        }
+        widget::column::with_children(vec![
+            widget::column::with_children(above)
+                .spacing(space::S)
                 .into(),
             content,
         ])
