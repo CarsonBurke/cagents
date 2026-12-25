@@ -3764,6 +3764,8 @@ fn a_wait_marked_for_a_newer_version_is_left_to_it() {
     chat.change_wait(|wait| wait.run = None);
     chat.reset_passed(RECHECK);
     let prompts = chat.prompts().len();
+    // Its usage is back, so only the mark keeps it.
+    chat.account_is_back();
     for _ in 0..3 {
         chat.look_now();
         chat.scan();
