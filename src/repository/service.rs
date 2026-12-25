@@ -2025,6 +2025,9 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                     "--no-tags",
                     "--no-recurse-submodules",
                     "--no-write-fetch-head",
+                    // It could remove the unfinished record of a worktree that
+                    // is made meanwhile.
+                    "--no-auto-maintenance",
                     "--refmap=",
                     "--end-of-options",
                     remote,

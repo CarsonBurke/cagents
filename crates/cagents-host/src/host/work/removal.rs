@@ -295,7 +295,15 @@ impl Handle {
     fn fetch(&self, worktree: &Path) -> Result<(), String> {
         use crate::process::ProcessExecutor;
         let command = branch::git_command(worktree)
-            .args(["fetch", "--all", "--no-tags", "--quiet"])
+            // Maintenance could remove the unfinished record of a worktree that
+            // is made meanwhile.
+            .args([
+                "fetch",
+                "--all",
+                "--no-tags",
+                "--quiet",
+                "--no-auto-maintenance",
+            ])
             .timeout(FETCH_TIMEOUT)
             .output_limits(64 * 1024, 64 * 1024);
         crate::process::SystemProcessExecutor

@@ -986,6 +986,8 @@ mod tests {
             String::from_utf8(output.stdout).unwrap()
         };
         git(&["init", "-q"]);
+        // As in `scan`'s fixture, for the worktree added after the commit.
+        git(&["config", "maintenance.auto", "false"]);
         std::fs::write(root.join("README"), "one\n").unwrap();
         std::fs::write(root.join(".gitignore"), "node_modules/\n").unwrap();
         git(&["add", "."]);
