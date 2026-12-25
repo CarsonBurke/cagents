@@ -429,9 +429,9 @@ interactive prompt and accepts the default, which interrupts active native
 turns and resumes them; `--wait-for-idle` waits for them to finish instead.
 Saved panes that cannot reconnect reopen stopped, with a reason and a recovery
 action in the review. A changed inventory requires another review.
-Unsaved window work blocks replacement, and failures remain visible in the
-application's update state. A compatible update closes and reopens windows
-without replacing the daemon or recovering sessions.
+Window work that the next process couldn't bring back blocks replacement, and
+failures remain visible in the application's update state. A compatible update
+closes and reopens windows without replacing the daemon or recovering sessions.
 
 Recovery windows first attach saved panes to existing work or display retained
 history, without starting replacement providers. Once startup finishes, new
