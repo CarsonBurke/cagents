@@ -2398,6 +2398,19 @@ pub mod handoff {
         conversations: T,
     }
 
+    /// How long a file of the [`Store`] has to last.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Lasts {
+        /// Until the computer restarts: only a running holder's records refer
+        /// to it. They see it as soon as it is in place, also when whoever
+        /// wrote it is killed, so nobody waits for the disk. A service that
+        /// takes over many terminals and chats would, several times for each.
+        #[cfg(any(feature = "host", test))]
+        ThisBoot,
+        /// Past a power cut.
+        Always,
+    }
+
     mod recovered;
     mod terminal_lineage;
     #[cfg(test)]
@@ -2847,7 +2860,12 @@ pub mod handoff {
             if bytes.len() as u64 > INSTALLED_ACTIVATION_LIMIT {
                 return Err("Installed activation exceeds durable byte limit".into());
             }
-            self.publish_named(INSTALLED_ACTIVATION, bytes, fs_safety::rename_new_within)
+            self.publish_named(
+                INSTALLED_ACTIVATION,
+                bytes,
+                fs_safety::rename_new_within,
+                Lasts::Always,
+            )
         }
 
         #[cfg(target_os = "macos")]
@@ -2859,12 +2877,13 @@ pub mod handoff {
 
         /// Atomically and durably replaces `name` with `bytes`.
         pub(super) fn write_named(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
-            self.publish_named(name, bytes, fs_safety::rename_within)
+            self.publish_named(name, bytes, fs_safety::rename_within, Lasts::Always)
         }
 
         /// Atomically and durably creates `name`, preserving any prior evidence.
+        #[cfg(any(feature = "host", test))]
         pub(super) fn create_named(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
-            self.publish_named(name, bytes, fs_safety::rename_new_within)
+            self.publish_named(name, bytes, fs_safety::rename_new_within, Lasts::Always)
         }
 
         fn publish_named(
@@ -2872,20 +2891,35 @@ pub mod handoff {
             name: &str,
             bytes: &[u8],
             rename: impl FnOnce(&fs_safety::Root, &OsStr, &OsStr) -> Result<(), fs_safety::ResolveError>,
+            lasts: Lasts,
         ) -> Result<(), String> {
             let (mut file, temporary) = fs_safety::create_temporary_in(&self.root, 0o600)
                 .map_err(|error| error.to_string())?;
             let result = (|| {
                 file.write_all(bytes).map_err(|error| error.to_string())?;
-                file.sync_all().map_err(|error| error.to_string())?;
+                if lasts == Lasts::Always {
+                    file.sync_all().map_err(|error| error.to_string())?;
+                }
                 rename(&self.root, &temporary, OsStr::new(name))
                     .map_err(|error| error.to_string())?;
-                fs_safety::sync_directory(&self.root).map_err(|error| error.to_string())
+                self.sync_for(lasts)
             })();
             if result.is_err() {
                 let _ = fs_safety::unlink_within(&self.root, &temporary);
             }
             result
+        }
+
+        fn sync(&self) -> Result<(), String> {
+            fs_safety::sync_directory(&self.root).map_err(|error| error.to_string())
+        }
+
+        fn sync_for(&self, lasts: Lasts) -> Result<(), String> {
+            match lasts {
+                #[cfg(any(feature = "host", test))]
+                Lasts::ThisBoot => Ok(()),
+                Lasts::Always => self.sync(),
+            }
         }
 
         /// Where retained conversations that could not be reattached are
@@ -3253,10 +3287,6 @@ pub mod handoff {
             fs_safety::unlink_within(&self.root, OsStr::new(SET_ASIDE_FILE))
                 .map_err(|error| error.to_string())?;
             self.sync()
-        }
-
-        fn sync(&self) -> Result<(), String> {
-            fs_safety::sync_directory(&self.root).map_err(|error| error.to_string())
         }
 
         fn write_set_aside(&self, mut record: SetAside) -> Result<(), String> {
