@@ -3122,13 +3122,22 @@ fn not_listed(path: &str) -> String {
 
 /// Where a new comment beside `thread` goes.
 fn thread_place(thread: &PullRequestReviewThread) -> Destination {
-    match thread.line.filter(|_| !thread.outdated) {
-        Some(line) => Destination::Line(Anchor {
-            path: thread.path.clone(),
-            side: thread.side,
-            start_line: thread.start_line.unwrap_or(line),
-            line,
-        }),
+    match thread.line.filter(|&line| !thread.outdated && line > 0) {
+        Some(line) => {
+            let same_side = thread
+                .start_side
+                .is_none_or(|start_side| start_side == thread.side);
+            let start_line = thread
+                .start_line
+                .filter(|&start| same_side && start > 0 && start <= line)
+                .unwrap_or(line);
+            Destination::Line(Anchor {
+                path: thread.path.clone(),
+                side: thread.side,
+                start_line,
+                line,
+            })
+        }
         None => Destination::File(thread.path.clone()),
     }
 }
