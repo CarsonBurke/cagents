@@ -278,7 +278,7 @@ impl RepositoryRuntime {
     }
 
     fn diff_patch(&self) -> Option<String> {
-        if self.hunks_withheld().is_some() {
+        if self.hunks_withheld() {
             return None;
         }
         let (lines, _) = self.selected_diff_lines()?;
@@ -425,7 +425,9 @@ impl RepositoryRuntime {
             nothing,
             nothing
                 .or((!changes).then_some("No changed line is selected"))
-                .or(self.hunks_withheld()),
+                .or(self
+                    .hunks_withheld()
+                    .then_some("Show whitespace to copy these lines as a patch")),
             nothing,
         );
         let editor = nothing.or_else(|| {

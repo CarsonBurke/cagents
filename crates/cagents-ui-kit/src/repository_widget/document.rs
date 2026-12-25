@@ -722,6 +722,25 @@ impl EditorDocument {
         })
     }
 
+    /// Whether the reader is only asked about text a window that is gone left
+    /// behind: the file is still the one that text was made from.
+    pub(super) fn recovered_over_its_own_file(&self) -> bool {
+        self.disk_version
+            .as_ref()
+            .is_some_and(|version| version.origin == DiskVersionOrigin::Recovered)
+            && self.older_than_file().is_none()
+            && !self.save_was_refused_for_newer()
+    }
+
+    /// Whether the last save found the file changed. What it holds now may
+    /// not have been read yet.
+    pub(super) fn save_was_refused_for_newer(&self) -> bool {
+        matches!(
+            self.error.as_deref(),
+            Some(SAVE_CONFLICT | DEVICE_SAVE_CONFLICT)
+        )
+    }
+
     /// The version of the file the buffer's edits were made to, as far as
     /// the reader has not chosen them over a newer one.
     pub(super) fn edited_version(&self) -> blake3::Hash {

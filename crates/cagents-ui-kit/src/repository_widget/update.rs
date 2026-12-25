@@ -1,5 +1,9 @@
 use super::*;
 
+/// How many reads in a row are dropped because the file changed meanwhile.
+/// The next is shown, and the change it missed reads the file again.
+const MAX_DOCUMENT_DISCARDS: u8 = 3;
+
 impl RepositoryRuntime {
     pub fn update(&mut self, action: RepositoryAction) -> Task<RepositoryAction> {
         self.clear_resolved_operation_recovery();
@@ -320,6 +324,7 @@ impl RepositoryRuntime {
                 self.update_inner(RepositoryAction::FileLoadedAt { identity, result })
             }
             RepositoryAction::RetryDocumentWatch { .. } => {
+                self.end_document_rest();
                 self.document_reload_pending = self.document_watch.is_some();
                 Task::none()
             }
@@ -341,18 +346,44 @@ impl RepositoryRuntime {
                 if !self.accepts_selected(&identity) {
                     return Task::none();
                 }
-                self.document_reading = false;
+                self.document_read_ends(result.is_ok());
+                if self.document_read_outrun {
+                    self.document_reload_pending = true;
+                    return Task::none();
+                }
                 let watched = result.as_ref().ok().and_then(|read| read.watch_revision);
                 if let (Some(revision), Some(watch)) = (watched, &self.document_watch)
                     && revision != watch.revision()
                 {
-                    self.document_reload_pending = true;
-                    return Task::none();
+                    // A device answers with one version of the file, and one
+                    // that keeps being written may have moved on every time.
+                    if !self.host.is_local() {
+                        self.document_reload_pending = true;
+                    } else if self.document_discards < MAX_DOCUMENT_DISCARDS {
+                        self.document_discards += 1;
+                        self.document_reload_pending = true;
+                        return Task::none();
+                    }
                 }
-                // A device pane has no watch, and reads in the background
-                // only to learn what a conflicting save found.
+                self.document_discards = 0;
+                // A device that can't be watched is still read in the
+                // background, to learn what a conflicting save found.
                 let background = (self.document_watch.is_some() || !self.host.is_local())
                     && !matches!(self.document, DocumentState::Loading { .. });
+                // The link went down under the read, which says nothing of
+                // the file. The watch reads it once the device answers again.
+                if let Some(watch) = &self.document_watch {
+                    match &result {
+                        Ok(_) => watch.arrived(),
+                        Err(FileIoError::DeviceLost(_))
+                            if background && watch.error().is_none() =>
+                        {
+                            watch.missed();
+                            return Task::none();
+                        }
+                        Err(_) => {}
+                    }
+                }
                 // A save's events are reconciled against its final disk hash.
                 if background && (self.is_saving() || self.has_editor_recovery()) {
                     self.document_reload_pending = true;
@@ -1129,10 +1160,13 @@ impl RepositoryRuntime {
                 // without assuming either order, and without consulting a
                 // global whose own update is a separate command.
                 let pending = active.pending.or_else(|| {
-                    (chosen_tone.is_none() && drawn.tone != intended).then_some(PdfView {
-                        tone: intended,
-                        ..drawn
-                    })
+                    (chosen_tone.is_none() && drawn.tone != intended)
+                        .then_some(PdfView {
+                            tone: intended,
+                            ..drawn
+                        })
+                        // It just failed, and would again without end.
+                        .filter(|next| *next != active.requested)
                 });
                 let Some(next) = pending else {
                     (*page, *tone, *zoom) = (drawn.page, drawn.tone, drawn.zoom);
@@ -1473,6 +1507,7 @@ impl RepositoryRuntime {
                     return Task::none();
                 }
                 let mut saved = false;
+                self.document_read_outrun = self.document_reading && !self.host.is_local();
                 if let DocumentState::Editable(document) = &mut self.document {
                     let ticket = document.active_save.take().expect("matched save ticket");
                     document.error_from_document_watch = false;
@@ -1485,6 +1520,9 @@ impl RepositoryRuntime {
                             // original root, which attests them as a read
                             // would.
                             self.original_read_attested = true;
+                            // A read under way may hold the text from before
+                            // this save, so it must not be the one let through.
+                            self.document_discards = 0;
                             document.saved_text = saved_text;
                             document.disk_hash = content_hash;
                             document.saved_history_revision = ticket.history_revision;
@@ -1526,6 +1564,7 @@ impl RepositoryRuntime {
                             );
                             // Read the newer file, so the reader can compare
                             // it or keep their edits over it.
+                            self.end_document_rest();
                             self.document_reload_pending =
                                 self.document_watch.is_some() || !self.host.is_local();
                         }
@@ -1746,6 +1785,7 @@ impl RepositoryRuntime {
                 }
                 // In the background, so that failing again takes nothing
                 // from the buffer: not its keyboard, nor its right to save.
+                self.end_document_rest();
                 self.document_reload_pending = true;
                 Task::none()
             }

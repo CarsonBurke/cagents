@@ -1425,7 +1425,8 @@ pub(super) fn worktree_setup_launch_recipe(
 }
 
 /// What setup did besides starting its terminal, when it did anything or
-/// held its commands back.
+/// held its commands back. The dialog that could trust them has closed by
+/// then, so the notice names the commands that do.
 fn worktree_setup_notice(
     prepared: &crate::worktree_setup::SetupPreparation,
 ) -> Option<TransientNotice> {
@@ -1444,7 +1445,10 @@ fn worktree_setup_notice(
         message.push(summary);
     }
     if prepared.trust_required {
-        message.push("Its setup commands didn't run because you haven't trusted them.".to_owned());
+        message.push(
+            "Its setup commands didn't run because you haven't trusted them. To run them, open a terminal in the worktree. Read them with `cagents work setup show`, trust them with `cagents work setup trust`, then enter `cagents work setup run .`"
+                .to_owned(),
+        );
     }
     if message.is_empty() {
         return None;
@@ -3077,7 +3081,7 @@ mod tests {
     }
 
     /// Untrusted commands start no terminal, and the notice says they were
-    /// held back beside what was copied.
+    /// held back, and how to run them, beside what was copied.
     #[test]
     fn untrusted_setup_reports_its_copies_and_the_commands_it_held_back() {
         let mut app = fixture().app;
@@ -3095,7 +3099,7 @@ mod tests {
         let notice = &app.notices.entries.back().expect("a notice").notice;
         assert_eq!(
             notice.message,
-            "Worktree setup copied 1 file. Its setup commands didn't run because you haven't trusted them."
+            "Worktree setup copied 1 file. Its setup commands didn't run because you haven't trusted them. To run them, open a terminal in the worktree. Read them with `cagents work setup show`, trust them with `cagents work setup trust`, then enter `cagents work setup run .`"
         );
         assert_eq!(notice.severity, NoticeSeverity::Warning);
     }

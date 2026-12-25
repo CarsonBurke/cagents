@@ -56,6 +56,7 @@ fn fixture(directory: &Path) -> Snapshot {
         .collect();
     Snapshot {
         repository,
+        primary: None,
         worktrees,
         unavailable_checkouts: BTreeSet::new(),
         status_reads,
@@ -169,6 +170,7 @@ fn reordered_catalog_membership_preserves_closure_order_and_surviving_heads() {
             worktree_root: Some(root),
             is_bare: false,
         },
+        primary: None,
         heads: records
             .iter()
             .map(|(record, _)| (record.id, head.clone()))
@@ -426,6 +428,7 @@ fn two_worktree_clone(root: &Path) -> (Snapshot, PathBuf, PathBuf, PathBuf) {
     (
         Snapshot {
             repository,
+            primary: None,
             worktrees,
             unavailable_checkouts: BTreeSet::new(),
             status_reads,
@@ -832,6 +835,99 @@ fn failed_status_read_keeps_its_freshness_and_retries_without_spinning() {
         state.due(&HashSet::new(), retry)[0].1.worktrees,
         [worktree].into()
     );
+}
+
+/// What a whole read of `project`'s checkouts answers, once it has run.
+fn finished_read(app: &mut Cagents, project: ProjectId) -> Action {
+    app.refresh_ui.git.changed(
+        project,
+        git_watch::Change {
+            topology: true,
+            ..Default::default()
+        },
+    );
+    let task = app.start_git_reads();
+    let Message::GitUi(action) = super::super::tests::task_app_message(task) else {
+        panic!("expected a Git read result");
+    };
+    action
+}
+
+/// A project moved while the app runs says so on its row, once, and nothing
+/// goes on reading or watching the folder it left (#1114).
+#[test]
+fn a_moved_project_says_so_on_its_row_and_is_read_no_more() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("repo");
+    let snapshot = fixture(&root);
+    let (mut app, project) = catalog_app(&snapshot);
+    // The watcher noticed first, and the window said what it could.
+    app.status = Some(git_watch_unavailable(&project.name, "watch lost"));
+    fs::rename(&root, directory.path().join("moved")).unwrap();
+
+    let action = finished_read(&mut app, project.id);
+    assert!(matches!(action, Action::Gone { .. }), "{action:?}");
+    drop(app.update_git(action));
+
+    let row = app.sidebar_model.project(project.id).unwrap();
+    let reason = row.unreachable.as_deref().unwrap();
+    assert!(reason.contains(" isn't there. "), "{reason}");
+    assert_eq!(row.worktrees.len(), 1, "its checkouts are not forgotten");
+    assert!(app.status.is_none(), "a notice repeats the row");
+    assert!(app.refresh_ui.gone.contains_key(&project.id));
+    assert!(!app.refresh_ui.git.entries.contains_key(&project.id));
+    app.refresh_ui.git.changed(
+        project.id,
+        git_watch::Change {
+            topology: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(app.start_git_reads().units(), 0, "it is still read");
+}
+
+/// A read that fails while the folder is there is tried again as ever, and
+/// so is one of a folder that cannot be looked at.
+#[test]
+fn a_failed_read_of_a_folder_still_there_leaves_its_row_alone() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("repo");
+    let snapshot = fixture(&root);
+    let (mut app, project) = catalog_app(&snapshot);
+    fs::remove_file(root.join(".git/HEAD")).unwrap();
+
+    let action = finished_read(&mut app, project.id);
+    assert!(matches!(action, Action::Read { .. }), "{action:?}");
+    drop(app.update_git(action));
+
+    let row = app.sidebar_model.project(project.id).unwrap();
+    assert_eq!(row.unreachable, None);
+    assert!(app.refresh_ui.gone.is_empty());
+    let entry = &app.refresh_ui.git.entries[&project.id];
+    assert!(entry.read_failure.is_some() && entry.read_retry_at.is_some());
+
+    let missing = |path: PathBuf| repository_load::missing_root(&path).is_some();
+    assert!(missing(directory.path().join("nothing")));
+    assert!(!missing(root.join(".git")));
+    // Not a folder to look in, which is no answer to whether it is there.
+    assert!(!missing(root.join("tracked.txt").join("repo")));
+}
+
+/// A read that began before the project was read anew says nothing about it.
+#[test]
+fn a_stale_report_of_a_gone_folder_is_ignored() {
+    let directory = tempfile::tempdir().unwrap();
+    let snapshot = fixture(&directory.path().join("repo"));
+    let (mut app, project) = catalog_app(&snapshot);
+    app.repository_load.generations.insert(project.id, 2);
+    drop(app.update_git(Action::Gone {
+        project: project.id,
+        generation: 1,
+        reason: "No folder found at /repo".into(),
+    }));
+    let row = app.sidebar_model.project(project.id).unwrap();
+    assert_eq!(row.unreachable, None);
+    assert!(app.refresh_ui.gone.is_empty());
 }
 
 #[test]
@@ -3368,6 +3464,7 @@ fn opening_reads_status_after_watch_registration_and_rescan_keeps_clean_siblings
     let project = loaded.project.id;
     let snapshot = Snapshot {
         repository: loaded.repository.unwrap(),
+        primary: loaded.primary,
         worktrees: loaded.worktrees,
         unavailable_checkouts: BTreeSet::new(),
         status_reads: HashMap::new(),
@@ -3559,4 +3656,71 @@ fn reloading_with_unchanged_watches_restores_checkout_status() {
     let checkout = &app.sidebar_model.project(project).unwrap().worktrees[0];
     assert_eq!(checkout.dirty.as_ref().unwrap().unstaged, 1);
     assert_eq!((checkout.ahead, checkout.behind), (Some(1), Some(0)));
+}
+
+/// A submodule's Git directory is kept apart from its checkout, which only
+/// its `core.worktree` names. Listing its worktrees again keeps the checkout
+/// as the main one, also once Git can't name it.
+#[test]
+fn listing_again_keeps_a_separate_main_checkout() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let (metadata, main) = (root.join("metadata"), root.join("main"));
+    fixture(&main);
+    git(
+        &main,
+        &["init", "--separate-git-dir", metadata.to_str().unwrap()],
+    );
+    git(&main, &["config", "core.worktree", "../main"]);
+    let cancellation = CancellationToken::default();
+    let loaded = super::super::load_repository_checkout(&metadata, None, &cancellation).unwrap();
+    let project = loaded.project.id;
+    let snapshot = Snapshot {
+        repository: loaded.repository.unwrap(),
+        primary: loaded.primary,
+        worktrees: loaded.worktrees,
+        unavailable_checkouts: BTreeSet::new(),
+        status_reads: HashMap::new(),
+        heads: loaded.head_repositories,
+        tracks: HashMap::new(),
+        pushed: None,
+        archived: Arc::default(),
+    };
+    let listed = |snapshot: &Snapshot| {
+        snapshot
+            .worktrees
+            .iter()
+            .map(|(record, _)| record.path.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(listed(&snapshot), std::slice::from_ref(&main));
+    let id = snapshot.worktrees[0].0.id;
+    assert_eq!(id, crate::repository::stable_worktree_id(&main));
+
+    let again = |snapshot| {
+        read_local(
+            project,
+            snapshot,
+            git_watch::Change {
+                topology: true,
+                ..Default::default()
+            },
+            CancellationToken::default(),
+        )
+        .unwrap()
+        .0
+    };
+    git(&main, &["config", "--unset", "core.worktree"]);
+    let snapshot = again(snapshot);
+    assert_eq!(snapshot.primary.as_ref(), Some(&main));
+    assert_eq!(listed(&snapshot), std::slice::from_ref(&main));
+    assert_eq!(snapshot.worktrees[0].0.id, id);
+    let interest = Entry::new(snapshot.clone(), 1, None).interest(project, &BTreeMap::new());
+    assert_eq!(interest[&id], git_watch::Interest::Shown);
+
+    // Its marker is gone, so Git would answer for whatever is around it.
+    fs::remove_file(main.join(".git")).unwrap();
+    let snapshot = again(snapshot);
+    assert!(listed(&snapshot).is_empty());
+    assert!(snapshot.unavailable_checkouts.contains(&main));
 }

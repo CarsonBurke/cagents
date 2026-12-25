@@ -1,6 +1,11 @@
 //! Shell effects and input layers that retain native accessibility trees.
 
-use std::{borrow::Cow, cell::RefCell, sync::Arc, time::Duration};
+use std::{
+    borrow::Cow,
+    cell::{Cell, OnceCell, RefCell},
+    sync::Arc,
+    time::Duration,
+};
 
 use cosmic::cosmic_theme::{Component, Container, palette::Srgba};
 use cosmic::iced::advanced::Renderer as _;
@@ -53,7 +58,7 @@ pub use focus_fallback::{
     Watch, focus_fallbacks, region_focus_fallback, region_focus_fallback_beside,
 };
 mod attended;
-pub use attended::{Announcement, attended};
+pub use attended::{Announcement, attended, said};
 mod focus_report;
 pub use focus_report::{FocusedControl, focus_reported};
 mod reveal_start;
@@ -777,25 +782,6 @@ pub fn overflow_fade_x<'a, Message: 'a>(
         axis: Axis::Horizontal,
         fill: Box::new(crate::design::base),
         headers: false,
-        labels: false,
-    })
-}
-
-/// As [`overflow_fade_x`], for a strip of bare labels with no surface of
-/// their own, such as quiet tabs: where an edge cuts a label, what still
-/// shows of it fades out with it, so the edge never leaves a readable tail of
-/// letters, such as the "er 1" of a "Worker 1" scrolled past. A label is the
-/// run of focusable controls laid edge to edge, as a tab and its own Stop
-/// control are.
-pub fn overflow_fade_x_labels<'a, Message: 'a>(
-    content: impl Into<Element<'a, Message>>,
-) -> Element<'a, Message> {
-    Element::new(OverflowFade {
-        content: content.into(),
-        axis: Axis::Horizontal,
-        fill: Box::new(crate::design::base),
-        headers: false,
-        labels: true,
     })
 }
 
@@ -810,7 +796,6 @@ pub fn overflow_fade_x_over<'a, Message: 'a>(
         axis: Axis::Horizontal,
         fill: Box::new(fill),
         headers: false,
-        labels: false,
     })
 }
 
@@ -838,7 +823,6 @@ pub fn overflow_fade_y<'a, Message: 'a>(
         axis: Axis::Vertical,
         fill: Box::new(fill),
         headers: false,
-        labels: false,
     })
 }
 
@@ -860,7 +844,6 @@ pub fn overflow_fade_y_under_headers<'a, Message: 'a>(
         axis: Axis::Vertical,
         fill: Box::new(fill),
         headers: true,
-        labels: false,
     })
 }
 
@@ -1604,6 +1587,21 @@ pub fn focus_scope<'a, Message: 'a>(
     Effect {
         content: content.into(),
         kind: Kind::FocusScope { form: false },
+        tip: None,
+        on_focused_key: None,
+    }
+    .into()
+}
+
+/// Tells a screen reader that `content` is a dialog, named by its title, the
+/// first words in it. The reader hears the title as the keyboard comes in, and
+/// again when another dialog takes this one's place, whose controls may be the
+/// ones the keyboard was on. It is kept in the dialog while the keyboard is on
+/// none of its controls.
+pub fn dialog<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    Effect {
+        content: content.into(),
+        kind: Kind::Dialog,
         tip: None,
         on_focused_key: None,
     }
@@ -3068,6 +3066,8 @@ enum Kind {
         radio: bool,
     },
     KeyboardModal,
+    /// A dialog to a screen reader: see [`dialog`].
+    Dialog,
     UnclaimedKey(Focus),
     /// Says where the keyboard goes when the control goes away.
     Passing(Passing),
@@ -3301,6 +3301,16 @@ pub(crate) fn open_tooltips(tree: &tree::Tree) -> usize {
 struct AnimationDriverTag;
 struct OpaqueTag;
 struct PressedTag;
+struct DialogTag;
+
+/// A dialog's node, the same for as long as one is shown, and the title it
+/// opened with.
+struct DialogNode {
+    id: Id,
+    opened_as: Option<String>,
+    /// Whether it has shown another title since.
+    renamed: Cell<bool>,
+}
 struct KeyboardModalTag;
 struct FocusScopeTag;
 struct SpacePressesTag;
@@ -3567,6 +3577,8 @@ struct State {
     focused: bool,
     now: Instant,
     faded: RefCell<Option<FadedTheme>>,
+    /// What a [`Kind::Dialog`] is to a screen reader.
+    dialog: OnceCell<Box<DialogNode>>,
 }
 
 impl Default for State {
@@ -3588,6 +3600,7 @@ impl Default for State {
             focused: true,
             now: Instant::now(),
             faded: RefCell::new(None),
+            dialog: OnceCell::new(),
         }
     }
 }
@@ -3752,6 +3765,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             Kind::Opaque => tree::Tag::of::<OpaqueTag>(),
             Kind::Pressed { .. } => tree::Tag::of::<PressedTag>(),
             Kind::KeyboardModal => tree::Tag::of::<KeyboardModalTag>(),
+            Kind::Dialog => tree::Tag::of::<DialogTag>(),
             Kind::FocusScope { .. } => tree::Tag::of::<FocusScopeTag>(),
             Kind::SpacePresses => tree::Tag::of::<SpacePressesTag>(),
             Kind::ContextMenu => tree::Tag::of::<ContextMenuTag>(),
@@ -4848,6 +4862,46 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
                 });
             }
         }
+        if matches!(self.kind, Kind::Dialog) {
+            use iced_accessibility::accesskit::{Live, Node, Rect, Role};
+            let bounds = layout.bounds() - layout.virtual_offset();
+            let mut node = Node::new(Role::Dialog);
+            node.set_modal();
+            node.set_bounds(Rect::new(
+                f64::from(bounds.x),
+                f64::from(bounds.y),
+                f64::from(bounds.x + bounds.width),
+                f64::from(bounds.y + bounds.height),
+            ));
+            let title = first_words(&accessible);
+            let shown = tree.state.downcast_ref::<State>().dialog.get_or_init(|| {
+                Box::new(DialogNode {
+                    id: Id::unique(),
+                    opened_as: title.map(str::to_owned),
+                    renamed: Cell::new(false),
+                })
+            });
+            if let Some(title) = title {
+                node.set_label(title);
+            }
+            if title != shown.opened_as.as_deref() {
+                shown.renamed.set(true);
+            }
+            // As it opens, the keyboard coming in has its title said.
+            if shown.renamed.get() {
+                node.set_live(Live::Polite);
+                // What is in a live node is live unless it says otherwise.
+                for inside in accessible.root_mut() {
+                    if inside.node().live().is_none() {
+                        inside.node_mut().set_live(Live::Off);
+                    }
+                }
+            }
+            return iced_accessibility::A11yTree::node_with_child_tree(
+                iced_accessibility::A11yNode::new(node, shown.id.clone()),
+                accessible,
+            );
+        }
         accessible
     }
     fn drag_destinations(
@@ -4873,6 +4927,35 @@ impl<'a, Message: 'a> From<Effect<'a, Message>> for Element<'a, Message> {
     fn from(effect: Effect<'a, Message>) -> Self {
         Self::new(effect)
     }
+}
+
+/// The first words shown in `content`, in reading order, besides what a button
+/// says.
+fn first_words(content: &iced_accessibility::A11yTree) -> Option<&str> {
+    use iced_accessibility::accesskit::{NodeId, Role};
+    let nodes: std::collections::HashMap<NodeId, _> = content
+        .root()
+        .iter()
+        .chain(content.children())
+        .map(|node| (NodeId::from(node.id().clone()), node.node()))
+        .collect();
+    let mut pending: Vec<NodeId> = content
+        .root()
+        .iter()
+        .rev()
+        .map(|node| NodeId::from(node.id().clone()))
+        .collect();
+    while let Some(id) = pending.pop() {
+        let Some(node) = nodes.get(&id) else { continue };
+        match node.role() {
+            Role::Button => {}
+            Role::Paragraph if node.label().is_some_and(|words| !words.trim().is_empty()) => {
+                return node.label();
+            }
+            _ => pending.extend(node.children().iter().rev()),
+        }
+    }
+    None
 }
 
 // Keep the wrapper anonymous: giving it its child's ID would register two

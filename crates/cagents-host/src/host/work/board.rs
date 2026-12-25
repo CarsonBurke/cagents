@@ -7,7 +7,7 @@ use std::{
 
 use super::{forge, scan, sizes::Sizes, store::Ticket};
 use crate::{
-    agent::{ActivityState, Provider, background::Background},
+    agent::{ActivityState, Provider, background::Background, standing::Standing},
     model::TerminalId,
     work::{
         Activity, ActivitySource, Board, Column, Forge, Head, Item, ItemKey, LinearTicket, Project,
@@ -23,6 +23,9 @@ pub(super) struct LiveSession {
     pub title: Option<String>,
     pub state: ActivityState,
     pub background: Option<Background>,
+    /// What it is doing by everything known of it, so that a change of only
+    /// that sends the board again.
+    pub standing: Option<Standing>,
     pub directory: PathBuf,
 }
 
@@ -216,6 +219,7 @@ fn project_items(
                     title: session.title.clone(),
                     state: session.state,
                     background: session.background.clone(),
+                    standing: session.standing,
                 })
                 .collect();
             item.last_activity = crate::work::last_activity(
@@ -832,6 +836,7 @@ mod tests {
             title: Some("fix".into()),
             state: ActivityState::Working,
             background: None,
+            standing: None,
             directory: "/repo/.worktrees/landed/src".into(),
         });
         fixture.sessions.push(LiveSession {
@@ -840,6 +845,7 @@ mod tests {
             title: None,
             state: ActivityState::Unknown,
             background: None,
+            standing: None,
             directory: "/repo/docs".into(),
         });
         let board = fixture.board();
@@ -862,6 +868,7 @@ mod tests {
             title: None,
             state: ActivityState::Idle,
             background: None,
+            standing: None,
             directory: "/repo".into(),
         });
         assert_eq!(
@@ -869,6 +876,28 @@ mod tests {
             Some(Column::InProgress),
             "an agent in the primary checkout gives it a card"
         );
+    }
+
+    /// A failure that is only recorded changes nothing the provider reports,
+    /// and moves no card, but whoever shows the board has to hear of it.
+    #[test]
+    fn a_board_differs_once_its_agents_standing_does() {
+        use crate::agent::standing::Failure;
+        let mut fixture = fixture();
+        fixture.sessions.push(LiveSession {
+            id: TerminalId::new(),
+            provider: Some(Provider::Claude),
+            title: None,
+            state: ActivityState::Idle,
+            background: None,
+            standing: Some(Standing::Idle),
+            directory: "/repo/.worktrees/landed".into(),
+        });
+        let idle = fixture.board();
+        fixture.sessions[0].standing = Some(Standing::Failed(Failure::Failed));
+        let failed = fixture.board();
+        assert_ne!(idle.without_read_times(), failed.without_read_times());
+        assert_eq!(column(&idle, "landed"), column(&failed, "landed"));
     }
 
     #[test]

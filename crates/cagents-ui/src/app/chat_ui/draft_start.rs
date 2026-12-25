@@ -2625,6 +2625,12 @@ impl Cagents {
         {
             return Task::none();
         }
+        if runtime.goes_to_own_message() {
+            return self.go_on_to_own_message(target);
+        }
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
         let scroll = runtime.settled_history_scroll();
         let edge = runtime.scroll_memory.edge(None);
         // A hidden pane with follow-ups still receives updates. Otherwise
@@ -2670,7 +2676,11 @@ impl Cagents {
         {
             return Task::none();
         }
-        let page = match runtime.deferred_page.take() {
+        // One who has gone elsewhere reads on there, beside what is loaded.
+        let deferred = runtime.deferred_page.take().filter(|page| {
+            *page != HistoryNavigation::CatchUp || runtime.scroll_memory.catching_up()
+        });
+        let page = match deferred {
             Some(page) => page,
             // A reader held at the start while its history is fetched is
             // what asks for the next page. A refresh, a reconnect or a
@@ -2705,13 +2715,18 @@ impl Cagents {
                 self.handle_chat_action(Action::Latest(target))
             }
             // The fetch survives Home, Find, or a wheel; its original snap does not.
-            HistoryNavigation::Latest if runtime.needs_latest_history() => self.chat_send_step(
-                target,
-                Command::Refresh,
-                Carrying::Nothing,
-                None,
-                LatestReader::Preserve,
-            ),
+            HistoryNavigation::Latest | HistoryNavigation::CatchUp
+                if runtime.needs_latest_history() =>
+            {
+                self.chat_send_step(
+                    target,
+                    Command::Refresh,
+                    Carrying::Nothing,
+                    None,
+                    LatestReader::Preserve,
+                )
+            }
+            HistoryNavigation::CatchUp => Task::none(),
             // Home since: the reader waits at the start instead.
             HistoryNavigation::Latest if edge != Some(scroll::Edge::Start) => Task::none(),
             HistoryNavigation::NewerEdge
@@ -2808,41 +2823,6 @@ impl Cagents {
             // as End takes them there.
             view::Sought::Latest => self.handle_chat_action(Action::Latest(target)),
         }
-    }
-
-    /// Scrolls `session`'s open conversation to the transcript item `item`,
-    /// when its loaded window holds that item; whether it did.
-    pub(in crate::app) fn reveal_transcript_item(
-        &mut self,
-        session: TerminalId,
-        item: &str,
-    ) -> Option<Task<Message>> {
-        let (target, index, id) = self.cards.values().find_map(|runtime| {
-            let CardRuntime::Chat(runtime) = runtime else {
-                return None;
-            };
-            if runtime.session.id != session {
-                return None;
-            }
-            let (offset, id) = runtime
-                .window_items()
-                .enumerate()
-                .find_map(|(offset, row)| {
-                    let id = runtime.snapshot.items[row].id.as_str();
-                    (chat::TranscriptPart::parse(id).map_or(id, |part| part.item) == item)
-                        .then(|| (offset, id.to_owned()))
-                })?;
-            Some((
-                runtime.target,
-                runtime.snapshot.history.before + u64::try_from(offset).ok()?,
-                id,
-            ))
-        })?;
-        // It lands on the item, not on the line of a fold holding it.
-        if let Some(runtime) = self.chat_runtime_mut(target) {
-            runtime.open_fold_holding(&id);
-        }
-        Some(self.seek_history(target, index, Some(0.0)))
     }
 
     /// Moves the transcript window to the conversation's item at `index`,
