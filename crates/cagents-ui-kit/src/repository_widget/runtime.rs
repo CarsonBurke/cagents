@@ -5020,6 +5020,22 @@ impl RepositoryRuntime {
             )
     }
 
+    /// Whether a comment that shows above every file shows above this one.
+    pub fn comment_room(&self) -> CommentRoom {
+        if self.source_surface != SourceSurface::Diff {
+            CommentRoom::Covered
+        } else if self.working_diff_failure().is_some()
+            || matches!(
+                self.diff_state(&self.diff_basis),
+                Some(DiffState::Ready(RenderedDiff::Error(_), _))
+            )
+        {
+            CommentRoom::Failed
+        } else {
+            CommentRoom::Shown
+        }
+    }
+
     pub(super) fn can_apply_markdown_mode(&self, preview: bool) -> bool {
         !self.is_saving() && self.offers_markdown_mode(preview)
     }

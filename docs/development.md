@@ -3465,6 +3465,14 @@ section of the user guide that no page in `website/lib/docs.js` shows, stops the
 website deploying. Run that script after renaming a heading; it needs none of the
 website's packages.
 
+It must not define a Rust item twice either. Two PRs that each add the same
+method, function, type, field or enum variant merge without a conflict, are each
+right alone, and stop `main` compiling. `scripts/rust_items.py` tells such names
+from the text of the changed files, in a second or two; the refusal says where
+both stand. It leaves out what a `cfg` other than `cfg(test)` may drop, methods
+of generic types, and those whose type it can't tell from others of the same
+name. If it is wrong, pass `--allow-same-name`.
+
 Three more checks run on the whole merged tree, unpacked below `/var/tmp` for a
 few seconds, since a change to one file can make another's list wrong:
 

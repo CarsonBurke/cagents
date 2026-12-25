@@ -68,16 +68,14 @@ pub fn headless_renderer() -> cosmic::Renderer {
 pub fn headless_renderer_in(font: cosmic::iced::Font) -> cosmic::Renderer {
     use cosmic::iced::advanced::renderer::Headless;
 
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(<cosmic::Renderer as Headless>::new(
-            font,
-            cosmic::iced::Pixels::from(16),
-            Some("tiny-skia"),
-        ))
-        .expect("create a headless renderer")
+    // Drawing in software waits for nothing, so this needs no Tokio runtime,
+    // which a test that runs in one couldn't start.
+    cosmic::iced::futures::executor::block_on(<cosmic::Renderer as Headless>::new(
+        font,
+        cosmic::iced::Pixels::from(16),
+        Some("tiny-skia"),
+    ))
+    .expect("create a headless renderer")
 }
 
 /// What the Menu key publishes in `element` while its control `focused` has

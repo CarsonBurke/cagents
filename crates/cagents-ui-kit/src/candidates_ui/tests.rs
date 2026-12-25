@@ -1803,7 +1803,13 @@ fn an_answer_for_a_page_since_left_never_lands_on_another() {
     assert_ne!(state.page_visit(), Some(left));
     state.update(Action::Answer(
         left,
-        page::Action::Commits("topic-1".into(), Ok(Vec::new())),
+        page::Action::Commits(Ok(git::Log {
+            tips: git::Tips {
+                head: "a".repeat(40),
+                merge_base: None,
+            },
+            commits: Vec::new(),
+        })),
     ));
     state.update(Action::Answer(
         left,
@@ -1852,7 +1858,7 @@ fn an_answer_for_a_page_since_left_never_lands_on_another() {
         page::Action::Sent(uuid::Uuid::from_u128(9), Err("the author stopped".into())),
     ));
     assert!(
-        matches!(effects.as_slice(), [Effect::Notice { text, details: Some(details), warning: true }] if text.starts_with("Your feedback couldn’t be sent.") && details == "the author stopped"),
+        matches!(effects.as_slice(), [Effect::Notice { text, details: Some(details), warning: true }] if text.starts_with("Your feedback may not have arrived.") && details == "the author stopped"),
         "{effects:?}"
     );
 }
@@ -2136,6 +2142,72 @@ fn feedback_nobody_heard_the_end_of_is_settled_by_the_timeline() {
     assert!(back.unsent_feedback().is_empty());
 }
 
+/// The answer to feedback can be lost though it arrived. The timeline says so
+/// before or after, and then nothing offers to send it again.
+#[test]
+fn feedback_that_arrived_is_not_offered_again_when_its_answer_is_lost() {
+    use crate::{
+        agent_execution::mailbox,
+        model::{AgentId, MessageId},
+    };
+    let message = MessageId::from_uuid(uuid::Uuid::from_u128(5));
+    let posted = |state| FeedbackDelivery::AuthorMailbox { message, state };
+    let agent = AgentId::new();
+    let started = FeedbackDelivery::Started {
+        agent,
+        session: None,
+    };
+    let unstarted = FeedbackDelivery::FailedToStart {
+        agent,
+        reason: "no agent".into(),
+    };
+    for (delivery, arrived) in [
+        (FeedbackDelivery::Sent { message }, true),
+        (started, true),
+        (posted(Some(mailbox::State::Pending)), true),
+        (posted(None), false),
+        (FeedbackDelivery::Pending, false),
+        (FeedbackDelivery::Failed("stopped".into()), false),
+        (unstarted, false),
+    ] {
+        for read_first in [true, false] {
+            let mut state = page_on(candidate(1, "First", 100), Vec::new());
+            write(&mut state, "Split this function");
+            let outgoing = sent(&state.update(Action::Page(page::Action::Send)));
+            let mut event = receipt(&outgoing).event;
+            if let EventKind::Feedback { delivery: now, .. } = &mut event.kind {
+                *now = delivery.clone();
+            }
+            let read = Action::Page(page::Action::EarlierRead(Ok(TimelinePage {
+                events: vec![event],
+                earlier: None,
+                through_ms: None,
+            })));
+            let lost = Action::Page(page::Action::Sent(
+                outgoing.id,
+                Err("the connection was lost".into()),
+            ));
+            let answers = if read_first {
+                [read, lost]
+            } else {
+                [lost, read]
+            };
+            for answer in answers {
+                state.update(answer);
+            }
+            assert_eq!(
+                state.unsent_feedback().is_empty(),
+                arrived,
+                "{delivery:?}, read first: {read_first}"
+            );
+            assert_eq!(
+                state.page().unwrap().composer_text().trim(),
+                if arrived { "" } else { "Split this function" }
+            );
+        }
+    }
+}
+
 /// A failed send whose words were then cleared leaves nothing unsent once it
 /// is dismissed; words still there stay.
 #[test]
@@ -2161,6 +2233,59 @@ fn a_failed_send_can_be_dismissed_on_its_page() {
         state.update(Action::Page(page::Action::Compose(edit)));
     }
     assert!(state.unsent_feedback().is_empty());
+}
+
+/// A review is sent from Files changed, so its failure is said there too, once
+/// on each tab, with its comments still to be sent.
+#[test]
+fn a_review_that_failed_says_so_on_every_tab() {
+    let mut state = page_on(candidate(1, "First", 100), Vec::new());
+    state.set_local(true);
+    state.update(Action::Page(page::Action::Tab(PageTab::Files)));
+    state.update(Action::Page(page::Action::Compared(Ok(Arc::new(
+        one_changed_file(),
+    )))));
+    state.update(Action::Page(page::Action::Comment(0, 3)));
+    state.update(Action::Page(page::Action::Draft(
+        text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new("Rename this".into()))),
+    )));
+    state.update(Action::Page(page::Action::SaveDraft));
+    let review = sent(&state.update(Action::Page(page::Action::SendReview)));
+    state.update(Action::Page(page::Action::Sent(
+        review.id,
+        Err("the review is too long".into()),
+    )));
+    for tab in [PageTab::Files, PageTab::Commits, PageTab::Conversation] {
+        state.update(Action::Page(page::Action::Tab(tab)));
+        let work = work_ui::State::default();
+        let controls = crate::ui_controls::accessibility_probe::control_bounds(
+            state.view(&work, false, &crate::daemon_health::State::Responsive),
+            900.0,
+        );
+        for name in ["Try again", "Send to a new chat", "Dismiss this error"] {
+            assert_eq!(
+                controls.iter().filter(|(shown, _)| shown == name).count(),
+                1,
+                "{name} on {tab:?}: {controls:?}"
+            );
+        }
+    }
+    assert_eq!(state.page().unwrap().drafts()[0].text, "Rename this");
+
+    // Dismissing it leaves the keyboard on something the tab shows.
+    for (tab, focused) in [
+        (PageTab::Conversation, page::COMPOSER_ID),
+        (PageTab::Files, page::BACK_ID),
+    ] {
+        state.update(Action::Page(page::Action::Tab(tab)));
+        let effects = state.update(Action::Page(page::Action::DismissFailure));
+        assert!(
+            matches!(&effects[..], [Effect::Page(page::Effect::Focus(id))]
+                if *id == widget::Id::new(focused)),
+            "{effects:?}"
+        );
+    }
+    assert_eq!(state.page().unwrap().drafts().len(), 1);
 }
 
 /// The daemon's word that it took `outgoing` and is delivering it.
@@ -2840,10 +2965,9 @@ fn failed_candidate_page_and_tabs_offer_try_again_and_recover_on_reopen_or_poll(
             .any(|effect| matches!(effect, Effect::Page(page::Effect::Commits(_)))),
         "opening Commits starts a read: {effects:?}"
     );
-    state.update(Action::Page(page::Action::Commits(
-        "topic-1".into(),
-        Err("git rev-list failed".into()),
-    )));
+    state.update(Action::Page(page::Action::Commits(Err(
+        "git rev-list failed".into(),
+    ))));
     let shown = page_controls(&state);
     assert!(
         shown.iter().any(|name| name == "Try again"),
@@ -2857,10 +2981,9 @@ fn failed_candidate_page_and_tabs_offer_try_again_and_recover_on_reopen_or_poll(
         "Try again rereads Commits: {retried:?}"
     );
     // Fail again, then switch away and back: showing the tab retries automatically.
-    state.update(Action::Page(page::Action::Commits(
-        "topic-1".into(),
-        Err("git rev-list failed again".into()),
-    )));
+    state.update(Action::Page(page::Action::Commits(Err(
+        "git rev-list failed again".into(),
+    ))));
     state.update(Action::Page(page::Action::Tab(PageTab::Conversation)));
     let switched = state.update(Action::Page(page::Action::Tab(PageTab::Commits)));
     assert!(
@@ -2872,10 +2995,9 @@ fn failed_candidate_page_and_tabs_offer_try_again_and_recover_on_reopen_or_poll(
     // Fail three consecutive times on scheduled polls (backoff 2 s, 4 s, 8 s):
     // after the 3rd failure, a 5-second page poll skips retrying until the
     // 8-second backoff elapses, while an explicit RetryRead still retries at once.
-    state.update(Action::Page(page::Action::Commits(
-        "topic-1".into(),
-        Err("still unavailable 1".into()),
-    )));
+    state.update(Action::Page(page::Action::Commits(Err(
+        "still unavailable 1".into(),
+    ))));
     // 1st failure wait is 2 s (< 5 s PAGE_POLL), so the first 5 s poll retries.
     state.age_page(page::PAGE_POLL);
     let poll_ticket = state
@@ -2897,10 +3019,9 @@ fn failed_candidate_page_and_tabs_offer_try_again_and_recover_on_reopen_or_poll(
         "page poll retries Commits once its 2 s backoff elapses: {retried_1:?}"
     );
     // 2nd failure (4 s wait) -> 5 s poll retries.
-    state.update(Action::Page(page::Action::Commits(
-        "topic-1".into(),
-        Err("still unavailable 2".into()),
-    )));
+    state.update(Action::Page(page::Action::Commits(Err(
+        "still unavailable 2".into(),
+    ))));
     state.age_page(page::PAGE_POLL);
     let poll_ticket = state
         .freshen_page()
@@ -2918,10 +3039,9 @@ fn failed_candidate_page_and_tabs_offer_try_again_and_recover_on_reopen_or_poll(
         "page poll retries Commits once its 4 s backoff elapses: {retried_2:?}"
     );
     // 3rd failure (8 s wait) -> a 5 s poll must NOT hammer Git yet.
-    state.update(Action::Page(page::Action::Commits(
-        "topic-1".into(),
-        Err("still unavailable 3".into()),
-    )));
+    state.update(Action::Page(page::Action::Commits(Err(
+        "still unavailable 3".into(),
+    ))));
     state.age_page(page::PAGE_POLL);
     let poll_ticket = state
         .freshen_page()
@@ -2958,10 +3078,9 @@ fn failed_candidate_page_and_tabs_offer_try_again_and_recover_on_reopen_or_poll(
     );
     // 4th failure (16 s wait) -> an explicit RetryRead still bypasses backoff
     // immediately.
-    state.update(Action::Page(page::Action::Commits(
-        "topic-1".into(),
-        Err("still unavailable 4".into()),
-    )));
+    state.update(Action::Page(page::Action::Commits(Err(
+        "still unavailable 4".into(),
+    ))));
     let explicit = state.update(Action::Page(page::Action::RetryRead));
     assert!(
         explicit
