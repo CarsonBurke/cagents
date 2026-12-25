@@ -12,6 +12,15 @@ use std::{
 /// As many as a window reattaches at once.
 const AT_ONCE: usize = 4;
 
+/// Only in the proof build: another number to measure with.
+fn at_once() -> usize {
+    std::env::var("CAGENTS_PROOF_AT_ONCE")
+        .ok()
+        .and_then(|number| number.parse().ok())
+        .filter(|number| *number > 0)
+        .unwrap_or(AT_ONCE)
+}
+
 /// Runs `work` for each item, up to [`AT_ONCE`] at a time and started in
 /// order, and returns the results in the items' order.
 ///
@@ -42,7 +51,7 @@ pub(super) fn try_each<T: Sync, R: Send, E: Send>(
     let mut finished = thread::scope(|scope| {
         // This thread works too, so one item needs no other, and a thread
         // that cannot be had costs only time.
-        let others: Vec<_> = (1..AT_ONCE.min(items.len()))
+        let others: Vec<_> = (1..at_once().min(items.len()))
             .filter_map(|_| {
                 thread::Builder::new()
                     .name("cagents-restore".into())
