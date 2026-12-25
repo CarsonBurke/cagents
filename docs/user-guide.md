@@ -695,7 +695,11 @@ button, `Ctrl+Enter` adds to the draft, and **Comment now** posts at once. Repli
 work the same way. **Preview** renders the Markdown first. Existing discussions
 appear below their lines, with file and outdated threads above the file.
 Resolved threads collapse. You can reply, resolve or reopen a thread, and edit
-or delete your own pending comments. Threads whose lines are unavailable,
+or delete your own pending comments. After you cancel or delete a comment,
+**Undo** opens its text again as a draft until you leave the pull request, the
+latest one first. A reply or an edit whose thread is gone comes back as a new
+comment on its line or file. Discarding a pending review can't be undone.
+Threads whose lines are unavailable,
 including non-text files, also appear above the file so their replies and
 resolution controls remain reachable.
 
@@ -705,9 +709,12 @@ comments the button becomes **Finish review** with their count. Save or cancel
 an open composer first. **Submit review** then confirms the repository, pull
 request, exact commit, event, comment, and pending count. The app rechecks the
 repository, signed-in account, commit, and pending comment contents before
-sending. If a request's answer is lost, the pane asks you to check GitHub
-rather than silently posting it again. The same controls are available in
-ceditor's Pull requests panel.
+sending. After a push, a pending review can still be submitted on the commit it
+was written on, and the question says that it doesn't cover the newer ones. If
+a request's answer is lost, the pane asks you to check GitHub rather than
+silently posting it again. While the pane hides its files, the question and the
+review's notices are above the description or the file. The same controls are
+available in ceditor's Pull requests panel.
 
 ### Merge a pull request
 
@@ -1422,6 +1429,8 @@ It never saves or discards anything. A worktree stays if:
 - a terminal, chat or process is in it, or a run is about to start there
 - its work landed in a branch other than the default one, such as that of
   another pull request
+- changes are stashed on its branch. Git keeps a stash when a worktree goes,
+  but its place to come back to would be gone
 - it was worked in within the last 3 hours, since an agent may still be using
   it from another directory. Such an agent shows only through its last commit
   and its uncommitted files, not through what it reads
@@ -1447,7 +1456,8 @@ A worktree goes only if all of this holds:
 - no pane, agent or automation opens in it, even one that is stopped or turned
   off, and none of your programs on that computer is in it
 - `cagents work rm --landed` would remove it: there are no uncommitted changes,
-  untracked files or ignored files outside folders that tools recreate
+  untracked files, stashed changes or ignored files outside folders that tools
+  recreate
 
 Its branch always stays, so `git worktree add` brings the worktree back. Files
 in folders that tools recreate, such as `node_modules`, `build` or `dist`, are
@@ -1635,8 +1645,22 @@ and pauses the automation, also with a notification.
 The automation's directory and account are checked before anything is created
 for a run. If the directory or the account is gone, the run fails without a new
 agent or channel, and the automation is paused until you fix it. Its page says
-which of the two to check. After a folder was moved or replaced, save the
-automation again under **Edit** before you enable it.
+which of the two to check. After a folder was moved or deleted, choose where it
+runs under **Edit** and save it before you enable it.
+
+An automation runs only in the folder it was saved with. If a different folder
+is at that path, or a restart leaves cagents unable to tell that it is the same
+one, the automation is paused and its page says which of the two happened. If
+the folder there is the right one, press **Use this folder and resume**: the
+automation is saved as it is, with that folder, and turned on again. If it can't
+be turned on again, the page says why, and **Enable…** does so once that is
+fixed. If you had paused the automation yourself, or something else paused it,
+**Enable…** says what is wrong with the folder and the button is **Use this
+folder**, which leaves the automation paused. cagents looks at the folder again
+before it saves: if what it finds isn't what the page said, nothing is saved
+until you press again. An automation that answers permission prompts isn't
+paused: its runs fail until you press **Use this folder**, and it stays on.
+Agents can't confirm a folder.
 
 A run moves to another account only where the automation's account is **Auto**,
 or one saved before Auto was offered is on your default account, and its project
@@ -1747,6 +1771,12 @@ Moving a definition does not move its earlier audit receipts into the new
 project; management inspection retains the complete retained chain. Run history
 follows the same rule: a hosted chat sees only the runs that ran in its
 project.
+
+When an automation is paused because of its folder, `show` says so, and with
+`--json` in `paused_because`. If the folder now at its path is the right one,
+`cagents automation edit AUTOMATION_ID --revision REVISION`, without
+`--definition`, saves the automation as it is with that folder;
+`cagents automation enable` then turns it on.
 
 Read both revisions from `show`. Reuse the same request UUID when retrying a
 manual request whose response was lost; a new UUID means a new run. `list`, `history`
