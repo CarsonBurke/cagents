@@ -11780,7 +11780,7 @@ fn a_schedules_run_interrupted_before_prompt_send_leaves_its_schedule_on() {
             .claim_automation(
                 enabled.id,
                 enabled.execution_revision,
-                None,
+                enabled.next.as_ref(),
                 crate::automations::Trigger::Scheduled {
                     occurrence: crate::automations::Occurrence {
                         due_ms: 300,
@@ -11790,17 +11790,17 @@ fn a_schedules_run_interrupted_before_prompt_send_leaves_its_schedule_on() {
                 Some(next_occurrence.clone()),
                 true,
                 None,
-                200,
+                300,
             )
             .unwrap();
         let accepted = claimed.accepted.expect("accepted automation run");
         let _claim = registry
-            .claim_agent_dispatch_staged(&accepted, &old_proof, 210)
+            .claim_agent_dispatch_staged(&accepted, &old_proof, 310)
             .unwrap()
             .expect("staged automation claim");
         registry
             .interrupt_unproven_agent_runs_except(
-                220,
+                320,
                 &Retained {
                     current_proof: Some(new_proof.clone()),
                     allow_claim_recovery: false,
@@ -11822,7 +11822,7 @@ fn a_schedules_run_interrupted_before_prompt_send_leaves_its_schedule_on() {
         );
 
         let reconciled = registry
-            .reconcile_automation_run(accepted.run.id, 225)
+            .reconcile_automation_run(accepted.run.id, 325)
             .unwrap()
             .expect("firing reconciled");
         assert_eq!(
@@ -11859,7 +11859,7 @@ fn a_schedules_run_interrupted_before_prompt_send_leaves_its_schedule_on() {
             .claim_automation(
                 saved.id,
                 saved.execution_revision,
-                None,
+                saved.next.as_ref(),
                 crate::automations::Trigger::Scheduled {
                     occurrence: next_occurrence,
                 },
@@ -11931,7 +11931,7 @@ fn a_schedules_run_interrupted_before_prompt_send_leaves_its_schedule_on() {
             .claim_automation(
                 enabled.id,
                 enabled.execution_revision,
-                None,
+                enabled.next.as_ref(),
                 crate::automations::Trigger::Scheduled {
                     occurrence: crate::automations::Occurrence {
                         due_ms: 300,
@@ -11941,12 +11941,12 @@ fn a_schedules_run_interrupted_before_prompt_send_leaves_its_schedule_on() {
                 Some(next_occurrence.clone()),
                 true,
                 None,
-                200,
+                300,
             )
             .unwrap();
         let accepted = claimed.accepted.expect("accepted automation run");
         let mut claim = registry
-            .claim_agent_dispatch_staged(&accepted, &old_proof, 210)
+            .claim_agent_dispatch_staged(&accepted, &old_proof, 310)
             .unwrap()
             .expect("staged automation claim");
         let mut launch = source();
@@ -11978,7 +11978,7 @@ fn a_schedules_run_interrupted_before_prompt_send_leaves_its_schedule_on() {
         };
         registry
             .interrupt_unproven_agent_runs_except(
-                220,
+                320,
                 &Retained {
                     current_proof: Some(new_proof.clone()),
                     allow_claim_recovery: true,
@@ -12002,7 +12002,7 @@ fn a_schedules_run_interrupted_before_prompt_send_leaves_its_schedule_on() {
         );
 
         let reconciled = registry
-            .reconcile_automation_run(accepted.run.id, 225)
+            .reconcile_automation_run(accepted.run.id, 325)
             .unwrap()
             .expect("firing reconciled");
         assert_eq!(
@@ -12057,7 +12057,7 @@ fn a_schedules_run_interrupted_before_prompt_send_leaves_its_schedule_on() {
             .unwrap();
         assert!(closed.closed, "{case}");
         registry
-            .finish_automation_release(claimed.firing.id, &closed, 230)
+            .finish_automation_release(claimed.firing.id, &closed, 330)
             .unwrap();
 
         let saved = registry.automation(automation.id).unwrap();
@@ -12085,7 +12085,7 @@ fn a_schedules_run_interrupted_before_prompt_send_leaves_its_schedule_on() {
             .claim_automation(
                 saved.id,
                 saved.execution_revision,
-                None,
+                saved.next.as_ref(),
                 crate::automations::Trigger::Scheduled {
                     occurrence: next_occurrence,
                 },
@@ -12143,7 +12143,7 @@ fn a_schedules_run_interrupted_before_prompt_send_leaves_its_schedule_on() {
         .claim_automation(
             enabled.id,
             enabled.execution_revision,
-            None,
+            enabled.next.as_ref(),
             crate::automations::Trigger::Scheduled {
                 occurrence: crate::automations::Occurrence {
                     due_ms: 300,
@@ -12156,12 +12156,12 @@ fn a_schedules_run_interrupted_before_prompt_send_leaves_its_schedule_on() {
             }),
             true,
             None,
-            200,
+            300,
         )
         .unwrap();
     let accepted = claimed.accepted.expect("accepted automation run");
     let mut claim = registry
-        .claim_agent_dispatch_staged(&accepted, &old_proof, 210)
+        .claim_agent_dispatch_staged(&accepted, &old_proof, 310)
         .unwrap()
         .expect("staged claim");
     let mut launch = source();
@@ -12192,7 +12192,7 @@ fn a_schedules_run_interrupted_before_prompt_send_leaves_its_schedule_on() {
     );
     registry
         .interrupt_unproven_agent_runs_except(
-            220,
+            320,
             &Retained {
                 current_proof: Some(new_proof),
                 allow_claim_recovery: true,
@@ -12212,7 +12212,7 @@ fn a_schedules_run_interrupted_before_prompt_send_leaves_its_schedule_on() {
             .unwrap()
     );
     let reconciled = registry
-        .reconcile_automation_run(accepted.run.id, 225)
+        .reconcile_automation_run(accepted.run.id, 325)
         .unwrap()
         .expect("firing reconciled");
     assert_eq!(
