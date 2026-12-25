@@ -378,6 +378,8 @@ mod tests {
         };
         let mut hidden = queued("prompt", "human", json!("Not the reader's"));
         hidden["attachment"]["isMeta"] = json!(true);
+        // Its own source, or it would go as another record of a prompt below.
+        hidden["attachment"]["source_uuid"] = json!("source-hidden");
         let notice = "<task-notification>\n<task-id>t1</task-id>\n<tool-use-id>bash</tool-use-id>\n<status>completed</status>\n<summary>Done</summary>\n</task-notification>";
         vec![
             user(json!("First prompt")),
