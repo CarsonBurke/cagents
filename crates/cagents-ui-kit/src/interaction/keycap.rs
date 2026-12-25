@@ -197,6 +197,9 @@ const KEY_INK: f32 = 0.64;
 const OUTLINE_INK: f32 = 0.28;
 /// The share of the given ink a cap is filled with.
 const FILL_INK: f32 = 0.06;
+/// The share of the given ink the `/` between alternative chords is drawn in:
+/// quieter than a key's label so it divides chords without competing with them.
+const SEPARATOR_INK: f32 = 0.42;
 /// A cap's inset either side of its key.
 const CAP_PADDING: f32 = space::XS + 1.0;
 /// The narrowest a cap is: a little wider than it is tall, so a cap holding
@@ -207,6 +210,8 @@ pub const CAP_GAP: f32 = space::XXS;
 /// Between chords shown side by side, such as the several bound to one
 /// action: wider than the gap inside a chord, so they read as alternatives.
 pub const CHORD_GAP: f32 = space::S;
+/// Between a chord and the `/` that divides it from an alternative.
+const SEPARATOR_GAP: f32 = space::XS + 2.0;
 
 /// `chord` as a row of key caps, which a screen reader reads as one phrase.
 pub fn key_caps<'a, Message: 'a>(chord: &KeyChord<'_>) -> Element<'a, Message> {
@@ -232,21 +237,34 @@ pub fn spoken_chords<'c>(chords: impl IntoIterator<Item = KeyChord<'c>>) -> Stri
 }
 
 /// Several chords, such as every one bound to an action, as rows of key caps
-/// side by side, wrapping a whole chord at a time where they run out of room.
+/// divided by a quiet `/`, wrapping a whole chord together with its leading
+/// divider where they run out of room.
 pub fn chords_caps<'a, 'c, Message: 'a>(
     chords: impl IntoIterator<Item = KeyChord<'c>>,
 ) -> Element<'a, Message> {
-    cosmic::iced::widget::Row::with_children(
-        chords
-            .into_iter()
-            .map(|chord| key_caps(&chord))
-            .collect::<Vec<_>>(),
-    )
-    .spacing(CHORD_GAP)
-    .align_y(Alignment::Center)
-    .wrap()
-    .vertical_spacing(space::XS)
-    .into()
+    let items = chords
+        .into_iter()
+        .enumerate()
+        .map(|(index, chord)| {
+            let caps = key_caps(&chord);
+            if index == 0 {
+                caps
+            } else {
+                // Attach the divider to the following chord so wrapping never
+                // leaves an orphaned `/` at the end of a line.
+                widget::row::with_children(vec![chord_separator::<Message>(), caps])
+                    .spacing(SEPARATOR_GAP)
+                    .align_y(Alignment::Center)
+                    .into()
+            }
+        })
+        .collect::<Vec<_>>();
+    cosmic::iced::widget::Row::with_children(items)
+        .spacing(SEPARATOR_GAP)
+        .align_y(Alignment::Center)
+        .wrap()
+        .vertical_spacing(space::XS)
+        .into()
 }
 
 /// A line of keyboard hints, such as a list's footer: each the keys that act
@@ -434,6 +452,110 @@ impl<Message> Widget<Message, Theme, Renderer> for Cap<'_, Message> {
     }
 }
 
+fn chord_separator<'a, Message: 'a>() -> Element<'a, Message> {
+    Element::new(ChordSeparator {
+        slash: widget::text::caption("/")
+            .size(design::TEXT_CAPTION)
+            .line_height(cosmic::iced::widget::text::LineHeight::Absolute(
+                design::LINE_CAPTION.into(),
+            ))
+            .wrapping(cosmic::iced::widget::text::Wrapping::None)
+            .into(),
+    })
+}
+
+/// Quiet `/` dividing alternative chords: matches cap height and inherits the
+/// surface's ink at [`SEPARATOR_INK`], leaving default empty `a11y_nodes` so
+/// screen readers hear only the chords themselves.
+struct ChordSeparator<'a, Message> {
+    slash: Element<'a, Message>,
+}
+
+impl<Message> Widget<Message, Theme, Renderer> for ChordSeparator<'_, Message> {
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.slash)]
+    }
+
+    fn diff(&mut self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_mut(&mut self.slash));
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Shrink, Length::Shrink)
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let slash = self.slash.as_widget_mut().layout(
+            &mut tree.children[0],
+            renderer,
+            &layout::Limits::new(Size::ZERO, limits.max()),
+        );
+        let inner = slash.size();
+        let size = limits.resolve(
+            Length::Shrink,
+            Length::Shrink,
+            Size::new(inner.width, inner.height.max(design::LINE_CAPTION)),
+        );
+        let slash = slash.move_to(Point::new(
+            0.0,
+            ((size.height - inner.height) / 2.0).max(0.0),
+        ));
+        layout::Node::with_children(size, vec![slash])
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        let Some(slash) = layout.children().next() else {
+            return;
+        };
+        operation.container(None, layout.bounds());
+        operation.traverse(&mut |operation| {
+            self.slash.as_widget_mut().operate(
+                &mut tree.children[0],
+                slash.with_virtual_offset(layout.virtual_offset()),
+                renderer,
+                operation,
+            );
+        });
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let Some(slash) = layout.children().next() else {
+            return;
+        };
+        let mut style = *style;
+        style.text_color = scaled(style.text_color, SEPARATOR_INK);
+        self.slash.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            &style,
+            slash.with_virtual_offset(layout.virtual_offset()),
+            cursor,
+            viewport,
+        );
+    }
+}
+
 pub(super) fn scaled(color: Color, share: f32) -> Color {
     Color {
         a: color.a * share,
@@ -472,30 +594,59 @@ mod tests {
         assert_eq!(KeyChord::new("Hyper+X").spoken(), "Hyper+X");
     }
 
+    fn heard(mut element: Element<'_, ()>) -> Vec<String> {
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(600.0, 100.0)),
+        );
+        let nodes =
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        assert!(nodes.children().is_empty(), "{nodes:?}");
+        nodes
+            .root()
+            .iter()
+            .map(|node| node.node().label().unwrap_or_default().to_owned())
+            .collect()
+    }
+
+    fn measure_chords(chords: &[&str], max_width: f32) -> (layout::Node, Vec<(String, Rectangle)>) {
+        #[derive(Default)]
+        struct TextRuns(Vec<(String, Rectangle)>);
+
+        impl Operation for TextRuns {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+
+            fn text(&mut self, _id: Option<&widget::Id>, bounds: Rectangle, text: &str) {
+                self.0.push((text.to_owned(), bounds));
+            }
+        }
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut element: Element<'_, ()> = chords_caps(chords.iter().copied().map(KeyChord::new));
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(max_width, 200.0)),
+        );
+        let mut runs = TextRuns::default();
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut runs);
+        (node, runs.0)
+    }
+
     /// A reader is given one phrase for a chord, and one for a hint's keys
     /// with what they do, in the order they are drawn.
     #[test]
     fn a_reader_hears_chords_and_hints_as_phrases() {
-        let heard = |mut element: Element<'_, ()>| -> Vec<String> {
-            let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-            let mut tree = Tree::new(&element);
-            let node = element.as_widget_mut().layout(
-                &mut tree,
-                &renderer,
-                &layout::Limits::new(Size::ZERO, Size::new(600.0, 100.0)),
-            );
-            let nodes = element.as_widget().a11y_nodes(
-                Layout::new(&node),
-                &tree,
-                mouse::Cursor::Unavailable,
-            );
-            assert!(nodes.children().is_empty(), "{nodes:?}");
-            nodes
-                .root()
-                .iter()
-                .map(|node| node.node().label().unwrap_or_default().to_owned())
-                .collect()
-        };
         assert_eq!(heard(key_caps(&KeyChord::new("Shift+F8"))), ["Shift F8"]);
         assert_eq!(
             heard(chords_caps(["Shift+Tab", "F6"].map(KeyChord::new))),
@@ -508,6 +659,89 @@ mod tests {
             ])),
             ["Up Arrow or Down Arrow: choose", "Escape: close"]
         );
+    }
+
+    /// A single chord draws no divider; multiple chords draw `n - 1` `/`
+    /// dividers, stay wider than a bare `CHORD_GAP` concatenation, and carry
+    /// each divider onto the next line with the chord it introduces when
+    /// wrapping.
+    #[test]
+    fn alternative_chords_are_divided_without_orphaning_the_separator() {
+        let separator_count =
+            |runs: &[(String, Rectangle)]| runs.iter().filter(|(text, _)| text == "/").count();
+
+        let (first_node, first_runs) = measure_chords(&["Ctrl+T"], 600.0);
+        assert_eq!(separator_count(&first_runs), 0, "{first_runs:?}");
+
+        let (second_node, second_runs) = measure_chords(&["Ctrl+Shift+N"], 600.0);
+        assert_eq!(separator_count(&second_runs), 0, "{second_runs:?}");
+
+        let (pair_node, pair_runs) = measure_chords(&["Ctrl+T", "Ctrl+Shift+N"], 600.0);
+        assert_eq!(separator_count(&pair_runs), 1, "{pair_runs:?}");
+        let single_gap_width = first_node.size().width + CHORD_GAP + second_node.size().width;
+        assert!(
+            pair_node.size().width > single_gap_width,
+            "divided pair ({}) should be wider than single-gap concatenation ({single_gap_width})",
+            pair_node.size().width
+        );
+        let sep_index = pair_runs
+            .iter()
+            .position(|(text, _)| text == "/")
+            .expect("separator present");
+        let prev_key = pair_runs[sep_index - 1].1;
+        let sep = pair_runs[sep_index].1;
+        let next_key = pair_runs[sep_index + 1].1;
+        assert!(prev_key.x + prev_key.width < sep.x, "{pair_runs:?}");
+        assert!(sep.x + sep.width < next_key.x, "{pair_runs:?}");
+
+        let (third_node, _) = measure_chords(&["F6"], 600.0);
+        let (triple_node, triple_runs) = measure_chords(&["Ctrl+T", "Ctrl+Shift+N", "F6"], 600.0);
+        assert_eq!(separator_count(&triple_runs), 2, "{triple_runs:?}");
+        let triple_single_gap = first_node.size().width
+            + second_node.size().width
+            + third_node.size().width
+            + 2.0 * CHORD_GAP;
+        assert!(
+            triple_node.size().width > triple_single_gap,
+            "divided triple ({}) should be wider than single-gap concatenation ({triple_single_gap})",
+            triple_node.size().width
+        );
+
+        // Wrapping forces the second chord onto the next line together with
+        // its leading `/`, never leaving `/` orphaned on the first line.
+        let (_, wrapped_runs) =
+            measure_chords(&["Ctrl+T", "Ctrl+Shift+N"], pair_node.size().width - 1.0);
+        let wrapped_sep_index = wrapped_runs
+            .iter()
+            .position(|(text, _)| text == "/")
+            .expect("separator present when wrapped");
+        let line1_key = wrapped_runs[0].1;
+        let wrapped_sep = wrapped_runs[wrapped_sep_index].1;
+        let line2_key = wrapped_runs[wrapped_sep_index + 1].1;
+        assert!(wrapped_sep.y > line1_key.y, "{wrapped_runs:?}");
+        assert!(
+            (wrapped_sep.y - line2_key.y).abs() < 1.0,
+            "{wrapped_runs:?}"
+        );
+        assert!(
+            wrapped_sep.x + wrapped_sep.width < line2_key.x,
+            "{wrapped_runs:?}"
+        );
+    }
+
+    /// The `/` between alternative chords adds no accessibility node, so a
+    /// screen reader hears only the chords themselves.
+    #[test]
+    fn alternative_chord_separators_stay_silent_for_screen_readers() {
+        let two = heard(chords_caps(["Shift+Tab", "F6"].map(KeyChord::new)));
+        assert_eq!(two, ["Shift Tab", "F6"]);
+        assert!(two.iter().all(|phrase| !phrase.contains('/')));
+
+        let three = heard(chords_caps(
+            ["Ctrl+T", "Ctrl+Shift+N", "F6"].map(KeyChord::new),
+        ));
+        assert_eq!(three, ["Control T", "Control Shift N", "F6"]);
+        assert!(three.iter().all(|phrase| !phrase.contains('/')));
     }
 
     /// A menu's hint is the shortcut it was made from, and one no shortcut

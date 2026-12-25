@@ -658,6 +658,24 @@ fn spawn_spec(
     let mut selected = spec.clone();
     let model = registry.lock().unwrap_or_else(|p| p.into_inner()).model()?;
     let project = crate::project_location::resolve(&spec.target.repository, Some(&model))?;
+    if matches!(destination, Destination::New(_))
+        && let Some(checkout) = spec
+            .target
+            .channel()
+            .and_then(|id| model.channel(id))
+            .filter(|channel| channel.repository == project.key)
+            .and_then(|channel| channel.checkout.as_deref())
+            .filter(|checkout| *checkout == spec.target.directory.as_path())
+        && !matches!(
+            crate::workspace_model::canonical_checkout(&project.key, checkout),
+            Ok(Some(_))
+        )
+    {
+        return Err(format!(
+            "The channel's worktree {} is no longer available; pass --directory to start elsewhere",
+            checkout.display()
+        ));
+    }
     selected.target.directory =
         std::fs::canonicalize(&spec.target.directory).map_err(|e| e.to_string())?;
     // A saved conversation goes on where it was, which its provider files it
@@ -1537,8 +1555,7 @@ fn start_with_interrupt(
             let unseen = !host
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .chats
-                .contains_key(&source.id);
+                .hosts_chat(source.id);
             if let Err(error) = resume(host, &registry, &agent, &source) {
                 if resumes && reopens_later(host, agent.id, id, &error) {
                     return Ok((Start::Queued { behind: None }, None));
@@ -4547,6 +4564,15 @@ fn close_as(
                     state
                         .chats
                         .get(&session.id)
+                        // A page of its saved history that a window opened in
+                        // a later daemon says nothing about its process.
+                        .filter(|record| {
+                            !record.handle().is_read_only_history()
+                                || crate::agent_execution::same_chat_process(
+                                    &record.session(),
+                                    session,
+                                )
+                        })
                         .map(|record| {
                             super::chat::CloseTarget::for_execution(&state, record, session)
                         })

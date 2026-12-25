@@ -473,12 +473,192 @@ fn only_live_sessions_are_held_up_and_neighbours_come_first() {
         state: ActivityState::Idle,
         ..entry()
     });
-    assert_eq!(urgency(&peer, &|_| false), 5);
-    assert_eq!(urgency(&peer, &|_| true), 4);
+    assert_eq!(urgency(&peer, &|_| false), 8);
+    assert_eq!(urgency(&peer, &|_| true), 7);
     peer.failure = Some("provider exited with status 1".into());
-    assert_eq!(urgency(&peer, &|_| false), 2);
-    peer.exited = true;
     assert_eq!(urgency(&peer, &|_| false), 5);
+    peer.exited = true;
+    assert_eq!(urgency(&peer, &|_| false), 8);
+}
+
+#[test]
+fn held_and_working_children_rank_ahead_of_idle_children_under_default_limit() {
+    const MINUTE: u64 = 60_000;
+    let now = 1_800_000_000_000;
+    let mut me = live(entry());
+    me.session.id = "00000000-0000-4000-8000-000000000000".parse().unwrap();
+    me.session.lineage = Lineage(me.session.id);
+    me.session.relation = Relation::Myself;
+    me.session.delegation = None;
+    me.session.state = ActivityState::Working;
+
+    let child = |index: u64, state: ActivityState, run_state: State, active_at: Option<u64>| {
+        let mut session = entry();
+        session.id = format!("{index:08x}-0000-4000-8000-000000000001")
+            .parse()
+            .unwrap();
+        session.lineage = Lineage(session.id);
+        session.relation = Relation::Child;
+        session.state = state;
+        session.title = Some(format!("child-{index}"));
+        let delegation = session.delegation.as_mut().unwrap();
+        delegation.owner = Owner::Session(me.session.lineage);
+        delegation.run_state = Some(run_state);
+        let mut member = live(session);
+        member.active_at = active_at;
+        member
+    };
+
+    // 22 idle children with newer timestamps than the held children below.
+    let mut children: Vec<Member> = (1..=22)
+        .map(|index| {
+            child(
+                index,
+                ActivityState::Idle,
+                State::Succeeded,
+                Some(now - index * MINUTE),
+            )
+        })
+        .collect();
+    let working = child(
+        23,
+        ActivityState::Working,
+        State::Running,
+        Some(now - 30 * MINUTE),
+    );
+    let waiting = child(
+        24,
+        ActivityState::Approval,
+        State::Waiting,
+        Some(now - 40 * MINUTE),
+    );
+    let failed = child(
+        25,
+        ActivityState::Idle,
+        State::Failed,
+        Some(now - 50 * MINUTE),
+    );
+    let interrupted = child(
+        26,
+        ActivityState::Idle,
+        State::Interrupted,
+        Some(now - 60 * MINUTE),
+    );
+    children.extend([working, waiting, failed, interrupted]);
+
+    let (shown, omitted) = ranked(
+        std::iter::once(&me).chain(children.iter()),
+        |_| false,
+        super::super::budget::DEFAULT_ROWS,
+    );
+    assert_eq!(shown.len(), super::super::budget::DEFAULT_ROWS);
+    assert_eq!(omitted.len(), 7);
+    assert_eq!(shown[0].session.relation, Relation::Myself);
+
+    // Waiting, failed, and interrupted children come first (ordered by recency),
+    // then the working child, then the most recently active idle children.
+    let shown_titles: Vec<&str> = shown[1..]
+        .iter()
+        .map(|member| member.session.title.as_deref().unwrap())
+        .collect();
+    assert_eq!(
+        shown_titles[..4],
+        ["child-24", "child-25", "child-26", "child-23"]
+    );
+    assert_eq!(shown_titles[4], "child-1");
+    assert_eq!(shown_titles[18], "child-15");
+
+    // Only the oldest idle children were truncated by the default limit of 20.
+    let omitted_titles: Vec<&str> = omitted
+        .iter()
+        .map(|member| member.session.title.as_deref().unwrap())
+        .collect();
+    assert_eq!(
+        omitted_titles,
+        [
+            "child-16", "child-17", "child-18", "child-19", "child-20", "child-21", "child-22"
+        ]
+    );
+}
+
+#[test]
+fn ranked_orders_ties_by_most_recent_active_at() {
+    const MINUTE: u64 = 60_000;
+    let now = 1_800_000_000_000;
+    let peer = |index: u64, active_at: Option<u64>| {
+        let mut session = entry();
+        session.id = format!("{index:08x}-0000-4000-8000-000000000001")
+            .parse()
+            .unwrap();
+        session.lineage = Lineage(session.id);
+        session.relation = Relation::Peer;
+        session.delegation = None;
+        session.state = ActivityState::Idle;
+        session.title = Some(format!("peer-{index}"));
+        let mut member = live(session);
+        member.active_at = active_at;
+        member
+    };
+
+    let oldest = peer(1, Some(now - 30 * MINUTE));
+    let newest = peer(2, Some(now - 5 * MINUTE));
+    let unknown = peer(3, None);
+    let middle = peer(4, Some(now - 15 * MINUTE));
+
+    let (shown, omitted) = ranked([&oldest, &unknown, &middle, &newest], |_| false, 10);
+    assert!(omitted.is_empty());
+    let titles: Vec<&str> = shown
+        .iter()
+        .map(|member| member.session.title.as_deref().unwrap())
+        .collect();
+    assert_eq!(titles, ["peer-2", "peer-4", "peer-1", "peer-3"]);
+    assert_eq!(
+        session_row(&newest, None, Detail::Sparse, now)["active_at"],
+        json!((now - 5 * MINUTE) / 1000)
+    );
+    assert!(
+        context(&Row::from(&newest), 8, false, None, now).contains("active 5 min ago"),
+        "{}",
+        context(&Row::from(&newest), 8, false, None, now)
+    );
+}
+
+#[test]
+fn tree_format_member_line_shows_limit_failure_and_active_at() {
+    const MINUTE: u64 = 60_000;
+    let now = 3_600_000;
+
+    let mut limited = live(entry());
+    limited.session.title = Some("Rate-limited worker".into());
+    limited.failure = Some("Claude weekly limit reached · resets 3pm".into());
+    limited.limit = Some(UsageLimit {
+        summary: "Claude weekly limit reached".into(),
+        reset: Some("3pm".into()),
+        resets_at: Some((now / 1000 + 2 * 3600) as i64),
+    });
+    limited.active_at = Some(now - 15 * MINUTE);
+    let limited_line = format_member_line_at(&limited, now);
+    assert!(
+        limited_line.contains("stopped, resets in 2 hr: Claude weekly limit reached"),
+        "{limited_line}"
+    );
+    assert!(limited_line.contains("active 15 min ago"), "{limited_line}");
+    assert!(
+        !limited_line.contains("failed:"),
+        "the limit already says what failed: {limited_line}"
+    );
+
+    let mut failed = live(entry());
+    failed.session.title = Some("Failed worker".into());
+    failed.failure = Some("provider\nexited\u{1b}status 1".into());
+    failed.active_at = Some(now - 10 * MINUTE);
+    let failed_line = format_member_line_at(&failed, now);
+    assert!(
+        failed_line.contains("failed: provider exited status 1"),
+        "{failed_line}"
+    );
+    assert!(failed_line.contains("active 10 min ago"), "{failed_line}");
+    assert!(!failed_line.contains('\u{1b}'), "{failed_line:?}");
 }
 
 /// #2073: a conversation no pane shows says so in both listings.
@@ -1949,8 +2129,16 @@ fn rows_say_whose_agent_runs_need_attention() {
     assert_eq!(row(Relation::Peer, State::Succeeded), "");
     assert_eq!(row(Relation::Peer, State::Failed), "agent run failed");
     assert_eq!(
+        row(Relation::Peer, State::Interrupted),
+        "agent run outcome unknown"
+    );
+    assert_eq!(
         row(Relation::Parent, State::Waiting),
         "my parent, run waiting for input"
+    );
+    assert_eq!(
+        row(Relation::Parent, State::Interrupted),
+        "my parent, run outcome unknown"
     );
     assert_eq!(row(Relation::Parent, State::Running), "my parent");
     assert_eq!(

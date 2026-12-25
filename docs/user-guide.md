@@ -279,7 +279,7 @@ last column.
 | Show or hide every pane's inspector (also the inspectors button at the top right) | `Alt+Shift+I` | `Cmd+Option+Shift+I` |
 | Show projects needing attention / all projects | `Alt+A` | `Cmd+Option+A` |
 | Move from a chat's message box to the request or question waiting for you; `Escape` leaves a question unanswered | `Shift+Tab` | `Shift+Tab` |
-| Next / previous agent to look at: waiting for you, failed, then unread | `Alt+Shift+A` / `Alt+Shift+Z` | `Cmd+Option+Shift+A` / `Cmd+Option+Shift+Z` |
+| Next / previous agent to look at: waiting for you, failed, out of usage, unknown outcome, then unread | `Alt+Shift+A` / `Alt+Shift+Z` | `Cmd+Option+Shift+A` / `Cmd+Option+Shift+Z` |
 | Open worktrees | `Ctrl+Shift+E` | `Cmd+Shift+E` |
 | Open candidates (while **Show candidates** is on) | `Ctrl+Shift+K` | `Cmd+Shift+K` |
 | Open settings | `Ctrl+Comma` | `Cmd+Comma` |
@@ -3080,9 +3080,10 @@ dropped, a notice says how many. Closing the terminal deletes its output.
   and around again. While the pointer is over the list they hold still, so no
   row moves as you press it, and the bell counts what arrived meanwhile.
 - `Alt+Shift+A` goes through every agent to look at, in any project: those
-  waiting for you first, then the failed ones, then the finished ones you
-  haven't read, and around again. `Alt+Shift+Z` goes the other way. To return to
-  where you were, press `Alt+Tab`, or `Ctrl+Tab` for a tab of the same channel. The
+  waiting for you first, then the failed ones, then those out of usage, then
+  unread runs with an unknown outcome, then the finished ones you haven't read,
+  and around again. `Alt+Shift+Z` goes the other way. To return to where you
+  were, press `Alt+Tab`, or `Ctrl+Tab` for a tab of the same channel. The
   command palette has both, as **Next agent to look at** and **Previous agent to look
   at**.
 - **Mark as read** in a channel's or worktree's menu clears what is unread

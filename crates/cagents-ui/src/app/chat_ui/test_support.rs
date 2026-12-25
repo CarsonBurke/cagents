@@ -57,6 +57,44 @@ pub(in crate::app) fn a11y_nodes(
     tree.root().iter().chain(tree.children())
 }
 
+/// Shows the chat at `target`, and answers the read made for that with
+/// `snapshot`: the pane has the conversation as it is.
+pub(super) fn catch_up(app: &mut Cagents, target: Target, mut snapshot: Snapshot) {
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.show(true);
+    snapshot.generation += 1;
+    runtime
+        .handle()
+        .unwrap()
+        .deliver_snapshot_for_test(snapshot);
+    runtime.refresh();
+}
+
+/// [`catch_up`] with a chat that nothing happened to.
+pub(super) fn bring_in_sight(app: &mut Cagents, target: Target) {
+    let runtime = app.chat_runtime(target).unwrap();
+    let latest = (*runtime.handle().unwrap().snapshot()).clone();
+    catch_up(app, target, latest);
+}
+
+/// What the chat in `card` has for a screen reader to say, beyond what it
+/// draws.
+pub(super) fn announced(app: &Cagents, card: CardId) -> Vec<String> {
+    let mut chat = app.chat_view(card);
+    let renderer = crate::app::tests::headless_renderer();
+    let (tree, node) = laid_out(&mut chat, &renderer, iced::Size::new(900.0, 980.0));
+    let nodes = chat.as_widget().a11y_nodes(
+        iced::advanced::Layout::new(&node),
+        &tree,
+        iced::mouse::Cursor::Unavailable,
+    );
+    a11y_nodes(&nodes)
+        .map(iced_accessibility::A11yNode::node)
+        .filter(|node| node.role() == iced_accessibility::accesskit::Role::Status)
+        .filter_map(|node| node.label().map(str::to_owned))
+        .collect()
+}
+
 /// Where the button labelled `label` in `tree` is.
 pub(in crate::app) fn button_bounds(
     tree: &iced_accessibility::A11yTree,
@@ -230,6 +268,63 @@ pub(super) fn operated<O: iced::advanced::widget::Operation>(
         &mut operation,
     );
     operation
+}
+
+/// The focus ring of each text Tab stops on in `element`, laid out within
+/// `size`, and the content of the scroll area around it, in reading order.
+pub(super) fn text_rings(
+    element: &mut Element<'_, Message>,
+    size: iced::Size,
+) -> Vec<(iced::Rectangle, iced::Rectangle)> {
+    use iced::advanced::widget::{Id, Operation, operation};
+
+    /// How far out of its text a ring is drawn: `FOCUS_RING_GAP` in
+    /// `vendor/libcosmic/src/widget/selectable_text.rs`.
+    const RING: f32 = 3.0;
+
+    #[derive(Default)]
+    struct Rings {
+        /// The content of the scroll area being walked.
+        content: Option<iced::Rectangle>,
+        /// That of the one about to be.
+        next: Option<iced::Rectangle>,
+        found: Vec<(iced::Rectangle, iced::Rectangle)>,
+    }
+    impl Operation for Rings {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            let around = self.content;
+            self.content = self.next.take().or(around);
+            visit(self);
+            self.content = around;
+        }
+        fn scrollable(
+            &mut self,
+            _id: Option<&Id>,
+            _bounds: iced::Rectangle,
+            content_bounds: iced::Rectangle,
+            _translation: iced::Vector,
+            _state: &mut dyn operation::Scrollable,
+        ) {
+            self.next = Some(content_bounds);
+        }
+        fn focusable(
+            &mut self,
+            _id: Option<&Id>,
+            bounds: iced::Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if state.is_focus_stop()
+                && !state.is_control()
+                && let Some(content) = self.content
+            {
+                self.found.push((bounds.expand(RING), content));
+            }
+        }
+    }
+
+    let renderer = crate::app::tests::headless_renderer();
+    let (mut tree, node) = laid_out(element, &renderer, size);
+    operated(element, &mut tree, &node, &renderer, Rings::default()).found
 }
 
 /// Each text `element` draws when laid out within `size`.

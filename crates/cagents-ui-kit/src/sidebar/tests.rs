@@ -9451,6 +9451,7 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
                 device,
                 primary: false,
                 known_pull_request: false,
+                unborn: false,
                 steward: false,
             },
             Some(1),
@@ -9651,6 +9652,99 @@ fn a_refused_pull_request_entry_says_why_and_sends_nothing() {
             "{github:?}"
         );
     }
+}
+
+/// An unborn branch has no commits to start a worktree from, so that entry is
+/// greyed with what makes it usable while Copy branch stays enabled. A normal
+/// branch whose status has not arrived yet is never treated as unborn.
+#[test]
+fn an_unborn_branch_disables_new_worktree_from_this_branch_with_a_reason() {
+    const NEW_WORKTREE: &str = "New worktree from this branch…";
+    const REASON: &str = "Commit something first";
+    let record = WorktreeRecord {
+        id: WorktreeId::from_uuid(Uuid::from_u128(19)),
+        path: PathBuf::from("/repo"),
+        created_at_unix_ms: None,
+        head_oid: None,
+        branch: Some("refs/heads/main".into()),
+        detached: false,
+        bare: false,
+        lock: Default::default(),
+        prunable_reason: None,
+    };
+    let loading = SidebarWorktree::from_repository(&record, None);
+    assert!(
+        !loading.unborn,
+        "missing status must not assume an unborn branch"
+    );
+
+    let unborn_status = StatusSnapshot {
+        head: HeadState::Unborn {
+            branch: Some("main".into()),
+        },
+        ..StatusSnapshot::default()
+    };
+    let mut row = SidebarWorktree::from_repository(&record, Some(&unborn_status));
+    assert!(row.unborn);
+    assert!(row.shows_status(&unborn_status));
+
+    let committed_status = StatusSnapshot {
+        head: HeadState::Branch {
+            name: "main".into(),
+            oid: "a".repeat(40),
+        },
+        ..StatusSnapshot::default()
+    };
+    assert!(
+        !row.shows_status(&committed_status),
+        "leaving unborn state must not be skipped as an unchanged status"
+    );
+    row.apply_status(&committed_status);
+    assert!(!row.unborn);
+
+    let project = project_id(17);
+    let checkout = |has_branch, unborn| {
+        context_controls(
+            widget::Space::new().width(900).height(900),
+            project,
+            Some(record.id),
+            false,
+            true,
+            has_branch,
+            GitHubOffer::Absent,
+            ProjectMenus {
+                unborn,
+                ..ProjectMenus::default()
+            },
+            Some(1),
+            RowOffers::default(),
+        )
+    };
+    for text in [NEW_WORKTREE, REASON] {
+        assert_eq!(
+            chosen_in_menu(checkout(true, true), text),
+            Some(Vec::new()),
+            "{text}"
+        );
+    }
+    assert_eq!(
+        chosen_in_menu(checkout(true, true), "Copy branch"),
+        Some(vec![SidebarAction::ProjectCommand {
+            project_id: project,
+            worktree_id: Some(record.id),
+            command: ProjectCommand::CopyBranch,
+        }])
+    );
+    assert_eq!(chosen_in_menu(checkout(true, false), REASON), None);
+    assert_eq!(
+        chosen_in_menu(checkout(true, false), NEW_WORKTREE),
+        Some(vec![SidebarAction::ProjectCommand {
+            project_id: project,
+            worktree_id: Some(record.id),
+            command: ProjectCommand::NewWorktreeFromBranch,
+        }])
+    );
+    assert_eq!(chosen_in_menu(checkout(false, true), REASON), None);
 }
 
 #[test]

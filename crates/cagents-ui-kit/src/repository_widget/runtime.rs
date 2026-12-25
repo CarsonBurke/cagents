@@ -444,8 +444,11 @@ impl RepositoryRuntime {
         // A saved place names a row that is about to be another.
         let other = 1 - self.diff_mode_index();
         self.viewports.diff[other] = None;
+        if self.viewports.diff.iter().all(Option::is_none) {
+            self.viewports.diff_basis = None;
+        }
         for (_, anchors) in &mut self.retained_viewports {
-            anchors.diff = [None; 2];
+            anchors.clear_diff();
         }
         // So does one still waiting, unless it is above the rows. The rows on
         // screen are at it, and are followed to the next ones.

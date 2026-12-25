@@ -1,6 +1,6 @@
 //! Native tools for remote files and source control. They never resolve a
 //! selected device's path through the local filesystem.
-use super::worktree_dialog::{error_note, field};
+use super::worktree_dialog::{error_note, error_text, field};
 use super::*;
 use crate::device_service::{FileSaveFailure, GitOperation, Operation, ReadFailure, Reply, editor};
 use crate::editor::unsaved::{self, UnsavedCopy};
@@ -2568,7 +2568,11 @@ impl Cagents {
             return Task::none();
         };
         if let Some(index) = self.device_ui.devices.iter().position(|name| name == asked) {
-            return self.update_device(Action::Device(index));
+            let switched = self.update_device(Action::Device(index));
+            if self.device_ui.asked_switch.is_some() {
+                return switched;
+            }
+            return Task::batch([switched, self.leave_device_banner()]);
         }
         self.status = Some(TransientNotice::warning(
             Raised::Asked,
@@ -2576,7 +2580,7 @@ impl Cagents {
         ));
         self.device_ui.asked_switch = None;
         self.keep_unsent_changes(LeavingBy::SwitchDevice);
-        Task::none()
+        self.leave_device_banner()
     }
 
     pub(super) fn update_device(&mut self, action: Action) -> Task<Message> {
@@ -2651,7 +2655,11 @@ impl Cagents {
         };
         if let Action::Menu(open) = action {
             if !(open && self.settings.show_status_bar && !self.modal_is_open()) {
+                let left = !open && self.device_menu_open();
                 self.chrome_ui.close_popup(chrome_ui::Popup::Device);
+                if left {
+                    return self.leave_popup(None, chrome_ui::Popup::Device.opener());
+                }
                 return Task::none();
             }
             self.dismiss_chat_picker();
@@ -2791,13 +2799,13 @@ impl Cagents {
             }
             Action::StayOnDevice => {
                 self.device_ui.asked_switch = None;
-                return Task::none();
+                return self.leave_device_banner();
             }
             Action::KeepBothWindows => {
                 self.device_ui.ready_switch = None;
                 self.withdraw_switch_refusal();
                 self.keep_unsent_changes(LeavingBy::SwitchDevice);
-                return Task::none();
+                return self.leave_device_banner();
             }
             Action::SwitchDestinationChecked {
                 slot,
@@ -4420,42 +4428,80 @@ impl Cagents {
         self.chrome_ui.open_popup() == Some(chrome_ui::Popup::Device)
     }
 
-    pub(super) fn device_switch_banner(&self) -> Element<'_, Message> {
-        let opened = self.device_ui.ready_switch.is_some();
-        let device = match (&self.device_ui.ready_switch, &self.device_ui.asked_switch) {
-            (Some(opened), _) => device_label(&opened.device),
-            (None, Some(asked)) => device_label(asked),
-            (None, None) => return iced::widget::Space::new().height(Length::Shrink).into(),
-        };
-        let enabled = !self.device_ui.busy && !self.modal_is_open();
-        // What holds the switch, for as long as it does. A switch finishing
-        // is itself a device operation, which isn't the person's to resolve.
-        let blocker = if self.device_ui.busy {
+    /// The heading of the banner for a switch that waits on this window, or
+    /// that asks before anything connects.
+    fn device_switch_heading(&self) -> Option<String> {
+        match (&self.device_ui.ready_switch, &self.device_ui.asked_switch) {
+            (Some(opened), _) => Some(format!(
+                "{} is open in another window",
+                device_label(&opened.device)
+            )),
+            (None, Some(asked)) => Some(format!("Switch to {}?", device_label(asked))),
+            (None, None) => None,
+        }
+    }
+
+    /// What holds the switch the banner is for, for as long as it does. A
+    /// switch finishing is itself a device operation, which isn't the
+    /// person's to resolve.
+    fn device_switch_held(&self) -> Option<&'static str> {
+        if self.device_ui.busy {
             Some("Wait for the device operation to finish.")
         } else {
             self.device_switch_blocker()
+        }
+    }
+
+    /// What the banner says under its heading.
+    fn device_switch_advice(&self) -> Cow<'static, str> {
+        if let Some(held) = self.device_switch_held() {
+            return Cow::Borrowed(held);
+        }
+        match self.changes_lost_by_switch() {
+            Some(lost) => Cow::Owned(lost),
+            None if self.device_ui.ready_switch.is_some() => {
+                Cow::Borrowed("Finish switching to close this window.")
+            }
+            None => {
+                Cow::Borrowed("Nothing is waiting to be saved now. You can go on with the switch.")
+            }
+        }
+    }
+
+    /// What [`Self::device_switch_banner`] tells a screen reader as it comes
+    /// over the status bar with the keyboard still where it was: its heading,
+    /// and what it asks for, which changes under the same heading.
+    pub(super) fn device_switch_said(&self) -> (Option<String>, Option<String>) {
+        self.device_switch_heading()
+            .map(|heading| (heading, self.device_switch_advice().into_owned()))
+            .unzip()
+    }
+
+    /// The keyboard once a banner over the status bar goes along with the
+    /// control it was on: the focused pane's, unless it is elsewhere by now.
+    pub(super) fn leave_device_banner(&mut self) -> Task<Message> {
+        if crate::interaction::pointer_pressed_last() {
+            return Task::none();
+        }
+        if let Some(card) = self.workspace.focused() {
+            self.rest_after_answer_key(card);
+        }
+        self.focus_pane_keyboard_on_activation()
+    }
+
+    pub(super) fn device_switch_banner(&self) -> Element<'_, Message> {
+        let Some(heading) = self.device_switch_heading() else {
+            return iced::widget::Space::new().height(Length::Shrink).into();
         };
-        let lost = blocker
-            .is_none()
-            .then(|| self.changes_lost_by_switch())
-            .flatten();
+        let opened = self.device_ui.ready_switch.is_some();
+        let enabled = !self.device_ui.busy && !self.modal_is_open();
+        let held = self.device_switch_held().is_some();
+        let loses = !held && self.changes_lost_by_switch().is_some();
         let description = widget::column::with_children(vec![
-            design::heading(if opened {
-                format!("{device} is open in another window")
-            } else {
-                format!("Switch to {device}?")
-            })
-            .into(),
-            design::body(match (blocker, &lost) {
-                (Some(blocker), _) => Cow::Borrowed(blocker),
-                (None, Some(lost)) => Cow::Owned(lost.clone()),
-                (None, None) if opened => Cow::Borrowed("Finish switching to close this window."),
-                (None, None) => Cow::Borrowed(
-                    "Nothing is waiting to be saved now. You can go on with the switch.",
-                ),
-            })
-            .wrapping(iced::widget::text::Wrapping::Word)
-            .into(),
+            design::heading(heading).into(),
+            design::body(self.device_switch_advice())
+                .wrapping(iced::widget::text::Wrapping::Word)
+                .into(),
         ])
         .spacing(space::XXS)
         .width(Length::Fill);
@@ -4469,7 +4515,7 @@ impl Cagents {
                     .on_press_maybe(enabled.then_some(Message::Device(Action::StayOnDevice)))
                     .into()
             },
-            if lost.is_some() {
+            if loses {
                 crate::ui_controls::button::destructive("Switch anyway")
                     .on_press_maybe(enabled.then_some(Message::Device(Action::SwitchAnyway)))
                     .into()
@@ -4479,9 +4525,7 @@ impl Cagents {
                 } else {
                     "Switch"
                 })
-                .on_press_maybe(
-                    (enabled && blocker.is_none()).then_some(Message::Device(Action::FinishSwitch)),
-                )
+                .on_press_maybe((enabled && !held).then_some(Message::Device(Action::FinishSwitch)))
                 .into()
             },
         ])
@@ -4612,7 +4656,7 @@ impl Cagents {
                 ))
                 .height(Length::Shrink),
                 // The chooser is a popover, on the elevated surface.
-                design::component_base,
+                design::floating_fill,
             ))
             .max_height(280)
             .into(),
@@ -4724,6 +4768,7 @@ impl Cagents {
                     .class(cosmic::theme::Text::Custom(design::muted_text))
                     .into()
             };
+            let name_problem = state.connection_name_problem();
             let mut rows = vec![
                 design::title("Connect to a device").into(),
                 design::body(
@@ -4752,12 +4797,23 @@ impl Cagents {
                         .name("Name")
                         .on_input(|value| Message::Device(Action::ConfigName(value)))
                         .on_submit_maybe(submit().map(|submit| move |_| submit.clone())),
-                    Some(match state.connection_name_problem() {
-                        Some(problem) => error_note(problem),
-                        None => note(
-                            "How cagents lists it. Up to 16 letters, digits, - or _.",
-                        ),
-                    }),
+                    Some(
+                        widget::column::with_children(vec![
+                            match name_problem {
+                                Some(problem) => Element::from(error_text(problem)),
+                                None => note(
+                                    "How cagents lists it. Up to 16 letters, digits, - or _.",
+                                ),
+                            },
+                            // Once typing pauses, rather than at each key
+                            // that brings or takes the problem.
+                            crate::interaction::said_on_change(
+                                widget::Id::new("dialog.device.name.problem"),
+                                name_problem.map(str::to_owned),
+                            ),
+                        ])
+                        .into(),
+                    ),
                 ),
                 field(
                     "Location of cagents on that device",

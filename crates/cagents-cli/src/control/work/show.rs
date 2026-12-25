@@ -27,6 +27,10 @@ use std::path::PathBuf;
 const NOBODY: &str = "No chat or terminal on this computer is known to have worked on it.";
 /// Said there instead when it could not be looked up by all of its names.
 const UNSURE: &str = "The lookup of who worked on it was incomplete, and found nobody.";
+/// Said beneath a table that lists only chats open in the worktree, before
+/// any edits, commits, pushes or pull request activity have been recorded.
+const NO_RECORDED_WORK: &str =
+    "No edits, commits, pushes or pull request activity have been recorded yet.";
 
 pub(super) fn show(
     subject: &str,
@@ -230,12 +234,14 @@ fn show_human(shown: &Shown, program: &str, width: usize, now_ms: u64) -> String
         sessions.push_str(&more);
     }
     let unheld = if unworked && !shown.present.is_empty() {
-        Some(nobody.to_owned())
-    } else {
-        (shown.holder.is_none() && !unworked).then(|| {
+        Some(NO_RECORDED_WORK.to_owned())
+    } else if !unworked && shown.holder.is_none() {
+        Some(
             "No chat or terminal is known to have opened it, pushed to its branch or edited files there."
-                .to_owned()
-        })
+                .to_owned(),
+        )
+    } else {
+        None
     };
     // Nobody is waited for while a turn runs, so its work shows once it is
     // read, within a minute.

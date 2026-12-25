@@ -485,7 +485,8 @@ impl Cagents {
                     Ok(Success { unchanged, note }) => {
                         state.release.older = None;
                         // Its new cagents may answer what the old one couldn't.
-                        let reread = self.device_updated_github();
+                        let reread =
+                            Task::batch([self.device_updated_github(), self.leave_device_banner()]);
                         let summary = if unchanged {
                             format!(
                                 "{} already had a cagents this computer can use.",
@@ -548,7 +549,7 @@ impl Cagents {
                     state.release.dismissed = true;
                 }
                 state.run = None;
-                Task::none()
+                self.leave_device_banner()
             }
         }
     }
@@ -682,7 +683,7 @@ pub(super) fn strip<'a, M: Clone + 'static>(
         (None, Some(blocked)) if need.sendable() => Some(blocked.to_owned()),
         _ => detail,
     };
-    let mut text = vec![design::heading(heading).into()];
+    let mut text = vec![design::announced(design::heading(heading)).into()];
     if let Some(detail) = detail {
         text.push(design::caption(detail).into());
     }

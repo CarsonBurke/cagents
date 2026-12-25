@@ -1296,6 +1296,7 @@ impl Page {
                         let worktree = (delete_worktree && !candidate.worktree_gone)
                             .then(|| candidate.worktree.clone());
                         self.set_candidate(*candidate);
+                        self.read.cancel();
                         let mut effects = self.refresh();
                         effects.extend(worktree.map(Effect::DeleteWorktree));
                         effects
@@ -1328,7 +1329,10 @@ impl Page {
                     Ok(candidate) => {
                         let channel = candidate.channel;
                         self.set_candidate(*candidate);
-                        channel.map(Effect::OpenChannel).into_iter().collect()
+                        self.read.cancel();
+                        let mut effects = self.refresh();
+                        effects.extend(channel.map(Effect::OpenChannel));
+                        effects
                     }
                     Err(error) => {
                         self.notice = Some(format!(
