@@ -5,7 +5,7 @@
 //! A chat never started has no transcript to be found by, so its kept draft
 //! is all that lists it.
 use super::*;
-use crate::model::KeptChatDraft;
+use crate::model::{KeptChatDraft, SentAfter};
 
 /// The most of one message the preview lays out, whose lines hold it to less.
 const SHOWN_CHARS: usize = 2_000;
@@ -176,6 +176,14 @@ impl Cagents {
     /// The drafts panes closed here keep for the open chat `entry`, oldest
     /// first.
     fn kept_for_open_chat(&self, entry: &SavedConversation) -> Vec<&KeptChatDraft> {
+        self.closed_panes_of_open_chat(entry)
+            .iter()
+            .filter_map(|card| self.durable.kept_chat_drafts.get(card))
+            .collect()
+    }
+
+    /// The panes that keep those drafts, in the same order.
+    fn closed_panes_of_open_chat(&self, entry: &SavedConversation) -> Vec<CardId> {
         let mut kept = if self.open_outside_window(entry) {
             self.kept_text_of(&entry.session)
         } else {
@@ -183,14 +191,13 @@ impl Cagents {
                 .map_or_else(Vec::new, |card| self.kept_text_for(card))
         };
         kept.sort_unstable();
-        kept.iter()
-            .filter_map(|(_, card)| self.durable.kept_chat_drafts.get(card))
-            .collect()
+        kept.into_iter().map(|(_, card)| card).collect()
     }
 
     /// Copies the words kept here for the chat `entry`, which another window
-    /// has open, so the person can go on with them there. They stay kept: a
-    /// copy is easily lost. `None` where no words are kept.
+    /// has open, so the person can go on with them there. They stay kept, as
+    /// a copy is easily lost, but from then on may have been sent. `None`
+    /// where no words are kept.
     pub(super) fn copy_unsent_words(&mut self, entry: &SavedConversation) -> Option<Task<Message>> {
         let kept = self.kept_for_open_chat(entry);
         let words: Vec<_> = kept
@@ -202,12 +209,29 @@ impl Cagents {
         }
         let words = words.join("\n");
         let mut said = "This chat is open in another window, so its unsent message was copied. Paste it there.".to_owned();
-        if kept.iter().any(|draft| files(draft, true).next().is_some()) {
-            said.push_str(" Its files stay kept here.");
-        }
+        said.push_str(
+            if kept.iter().any(|draft| files(draft, true).next().is_some()) {
+                " It stays kept here too, with its files."
+            } else {
+                " It stays kept here too."
+            },
+        );
         if kept.iter().any(|draft| in_doubt(draft, true)) {
             said.push_str(" It may have been sent already, so check the chat first.");
         }
+        for card in self.closed_panes_of_open_chat(entry) {
+            let drafts = &mut Arc::make_mut(&mut self.durable).kept_chat_drafts;
+            // This window doesn't see what is sent in the other one, so
+            // nothing can tell later which message was this.
+            if let Some(draft) = drafts.get_mut(&card)
+                && !draft.sending
+                && !draft.text.trim().is_empty()
+            {
+                draft.sending = true;
+                draft.sent_after = SentAfter::Unseen;
+            }
+        }
+        self.persist();
         let copied = self.handle_chat_ui(chat_ui::Action::CopyLiteral(words));
         self.close_resume();
         self.status = Some(TransientNotice::success(Raised::Asked, said));

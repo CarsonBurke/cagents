@@ -5057,11 +5057,23 @@ fn unsent_text_of_a_chat_open_in_another_window_is_found_and_copied() {
         contents,
         "Ask about the zeppelin\nand its price\nThen the shed"
     );
-    assert_eq!(app.durable.kept_chat_drafts, before);
+    // The words stay, but may since have been sent in the other window.
+    let mut copied = before;
+    for draft in copied.values_mut() {
+        draft.sending = true;
+        draft.sent_after = crate::model::SentAfter::Unseen;
+    }
+    assert_eq!(app.durable.kept_chat_drafts, copied);
     assert_eq!(app.workspace.order().count(), panes);
     assert!(!app.resume_ui.open);
     let said = &app.status.as_ref().unwrap().message;
     assert!(said.contains("its unsent message was copied"), "{said}");
+    assert!(said.ends_with("It stays kept here too."), "{said}");
+
+    app.resume_ui.open = true;
+    let generation = app.resume_ui.generation;
+    list(&mut app, generation, vec![there.clone()]);
+    assert_eq!(row_label(&app, there.card), Some("May not have been sent"));
 }
 
 #[test]
