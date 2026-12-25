@@ -1,5 +1,7 @@
 use std::path::Path;
 
+use url::Url;
+
 use cagents::{
     github::{GitHubRepoKey, PullRequest},
     github_identity::PullRequestKey,

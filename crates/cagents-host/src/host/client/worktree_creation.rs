@@ -130,7 +130,7 @@ pub(super) fn answer(
         .map(|prepared| Reply::PullRequest(Box::new(prepared))),
     };
     reply
-        .and_then(|reply| reply.encode())
+        .and_then(|reply| reply.without_credentials().encode())
         .and_then(|reply| {
             if reply.len() > MAX_REPLY_BYTES {
                 return Err("There is more of this than fits in one answer.".into());

@@ -17,14 +17,13 @@ use std::{
 use cagents_mobile_api as api;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use url::Url;
 
 use cagents::{
     control::{ControlClient, ControlError},
     digest::hex,
     github::{
         CreatePullRequestRequest, CreationRefusal, GitHubAvailability, PullRequestCreationOutcome,
-        remote_repository_key,
+        remote_repository_key, shown_address,
     },
     repository::{
         ChangeArea, ChangeKind, ChangedPath, CommitOutcome, CommitRequest, MutationFailure,
@@ -1303,31 +1302,6 @@ fn split_remote(remotes: &[RemoteRecord], name: &str) -> Option<(String, String)
 /// The project's base as its repository names it: `main` for `origin/main`.
 fn base_branch(remotes: &[RemoteRecord], base: &str) -> String {
     split_remote(remotes, base).map_or_else(|| base.to_owned(), |(_, branch)| branch)
-}
-
-/// `address`, which a push goes to, without what signs it in.
-fn shown_address(address: &str) -> String {
-    if let Some(key) = remote_repository_key(address) {
-        return key.gh_selector();
-    }
-    if address.contains("://") {
-        let Ok(url) = Url::parse(address) else {
-            return "an address that can't be read".into();
-        };
-        let port = url
-            .port()
-            .map(|port| format!(":{port}"))
-            .unwrap_or_default();
-        return format!("{}{port}{}", url.host_str().unwrap_or_default(), url.path());
-    }
-    // `user@host:path`, or a path on this computer.
-    match address.split_once(':') {
-        Some((host, path)) if !host.contains('/') => {
-            let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
-            format!("{host}:{path}")
-        }
-        _ => address.to_owned(),
-    }
 }
 
 /// A title and description to begin with, from what the commits say.

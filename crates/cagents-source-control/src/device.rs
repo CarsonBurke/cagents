@@ -171,6 +171,7 @@ fn repository(
         )
     }
     .map_err(|error| error.to_string())?
+    .without_credentials()
     .bounded(MAX_REMOTE_DIFF_SIDE_BYTES);
     let encoded = serde_json::to_string(&reply).map_err(|error| error.to_string())?;
     if encoded.len() > reply_limit {
