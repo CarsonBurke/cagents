@@ -198,6 +198,8 @@ pub(super) fn folded(line: &str, width: usize) -> String {
     const TAB_STOP: usize = 8;
     let after = |columns: usize, character: char| match character {
         '\t' => (columns / TAB_STOP + 1) * TAB_STOP,
+        // Many terminals draw what it follows as an emoji, a column wider.
+        '\u{fe0f}' => columns + 1,
         character => columns + character.width().unwrap_or(0),
     };
     let mut folded = String::with_capacity(line.len());
@@ -282,6 +284,11 @@ mod tests {
         );
         assert_eq!(folded("  abcdefgh", 6), "  abcd\n  efgh");
         assert_eq!(folded("  a\tb\tc", 10), "  a\t\n  b\tc");
+        let hearts = folded(&"❤\u{fe0f}".repeat(20), 10);
+        assert!(
+            hearts.lines().all(|line| line.matches('❤').count() <= 5),
+            "{hearts}"
+        );
         let padded = folded(&format!("  a{}Account: b", " ".repeat(50)), 20);
         assert!(padded.lines().skip(1).all(|line| line.starts_with("  ")));
         assert!(padded.ends_with("  Account: b"), "{padded}");
