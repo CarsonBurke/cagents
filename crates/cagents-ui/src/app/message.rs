@@ -896,6 +896,7 @@ pub enum Message {
     UpdateUi(update_ui::Action),
     UpdateResume(update_resume::Action),
     MovedPane(pane_follow::Action),
+    Landing(keyboard_focus::LandingEvent),
     WorktreeRestore(worktree_restore::Action),
     NoticeRow(notice_row::Action),
     MissingCheckout(channel_ui::missing_checkout::Action),
