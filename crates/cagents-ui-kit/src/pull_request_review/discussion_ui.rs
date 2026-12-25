@@ -1701,6 +1701,7 @@ impl State {
                 {
                     return ActionTask::none();
                 }
+                self.close_unwritten_comment();
                 let authority = self.authority().expect("loaded review authority");
                 if let Some(composer) = &mut self.discussion.composer {
                     // What is written about one file can't become a comment
@@ -1711,9 +1712,7 @@ impl State {
                             .all(|file| file.entry.path.display() != path)
                     };
                     if matches!(&composer.destination, Destination::Line(open)
-                        if open.path == anchor.path
-                            || composer.content.text().trim().is_empty()
-                            || gone(&open.path))
+                        if open.path == anchor.path || gone(&open.path))
                         && discussion::same_identity(
                             &composer.authority.context,
                             &authority.context,
@@ -1742,6 +1741,7 @@ impl State {
                 {
                     return ActionTask::none();
                 }
+                self.close_unwritten_comment();
                 if self.discussion.composer.is_some() {
                     self.notice = Some("Save or cancel the open comment first.".into());
                     return ActionTask::none();
@@ -1752,6 +1752,7 @@ impl State {
                 return self.focus_composer();
             }
             Action::Reply(id) => {
+                self.close_unwritten_comment();
                 if self.discussion.composer.is_some() {
                     self.notice = Some("Save or cancel the open comment first.".into());
                     return ActionTask::none();
@@ -1761,6 +1762,7 @@ impl State {
                 return self.focus_composer();
             }
             Action::Edit(id) => {
+                self.close_unwritten_comment();
                 if self.discussion.composer.is_some() {
                     self.notice = Some("Save or cancel the open comment first.".into());
                     return ActionTask::none();
