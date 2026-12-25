@@ -605,6 +605,8 @@ fn lost_connections_are_one_trouble_however_long_each_try_took() {
         stops,
         cause: Some(cause),
         result: ResultSummary::default(),
+        trouble: None,
+        went_on_ms: None,
         prompt: None,
         cut: false,
         counted: true,
