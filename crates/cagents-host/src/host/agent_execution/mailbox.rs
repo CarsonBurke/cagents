@@ -651,6 +651,7 @@ pub(super) fn tell_removed(
         original: message,
         body,
         wait_ms: None,
+        id: MessageId::new(),
     };
     // Reaching the device can take a while, which the person doesn't wait for.
     std::thread::spawn(move || {
