@@ -74,6 +74,14 @@ impl Keys {
         }
     }
 
+    /// Also finds the conversation by `message`, which its summary lacks.
+    pub fn add_said(&mut self, message: &str) {
+        if !self.said.is_empty() {
+            self.said.push('\n');
+        }
+        self.said.push_str(&one_line(message).to_lowercase());
+    }
+
     /// Whether the title or the place has `word` as typed.
     fn name(&self, word: &str) -> bool {
         self.title.contains(word) || self.place.contains(word)
@@ -620,7 +628,11 @@ impl Kept {
                         // Under the lock, so the next search waits for it anew.
                         self.expiring.store(false, Ordering::Release);
                         drop(index);
-                        drop(gone);
+                        // Saving can wait for another's use of the catalog, so
+                        // no search waits for it.
+                        if let Some(mut gone) = gone {
+                            gone.listing.finish();
+                        }
                         return;
                     }
                 }
@@ -720,6 +732,18 @@ mod tests {
                 ..Default::default()
             }),
         )
+    }
+
+    #[test]
+    fn an_added_message_is_found_as_one_that_was_said() {
+        let mut keys = keys("Tidy up", "shop", "check the invoice");
+        let fit = |keys: &Keys, query| Query::new(query).fit(keys);
+        assert_eq!(fit(&keys, "zürich ledger"), None);
+        keys.add_said("Send the LEDGER\nto ZÜRICH");
+        assert_eq!(fit(&keys, "zürich ledger"), Some(Fit::Together));
+        assert_eq!(fit(&keys, "ledger to"), Some(Fit::Said));
+        // One message ends as the next begins.
+        assert_eq!(fit(&keys, "invoice send"), Some(Fit::Words));
     }
 
     #[test]
@@ -950,6 +974,53 @@ mod tests {
         // So does a later one.
         search();
         gone();
+    }
+
+    /// Whoever searched left before everything was read.
+    #[test]
+    fn a_reading_that_goes_unfinished_keeps_what_it_read() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("claude");
+        let transcripts = home.join("projects/shop");
+        std::fs::create_dir_all(&transcripts).unwrap();
+        for _ in 0..=crate::FIRST_PAGE {
+            let id = uuid::Uuid::new_v4();
+            let record = json!({
+                "type": "user", "sessionId": id, "cwd": root.path(),
+                "message": {"role": "user", "content": "Fix the invoice rounding"},
+            });
+            std::fs::write(
+                transcripts.join(format!("{id}.jsonl")),
+                format!("{record}\n"),
+            )
+            .unwrap();
+        }
+        let store = root.path().join("cache/catalog");
+        let account = Account::linked(Provider::Claude, uuid::Uuid::new_v4(), home);
+        let cache = Arc::<Cache>::default();
+        let mut index = Index::open(
+            vec![(account, "Work".into())],
+            Some(store.clone()),
+            cache.clone(),
+        );
+        let cancel = AtomicBool::new(false);
+        index.read = index.listing.read(0, crate::FIRST_PAGE, None, &cancel).read;
+        assert!(index.reading());
+        assert!(!store.exists());
+
+        let kept: &'static Kept = Box::leak(Box::default());
+        *kept.index.lock().unwrap() = Some(index);
+        kept.expire(Duration::from_millis(1));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Arc::strong_count(&cache) > 1 {
+            assert!(Instant::now() < deadline, "the reading stayed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let saved: usize = rusqlite::Connection::open(&store)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM entries", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(saved, crate::FIRST_PAGE);
     }
 
     #[test]

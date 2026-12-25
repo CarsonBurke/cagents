@@ -36,7 +36,7 @@ pub(in crate::app::chat_ui) struct Hit {
 impl Hit {
     /// Whether the person or the agent wrote it. What an older daemon says
     /// nothing of is taken for theirs, so that it is not passed over.
-    fn said(&self) -> bool {
+    pub(in crate::app::chat_ui) fn said(&self) -> bool {
         self.row.author.is_none_or(Author::said)
     }
 }
@@ -365,6 +365,45 @@ impl Whole {
         self.unreached = false;
         self.origin = Some(Some((at, at)));
         self.current = Some(at);
+        self.show_from(start);
+        self.return_to_match();
+    }
+    /// Whether the reader is at a row, though it may have to be found again.
+    pub(super) fn at_row(&self) -> bool {
+        self.current().is_some() || self.found_before().is_some()
+    }
+    /// The search that started over, where it goes back to a match.
+    fn found_before(&self) -> Option<&Again> {
+        (self.again.as_ref()).filter(|again| again.current.is_some())
+    }
+    fn awaited(&self) -> Option<Want> {
+        self.found_before().map_or(self.want, |again| again.want)
+    }
+    /// Whether the match the reader goes to is still to be found.
+    pub(super) fn awaits(&self) -> bool {
+        self.awaited().is_some()
+    }
+    /// Whether that is a newer one than theirs, where they stepped to it.
+    pub(super) fn awaited_step(&self) -> Option<bool> {
+        match self.awaited()? {
+            Want::Next => Some(true),
+            Want::Previous => Some(false),
+            Want::First | Want::Nearest => None,
+        }
+    }
+    /// Has the reader stay at their row, to go to a match in it.
+    pub(super) fn stay_at_row(&mut self) {
+        let start = self.shown().start;
+        self.into_steps = false;
+        self.unreached = false;
+        if let Some(again) = self.again.as_mut().filter(|again| again.current.is_some()) {
+            again.want = Some(Want::Nearest);
+            return;
+        }
+        self.want = None;
+        if let Some(at) = self.current {
+            self.origin = Some(Some((at, at)));
+        }
         self.show_from(start);
         self.return_to_match();
     }

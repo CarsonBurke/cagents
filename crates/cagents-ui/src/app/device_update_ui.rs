@@ -76,6 +76,110 @@ struct Run {
     device: String,
     need: Need,
     status: RunStatus,
+    cancel: Cancel,
+}
+
+/// The update a window started, as far as cancelling it goes.
+#[derive(Default)]
+pub(super) struct Cancel {
+    control: Control,
+    stage: CancelStage,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum CancelStage {
+    /// It isn't this window's to cancel, only to watch.
+    #[default]
+    Watching,
+    Offered,
+    /// Asked to, and yet to be answered.
+    Asked,
+    /// The device has taken over.
+    Withdrawn,
+    /// It was asked to as the device took over.
+    TooLate,
+}
+
+impl Cancel {
+    /// For a new update, or for one that is only watched with `follow`.
+    pub(super) fn of(follow: Option<&Unsettled>) -> Self {
+        Self {
+            control: Control::default(),
+            stage: if follow.is_some() {
+                CancelStage::Watching
+            } else {
+                CancelStage::Offered
+            },
+        }
+    }
+
+    pub(super) fn control(&self) -> Control {
+        self.control.clone()
+    }
+
+    pub(super) fn stage(&self) -> CancelStage {
+        self.stage
+    }
+
+    pub(super) fn ask(&mut self) {
+        if self.stage == CancelStage::Offered {
+            self.stage = CancelStage::Asked;
+            self.control.cancel();
+        }
+    }
+
+    /// The CLI says it can't be cancelled any more.
+    pub(super) fn withdraw(&mut self) {
+        self.stage = match self.stage {
+            CancelStage::Offered => CancelStage::Withdrawn,
+            CancelStage::Asked => CancelStage::TooLate,
+            stage => stage,
+        };
+    }
+}
+
+/// The input of the CLI that runs an update. It takes the end of it, when
+/// this window goes, as a cancellation too.
+#[derive(Clone, Default)]
+pub(super) struct Control(std::sync::Arc<std::sync::Mutex<ControlInput>>);
+
+#[derive(Default)]
+struct ControlInput {
+    asked: bool,
+    input: Option<std::process::ChildStdin>,
+}
+
+impl Control {
+    fn input(&self) -> std::sync::MutexGuard<'_, ControlInput> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Once the CLI has started, even when it was asked before.
+    fn attach(&self, input: std::process::ChildStdin) {
+        let mut control = self.input();
+        control.input = Some(input);
+        if control.asked {
+            control.send();
+        }
+    }
+
+    fn cancel(&self) {
+        let mut control = self.input();
+        control.asked = true;
+        control.send();
+    }
+}
+
+impl ControlInput {
+    fn send(&mut self) {
+        use std::io::Write;
+        // One that has exited has already said how the update ended.
+        if let Some(input) = &mut self.input {
+            let _ = input.write_all(b"cancel\n");
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -131,6 +235,11 @@ pub enum Action {
     Behind(String),
     Start(String),
     Progress(String),
+    Cancel,
+    /// The update can't be cancelled any more.
+    Committed,
+    /// It was cancelled, which this says.
+    Cancelled(String),
     Finished(Result<Success, Failure>),
     Dismiss,
 }
@@ -317,14 +426,19 @@ impl Cagents {
                     .as_ref()
                     .filter(|run| run.device == device)
                     .and_then(|run| run.status.unsettled().cloned());
+                let cancel = Cancel::of(follow.as_ref());
+                let control = cancel.control();
                 self.device_update_ui.run = Some(Run {
                     device: device.clone(),
                     need,
                     status: RunStatus::Running(format!("Checking {device}…")),
+                    cancel,
                 });
-                Task::stream(run_update(device, follow).map(|event| {
+                Task::stream(run_update(device, follow, control).map(|event| {
                     cosmic::Action::App(Message::DeviceUpdate(match event {
                         Event::Line(line) => Action::Progress(line),
+                        Event::Committed => Action::Committed,
+                        Event::Cancelled(message) => Action::Cancelled(message),
                         Event::Finished(result) => Action::Finished(result),
                     }))
                 }))
@@ -336,6 +450,26 @@ impl Cagents {
                 }) = &mut self.device_update_ui.run
                 {
                     *latest = line;
+                }
+                Task::none()
+            }
+            Action::Cancel => {
+                if let Some(run) = &mut self.device_update_ui.run {
+                    run.cancel.ask();
+                }
+                Task::none()
+            }
+            Action::Committed => {
+                if let Some(run) = &mut self.device_update_ui.run {
+                    run.cancel.withdraw();
+                }
+                Task::none()
+            }
+            Action::Cancelled(message) => {
+                // What was offered still is.
+                if self.device_update_running().is_some() {
+                    self.device_update_ui.run = None;
+                    self.status = Some(TransientNotice::success(Raised::Asked, message));
                 }
                 Task::none()
             }
@@ -397,6 +531,7 @@ impl Cagents {
                     Err(failure) => {
                         self.device_update_ui.run = Some(Run {
                             status: failure.into(),
+                            cancel: Cancel::default(),
                             ..run
                         });
                         Task::none()
@@ -423,12 +558,12 @@ impl Cagents {
     pub(super) fn device_update_banner(&self) -> Option<Element<'_, Message>> {
         let subject = self.device_update_subject()?;
         let device = subject.device;
-        let status = self
+        let run = self
             .device_update_ui
             .run
             .as_ref()
-            .filter(|run| run.device == device)
-            .map(|run| &run.status);
+            .filter(|run| run.device == device);
+        let status = run.map(|run| &run.status);
         let enabled = !self.modal_is_open();
         let running = matches!(status, Some(RunStatus::Running(_)));
         Some(strip(
@@ -440,6 +575,10 @@ impl Cagents {
                 .then(|| Message::DeviceUpdate(Action::Start(device.to_owned()))),
             ((subject.offer || matches!(subject.need, Need::Behind(_))) && !running)
                 .then_some(enabled.then_some(Message::DeviceUpdate(Action::Dismiss))),
+            (
+                run.map_or(CancelStage::Watching, |run| run.cancel.stage()),
+                enabled.then_some(Message::DeviceUpdate(Action::Cancel)),
+            ),
         ))
     }
 }
@@ -447,7 +586,8 @@ impl Cagents {
 /// Says which side is older, or that `device` has no cagents, and offers to
 /// send this computer's there: `start` begins it, and `dismiss`, when given,
 /// adds a close button (enabled when it holds a message). `status` follows
-/// the update once it has started. A window's strip and the screen a device
+/// the update once it has started, and `cancel` cancels it for as long as the
+/// stage beside it says it can be. A window's strip and the screen a device
 /// window shows when it cannot reopen both show this.
 pub(super) fn strip<'a, M: Clone + 'static>(
     device: &str,
@@ -456,6 +596,7 @@ pub(super) fn strip<'a, M: Clone + 'static>(
     status: Option<&RunStatus>,
     start: Option<M>,
     dismiss: Option<Option<M>>,
+    (cancelling, cancel): (CancelStage, Option<M>),
 ) -> Element<'a, M> {
     let ours = crate::terminal_ipc::PROTOCOL_VERSION;
     let installing = *need == Need::Install;
@@ -553,6 +694,20 @@ pub(super) fn strip<'a, M: Clone + 'static>(
     {
         text.push(design::caption(report.clone()).into());
     }
+    if running {
+        match cancelling {
+            CancelStage::Withdrawn => {
+                text.push(design::caption("This can’t be cancelled now.").into());
+            }
+            CancelStage::TooLate => text.push(
+                design::caption(format!(
+                    "Too late to cancel: {device} is already installing it."
+                ))
+                .into(),
+            ),
+            CancelStage::Watching | CancelStage::Offered | CancelStage::Asked => {}
+        }
+    }
     let mut row = widget::row::with_children(vec![
         widget::column::with_children(text)
             .spacing(space::XXS)
@@ -589,8 +744,20 @@ pub(super) fn strip<'a, M: Clone + 'static>(
                 .on_press_maybe(start.filter(|_| !running)),
         );
     }
-    // Nothing to dismiss while the update runs: it cannot be stopped
-    // from here.
+    if running && matches!(cancelling, CancelStage::Offered | CancelStage::Asked) {
+        let asked = cancelling == CancelStage::Asked;
+        row = row.push(
+            crate::ui_controls::button::secondary("Cancel")
+                .instead("Cancelling…", asked)
+                .name(if asked {
+                    format!("Cancelling the update of {device}")
+                } else {
+                    format!("Cancel the update of {device}")
+                })
+                .on_press_maybe(cancel.filter(|_| !asked)),
+        );
+    }
+    // Nothing to dismiss while the update runs.
     if let Some(dismiss) = dismiss {
         row = row.push(
             crate::ui_controls::icon_button(Icon::Close, "Dismiss")
@@ -656,6 +823,10 @@ async fn served_release() -> Option<String> {
 
 pub(super) enum Event {
     Line(String),
+    /// The update can't be cancelled any more.
+    Committed,
+    /// It was cancelled, which this says.
+    Cancelled(String),
     Finished(Result<Success, Failure>),
 }
 
@@ -664,19 +835,20 @@ pub(super) enum Event {
 const REPORT_LINES: usize = 12;
 
 /// Runs the CLI's update, streaming its progress lines, then its result. With
-/// `follow` it starts none, and finds out how that one ends.
+/// `follow` it starts none, and finds out how that one ends. `control` can
+/// cancel it.
 pub(super) fn run_update(
     device: String,
     follow: Option<Unsettled>,
+    control: Control,
 ) -> impl iced::futures::Stream<Item = Event> {
     let (sender, receiver) = async_channel::bounded(8);
     let spawned = std::thread::Builder::new()
         .name("device-update".into())
         .spawn(move || {
-            let result = update_device(&device, follow.as_ref(), |line| {
-                let _ = sender.send_blocking(Event::Line(line));
-            });
-            let _ = sender.send_blocking(Event::Finished(result));
+            let ended = update_device(&device, follow.as_ref(), &control, &sender);
+            let _ =
+                sender.send_blocking(ended.unwrap_or_else(|failure| Event::Finished(Err(failure))));
         });
     let failed = spawned.err().map(|error| {
         Event::Finished(Err(Failure {
@@ -691,7 +863,7 @@ pub(super) fn run_update(
 /// The CLI's arguments for updating `device`, or for finding out how the
 /// update to `follow` ends.
 fn update_arguments<'a>(device: &'a str, follow: Option<&'a Unsettled>) -> Vec<&'a str> {
-    let mut arguments = vec!["--json", "device", "update", device];
+    let mut arguments = vec!["--json", "device", "update", device, "--controlled"];
     match follow {
         None => arguments.push("--yes"),
         Some(Unsettled { before, .. }) => {
@@ -707,9 +879,10 @@ fn update_arguments<'a>(device: &'a str, follow: Option<&'a Unsettled>) -> Vec<&
 fn update_device(
     device: &str,
     follow: Option<&Unsettled>,
-    mut progress: impl FnMut(String),
-) -> Result<Success, Failure> {
-    use std::io::{BufRead, Read};
+    control: &Control,
+    sender: &async_channel::Sender<Event>,
+) -> Result<Event, Failure> {
+    use std::io::BufRead;
     let failure = |error: String| Failure {
         error,
         report: None,
@@ -720,30 +893,68 @@ fn update_device(
         .map_err(|error| failure(error.to_string()))?;
     let mut child = crate::descriptor_limit::companion(executable)
         .args(update_arguments(device, follow))
-        .stdin(std::process::Stdio::null())
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .map_err(|error| failure(format!("Could not start the update: {error}")))?;
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    // The result is one JSON document; read it beside the progress so a full
-    // pipe can never stall the update.
+    control.attach(child.stdin.take().expect("piped stdin"));
+    let stdout = std::io::BufReader::new(child.stdout.take().expect("piped stdout"));
+    // Its events and its result, read beside the progress so a full pipe can
+    // never stall the update.
+    let events = sender.clone();
     let result = std::thread::spawn(move || {
-        let mut text = String::new();
-        stdout.read_to_string(&mut text).map(|_| text)
+        read_result(stdout.lines().map_while(Result::ok), || {
+            let _ = events.send_blocking(Event::Committed);
+        })
     });
     let stderr = std::io::BufReader::new(child.stderr.take().expect("piped stderr"));
-    let (report, failed) = read_progress(stderr.lines().map_while(Result::ok), &mut progress);
+    let (report, failed) = read_progress(stderr.lines().map_while(Result::ok), |line| {
+        let _ = sender.send_blocking(Event::Line(line));
+    });
     let status = child
         .wait()
         .map_err(|error| failure(format!("The update did not finish: {error}")))?;
-    let output = result.join().ok().and_then(Result::ok).unwrap_or_default();
+    let output = result.join().unwrap_or_default();
     // A failure's JSON comes on stderr, after the progress.
     let output = match failed {
         Some(failed) if !status.success() => failed,
         _ => output,
     };
-    outcome(status.success(), &output, report)
+    if status.success()
+        && let Some(message) = cancelled(&output)
+    {
+        return Ok(Event::Cancelled(message));
+    }
+    outcome(status.success(), &output, report).map(|success| Event::Finished(Ok(success)))
+}
+
+/// Splits what the update wrote to stdout into its result, which is returned,
+/// and the event before it that it can't be cancelled any more.
+fn read_result(lines: impl Iterator<Item = String>, mut committed: impl FnMut()) -> String {
+    let mut result = String::new();
+    for line in lines {
+        let event = serde_json::from_str::<serde_json::Value>(&line)
+            .ok()
+            .filter(|value| value["event"].is_string());
+        match event {
+            Some(event) if event["event"] == "cancel" && event["available"] == false => {
+                committed();
+            }
+            Some(_) => {}
+            None => result.push_str(&line),
+        }
+    }
+    result
+}
+
+/// What to say when the CLI's result is that the update was cancelled.
+fn cancelled(output: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(output).ok()?;
+    let data = &value["data"];
+    (data["state"] == "cancelled")
+        .then(|| data["message"].as_str().unwrap_or("Update cancelled."))
+        .map(str::to_owned)
 }
 
 /// Splits what the update wrote to stderr into its latest lines, each also

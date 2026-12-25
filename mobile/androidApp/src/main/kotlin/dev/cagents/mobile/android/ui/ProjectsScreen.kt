@@ -137,6 +137,7 @@ fun ProjectsScreen(
     val now = rememberNow()
     var newWork by rememberSaveable(stateSaver = NewWorkTarget.Saver) { mutableStateOf<NewWorkTarget?>(null) }
     val list = rememberLazyListState()
+    ScrollToTopWhenAsked(Destination.Projects, list)
     val inFull by remember { derivedStateOf { list.atTop || list.endIsClear } }
     val finding = rememberSaveable(saver = Finding.Saver) { Finding() }
     var chosen by rememberSaveable(stateSaver = SavedChat.Saver) { mutableStateOf<SavedChat?>(null) }
@@ -153,7 +154,7 @@ fun ProjectsScreen(
     val startOn = all.filter { it.link.canStartChat }.let { able -> able.firstOrNull { it.id == current?.id } ?: able.firstOrNull() }
     val newChat = startOn?.vm?.takeIf { !finding.open }?.let { vm -> { newWork = NewWorkTarget.of(vm.projectToStartIn(), computer = vm.id) } }
     DestinationScaffold(
-        "Projects", all, snackbar, onComputer,
+        Destination.Projects, all, snackbar, onComputer,
         onNewChat = newChat,
         newChatInFull = { inFull },
         actions = {

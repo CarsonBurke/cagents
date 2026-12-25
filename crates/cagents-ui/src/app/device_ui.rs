@@ -104,6 +104,11 @@ pub(super) fn file_editor_id() -> widget::Id {
     widget::Id::new("device-file-editor")
 }
 
+/// The rendered Markdown shown in the editor's place.
+fn file_preview_id() -> widget::Id {
+    widget::Id::new("device-file-preview")
+}
+
 pub(super) struct State {
     pub open: bool,
     configure: bool,
@@ -1983,6 +1988,11 @@ impl Cagents {
     }
 
     fn device_switch_blocker(&self) -> Option<&'static str> {
+        // Whether to close it all the same is asked first: a switch would
+        // close it without an answer.
+        if self.dialogs.close_save_error.is_some() {
+            return Some("The window you are leaving couldn't be saved.");
+        }
         self.window_close_transient_blocker().or_else(|| {
             self.cards
                 .values()
@@ -2742,6 +2752,8 @@ impl Cagents {
                         &self.device_ui.content.text(),
                         self.settings.syntax_theme(),
                     ));
+                    return iced::widget::operation::focus(file_preview_id())
+                        .map(cosmic::Action::App);
                 }
                 return Task::none();
             }
@@ -4672,21 +4684,23 @@ impl Cagents {
                     &cosmic::theme::active(),
                     self.settings.editor_font_size(),
                 );
-                widget::container(
-                    widget::scrollable(
-                        widget::container(
-                            crate::code_fence::view(&preview.items, settings, &preview.fences)
-                                .map(|uri| Message::Device(Action::Link(uri))),
-                        )
-                        .padding(space::XL)
-                        .max_width(900),
+                let page = widget::scrollable(
+                    widget::container(
+                        crate::code_fence::view(&preview.items, settings, &preview.fences)
+                            .map(|uri| Message::Device(Action::Link(uri))),
                     )
-                    .direction(iced::widget::scrollable::Direction::Vertical(
-                        design::scrollbar(),
-                    ))
-                    .width(Length::Fill)
-                    .height(Length::Fill),
+                    .padding(space::XL)
+                    .max_width(900),
                 )
+                .direction(iced::widget::scrollable::Direction::Vertical(
+                    design::scrollbar(),
+                ))
+                .width(Length::Fill)
+                .height(Length::Fill);
+                widget::container(crate::ui_controls::keyboard_scroll::keyboard_scroll(
+                    page,
+                    file_preview_id(),
+                ))
                 .class(design::surface(None, [design::RADIUS_S; 4], true))
                 .width(Length::Fill)
                 .height(Length::Fill)
