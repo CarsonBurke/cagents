@@ -10548,6 +10548,7 @@ fn a_comparison_without_rows_reports_what_it_is() {
             ours: text(),
             theirs: text(),
             worktree: DiffSide::Absent,
+            conflict: None,
         })),
     );
     assert_eq!(runtime.inspector_context().diff_state, Some("Conflicted"));
@@ -10597,6 +10598,43 @@ fn a_comparison_without_rows_reports_what_it_is() {
         // #45's reduced content type had no variant for.
         let _ = diff_surface(card, &runtime, None);
     }
+}
+
+/// A side is named by its branch, and only the conflict on screen can be
+/// resolved, while nothing else is changing it.
+#[test]
+fn a_conflict_offers_each_side_by_name() {
+    let card = CardId::new();
+    let (mut runtime, shown) = RepositoryRuntime::shown_conflict_fixture(card);
+    let labels = element_labels(diff_surface(card, &runtime, None));
+    for label in [
+        "Keep the version of main (this branch)",
+        "Delete the file, as in topic (being merged)",
+    ] {
+        assert!(labels.iter().any(|said| said == label), "{labels:?}");
+    }
+    assert_eq!(
+        runtime.conflict_resolution(&shown, ConflictSide::Theirs),
+        Some(ResolveConflictRequest {
+            worktree: "/repo".into(),
+            path: RepoPath::parse("notes.txt").unwrap(),
+            shown: shown.clone(),
+            keep: ConflictSide::Theirs,
+        })
+    );
+    let edited = ShownConflict {
+        file: "other".into(),
+        ..shown.clone()
+    };
+    assert_eq!(
+        runtime.conflict_resolution(&edited, ConflictSide::Theirs),
+        None
+    );
+    runtime.index_mutation_started();
+    assert_eq!(
+        runtime.conflict_resolution(&shown, ConflictSide::Theirs),
+        None
+    );
 }
 
 /// A runtime with one selected file that has both working halves and the
@@ -16182,6 +16220,29 @@ fn reverting_lines_keeps_every_line_ending() {
         assert_eq!(buffer_text(&runtime), before);
         drop(runtime.update(RepositoryAction::Undo { card }));
         assert_eq!(buffer_text(&runtime), after);
+    }
+}
+
+/// Git compares a file it checks out with CRLF with the LF it stores, so every
+/// line differs. Reverting puts back the words, and the endings only where
+/// nothing else changed.
+#[test]
+fn reverting_a_file_with_converted_endings_keeps_them() {
+    let card = CardId::new();
+    for (before, after, reverted) in [
+        ("a\nb\nc\n", "a\r\nB\r\nc\r\n", "a\r\nb\r\nc\r\n"),
+        ("a\nb", "a\r\nB", "a\r\nb"),
+        ("a\r\nb\r\n", "a\nB\n", "a\nb\n"),
+        ("a\nb\n", "a\r\nb\r\n", "a\nb\n"),
+    ] {
+        let (mut runtime, _) = working_diff_runtime(card, before, after);
+        drop(runtime.diff_text_command(card, DiffTextCommand::SelectAll));
+        let delete = keyboard::Key::Named(keyboard::key::Named::Delete);
+        let action = runtime.diff_text_key(card, &delete).unwrap();
+        drop(runtime.update(action));
+        assert_eq!(buffer_text(&runtime), reverted, "{after:?}");
+        drop(runtime.update(RepositoryAction::Undo { card }));
+        assert_eq!(buffer_text(&runtime), after, "{after:?}");
     }
 }
 
