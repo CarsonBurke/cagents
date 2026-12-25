@@ -1,5 +1,4 @@
 use super::*;
-use crate::worktree_snapshot::MissingWorktree;
 
 /// How long a cancelled push may ask its remotes what they hold.
 const CANCELLED_PUSH_CHECK: Duration = Duration::from_secs(3);
@@ -529,8 +528,28 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         worktree: &WorktreeRecord,
         cancellation: &CancellationToken,
     ) -> Result<(), String> {
+        match self.unkept_commits(repository, worktree, cancellation)? {
+            None => Ok(()),
+            Some((short, count)) => Err(format!(
+                "Detached HEAD {short} has {count} commit{} on no branch or tag here, which \
+                 deleting the worktree could lose, pushed or not. Keep {} on a branch \
+                 first, for example with `git branch NAME {short}`.",
+                if count == 1 { "" } else { "s" },
+                if count == 1 { "it" } else { "them" },
+            )),
+        }
+    }
+
+    /// The detached HEAD of `worktree`, shortened, and how many commits of its
+    /// none of [`Self::keeping_revisions`] contains, when there are any.
+    pub(super) fn unkept_commits(
+        &self,
+        repository: &Path,
+        worktree: &WorktreeRecord,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<(String, u64)>, String> {
         if !worktree.detached {
-            return Ok(());
+            return Ok(None);
         }
         let Some(head) = worktree.head_oid.as_deref() else {
             return Err(
@@ -562,16 +581,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                      or tag, so the worktree was kept: {error}"
                 )
             })?;
-        match count {
-            0 => Ok(()),
-            count => Err(format!(
-                "Detached HEAD {short} has {count} commit{} on no branch or tag here, which \
-                 deleting the worktree could lose, pushed or not. Keep {} on a branch \
-                 first, for example with `git branch NAME {short}`.",
-                if count == 1 { "" } else { "s" },
-                if count == 1 { "it" } else { "them" },
-            )),
-        }
+        Ok((count > 0).then(|| (short.to_owned(), count)))
     }
 
     /// Hold the checkout's HEAD writer lock through the final removal check.
@@ -3423,9 +3433,11 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         };
         let existing = local.is_some() || selected_remote.is_some();
         if existing && !input.base.trim().is_empty() {
-            return Err(ValidationError::InvalidBase(
-                "An existing branch keeps its history; clear the base override or choose a new branch".into()
-            ).into());
+            return Err(ValidationError::InvalidBase(format!(
+                "{}{BASE_OF_EXISTING_BRANCH}",
+                branch.as_str()
+            ))
+            .into());
         }
         let listed = self.list_worktrees(&repository, cancellation)?;
         let (base, track) = if let Some((remote, name)) = selected_remote {
@@ -3496,12 +3508,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             worktree.branch.as_deref() == Some(branch.full_ref().as_str())
                 && !missing_registration(worktree, &destination)
         }) {
-            return Err(ValidationError::BranchCheckedOut {
-                branch: branch.as_str().to_owned(),
-                path: worktree.path.clone(),
-                missing: !worktree.path.exists(),
-            }
-            .into());
+            return Err(branch_checked_out(&branch, worktree, &common_dir).into());
         }
         // Said after it, as the folder in the way is often that worktree's.
         if inspect_destination(&destination) != DestinationResidualState::Absent {

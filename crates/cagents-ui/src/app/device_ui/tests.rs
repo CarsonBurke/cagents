@@ -3580,6 +3580,7 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
     })));
     assert!(app.project_ui.modal_open());
     app.status = None;
+    app.project_ui.let_deletion_question_be_read();
     drop(app.update(Message::ProjectUi(project_ui::Action::ConfirmDelete)));
     assert!(app.status.is_none(), "{:?}", app.status);
     assert!(

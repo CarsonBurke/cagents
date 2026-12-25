@@ -1,6 +1,6 @@
 use super::*;
 use crate::process::{CancellationToken, DEFAULT_STDERR_LIMIT};
-use crate::repository::MAX_FILE_INVENTORY_OUTPUT_BYTES;
+use crate::repository::{MAX_FILE_INVENTORY_OUTPUT_BYTES, RecordedWork, RepositoryService};
 use crate::worktree_content::{Operation, SNAPSHOT_REFS};
 use std::path::Path;
 use std::time::Duration;
@@ -533,6 +533,46 @@ fn a_checked_out_submodule_is_beyond_a_snapshot() {
     let inspection = fixture.inspect();
     assert_eq!(inspection.verdict, DISCARD_ONLY);
     assert_eq!(inspection.nested, ["sub/"]);
+}
+
+/// The project can ask Git to leave a submodule out of what it compares.
+#[test]
+fn a_staged_submodule_commit_is_unsaved_though_the_submodule_is_ignored() {
+    let fixture = Fixture::new();
+    let point = || {
+        let entry = format!("160000,{},sub", fixture.head());
+        git(
+            &fixture.worktree,
+            &["update-index", "--add", "--cacheinfo", &entry],
+        );
+    };
+    write(
+        &fixture.worktree,
+        ".gitmodules",
+        "[submodule \"sub\"]\n\tpath = sub\n\turl = ./sub\n\tignore = all\n",
+    );
+    git(&fixture.worktree, &["add", ".gitmodules"]);
+    point();
+    git(&fixture.worktree, &["commit", "-q", "-m", "a submodule"]);
+    std::fs::create_dir(fixture.worktree.join("sub")).unwrap();
+    let head = fixture.head();
+    git(&fixture.repository, &["merge", "-q", "--ff-only", &head]);
+    assert_eq!(fixture.inspect().staged, 0);
+
+    point();
+    let inspection = fixture.inspect();
+    assert_eq!(inspection.staged, 1);
+    assert!(
+        matches!(
+            inspection.verdict,
+            Verdict::Unsaved {
+                uncommitted: true,
+                ..
+            }
+        ),
+        "{:?}",
+        inspection.verdict
+    );
 }
 
 /// `git submodule deinit` empties the folder, while the submodule's own
@@ -1230,11 +1270,9 @@ fn a_missing_worktree_of_a_bare_repository_keeps_what_it_moved_away_from() {
 #[test]
 fn the_record_of_a_missing_worktree_stays_where_its_log_cannot_be_read() {
     let fixture = Fixture::with_init(&["--ref-format=reftable"]);
-    let loss = record_loss(&fixture.admin(), &CancellationToken::new());
-    assert_eq!(
-        loss.unwrap().as_deref(),
-        Some("reflogs that cagents can't read")
-    );
+    let work =
+        RepositoryService::system("git").recorded_work(&fixture.admin(), &CancellationToken::new());
+    assert_eq!(work.unwrap(), Some(RecordedWork::Reflogs));
 }
 
 #[test]

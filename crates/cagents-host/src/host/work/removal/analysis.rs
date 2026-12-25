@@ -7,7 +7,9 @@ use crate::{
         CancellationToken, CommandSpec, ProcessExecutor, ProcessOutput, SystemProcessExecutor,
     },
     repository::{KEEPING_REFS, git_read},
-    worktree_content::{Blocker, IgnoredEntry, Inspection, Request, Snapshot, Verdict},
+    worktree_content::{
+        Blocker, IgnoredEntry, Inspection, Request, Snapshot, Verdict, unfinished_operation,
+    },
     worktree_snapshot::{self, Contents, IDENTITY},
 };
 use sha2::{Digest, Sha256};
@@ -21,7 +23,7 @@ use std::time::{Duration, SystemTime};
 #[cfg(test)]
 mod tests;
 
-pub(super) use crate::worktree_snapshot::{ContentError, abandoned, forget, record_loss};
+pub(super) use crate::worktree_snapshot::{ContentError, abandoned, been_at, forget};
 
 /// `merge-tree --merge-base` and `check-attr --source` arrived in 2.40.
 /// Before it no merge proves that content landed, so only ancestry, a clean
@@ -203,7 +205,15 @@ impl Git<'_> {
         to: &str,
         filter: Option<&str>,
     ) -> Result<Vec<Vec<u8>>, ContentError> {
-        let mut arguments = vec!["diff-tree", "-r", "-z", "--name-only", "--no-renames"];
+        let mut arguments = vec![
+            "diff-tree",
+            "-r",
+            "-z",
+            "--name-only",
+            "--no-renames",
+            // A submodule can ask to be left out of a diff.
+            "--ignore-submodules=none",
+        ];
         arguments.extend(git_read::PLAIN_DIFF);
         arguments.extend(filter);
         arguments.extend([from, to]);
@@ -378,7 +388,7 @@ fn without_generated<'a>(root: &Path, listing: &'a [u8]) -> Vec<&'a [u8]> {
 /// Whether the `.gitignore` in `directory` ignores everything there and says
 /// nothing else, as tools write it. Reads a line as Git does, which takes one
 /// carriage return and then spaces off its end, but no tab.
-fn ignores_all(directory: &Path) -> bool {
+pub(super) fn ignores_all(directory: &Path) -> bool {
     /// More than a comment and the one pattern.
     const LONGEST: u64 = 4096;
     let file = directory.join(".gitignore");
@@ -1077,7 +1087,7 @@ fn analyze_with(
     else {
         return Ok(blocked(path, Blocker::UnbornHead));
     };
-    if let Some(operation) = worktree_snapshot::unfinished_operation(&admin) {
+    if let Some(operation) = unfinished_operation(&admin) {
         return Ok(blocked(path, Blocker::Operation(operation)));
     }
     // Per-worktree refs live in the admin directory removal deletes.

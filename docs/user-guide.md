@@ -185,11 +185,13 @@ To be asked instead, turn off **Trust your projects in chats** under **Settings 
   uncommitted changes or a checked-out commit on no branch. The branch stays unless
   **Delete the branch … too** is ticked. Deleting one worktree offers that when
   the branch's work is also somewhere else, and ticks it when its pull request
-  has merged. The primary worktree cannot be deleted, nor one locked with
-  `git worktree lock`; a lock that an interrupted creation left behind is
-  cleared for you. Pending editor saves must finish first. **Delete worktree** in
-  a device's own worktree tools asks in the same dialog, so its repository has to
-  be open as a project.
+  has merged. You can press **Delete worktree** while the check runs: the
+  worktree is then deleted only if there is nothing to tell you, and otherwise
+  the dialog shows what it found and waits for another press. The primary
+  worktree cannot be deleted, nor one locked with `git worktree lock`; a lock
+  that an interrupted creation left behind is cleared for you. Pending editor
+  saves must finish first. **Delete worktree** in a device's own worktree tools
+  asks in the same dialog, so its repository has to be open as a project.
 - Contextual external-editor icons open the current project, worktree, or file
   in your external editor.
 
@@ -776,13 +778,21 @@ Its uncommitted changes are saved first, and you can
 [restore them](#restore-what-a-removal-kept).
 [Removing a worktree](#removing-a-worktree) covers doing it from a terminal.
 
+A worktree locked with `git worktree lock` stays. Its lock badge shows the
+reason on hover, and deleting it says the reason and the command that unlocks
+it; cagents never lifts a lock you set. It also locks worktrees itself for a
+moment while it creates, deletes or restores them, and says so instead.
+
 A new worktree can take the place of one whose folder is gone. Commits that only
 the old one still knew are saved in a snapshot first. If Git still keeps changes
-you staged there, an unfinished merge or rebase, or a checked-out commit on no
-branch, nothing is made: give the new worktree another name, or run
-`git worktree repair` in the old folder if you only moved it. Nor is anything
-made while the folder that held the old worktree is missing too, unless it was
-inside the project, as its disk may not be connected.
+you staged there, an unfinished merge or rebase, settings you gave that worktree
+alone, or a checked-out commit on no branch, nothing is made. The message has
+the commands that bring the old worktree back or let it go; or give the new one
+another name. Which folders a sparse checkout showed isn't kept; choose them
+again. Nor is anything made while the old worktree is locked, or may be on a
+disk that isn't connected: the folder that held it is missing too and wasn't
+inside the project, or hasn't changed since the worktree was made. You can still
+delete such a worktree; the question says that its disk may not be connected.
 
 ### Names and locations for new worktrees
 
@@ -795,14 +805,21 @@ what you typed as the branch instead. Without a key, or when Linear can't be
 reached, the dialog says so and the branch is the ID, with the title from a URL.
 
 The dialog says what it will create: a new branch and what that starts from, or
-a branch that exists already, here or on a remote. A base such as `main` means
-your local branch. If it is behind its remote copy, as last fetched, the dialog
+a branch that exists already, here or on a remote. **Base branch** is only for a
+new branch. For an existing one the dialog says it isn't used and keeps it.
+**Clear base branch** empties it. A base such as `main` means your local branch.
+If it is behind its remote copy, as last fetched, the dialog
 says by how many commits and offers the remote one. A branch that starts from a
 remote one, as a new branch does by default, starts from what the remote has at
-that moment, if your repository fetches that branch. If the remote can't be reached within ten seconds or would need you
-to sign in, it starts from the last fetch and the notice says so. If the branch
-has a worktree already, the dialog says where, and **Open worktree** takes you
-there.
+that moment, if your repository fetches that branch. If the remote can't be
+reached within ten seconds or would need you to sign in, it starts from the last
+fetch and the notice says so. If the branch has a worktree already, the dialog
+says where, and **Open worktree** takes you there. If that worktree's folder is
+gone, **Remove its record** frees the branch, unless Git's record still holds
+staged changes or something else that would be lost; the dialog then says what,
+with the commands that bring the worktree back or let it go. A worktree that may
+be on a disk that isn't connected, by the same signs as above, and one you locked
+are left alone, and the dialog says what to do.
 
 What the new branch started from is also what its changes are compared with
 afterwards. Once another branch shares a later commit with it, such as `main`
@@ -817,17 +834,24 @@ clone-local Git exclude rule when needed, leaving tracked `.gitignore`
 unchanged. Existing worktrees under `worktrees/` stay in place and are excluded
 on the next creation. An explicitly configured parent keeps its location.
 
-### If creating a worktree is interrupted
+### If creating a worktree fails or is interrupted
+
+If a worktree can't be created, a notice names the branch and says why, wherever
+you are in the window. **Edit…** in it, or on the failed row, opens the dialog
+again with what you typed.
 
 Worktree creation is journaled: a versioned request and an exclusive mutation
 identity are recorded before any directory or Git effects, and progress stays
 visible through validation, base resolution, Git, and reconciliation.
 **Cancel** requests termination once; it does not promise rollback. After a
-restart, journal records are rehydrated without replaying commands, and process
-leases, Git locks, checkout identity, and completion evidence are checked. Only
-a proven **NotCreated** outcome permits a fresh attempt; **OutcomeUnknown**
-requires manual inspection. The Git ownership lock is held through the durable
-Created commit, and a failure to release it is reported rather than hidden.
+restart, journal records are rehydrated without replaying commands, and
+process leases, the branch's Git lock, checkout identity, and completion
+evidence are checked. Only a proven **NotCreated** outcome permits a fresh
+attempt. When a checkout failed or was cancelled, Git removes its folder and
+keeps the branch it made; the message says so, and creating the worktree again
+uses that branch. **OutcomeUnknown** requires manual inspection. The Git
+ownership lock is held through the durable Created commit, and a failure to
+release it is reported rather than hidden.
 
 ## Linear tickets from the CLI
 
@@ -1425,6 +1449,13 @@ The plan is bound to the content it judged. `--dry-run --json` returns its
 token, and `--token` makes the removal refuse if anything changed since that
 plan.
 
+A cagents window that shows [another computer](devices.md) holds up removals on
+this one, both these and the daemon's own, only while it needs a file from here,
+such as an attachment that hasn't been sent, and until it has connected. If a
+removal is refused for that, the message names the computer: send or discard the
+attachment, or close that window, and run the command again. A window on a device
+whose cagents is too old to report its ID always holds them up.
+
 ### Remove every landed worktree
 
 `cagents work rm --landed` clears a project's landed worktrees together:
@@ -1443,8 +1474,14 @@ It never discards unsaved work. A worktree stays if:
 - a terminal, chat or process is in it, or a run is about to start there
 - its work landed in a branch other than the default one, such as that of
   another pull request
-- changes are stashed on its branch. Git keeps a stash when a worktree goes,
-  but its place to come back to would be gone
+- its clone has remotes for more than one repository, such as a project and your
+  fork of it, unless its pull request on GitHub merged into the one that isn't a
+  fork. Work that landed there without a pull request, or on another service,
+  always stays. With one remote this isn't asked, even if that is a fork
+- changes were stashed on its branch. Git keeps the stash when a worktree goes,
+  but you would no longer have the worktree to restore it in. A stash whose
+  branch no worktree has checked out, or that names none, counts too if the
+  worktree was once at the commit it was made at
 - it was worked in within the last 3 hours, since an agent may still be using
   it from another directory. Such an agent shows only through its last commit
   and its uncommitted files, not through what it reads
@@ -1463,7 +1500,8 @@ It is off until you turn it on, and applies to every project on that computer.
 A worktree goes only if all of this holds:
 
 - its branch counts as **Landed** on the Work board, everything in it is in the
-  default branch, and you haven't pinned its card
+  default branch, and you haven't pinned its card. With remotes for both a
+  project and a fork of it, the project's default branch is meant
 - for a day, nothing was committed or staged, its pull request didn't change,
   and no file or folder anywhere in it did, not even in an ignored folder such
   as `node_modules`. A tool that updates Git's index there, as `git status` can,
@@ -1472,14 +1510,23 @@ A worktree goes only if all of this holds:
 - no pane, agent or automation opens in it, even one that is stopped or turned
   off, and none of your programs on that computer is in it
 - `cagents work rm --landed` would remove it: there are no uncommitted changes,
-  untracked files, stashed changes or ignored files outside folders that tools
-  recreate
+  untracked files or ignored files outside folders that tools recreate, and
+  nothing was stashed on its branch
+- something in each ignored folder named `build`, `coverage`, `dist` or `target`
+  shows that a tool made it, such as `CACHEDIR.TAG`, compiled files, source maps
+  or a coverage report, and no file directly in it is of a kind people write,
+  such as `.md`, `.py` or `.env`. Your own files deeper in such a folder, or of
+  other kinds, aren't noticed once a tool has built there
 
 Its branch always stays, so `git worktree add` brings the worktree back. Commits
 you had moved away from there are kept in a snapshot if nothing else holds them;
 `cagents work snapshots` lists it. Files
 in folders that tools recreate, such as `node_modules`, `build` or `dist`, are
-not kept.
+not kept. If a project's build folders keep its worktrees and you never put
+anything of your own there, set
+[its list of such folders](configuration.md#merged-worktree-notices-and-ignored-files):
+the folders you list go by their name alone. Your list replaces the whole
+default one, so name `node_modules` and the others you want in it too.
 
 The daemon looks every 10 minutes and deletes one worktree at a time, with a
 rest after each. One that changed lately isn't read again until its day is up.
@@ -1514,6 +1561,9 @@ appears once all of it is back: if that fails or is interrupted, nothing is left
 behind and you can try again. The repository's
 `post-checkout` hook doesn't run, since it could get in the way of your files.
 Only you can restore a worktree, not an agent.
+
+In the app, **Restore** in the notice after a deletion does the same. The result
+names the ignored files that didn't come back.
 
 A snapshot is a stash-shaped commit under `refs/cagents/snapshots/`. To get the
 work into another worktree of the project, run `git stash apply --index REF` there,
@@ -2433,9 +2483,10 @@ When the branch no longer exists, as after its pull request was merged, press
 **Start again and resume** to start it from the default branch, which may not have
 the chat's commits.
 
-A worktree isn't made again while the folder that held it is missing too, unless
-it was inside the project, as its disk may not be connected. Nor is it while Git's
-record of it still holds work, such as staged changes. The message says what to do.
+A worktree isn't made again while it may be on a disk that isn't connected: when
+the folder that held it is missing too, unless that was inside the project, or
+hasn't changed since the worktree was made. Nor is it while Git's record of it
+still holds work, such as staged changes. The message says what to do.
 
 Saved Codex chats reconnect to their retained owner when it exists.
 After a confirmed close, or a kernel boot change, the picker resumes the exact

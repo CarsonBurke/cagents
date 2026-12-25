@@ -1601,6 +1601,13 @@ impl VerifiedWindow {
             && owns_lease(Path::new("/proc"), &self.process, &marker, &metadata)?)
     }
 
+    /// The name of the device this window shows; `None` for a window that
+    /// shows this computer.
+    #[cfg(feature = "host")]
+    pub(crate) fn device(&self) -> Option<String> {
+        device_shown_by(&self.lease_path)
+    }
+
     #[cfg(any(feature = "host", test))]
     pub fn pid(&self) -> u32 {
         self.pid
@@ -1632,6 +1639,28 @@ impl VerifiedWindow {
     fn wait_exit(&self, timeout: Duration) -> io::Result<bool> {
         self.process.wait_for_exit(timeout)
     }
+}
+
+/// The device shown by the window that holds the lease at `lease`, from the
+/// identity file it wrote beside it.
+#[cfg(any(feature = "host", test))]
+fn device_shown_by(lease: &Path) -> Option<String> {
+    let slot = lease
+        .file_name()?
+        .to_str()?
+        .strip_prefix(APPLICATION_LOCK_FILE)?
+        .strip_prefix('.')?;
+    if !slot.starts_with("device-") {
+        return None;
+    }
+    let identity = lease.with_file_name(device_identity_file_name(slot));
+    let mut name = String::new();
+    let read = crate::secure_file::open_existing_private_file_readonly(&identity)
+        .and_then(|file| file.take(64).read_to_string(&mut name));
+    Some(match read {
+        Ok(_) if !name.is_empty() => name,
+        _ => "another computer".into(),
+    })
 }
 
 /// Whether `process` holds the exclusive flock on the lease `lease` opened,

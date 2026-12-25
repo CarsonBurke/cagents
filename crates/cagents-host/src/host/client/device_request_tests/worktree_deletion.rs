@@ -544,10 +544,86 @@ fn a_nested_repository_goes_only_when_losing_it_is_confirmed() {
 #[test]
 fn a_blocked_worktree_is_kept_with_its_reason() {
     isolated(|fixture| {
-        git(&fixture.root, &["worktree", "lock", ".worktrees/feature"]);
+        std::fs::create_dir_all(fixture.root.join(".git/worktrees/feature/rebase-merge")).unwrap();
         let review = fixture.review();
         assert_eq!(review.token(), None);
-        assert!(review.refusal().unwrap().contains("locked"));
+        assert!(review.refusal().unwrap().contains("in progress"));
+    });
+}
+
+#[test]
+fn a_persons_lock_keeps_the_worktree_and_says_why_and_how_to_lift_it() {
+    isolated(|fixture| {
+        let confirmed = fixture.confirm(&fixture.review());
+        let lock = |reason: &str| {
+            git(
+                &fixture.root,
+                &["worktree", "lock", "--reason", reason, ".worktrees/feature"],
+            );
+        };
+        let unlock = || git(&fixture.root, &["worktree", "unlock", ".worktrees/feature"]);
+        let refusal = || review(&fixture.host, USER, &fixture.root, &fixture.worktree).unwrap_err();
+
+        lock("a container uses it");
+        for error in [refusal(), fixture.delete(&confirmed).unwrap_err()] {
+            assert!(error.contains("locked: a container uses it."), "{error}");
+            assert!(error.contains("worktree unlock -- "), "{error}");
+        }
+        assert!(fixture.worktree.exists() && fixture.registered());
+        unlock();
+
+        // The window that made it may take this one back, so it still hears of
+        // it as a review.
+        lock("cagents:6f1c1f0e-3a53-4d0c-9d5e-0d6c3f1b2a4a");
+        let creating = fixture.review();
+        assert_eq!(creating.token(), None);
+        let error = creating.refusal().unwrap();
+        assert!(error.contains("still creating it"), "{error}");
+        unlock();
+
+        fixture.deleted(&confirmed);
+    });
+}
+
+#[test]
+fn a_lock_of_cagents_is_waited_for_and_not_lifted_by_hand() {
+    use std::os::fd::AsRawFd;
+    isolated(|fixture| {
+        let id = "6f1c1f0e-3a53-4d0c-9d5e-0d6c3f1b2a4c";
+        let reason = format!("cagents is restoring this worktree ({id})");
+        git(
+            &fixture.root,
+            &[
+                "worktree",
+                "lock",
+                "--reason",
+                &reason,
+                ".worktrees/feature",
+            ],
+        );
+        let records = fixture.root.join(".git/cagents/removals");
+        std::fs::create_dir_all(&records).unwrap();
+        std::fs::write(records.join(id), "damaged").unwrap();
+        let refusal = || review(&fixture.host, USER, &fixture.root, &fixture.worktree).unwrap_err();
+
+        let running = std::fs::File::open(records.join(id)).unwrap();
+        // SAFETY: the descriptor is open for the whole call.
+        assert_eq!(
+            unsafe { libc::flock(running.as_raw_fd(), libc::LOCK_EX) },
+            0
+        );
+        let error = refusal();
+        assert!(error.contains("right now"), "{error}");
+        assert!(!error.contains("unlock"), "{error}");
+        drop(running);
+
+        let error = refusal();
+        assert!(error.contains("still has to finish"), "{error}");
+        std::fs::remove_file(records.join(id)).unwrap();
+        let error = refusal();
+        assert!(error.contains("cut short"), "{error}");
+        assert!(error.contains("worktree unlock -- "), "{error}");
+        assert!(fixture.worktree.exists() && fixture.registered());
     });
 }
 
@@ -576,7 +652,8 @@ fn a_missing_worktree_cagents_can_still_put_back_is_not_to_be_unlocked() {
         assert!(error.contains(&id.replace('-', "")), "{error}");
         std::fs::remove_file(records.join(id)).unwrap();
         let error = refusal();
-        assert!(error.starts_with("This worktree is locked"), "{error}");
+        assert!(error.contains("cut short"), "{error}");
+        assert!(error.contains("worktree unlock -- "), "{error}");
         assert!(fixture.registered());
     });
 }
@@ -601,6 +678,32 @@ fn a_worktree_whose_folder_is_gone_loses_only_its_record() {
         assert_eq!(fixture.deleted(&confirmed).worktree, None);
         assert!(!fixture.registered());
         git(&fixture.root, &["rev-parse", "refs/heads/feature"]);
+    });
+}
+
+/// Unmounting a disk doesn't change its mount point. The person may still know
+/// that the worktree is gone.
+#[test]
+fn a_worktree_that_may_be_on_a_disconnected_disk_can_still_be_deleted() {
+    isolated(|fixture| {
+        std::fs::remove_dir_all(&fixture.worktree).unwrap();
+        let folder = std::fs::File::open(fixture.worktree.parent().unwrap()).unwrap();
+        folder.set_modified(std::time::UNIX_EPOCH).unwrap();
+        let review = fixture.review();
+        assert!(
+            matches!(review.content, Content::Disconnected { .. }),
+            "{review:?}"
+        );
+        let admin = fixture.root.join(".git/worktrees/feature");
+        std::fs::write(admin.join("MERGE_HEAD"), "").unwrap();
+        let refused =
+            self::review(&fixture.host, USER, &fixture.root, &fixture.worktree).unwrap_err();
+        let disk = refused.find("a disk that isn't connected").unwrap();
+        assert!(disk < refused.find("To bring that worktree back").unwrap());
+        std::fs::remove_file(admin.join("MERGE_HEAD")).unwrap();
+
+        fixture.deleted(&fixture.confirm(&review));
+        assert!(!fixture.registered());
     });
 }
 
@@ -642,6 +745,21 @@ fn staged_work_outlives_a_missing_folder() {
         assert!(refused.contains("staged changes"), "{refused}");
         let refused = fixture.delete(&confirmed).unwrap_err();
         assert!(refused.contains("staged changes"), "{refused}");
+        let quoted = |path: &Path| crate::process::shell_quote(&path.to_string_lossy());
+        let remove = format!(
+            "`git -C {} worktree remove -- {}`",
+            quoted(&fixture.root),
+            quoted(&fixture.worktree)
+        );
+        let (keep, discard) = refused
+            .split_once("To discard staged changes, run ")
+            .unwrap();
+        assert!(
+            keep.contains("To bring that worktree back, run:\n"),
+            "{refused}"
+        );
+        assert!(!keep.contains("a disk that isn't connected"), "{refused}");
+        assert_eq!(discard, format!("{remove}."));
         assert!(fixture.registered());
     });
 }

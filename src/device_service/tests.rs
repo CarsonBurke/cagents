@@ -1183,11 +1183,9 @@ fn a_removed_worktree_is_recreated_on_its_own_branch_where_it_was() {
     // A branch another worktree's missing record holds stays its own.
     git(&["worktree", "add", "-q", "-b", "held", ".worktrees/held"]);
     std::fs::remove_dir_all(root.join(".worktrees/held")).unwrap();
-    assert!(
-        recreate(&root.join(".worktrees/fresh"), Some("held"))
-            .unwrap_err()
-            .starts_with("held is already checked out at")
-    );
+    let held = recreate(&root.join(".worktrees/fresh"), Some("held")).unwrap_err();
+    assert!(held.starts_with("held is already checked out at"), "{held}");
+    assert!(held.ends_with("delete that worktree first."), "{held}");
 
     // A locked record is kept as Git keeps it.
     git(&[
@@ -1195,17 +1193,23 @@ fn a_removed_worktree_is_recreated_on_its_own_branch_where_it_was() {
         "add",
         "-q",
         "--lock",
+        "--reason",
+        "on the blue disk",
         "-b",
         "locked",
         ".worktrees/locked",
     ]);
     let locked = root.join(".worktrees/locked");
     std::fs::remove_dir_all(&locked).unwrap();
-    assert!(
-        recreate(&locked, None)
-            .unwrap_err()
-            .starts_with("Git keeps a locked record of a worktree at")
+    let kept = recreate(&locked, None).unwrap_err();
+    assert!(kept.contains("locked: on the blue disk."), "{kept}");
+    let quoted = |path: &std::path::Path| crate::process::shell_quote(&path.to_string_lossy());
+    let unlock = format!(
+        "`git -C {} worktree unlock -- {}`",
+        quoted(&root),
+        quoted(&locked)
     );
+    assert!(kept.contains(&unlock), "{kept}");
     assert!(!locked.exists());
 
     // The project's .worktrees is never followed out of it.
@@ -1292,9 +1296,23 @@ fn a_removal_refuses_edits_git_was_told_to_ignore() {
         assert!(error.starts_with(file), "{error}");
         std::fs::write(checkout.join(file), "committed\n").unwrap();
     }
+    // Nor files whose times differ from the index, though the person's Git is
+    // set to name those.
+    git_output(root, &["config", "diff.autoRefreshIndex", "false"]);
+    check_removable_worktree(root, &checkout).unwrap();
     // Neither does a file that isn't there, as in a sparse checkout.
     std::fs::remove_file(checkout.join("skipped")).unwrap();
     check_removable_worktree(root, &checkout).unwrap();
+
+    // A folder in its place goes with what is in it.
+    std::fs::create_dir_all(root.join(".git/info")).unwrap();
+    std::fs::write(root.join(".git/info/exclude"), "mine\n").unwrap();
+    std::fs::create_dir(checkout.join("skipped")).unwrap();
+    std::fs::write(checkout.join("skipped/mine"), "only here\n").unwrap();
+    let status = ["status", "--porcelain", "--untracked-files=all"];
+    assert_eq!(git_output(&checkout, &status), b"");
+    let error = check_removable_worktree(root, &checkout).unwrap_err();
+    assert!(error.starts_with("skipped was edited"), "{error}");
 }
 
 /// The snapshots there are, once everything that no ref holds is dropped.
@@ -1497,6 +1515,66 @@ fn recreating_tells_a_deleted_parent_folder_from_a_disk_that_is_away() {
     }
 }
 
+/// Git keeps a missing worktree's detached HEAD and index in its record, which
+/// recreating it would replace.
+#[test]
+fn recreating_a_missing_worktree_keeps_the_work_only_its_record_holds() {
+    let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+        module_path!(),
+        "::recreating_a_missing_worktree_keeps_the_work_only_its_record_holds"
+    )) else {
+        return;
+    };
+    let directory = crate::repository::retained_managed_fixture_directory();
+    let root = directory.path().canonicalize().unwrap();
+    git_output(&root, &["init", "-q", "-b", "main"]);
+    git_output(&root, &["config", "user.name", "Test"]);
+    git_output(&root, &["config", "user.email", "test@example.invalid"]);
+    git_output(&root, &["commit", "--allow-empty", "-m", "initial"]);
+    for (name, work) in [
+        ("detached", "1 commit on no branch"),
+        ("staged", "staged changes"),
+    ] {
+        let path = root.join(".worktrees").join(name);
+        let folder = path.to_str().unwrap();
+        git_output(&root, &["worktree", "add", "-q", "-b", name, folder]);
+        if name == "detached" {
+            git_output(&path, &["checkout", "-q", "--detach"]);
+            git_output(&path, &["commit", "--allow-empty", "-m", "only here"]);
+        } else {
+            std::fs::write(path.join("staged"), "only here\n").unwrap();
+            git_output(&path, &["add", "staged"]);
+        }
+        std::fs::remove_dir_all(&path).unwrap();
+        let recreate = || {
+            execute(Operation::Git {
+                root: root.clone(),
+                operation: GitOperation::RecreateWorktree {
+                    repository: root.join(".git"),
+                    path: path.clone(),
+                    branch: Some(name.into()),
+                },
+            })
+        };
+        let refused = recreate().unwrap_err();
+        assert!(refused.contains(work), "{refused}");
+        assert!(!path.exists());
+        assert!(
+            root.join(".git/worktrees")
+                .join(name)
+                .join("HEAD")
+                .is_file()
+        );
+
+        // Discarded as the refusal says, it can be made again.
+        git_output(&root, &["worktree", "remove", "--force", folder]);
+        assert_eq!(
+            recreate(),
+            Ok(Reply::WorktreeCreated { path: path.clone() })
+        );
+    }
+}
+
 #[test]
 fn final_device_worktree_removal_preserves_a_new_untracked_file() {
     use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
@@ -1520,6 +1598,31 @@ fn final_device_worktree_removal_preserves_a_new_untracked_file() {
     git_output(root, &["config", "status.showUntrackedFiles", "no"]);
 
     let path = managed_worktree_path(root, "feature").unwrap();
+    let lock = |reason: &str| {
+        git_output(
+            root,
+            &["worktree", "lock", "--reason", reason, ".worktrees/feature"],
+        );
+        let refusal = check_removable_worktree(root, &path).unwrap_err();
+        git_output(root, &["worktree", "unlock", ".worktrees/feature"]);
+        refusal
+    };
+    let refusal = lock("a container uses it");
+    assert!(
+        refusal.contains("locked: a container uses it."),
+        "{refusal}"
+    );
+    assert!(refusal.contains("worktree unlock -- "), "{refusal}");
+    // Only the record this names can finish that, so it stays locked.
+    let id = "6f1c1f0e-3a53-4d0c-9d5e-0d6c3f1b2a4d";
+    let records = root.join(".git/cagents/removals");
+    std::fs::create_dir_all(&records).unwrap();
+    std::fs::write(records.join(id), "damaged").unwrap();
+    let refusal = lock(&format!("cagents is deleting this worktree ({id})"));
+    assert!(refusal.contains("hasn't finished"), "{refusal}");
+    assert!(!refusal.contains("unlock"), "{refusal}");
+    std::fs::remove_file(records.join(id)).unwrap();
+
     check_removable_worktree(root, &path).unwrap();
     let command = remove_worktree_command(root, &path);
     let draft = root.join(".worktrees/feature/notes.txt");

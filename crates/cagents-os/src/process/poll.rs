@@ -170,6 +170,23 @@ impl<R: Read + AsFd> PipeCapture<R> {
     }
 }
 
+/// Goes on reading what a process the command left running prints, and drops
+/// it. Closing its output would end that process at the next line it prints.
+fn discard_rest(pipe: OwnedFd) {
+    // SAFETY: the descriptor is owned here and stays open for both calls.
+    let blocking = unsafe {
+        let flags = libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL);
+        flags >= 0 && libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK) >= 0
+    };
+    if !blocking {
+        return;
+    }
+    // Without a thread the output closes, as it would have.
+    let _ = thread::Builder::new()
+        .name("output-discard".into())
+        .spawn(move || io::copy(&mut File::from(pipe), &mut io::sink()));
+}
+
 fn write_ready(stdin: &mut Option<File>, bytes: &[u8], written: &mut usize) -> Option<io::Error> {
     let pipe = stdin.as_mut()?;
     let end = bytes.len().min(written.saturating_add(IO_TURN_BYTES));
@@ -351,7 +368,7 @@ pub(super) fn execute(
             // termination, so a TERM handler cannot deadlock on its diagnostics.
             stdin.take();
             if child.signal(SIGTERM) {
-                term_deadline = Some(now + TERMINATION_GRACE);
+                term_deadline = Some(now + spec.termination_grace);
             } else {
                 cleanup_deadline = Some(now + CLEANUP_GRACE);
             }
@@ -477,6 +494,13 @@ pub(super) fn execute(
         (None, Some(error)) => Some(format!("stderr: {error}")),
         (None, None) => None,
     };
+    if terminal_kind.is_none() {
+        let open = [
+            stdout.pipe.take().map(OwnedFd::from),
+            stderr.pipe.take().map(OwnedFd::from),
+        ];
+        open.into_iter().flatten().for_each(discard_rest);
+    }
     let stdout_read = stdout.finish();
     let stderr_read = stderr.finish();
     if let Some(kind) = terminal_kind {
@@ -974,6 +998,36 @@ mod tests {
         assert!(output.success);
         assert_eq!(output.stdout, b"done\n");
         assert!(started.elapsed() < Duration::from_secs(30));
+    }
+
+    #[test]
+    fn a_process_a_hook_left_running_can_go_on_printing() {
+        let directory = tempfile::tempdir().unwrap();
+        let go = directory.path().join("go");
+        let survived = directory.path().join("survived");
+        let script = format!(
+            "(tries=0; while [ ! -e '{}' ] && [ $tries -lt 1200 ]; do \
+             sleep 0.05; tries=$((tries + 1)); done; \
+             echo late; echo late >&2; : > '{}') & echo done",
+            go.display(),
+            survived.display()
+        );
+        let command = CommandSpec::new("/bin/sh")
+            .args(["-c".to_owned(), script])
+            .keep_output_ends()
+            .without_timeout();
+        let output = SystemProcessExecutor
+            .execute(&command, &CancellationToken::new())
+            .unwrap();
+        assert_eq!(output.stdout, b"done\n");
+        assert!(!survived.exists());
+
+        fs::write(&go, b"").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !survived.exists() {
+            assert!(Instant::now() < deadline, "its next line ended it");
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]

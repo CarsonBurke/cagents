@@ -6,7 +6,7 @@
 //! so nothing here asks whether to save it. Files whose saved form differs and
 //! nested repositories need [`Confirmed::discard`]. Ignored files are deleted
 //! unsaved without it: the review names them, and its token binds them.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -83,6 +83,12 @@ pub enum Content {
         branch: Option<String>,
         token: String,
     },
+    /// The same, but the folder may be on a disk that isn't connected. An app
+    /// from before this can't read it, so it comes last.
+    Disconnected {
+        branch: Option<String>,
+        token: String,
+    },
 }
 
 impl Review {
@@ -91,14 +97,14 @@ impl Review {
     pub fn token(&self) -> Option<&str> {
         match &self.content {
             Content::Inspected(inspection) => inspection.token.as_deref(),
-            Content::Missing { token, .. } => Some(token),
+            Content::Missing { token, .. } | Content::Disconnected { token, .. } => Some(token),
         }
     }
 
     pub fn inspection(&self) -> Option<&Inspection> {
         match &self.content {
             Content::Inspected(inspection) => Some(inspection),
-            Content::Missing { .. } => None,
+            Content::Missing { .. } | Content::Disconnected { .. } => None,
         }
     }
 
@@ -125,15 +131,16 @@ impl Review {
 
     /// Why this worktree can't be deleted, and what to do about it.
     pub fn refusal(&self) -> Option<String> {
-        match &self.inspection()?.verdict {
-            Verdict::Blocked(blocker) => Some(refusal(blocker)),
+        let inspection = self.inspection()?;
+        match &inspection.verdict {
+            Verdict::Blocked(blocker) => Some(refusal(blocker, &inspection.path)),
             _ => None,
         }
     }
 }
 
-/// A blocker as the person deleting reads it.
-fn refusal(blocker: &Blocker) -> String {
+/// What keeps the worktree at `path`, as the person deleting reads it.
+fn refusal(blocker: &Blocker, path: &Path) -> String {
     match blocker {
         Blocker::GitTooOld { version } => {
             format!("{version} is too old to check what would be lost. Update Git, then try again.")
@@ -145,9 +152,13 @@ fn refusal(blocker: &Blocker) -> String {
         }
         Blocker::NotRegistered => "Git no longer lists this worktree.".into(),
         Blocker::Primary | Blocker::Bare => "The primary worktree can't be deleted.".into(),
-        Blocker::Locked => {
-            "This worktree is locked. Unlock it with git worktree unlock first.".into()
-        }
+        // The daemon answers with the reason, except for a creation's lock,
+        // which the window may clear; one from before it did never says.
+        Blocker::Locked => format!(
+            "This worktree is locked. If cagents is still creating it, try again in a moment. If \
+             nothing needs the lock any more, run {}, then try again.",
+            cagents_repository::git::unlock_command(path, path)
+        ),
         Blocker::Prunable => {
             "Git's record of this worktree is broken. Run git worktree repair, then try again."
                 .into()

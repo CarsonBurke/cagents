@@ -150,17 +150,18 @@ fn the_notice_says_what_became_of_the_branch() {
         .unwrap()
         .branch
     };
-    let said = |branch| report(&[], &branch).message.to_string();
+    let said = |branch| report(&[], &gone("feature", branch), &[]).message;
     assert_eq!(
         said(delete(Some("feature"), None)),
-        "Worktree and branch deleted."
+        "Deleted worktree feature and its branch."
     );
     assert_eq!(
         said(delete(
             None,
             Some("Branch feature is checked out at /other")
         )),
-        "Worktree deleted, but its branch was kept: Branch feature is checked out at /other."
+        "Deleted worktree feature, but its branch was kept: \
+         Branch feature is checked out at /other."
     );
     let lost = delete_reviewed(
         &subject(),
@@ -169,7 +170,116 @@ fn the_notice_says_what_became_of_the_branch() {
         |_| Err(WorktreeDeletionError::Unanswered("connection lost".into())),
         || Ok(false),
     );
-    assert_eq!(lost.unwrap().branch, BranchOutcome::Unknown);
+    let lost = lost.unwrap().branch;
+    assert_eq!(lost, BranchOutcome::Unknown);
+    assert_eq!(
+        said(lost),
+        "Deleted worktree feature, but cagents couldn't confirm that its branch was too."
+    );
+}
+
+fn gone(label: &str, branch: BranchOutcome) -> Gone {
+    Gone {
+        project: ProjectId::new(),
+        label: label.into(),
+        branch,
+        snapshot: None,
+    }
+}
+
+/// Each report is of every deletion that finished so far, by name.
+#[test]
+fn the_notice_names_every_worktree_deleted_together() {
+    use BranchOutcome::{Deleted, Kept, Unknown, Unstated};
+    let said = |deleted: &[(&str, BranchOutcome)]| {
+        let deleted: Vec<_> = deleted
+            .iter()
+            .map(|(label, branch)| gone(label, branch.clone()))
+            .collect();
+        let (latest, earlier) = deleted.split_last().unwrap();
+        let notice = report(earlier, latest, &[]);
+        assert_eq!(notice.key, Some(NoticeKey::WorktreesDeleted));
+        notice.message
+    };
+    assert_eq!(said(&[("a", Kept)]), "Deleted worktree a; branch kept.");
+    assert_eq!(
+        said(&[("a", Kept), ("b", Kept), ("c", Kept)]),
+        "Deleted 3 worktrees: a, b and c; branches kept."
+    );
+    assert_eq!(
+        said(&[("a", Deleted), ("b", Deleted)]),
+        "Deleted 2 worktrees and their branches: a and b."
+    );
+    assert_eq!(
+        said(&[("a", Kept), ("b", Deleted)]),
+        "Deleted 2 worktrees: a and b. 1 branch was deleted too."
+    );
+    // One on no branch had none to keep.
+    assert_eq!(said(&[("a", Unstated)]), "Deleted worktree a.");
+    assert_eq!(
+        said(&[("a", Unstated), ("b", Kept)]),
+        "Deleted 2 worktrees: a and b."
+    );
+    // Its own warning says that nobody knows.
+    assert_eq!(
+        said(&[("a", Unknown), ("b", Kept)]),
+        "Deleted 2 worktrees: a and b."
+    );
+    let several = ["a", "b", "c", "d", "e"].map(|label| (label, Kept));
+    assert_eq!(
+        said(&several),
+        "Deleted 5 worktrees: a, b, c and 2 more; branches kept."
+    );
+}
+
+/// A worktree on no branch isn't said to have kept one, however its deletion
+/// is learned of.
+#[test]
+fn a_deletion_tells_a_kept_branch_from_none() {
+    let on = |branch: Option<&str>| {
+        let branch = branch.map(str::to_owned);
+        let missing = Review {
+            content: Content::Missing {
+                branch: branch.clone(),
+                token: "token".into(),
+            },
+            ..inspected(|_, _| {})
+        };
+        [
+            inspected(|_, inspection| inspection.branch = branch),
+            missing,
+        ]
+    };
+    for (branch, outcome) in [
+        (Some("feature"), BranchOutcome::Kept),
+        (None, BranchOutcome::Unstated),
+    ] {
+        for review in on(branch) {
+            let answered = delete_reviewed(
+                &subject(),
+                &review,
+                false,
+                |_| {
+                    Ok(Some(Reply::Deleted(Box::new(Deleted {
+                        worktree: None,
+                        snapshot: None,
+                        deleted_branch: None,
+                        branch_error: None,
+                    }))))
+                },
+                || panic!("the answer says it is gone"),
+            );
+            assert_eq!(answered.unwrap().branch, outcome);
+            let lost = delete_reviewed(
+                &subject(),
+                &review,
+                false,
+                |_| Err(WorktreeDeletionError::Unanswered("connection lost".into())),
+                || Ok(false),
+            );
+            assert_eq!(lost.unwrap().branch, outcome);
+        }
+    }
 }
 
 #[test]
@@ -290,7 +400,12 @@ fn an_older_device_deletes_only_the_checkout_it_checked() {
             |_| listed,
         )
     };
-    assert_eq!(delete(Ok(()), Ok(false)), Ok(Done::default()));
+    // It doesn't say whether the worktree was on a branch.
+    let deleted = Done {
+        branch: BranchOutcome::Unstated,
+        ..Done::default()
+    };
+    assert_eq!(delete(Ok(()), Ok(false)), Ok(deleted.clone()));
     // A refusal stands even where Git no longer lists the path, and asks
     // again; a lost reply is settled by what Git lists.
     assert_eq!(
@@ -299,7 +414,7 @@ fn an_older_device_deletes_only_the_checkout_it_checked() {
     );
     assert_eq!(
         delete(Err("connection lost".into()), Ok(false)),
-        Ok(Done::default())
+        Ok(deleted)
     );
     assert_eq!(
         delete(Err("connection lost".into()), Ok(true)),
@@ -311,14 +426,20 @@ fn an_older_device_deletes_only_the_checkout_it_checked() {
 /// deletion lost.
 #[test]
 fn commits_a_worktree_had_moved_away_from_are_not_called_unsaved() {
+    use BranchOutcome::{Deleted, DeletionFailed, Kept};
     let saved = |label: &str, review: Review| {
         let saved = Saved::from_review(&review, Some("refs/snapshot".into()));
         (label.to_owned(), saved.unwrap())
     };
-    let said = |saved: &[(String, Saved)]| {
-        let notice = report(saved, &BranchOutcome::Kept);
+    let said = |deleted: &[(&str, BranchOutcome)], saved: &[(String, Saved)]| {
+        let deleted: Vec<_> = deleted
+            .iter()
+            .map(|(label, branch)| gone(label, branch.clone()))
+            .collect();
+        let (latest, earlier) = deleted.split_last().unwrap();
+        let notice = report(earlier, latest, saved);
         assert!(notice.details.unwrap().contains("work restore snapshot"));
-        notice.message.to_string()
+        notice.message
     };
     let landed = || inspected(|_, inspection| inspection.verdict = Verdict::Landed);
     let nested = unsaved(|inspection| {
@@ -336,21 +457,66 @@ fn commits_a_worktree_had_moved_away_from_are_not_called_unsaved() {
         },
         ..landed()
     };
-    for review in [landed(), nested, missing] {
-        assert_eq!(Saved::from_review(&review, None), None);
+    // Whether its snapshot has such commits or nothing, as an older daemon's
+    // may, isn't known.
+    assert_eq!(Saved::from_review(&nested, None), None);
+    let nested = saved("feature", nested);
+    assert!(!nested.1.unsaved());
+    assert_eq!(
+        said(&[("feature", Kept)], std::slice::from_ref(&nested)),
+        "Deleted worktree feature. What Git could save of it is in a Git snapshot."
+    );
+    assert_eq!(
+        said(
+            &[("feature", Kept), ("other", Kept)],
+            std::slice::from_ref(&nested)
+        ),
+        "Deleted 2 worktrees: feature and other. \
+         What Git could save of feature is in a Git snapshot."
+    );
+    for other in [landed(), unsaved(|inspection| inspection.modified = 1)] {
         assert_eq!(
-            said(&[saved("feature", review)]),
-            "Worktree deleted. Commits feature had moved away from are in a Git snapshot."
+            said(
+                &[("feature", Kept), ("other", Kept)],
+                &[nested.clone(), saved("other", other)]
+            ),
+            "Deleted 2 worktrees: feature and other. \
+             What Git could save of 2 of them is in Git snapshots."
         );
     }
+    for review in [landed(), missing] {
+        assert_eq!(Saved::from_review(&review, None), None);
+        let saved = [saved("feature", review)];
+        assert_eq!(
+            said(&[("feature", Kept)], &saved),
+            "Deleted worktree feature. Commits it had moved away from are in a Git snapshot."
+        );
+        assert_eq!(
+            said(&[("feature", Deleted)], &saved),
+            "Deleted worktree feature and its branch. \
+             Commits it had moved away from are in a Git snapshot."
+        );
+        // Of several, it says whose they are.
+        assert_eq!(
+            said(&[("feature", Kept), ("other", Kept)], &saved),
+            "Deleted 2 worktrees: feature and other. \
+             Commits feature had moved away from are in a Git snapshot."
+        );
+        assert_eq!(
+            said(&[("feature", DeletionFailed("it moved".into()))], &saved),
+            "Deleted worktree feature, but its branch was kept: it moved."
+        );
+    }
+    let both = [("a", Kept), ("b", Kept)];
     assert_eq!(
-        said(&[saved("a", landed()), saved("b", landed())]),
-        "Worktree deleted. Commits 2 worktrees had moved away from are in Git snapshots."
+        said(&both, &[saved("a", landed()), saved("b", landed())]),
+        "Deleted 2 worktrees: a and b. \
+         Commits 2 of them had moved away from are in Git snapshots."
     );
     let changed = unsaved(|inspection| inspection.modified = 1);
     assert_eq!(
-        said(&[saved("a", landed()), saved("b", changed)]),
-        "Worktree deleted. Work from 2 worktrees is in Git snapshots."
+        said(&both, &[saved("a", landed()), saved("b", changed)]),
+        "Deleted 2 worktrees: a and b. Work from 2 of them is in Git snapshots."
     );
 }
 
@@ -362,17 +528,24 @@ fn the_notice_names_the_worktree_whose_work_was_saved() {
         let saved = Saved::from_review(&review, Some("refs/snapshot".into()));
         (label.to_owned(), saved.unwrap())
     };
-    assert_eq!(
-        report(&[saved("feature")], &BranchOutcome::Kept)
-            .message
-            .to_string(),
-        "Worktree deleted. Unsaved changes from feature are in a Git snapshot."
+    let (feature, other) = (
+        gone("feature", BranchOutcome::Kept),
+        gone("other", BranchOutcome::Kept),
     );
     assert_eq!(
-        report(&[saved("feature"), saved("other")], &BranchOutcome::Deleted)
-            .message
-            .to_string(),
-        "Worktree and branch deleted. Unsaved work from 2 worktrees is in Git snapshots."
+        report(&[], &feature, &[saved("feature")]).message,
+        "Deleted worktree feature. Unsaved changes are in a Git snapshot."
+    );
+    let earlier = std::slice::from_ref(&feature);
+    assert_eq!(
+        report(earlier, &other, &[saved("feature")]).message,
+        "Deleted 2 worktrees: feature and other. \
+         Unsaved changes from feature are in a Git snapshot."
+    );
+    assert_eq!(
+        report(earlier, &other, &[saved("feature"), saved("other")]).message,
+        "Deleted 2 worktrees: feature and other. \
+         Unsaved work from 2 of them is in Git snapshots."
     );
 }
 
@@ -422,6 +595,93 @@ fn the_deletion_sends_what_was_shown() {
     assert_eq!(changed, Err(Failure::reconfirm("It changed.")));
 }
 
+/// Clearing the way for a branch takes a record nothing else hangs on, and
+/// never a folder or a session nobody was asked about.
+#[test]
+fn only_a_record_is_removed_to_free_its_branch() {
+    let record = |sessions| {
+        Answer::Reviewed(Arc::new(Review {
+            content: Content::Missing {
+                branch: Some("refs/heads/feature".into()),
+                token: "missing".into(),
+            },
+            merged_pull_request: None,
+            unpushed: None,
+            sessions,
+        }))
+    };
+    let path = Path::new("/my work");
+    let listed = || Ok(true);
+    let delete = |consent: &Consent| {
+        assert!(matches!(
+            consent,
+            Consent::Review { review, delete_branch: false } if review.token() == Some("missing")
+        ));
+        Ok(Done::default())
+    };
+    let removed = remove_record(path, record(Vec::new()), delete, listed);
+    assert_eq!(removed, Ok(Box::default()));
+    assert_eq!(
+        remove_record(
+            path,
+            record(Vec::new()),
+            |_| Err(Failure::reconfirm("It changed.")),
+            listed
+        ),
+        Err("It changed.".into())
+    );
+
+    let open = Session {
+        id: TerminalId::new(),
+        kind: SessionKind::Terminal,
+        working: false,
+    };
+    for answer in [
+        record(vec![open]),
+        Answer::clean(),
+        Answer::Refused("Git still keeps staged changes for it.".into()),
+        Answer::DeviceRemovable(None),
+    ] {
+        let kept = remove_record(path, answer, |_| panic!("nothing may be deleted"), listed);
+        assert!(kept.is_err(), "{kept:?}");
+    }
+
+    // Only the person can know whether its disk will be back.
+    let disconnected = Answer::Reviewed(Arc::new(Review {
+        content: Content::Disconnected {
+            branch: Some("feature".into()),
+            token: "missing".into(),
+        },
+        merged_pull_request: None,
+        unpushed: None,
+        sessions: Vec::new(),
+    }));
+    let kept = remove_record(
+        path,
+        disconnected,
+        |_| panic!("nothing may be deleted"),
+        listed,
+    )
+    .unwrap_err();
+    assert!(kept.contains("a disk that isn't connected"), "{kept}");
+    assert!(kept.contains("`git worktree remove '/my work'`"), "{kept}");
+
+    // A refusal counts as removed only if Git is known not to list it.
+    let refused = |listed: Result<bool, String>| {
+        remove_record(
+            path,
+            Answer::Refused("Git no longer records it.".into()),
+            |_| panic!("nothing may be deleted"),
+            || listed,
+        )
+    };
+    assert_eq!(refused(Ok(false)), Ok(Box::default()));
+    assert_eq!(
+        refused(Err("No connection.".into())),
+        Err("Git no longer records it.".into())
+    );
+}
+
 /// A lost answer is a deletion only when Git no longer lists the worktree,
 /// and then the notice still says to look for the snapshot.
 #[test]
@@ -439,7 +699,11 @@ fn a_lost_answer_is_settled_by_what_git_lists() {
     let done = settle(Ok(false)).unwrap();
     let saved = done.saved.unwrap();
     assert_eq!(saved.refname, None);
-    let notice = report(&[("feature".into(), saved)], &done.branch);
+    let notice = report(
+        &[],
+        &gone("feature", done.branch),
+        &[("feature".into(), saved)],
+    );
     assert!(
         notice
             .details
@@ -508,14 +772,15 @@ fn a_service_from_before_reviews_is_asked_what_it_understands() {
 fn the_notice_says_how_to_get_back_what_was_saved() {
     let saved = |review: Review| Saved::from_review(&review, Some("refs/snapshot".into()));
     // A branch that wasn't deleted is worth a warning, not worth losing these.
-    let kept = BranchOutcome::DeletionFailed("it moved".into());
+    let kept = gone("feature", BranchOutcome::DeletionFailed("it moved".into()));
     let details = |saved: Saved| {
         // It is the only place that says so, so it waits to be read.
         assert!(stays(report(
+            &[],
+            &gone("feature", BranchOutcome::Kept),
             &[("feature".into(), saved.clone())],
-            &BranchOutcome::Kept
         )));
-        let notice = report(&[("feature".into(), saved)], &kept);
+        let notice = report(&[], &kept, &[("feature".into(), saved)]);
         assert!(notice.message.contains("its branch was kept"), "{notice:?}");
         notice.details.unwrap()
     };
@@ -532,10 +797,69 @@ fn the_notice_says_how_to_get_back_what_was_saved() {
     for files in [0, 1] {
         assert_eq!(
             details(saved(detached(files)).unwrap()),
-            "To bring a worktree back with its work, run:\nfeature: cagents work restore snapshot"
+            "To bring a worktree back, run:\nfeature: cagents work restore snapshot"
         );
     }
-    assert!(!stays(report(&[], &BranchOutcome::Kept)));
+    assert!(!stays(report(
+        &[],
+        &gone("feature", BranchOutcome::Kept),
+        &[]
+    )));
+}
+
+/// A restored worktree lacks them, so their names are kept with the snapshot's:
+/// first those a tool doesn't make again.
+#[test]
+fn what_was_saved_remembers_the_ignored_files_it_lacks() {
+    let ignored = |entries: &[(&str, bool)], total| {
+        let review = unsaved(|inspection| {
+            inspection.modified = 1;
+            inspection.ignored = entries
+                .iter()
+                .map(|(path, directory)| IgnoredEntry {
+                    path: (*path).into(),
+                    directory: *directory,
+                })
+                .collect();
+            inspection.ignored_total = total;
+        });
+        Saved::from_review(&review, None).unwrap().ignored
+    };
+    assert_eq!(ignored(&[], 0), None);
+    assert_eq!(
+        ignored(&[("node_modules/", true), (".env", false)], 2).as_deref(),
+        Some(".env and node_modules/")
+    );
+    assert_eq!(
+        ignored(&[(".env", false)], 5).as_deref(),
+        Some(".env and 4 more")
+    );
+}
+
+/// Whatever the snapshot is for, a restored worktree lacks its ignored files.
+#[test]
+fn a_snapshot_of_commits_moved_away_from_remembers_the_ignored_files_too() {
+    let landed = inspected(|_, inspection| {
+        inspection.verdict = Verdict::Landed;
+        inspection.ignored = vec![IgnoredEntry {
+            path: ".env".into(),
+            directory: false,
+        }];
+        inspection.ignored_total = 1;
+    });
+    let saved = |review: &Review| Saved::from_review(review, Some("refs/snapshot".into())).unwrap();
+    let kept = saved(&landed);
+    assert!(!kept.unsaved());
+    assert_eq!(kept.ignored.as_deref(), Some(".env"));
+    // A folder that was already gone had none to lose.
+    let missing = Review {
+        content: Content::Missing {
+            branch: Some("feature".into()),
+            token: "token".into(),
+        },
+        ..landed
+    };
+    assert_eq!(saved(&missing).ignored, None);
 }
 
 /// Whether the notice is still there however long nobody dismisses it.
@@ -598,6 +922,19 @@ fn a_group_totals_what_each_member_loses() {
             .lost
             .iter()
             .any(|said| said.contains("disk isn't connected, cancel"))
+    );
+    let disconnected = Review {
+        content: Content::Disconnected {
+            branch: None,
+            token: "token".into(),
+        },
+        ..missing
+    };
+    assert!(
+        consequences(&disconnected, Telling::Listed)
+            .lost
+            .iter()
+            .any(|said| said.starts_with("It may be on a disk that isn't connected."))
     );
 }
 

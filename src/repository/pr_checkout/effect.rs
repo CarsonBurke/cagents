@@ -596,6 +596,8 @@ fn fetch_captured_head<E: ProcessExecutor>(
             "--no-tags".into(),
             "--no-recurse-submodules".into(),
             "--no-write-fetch-head".into(),
+            // It would outlive this command and hold the operation's lease.
+            "--no-auto-maintenance".into(),
             "--refmap=".into(),
             "--end-of-options".into(),
             alias.clone().into(),

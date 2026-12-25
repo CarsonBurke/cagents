@@ -7,6 +7,7 @@
 //! cancelled, refused or dropped on the way takes it along.
 
 use super::*;
+use crate::repository::{left_of, may_be_disconnected};
 
 /// A chat to go on with once the worktree it ran in is made again.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -323,17 +324,14 @@ fn read_without(project: &sidebar::SidebarProject, root: &Path) -> bool {
         && !lists(project, root)
 }
 
-/// Why the worktree at `root` of `repository` is not taken for deleted, where
-/// the folder that held it is missing too: a disk that isn't connected looks
-/// the same.
+/// Why the worktree at `root` of `repository` is not taken for deleted: on a
+/// disk that isn't connected it looks the same.
 fn may_be_elsewhere(repository: &Path, root: &Path) -> Option<String> {
     let parent = root.parent()?;
-    if cagents::worktree_snapshot::is_there_or_deleted(parent, repository) {
-        return None;
-    }
-    let parent = parent.display();
-    let (record, there) =
-        if crate::workspace_model::registered_linked_worktree(repository, root).is_some() {
+    let record = crate::workspace_model::registered_linked_worktree(repository, root);
+    let Some(left) = left_of(parent, repository) else {
+        let parent = parent.display();
+        let (start, there) = if record.is_some() {
             (
                 "Git still has a record of this chat's worktree, but the",
                 "is",
@@ -341,9 +339,19 @@ fn may_be_elsewhere(repository: &Path, root: &Path) -> Option<String> {
         } else {
             ("The", "may be")
         };
-    Some(format!(
-        "{record} folder {parent}, which held it, can't be found. If it is on a disk that isn't connected, the worktree {there} still there: connect the disk, then resume the chat again. If you deleted {parent}, make it again as an empty folder, then resume the chat again."
-    ))
+        return Some(format!(
+            "{start} folder {parent}, which held it, can't be found. If it is on a disk that isn't connected, the worktree {there} still there: connect the disk, then resume the chat again. If you deleted {parent}, make it again as an empty folder, then resume the chat again."
+        ));
+    };
+    // Git dropped the record of one removed with it.
+    let record = record?;
+    may_be_disconnected(root, repository, &record).then(|| {
+        format!(
+            "Git still has a record of this chat's worktree, and {left} hasn't changed since the worktree was made, so it may not have been deleted. If it is on a disk that isn't connected, connect the disk, then resume the chat again. If it is gone for good, run `git worktree remove {root}` in the project, then resume the chat again. That drops what only Git's record of it holds, such as staged changes.",
+            left = left.display(),
+            root = crate::process::shell_quote(&root.to_string_lossy()),
+        )
+    })
 }
 
 /// The branch a removed worktree was on, and whether it has moved since the
@@ -571,6 +579,34 @@ mod tests {
         std::fs::write(record.join("gitdir"), "/gone/topic/.git\n").unwrap();
         let said = may_be_elsewhere(&repository, elsewhere).unwrap();
         assert!(said.starts_with("Git still has a record"), "{said}");
+    }
+
+    /// The mount point of a disk that isn't connected stays, as it was before
+    /// the worktree was made on the disk. Deleting a worktree changes the
+    /// folder that held it.
+    #[test]
+    fn a_folder_unchanged_since_the_worktree_was_made_may_be_a_mount_point() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().canonicalize().unwrap();
+        let repository = home.join("project/.git");
+        let record = repository.join("worktrees/topic");
+        std::fs::create_dir_all(&record).unwrap();
+        let held = home.join("disk");
+        std::fs::create_dir(&held).unwrap();
+        let root = held.join("topic");
+        assert_eq!(may_be_elsewhere(&repository, &root), None);
+
+        let marker = root.join(".git");
+        std::fs::write(record.join("gitdir"), format!("{}\n", marker.display())).unwrap();
+        let made = std::fs::File::create(record.join("commondir")).unwrap();
+        let changed = held.metadata().unwrap().modified().unwrap();
+        let minute = std::time::Duration::from_secs(60);
+        made.set_modified(changed + minute).unwrap();
+        let said = may_be_elsewhere(&repository, &root).unwrap();
+        assert!(said.contains("hasn't changed since"), "{said}");
+        assert!(said.contains("git worktree remove"), "{said}");
+        made.set_modified(changed - minute).unwrap();
+        assert_eq!(may_be_elsewhere(&repository, &root), None);
     }
 
     /// Git's log of the branch says whether it has moved since the chat ran.

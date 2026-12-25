@@ -728,6 +728,14 @@ pub enum Message {
     OpenExistingWorktree(PathBuf),
     /// Starts the chat's branch, which no longer exists, again.
     RestartWorktreeBranch,
+    /// Clears Git's record of the worktree that has the dialog's branch and
+    /// whose folder is gone.
+    RemoveDeadWorktree,
+    DeadWorktreeRemoved {
+        dialog: uuid::Uuid,
+        path: PathBuf,
+        result: Result<Box<worktree_deletion::Done>, String>,
+    },
     WorktreeSetupTrusted {
         dialog: uuid::Uuid,
         fingerprint: String,

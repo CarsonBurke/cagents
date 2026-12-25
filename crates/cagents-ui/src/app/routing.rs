@@ -401,6 +401,7 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::TrustWorktreeSetup
                 | Message::OpenExistingWorktree(_)
                 | Message::RestartWorktreeBranch
+                | Message::RemoveDeadWorktree
                 | Message::SubmitWorktree
                 | Message::PullRequestBaseChanged(_)
                 | Message::PullRequestHeadChanged(_)

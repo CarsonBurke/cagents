@@ -3,7 +3,7 @@
 #[cfg(feature = "host")]
 use crate::{
     worktree_cleanup::WORKTREE_CHANGED,
-    worktree_snapshot::{self, KeptCommits, MissingWorktree},
+    worktree_snapshot::{self, KeptCommits},
 };
 #[cfg(feature = "host")]
 use cagents_os::credentials::lines_without_credentials;
@@ -1250,11 +1250,11 @@ fn recreate_worktree_command(
     }
     // The folder is gone, so a record of it is a missing one, which the
     // recreated worktree takes over. A locked record is kept as Git keeps it.
-    if recorded.is_some_and(|worktree| worktree.locked) {
-        return Err(format!(
-            "Git keeps a locked record of a worktree at {path}. Unlock it with `git worktree \
-             unlock {path}`, then recreate it again.",
-            path = path.display()
+    if let Some(worktree) = recorded.filter(|worktree| worktree.locked) {
+        return Err(locked_worktree(
+            &root,
+            path,
+            worktree.lock_reason.as_deref(),
         ));
     }
     let replaces_missing = recorded.is_some_and(|worktree| !worktree.bare);
@@ -1281,10 +1281,18 @@ fn recreate_worktree_command(
     if let Some(elsewhere) = listed.iter().find(|worktree| {
         worktree.path != path && worktree.branch.as_deref() == Some(reference.as_str())
     }) {
-        return Err(format!(
-            "{branch} is already checked out at {}; use that worktree or switch its branch first.",
-            elsewhere.path.display()
-        ));
+        let place = elsewhere.path.display();
+        return Err(if elsewhere.path.exists() {
+            format!(
+                "{branch} is already checked out at {place}; use that worktree or switch its \
+                 branch first."
+            )
+        } else {
+            format!(
+                "{branch} is already checked out at {place}, but that folder can't be found. If \
+                 it is gone for good, delete that worktree first."
+            )
+        });
     }
     // The worktree's own missing record goes first, so the add needs no
     // --force, which would also pass over Git's own checks of the branch,
@@ -1326,7 +1334,7 @@ fn keep_missing(
         .iter()
         .find(|record| record.path == path)
         .ok_or("Git no longer records a worktree there. Try again.")?;
-    MissingWorktree::check(
+    crate::repository::MissingWorktree::check(
         service,
         root,
         common,
@@ -1466,6 +1474,26 @@ fn managed_worktree_path(root: &std::path::Path, name: &str) -> Result<PathBuf, 
         .join(name))
 }
 
+/// Why the worktree at `path` stays while it is locked for `reason`.
+#[cfg(feature = "host")]
+fn locked_worktree(root: &std::path::Path, path: &std::path::Path, reason: Option<&str>) -> String {
+    use crate::worktree_cleanup::{Progress, underway};
+    match reason.and_then(|reason| underway(root, path, reason)) {
+        // Unlocked by hand, it could no longer be finished.
+        Some(
+            Progress::Running
+            | Progress::Unfinished(_)
+            | Progress::Decided(_)
+            | Progress::Unmade(_),
+        ) => format!(
+            "cagents hasn't finished deleting or restoring the worktree at {}. Try again in a \
+             moment.",
+            path.display()
+        ),
+        Some(Progress::Abandoned) | None => crate::repository::worktree_locked(root, path, reason),
+    }
+}
+
 /// Check without changing anything, both before closing sessions and again
 /// before removing the checkout.
 ///
@@ -1492,7 +1520,11 @@ fn check_removable_worktree(
         .find(|record| record.path == destination && !record.bare)
         .ok_or(WORKTREE_CHANGED)?;
     if record.lock.locked {
-        return Err("the worktree is locked; unlock it in Git on the device first".into());
+        return Err(locked_worktree(
+            root,
+            destination,
+            record.lock.reason.as_deref(),
+        ));
     }
     // Git marks a registration whose checkout is gone. Preserve it so the
     // user can recover a moved checkout or its detached commits.

@@ -42,8 +42,8 @@ use crate::{
 const RECORDS: &str = "cagents/removals";
 const HIDDEN: &str = ".cagents-deleted-";
 /// What Git says of a worktree that is on its way out.
-const HELD: &str = "cagents is deleting this worktree";
-const MADE: &str = "cagents is restoring this worktree";
+const HELD: &str = cagents_repository::git::REMOVAL_LOCK;
+const MADE: &str = cagents_repository::git::RESTORE_LOCK;
 const VERSION: u32 = 1;
 /// Follows the record once its files may go.
 const DECIDED: &[u8] = b"delete\n";

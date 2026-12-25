@@ -326,6 +326,8 @@ pub enum Action {
         row: (ProjectId, WorktreeId),
         all: bool,
     },
+    /// A row has shown why its worktree wasn't created.
+    CreationReasonShown(crate::model::OperationId),
     /// A row has shown why its worktree is still there.
     DeletionReasonShown(WorktreeId),
 }
@@ -352,6 +354,8 @@ pub enum Effect {
     /// Remember the pull request filter.
     SavePullRequestFilter(PullRequestFilter),
     OpenCandidate(CandidateId),
+    /// The person can read on its row why this creation made no worktree.
+    CreationReasonShown(crate::model::OperationId),
     /// The person can read on its row why this worktree wasn't deleted.
     DeletionReasonShown(WorktreeId),
 }
@@ -629,6 +633,7 @@ impl State {
                 Some(Effect::Sidebar(action))
             }
             Action::FocusPane(card) => Some(Effect::FocusPane(card)),
+            Action::CreationReasonShown(creation) => Some(Effect::CreationReasonShown(creation)),
             Action::DeletionReasonShown(worktree) => Some(Effect::DeletionReasonShown(worktree)),
             Action::PullRequests(filter) => {
                 self.menu = None;
@@ -1383,6 +1388,29 @@ impl<'a> View<'a> {
         })
     }
 
+    /// Why something failed, as its row says it. Read in the focused pane it
+    /// reports `shown`, and the status bar stops saying it too. `key` tells
+    /// one reason from another.
+    fn reason(
+        &self,
+        said: impl Into<Element<'a, Action>>,
+        key: impl Clone + PartialEq + 'static,
+        shown: Action,
+    ) -> Element<'a, Action> {
+        let said: Element<'a, Action> = said.into();
+        // A dialog over the pane refuses the report. The sensor is made
+        // afresh each time the reason can be read again.
+        if self.focused && !self.modal_open {
+            iced::widget::sensor(said)
+                .key(key)
+                .delay(std::time::Duration::from_secs(1))
+                .on_show(move |_| shown.clone())
+                .into()
+        } else {
+            said
+        }
+    }
+
     /// A worktree being created, or whose creation stopped.
     fn operation(&self, operation: &'a WorktreeOperationRow) -> Element<'a, Action> {
         let failed = operation.phase == WorktreeOperationPhase::Failed;
@@ -1401,26 +1429,35 @@ impl<'a> View<'a> {
             .center(Length::Fixed(f32::from(design::ROW_ICON_SIZE)))
             .into()
         };
+        let id = operation.id;
+        let detail = design::caption(operation.detail.as_str())
+            .class(cosmic::theme::Text::Custom(if failed {
+                design::warning_text
+            } else {
+                design::muted_text
+            }))
+            .width(Length::Fill);
+        let detail = if failed {
+            self.reason(
+                detail,
+                (id, operation.detail.clone()),
+                Action::CreationReasonShown(id),
+            )
+        } else {
+            detail.into()
+        };
         let mut row = vec![
             glyph,
             widget::column::with_children(vec![
                 design::body(operation.label.as_str())
                     .wrapping(iced::widget::text::Wrapping::None)
                     .into(),
-                design::caption(operation.detail.as_str())
-                    .class(cosmic::theme::Text::Custom(if failed {
-                        design::warning_text
-                    } else {
-                        design::muted_text
-                    }))
-                    .width(Length::Fill)
-                    .into(),
+                detail,
             ])
             .spacing(space::XXS)
             .width(Length::Fill)
             .into(),
         ];
-        let id = operation.id;
         if failed && operation.reopenable {
             row.push(
                 crate::ui_controls::button::secondary("Edit…")
@@ -1589,7 +1626,7 @@ impl<'a> View<'a> {
             title.push(mark(Icon::Info, "Detached HEAD"));
         }
         if worktree.locked {
-            title.push(mark(Icon::Lock, "Locked worktree"));
+            title.push(mark(Icon::Lock, worktree.lock_label()));
         }
         title.push(match indicators.pull_request {
             Some(pr) => crate::ui_controls::fade_text(format!("#{} {}", pr.number, pr.title))
@@ -1663,8 +1700,6 @@ impl<'a> View<'a> {
                 .align_y(Alignment::Center)
                 .into(),
         ];
-        // The row says why. Read in the focused pane, the status bar stops
-        // saying it too.
         if let Some(RowDeletion::Failed { reason, review, .. }) = deletion {
             let said = design::caption(reason.to_string())
                 .class(cosmic::theme::Text::Custom(if *review {
@@ -1674,17 +1709,7 @@ impl<'a> View<'a> {
                 }))
                 .width(Length::Fill);
             let id = worktree.id;
-            // A dialog over the pane refuses the report. The sensor is made
-            // afresh each time the reason can be read again.
-            details.push(if self.focused && !self.modal_open {
-                iced::widget::sensor(said)
-                    .key((id, reason.clone()))
-                    .delay(std::time::Duration::from_secs(1))
-                    .on_show(move |_| Action::DeletionReasonShown(id))
-                    .into()
-            } else {
-                said.into()
-            });
+            details.push(self.reason(said, (id, reason.clone()), Action::DeletionReasonShown(id)));
         }
         // The panes get a line of their own, so a busy checkout's path keeps
         // its width instead of shrinking to its first characters.
@@ -2147,7 +2172,7 @@ impl<'a> View<'a> {
 }
 
 /// A durable fact about a checkout, as a small muted glyph with its name.
-fn mark<'a>(icon: Icon, name: &'static str) -> Element<'a, Action> {
+fn mark<'a>(icon: Icon, name: impl Into<crate::interaction::TipBody<'a>>) -> Element<'a, Action> {
     crate::interaction::tooltip(
         widget::icon(icon.handle())
             .size(design::COMPACT_ICON_SIZE)
