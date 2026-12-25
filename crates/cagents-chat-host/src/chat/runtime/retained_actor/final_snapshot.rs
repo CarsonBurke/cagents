@@ -1866,6 +1866,7 @@ os.waitpid(pid,0)
                 ..Default::default()
             },
             None,
+            None,
             false,
             None,
             #[cfg(target_os = "macos")]
