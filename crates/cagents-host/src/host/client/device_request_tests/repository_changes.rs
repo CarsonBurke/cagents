@@ -21,7 +21,7 @@ const SOON: Duration = Duration::from_secs(60);
 const LONG_HOOK: &str = "exec sleep 90";
 
 /// Has commits in `root` run `script` first, with something staged for one.
-/// The hook writes down its process as it starts.
+/// The hook writes down its process as it starts, complete once it is there.
 fn staged_behind_hook(root: &Path, script: &str) {
     use std::os::unix::fs::PermissionsExt;
 
@@ -33,7 +33,9 @@ fn staged_behind_hook(root: &Path, script: &str) {
     std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
     std::fs::write(
         &hook,
-        format!("#!/bin/sh\necho $$ > .git/hook-ran\n{script}\n"),
+        format!(
+            "#!/bin/sh\necho $$ > .git/hook-ran.new\nmv .git/hook-ran.new .git/hook-ran\n{script}\n"
+        ),
     )
     .unwrap();
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
