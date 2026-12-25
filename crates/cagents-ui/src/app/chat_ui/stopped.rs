@@ -356,7 +356,7 @@ impl Runtime {
         // nothing here can start its provider on the conversation yet.
         Stopped {
             guidance: format!(
-                "{provider} stopped, and this tab can't start it again. To continue, copy your unsent message, close this tab, then reopen the chat with Resume chat in the new tab (+) menu."
+                "{provider} stopped, and this tab can't start it again. To continue, close this tab, then reopen the chat with Resume chat in the new tab (+) menu. Anything unsent comes back with it."
             ),
             primary: None,
             secondary: None,
