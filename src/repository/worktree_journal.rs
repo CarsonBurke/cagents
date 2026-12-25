@@ -833,12 +833,14 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                             && missing_registration(worktree, &journal.request.destination))
                 })
             {
-                return Err(branch_checked_out(
+                return Err(self.branch_in_use(
+                    &journal.request.repository,
+                    &journal.common_dir,
+                    &journal.request.destination,
                     &journal.request.branch,
                     worktree,
-                    &journal.common_dir,
-                )
-                .into());
+                    cancellation,
+                ));
             }
             // Fetch is a mutation too: journal its intention before updating any
             // remote-tracking ref. Force only that cache, never a local branch.

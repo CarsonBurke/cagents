@@ -3791,7 +3791,14 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             worktree.branch.as_deref() == Some(branch.full_ref().as_str())
                 && !missing_registration(worktree, &destination)
         }) {
-            return Err(branch_checked_out(&branch, worktree, &common_dir).into());
+            return Err(self.branch_in_use(
+                &repository,
+                &common_dir,
+                &destination,
+                &branch,
+                worktree,
+                cancellation,
+            ));
         }
         // Said after it, as the folder in the way is often that worktree's.
         if inspect_destination(&destination) != DestinationResidualState::Absent {
@@ -4050,34 +4057,73 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         let Some(record) = listed.iter().find(|record| record.path == destination) else {
             return Ok(None);
         };
-        // Git keeps a branch to the worktree that has it.
-        let elsewhere = if record.branch.as_deref() == Some(branch.full_ref().as_str()) {
-            "To leave it as it is, choose another branch name and another destination."
-        } else {
-            "To leave it as it is, choose another destination."
-        };
         MissingWorktree::check(
             self,
             repository,
             common_dir,
             record,
-            elsewhere,
+            &MissingWorktree::elsewhere(record, destination, branch),
             cancellation,
         )
         .map(Some)
-        .map_err(|refusal| {
-            if cancellation.is_cancelled() {
-                process_failure(
-                    &CommandSpec::new(&self.git),
-                    ProcessFailureKind::Cancelled,
-                    "termination requested before Git",
-                    false,
-                )
-                .into()
-            } else {
-                RepositoryError::ReplacesWork(refusal)
+        .map_err(|refusal| self.missing_refusal(refusal, cancellation))
+    }
+
+    /// Why `branch`, which `worktree` has checked out, can't be at
+    /// `destination` too. A `worktree` whose folder is gone lets go of it only
+    /// with Git's record, so the command for that is given once nothing would
+    /// go along.
+    pub(super) fn branch_in_use(
+        &self,
+        repository: &Path,
+        common_dir: &Path,
+        destination: &Path,
+        branch: &ValidatedBranchName,
+        worktree: &WorktreeRecord,
+        cancellation: &CancellationToken,
+    ) -> RepositoryError {
+        let refusal = branch_checked_out(branch, worktree, common_dir);
+        // A locked record is looked at once it is unlocked.
+        let may_go = matches!(
+            &refusal,
+            ValidationError::BranchCheckedOut {
+                missing: true,
+                record: DeadRecord::Gone | DeadRecord::Unsure,
+                ..
             }
-        })
+        );
+        if may_go
+            && let Err(refusal) = MissingWorktree::check_unsaved(
+                self,
+                repository,
+                common_dir,
+                worktree,
+                &MissingWorktree::elsewhere(worktree, destination, branch),
+                cancellation,
+            )
+        {
+            return self.missing_refusal(refusal, cancellation);
+        }
+        refusal.into()
+    }
+
+    /// A `refusal` of [`MissingWorktree`], which a cancelled check gives too.
+    fn missing_refusal(
+        &self,
+        refusal: String,
+        cancellation: &CancellationToken,
+    ) -> RepositoryError {
+        if cancellation.is_cancelled() {
+            process_failure(
+                &CommandSpec::new(&self.git),
+                ProcessFailureKind::Cancelled,
+                "termination requested before Git",
+                false,
+            )
+            .into()
+        } else {
+            RepositoryError::ReplacesWork(refusal)
+        }
     }
 
     pub fn create_worktree_command(

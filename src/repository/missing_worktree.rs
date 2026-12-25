@@ -8,6 +8,7 @@ use crate::{
     worktree_content::{Operation, merge_autostash, unfinished_operation},
     worktree_snapshot::{KeptCommits, abandoned},
 };
+use cagents_repository::git::{REMOVAL_LOCK, RESTORE_LOCK};
 
 /// Work that Git keeps in a worktree's administrative directory rather than
 /// in its folder or on a branch.
@@ -249,10 +250,10 @@ pub struct MissingWorktree {
 }
 
 impl MissingWorktree {
-    /// Refuses while the `record` that a new worktree would replace holds what
-    /// no snapshot keeps, and says how to keep it. What can't be read refuses
-    /// too. The advice starts with `elsewhere`, how to make the new worktree
-    /// without replacing anything.
+    /// Refuses while the `record`, which has to go for a new worktree, holds
+    /// what no snapshot keeps, and says how to keep it. What can't be read
+    /// refuses too. The advice starts with `elsewhere`, how to make the new
+    /// worktree while the record stays.
     ///
     /// The worktree's branch stays, as neither Git nor cagents deletes it for
     /// that. `common` is the Git directory of `repository`.
@@ -280,6 +281,16 @@ impl MissingWorktree {
                 parent = parent.display()
             )
         })?;
+        // Until its deletion or restore ends, its files are only set aside, and
+        // the lock is what leads them back.
+        if record.lock.reason.as_deref().is_some_and(|reason| {
+            reason.starts_with(REMOVAL_LOCK) || reason.starts_with(RESTORE_LOCK)
+        }) {
+            return Err(format!(
+                "cagents is still deleting or restoring the worktree at {place}. Try again in a \
+                 moment. {elsewhere}"
+            ));
+        }
         // The window may show a project of another computer.
         let elsewhere = format!("{elsewhere} {ON_ANOTHER_DEVICE}");
         let gone = format!("The folder of the worktree at {place} is gone");
@@ -310,8 +321,7 @@ impl MissingWorktree {
             };
             return Err(format!(
                 "The worktree that was at {place} has {count} commit{plural} on no branch or tag \
-                 here, pushed or not, which making a worktree there again could lose. \
-                 {elsewhere}\n\n\
+                 here, pushed or not, which could go with Git's record of it. {elsewhere}\n\n\
                  To keep {them}, run this in the project, then try again:\n\
                  git branch NAME {short}"
             ));
@@ -322,8 +332,10 @@ impl MissingWorktree {
             return Err(format!(
                 "{gone}, but {left} hasn't changed since the worktree was made, so it may \
                  not have been deleted. If it is on a disk that isn't connected, connect the \
-                 disk first. {elsewhere}\n\nTo discard Git's record of it, {discard}",
-                left = left.display()
+                 disk first. {elsewhere}\n\nIf you deleted the folder, run this, then try again:\n\
+                 touch {touched}",
+                left = left.display(),
+                touched = self::quoted(&left),
             ));
         }
         if let Some(work) = service
@@ -333,6 +345,15 @@ impl MissingWorktree {
             let bring_back = service
                 .bring_back_advice(&admin, path, cancellation)
                 .map_err(|error| unreadable(&error))?;
+            // What discards the work takes these along.
+            let commits = match abandoned(repository, common, &admin, true, cancellation) {
+                Ok(commits) if commits.is_empty() => String::new(),
+                Ok(commits) => format!(
+                    "\n\nCommits it moved away from would go too. {}",
+                    keep_commits(&commits)
+                ),
+                Err(error) => format!("\n\nAlso, {error}."),
+            };
             let keep = work
                 .keeping_command(&admin)
                 .map(|command| {
@@ -343,8 +364,8 @@ impl MissingWorktree {
                 })
                 .unwrap_or_default();
             return Err(format!(
-                "Git still keeps {work} of the worktree that was at {place}, which making a \
-                 worktree there again would lose. {elsewhere}\n\n{bring_back}\n\n\
+                "Git still keeps {work} of the worktree that was at {place}, which would go with \
+                 Git's record of it. {elsewhere}\n\n{bring_back}{commits}\n\n\
                  {keep}To do without {work}, {discard}"
             ));
         }
@@ -358,6 +379,57 @@ impl MissingWorktree {
             record: record.clone(),
             abandoned,
         })
+    }
+
+    /// As [`Self::check`], for a record that is to go with `git worktree
+    /// remove`, which saves nothing. So it also refuses while commits would go
+    /// that [`Self::save`] keeps.
+    pub fn check_unsaved(
+        service: &RepositoryService<impl ProcessExecutor>,
+        repository: &Path,
+        common: &Path,
+        record: &WorktreeRecord,
+        elsewhere: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<(), String> {
+        let missing = Self::check(service, repository, common, record, elsewhere, cancellation)?;
+        let commits = missing.abandoned.as_slice();
+        if commits.is_empty() {
+            return Ok(());
+        }
+        Err(format!(
+            "Commits that the worktree that was at {place} moved away from would go with Git's \
+             record of it. {elsewhere} {ON_ANOTHER_DEVICE}\n\n\
+             {keep}\n\n\
+             To do without {them}, run this in the project, then try again:\n\
+             git worktree remove {quoted}",
+            place = record.path.display(),
+            keep = keep_commits(commits),
+            them = if commits.len() == 1 { "it" } else { "them" },
+            quoted = quoted(&record.path),
+        ))
+    }
+
+    /// How to make a worktree on `branch` at `destination` some other way, which
+    /// leaves the missing one of `record` as it is, for [`Self::check`].
+    pub(super) fn elsewhere(
+        record: &WorktreeRecord,
+        destination: &Path,
+        branch: &ValidatedBranchName,
+    ) -> String {
+        let holds = record.branch.as_deref() == Some(branch.full_ref().as_str());
+        let other = match (holds, record.path == destination) {
+            (true, true) => "another branch name and another destination",
+            (true, false) => "another branch name",
+            (false, _) => "another destination",
+        };
+        // Git keeps a branch to the worktree that has it.
+        let held = if holds {
+            format!("{} is checked out there. ", branch.as_str())
+        } else {
+            String::new()
+        };
+        format!("{held}To leave it as it is, choose {other}.")
     }
 
     /// Saves the commits that only its log still reaches, before the record
@@ -422,6 +494,21 @@ fn holds_submodules(admin: &Path) -> io::Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
     }
+}
+
+/// How to keep `commits`, which nothing but a worktree's own log leads to.
+fn keep_commits(commits: &[String]) -> String {
+    let (them, names) = if commits.len() == 1 {
+        ("it", "")
+    } else {
+        ("them", " with a NAME of its own for each")
+    };
+    let commands = commits
+        .iter()
+        .map(|commit| format!("git branch NAME {commit}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("To keep {them}, run this in the project{names}, then try again:\n{commands}")
 }
 
 fn quoted(path: &Path) -> String {
