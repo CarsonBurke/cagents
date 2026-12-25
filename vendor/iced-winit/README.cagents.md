@@ -50,6 +50,18 @@ The shell also discarded whether a write succeeded. `write_if_result` and
 Wayland client without keyboard focus may not set the clipboard, and
 window_clipboard takes only text on X11 and macOS.
 
+Where the system lets a window choose its place, one that would open partly
+beyond the monitors opens wholly on one of them, and none opens larger than its
+monitor. The application remembers its window's size and place, and that monitor
+may be gone or have fewer pixels by then. X11 monitors that scale differently
+share no logical coordinates, so the window manager places the window there. A
+rotated X11 monitor counts with the size it has unrotated, which is all winit
+tells.
+
+The shell shows a window only once it is created, and X11 window managers
+disregard a request to maximize one that isn't shown yet, so the shell repeats
+it then.
+
 The pinned shell kept an already-elapsed `WaitUntil` deadline whenever a later
 one was requested, because it always preferred the earlier deadline. A redraw
 scheduled with `RedrawRequest::At` while an older deadline was still the event
@@ -403,3 +415,15 @@ and keep handling input. The lost compositor stays until then, so that a window
 or popup opened in between has something to be created with; it is repaired
 with the rest. `graphics_recovery` in `crates/iced-contracts` covers the timing.
 Remove this when the pinned dependency replaces a lost device.
+
+## A window opened hidden stays off the screen on Wayland
+
+`window::Settings::visible` had no effect on Wayland, which has no hidden
+windows: a toplevel is on the screen from its first frame on. A window opened
+with it off now has its surface and renderer made and draws nothing until
+`window::set_mode` shows it, and it then appears with its first frame, on every
+platform. The window that takes over from another version's opens this way, so
+that making the graphics device is over before it is asked to appear. On X11 it
+asks to be maximized then, as window managers disregard that before. The
+`window_visibility` contract covers the rule. Remove this when the pinned
+dependency can hold back a window's first frame.

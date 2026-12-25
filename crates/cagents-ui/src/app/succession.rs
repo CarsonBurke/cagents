@@ -1,0 +1,784 @@
+//! This window and the program it goes to next.
+//!
+//! The window belongs to the version whose service runs on this computer. When
+//! that becomes another one, the window goes to that version's program: its
+//! host starts it beside this one, and this one works on until that is ready.
+//! Then it finishes its saves, lets go of what only one program can hold and
+//! stands still for as long as the next one needs to its first picture. If
+//! that never comes, everything is taken back and goes on from there.
+//!
+//! The host is this program's own [`OwnHost`] or a keeper that outlives it,
+//! which makes no difference here but at the very end.
+
+use std::sync::{
+    LazyLock,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
+
+use cagents::{
+    instance::WATCH_WINDOW_MODE,
+    pinned_process::PinnedProcess,
+    terminal_ipc::any_version::Hello,
+    window_host::{self, OwnHost},
+    window_words::{self, Facts, Heard, Listener, Program, Speaker, Word},
+};
+
+use super::*;
+use crate::take_over::{self, Hold, Succession, Words};
+use follow::Following;
+use leave::{Answer, How, Leaving, Left};
+
+mod follow;
+mod leave;
+
+/// For what is in the way to be over, at first and at most.
+const LOOK: Duration = Duration::from_secs(1);
+const LOOK_LATER: Duration = Duration::from_secs(15);
+/// Longer than a host lets a program prepare, for one that says nothing.
+const LATE: Duration = Duration::from_secs(30);
+/// For the program before to end, whose browser this one can't share.
+const BEFORE_ENDS: Duration = Duration::from_secs(10);
+
+/// What a program says of the window it leaves.
+const WINDOW: &str = "window";
+const PROCESS: &str = "process";
+
+/// Whether the person presses, drags or composes something, in any window of
+/// this process.
+static HANDS: LazyLock<Arc<AtomicBool>> = LazyLock::new(Arc::default);
+
+#[derive(Clone, Debug)]
+pub enum Event {
+    /// This service serves this computer now.
+    Serves(Hello),
+    /// Looks again whether something is still in the way.
+    Look(u64),
+    /// No other window goes to its next program now.
+    Turn(u64, Arc<follow::Turn>),
+    Late(u64),
+    /// Nothing once that end is gone.
+    Said(Speaks, Option<Word>),
+    Left(Left),
+    /// The program before has ended.
+    Alone,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Speaks {
+    Host,
+    /// Whoever sees to the first moments of a program that took a window over.
+    Watcher,
+}
+
+#[derive(Default)]
+enum Stage {
+    #[default]
+    Settled,
+    /// Another window has its turn.
+    Queued,
+    /// The next program prepares.
+    Asked(Arc<follow::Turn>),
+    /// The window is let go, or about to be.
+    Leaving {
+        _turn: Arc<follow::Turn>,
+        answer: mpsc::Sender<Answer>,
+        /// What happened since, for this program if it stays.
+        since: Vec<Message>,
+    },
+}
+
+struct Host {
+    speaker: Speaker,
+    /// Nothing for a keeper.
+    own: Option<OwnHost>,
+}
+
+pub(super) struct State {
+    hold: Option<Arc<Hold>>,
+    opening: Option<Opening>,
+    me: Program,
+    following: Following,
+    stage: Stage,
+    /// Tells an answer to an earlier stage from one to this.
+    step: u64,
+    /// How often in a row something was in the way.
+    looks: u32,
+    /// What the host calls the program asked for last.
+    ask: u64,
+    /// How that one crashed, in one clause.
+    crashed: Option<String>,
+    host: Option<Host>,
+    watcher: Option<Speaker>,
+    /// The program before, while it lives.
+    before: Option<u32>,
+    closes: bool,
+    say: async_channel::Sender<Event>,
+    said: async_channel::Receiver<Event>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        let (say, said) = async_channel::unbounded();
+        Self {
+            hold: None,
+            opening: None,
+            me: Program::default(),
+            following: Following::default(),
+            stage: Stage::default(),
+            step: 0,
+            looks: 0,
+            ask: 0,
+            crashed: None,
+            host: None,
+            watcher: None,
+            before: None,
+            closes: false,
+            say,
+            said,
+        }
+    }
+}
+
+impl State {
+    pub(super) fn new(with: Option<Succession>) -> Self {
+        let mut state = Self::default();
+        let Some(with) = with else {
+            return state;
+        };
+        state.before = with
+            .facts
+            .get(PROCESS)
+            .and_then(|process| u32::try_from(process.as_u64()?).ok());
+        state.hold = Some(with.hold);
+        state.opening = with.opening;
+        state.me = with.me;
+        state.following = Following::new(take_over::own_tree(), with.tried);
+        if let Some(Words {
+            speaker,
+            listener,
+            keeper,
+        }) = with.words
+        {
+            let speaks = if keeper {
+                state.host = Some(Host { speaker, own: None });
+                Speaks::Host
+            } else {
+                state.watcher = Some(speaker);
+                Speaks::Watcher
+            };
+            state.listen(listener, speaks);
+        }
+        state
+    }
+
+    fn listen(&self, mut listener: Listener, speaks: Speaks) {
+        let say = self.say.clone();
+        let listens = std::thread::Builder::new()
+            .name("window-hears".into())
+            .spawn(move || {
+                loop {
+                    let word = match listener.hear(None) {
+                        Heard::Word(word, _) => Some(word),
+                        Heard::Nothing => continue,
+                        Heard::End => None,
+                    };
+                    let last = word.is_none();
+                    if say.send_blocking(Event::Said(speaks, word)).is_err() || last {
+                        return;
+                    }
+                }
+            });
+        if let Err(error) = listens {
+            tracing::error!(%error, "this window doesn't hear its host");
+        }
+    }
+
+    /// Whom to ask for the next program.
+    fn host(&mut self) -> std::io::Result<&Speaker> {
+        if self.host.is_none() {
+            let mut arguments = vec![WATCH_WINDOW_MODE.to_owned()];
+            arguments.extend(self.me.arguments.iter().cloned());
+            let watcher = Program {
+                program: self.me.program.clone(),
+                arguments,
+            };
+            let (socket, own) = window_host::start(watcher, Arc::clone(&HANDS))?;
+            let (speaker, listener) = window_words::on(socket)?;
+            self.listen(listener, Speaks::Host);
+            self.host = Some(Host {
+                speaker,
+                own: Some(own),
+            });
+        }
+        Ok(&self.host.as_ref().expect("set above").speaker)
+    }
+
+    fn tell_host(&self, word: Word) {
+        if let Some(host) = &self.host {
+            tell(&host.speaker, word);
+        }
+    }
+
+    fn window(&self) -> Word {
+        Word::Window(window_words::Window {
+            slot: cagents::instance::window_slot().to_owned(),
+            arguments: self.me.arguments.clone(),
+            follows: self.following.tried(),
+        })
+    }
+
+    fn ask(&mut self, wanted: follow::Wanted, turn: Arc<follow::Turn>) -> std::io::Result<()> {
+        let window = self.window();
+        let next = take_over::successor(wanted.program, &self.me);
+        self.ask += 1;
+        self.crashed = None;
+        let ask = Some(self.ask);
+        let host = self.host()?;
+        host.say(window)?;
+        host.say(Word::Replace(next, ask))?;
+        self.enter(Stage::Asked(turn));
+        Ok(())
+    }
+
+    fn enter(&mut self, stage: Stage) -> u64 {
+        self.stage = stage;
+        self.step += 1;
+        self.step
+    }
+
+    /// Whether the program before, and with it its browser, may still run.
+    pub(super) fn one_lives_before(&self) -> bool {
+        self.before.is_some()
+    }
+
+    /// `message`, unless it has to wait until it is known which program the
+    /// window belongs to. `main` is the window.
+    pub(super) fn admits(&mut self, message: Message, main: Option<window::Id>) -> Option<Message> {
+        let Stage::Leaving { since, .. } = &mut self.stage else {
+            return Some(message);
+        };
+        if matches!(message, Message::Succession(_)) {
+            return Some(message);
+        }
+        let closes = closes(&message, main);
+        since.push(message);
+        if closes {
+            // This program sees to it, which may ask something first: only a
+            // window that does go says that it closes.
+            self.tell_host(Word::Withdraw);
+        }
+        None
+    }
+
+    /// The person closes this window: whoever would start a program for it
+    /// again has to know that nothing went wrong.
+    pub(super) fn closes(&mut self) {
+        if std::mem::replace(&mut self.closes, true) {
+            return;
+        }
+        self.tell_host(Word::Closing);
+        if let Some(watcher) = &self.watcher {
+            tell(watcher, Word::Closing);
+        }
+    }
+
+    pub(super) fn subscription(&self) -> Subscription<Message> {
+        struct Source(async_channel::Receiver<Event>);
+        impl std::hash::Hash for Source {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                "window-succession".hash(state);
+            }
+        }
+        if self.hold.is_none() {
+            return Subscription::none();
+        }
+        Subscription::batch([
+            Subscription::run_with(Source(self.said.clone()), |source| source.0.clone())
+                .map(Message::Succession),
+            event::listen_with(|event, _, _| {
+                if let Some(holds) = hand(&event) {
+                    HANDS.store(holds, Ordering::Relaxed);
+                }
+                None
+            }),
+        ])
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        // The end of a program that panics is no wish of the person.
+        if !std::thread::panicking() {
+            self.closes();
+        }
+        if let Some(Host { speaker, own }) = self.host.take() {
+            speaker.hang_up();
+            // A program that prepares for this window would take it for one
+            // that crashed if nobody were left to end it.
+            if let Some(own) = own {
+                own.wait();
+            }
+        }
+        if let Some(watcher) = self.watcher.take() {
+            watcher.hang_up();
+        }
+    }
+}
+
+fn tell(speaker: &Speaker, word: Word) {
+    if let Err(error) = speaker.say(word) {
+        // Its end is heard as well.
+        tracing::debug!(%error, "nobody hears what this window says");
+    }
+}
+
+/// Whether `message` asks for the end of `main`, the window.
+fn closes(message: &Message, main: Option<window::Id>) -> bool {
+    match message {
+        Message::TerminationRequested => true,
+        Message::WindowCloseRequested(window) => main == Some(*window),
+        _ => false,
+    }
+}
+
+/// Whether the person holds something after `event`, if it says so.
+fn hand(event: &iced::Event) -> Option<bool> {
+    use iced::advanced::input_method;
+    match event {
+        iced::Event::Mouse(iced::mouse::Event::ButtonPressed(_)) => Some(true),
+        iced::Event::Mouse(iced::mouse::Event::ButtonReleased(_))
+        | iced::Event::Window(window::Event::Unfocused) => Some(false),
+        iced::Event::InputMethod(input_method::Event::Preedit(text, _)) => Some(!text.is_empty()),
+        iced::Event::InputMethod(input_method::Event::Commit(_) | input_method::Event::Closed) => {
+            Some(false)
+        }
+        _ => None,
+    }
+}
+
+/// The window as the program before showed it, from what that said of it.
+pub fn window_of(facts: &Facts) -> Option<WindowNow> {
+    serde_json::from_value(facts.get(WINDOW)?.clone()).ok()
+}
+
+impl Cagents {
+    /// The window is on screen: from here on it follows its service.
+    pub(super) fn begin_succession(&mut self) -> Task<Message> {
+        let succession = &mut self.succession;
+        if succession.hold.is_none() {
+            return Task::none();
+        }
+        // A keeper starts it again from what it says here.
+        succession.tell_host(succession.window());
+        if succession.following.follows() {
+            let say = succession.say.clone();
+            let watches = cagents::terminal_ipc::local_daemon_socket_path().and_then(|socket| {
+                follow::watch(socket, move |service| {
+                    say.send_blocking(Event::Serves(service)).is_ok()
+                })
+            });
+            if let Err(error) = watches {
+                tracing::warn!(%error, "this window stays with its version");
+            }
+        }
+        let Some(before) = succession.before else {
+            return Task::none();
+        };
+        cosmic::task::future(async move {
+            let ended = tokio::task::spawn_blocking(move || {
+                PinnedProcess::open(before)
+                    .is_ok_and(|before| matches!(before.wait_for_exit(BEFORE_ENDS), Ok(false)))
+            });
+            if ended.await.unwrap_or(false) {
+                tracing::warn!(before, "the program before still runs");
+            }
+            Message::Succession(Event::Alone)
+        })
+    }
+
+    pub(super) fn update_succession(&mut self, event: Event) -> Task<Message> {
+        match event {
+            Event::Serves(service) => {
+                if self.succession.following.meets(&service) {
+                    self.succession.looks = 0;
+                    return self.follow();
+                }
+            }
+            Event::Look(step) if step == self.succession.step => return self.follow(),
+            Event::Turn(step, turn) if step == self.succession.step => {
+                return self.ask_for_successor(turn);
+            }
+            Event::Late(step) if step == self.succession.step => {
+                tracing::warn!("nothing is heard of this window's next program");
+                self.succession.tell_host(Word::Withdraw);
+                self.successor_failed();
+            }
+            // Of a step that is over.
+            Event::Look(_) | Event::Turn(..) | Event::Late(_) => {}
+            Event::Said(Speaks::Host, word) => return self.host_said(word),
+            // It only waits for a while.
+            Event::Said(Speaks::Watcher, None) => self.succession.watcher = None,
+            Event::Said(Speaks::Watcher, Some(Word::End | Word::Leave)) => {
+                return self.commit_application_exit(None);
+            }
+            Event::Said(Speaks::Watcher, Some(_)) => {}
+            Event::Left(left) => return self.left(left),
+            Event::Alone => {
+                self.succession.before = None;
+                #[cfg(target_os = "linux")]
+                return self.browser_factory_task();
+            }
+        }
+        Task::none()
+    }
+
+    /// Goes to the program that is wanted now, from wherever the wish before
+    /// has led.
+    fn follow(&mut self) -> Task<Message> {
+        match self.succession.stage {
+            // What is wanted by then is looked at when this is over.
+            Stage::Leaving { .. } => return Task::none(),
+            Stage::Asked(_) => {
+                self.succession.tell_host(Word::Withdraw);
+            }
+            Stage::Settled | Stage::Queued => {}
+        }
+        self.succession.enter(Stage::Settled);
+        if self.succession.following.wanted().is_none() || self.window_exit.exit.is_some() {
+            return Task::none();
+        }
+        if self.keeps_program() {
+            return self.follow_later();
+        }
+        let step = self.succession.enter(Stage::Queued);
+        let say = self.succession.say.clone();
+        let queued = follow::turn(self.refresh_ui.focused, move |turn| {
+            // A turn nobody waits for any more ends right here.
+            let _ = say.send_blocking(Event::Turn(step, Arc::new(turn)));
+        });
+        if let Err(error) = queued {
+            tracing::warn!(%error, "this window doesn't get its turn");
+            return self.follow_later();
+        }
+        Task::none()
+    }
+
+    /// Whether the person would lose something with this program that isn't
+    /// carried over, or a change is under way that has to end here.
+    fn keeps_program(&self) -> bool {
+        self.window_exit.update_prepared
+            || self.window_exit.exit.is_some()
+            || self.update_ui.updating()
+            || self.changes_under_way()
+            || self
+                .window_update_blocker()
+                .inspect(|why| tracing::debug!(%why, "this window keeps its program for now"))
+                .is_some()
+    }
+
+    fn follow_later(&mut self) -> Task<Message> {
+        let step = self.succession.enter(Stage::Settled);
+        let wait = LOOK
+            .saturating_mul(1 << self.succession.looks.min(4))
+            .min(LOOK_LATER);
+        self.succession.looks += 1;
+        later(wait, Event::Look(step))
+    }
+
+    fn ask_for_successor(&mut self, turn: Arc<follow::Turn>) -> Task<Message> {
+        if self.keeps_program() {
+            return self.follow_later();
+        }
+        let Some(wanted) = self.succession.following.asks() else {
+            return Task::none();
+        };
+        tracing::info!(program = %wanted.program.display(), "this window goes to another version");
+        // Little is left to save by the time that program is ready.
+        self.persist();
+        let saves = self.save_settings_task(false);
+        if let Err(error) = self.succession.ask(wanted, turn) {
+            tracing::warn!(%error, "this window can't ask for its next program");
+            self.successor_failed();
+            return saves;
+        }
+        let step = self.succession.step;
+        Task::batch([saves, later(LATE, Event::Late(step))])
+    }
+
+    /// Nothing comes of what was asked for, and it isn't asked for again.
+    fn successor_failed(&mut self) {
+        self.succession.following.failed();
+        self.succession.enter(Stage::Settled);
+    }
+
+    fn host_said(&mut self, word: Option<Word>) -> Task<Message> {
+        let succession = &mut self.succession;
+        if let Some(Word::LetGo(Some(ask)) | Word::Stay(Some(ask), _)) = word
+            && ask != succession.ask
+        {
+            // About a program this window has taken back its wish for.
+            return Task::none();
+        }
+        match (&succession.stage, word) {
+            (Stage::Asked(_), Some(Word::LetGo(_))) => return self.let_go(),
+            // It hasn't heard yet that nobody wants it any more. Saying
+            // nothing, this program would be ended as one that hangs.
+            (Stage::Settled | Stage::Queued, Some(Word::LetGo(_))) => {
+                succession.tell_host(Word::Withdraw);
+            }
+            (Stage::Leaving { answer, .. }, Some(Word::End)) => {
+                let _ = answer.send(Answer::End);
+            }
+            (Stage::Leaving { answer, .. }, Some(Word::Stay(_, crashed))) => {
+                let _ = answer.send(Answer::Stay);
+                succession.crashed = crashed;
+            }
+            (Stage::Asked(_), Some(Word::Stay(_, crashed))) => {
+                succession.crashed = crashed;
+                self.successor_failed();
+            }
+            (_, Some(Word::End)) => return self.commit_application_exit(None),
+            (_, Some(Word::Leave)) => return self.update(Message::TerminationRequested),
+            (_, Some(Word::Failed(why))) => {
+                tracing::warn!(%why, "this window's host can't go on");
+            }
+            (_, Some(_)) => {}
+            (_, None) => return self.host_ended(),
+        }
+        Task::none()
+    }
+
+    /// Without a keeper it was a thread of this program, and another one is
+    /// started when it is needed. The picture of a window behind a keeper is
+    /// gone with it.
+    fn host_ended(&mut self) -> Task<Message> {
+        let keeper = self
+            .succession
+            .host
+            .take()
+            .is_some_and(|host| host.own.is_none());
+        match &self.succession.stage {
+            Stage::Leaving { answer, .. } => {
+                let _ = answer.send(Answer::Stay);
+            }
+            Stage::Asked(_) => self.successor_failed(),
+            Stage::Settled | Stage::Queued => {}
+        }
+        if keeper {
+            return self.update(Message::TerminationRequested);
+        }
+        Task::none()
+    }
+
+    /// The next program is ready. Whatever happens in the window from here on
+    /// waits for it to be this program's again.
+    fn let_go(&mut self) -> Task<Message> {
+        if self.keeps_program() {
+            self.succession.tell_host(Word::Withdraw);
+            self.succession.following.calls_off();
+            return self.follow_later();
+        }
+        self.fold_settings_drafts();
+        self.persist();
+        self.pull_request_memory.flush();
+        let facts = Facts::from_iter([
+            (
+                WINDOW.to_owned(),
+                serde_json::to_value(self.window_now()).unwrap_or_default(),
+            ),
+            (PROCESS.to_owned(), std::process::id().into()),
+        ]);
+        let save = self.capture_workspace_save();
+        let settings_matter = self.unsaved_setting().is_some();
+        let succession = &mut self.succession;
+        let (answer, answers) = mpsc::channel();
+        let leaving = match (save, &self.session, &succession.hold, &succession.host) {
+            (Ok(save), Some(session), Some(hold), Some(host)) => Ok(Leaving {
+                save,
+                settings_matter,
+                store: session.operation_store(),
+                carried: self.carried.barrier(),
+                hold: Arc::clone(hold),
+                opening: succession.opening.clone(),
+                host: host.speaker.clone(),
+                facts,
+                answer: answers,
+            }),
+            (Err(error), ..) => Err(error),
+            _ => Err("it keeps nothing".to_owned()),
+        };
+        let say = succession.say.clone();
+        let leaves = leaving.and_then(|leaving| {
+            std::thread::Builder::new()
+                .name("window-leaves".into())
+                .spawn(move || {
+                    let _ = say.send_blocking(Event::Left(leaving.run()));
+                })
+                .map_err(|error| error.to_string())
+        });
+        if let Err(error) = leaves {
+            tracing::warn!(%error, "this window can't be let go");
+            self.succession.tell_host(Word::Withdraw);
+            self.successor_failed();
+            return Task::none();
+        }
+        let Stage::Asked(turn) = std::mem::take(&mut succession.stage) else {
+            unreachable!("only a window that asked lets go");
+        };
+        succession.enter(Stage::Leaving {
+            _turn: turn,
+            answer,
+            since: Vec::new(),
+        });
+        Task::none()
+    }
+
+    fn left(&mut self, Left { settings, how }: Left) -> Task<Message> {
+        let since = match std::mem::take(&mut self.succession.stage) {
+            Stage::Leaving { since, .. } => since,
+            _ => Vec::new(),
+        };
+        let main = self.core.main_window_id();
+        let closes = since.iter().any(|message| closes(message, main));
+        match how {
+            How::Kept => {
+                self.settle_settings_save(settings);
+                // In the order it came, as if this program had been busy.
+                let since =
+                    iced::Task::stream(iced::futures::stream::iter(since)).map(cosmic::Action::App);
+                since.chain(if closes {
+                    // It may yet stay open.
+                    self.succession.following.calls_off();
+                    self.follow_later()
+                } else {
+                    self.successor_failed();
+                    self.follow()
+                })
+            }
+            How::Replaced => self.end_at_once(),
+            How::Taken => {
+                self.succession.closes();
+                self.end_at_once()
+            }
+            How::Lost if closes => {
+                self.succession.closes();
+                self.end_at_once()
+            }
+            How::Lost => {
+                // A keeper sees to it as after a crash.
+                let keeper = (self.succession.host.as_ref()).is_some_and(|host| host.own.is_none());
+                if !keeper {
+                    let again = window_host::start_again(
+                        &self.succession.me,
+                        self.succession.following.tried(),
+                        self.succession.crashed.as_deref(),
+                    );
+                    if let Err(error) = again {
+                        tracing::error!(%error, "could not start this window's program again");
+                    }
+                    self.succession.closes();
+                }
+                self.end_at_once()
+            }
+        }
+    }
+
+    /// Everything this program owed is on disk, and the window is no longer
+    /// its own: an orderly end would write to what another one has.
+    fn end_at_once(&mut self) -> ! {
+        self.lsp_ui.shutdown();
+        drop(cagents::device::Cleanup);
+        // SAFETY: _exit takes a scalar, and runs nothing of this process.
+        unsafe { libc::_exit(0) }
+    }
+}
+
+fn later(wait: Duration, event: Event) -> Task<Message> {
+    cosmic::task::future(async move {
+        tokio::time::sleep(wait).await;
+        Message::Succession(event)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use cosmic::iced::futures::{FutureExt as _, StreamExt as _};
+
+    use super::super::tests::alt_tab_test_app;
+    use super::*;
+
+    /// `app` while its window is let go, and its host's ears.
+    fn leaves(app: &mut Cagents) -> Listener {
+        let (mine, host) = window_words::pair().unwrap();
+        let (speaker, _) = window_words::on(mine).unwrap();
+        app.succession.host = Some(Host { speaker, own: None });
+        app.succession.enter(Stage::Leaving {
+            _turn: Arc::default(),
+            answer: mpsc::channel().0,
+            since: Vec::new(),
+        });
+        window_words::on(host).unwrap().1
+    }
+
+    fn word(host: &mut Listener) -> Option<Word> {
+        match host.hear(Some(Instant::now())) {
+            Heard::Word(word, _) => Some(word),
+            _ => None,
+        }
+    }
+
+    /// A close may lead to a question the person answers with no, and a crash
+    /// after that must not pass for a window that was closed.
+    #[test]
+    fn closing_a_window_that_is_let_go_keeps_it_and_closes_it_here() {
+        let main = window::Id::unique();
+        for close in [
+            Message::WindowCloseRequested(main),
+            Message::TerminationRequested,
+        ] {
+            let (mut app, _) = alt_tab_test_app();
+            app.core.set_main_window_id(Some(main));
+            let mut host = leaves(&mut app);
+            drop(app.update(close));
+            assert_eq!(word(&mut host), Some(Word::Withdraw));
+            assert!(app.window_exit.exit.is_none());
+
+            let since = app.left(Left {
+                settings: Err("nothing to save".into()),
+                how: How::Kept,
+            });
+            let mut since = iced::runtime::task::into_stream(since).unwrap();
+            let first = since.next().now_or_never().flatten();
+            let Some(iced::runtime::Action::Output(cosmic::Action::App(first))) = first else {
+                panic!("what the person did meanwhile is lost");
+            };
+            assert!(closes(&first, Some(main)));
+            assert_eq!(word(&mut host), None);
+
+            drop(app.update(first));
+            app.succession.closes();
+            assert_eq!(word(&mut host), Some(Word::Closing));
+            assert_eq!(word(&mut host), None);
+        }
+    }
+
+    /// Another surface of this window, such as a menu, is no reason to stay.
+    #[test]
+    fn what_happens_while_a_window_is_let_go_waits_in_order() {
+        let (mut app, _) = alt_tab_test_app();
+        app.core.set_main_window_id(Some(window::Id::unique()));
+        let mut host = leaves(&mut app);
+        let menu = window::Id::unique();
+        drop(app.update(Message::WindowCloseRequested(menu)));
+        drop(app.update(Message::LifecycleSweep));
+        assert_eq!(word(&mut host), None);
+        let Stage::Leaving { since, .. } = &app.succession.stage else {
+            panic!("the window is no longer let go");
+        };
+        assert!(matches!(
+            since[..],
+            [Message::WindowCloseRequested(window), Message::LifecycleSweep] if window == menu
+        ));
+    }
+}

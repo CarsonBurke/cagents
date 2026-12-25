@@ -15,10 +15,13 @@ use super::{
 
 const CRASH: Ended = Ended {
     status: 139,
+    signal: Some(11),
     meant: false,
 };
+const CRASHED: Option<&str> = Some("its window crashed (signal 11)");
 const CLOSED: Ended = Ended {
     status: 0,
+    signal: None,
     meant: true,
 };
 
@@ -46,15 +49,24 @@ fn start(program: &str, arguments: &[&str]) -> Start {
         program: program.into(),
         arguments: arguments.iter().map(Into::into).collect(),
         tried: None,
+        crashed: None,
     }
 }
 
-/// The old program once more, told what it needn't try again.
-fn comes_back() -> Do {
+fn after(crashed: Option<&str>, start: Start) -> Do {
     Do::Start(Start {
+        crashed: crashed.map(Into::into),
+        ..start
+    })
+}
+
+/// The old program once more, told what it needn't try again.
+fn comes_back(crashed: Option<&str>) -> Do {
+    let old = Start {
         tried: Some("41".into()),
         ..start("old", &["--window", "primary"])
-    })
+    };
+    after(crashed, old)
 }
 
 fn say(course: &mut Course, id: Id, word: Value, now: Instant) -> Vec<Do> {
@@ -101,8 +113,16 @@ fn given(now: Instant) -> (Course, View) {
     (course, view)
 }
 
-fn stay() -> [Do; 2] {
-    [Do::Say(1, json!({"stay": true})), Do::LetThrough]
+fn stays(crashed: Option<&str>) -> Do {
+    let word = match crashed {
+        Some(crashed) => json!({"stay": true, "crashed": crashed}),
+        None => json!({"stay": true}),
+    };
+    Do::Say(1, word)
+}
+
+fn stay(crashed: Option<&str>) -> [Do; 2] {
+    [stays(crashed), Do::LetThrough]
 }
 
 #[test]
@@ -138,12 +158,15 @@ fn a_new_program_that_crashes_right_away_is_followed_by_the_old_one() {
     };
     let now = Instant::now();
     let (mut course, view) = shown(now);
-    assert_eq!(course.ended(2, CRASH, &view, now), [comes_back()]);
+    assert_eq!(course.ended(2, CRASH, &view, now), [comes_back(CRASHED)]);
     // Later that is a crash like any other.
     let (mut course, view) = shown(now);
     let again = start("new", &["--take-over"]);
     let later = now + TO_SETTLE;
-    assert_eq!(course.ended(2, CRASH, &view, later), [Do::Start(again)]);
+    assert_eq!(
+        course.ended(2, CRASH, &view, later),
+        [after(CRASHED, again)]
+    );
 }
 
 #[test]
@@ -192,21 +215,26 @@ fn a_new_program_is_shown_only_once_it_wants_to_be() {
     assert_eq!(course.turn(&view, now + UNASKED), []);
     assert_eq!(course.next_turn(), Some(now + TO_SHOW));
     assert_eq!(course.turn(&view, now + TO_SHOW), [Do::Kill(2)]);
-    assert_eq!(course.ended(2, CRASH, &view, now + TO_SHOW), stay());
+    // That it was too slow doesn't count as a crash, even if it says why now.
+    assert_eq!(
+        say(&mut course, 2, json!({"cant": "x"}), now),
+        [Do::Kill(2)]
+    );
+    assert_eq!(course.ended(2, CRASH, &view, now + TO_SHOW), stay(None));
 }
 
 #[test]
 fn the_old_program_gets_the_window_back_once_the_new_one_is_dead() {
     let now = Instant::now();
-    for (id, word) in [
-        (2, json!({"cant": "no data"})),
-        (1, json!({"withdraw": true})),
+    for (id, word, crashed) in [
+        (2, json!({"cant": "no\ndata"}), Some("no data")),
+        (1, json!({"withdraw": true}), None),
     ] {
         let (mut course, view) = given(now);
         assert_eq!(say(&mut course, id, word, now), [Do::Kill(2)]);
         assert_eq!(course.turn(&view, now), []);
         assert_eq!(course.next_turn(), Some(now + TO_GONE));
-        assert_eq!(course.ended(2, CRASH, &view, now), stay());
+        assert_eq!(course.ended(2, CRASH, &view, now), stay(crashed));
         assert_eq!(course.next_turn(), None);
     }
 }
@@ -221,7 +249,8 @@ fn a_program_that_cant_follow_a_crashed_one_is_followed_itself() {
         let cant = json!({"cant": "no data"});
         assert_eq!(say(&mut course, id, cant, now), [Do::Kill(id)]);
         // Ending without an error is no success then.
-        assert_eq!(course.ended(id, CLOSED, &view, now), [comes_back()]);
+        let todo = course.ended(id, CLOSED, &view, now);
+        assert_eq!(todo, [comes_back(Some("no data"))]);
         course.started(id + 1, now);
     }
     say(&mut course, 4, json!({"cant": "no data"}), now);
@@ -231,9 +260,9 @@ fn a_program_that_cant_follow_a_crashed_one_is_followed_itself() {
 #[test]
 fn before_the_old_program_lets_go_a_failure_changes_nothing() {
     let now = Instant::now();
-    let nothing = [Do::Say(1, json!({"stay": true}))];
+    let nothing = [stays(None)];
     let (mut course, view) = asked(now);
-    assert_eq!(course.ended(2, CRASH, &view, now), nothing);
+    assert_eq!(course.ended(2, CRASH, &view, now), [stays(CRASHED)]);
     // And another one can be asked for.
     let replace = json!({"replace": {"program": "new"}});
     assert_eq!(
@@ -242,7 +271,7 @@ fn before_the_old_program_lets_go_a_failure_changes_nothing() {
     );
     course.started(3, now);
     let cant = say(&mut course, 3, json!({"cant": "no fonts"}), now);
-    assert_eq!(cant, [Do::Kill(3), Do::Say(1, json!({"stay": true}))]);
+    assert_eq!(cant, [Do::Kill(3), stays(Some("no fonts"))]);
     assert_eq!(course.ended(3, CRASH, &view, now), []);
 
     say(&mut course, 1, json!({"replace": {"program": "new"}}), now);
@@ -267,6 +296,7 @@ fn a_wish_made_while_the_last_one_ends_comes_after_it() {
     let now = Instant::now();
     let ask = |ask: u32| json!({"replace": {"program": "new"}, "ask": ask});
     let of = |word: &str, ask: u32| Do::Say(1, json!({ word: true, "ask": ask }));
+    let crashed = json!({"stay": true, "ask": 8, "crashed": CRASHED});
     for withdraws in [true, false] {
         let mut course = Course::default();
         course.begin(start("old", &[]));
@@ -288,7 +318,8 @@ fn a_wish_made_while_the_last_one_ends_comes_after_it() {
             [of("stay", 7), Do::LetThrough, Do::Start(start("new", &[]))]
         );
         assert_eq!(course.started(3, now), []);
-        assert_eq!(course.ended(3, CRASH, &view, now), [of("stay", 8)]);
+        let todo = course.ended(3, CRASH, &view, now);
+        assert_eq!(todo, [Do::Say(1, crashed.clone())]);
         assert_eq!(course.next_turn(), None);
     }
     // Taken back as well, or its window closed, it's never started.
@@ -297,7 +328,7 @@ fn a_wish_made_while_the_last_one_ends_comes_after_it() {
         course.turn(&view, now);
         say(&mut course, 1, ask(8), now);
         assert_eq!(say(&mut course, 1, json!({ word: true }), now), []);
-        assert_eq!(course.ended(2, CRASH, &view, now), stay());
+        assert_eq!(course.ended(2, CRASH, &view, now), stay(None));
     }
 }
 
@@ -315,9 +346,9 @@ fn a_window_that_is_closing_doesnt_come_back_with_the_connection() {
 fn a_new_program_that_dies_with_the_window_in_hand_gives_it_back() {
     let now = Instant::now();
     let (mut course, view) = given(now);
-    assert_eq!(course.ended(2, CRASH, &view, now), stay());
+    assert_eq!(course.ended(2, CRASH, &view, now), stay(CRASHED));
     // The old one goes on, and can still crash and be started again.
-    let again = Do::Start(start("old", &["--window", "primary"]));
+    let again = after(CRASHED, start("old", &["--window", "primary"]));
     assert_eq!(course.ended(1, CRASH, &view, now), [again]);
 }
 
@@ -341,7 +372,7 @@ fn when_both_are_gone_the_old_program_is_started_again() {
     let now = Instant::now();
     let (mut course, view) = given(now);
     assert_eq!(course.ended(1, CLOSED, &view, now), []);
-    assert_eq!(course.ended(2, CRASH, &view, now), [comes_back()]);
+    assert_eq!(course.ended(2, CRASH, &view, now), [comes_back(CRASHED)]);
 }
 
 #[test]
@@ -354,7 +385,7 @@ fn a_crashed_program_is_started_again_but_not_for_ever() {
     let arguments = ["--window", "2", "--debug"];
     let window = json!({"window": {"slot": "2", "arguments": arguments}});
     say(&mut course, 1, window, now);
-    let again = || Do::Start(start("old", &["--window", "2", "--debug"]));
+    let again = || after(CRASHED, start("old", &["--window", "2", "--debug"]));
     assert_eq!(course.ended(1, CRASH, &view, now), [again()]);
     assert_eq!(course.started(2, now), [Do::Say(2, json!({"yours": {}}))]);
     let mut drawn = View::default();

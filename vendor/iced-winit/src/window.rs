@@ -122,6 +122,7 @@ where
                 pointer_buttons: 0,
                 resize_enabled: false,
                 visibility: crate::visibility::Visibility::default(),
+                maximize_when_shown: false,
                 on_resize_border: false,
                 cursor_stale: false,
             },
@@ -286,6 +287,9 @@ where
     /// Whether the platform reports that the window can be seen, and whether
     /// it has presented, which together decide whether it draws a frame.
     pub visibility: crate::visibility::Visibility,
+    /// Whether a withheld window asks for being maximized again once it is
+    /// shown.
+    pub maximize_when_shown: bool,
 }
 
 impl<P, C> Window<P, C>
