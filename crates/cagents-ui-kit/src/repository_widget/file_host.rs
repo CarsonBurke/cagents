@@ -15,7 +15,7 @@ use super::device_host;
 pub use super::device_host::DeviceFiles;
 use super::{
     CommittedChoice, FileListRead, FileMatches, RepositoryFile, ResolvedBasis, has_commit,
-    load_directory_files, load_directory_listing, read_history, read_repository_files,
+    in_history, load_directory_files, load_directory_listing, read_history, read_repository_files,
     resolve_basis, resolved_branch_basis, search_directory_files,
 };
 use crate::{
@@ -232,6 +232,23 @@ impl FileHost {
                     )
                 })
                 .map(|page| page.into_iter().next()),
+        }
+    }
+
+    /// Whether `HEAD` reaches the commit `oid`, `None` for one the repository
+    /// doesn't have, and from a device that doesn't know the question. Asked
+    /// before any history is paged, which walks all of it for a file few
+    /// commits changed.
+    pub(super) fn in_history(
+        &self,
+        worktree: &Path,
+        oid: &Oid,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<bool>, String> {
+        match self {
+            Self::Local => in_history(worktree, oid, cancellation),
+            Self::Device(device) => Self::connect(device)
+                .and_then(|mut session| device_host::in_history(session.as_mut(), worktree, oid)),
         }
     }
 

@@ -42,10 +42,12 @@ struct Wish {
 }
 
 impl State {
-    /// The chat won't open here, so nobody is to be brought to its turn should
-    /// it open later.
-    pub(super) fn forget(&mut self) {
-        self.wish = None;
+    /// The chat whose ID starts with `prefix` won't open here, so nobody is to
+    /// be brought to its turn should it open later. What was asked for in
+    /// another chat since still counts.
+    pub(super) fn forget(&mut self, prefix: &str) {
+        self.wish
+            .take_if(|wish| wish.session.to_string().starts_with(prefix));
     }
 }
 
@@ -76,18 +78,26 @@ impl Runtime {
                 (find_navigation::canonical(id) == item).then(|| (index, id.to_owned()))
             })
     }
-
-    /// Has the conversation itself shown, and nothing else on its way there.
-    fn make_way_for_turn(&mut self) {
-        if self.selected_subagent.is_some() {
-            self.select_subagent(None);
-        }
-        self.find_navigation.cancel();
-        self.scroll_memory.cancel_history_wheel();
-    }
 }
 
 impl Cagents {
+    /// Has the conversation itself shown, and nothing else on its way there.
+    fn make_way_for_turn(&mut self, target: Target) -> Task<Message> {
+        let shown = if self
+            .chat_runtime(target)
+            .is_some_and(|runtime| runtime.selected_subagent.is_some())
+        {
+            self.show_subagent(target, None)
+        } else {
+            Task::none()
+        };
+        if let Some(runtime) = self.chat_runtime_mut(target) {
+            runtime.find_navigation.cancel();
+            runtime.scroll_memory.cancel_history_wheel();
+        }
+        shown
+    }
+
     /// Opens `session` and goes to its transcript item `item`, the turn in
     /// which it filed a candidate.
     pub(in crate::app) fn open_filed_turn(
@@ -168,6 +178,8 @@ impl Cagents {
         if now >= wish.until {
             return self.filed_turn_not_found();
         }
+        // They asked to go to the turn, not to stay at rows from before.
+        runtime.let_go_of_kept_place();
         // An index from the daemon holds only until earlier messages arrive,
         // so one that can't be used now is asked for again.
         if starting || !runtime.takes_a_seek() {
@@ -175,10 +187,12 @@ impl Cagents {
         }
         let target = runtime.target;
         if let Some((index, id)) = runtime.loaded_place(&wish.item) {
-            runtime.make_way_for_turn();
+            let shown = self.make_way_for_turn(target);
             // It lands on the item, not on the line of a fold holding it.
-            runtime.open_fold_holding(&id);
-            return self.seek_history(target, index, Some(0.0));
+            if let Some(runtime) = self.chat_runtime_mut(target) {
+                runtime.open_fold_holding(&id);
+            }
+            return Task::batch([shown, self.seek_history(target, index, Some(0.0))]);
         }
         let Some(answer) = answer else {
             // The window may still be on its way there.
@@ -191,11 +205,12 @@ impl Cagents {
         match answer {
             Ok(Some(found)) => match (found.known, found.earlier) {
                 (Some(index), _) => {
-                    runtime.make_way_for_turn();
-                    wish.moves = Some(runtime.find_navigation.moves());
+                    let shown = self.make_way_for_turn(target);
+                    wish.moves =
+                        (self.chat_runtime(target)).map(|runtime| runtime.find_navigation.moves());
                     let seek = self.seek_history(target, index, Some(0.0));
                     // Once it is loaded, a fold holding it can be opened.
-                    Task::batch([seek, self.await_filed_turn(wish)])
+                    Task::batch([shown, seek, self.await_filed_turn(wish)])
                 }
                 (None, Earlier::Loading) => self.await_filed_turn(wish),
                 (None, Earlier::None | Earlier::Failed | Earlier::NeedsResume) => {
@@ -468,7 +483,12 @@ mod tests {
             drop(app.open_filed_turn(session.id, Some("item-205".into())));
             assert!(waits(&app));
             app.resume_ui.open = true;
-            drop(app.session_link_resolved(resolve(session.clone())));
+            let link = session.id.to_string();
+            // Another link's late answer says nothing about this chat.
+            let other = TerminalId::new().to_string();
+            drop(app.session_link_resolved(&other, resolve(session.clone())));
+            assert!(waits(&app));
+            drop(app.session_link_resolved(&link, resolve(session.clone())));
             assert!(!waits(&app));
 
             app.chat_runtime_mut(target).unwrap().session = session;

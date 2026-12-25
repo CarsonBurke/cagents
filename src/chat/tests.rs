@@ -76,6 +76,28 @@ fn a_better_user_prompt_replaces_an_automatic_conversation_placeholder() {
     assert_eq!(current, Some(OpeningTitle::Prompt("status?".into())));
 }
 
+#[test]
+fn a_goal_whose_words_were_lost_names_no_chat() {
+    use super::{Item, ItemContent, OpeningTitle, Role};
+
+    let asks = |text: &str| Item {
+        id: "fixture".into(),
+        role: Role::User,
+        content: ItemContent::Text {
+            text: text.into(),
+            thinking: false,
+            phase: Default::default(),
+        },
+        started_at: None,
+        at: None,
+    };
+    let mut current = None;
+    OpeningTitle::observe(&mut current, &asks(crate::agent::codex::LONG_GOAL));
+    assert_eq!(current, None);
+    OpeningTitle::observe(&mut current, &asks("Tidy the settings loader"));
+    assert_eq!(current, OpeningTitle::from_text("Tidy the settings loader"));
+}
+
 /// The prompt that carries a conversation on under another account reads as
 /// the line it opens with. What it says of ended commands is for the agent.
 #[test]
@@ -127,11 +149,16 @@ fn a_move_to_another_account_reads_as_the_line_it_opens_with() {
             assert_eq!(summary, notice);
             assert!(body.starts_with(why));
             assert_eq!(super::OpeningTitle::from_text(&sent), None);
+            // With more after it, somebody else wrote some of it.
+            let more = format!("{sent}\n\nNow the tests.");
+            assert_eq!(internal_prompt(&item(&more)), None);
+            assert_eq!(super::OpeningTitle::from_text(&more), None);
         }
     }
     for other in [
         format!("Two\nlines\n\n{CONTINUE_ON_ACCOUNT}"),
         format!("What does this mean?\n\n> {CONTINUE_ON_ACCOUNT}"),
+        format!("What does this mean?\n\n{CONTINUE_ON_ACCOUNT}"),
         CONTINUE_ON_ACCOUNT.to_owned(),
     ] {
         assert_eq!(internal_prompt(&item(&other)), None, "{other:?}");
@@ -159,6 +186,48 @@ fn a_move_to_another_account_reads_as_the_line_it_opens_with() {
         Some(ItemContent::Delivery { summary, .. })
             if summary == super::CONTINUED_AFTER_CUT_NOTICE
     ));
+}
+
+/// The reader sees that cagents did it, when and how many times, and not the
+/// words meant for the agent.
+#[test]
+#[cfg(feature = "host")]
+fn going_on_after_a_cut_says_that_nobody_asked_for_it() {
+    use super::{
+        CARRY_ON, CUT_OFF_NOTICE, Item, ItemContent, Phase, Role, continue_after_cut,
+        internal_prompt, stop_explained_by,
+    };
+    for went_down in [false, true] {
+        let cut = crate::agent_execution::CutOff {
+            times: 2,
+            went_on_ms: None,
+            went_down,
+        };
+        let text = continue_after_cut("15:03 on 24 December", &cut);
+        assert!(text.contains(CARRY_ON));
+        assert_eq!(text.contains("went down"), went_down);
+        let more = format!("{text}\n\nNow the tests.");
+        assert_eq!(super::prompt_end(&more), Some(text.len()));
+        let asked = Item {
+            id: "prompt".into(),
+            role: Role::User,
+            content: ItemContent::Text {
+                text,
+                thinking: false,
+                phase: Phase::default(),
+            },
+            started_at: None,
+            at: None,
+        };
+        let Some(ItemContent::Delivery { summary, .. }) = internal_prompt(&asked) else {
+            panic!("it reads as the person's own message");
+        };
+        assert_eq!(
+            summary,
+            "Carried on after being cut off. cagents did this by itself at 15:03 on 24 December (attempt 2 of 3)."
+        );
+        assert_eq!(stop_explained_by(&asked), Some(CUT_OFF_NOTICE));
+    }
 }
 
 /// The prompt the daemon sends to carry on a turn an update stopped
@@ -367,6 +436,12 @@ fn a_message_answered_by_its_own_reply_is_unknown_without_one() {
         assert!(!awaits(Provider::Claude, mode), "{mode:?}");
     }
     assert!(!Command::Interrupt.awaits_prompt_receipt(Provider::Codex));
+    // Codex answers a `/goal`; Claude has a command once it is written.
+    let goal = Command::Slash {
+        command: "/goal Fix the build".into(),
+    };
+    assert!(goal.awaits_prompt_receipt(Provider::Codex));
+    assert!(!goal.awaits_prompt_receipt(Provider::Claude));
 }
 
 #[test]
@@ -769,6 +844,189 @@ fn terminal_handoff_uses_confirmed_claude_permissions_without_changing_identity(
     );
 }
 
+const CODEX_THREAD: &str = "d1714898-6c54-4727-8113-0d5b9db7aeb9";
+
+fn codex_launch(session_id: Option<&str>, arguments: &[&str]) -> Launch {
+    Launch {
+        provider: Provider::Codex,
+        recipe: LaunchRecipe {
+            program: "codex".into(),
+            arguments: arguments.iter().map(|&argument| argument.into()).collect(),
+            working_directory: "/project".into(),
+            environment: [("CODEX_HOME".into(), "/account".into())].into(),
+            unset_environment: Default::default(),
+        },
+        session_id: session_id.map(Into::into),
+        draft_model: None,
+    }
+}
+
+/// Codex sets a resumed thread to the permission options it is given, and
+/// won't resume one on another server with any. With none it keeps the
+/// thread's own, which a chat changes as it changes its mode.
+#[test]
+fn a_codex_terminal_resumes_with_its_threads_own_permissions() {
+    const BYPASS: &str = "--dangerously-bypass-approvals-and-sandbox";
+    let recorded: &[&[&str]] = &[
+        &[],
+        &[BYPASS],
+        &["-a", "never", "-s", "danger-full-access"],
+        &["--ask-for-approval=on-request", "--sandbox=read-only"],
+        &["--add-dir", "../lib"],
+        &["--add-dir=../lib", "-s", "workspace-write"],
+        &["-c", "approval_policy=never"],
+        &["--config=sandbox_mode=\"danger-full-access\""],
+        &["-c", "sandbox_workspace_write.network_access=true"],
+        &["-c", "default_permissions=full"],
+        &["-c", "permissions.full.network.enabled=true"],
+        &["-c", "network.enabled=true"],
+        &["-c", "approvals_reviewer=user"],
+    ];
+    for remote in ["unix://", "unix:///run/cagents-codex-1/control.sock"] {
+        for options in recorded {
+            let launch = codex_launch(
+                Some(CODEX_THREAD),
+                &[
+                    &["--remote", remote, "-c", "model_verbosity=low"],
+                    *options,
+                    &["--model", "gpt-5"],
+                ]
+                .concat(),
+            );
+            // Unchanged, tightened, loosened, a pair, and not reported yet.
+            for mode in [
+                Some("yolo"),
+                Some("readOnly"),
+                Some("workspaceWrite"),
+                Some("never/workspace-write"),
+                None,
+            ] {
+                let recipe = launch.terminal_recipe_with_permission_mode(mode).unwrap();
+                assert_eq!(
+                    recipe.arguments,
+                    [
+                        "resume",
+                        CODEX_THREAD,
+                        "--remote",
+                        remote,
+                        "-c",
+                        "model_verbosity=low",
+                        "--model",
+                        "gpt-5"
+                    ],
+                    "{options:?} {mode:?}"
+                );
+                assert_eq!(recipe.environment, launch.recipe.environment);
+                assert_eq!(recipe.working_directory, launch.recipe.working_directory);
+                assert!(launch.resumes_in_terminal(&recipe), "{options:?}");
+            }
+            // An older daemon returned the chat with the options it recorded.
+            assert!(launch.resumes_in_terminal(&launch.terminal_recipe().unwrap()));
+        }
+    }
+}
+
+/// Only the options it was launched with may tell a Codex terminal from the
+/// chat's resume.
+#[test]
+fn a_codex_chat_refuses_a_terminal_that_differs_in_more_than_permissions() {
+    let launch = codex_launch(
+        Some(CODEX_THREAD),
+        &[
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--model",
+            "gpt-5",
+        ],
+    );
+    let returned = launch
+        .terminal_recipe_with_permission_mode(Some("readOnly"))
+        .unwrap();
+    assert!(launch.resumes_in_terminal(&returned));
+    let changed = |change: &dyn Fn(&mut LaunchRecipe)| {
+        let mut recipe = returned.clone();
+        change(&mut recipe);
+        recipe
+    };
+    for wrong in [
+        changed(&|recipe| recipe.arguments.push("--search".into())),
+        changed(&|recipe| recipe.arguments.insert(0, "--search".into())),
+        changed(&|recipe| {
+            recipe
+                .arguments
+                .extend(["--sandbox".into(), "danger-full-access".into()]);
+        }),
+        changed(&|recipe| *recipe.arguments.last_mut().unwrap() = "anything".into()),
+        changed(&|recipe| recipe.arguments[1] = "88888888-1111-4111-8111-111111111111".into()),
+        changed(&|recipe| recipe.arguments[3] = "another".into()),
+        changed(&|recipe| recipe.working_directory = "/elsewhere".into()),
+        changed(&|recipe| recipe.program = "claude".into()),
+        changed(&|recipe| {
+            recipe
+                .environment
+                .insert("CODEX_HOME".into(), "/another".into());
+        }),
+    ] {
+        assert!(!launch.resumes_in_terminal(&wrong), "{wrong:?}");
+    }
+}
+
+/// Released versions refuse a whole update checkpoint holding a launch they
+/// have no resume for, so this one offers none for Codex's other name for the
+/// switch either.
+#[test]
+fn a_codex_launch_by_the_switchs_other_name_has_no_resume() {
+    let launch = codex_launch(Some(CODEX_THREAD), &["--yolo"]);
+    assert_eq!(launch.terminal_recipe(), None);
+    assert!(launch.terminal_recipe_with_permission_mode(None).is_err());
+}
+
+/// A new thread has no permissions of its own for Codex to restore.
+#[test]
+fn a_new_codex_terminal_starts_in_the_mode_the_chat_showed() {
+    let terminal = |recorded: &[&str], mode| {
+        let mut recipe = codex_launch(None, recorded).recipe;
+        apply_terminal_permission_mode(&mut recipe, Provider::Codex, mode).unwrap();
+        recipe.arguments
+    };
+    let edits = [
+        "--ask-for-approval",
+        "on-request",
+        "--sandbox",
+        "workspace-write",
+    ];
+    assert_eq!(terminal(&[], Some("workspaceWrite")), edits);
+    assert_eq!(terminal(&["--yolo"], Some("workspaceWrite")), edits);
+    assert_eq!(terminal(&edits, Some("workspaceWrite")), edits);
+    assert_eq!(terminal(&edits, None), edits);
+    assert_eq!(terminal(&["--yolo"], None), ["--yolo"]);
+    assert_eq!(terminal(&["--yolo"], Some("yolo")), ["--yolo"]);
+    let elsewhere = ["--add-dir", "../lib", "--sandbox", "read-only"];
+    assert_eq!(
+        terminal(&elsewhere, Some("yolo")),
+        [
+            "--add-dir",
+            "../lib",
+            "--dangerously-bypass-approvals-and-sandbox"
+        ]
+    );
+    // A policy Codex's own option no longer takes.
+    assert_eq!(
+        terminal(&["--yolo"], Some("on-failure/workspace-write")),
+        [
+            "--config",
+            "approval_policy=on-failure",
+            "--sandbox",
+            "workspace-write"
+        ]
+    );
+
+    let mut recipe = codex_launch(None, &["--yolo"]).recipe;
+    let refusal = apply_terminal_permission_mode(&mut recipe, Provider::Codex, Some("sometimes"))
+        .unwrap_err();
+    assert!(refusal.contains("Choose a supported mode in chat"));
+    assert_eq!(recipe.arguments, ["--yolo"]);
+}
+
 #[cfg(any(feature = "host", feature = "ui"))]
 #[test]
 fn a_fresh_claude_chat_uses_its_accounts_configured_default_mode() {
@@ -1140,12 +1398,24 @@ fn claude_settings_sandbox_reads_all_four_layers_and_fails_closed() {
     )
     .unwrap();
     assert_eq!(check(&recipe, &[]), ClaudeSandbox::Enabled);
-    // `--setting-sources ""` and `--bare` skip user/project/local layers.
+    // `--setting-sources ""` skips the user/project/local layers, also beside
+    // `--bare` or `--safe-mode`, which skip none themselves.
     assert_eq!(
         check(&recipe, &["--setting-sources", ""]),
         ClaudeSandbox::Disabled
     );
-    assert_eq!(check(&recipe, &["--bare"]), ClaudeSandbox::Disabled);
+    for switch in ["--bare", "--safe-mode"] {
+        assert_eq!(
+            check(&recipe, &[switch]),
+            ClaudeSandbox::Enabled,
+            "{switch}"
+        );
+        assert_eq!(
+            check(&recipe, &[switch, "--setting-sources", ""]),
+            ClaudeSandbox::Disabled,
+            "{switch}"
+        );
+    }
 
     // 2. Project layer (ancestor and cwd `.claude/settings.json`).
     std::fs::create_dir_all(parent.join(".claude")).unwrap();
@@ -1155,6 +1425,12 @@ fn claude_settings_sandbox_reads_all_four_layers_and_fails_closed() {
     )
     .unwrap();
     assert_eq!(check(&recipe, &[]), ClaudeSandbox::Disabled);
+    // Beside `--bare`, the project layer counts unless the sources leave it out.
+    assert_eq!(check(&recipe, &["--bare"]), ClaudeSandbox::Disabled);
+    assert_eq!(
+        check(&recipe, &["--bare", "--setting-sources", "user"]),
+        ClaudeSandbox::Enabled
+    );
     std::fs::create_dir_all(project.join(".claude")).unwrap();
     std::fs::write(
         project.join(".claude/settings.json"),
@@ -1175,6 +1451,7 @@ fn claude_settings_sandbox_reads_all_four_layers_and_fails_closed() {
     )
     .unwrap();
     assert_eq!(check(&recipe, &[]), ClaudeSandbox::Disabled);
+    assert_eq!(check(&recipe, &["--bare"]), ClaudeSandbox::Disabled);
     std::fs::write(
         user_config.join("settings.local.json"),
         r#"{"sandbox":{"enabled":true}}"#,
@@ -1189,12 +1466,41 @@ fn claude_settings_sandbox_reads_all_four_layers_and_fails_closed() {
     )
     .unwrap();
     assert_eq!(
-        check(&recipe_at(child_of_home), &[]),
+        check(&recipe_at(child_of_home.clone()), &[]),
         ClaudeSandbox::Disabled
     );
     // Running directly in HOME does read HOME/.claude/settings.local.json.
     assert_eq!(check(&recipe_at(home.clone()), &[]), ClaudeSandbox::Enabled);
     std::fs::remove_file(user_config.join("settings.local.json")).unwrap();
+    // With a settings directory of its own, a session running directly in HOME
+    // reads HOME/.claude/settings.json as its project's; a descendant doesn't.
+    let with_own_settings = |cwd: std::path::PathBuf| {
+        let mut recipe = recipe_at(cwd);
+        recipe.unset_environment.remove("CLAUDE_CONFIG_DIR");
+        recipe.environment.insert(
+            "CLAUDE_CONFIG_DIR".into(),
+            directory.path().join("account").display().to_string(),
+        );
+        recipe
+    };
+    std::fs::write(
+        user_config.join("settings.json"),
+        r#"{"sandbox":{"enabled":true}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        check(&with_own_settings(home.clone()), &[]),
+        ClaudeSandbox::Enabled
+    );
+    assert_eq!(
+        check(&with_own_settings(child_of_home), &[]),
+        ClaudeSandbox::Disabled
+    );
+    std::fs::write(
+        user_config.join("settings.json"),
+        r#"{"sandbox":{"enabled":false}}"#,
+    )
+    .unwrap();
 
     // 4. CLI `--settings`: inline attribution JSON does not false-positive,
     // inline sandbox JSON enables, file path works, missing file fails closed.

@@ -6,15 +6,12 @@
 //! shows it. Only the message box and the message as shown take it apart, and
 //! [`Composer::text`] gives back exactly what [`split`] took.
 use super::{attachment_draft, syntax_fences::Highlight};
+use crate::chat::quotation::{self, Fenced, Heading};
 use crate::editor_history::TextChange;
 use cosmic::iced::Color;
 use cosmic::widget::text_editor::{Action, Content, Cursor, Edit};
 use std::ops::{Deref, DerefMut, Range};
 use std::sync::{Arc, Mutex, PoisonError};
-
-/// The comparison lines an agent reported changing come from. It may not have
-/// said which lines they are, and then a quote names the file alone.
-pub const REPORTED: &str = "a reported edit";
 
 /// One quote, with the text it was read from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,55 +48,30 @@ impl Eq for Tones {}
 impl Quote {
     /// The quote `text` begins with, up to what is written after it.
     fn leading(text: &str) -> Option<Self> {
-        let place = text.strip_prefix("About ")?;
-        let heading = place.find('\n')?;
-        let start = "About ".len();
-        let (reference, comparison) = place[..heading].strip_suffix(':')?.rsplit_once(", in ")?;
-        let old = reference.strip_suffix(" (old)");
-        let number =
-            |digits: &str| !digits.is_empty() && digits.bytes().all(|digit| digit.is_ascii_digit());
-        let (path, lines) = old
-            .unwrap_or(reference)
-            .rsplit_once(':')
-            .filter(|(_, lines)| {
-                let (first, last) = lines.split_once('-').unwrap_or((lines, lines));
-                number(first) && number(last)
-            })
-            .or_else(|| (comparison == REPORTED).then_some((reference, "")))?;
-        if path.is_empty() || comparison.is_empty() {
-            return None;
-        }
+        let heading = text.find('\n')?;
+        let Heading {
+            path,
+            lines,
+            old,
+            comparison,
+        } = Heading::parse(&text[..heading])?;
 
-        let fenced = start + heading + 1;
+        let fenced = heading + 1;
         let opening = text[fenced..].strip_prefix('\n')?;
-        let ticks = opening.bytes().take_while(|byte| *byte == b'`').count();
-        let language = &opening[ticks..ticks + opening[ticks..].find('\n')?];
-        if ticks < 3 || !language.chars().all(char::is_alphanumeric) {
+        let fence = Fenced::leading(opening)?;
+        let language = fence.language;
+        if !language.chars().all(char::is_alphanumeric) {
             return None;
         }
-        let code = fenced + 1 + ticks + language.len() + 1;
-        let fence = &opening[..ticks];
-        let mut at = code;
-        let mut end = loop {
-            let line = text[at..].split('\n').next().unwrap_or_default();
-            if line == fence {
-                break at + line.len();
-            }
-            at += line.len() + 1;
-            if at > text.len() {
-                return None;
-            }
-        };
-        let code = &text[code..at];
+        let code = &opening[fence.code];
         let code = code.strip_suffix('\n').unwrap_or(code).into();
+        let mut end = fenced + 1 + fence.end;
 
         let mut note = end..end;
-        if let Some(after) = text[end..].strip_prefix("\n(The first ") {
-            let line = after.split('\n').next().unwrap_or_default();
-            if line.ends_with(" lines.)") {
-                note = end + 1..end + "\n(The first ".len() + line.len();
-                end = note.end;
-            }
+        let noted = quotation::note(&text[end..]);
+        if noted > 0 {
+            note = end + 1..end + noted;
+            end = note.end;
         }
         // The line break that ends it, and the blank line under it.
         end += text[end..]
@@ -108,16 +80,11 @@ impl Quote {
             .take_while(|byte| *byte == b'\n')
             .count();
 
-        let path = start..start + path.len();
-        // After the colon, where there is one.
-        let first = path.end + usize::from(!lines.is_empty());
-        let lines = first..first + lines.len();
-        let comparison = start + heading - 1 - comparison.len()..start + heading - 1;
         Some(Self {
             raw: text[..end].into(),
             path,
             lines,
-            old: old.is_some(),
+            old,
             comparison,
             code,
             tones: Tones::default(),

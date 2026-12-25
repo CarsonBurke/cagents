@@ -23,12 +23,13 @@ use crate::{
     },
     chat::{self, Session},
     host::model::RESUMED_SIGN_IN_KEY,
-    model::{AgentId, BootId, ChannelId, RunId, TerminalId},
+    model::{AgentId, BootId, ChannelId, MIN_ID_PREFIX, RunId, TerminalId},
     terminal_ipc::{ClientRequest, ProtocolError, ServerResponse},
     upgrade::floor,
 };
 use std::{
     collections::BTreeSet,
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
@@ -456,6 +457,24 @@ fn one_per_lineage<T, L: Eq + std::hash::Hash>(
     found
 }
 
+/// How a handle that names nothing current is refused.
+const NO_MATCH: &str = "No session or agent matches";
+
+/// The sessions to look for when nothing current is named `handle`, as it is
+/// the ID of a session whose conversation was resumed since: the latest one of
+/// its lineage, then the first, whose ID names the lineage.
+pub(super) fn successors(
+    registry: &Mutex<crate::host::model::Registry>,
+    handle: &str,
+) -> Result<Vec<TerminalId>, String> {
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(lineage) = mailbox::earlier(&registry, handle)? else {
+        return Ok(Vec::new());
+    };
+    let latest = registry.lineage_succession(lineage)?.first().copied();
+    Ok(latest.into_iter().chain([lineage.0]).collect())
+}
+
 /// Reopens the stopped conversation `handle` names, a session, lineage or
 /// agent ID or a prefix of one, and says what runs it now.
 pub(super) fn resume(
@@ -486,18 +505,44 @@ pub(super) fn resume(
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .agents(None)?;
-    let named = match resolve(
-        listing.members(),
-        &agents,
-        handle,
-        |lineage| {
-            registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .lineage_succession(lineage)
-        },
-        |id| may_resume(&origin, open_agent(&agents, id)),
-    )? {
+    let find = |handle: &str| {
+        resolve(
+            listing.members(),
+            &agents,
+            handle,
+            |lineage| {
+                registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .lineage_succession(lineage)
+            },
+            |id| may_resume(&origin, open_agent(&agents, id)),
+        )
+    };
+    let found = match find(handle) {
+        Err(refused) if refused.starts_with(NO_MATCH) => {
+            let ids = successors(&registry, handle)?;
+            // One that is here but can't be reopened says why; only when none
+            // is here is the handle itself what is wrong.
+            let mut why = refused;
+            let mut found = None;
+            for id in ids {
+                match find(&id.to_string()) {
+                    Ok(resolved) => {
+                        found = Some(resolved);
+                        break;
+                    }
+                    Err(error) if why.starts_with(NO_MATCH) && !error.starts_with(NO_MATCH) => {
+                        why = error;
+                    }
+                    Err(_) => {}
+                }
+            }
+            found.ok_or(why)?
+        }
+        found => found?,
+    };
+    let named = match found {
         Resolved::Running(member) => {
             let repaired = retry_codex_pair(host, &registry, &origin, &agents, member)?;
             let id = member.session.id;
@@ -658,7 +703,17 @@ pub(in crate::host) fn stage_stopped_login_prompt(
     if !tool_rules_proven {
         return Err("The original prompt was kept because the stopped Antigravity launch did not pin its account's tool rules.".into());
     }
-    super::refuse_limited(limit)?;
+    if let Some(limit) = limit.filter(|limit| limit.resets_at.is_some()) {
+        let reset = limit
+            .reset
+            .as_deref()
+            .map(|reset| format!(", resets {reset}"))
+            .unwrap_or_default();
+        return Err(format!(
+            "This agent is stopped by a usage limit ({}{reset}), so its prompt was not sent. Resume it once the limit resets.",
+            limit.summary
+        ));
+    }
     store
         .adopt_acp_login_with_prompt(stopped, started, origin, &request, super::now())
         .map(Some)
@@ -1600,10 +1655,9 @@ pub(super) fn resolve<'a>(
     mine: impl Fn(TerminalId) -> bool,
 ) -> Result<Resolved<'a>, String> {
     let handle = handle.trim().to_ascii_lowercase();
-    if handle.len() < mailbox::MIN_HANDLE {
+    if handle.len() < MIN_ID_PREFIX {
         return Err(format!(
-            "Name the session by at least {} characters of its ID",
-            mailbox::MIN_HANDLE
+            "Name the session by at least {MIN_ID_PREFIX} characters of its ID"
         ));
     }
     let matches = |id: &dyn std::fmt::Display| id.to_string().starts_with(&handle);
@@ -1645,7 +1699,7 @@ pub(super) fn resolve<'a>(
                 "More than one agent matches {handle}; give more of the ID"
             )),
             (None, _) => Err(format!(
-                "No session or agent matches {handle}; `cagents resume` lists the stopped sessions you can resume"
+                "{NO_MATCH} {handle}; `cagents resume` lists the stopped sessions you can resume"
             )),
         };
     };
@@ -2214,7 +2268,7 @@ fn conversation_runs(host: &SharedHost, source: &Session) -> bool {
         record.session().launch.provider == provider
             && record.handle().session_id().as_deref() == Some(conversation)
             && (record.handle().owns_work() || record.provider_running())
-    }) || state.chat_spawning.values().any(|pending| {
+    }) || state.chat_spawning.owners().any(|pending| {
         pending.launch.provider == provider
             && pending.launch.session_id.as_deref() == Some(conversation)
     })

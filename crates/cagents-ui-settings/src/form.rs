@@ -1719,7 +1719,9 @@ pub fn settings_update(
         SettingsField::ResumeSessionsAfterReboot => value
             .parse::<bool>()
             .map(|enabled| next.resume_sessions_after_reboot = enabled)
-            .map_err(|_| "Choose whether sessions resume when this computer starts.".to_owned()),
+            .map_err(|_| {
+                "Choose whether chats and agents reopen when this computer starts.".to_owned()
+            }),
         SettingsField::TrustProjectsInChats => value
             .parse::<bool>()
             .map(|enabled| next.trust_projects_in_chats = enabled)

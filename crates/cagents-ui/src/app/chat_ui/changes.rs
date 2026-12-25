@@ -929,7 +929,15 @@ impl Runtime {
                         .into(),
                     );
                 }
-                files.push(crate::interaction::tooltip(
+                // Where the file is, which tells apart two reports that
+                // name it alike.
+                let place = file
+                    .resolved_path
+                    .as_deref()
+                    .map_or(Cow::Borrowed(&*shown), |resolved| {
+                        crate::app::display_path(Path::new(resolved))
+                    });
+                files.push(crate::interaction::tooltip_described(
                     widget::button::custom(widget::column::with_children(file_rows).spacing(2))
                         .name(format!(
                             "View reported edits for {shown}. {detail}{}",
@@ -948,14 +956,11 @@ impl Runtime {
                             readable
                                 .then(|| action(Action::ChangeSelect(target, file.key.clone()))),
                         ),
-                    // Where the file is, which tells apart two reports that
-                    // name it alike.
-                    match file.resolved_path.as_deref() {
-                        Some(resolved) => format!(
-                            "{}\n{detail}",
-                            crate::app::display_path(Path::new(resolved))
-                        ),
-                        None => format!("{shown}\n{detail}"),
+                    format!("{place}\n{detail}"),
+                    if place == shown {
+                        String::new()
+                    } else {
+                        place.into_owned()
                     },
                 ));
             }
@@ -1306,19 +1311,25 @@ impl Runtime {
     fn reading_place(&self) -> Option<scroll::Reading> {
         let context = self.selected_subagent.as_deref();
         let mut place = self.scroll_memory.reading(context)?;
+        // The edit was on screen, unlike what may have come after it since.
+        place.at_end = false;
         if context.is_none() {
-            let known = find_navigation::first_place(self);
+            let places = find_navigation::loaded_places(self);
+            let known =
+                (places.iter().min_by_key(|(_, at)| **at)).map(|(item, at)| (item.clone(), *at));
             let item = place.rows().find_map(|(row, at)| {
                 let id = find_navigation::canonical(row);
-                let (index, _) = self.loaded_place(id)?;
                 Some(scroll::ReadItem {
                     id: id.to_owned(),
-                    index,
+                    index: *places.get(id)?,
                     at,
                     known: known.clone(),
                 })
             });
-            place.item = item;
+            // Of a place that isn't loaded, what was known of it still holds.
+            if item.is_some() {
+                place.item = item;
+            }
         }
         Some(place)
     }
@@ -1370,20 +1381,18 @@ impl Cagents {
             return Task::none();
         }
         let target = runtime.target;
-        let mut away = None;
-        if let Some(place) = edit.place {
+        let seek = if let Some(mut place) = edit.place {
+            let moves = runtime.window_may_leave();
             runtime.find_navigation.cancel();
-            let loaded = place
-                .item
-                .as_ref()
-                .is_none_or(|item| runtime.loaded_place(&item.id).is_some());
-            runtime.scroll_memory.go_back(place);
-            if !loaded {
-                // Earlier messages may have arrived before it since.
-                away = runtime.find_return();
+            // Earlier messages may have arrived before it since.
+            if let Some(item) = &mut place.item {
+                item.move_along(&find_navigation::loaded_places(runtime));
             }
+            let loaded =
+                (place.item.as_ref()).is_none_or(|item| runtime.loaded_place(&item.id).is_some());
             // They read on from there while a turn goes on below them.
-            if away.is_none()
+            if loaded
+                && !moves
                 && runtime.selected_subagent.is_none()
                 && !runtime.window_held
                 && !runtime.snapshot.has_later
@@ -1391,10 +1400,10 @@ impl Cagents {
             {
                 runtime.defer_history_hold();
             }
-        }
-        let seek = away.map_or_else(Task::none, |(index, at)| {
-            self.seek_history(target, index, Some(at))
-        });
+            self.keep_at(target, place, moves)
+        } else {
+            Task::none()
+        };
         let focus = workspace_widget::handoff_focus(given, card_control_id(card, &edit.control))
             .chain(crate::interaction::reveal_focused())
             .map(cosmic::Action::App);

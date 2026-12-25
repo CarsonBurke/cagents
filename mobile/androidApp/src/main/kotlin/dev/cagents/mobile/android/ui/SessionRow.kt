@@ -42,7 +42,7 @@ import dev.cagents.mobile.protocol.AgentStanding
 import dev.cagents.mobile.protocol.Session
 import dev.cagents.mobile.protocol.Surface as SessionSurface
 
-private val Session.waiting: Boolean get() = activity == Activity.Waiting && !exited
+internal val Session.waiting: Boolean get() = activity == Activity.Waiting && !exited
 
 /**
  * A session's row: its state's mark, its name, and beneath it only what the

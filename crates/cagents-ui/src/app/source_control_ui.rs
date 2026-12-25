@@ -62,6 +62,7 @@ impl InspectorSources {
     }
 
     pub(super) fn store_demoted(&mut self, key: ActiveWorktreeKey, mut model: SourceControlModel) {
+        // The panel's next binding refuses the page this one waits for.
         model.reads_cancelled();
         if let Some(existing) = self.entries.remove(&key)
             && let Some(cancel) = existing.cancel
@@ -234,6 +235,7 @@ impl Cagents {
                 ]));
             }
             Err(error) => {
+                crate::ui_trace::forget("changes shown");
                 if let Some(source) = self.sidebar_model.source_control.as_mut() {
                     source.read_failed(error);
                 }
@@ -250,6 +252,7 @@ impl Cagents {
         };
         self.apply_worktree_status(&key, &snapshot.status);
         self.replace_source_control(model);
+        crate::ui_trace::arrived("changes shown");
         ControlFlow::Continue(Task::batch([
             panes,
             self.settle_bound_source(&key, &snapshot),
@@ -376,13 +379,45 @@ impl Cagents {
         // One that failed is tried again without waiting for a change.
         let failed = shown.any(|source| source.failure().is_some());
         let wait = if !failed && self.refresh_ui.device_source_watch.reports() {
-            DEVICE_SOURCE_READ_WATCHED
+            // No report tells when Git can be asked again for a change.
+            self.device_search_wait()
+                .unwrap_or(DEVICE_SOURCE_READ_WATCHED)
         } else {
             self.refresh_ui
                 .device_source_poll
                 .delay(self.refresh_ui.watching())
         };
         self.refresh_ui.source_reload.poll(Instant::now() + wait);
+    }
+
+    /// How long until a pane in view looks again for a change that Git
+    /// couldn't be asked about, no sooner than a device is read anyway.
+    fn device_search_wait(&self) -> Option<Duration> {
+        let wait = (self.cards.iter())
+            .filter_map(|(&card, runtime)| match runtime {
+                CardRuntime::Repository(runtime) if self.workspace.stays_visible(card) => {
+                    runtime.search_wait()
+                }
+                _ => None,
+            })
+            .min()?;
+        let poll = self
+            .refresh_ui
+            .device_source_poll
+            .delay(self.refresh_ui.watching());
+        Some(wait.max(poll))
+    }
+
+    /// Brings a device's next read forward for a search that failed, or whose
+    /// pane came into view, after it was owed.
+    pub(super) fn expedite_device_search(&mut self) {
+        if crate::device::is_remote()
+            && let Some(wait) = self.device_search_wait()
+        {
+            self.refresh_ui
+                .source_reload
+                .expedite(Instant::now() + wait);
+        }
     }
 
     /// Searches a device's folder once typing in its filter pauses, so that
@@ -556,7 +591,35 @@ impl Cagents {
             return ControlFlow::Break(Task::none());
         };
         let kind = mutation.queue.behind.unwrap_or(mutation.kind);
-        let fetched = kind == MutationKind::Fetch && report.is_none();
+        // What it changed may be out of sight, or nothing at all.
+        let done = match kind {
+            _ if report.is_some() => None,
+            MutationKind::Fetch => Some("Fetched the remote’s commits"),
+            MutationKind::Commit if committed => Some("Committed your changes"),
+            MutationKind::Push => Some("Pushed your branch"),
+            MutationKind::Stash => Some("Stashed your changes"),
+            MutationKind::RestoreStash => Some("Restored the stash"),
+            MutationKind::DropStash => Some("Deleted the stash"),
+            // Git may have stopped again at a later step.
+            MutationKind::Continue => Some("Continued past that step"),
+            MutationKind::Skip => Some("Skipped that step"),
+            _ => None,
+        };
+        // Git may keep the commits of the steps already done, so this says no
+        // more than that.
+        let aborted = (kind == MutationKind::Abort && report.is_none()).then(|| {
+            mutation.during.map_or_else(
+                || "Aborted".to_owned(),
+                |operation| format!("Aborted the {}", operation.noun()),
+            )
+        });
+        // Of several clicked in turn, the last.
+        let indexed = match mutation.kind {
+            _ if report.is_some() || mutation.queue.questioned => None,
+            MutationKind::Stage => Some("Staged the changes"),
+            MutationKind::Unstage => Some("Unstaged the changes"),
+            _ => None,
+        };
         // Otherwise "Cancelling…" would end as if it had been cancelled.
         let outran_cancel = match kind {
             _ if report.is_some() || !mutation.cancellation.is_cancelled() => None,
@@ -579,6 +642,7 @@ impl Cagents {
             | MutationKind::Unstage
             | MutationKind::Discard
             | MutationKind::RestoreDiscarded
+            | MutationKind::ResolveConflict
             | MutationKind::Abort
             | MutationKind::Continue
             | MutationKind::Skip
@@ -652,14 +716,15 @@ impl Cagents {
             // captured here, so the other Git actions keep their notices.
             self.resolve_notice(notice_key);
         }
-        if fetched {
-            // It may have found nothing, and then nothing else would change.
-            self.status = Some(TransientNotice::success(
-                Raised::Asked,
-                "Fetched the remote’s commits",
-            ));
-        } else if let Some(notice) = outran_cancel {
+        if let Some(notice) = outran_cancel {
             self.status = Some(TransientNotice::warning(Raised::Asked, notice));
+        } else if let Some(done) = aborted.or_else(|| done.map(str::to_owned)) {
+            self.status = Some(TransientNotice::success(Raised::Asked, done));
+        } else if let Some(indexed) = indexed {
+            self.status = Some(
+                TransientNotice::success(Raised::Asked, indexed)
+                    .with_key(NoticeKey::GitIndex(key.clone())),
+            );
         }
         // Navigation does not cancel Git. Only this exact completion
         // releases the worktree, then the index is read afresh.
@@ -1360,6 +1425,7 @@ mod tests {
             remote_heads: Vec::new(),
             operation: None,
             upstream_replaced: 0,
+            upstream_others: None,
             created_base: None,
         }
     }
@@ -1878,6 +1944,54 @@ mod tests {
         assert!(app.refresh_ui.source_cancel.is_none());
     }
 
+    /// The base branch shows its history in place of the Branch view it isn't
+    /// offered. An open inspector loads that as it does a chosen History,
+    /// rather than saying nobody has.
+    #[test]
+    fn a_clean_base_branch_loads_the_history_it_shows() {
+        use super::super::context_sections::{Section, WorkspaceView};
+
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().expect("fixture has a focused card");
+        app.sidebar_model = sidebar::test_support::panel_model();
+        app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
+        app.context_sections.workspace_view = WorkspaceView::SourceControl;
+        app.context_sections.set_open(Section::Workspace, true);
+        drop(app.rebind_source_control());
+        let key = app.sidebar_state.active_worktree().cloned().expect("bound");
+        app.cancel_source_read();
+        let clean = |branch| {
+            let mut snapshot = snapshot();
+            snapshot.status.entries.clear();
+            let mut source = SourceControlModel::ready(key.clone(), &snapshot);
+            source.head_oid = Some("1".repeat(40).into());
+            source.branch_changes = branch;
+            source
+        };
+        app.sidebar_state.apply(&SidebarAction::SetChangesTab {
+            key: key.clone(),
+            tab: sidebar::ChangesTab::Branch,
+        });
+        app.sidebar_model.source_control = Some(clean(sidebar::BranchChanges::OnBase));
+        drop(app.rebind_source_control());
+        assert!(
+            !source(&app).history_requested(),
+            "nothing is loaded for a closed inspector"
+        );
+
+        drop(app.update(Message::TogglePaneInspector(card)));
+        app.settle_pane_inspectors();
+        drop(app.rebind_source_control());
+        assert!(source(&app).history_requested());
+
+        // A Branch view with something to say stays, and loads no history.
+        app.sidebar_model.source_control = Some(clean(sidebar::BranchChanges::Unavailable(
+            "Waiting for a branch read",
+        )));
+        drop(app.rebind_source_control());
+        assert!(!source(&app).history_requested());
+    }
+
     /// An unchanged answer stands as is for Changes. For Files it rebuilds
     /// from the kept snapshot with the ignored listing cleared, because the
     /// worker lists ignored folders again and the digest never covered
@@ -1961,6 +2075,31 @@ mod tests {
         sources.entries.get_mut(&key_b).unwrap().dirty = true;
         let (_, needs_reload) = sources.take_model(&key_b).expect("promoted");
         assert!(needs_reload);
+    }
+
+    /// The page a demoted model waits for is refused when it arrives, so the
+    /// inspector still showing it has to be free to ask again.
+    #[test]
+    fn demoting_a_model_forgets_the_history_page_it_waits_for() {
+        let mut sources = InspectorSources::default();
+        let key = ActiveWorktreeKey {
+            project_id: ProjectId::new(),
+            worktree_id: crate::model::WorktreeId::new(),
+            canonical_path: PathBuf::from("/repo/wt"),
+        };
+        let mut first = SourceControlModel::ready(key.clone(), &snapshot());
+        first.mark_history_requested();
+        sources.store_demoted(key.clone(), first);
+        let model = &sources.entries[&key].model;
+        assert!(!model.history_loading && !model.history_requested());
+
+        // A later page is asked for again by its button, not by itself.
+        let mut later = SourceControlModel::ready(key.clone(), &snapshot());
+        later.append_history(&[]);
+        later.mark_history_requested();
+        sources.store_demoted(key.clone(), later);
+        let model = &sources.entries[&key].model;
+        assert!(!model.history_loading && model.history_requested());
     }
 
     #[test]

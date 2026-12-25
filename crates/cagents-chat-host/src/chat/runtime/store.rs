@@ -1,6 +1,7 @@
 //! Private, disk-backed transcript. Stable provider IDs and byte-addressed chunks
 //! keep both long conversations and a single enormous message pageable, and
 //! let one enormous tool result be shown as an excerpt and copied whole.
+mod asked;
 mod file_changes;
 mod find;
 #[cfg(test)]
@@ -26,6 +27,16 @@ use std::{
     },
 };
 pub use unread::Unread;
+
+/// How soon a reader who asked the provider for an earlier page asks again
+/// when they are passing through it rather than reading it.
+const ASKS_AGAIN: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long pages are read on for such a reader, unless they ask again.
+const READ_AHEAD: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long pages wait once the window a reader moved to was built. A page
+/// moves every index, so a reader whose index was already behind needs the
+/// ones they are shown to hold until they have asked again.
+const SEEK_SETTLES: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Outcome of applying a transcript pagination command against the cached store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -384,8 +395,21 @@ pub struct Store {
     reading: Reading,
     cached_earlier: bool,
     provider_earlier: bool,
-    /// Until when a search wants the provider's earlier pages.
-    find_until: Option<std::time::Instant>,
+    /// Until when the provider's earlier pages are read one after another,
+    /// for a search or for a reader on the way back.
+    read_on_until: Option<std::time::Instant>,
+    /// A reader moved the window to an item, and it has not been built since.
+    seeking: bool,
+    /// Until when the window last built for such a reader keeps its place in
+    /// the conversation ([`SEEK_SETTLES`]).
+    settles_until: Option<std::time::Instant>,
+    /// When a reader last came to the oldest cached item.
+    asked_provider: Option<std::time::Instant>,
+    /// Whether the provider answers a request for a page later, as Codex
+    /// does, rather than at once, as Claude's saved file does. The window
+    /// holds much back while a page is on its way, so those are asked for one
+    /// at a time, each once a reader was shown the last.
+    answers_later: bool,
     /// How many items the provider said it holds before its latest page,
     /// when it can tell.
     provider_unfetched: Option<u64>,
@@ -909,7 +933,11 @@ impl Store {
                 reading: Reading::Newest,
                 cached_earlier: false,
                 provider_earlier: false,
-                find_until: None,
+                read_on_until: None,
+                seeking: false,
+                settles_until: None,
+                asked_provider: None,
+                answers_later: false,
                 provider_unfetched: None,
                 provider_floor: None,
                 item_count: 0,
@@ -2058,6 +2086,7 @@ impl Store {
         {
             self.fill = Fill::Unanswered;
         }
+        self.answers_later |= matches!(&event, Event::HistoryLoading(true));
         match event {
             Event::OutputDelta { id, offset, delta } => {
                 let cached: Option<(Vec<u8>, usize, usize)> = self
@@ -2590,29 +2619,53 @@ impl Store {
     /// Slide the window toward earlier history. It keeps the older half of
     /// what is displayed, where a reader paging back is, and fills the rest
     /// from before it.
+    ///
+    /// A reader who comes to the oldest cached item again within
+    /// [`ASKS_AGAIN`] is on the way back through the conversation, as Home
+    /// and a long scroll are. The provider's pages are then read on without
+    /// waiting to be asked for each, if it has them at hand: a page is a
+    /// hundred records, and a long conversation has a thousand pages.
     pub fn earlier(&mut self) -> Result<PageResult, String> {
+        let page = self.earlier_page()?;
+        let now = std::time::Instant::now();
+        // They have seen where the window went, and go on from there.
+        self.seeking = false;
+        self.settles_until = None;
+        let on_the_way = if page == PageResult::AskProvider {
+            self.asked_provider
+                .replace(now)
+                .is_some_and(|last| now.duration_since(last) < ASKS_AGAIN)
+        } else {
+            self.reading_on()
+        };
+        if on_the_way && !self.answers_later {
+            self.read_on(READ_AHEAD);
+        }
+        Ok(page)
+    }
+    fn earlier_page(&mut self) -> Result<PageResult, String> {
         // The reader's own request follows, and its error is theirs.
         if self.fill == Fill::Ended {
             self.fill = Fill::Unanswered;
         }
-        // A page that arrived since the window was built, as one `fill` asked
-        // for may have, is shown by building the window again: one with room
-        // grows into it.
-        if self.room
-            && self.dirty
-            && let Some((ordinal, _)) = self.first
-            && self
+        // A page can have arrived since the window was built, as one `fill`
+        // asked for may have.
+        let arrived = match self.first {
+            Some((ordinal, _)) if self.dirty => self
                 .db
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM items WHERE ordinal<?1)",
                     [ordinal],
                     |row| row.get::<_, bool>(0),
                 )
-                .map_err(|e| e.to_string())?
-        {
+                .map_err(|e| e.to_string())?,
+            _ => false,
+        };
+        // Building the window again shows it: one with room grows into it.
+        if self.room && arrived {
             return Ok(PageResult::Cached);
         }
-        if self.cached_earlier {
+        if self.cached_earlier || arrived {
             if let Some(first) = self.first {
                 self.slide_earlier(first, self.middle);
             }
@@ -2649,7 +2702,8 @@ impl Store {
     /// rows: a run of tool calls, or attachments and bookkeeping records the
     /// transcript does not show. The window is filled to its budget from such
     /// pages before a reader has to ask, one page at a time, and only once the
-    /// last window built is current. A conversation whose window nobody reads
+    /// last window built is current, unless they are read on
+    /// ([`Store::read_on`]). A conversation whose window nobody reads
     /// after it changes fetches nothing more, and the actor asks only while
     /// someone has the conversation shown, so the host's own snapshots fetch
     /// nothing. One that is read fetches at most the pages that fill its
@@ -2684,12 +2738,27 @@ impl Store {
         self.pending_earlier = None;
         self.pending_pivot = None;
     }
+    /// Has the provider's earlier pages read one after another for the next
+    /// `time`, whether or not anyone reads the window meanwhile.
+    fn read_on(&mut self, time: std::time::Duration) {
+        self.read_on_until = self
+            .read_on_until
+            .max(Some(std::time::Instant::now() + time));
+    }
+    /// Whether pages are read on now. They wait for a reader who has just
+    /// moved the window to be shown where it went.
+    pub(super) fn reading_on(&self) -> bool {
+        let now = std::time::Instant::now();
+        !self.seeking
+            && self.settles_until.is_none_or(|until| until <= now)
+            && self.read_on_until.is_some_and(|until| now < until)
+    }
     /// Whether [`Store::fill`] would ask for a page now.
     pub(super) fn wants_fill(&self) -> bool {
-        (self.room || self.finding())
+        (self.room || self.reading_on())
+            && (!self.dirty || (self.reading_on() && !self.answers_later))
             && self.provider_earlier
             && self.fill == Fill::Idle
-            && !self.dirty
             && self.pending_earlier.is_none()
     }
     /// End the next window at `pivot`, or at `first` when the window has no
@@ -2811,6 +2880,11 @@ impl Store {
             (WINDOW_BYTES / 4).min(WINDOW_BYTES.saturating_sub(row)),
         )?;
         self.forward = Some((before.1.unwrap_or(ordinal), 0));
+        // A page read before this window is shown would put other items at
+        // its indexes. The reader's next request reads on from there, and a
+        // search does once the window has settled.
+        self.read_on_until = None;
+        self.seeking = true;
         self.end = None;
         self.slide = None;
         self.paging = false;
@@ -2998,6 +3072,56 @@ impl Store {
     #[cfg(test)]
     pub(crate) fn items_for_test(&mut self) -> Vec<Arc<Item>> {
         self.window().unwrap().items
+    }
+    /// Fills `snapshot` with the newest window of the conversation, as a
+    /// reader at its end is shown, wherever the window readers share was
+    /// moved to. That window, what changed since it was last read and the
+    /// page it waits for stay as they are.
+    pub(super) fn newest_into(
+        &mut self,
+        snapshot: &mut crate::chat::Snapshot,
+    ) -> Result<(), String> {
+        self.flush_append()?;
+        let dirty = self.dirty;
+        let end = self.end.take();
+        let first = self.first.take();
+        let newest = self.newest.take();
+        let reaches_end = std::mem::take(&mut self.reaches_end);
+        let middle = self.middle.take();
+        let forward = self.forward.take();
+        let slide = self.slide.take();
+        let paging = std::mem::take(&mut self.paging);
+        let reading = std::mem::replace(&mut self.reading, Reading::Newest);
+        let cached_earlier = std::mem::take(&mut self.cached_earlier);
+        let room = std::mem::take(&mut self.room);
+        let window_rank = std::mem::take(&mut self.window_rank);
+        let changed = self.changed.take();
+        let copy_projection = std::mem::take(&mut self.copy_projection);
+        let presented_cursors = std::mem::take(&mut self.presented_cursors);
+        let read = self.window_reusing(&mut Vec::new()).map(|window| {
+            self.publish_copy_sources(snapshot);
+            snapshot.items = window.items;
+            snapshot.has_earlier = window.has_earlier;
+            snapshot.has_later = window.has_later;
+            snapshot.history = window.history;
+        });
+        self.dirty = dirty;
+        self.end = end;
+        self.first = first;
+        self.newest = newest;
+        self.reaches_end = reaches_end;
+        self.middle = middle;
+        self.forward = forward;
+        self.slide = slide;
+        self.paging = paging;
+        self.reading = reading;
+        self.cached_earlier = cached_earlier;
+        self.room = room;
+        self.window_rank = window_rank;
+        self.changed = changed;
+        self.copy_projection = copy_projection;
+        self.presented_cursors = presented_cursors;
+        read
     }
     pub(super) fn window_reusing(
         &mut self,
@@ -3433,6 +3557,9 @@ impl Store {
         self.presented_cursors = cursors;
         previous.clear();
         self.dirty = false;
+        if std::mem::take(&mut self.seeking) {
+            self.settles_until = Some(std::time::Instant::now() + SEEK_SETTLES);
+        }
         self.paging = false;
         self.slide = None;
         self.changed = Some(Default::default());

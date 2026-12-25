@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::workspace_model_sync::CLOSE_TO_UPDATE;
 use crate::update::UpdateJob;
 
 /// Retained diagnostic context for an update notice so routine UI stays
@@ -256,6 +257,25 @@ pub(super) fn present_update_failure(job: &UpdateJob) -> UpdateNoticePresentatio
     let lower = raw.to_lowercase();
     let log_path = normalized_log_path(&job.log_path);
     let subject = version_subject(&job.version);
+
+    // It names the person's own changes, so all of it is said, whatever words
+    // their names hold.
+    if raw.contains(CLOSE_TO_UPDATE) {
+        let headline = led_by_the_update(&raw);
+        let reported = startup_gate::update_failure(&job.message).notice.message;
+        return UpdateNoticePresentation {
+            summary: headline.split_whitespace().collect::<Vec<_>>().join(" "),
+            notice: TransientNotice::error(Raised::Asked, headline.clone()),
+            raw_startup_notice: (headline != reported).then_some(reported),
+            record: UpdateNoticeRecord {
+                version: job.version.clone(),
+                headline,
+                technical_details: raw,
+                log_path,
+                details_expanded: false,
+            },
+        };
+    }
 
     if is_internal_census_dump(&raw) {
         let missing = extract_missing_count(&lower);

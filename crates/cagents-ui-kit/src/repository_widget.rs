@@ -13,6 +13,7 @@ use std::{
 #[path = "editor_widget.rs"]
 pub mod text_editor;
 
+mod conflicts;
 mod device_host;
 mod diff_find;
 mod diff_layout;
@@ -31,8 +32,9 @@ mod trail;
 mod typing;
 mod update;
 mod view;
+pub use conflicts::KeptLines;
 pub use device_host::{EarlierSaves, SelectedDevice, UnreachableDevice};
-pub use diff_selection::LinesRef;
+pub use diff_selection::{DiffKeyboard, LinesRef};
 pub use file_host::{DeviceFiles, FileHost};
 pub use match_target::{MatchMiss, MatchTarget};
 pub use runtime::ClosingSave;
@@ -41,9 +43,9 @@ pub use typing::LineEdit;
 #[cfg(test)]
 use view::{
     DIFF_MARKER_WIDTH, DIFF_ROW_PADDING, DiffAnnotationMeasure, DiffFold, DiffHorizontalContent,
-    DiffReviewContext, DiffScrollGeometry, DiffScrollObserver, DiffScrollPolicy,
-    DiffViewportReport, DrawnCode, completion_row, diff_fold_row, diff_header, diff_model_view,
-    diff_surface, editable_document_view, editor_surface, find_strip, inline_diff_row,
+    DiffScrollGeometry, DiffScrollObserver, DiffScrollPolicy, DiffViewportReport, DrawnCode,
+    completion_row, diff_fold_row, diff_header, diff_model_view, diff_surface,
+    disk_comparison_view, editable_document_view, editor_surface, find_strip, inline_diff_row,
     inline_diff_row_with_review, pdf_document_view, replace_field_key, split_diff_row,
     split_diff_row_with_review, staging_choices,
 };
@@ -55,7 +57,7 @@ pub use view::{
     view_with_review,
 };
 use view::{
-    DiffTypography, corresponding_change, corresponding_row, diff_row_lines,
+    DiffReviewContext, DiffTypography, corresponding_change, corresponding_row, diff_row_lines,
     local_file_error_detail, read_only_detail, review_begin_anchor,
 };
 #[cfg(test)]
@@ -105,14 +107,29 @@ use crate::{
     lsp::{LspCompletionItem, LspDocumentId, LspPosition, LspRange, LspTextEdit},
     model::{CardId, RepositoryView},
     repository::{
-        CancellationToken, ChangeArea, ChangeKind, ChangedPath, CommitSummary, ConflictKind,
-        DiffBasis, DiffContent, DiffSide, FileInventoryDigest, FileInventoryRead,
-        HISTORY_PAGE_SIZE, HistoryRequest, HistoryRevision, MAX_DIFF_SIDE_BYTES,
+        CancellationToken, ChangeArea, ChangeKind, ChangedPath, CommitSummary, Conflict,
+        ConflictKind, ConflictSide, DiffBasis, DiffContent, DiffSide, FileInventoryDigest,
+        FileInventoryRead, HISTORY_PAGE_SIZE, HistoryRequest, HistoryRevision, MAX_DIFF_SIDE_BYTES,
         MAX_FILE_INVENTORY_OUTPUT_BYTES, Oid, ProcessFailureKind, RepoPath, RepositoryError,
-        RepositoryService, RepositorySnapshot, StatusSnapshot, ValidatedRefName, WorkingFiles,
+        RepositoryService, RepositorySnapshot, ResolveConflictRequest, ShownConflict,
+        StatusSnapshot, ValidatedRefName, WorkingFiles,
     },
     ui_controls::{Icon, icon_button},
 };
+
+/// Whether what a pane shows leaves room for a review's comments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommentRoom {
+    /// They show, or will once the comparison is read.
+    Shown,
+    /// Something else is shown in the comparison's place, such as a preview.
+    Covered,
+    /// The pane isn't on a file that would show them.
+    Elsewhere,
+    /// There is no comparison, or it couldn't be read, so there is nowhere to
+    /// show them.
+    Failed,
+}
 
 /// What [`RepositoryAction::StageHunk`] and
 /// [`RepositoryAction::StageLines`] ask of Git.
@@ -667,7 +684,7 @@ impl TabFocus<'_> {
     pub fn description(self) -> String {
         let toggle = self.toggle.map(|chord| {
             crate::interaction::KeyChord::new(chord)
-                .label()
+                .spoken()
                 .into_owned()
         });
         if self.moves {
@@ -678,7 +695,7 @@ impl TabFocus<'_> {
             description
         } else {
             let mut description =
-                "Tab indents. To leave the editor, press Escape, then Tab or Shift+Tab.".to_owned();
+                "Tab indents. To leave the editor, press Escape, then Tab or Shift Tab.".to_owned();
             if let Some(chord) = toggle {
                 description.push_str(&format!(" Press {chord} to make Tab move focus instead."));
             }
@@ -1017,6 +1034,25 @@ pub enum RepositoryAction {
         hunk: HunkRef,
         stage: bool,
     },
+    /// Makes one side of the conflict on screen, which was `shown`, the file.
+    /// Run by the host, as [`RepositoryRuntime::conflict_resolution`] says.
+    ResolveConflict {
+        card: CardId,
+        shown: Box<ShownConflict>,
+        keep: ConflictSide,
+    },
+    /// Replaces one of the conflicts marked in the text at `revision` with the
+    /// lines kept of it, as one edit that Undo takes back.
+    KeepLines {
+        card: CardId,
+        revision: u64,
+        conflict: usize,
+        keep: KeptLines,
+    },
+    /// Opens the text of a file in conflict at the first of its conflicts.
+    EditConflicts {
+        card: CardId,
+    },
     /// [`Self::StageHunk`] for the changes among the selected lines alone;
     /// [`RepositoryRuntime::line_staging`] says what to run.
     StageLines {
@@ -1115,9 +1151,10 @@ pub enum RepositoryAction {
     RevealDiffTop {
         card: CardId,
     },
-    /// Scrolls the diff to a line of its new side, once it has loaded.
+    /// Scrolls the diff to a line of one of its sides, once it has loaded.
     RevealDiffLine {
         card: CardId,
+        side: crate::github::ReviewDiffSide,
         line: u32,
     },
     /// Reveals rows of a folded run of unchanged lines. `run` is the rows
@@ -1277,8 +1314,13 @@ pub enum DiffTextCommand {
     /// Stages them, or unstages them in the staged comparison.
     StageLines,
     RevertLines,
+    /// [`Self::StageLines`] for the whole change that has them.
+    StageChange,
+    RevertChange,
     OpenInEditor,
     AskAgent,
+    /// Begins a review comment on the lines.
+    Comment,
     SelectAll,
     Find,
 }
@@ -1345,6 +1387,9 @@ impl RepositoryAction {
             | Self::CopyImage { card }
             | Self::StageSelected { card, .. }
             | Self::StageHunk { card, .. }
+            | Self::ResolveConflict { card, .. }
+            | Self::KeepLines { card, .. }
+            | Self::EditConflicts { card }
             | Self::StageLines { card, .. }
             | Self::RevertLines { card, .. }
             | Self::LinesRefused { card, .. }
@@ -1463,6 +1508,14 @@ impl RepositoryAction {
                 | Self::ReadingDue { .. }
                 | Self::MarkdownDue { .. }
                 | Self::DiagramsRendered { .. }
+                // The comparison asks for its rows' heights on every frame
+                // until it has them, and draws the next frame to ask again.
+                | Self::MeasureDiffWrap { .. }
+                | Self::DiffWrapMeasured { .. }
+                | Self::DiffAnnotations { .. }
+                // The search field reports once that the keyboard left it,
+                // as for the dialog that took it.
+                | Self::FindInputFocus { focused: false, .. }
         )
     }
 }
@@ -1613,6 +1666,8 @@ struct EditorDocument {
     /// The brackets last found beside the caret, for the text and caret they
     /// were found at.
     matched_brackets: std::cell::Cell<Option<typing::MatchedBrackets>>,
+    /// The conflicts last read from the text, and at which revision.
+    conflicts: std::cell::RefCell<Option<(u64, Arc<conflicts::Conflicts>)>>,
 }
 
 /// What a save whose disk didn't confirm it means for the text. The write
@@ -2807,14 +2862,18 @@ struct Departed {
     search: Search,
     /// The commit `HEAD` named when the search began.
     head: Option<String>,
+    /// Git couldn't be asked the last time, which the pane says until it can.
+    unchecked: bool,
 }
 
 /// Looking for a [`Departed`] change in what is committed.
 enum Search {
-    /// Stopped when it is dropped.
-    Running(iced::task::Handle),
+    Running(
+        #[expect(dead_code, reason = "held only to stop the search when dropped")]
+        iced::task::Handle,
+    ),
     /// Git couldn't be asked, so it is tried again once the worktree moves,
-    /// or after a while.
+    /// or for a commit once `HEAD` does, or after a while.
     Failed { retry_at: Instant },
     /// It isn't in the last commit either.
     Nothing,
@@ -2823,9 +2882,17 @@ enum Search {
 /// How long a search Git failed waits while nothing in the worktree moves.
 const SEARCH_RETRY: Duration = Duration::from_secs(60);
 
-/// How often a search for a commit that Git failed is tried again, with the
-/// lists after it, before the next `HEAD`.
+/// How often a search for a commit that Git failed is tried again with the
+/// lists after it, before the pane says so and waits [`SEARCH_RETRY`].
 const MAX_SEARCH_RETRIES: u8 = 2;
+
+/// What a comparison of `path` showed before it was read again and had no
+/// change left, which it may be before Git's list says where the change went.
+struct EmptiedDiff {
+    path: PathBuf,
+    basis: DiffBasis,
+    model: Arc<DiffModel>,
+}
 
 /// A comparison the pane went over to because an agent staged, unstaged or
 /// committed the change being read.
@@ -2842,7 +2909,8 @@ struct Followed {
     /// The `HEAD` whose history was last searched for the commit `basis`
     /// names. Another one may not have it, as after an amend.
     head: Option<String>,
-    /// How many searches of one `HEAD`'s history Git has failed.
+    /// How many searches Git has failed since it last answered one, up to
+    /// [`MAX_SEARCH_RETRIES`].
     failures: u8,
     /// That history has neither the commit nor what it was rewritten to, and
     /// the change isn't back in the worktree either.
@@ -3076,9 +3144,11 @@ pub enum DiffStart {
     Line(u32),
 }
 
-/// A position in the new-side source, shared by the editor and the diff.
+/// A position in the source, shared by the editor and the diff where it is
+/// on the new side.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct SourceLineAnchor {
+    side: crate::github::ReviewDiffSide,
     /// One-based source line, as diff rows number it.
     line: u32,
     /// How far into that line, in line heights.
@@ -3087,7 +3157,7 @@ struct SourceLineAnchor {
 }
 
 /// Scroll coordinates only: the selected document remains the sole live buffer.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct FileViewportAnchors {
     editor: text_editor::ScrollPosition,
     /// Whether the reader has moved the editor since it was last placed for
@@ -3095,7 +3165,12 @@ struct FileViewportAnchors {
     /// they do, entering Diff keeps the comparison's own place.
     editor_moved: bool,
     preview: f32,
+    /// The comparison `diff` belongs to. Diff anchors name model rows and
+    /// change indices of that comparison, so opening the same path on another
+    /// basis must not apply them.
+    diff_basis: Option<DiffBasis>,
     diff: [Option<DiffViewportAnchor>; 2],
+    /// What `diff` can be found again by once the rows it names are others.
     left_line: Option<LeftLine>,
 }
 
@@ -3111,6 +3186,37 @@ struct LeftLine {
     lines: [u64; 8],
     /// Whether a fold hid it.
     folded: bool,
+}
+
+impl FileViewportAnchors {
+    /// Discards diff anchors unless they belong to `basis`, leaving editor and
+    /// preview scroll coordinates intact.
+    fn retain_diff_for_basis(&mut self, basis: &DiffBasis) {
+        if self.diff_basis.as_ref() != Some(basis) {
+            self.clear_diff();
+        }
+    }
+
+    /// Keeps the diff anchors for `basis` when it is the comparison they belong
+    /// to, or a later version of it whose rows [`LeftLine`] finds them in.
+    fn carry_diff_to(&mut self, basis: &DiffBasis) {
+        let found_again = self.left_line.is_some()
+            && self
+                .diff_basis
+                .as_ref()
+                .is_some_and(|left| diff_viewport::is_new_version(left, basis));
+        if found_again {
+            self.diff_basis = Some(basis.clone());
+        } else {
+            self.retain_diff_for_basis(basis);
+        }
+    }
+
+    fn clear_diff(&mut self) {
+        self.diff_basis = None;
+        self.diff = [None; 2];
+        self.left_line = None;
+    }
 }
 
 /// The files of a pull request that have a discussion or an open draft.
@@ -3364,6 +3470,8 @@ pub struct RepositoryRuntime {
     kept_comparison: Option<(PathBuf, DiffBasis)>,
     /// The change on screen, once Git no longer lists it.
     departed: Option<Departed>,
+    /// The change last on screen in a comparison that has none any more.
+    emptied: Option<EmptiedDiff>,
     /// The comparison the pane went over to by itself.
     followed: Option<Followed>,
     /// Whose disk and Git answer this pane's reads, listings and
@@ -3437,6 +3545,9 @@ pub struct RepositoryRuntime {
     /// A Git mutation of this worktree has been admitted and has not
     /// finished, so the comparison on screen may already be out of date.
     index_mutation_in_flight: bool,
+    /// What was last reverted, until the host has said so; see
+    /// [`RepositoryRuntime::take_reverted`].
+    reverted: Option<String>,
     /// Last comparison stays readable while Git refreshes this file, or
     /// while it is rebuilt in a new presentation.
     stale_diff: Option<RetainedDiff>,
@@ -4104,6 +4215,18 @@ fn has_commit(
         .map_err(|error| error.to_string())
 }
 
+/// Whether `HEAD` reaches the commit `oid`, `None` for one the repository
+/// doesn't have.
+fn in_history(
+    worktree: &Path,
+    oid: &Oid,
+    cancellation: &CancellationToken,
+) -> Result<Option<bool>, String> {
+    RepositoryService::system("git")
+        .in_history(worktree, oid, cancellation)
+        .map_err(|error| error.to_string())
+}
+
 /// `commit` against its first parent, which is what it was written against.
 fn commit_basis(commit: &CommitSummary) -> DiffBasis {
     DiffBasis::CommitToParent {
@@ -4133,8 +4256,8 @@ struct ChangeSearch {
     shown: Arc<DiffModel>,
     /// The commit the change was last seen in.
     commit: Option<Oid>,
-    /// Whether the rows are of a change that wasn't committed yet.
-    uncommitted: bool,
+    /// What the rows compare.
+    basis: DiffBasis,
     cancellation: CancellationToken,
 }
 
@@ -4146,6 +4269,18 @@ impl ChangeSearch {
     /// commit left it: any other edit is not this change. A discarded change is
     /// in no commit, and neither is one another branch doesn't have.
     fn run(&self) -> Result<ResolvedBasis, String> {
+        let committed = self.basis.is_immutable();
+        // `None` for a device from before the question, or a pruned commit:
+        // the pages below tell.
+        let in_history = match &self.commit {
+            Some(oid) => self
+                .host
+                .in_history(&self.worktree, oid, &self.cancellation)?,
+            None => None,
+        };
+        if committed && in_history == Some(true) {
+            return Ok(ResolvedBasis::Ready(self.basis.clone()));
+        }
         let commits = if self.commit.is_some() {
             self.commits_of(HistoryRevision::Head)?
         } else {
@@ -4164,16 +4299,17 @@ impl ChangeSearch {
                 // Git has pruned the commit, as it may one that no history
                 // has. Only the text can tell where the change is.
                 Err(_)
-                    if !self
-                        .host
-                        .has_commit(&self.worktree, oid, &self.cancellation)? =>
+                    if in_history.is_none()
+                        && !self
+                            .host
+                            .has_commit(&self.worktree, oid, &self.cancellation)? =>
                 {
                     Vec::new()
                 }
                 before => before?,
             };
             if let Some(commit) = before.iter().find(|commit| commit.oid == *oid) {
-                if may_be_past(&commits, commit) {
+                if in_history.unwrap_or_else(|| may_be_past(&commits, commit)) {
                     return Ok(ResolvedBasis::Ready(commit_basis(commit)));
                 }
                 rewrites.extend(commits.iter().filter(|candidate| {
@@ -4200,15 +4336,13 @@ impl ChangeSearch {
             }
         }
         // What is on disk now says nothing of a change committed before.
-        let current = on_disk.filter(|_| self.uncommitted);
+        let current = on_disk.filter(|_| !committed);
         if let Some(last) = commits.first()
             && self.is_in(last, current)?
         {
             return Ok(ResolvedBasis::Ready(commit_basis(last)));
         }
-        if !self.uncommitted
-            && let DiffContent::Comparison { old, new, .. } = &working
-        {
+        if committed && let DiffContent::Comparison { old, new, .. } = &working {
             let [_, after] = self.shown_texts();
             if has_text(old, after) {
                 return Ok(ResolvedBasis::Ready(DiffBasis::HeadToIndex));
@@ -4781,5 +4915,7 @@ fn repository_files(files: &WorkingFiles, status: &StatusSnapshot) -> Vec<Reposi
         .collect()
 }
 
+#[cfg(test)]
+mod diff_page_tests;
 #[cfg(test)]
 mod tests;

@@ -2,9 +2,12 @@
 //! requests and keeps for later; see [`cagents::candidates::items`].
 
 use super::*;
-use cagents::candidates::{
-    MAX_TEXT_BYTES,
-    items::{Comment, ItemRecord, ItemRef, ItemRequest, Place},
+use cagents::{
+    candidates::{
+        MAX_TEXT_BYTES,
+        items::{Comment, ItemRecord, ItemRef, ItemRequest, Place},
+    },
+    model::id_prefix,
 };
 use std::fmt::Write as _;
 use uuid::Uuid;
@@ -195,11 +198,18 @@ fn names_pull_request(name: &str, pull_request: &cagents::work::PullRequest) -> 
             .eq_ignore_ascii_case(name.trim_end_matches('/'))
 }
 
-/// The one card `name` stands for: by its branch, its worktree's path, or its
-/// pull request's number or address.
+/// The one card `name` stands for: by its name on the board, its branch, its
+/// worktree's path, or its pull request's number or address.
 pub(super) fn named<'a>(items: &'a [Item], name: &str) -> Result<&'a Item, AppError> {
     let is_named = |item: &&Item| {
-        let its_branch = item.branch.as_deref() == Some(name);
+        let its_branch = match &item.key {
+            // Another pull request from a branch of this name has a card of
+            // its own, whose key adds the number.
+            ItemKey::Branch(identity) => {
+                cagents::work::branch_display(&cagents::work::branch_name(identity)) == name
+            }
+            ItemKey::Worktree(_) => item.branch.as_deref() == Some(name),
+        };
         let its_path = item
             .worktree
             .as_ref()
@@ -226,16 +236,20 @@ pub(super) fn named<'a>(items: &'a [Item], name: &str) -> Result<&'a Item, AppEr
 
 /// The comment whose ID starts with `id`, and the item it is filed under.
 fn one(records: Vec<ItemRecord>, id: &str) -> Result<(ItemRef, Comment), AppError> {
-    let wanted = id.to_ascii_lowercase();
+    let prefix = id_prefix(id);
     let found = records.into_iter().flat_map(|record| {
         let ItemRecord { item, comments, .. } = record;
         comments
             .into_iter()
             .filter_map(move |comment| Some((item.clone()?, comment)))
     });
-    let mut matching = found.filter(|(_, comment)| comment.id.to_string().starts_with(&wanted));
+    let mut matching = found.filter(|(_, comment)| {
+        prefix
+            .as_deref()
+            .is_some_and(|prefix| comment.id.to_string().starts_with(prefix))
+    });
     match (matching.next(), matching.next()) {
-        (Some(comment), None) if !wanted.is_empty() => Ok(comment),
+        (Some(comment), None) => Ok(comment),
         (None, _) => Err(AppError::new(
             "work",
             format!("No comment that waits has the ID {id}. `cagents work comments` lists them."),
@@ -414,14 +428,15 @@ mod tests {
     #[test]
     fn a_comment_is_found_by_the_start_of_its_id() {
         let found = |id: &str| one(records(), id).map(|(item, comment)| (item.key, comment.text));
-        let (key, text) = found("01").unwrap();
+        let (key, text) = found("0100").unwrap();
         assert_eq!(key, ItemKey::Branch("fix".into()));
         assert_eq!(text, "Why?\n    if  quota {");
-        assert!(found("02").is_err(), "two start with it");
+        assert!(found("0200").is_err(), "two start with it");
         let whole = Uuid::from_u128((2 << 120) + 1).to_string();
         assert_eq!(found(&whole.to_uppercase()).unwrap().1, "Later");
-        assert!(found("03").is_err());
-        assert!(found("").is_err());
+        for missing in ["0300", "", "01", "010"] {
+            assert!(found(missing).is_err(), "{missing:?}");
+        }
     }
 
     #[test]
@@ -446,5 +461,39 @@ mod tests {
             assert_eq!(item.project, Path::new(project), "{name}");
         }
         assert!(named(&[card.clone(), card], "42").is_err());
+    }
+
+    #[test]
+    fn a_branch_names_its_own_card_beside_those_of_other_pull_requests() {
+        let card = |key: ItemKey, branch: &str, number: u64| {
+            let mut card = super::super::tests::item();
+            card.key = key;
+            card.branch = Some(branch.into());
+            let pull_request = card.pull_request.as_mut().unwrap();
+            pull_request.number = number;
+            pull_request.url = format!("https://github.com/me/repo/pull/{number}");
+            card
+        };
+        let branch = |key: &str| ItemKey::Branch(key.into());
+        let second_checkout = ItemKey::Worktree("/repo/.worktrees/second".into());
+        let items = [
+            card(branch("x"), "x", 20),
+            card(branch("x:21"), "x", 21),
+            card(branch("main"), "main", 5),
+            // From a fork, whose branch is called as the local one is.
+            card(branch("main:22"), "main", 22),
+            card(second_checkout.clone(), "second", 6),
+        ];
+        for (name, key) in [
+            ("x", branch("x")),
+            ("x:21", branch("x:21")),
+            ("#21", branch("x:21")),
+            ("main", branch("main")),
+            ("main:22", branch("main:22")),
+            ("second", second_checkout),
+        ] {
+            assert_eq!(named(&items, name).unwrap().key, key, "{name}");
+        }
+        assert!(named(&items, "x:20").is_err());
     }
 }

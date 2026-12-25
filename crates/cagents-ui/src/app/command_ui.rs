@@ -168,8 +168,16 @@ impl Cagents {
                 ) {
                     self.refresh_command_choices();
                 }
+                let settles = matches!(
+                    action,
+                    crate::command_ui::Action::Save | crate::command_ui::Action::Received { .. }
+                );
                 let effect = self.commands.pane.update(action);
-                self.command_pane_effect(effect)
+                if settles {
+                    self.save_unsent_text();
+                }
+                let saved = self.save_unsent_text_soon();
+                Task::batch([self.command_pane_effect(effect), saved])
             }
         }
     }
@@ -222,34 +230,24 @@ impl Cagents {
         }
     }
 
-    /// The session of an agent whose pane was closed, as far as this window
-    /// remembers it.
-    fn closed_agent_session(&self, id: AgentId) -> Option<TerminalId> {
-        let card = CardId::from_uuid(id.as_uuid());
-        let closed = match self.card_state(card) {
-            Some(state) => (!state.existence.is_open()).then_some(state),
-            None => self
-                .recently_closed
-                .iter()
-                .rev()
-                .map(|(state, _)| state)
-                .find(|state| state.id == card),
-        };
-        closed.and_then(notification_ui::card_session)
-    }
-
     /// Opens the agent of a past run, bringing back its chat if that was
     /// closed since.
     fn open_command_agent(&mut self, id: AgentId) -> Task<Message> {
-        if let Some(session) = self.closed_agent_session(id) {
-            return self.open_session_link(session.to_string());
-        }
+        const REMAINS: &str = " Its run stays in the command's history.";
         let agent = self
             .workspace_model
             .agents
             .iter()
             .find(|agent| agent.id == id)
             .cloned();
+        // An agent that was closed has no pane but the one kept here.
+        if agent.as_ref().is_none_or(|agent| agent.closed)
+            && let Some(closed) = self.closed_pane(CardId::from_uuid(id.as_uuid())).cloned()
+        {
+            return self
+                .reopen_closed_chat(&closed, REMAINS)
+                .unwrap_or_else(Task::none);
+        }
         let Some(agent) = agent else {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
@@ -257,7 +255,7 @@ impl Cagents {
             ));
             return Task::none();
         };
-        self.open_agent_pane(&agent, " Its run stays in the command's history.")
+        self.open_agent_pane(&agent, REMAINS)
             .unwrap_or_else(Task::none)
     }
 

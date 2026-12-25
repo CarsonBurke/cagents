@@ -11,6 +11,7 @@ mod discard_recovery;
 mod files;
 mod history_mutations;
 mod index;
+mod replaced_folders;
 mod stash;
 pub mod upstream;
 
@@ -30,7 +31,7 @@ pub use device_review::{
     DeviceReview, device_polling_scope, review_outdated, window_picture, window_review,
 };
 pub use history_mutations::HistoryMutations;
-pub use index::Index;
+pub use index::{DiscardedFile, Index};
 
 use cagents::github::{
     BranchHead, BranchPullRequest, GitHubAvailability, GitHubRepoKey, GitHubService, PullRequest,
@@ -130,6 +131,9 @@ fn run<E: ProcessExecutor>(
         RepositoryRequest::DiscardUndoably(request) => {
             RepositoryReply::Discarded(index.discard_in(&request, checkout, cancellation)?)
         }
+        RepositoryRequest::ResolveConflict(request) => RepositoryReply::Discarded(
+            index.resolve_conflict_in(&request, checkout, cancellation)?,
+        ),
         RepositoryRequest::RestoreDiscarded { worktree, recovery } => RepositoryReply::Discarded(
             index.restore_discarded(&worktree, checkout, &recovery, cancellation)?,
         ),
@@ -251,6 +255,9 @@ fn run<E: ProcessExecutor>(
         } => {
             RepositoryReply::WorkRange(service.work_range(&worktree, &base, &head, cancellation)?)
         }
+        RepositoryRequest::InHistory { worktree, commit } => {
+            RepositoryReply::InHistory(service.in_history(&worktree, &commit, cancellation)?)
+        }
         RepositoryRequest::PushRemote { worktree, branch } => {
             RepositoryReply::PushRemote(service.push_remote(&worktree, &branch, cancellation)?)
         }
@@ -304,6 +311,15 @@ fn read_github<E: ProcessExecutor, G: ProcessExecutor>(
     branches: &[(std::path::PathBuf, String)],
     cancellation: &CancellationToken,
 ) -> GitHubRead {
+    // Before GitHub, whose answer can use up the request's time.
+    let head_repositories = cagents::github::worktree_head_repositories(
+        service,
+        github,
+        branches
+            .iter()
+            .map(|(checkout, branch)| (checkout.as_path(), branch.as_str())),
+        cancellation,
+    );
     let mut availability = match service.remotes(worktree, cancellation) {
         Ok(remotes) => {
             github
@@ -316,10 +332,8 @@ fn read_github<E: ProcessExecutor, G: ProcessExecutor>(
     };
     let sources = branches
         .iter()
-        .filter_map(|(checkout, branch)| {
-            let key = cagents::github::worktree_head_repository(checkout, branch, cancellation)?;
-            Some((checkout, branch, key))
-        })
+        .zip(head_repositories)
+        .filter_map(|((checkout, branch), key)| Some((checkout, branch, key?)))
         .collect::<Vec<_>>();
     if let GitHubAvailability::Ready {
         repository_key,
