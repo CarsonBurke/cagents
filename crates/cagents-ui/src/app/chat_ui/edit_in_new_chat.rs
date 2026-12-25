@@ -133,7 +133,7 @@ impl Runtime {
         if chat::permission_mode::is_codex_pair(mode)
             && let Some((approval, sandbox)) = mode.split_once('/')
         {
-            clear_codex_draft_permission_mode(recipe);
+            crate::agent::codex::clear_permission_mode(&mut recipe.arguments);
             recipe
                 .arguments
                 .extend(["--ask-for-approval", approval, "--sandbox", sandbox].map(String::from));
