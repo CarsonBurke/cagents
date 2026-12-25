@@ -497,7 +497,7 @@ JOBS = (
         Suite("scripts Rust uses", "tests/script_reads.py",
               sources=("scripts/script_reads.py", "scripts/cargo-lane", "scripts/cargo_tests.py",
                        "scripts/cargo_warnings.py",
-                       "scripts/lane_manifest.py", "scripts/cargo-host-test-helper.py"),
+                       "scripts/lane_manifest.py", "scripts/cargo-host-test-helper.py", "scripts/sherpa-onnx-libs"),
               scans=("src/**.rs", "crates/**.rs", "tests/**.rs", "vendor/**.rs", "tests/fixtures/**.py", "scripts/**")),
         # Reads the whole checkout's source text; compiles nothing.
         Suite("provider credential guard", "tests/check_credential_guard.py",
