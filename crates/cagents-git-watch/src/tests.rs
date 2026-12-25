@@ -1687,16 +1687,22 @@ fn metadata_status_and_topology_keep_their_original_worktree_scope() {
             .unwrap()
             .membership
     );
-    for kind in [
-        EventKind::Create(CreateKind::Folder),
-        EventKind::Remove(RemoveKind::Folder),
+    for (kind, appeared) in [
+        (EventKind::Create(CreateKind::Folder), true),
+        (EventKind::Remove(RemoveKind::Folder), false),
     ] {
         let change = project
             .change(&Event::new(kind).add_path(source.clone()))
             .unwrap();
         assert!(change.membership);
+        assert_eq!(change.directories, appeared, "{kind:?}");
         assert_eq!(change.worktrees, BTreeSet::from([linked.id]));
     }
+    // An index write moves the census, not what stands on disk.
+    let staged = project
+        .change(&modified(linked.git_dir.join("index")))
+        .unwrap();
+    assert!(staged.membership && !staged.directories);
     assert!(
         project
             .change(&modified(linked.root.join(".git")))

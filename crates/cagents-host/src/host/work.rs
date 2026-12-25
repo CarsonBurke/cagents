@@ -316,6 +316,9 @@ struct Tracked {
     /// Uncovered only because native registration failed, so registering
     /// the same plan again may restore coverage.
     watch_recoverable: bool,
+    /// The latest scan that followed a tracked directory coming into place,
+    /// which only a registration after it is sure to watch.
+    directories_scan: u64,
     hints: Arc<scan::ForgeHints>,
     forge: Forge,
     snapshot: Option<Arc<forge::Snapshot>>,
@@ -373,6 +376,7 @@ impl Tracked {
             covered: false,
             unwatched: None,
             watch_recoverable: false,
+            directories_scan: 0,
             hints: Arc::default(),
             forge: Forge::Pending,
             snapshot: None,
@@ -2189,6 +2193,9 @@ impl Handle {
                     conversations::checkout_facts_changed(tracked.local.as_deref(), &local);
                 tracked.scan_error = None;
                 tracked.local = Some(Arc::new(local));
+                if job.change.directories {
+                    tracked.directories_scan = job.sequence;
+                }
                 if job.full {
                     tracked.last_full_scan = tracked.last_scan;
                 }
@@ -2865,6 +2872,7 @@ impl Scanner {
                     (
                         plan,
                         tracked.scans,
+                        tracked.directories_scan,
                         !tracked.covered
                             && tracked.watch_recoverable
                             && tracked.scan_error.is_none(),
@@ -2872,12 +2880,14 @@ impl Scanner {
                 ))
             })
             .collect::<BTreeMap<_, _>>();
-        // A plan read again the same asks for the same watches: the index
-        // identity it also carries only saves its next census read.
+        // A plan read again the same asks for the same watches, unless a
+        // directory it names has come into place since: the index identity it
+        // also carries only saves its next census read.
         let unchanged = plans.len() == self.configured.len()
-            && plans.iter().all(|(id, (plan, scan, retry))| {
+            && plans.iter().all(|(id, (plan, scan, directories, retry))| {
                 self.configured.get(id).is_some_and(|configured| {
                     (Arc::ptr_eq(&configured.plan, plan) || configured.plan == *plan)
+                        && *directories <= configured.scan
                         && (!retry
                             || *scan == configured.scan
                             || configured.attempted.elapsed() < ACTIVE_POLL)
@@ -2889,11 +2899,11 @@ impl Scanner {
             // retry no faster than active polling. Coverage acknowledgements
             // and idle coordinator wakes alone must not create a registration
             // loop, and a plan that is polled by design is never retried.
-            monitor.configure(plans.values().map(|(plan, _, _)| plan.clone()).collect());
+            monitor.configure(plans.values().map(|(plan, ..)| plan.clone()).collect());
             let attempted = Instant::now();
             self.configured = plans
                 .into_iter()
-                .map(|(id, (plan, scan, _))| {
+                .map(|(id, (plan, scan, ..))| {
                     (
                         id,
                         ConfiguredWatch {

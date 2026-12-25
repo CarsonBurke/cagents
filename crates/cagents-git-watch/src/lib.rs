@@ -650,16 +650,18 @@ impl Project {
                     change.worktrees.insert(worktree.id);
                     // A removed/recreated ancestor needs new directory watches;
                     // simple file edits keep the existing tracked-path census.
-                    change.membership |= tracked == Tracked::Directory
-                        && matches!(
+                    if tracked == Tracked::Directory {
+                        let appeared = matches!(
                             event.kind,
                             EventKind::Any
                                 | EventKind::Other
                                 | EventKind::Create(_)
-                                | EventKind::Remove(_)
                                 | EventKind::Modify(notify::event::ModifyKind::Any)
                                 | EventKind::Modify(notify::event::ModifyKind::Name(_))
                         );
+                        change.directories |= appeared;
+                        change.membership |= appeared || matches!(event.kind, EventKind::Remove(_));
+                    }
                     change.topology |= path == &worktree.root;
                 } else if worktree.interest == Interest::Inspected
                     && path
@@ -730,6 +732,10 @@ pub struct Change {
     pub rescan: bool,
     pub topology: bool,
     pub membership: bool,
+    /// A tracked directory came into place, or may have while events were
+    /// lost. One that was absent when its plan was registered isn't watched,
+    /// so the plan is worth registering again even when it reads the same.
+    pub directories: bool,
     pub error: Option<String>,
     pub coverage: Option<bool>,
     /// With `coverage: Some(false)`, whether registering the same plan again
@@ -772,6 +778,7 @@ impl Change {
             rescan,
             topology,
             membership,
+            directories,
             error,
             coverage,
             recoverable: _,
@@ -784,6 +791,7 @@ impl Change {
             && !rescan
             && !topology
             && !membership
+            && !directories
             && error.is_none()
             && coverage.is_none()
             && unwatched.is_none()
@@ -797,6 +805,7 @@ impl Change {
         self.rescan |= other.rescan;
         self.topology |= other.topology;
         self.membership |= other.membership;
+        self.directories |= other.directories;
         if let Some(coverage) = other.coverage {
             self.coverage = Some(coverage);
             self.recoverable = other.recoverable;
@@ -1019,9 +1028,13 @@ impl Pending {
                 let mut change =
                     Change::recovering(self.watched_files.get(&id).cloned().unwrap_or_default());
                 if let Err(error) = &event {
+                    // Its owner registers the plan again for this, no faster
+                    // than it retries any failure.
                     change.error = Some(error.to_string());
                     change.coverage = Some(false);
                     change.recoverable = true;
+                } else {
+                    change.directories = true;
                 }
                 Some(change)
             };
