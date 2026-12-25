@@ -10438,9 +10438,8 @@ fn a_chat_that_went_to_plan_just_before_a_kill_goes_on_in_it() {
     };
     next_daemon();
     Continuations::default().keep_modes(&chat.host, now());
-    eventually("the chat having the mode it is to have", || {
-        modes.get(&conversation).is_none()
-    });
+    // At once, since the same step can move the chat.
+    assert_eq!(modes.get(&conversation), None);
     assert_eq!(chat.handle(id).permission_mode().as_deref(), Some("plan"));
     assert_eq!(modes.kept(&conversation).as_deref(), Some("plan"));
 

@@ -1710,6 +1710,14 @@ fn a_chat_goes_on_in_the_narrower_mode_somebody_chose_in_its_terminal() {
     std::fs::write(&live.transcript, "{\"permissionMode\": cut\n").unwrap();
     assert_eq!(bypassing().as_deref(), Some("manual"));
     assert_eq!(planning(), None);
+    // Nor does a record that has another name as well.
+    live.is_written_to_in("bypassPermissions");
+    let other_name = directory.path().join("record.jsonl");
+    std::fs::hard_link(&live.transcript, &other_name).unwrap();
+    assert_eq!(bypassing().as_deref(), Some("manual"));
+    assert_eq!(planning(), None);
+    std::fs::remove_file(&other_name).unwrap();
+    assert_eq!(bypassing(), None);
 }
 
 /// Claude Code in a terminal, which only stays open there. It lists what

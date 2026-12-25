@@ -5541,14 +5541,21 @@ pub(in crate::host) fn narrowed_in_terminal(
     launch: &chat::Launch,
 ) -> Option<String> {
     let provider = launch.provider;
-    let since_it_started = || {
-        claude_terminal_mode(&process.recovery, (process.pid, process.start))
-            != LiveModeOutcome::NoFreshMode
-    };
-    if provider != Provider::Claude || !since_it_started() {
+    if provider != Provider::Claude {
         return None;
     }
-    let mode = super::transcript::last_mode(launch).unwrap_or_else(|| "manual".to_owned());
+    let named = match claude_terminal_mode(&process.recovery, (process.pid, process.start)) {
+        LiveModeOutcome::NoFreshMode => return None,
+        LiveModeOutcome::Mode(named) => Some(named),
+        LiveModeOutcome::UnreadableNewer => None,
+    };
+    // Only this reading knows of a plan approved since, which ends planning.
+    // It confirms what the other one named, and never names a mode by itself.
+    let mode = named
+        .and_then(|named| {
+            super::transcript::last_mode(launch).filter(|mode| same_mode(provider, mode, &named))
+        })
+        .unwrap_or_else(|| "manual".to_owned());
     allows_less(provider, &mode, &starts_in(&launch.recipe, provider)).then_some(mode)
 }
 
@@ -6013,6 +6020,9 @@ fn follow_mode_of(host: &SharedHost, open: &Open) -> Option<Duration> {
                 owed_mode(host, chat, &open.handle);
             }
             owed_modes::Look::Give => {
+                // What it shows can be newer than one an earlier daemon kept,
+                // which a move in the same step would go by.
+                owed_mode(host, chat, &open.handle);
                 give_mode_within(host, chat, CONFIRM);
                 // Until it is ready, it can't be told.
                 if !open.handle.is_ready() {
