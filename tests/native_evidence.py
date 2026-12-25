@@ -2818,10 +2818,14 @@ class Evidence(EvidenceFixture):
         refused = self.run_tool("seed-device", "../x", "--profile", "small", check=False)
         self.assertEqual(refused.returncode, 2)
 
-        self.run_tool("seed-device", "fixture-device", "--profile", "website", "--seed", "3")
+        refused = self.run_tool("seed-device", "fixture-device", "--profile", "small", "--epoch", "now", check=False)
+        self.assertEqual(refused.returncode, 2)
+
+        self.run_tool("seed-device", "fixture-device", "--profile", "website", "--seed", "3", "--epoch", "1790000000")
         device = fixture / "devices" / "fixture-device"
         self.assertEqual((self.logs / "fixture-workspace").read_text().split(),
-                         ["generate", "--profile", "website", "--seed", "3", "--root", str(device)])
+                         ["generate", "--profile", "website", "--seed", "3", "--epoch", "1790000000",
+                          "--root", str(device)])
         self.assertTrue((device / "home" / ".claude" / "projects" / "p" / "s.jsonl").exists())
         self.assertFalse((device / "home" / "stale").exists())
         self.assertTrue((fixture / "home" / "kept").exists())

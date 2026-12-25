@@ -607,15 +607,19 @@ impl Cagents {
                     && !runtime.session.launch.has_explicit_muse_approval_mode())
     }
 
-    /// A draft with nothing to send yet. A model or effort pick alone is a
-    /// click to redo, so it does not stop the pane giving way to another.
+    /// A draft with nothing to send yet, and nothing on its way into it: no
+    /// file still loading, and nothing being dictated. A model or effort pick
+    /// alone is a click to redo, so it does not stop the pane giving way to
+    /// another.
     pub(in crate::app) fn chat_draft_is_empty(&self, card: CardId) -> bool {
         matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime))
             if runtime.session.is_unstarted()
                 && runtime.choosing()
                 && runtime.composer.is_empty()
                 && runtime.attachments.is_empty()
+                && runtime.attachment_inserts.count() == 0
                 && !runtime.attachment_inserts.owes_device()
+                && !runtime.dictation.as_ref().is_some_and(dictation::Pane::is_session)
                 && runtime.commands.is_idle())
             && !self.chat_start_pending(card)
     }
@@ -2244,6 +2248,24 @@ impl Cagents {
             })
     }
 
+    /// [`Self::stash_unsent_chat`] for a chat that goes on in another session,
+    /// which can't say what became of a message still on its way back here.
+    /// Its text waits with the saved queue, and comes back once the session
+    /// that goes on shows that it neither holds nor received the message.
+    pub(in crate::app) fn stash_for_successor(&mut self, card: CardId) {
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
+            let returning = runtime.unanswered_take_backs();
+            if !returning.is_empty() {
+                let queue = self.chat_ui.waiting.entry(card).or_default();
+                queue.stopped = true;
+                let ids = returning.iter().map(|message| message.id.clone());
+                queue.returning.extend(ids);
+                queue.messages.extend(returning);
+            }
+        }
+        self.stash_unsent_chat(card);
+    }
+
     /// Captures the unsent text and attachments of `card`'s chat runtime, which is
     /// about to be dropped while the card lives on, so whatever runtime the
     /// card builds next opens with them rather than losing them.
@@ -2404,6 +2426,11 @@ impl Cagents {
             _ => {}
         }
         self.chat_forget(card);
+        // A pane that stays goes on holding these where the reader can retry
+        // or discard them. A copy here would outlast that.
+        if matches!(self.cards.get(&card), Some(CardRuntime::Chat(_))) {
+            self.chat_ui.unsent_attachments.remove(&card);
+        }
         self.chat_ui.resuming_on_attach.remove(&card);
     }
     pub(in crate::app) fn chat_capacity_guidance(&self, card: CardId) -> Option<&'static str> {

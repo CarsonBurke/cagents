@@ -452,7 +452,7 @@ impl Continuations {
             .map(|account| account.id());
         let point = snapshot
             .as_ref()
-            .and_then(|snapshot| ResumePoint::capture(session.launch.provider, snapshot))
+            .and_then(|snapshot| ResumePoint::last_sent(session.launch.provider, snapshot))
             .or_else(|| ResumePoint::saved(&session.launch));
         let kept = match &snapshot {
             Some(snapshot) => Kept::of(snapshot),
@@ -479,9 +479,12 @@ impl Continuations {
             cause: held.cause,
             again_ms: held.again_ms,
         });
-        with_registry(host, |registry| registry.follow_limit_stop(wait))?;
         let turn = Turn::of(host, chat).filter(|_| runs);
-        self.state().waits.insert(lineage, Followed::at(turn));
+        with_registry(host, |registry| {
+            registry.follow_limit_stop(wait)?;
+            self.state().waits.insert(lineage, Followed::at(turn));
+            Ok(())
+        })?;
         Ok(None)
     }
 
@@ -515,7 +518,7 @@ impl Attempt<'_> {
             .wait
             .on
             .as_ref()
-            .and_then(|on| accounts.account(provider, on))
+            .and_then(|on| accounts.own(provider, on))
             .and_then(|own| {
                 accounts.stops(&own, model.as_deref(), self.wait.kept.reasoning.as_deref())
             });

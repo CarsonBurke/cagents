@@ -1,5 +1,15 @@
 use super::*;
 
+/// What this computer's background service left word of, when it replaced a
+/// damaged registry.
+fn registry_report() -> Option<crate::damaged_database::Report> {
+    if cfg!(test) || crate::device::selected().is_some() {
+        return None;
+    }
+    let data = crate::instance::project_dirs()?;
+    crate::damaged_database::take_report(&data.data_dir().join("workspace-model.sqlite3"))
+}
+
 impl Cagents {
     pub(super) fn forget_agent_presentation(&mut self, id: crate::model::AgentId) {
         self.chrome_ui.agent_labels.remove(&id);
@@ -1560,6 +1570,12 @@ impl Cagents {
         self.shared_views.registry_unavailable = false;
         self.browser_agents.reconnected();
         let old_seed_refusals = self.join_workspace_model(model.identity);
+        if old_seed_refusals.is_some()
+            && let Some(report) = registry_report()
+        {
+            self.notices
+                .record(super::notices::damaged_registry_notice(&report));
+        }
         if !self.workspace_write_held() {
             // Transient seed failures (such as a connection drop during a
             // daemon swap) should retry automatically once reconnected and
