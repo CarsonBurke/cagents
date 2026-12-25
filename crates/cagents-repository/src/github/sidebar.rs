@@ -151,8 +151,15 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 let (_, authenticated) = resolved.insert((key.clone(), false));
                 let validator = match self.sidebar_probe(&key, reuse, cancellation) {
                     // The probe was answered as this account, so it is signed in.
-                    SidebarProbe::Unchanged(listed) => {
+                    SidebarProbe::Unchanged(mut listed) => {
                         *authenticated = true;
+                        self.refresh_listed_checks(
+                            &key,
+                            &mut listed.pull_requests,
+                            checked_out,
+                            REFRESH_CHECKS_WAIT,
+                            cancellation,
+                        );
                         return Ok(GitHubAvailability::ready(key, listed));
                     }
                     SidebarProbe::Read(validator) => validator,
@@ -767,6 +774,9 @@ mod tests {
         owner: &'static str,
         etag: Mutex<&'static str>,
         checks: Mutex<&'static str>,
+        /// What GitHub says of merging once the cancelled check's later run
+        /// passed. `None` while that still runs.
+        rerun: Mutex<Option<&'static str>>,
         /// How the probe fails, if it does: a status line.
         fails: Mutex<Option<&'static str>>,
         resolution_error: Mutex<Option<&'static str>>,
@@ -786,6 +796,7 @@ mod tests {
                 owner,
                 etag: Mutex::new("W/\"1\""),
                 checks: Mutex::new("SUCCESS"),
+                rerun: Mutex::default(),
                 fails: Mutex::default(),
                 resolution_error: Mutex::default(),
                 rate_limit: Mutex::new(5000),
@@ -846,7 +857,8 @@ mod tests {
                 .any(|argument| argument.starts_with("query=query CagentsNumbered("))
             {
                 self.calls.lock().unwrap().push("checks");
-                // A cancelled check whose replacement is still running.
+                // A cancelled check and its replacement.
+                let rerun = *self.rerun.lock().unwrap();
                 let run = |status: &str, conclusion: Option<&str>, minute: u8| {
                     serde_json::json!({
                         "__typename": "CheckRun", "name": "test", "status": status,
@@ -865,14 +877,17 @@ mod tests {
                     "updatedAt": "2026-01-01T00:00:00Z",
                     "url": format!("https://github.com/{}/repo/pull/1", self.owner),
                     "headRepository": {"name": "repo", "owner": {"login": self.owner}},
-                    "mergeStateStatus": "UNSTABLE",
+                    "mergeStateStatus": rerun.unwrap_or("UNSTABLE"),
                     "commits": {"nodes": [{"commit": {"statusCheckRollup": {
                         "state": "FAILURE",
                         "contexts": {
                             "totalCount": 2,
                             "nodes": [
                                 run("COMPLETED", Some("CANCELLED"), 1),
-                                run("IN_PROGRESS", None, 2),
+                                match rerun {
+                                    Some(_) => run("COMPLETED", Some("SUCCESS"), 2),
+                                    None => run("IN_PROGRESS", None, 2),
+                                },
                             ],
                             "pageInfo": {"hasNextPage": false, "endCursor": null},
                         },
@@ -1347,6 +1362,66 @@ mod tests {
             std::mem::take(&mut *forge.calls.lock().unwrap()),
             ["resolve"]
         );
+    }
+
+    /// GitHub dates no change when a pull request that passed comes to wait
+    /// for a required check, which its page shows once it lists them again.
+    #[test]
+    fn an_unchanged_listing_shows_what_its_checks_come_to_since() {
+        use crate::work::CheckOutcome;
+        struct Restore(Option<PathBuf>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                polling::set_test_shared_root(self.0.take());
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("gh-cache");
+        let _restore = Restore(polling::set_test_shared_root(Some(root.clone())));
+
+        let forge = Forge::owned_by("kept-listing");
+        *forge.checks.lock().unwrap() = "FAILURE";
+        *forge.rerun.lock().unwrap() = Some("CLEAN");
+        let service = GitHubService::new("gh", forge.clone());
+        let remotes = [crate::git::RemoteRecord {
+            name: "origin".into(),
+            fetch_url: Some("https://github.com/kept-listing/repo.git".into()),
+            push_url: None,
+            gh_resolved: None,
+        }];
+        let read = |revalidate| {
+            let read = service.read_repository(
+                Path::new("/kept-listing/checkout"),
+                &remotes,
+                &["b"],
+                revalidate,
+                &CancellationToken::new(),
+            );
+            let GitHubAvailability::Ready { pull_requests, .. } = read.availability else {
+                panic!("{:?}", read.availability);
+            };
+            let calls = std::mem::take(&mut *forge.calls.lock().unwrap());
+            (pull_requests[0].0.check_outcome().unwrap(), calls)
+        };
+        assert_eq!(
+            read(false),
+            (
+                CheckOutcome::Passing,
+                vec!["resolve", "probe", "listing", "checks"]
+            )
+        );
+        *forge.rerun.lock().unwrap() = Some("BLOCKED");
+        // Only just listed, they aren't asked for again yet.
+        assert_eq!(read(true), (CheckOutcome::Passing, vec!["probe"]));
+        let path = root.join("numbered-items.json");
+        let mut cache: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for entry in cache["entries"].as_object_mut().unwrap().values_mut() {
+            entry["recorded_at"] = (polling::now() - 150).into();
+        }
+        std::fs::write(&path, cache.to_string()).unwrap();
+        assert_eq!(read(true), (CheckOutcome::Pending, vec!["probe", "checks"]));
+        assert_eq!(read(true), (CheckOutcome::Pending, vec!["probe"]));
     }
 
     #[test]
