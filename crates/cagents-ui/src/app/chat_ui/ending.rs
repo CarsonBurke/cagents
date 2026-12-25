@@ -300,6 +300,11 @@ impl Runtime {
         if let Some(cut_off) = self.cut_off() {
             return Some((Cause::CutOff, Some(self.cut_off_heading(&cut_off))));
         }
+        // It rests like a turn that finished, but is about to be said to have
+        // failed.
+        if self.snapshot.detail == chat::CODEX_SYSTEM_ERROR {
+            return None;
+        }
         // What the daemon says of a message that may have arrived decides
         // whether one of the cards above tells how it ended.
         if self
@@ -672,6 +677,31 @@ mod tests {
                 assert_eq!(said(&app), expected, "{case}");
             }
         }
+    }
+
+    /// Codex comes to rest on its error before it says how the turn ended.
+    #[test]
+    fn a_codex_turn_that_fails_is_not_first_said_to_finish() {
+        let (mut app, card, target, handle) = history_app_for(Provider::Codex);
+        bring_in_sight(&mut app, target);
+        app.refresh_ui.focused = true;
+        starts(&mut app, target, &handle);
+        assert!(!says(&app, card, "Finished"));
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.has_earlier = false;
+            snapshot.items = vec![
+                item("ask:0", chat::Role::User, text("Tidy the notes")),
+                presentation_text("work", "I renamed the file."),
+            ];
+            snapshot.busy = false;
+            snapshot.detail = chat::CODEX_SYSTEM_ERROR.into();
+            snapshot.finished_at = chat::now_ms();
+        });
+        assert!(!says(&app, card, "Finished"));
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.detail = chat::TURN_FAILED.into();
+        });
+        assert!(says(&app, card, "Failed"));
     }
 
     /// Beside others, a chat says which it is. The one with the keyboard
