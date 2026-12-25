@@ -780,12 +780,12 @@ async fn probe_cli(
     search_path: Option<&OsStr>,
     cache: Option<(&Cache, &str)>,
     deadline: Instant,
-    refresh_login: bool,
+    account_first: bool,
 ) -> Result<Probed, Failure> {
     match account.provider {
         Provider::Claude => probe_claude_with_path(account, program, search_path, cache).await,
         Provider::Codex => {
-            probe_codex_with_path(account, program, search_path, refresh_login).await
+            probe_codex_with_path(account, program, search_path, account_first).await
         }
         Provider::Omp => Err("Omp does not report account usage".into()),
         Provider::Antigravity => {
@@ -2435,10 +2435,10 @@ async fn probe_codex_with_path(
     account: &Account,
     program: &Path,
     search_path: Option<&OsStr>,
-    refresh_login: bool,
+    account_first: bool,
 ) -> Result<Probed, Failure> {
     let mut session = Session::spawn_codex(account, program, search_path).await?;
-    let result = codex_exchange(&mut session, refresh_login).await;
+    let result = codex_exchange(&mut session, account_first).await;
     finish_codex_probe(after_close(result, session.close()).await)
 }
 
@@ -2643,21 +2643,19 @@ async fn codex_request_models(session: &mut Session) -> Result<(), String> {
 
 async fn codex_exchange(
     session: &mut Session,
-    refresh_login: bool,
+    account_first: bool,
 ) -> Result<CodexSession, String> {
     codex_initialize(session).await?;
-    let params = if refresh_login {
-        json!({"refreshToken": true})
-    } else {
-        json!({})
-    };
+    // Never `refreshToken`: Codex spends its saved refresh token before it
+    // saves the next one, so a probe killed in between, as any may be, could
+    // leave the account signed out. Codex renews a login that needs it.
     session
-        .send(&json!({"id": 2, "method": "account/read", "params": params}))
+        .send(&json!({"id": 2, "method": "account/read", "params": {}}))
         .await?;
     let mut answers = CodexAnswers::default();
-    if refresh_login {
-        // The native client refreshes its own session. Get that answer before
-        // quota so a signed-out or unverifiable account cannot look usable.
+    if account_first {
+        // Get this answer before quota so a signed-out or unverifiable
+        // account cannot look usable.
         let value = codex_response(session, 2).await?;
         let observed_at = now_ms();
         // A key or a cloud account names nobody, and has no limits to ask for.

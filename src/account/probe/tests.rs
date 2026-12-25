@@ -1211,6 +1211,52 @@ cat >/dev/null
     assert!(snapshot.windows.is_empty());
 }
 
+/// A check that can be killed at any moment asks Codex to renew nothing, and
+/// each way Codex 0.177.1 answers for a dead login still asks for a sign-in.
+#[tokio::test]
+async fn a_routing_check_finds_a_dead_codex_login_without_renewing_it() {
+    let account = r#"{"id":2,"result":{"account":{"type":"chatgpt","email":"user@example.com","planType":"plus"},"requiresOpenaiAuth":true}}"#;
+    let unauthorized = r#"{"id":2,"error":{"code":-32603,"message":"workspace routing discovery unauthorized (401)"}}"#;
+    let revoked = r#"{"id":2,"error":{"code":-32603,"message":"Your access token could not be refreshed because your refresh token was revoked. Please log out and sign in again."}}"#;
+    let limits = include_str!("../../../fixtures/accounts/codex-rate-limits-401.json").trim();
+    for (answer, identified) in [(account, true), (unauthorized, false), (revoked, false)] {
+        let directory = tempfile::tempdir().unwrap();
+        let script = directory.path().join("codex");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+read initialize
+echo '{{"id":1,"result":{{}}}}'
+read initialized
+read account
+case "$account" in *refreshToken*) exit 7 ;; esac
+printf '%s\n' '{answer}'
+read limits
+printf '%s\n' '{limits}'
+read models
+echo '{{"id":4,"result":{{"data":[]}}}}'
+read config
+echo '{{"id":5,"result":{{}}}}'
+cat >/dev/null
+"#
+            ),
+        )
+        .unwrap();
+        make_executable(&script);
+        let probed = probe_codex_with_path(
+            &Account::system(Provider::Codex),
+            &script,
+            current_search_path().as_deref(),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(probed.snapshot.status, UsageStatus::NeedsLogin, "{answer}");
+        assert_eq!(probed.identity.is_some(), identified, "{answer}");
+    }
+}
+
 #[tokio::test]
 async fn codex_account_sessions_use_private_temp_directories() {
     use std::os::unix::fs::PermissionsExt;

@@ -2432,7 +2432,7 @@ while IFS= read -r line; do
     case "$line" in
         *'"method":"initialize"'*) printf '%s\n' '{"id":1,"result":{}}' ;;
         *'"method":"account/read"'*)
-            case "$line" in *'"refreshToken":true'*) ;; *) exit 7 ;; esac
+            case "$line" in *refreshToken*) exit 7 ;; esac
             printf '%s\n' read >> "$CODEX_HOME/reads"
             IFS= read -r email < "$CODEX_HOME/email"
             printf '{"id":2,"result":{"account":{"type":"chatgpt","email":"%s","planType":"plus"}}}\n' "$email" ;;
@@ -3061,7 +3061,7 @@ while IFS= read -r line; do
         *'"title":"cagents native chat"'*) exit 1 ;;
         *'"method":"initialize"'*) printf '%s\n' '{"id":1,"result":{}}' ;;
         *'"method":"account/read"'*)
-            case "$line" in *'"refreshToken":true'*) ;; *) exit 7 ;; esac
+            case "$line" in *refreshToken*) exit 7 ;; esac
             printf '%s\n' read >> "$CODEX_HOME/reads"
             if [ -f "$CODEX_HOME/signed-out" ]; then
                 printf '%s\n' '{"id":2,"result":{"account":null,"requiresOpenaiAuth":true}}'
