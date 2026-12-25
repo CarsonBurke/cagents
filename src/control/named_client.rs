@@ -548,6 +548,24 @@ impl ControlClient {
             .collect())
     }
 
+    /// How many agent slots are currently held across the daemon, and how many
+    /// of those are unacknowledged interrupted runs; see
+    /// [`crate::terminal_ipc::named::AgentSlots`]. `None` from a daemon that
+    /// predates it.
+    pub fn agent_slots(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+    ) -> Result<Option<crate::agent_execution::concurrency::SlotOccupancy>, ControlError> {
+        use crate::terminal_ipc::named::AgentSlots;
+        if !self.supports(AgentSlots::CAPABILITY) {
+            return Ok(None);
+        }
+        let authority = self.device_authority(authority)?;
+        Ok(self
+            .request_named(AgentSlots { authority })?
+            .map(|reply| reply.0))
+    }
+
     /// Unix milliseconds when each currently pending request was first
     /// observed, keyed by `(chat_id, request_id)`; see
     /// [`crate::terminal_ipc::named::ChatRequestTimes`]. Empty from a daemon

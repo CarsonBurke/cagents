@@ -549,3 +549,30 @@ pub(super) fn show_artifact_page(
     let shown = show_artifact(host, request)?;
     reply::<ArtifactShow>(frame, proof, shown, Vec::new())
 }
+
+pub(super) fn slots(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let AgentSlots { mut authority } = payload::<AgentSlots>(frame)?;
+    if authority.presenter().is_none()
+        && let Some(presenter) = host.client_standing().presenter(client_id)
+    {
+        authority.presented_by(presenter);
+    }
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    admit_shared_request(
+        host,
+        client_id,
+        &ClientRequest::Agent {
+            authority: authority.clone(),
+            operation: crate::agent_execution::Operation::List,
+        },
+    )?;
+    let occupancy = crate::host::agent_execution::slot_occupancy(host, &authority)
+        .map_err(|message| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false))?;
+    reply::<AgentSlots>(frame, proof, AgentSlotsReply(occupancy), Vec::new())
+}

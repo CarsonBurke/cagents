@@ -1519,6 +1519,20 @@ impl Session {
         Ok(self.summaries.as_deref().unwrap_or_default())
     }
 
+    /// How many agent slots are currently held across the daemon, and how many
+    /// of those are unacknowledged interrupted runs. `None` on older daemons
+    /// or when the read fails.
+    fn slot_occupancy(&mut self) -> Option<cagents::agent_execution::concurrency::SlotOccupancy> {
+        let authority = self.context.authority.clone();
+        match self.client().ok()?.agent_slots(authority) {
+            Ok(occupancy) => occupancy,
+            Err(_) => {
+                self.connection = None;
+                None
+            }
+        }
+    }
+
     /// How to name agents and runs, among the caller's open ones and `also`.
     /// The list is read only for human text, and only briefly: without it,
     /// as when the daemon is slow or refuses it, `also` alone decides.
@@ -2755,6 +2769,16 @@ fn status(
     let now = super::sessions::now_ms();
     let mut human = with_standing(status.lines(false, show, handles, true), member, now);
     let mut data = status.data();
+    if status.run.state == State::Accepted
+        && status.run.result.diagnostic.as_deref() == Some(cagents::agent_execution::WAITS_FOR_SLOT)
+        && let Some(occupancy) = session.slot_occupancy()
+    {
+        data["slots"] = json!(occupancy);
+        if let Some(note) = slot_wait_note(Some(occupancy)) {
+            human.push('\n');
+            human.push_str(&note);
+        }
+    }
     data["timed_out"] = json!(false);
     standing_json(&mut data, member, now);
     if status.run.state.is_terminal() {
@@ -3226,14 +3250,27 @@ fn limit_message(
     } else {
         text.push_str("\nRetry once a run finishes.");
     }
-    if refusal
+    let your_interrupted = refusal
         .holders
         .iter()
-        .any(|holder| holder.state == State::Interrupted)
-    {
+        .filter(|holder| holder.state == State::Interrupted)
+        .count();
+    if your_interrupted > 0 {
         text.push_str(&format!(
             " Use `{program} agent close --interrupted` to close your interrupted agents, or go on with one, in the slot it holds, with `{program} agent send AGENT PROMPT`."
         ));
+    }
+    if refusal.interrupted > your_interrupted {
+        let occupancy = cagents::agent_execution::concurrency::SlotOccupancy {
+            running: refusal.running,
+            limit: refusal.limit,
+            interrupted: refusal.interrupted,
+            your_interrupted,
+        };
+        if let Some(note) = slot_wait_note(Some(occupancy)) {
+            text.push('\n');
+            text.push_str(&note);
+        }
     }
     text
 }
@@ -3331,21 +3368,72 @@ fn waits_for_slot(start: &cagents::agent_execution::Start, run: &Run) -> bool {
         && run.result.diagnostic.as_deref() == Some(WAITS_FOR_SLOT)
 }
 
+/// Explains when interrupted runs hold agent slots (the caller's own, other
+/// sessions', or both). Returns `None` when none are interrupted or occupancy
+/// is unavailable.
+fn slot_wait_note(
+    occupancy: Option<cagents::agent_execution::concurrency::SlotOccupancy>,
+) -> Option<String> {
+    let occupancy = occupancy?;
+    if occupancy.interrupted == 0 {
+        return None;
+    }
+    let yours = occupancy.your_interrupted;
+    let others = occupancy.other_interrupted();
+    let (count, verb, run_noun) = if occupancy.interrupted == 1 {
+        ("1".to_owned(), "is", "an interrupted run")
+    } else {
+        (occupancy.interrupted.to_string(), "are", "interrupted runs")
+    };
+    Some(match (yours, others) {
+        (0, _) => {
+            let where_phrase = if occupancy.interrupted == 1 {
+                "in another session"
+            } else {
+                "in other sessions"
+            };
+            format!(
+                "{count} of {} agent slots {verb} held by {run_noun} {where_phrase}. Interrupted runs keep their slots until their owner acknowledges them or closes those agents.",
+                occupancy.limit
+            )
+        }
+        (_, 0) => format!(
+            "{count} of {} agent slots {verb} held by {run_noun} of yours. Interrupted runs keep their slots until acknowledged or their agents are closed.",
+            occupancy.limit
+        ),
+        (yours, others) => format!(
+            "{count} of {} agent slots {verb} held by {run_noun} ({yours} yours, {others} in other sessions). Interrupted runs keep their slots until acknowledged or their agents are closed.",
+            occupancy.limit
+        ),
+    })
+}
+
 /// What shows and frees the slots a run waits for. An interrupted run whose
 /// process may still be running keeps its slot until its owner says so, so
 /// waiting frees none of those.
-fn slot_steps(program: &str, summaries: &[Summary]) -> Vec<(String, &'static str)> {
+fn slot_steps(
+    program: &str,
+    summaries: &[Summary],
+    occupancy: Option<cagents::agent_execution::concurrency::SlotOccupancy>,
+) -> Vec<(String, &'static str)> {
     let mut steps = vec![(
         format!("{program} agent list"),
         "shows your agents and their runs",
     )];
-    if summaries
-        .iter()
-        .any(|summary| summary.state == State::Interrupted)
-    {
+    let has_own_interrupted = occupancy.is_some_and(|slots| slots.your_interrupted > 0)
+        || summaries
+            .iter()
+            .any(|summary| summary.state == State::Interrupted);
+    if has_own_interrupted {
         steps.push((
             format!("{program} agent close --interrupted"),
             "closes your interrupted agents, which can keep slots until then",
+        ));
+    }
+    if occupancy.is_some_and(|slots| slots.other_interrupted() > 0) {
+        steps.push((
+            format!("{program} ls"),
+            "shows open sessions across cagents",
         ));
     }
     steps
@@ -3483,19 +3571,25 @@ fn acceptance(
             "waits for this prompt, whatever waits behind it",
         ));
     }
-    let waits = super::human_output()
-        && start
-            .as_ref()
-            .is_some_and(|start| waits_for_slot(start, &accepted.run));
+    let waits_slot = start
+        .as_ref()
+        .is_some_and(|start| waits_for_slot(start, &accepted.run));
+    let occupancy = waits_slot.then(|| session.slot_occupancy()).flatten();
+    let waits = super::human_output() && waits_slot;
     if waits {
+        if interrupts {
+            human.push_str(". Nothing was stopped");
+        }
+        if let Some(note) = slot_wait_note(occupancy) {
+            human.push('\n');
+            human.push_str(&note);
+        }
         // Without the list the first step still shows it.
         steps.extend(slot_steps(
             &program,
             session.summaries().unwrap_or_default(),
+            occupancy,
         ));
-        if interrupts {
-            human.push_str(". Nothing was stopped");
-        }
     }
     if !steps.is_empty() {
         human.push('\n');
@@ -3516,6 +3610,9 @@ fn acceptance(
         "retried": retried,
         "idempotency_key": key,
     });
+    if let Some(slots) = occupancy {
+        data["slots"] = json!(slots);
+    }
     if wait.wait {
         let waited = session
             .wait(&[WaitTarget::Run(accepted.run.id)], false, wait.timeout)

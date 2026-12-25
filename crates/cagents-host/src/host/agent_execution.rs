@@ -93,6 +93,18 @@ pub(super) fn origin(host: &SharedHost, authority: &Authority) -> Result<Origin,
     caller(host, authority).map(|(origin, _)| origin)
 }
 
+/// How many agent slots are currently held across the daemon, and how many of
+/// those are unacknowledged interrupted runs (total and the caller's own).
+pub(in crate::host) fn slot_occupancy(
+    host: &SharedHost,
+    authority: &Authority,
+) -> Result<crate::agent_execution::concurrency::SlotOccupancy, String> {
+    let origin = origin(host, authority)?;
+    let registry = registry(host)?;
+    let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+    store.slot_occupancy(&origin)
+}
+
 /// The caller's origin, keyed by its lineage, and the exact live session its
 /// authority was issued to, if any.
 pub(super) fn caller(

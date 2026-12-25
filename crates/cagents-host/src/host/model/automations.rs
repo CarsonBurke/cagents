@@ -4371,10 +4371,22 @@ fn still_current(automation: &Automation, firing: &Firing) -> bool {
 }
 
 fn slot_wait_diagnostic(refusal: &crate::agent_execution::concurrency::LimitReached) -> String {
-    format!(
-        "Waiting for an agent slot: {} of the {} agent runs allowed at once are active or unconfirmed. This run starts once one finishes or its agent is closed; an interrupted run whose process may still be running keeps its slot until its agent is closed.",
+    let mut text = format!(
+        "Waiting for an agent slot: {} of the {} agent runs allowed at once are active or unconfirmed.",
         refusal.running, refusal.limit
-    )
+    );
+    if refusal.interrupted == 1 {
+        text.push_str(" 1 slot is held by an interrupted run.");
+    } else if refusal.interrupted > 1 {
+        text.push_str(&format!(
+            " {} slots are held by interrupted runs.",
+            refusal.interrupted
+        ));
+    }
+    text.push_str(
+        " This run starts once one finishes or its agent is closed; an interrupted run whose process may still be running keeps its slot until its agent is closed.",
+    );
+    text
 }
 
 fn accept_firing(

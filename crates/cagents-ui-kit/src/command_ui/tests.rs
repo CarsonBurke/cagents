@@ -518,6 +518,8 @@ fn run(subject: Option<crate::commands::Subject>, input: Option<&str>) -> RunSum
         routing: None,
         accepted_ms: 1,
         state: crate::agent_execution::State::Succeeded,
+        waits: None,
+        slots: None,
     }
 }
 
@@ -678,7 +680,53 @@ fn shown_states(state: &State) -> Vec<&'static str> {
     let History::Read(runs) = &state.history else {
         panic!("the runs are listed");
     };
-    runs.iter().map(|run| run_state(run.state)).collect()
+    runs.iter().map(run_state).collect()
+}
+
+#[test]
+fn history_shows_when_an_accepted_run_waits_for_a_slot_or_busy_agent() {
+    use crate::{agent_execution::concurrency::SlotOccupancy, commands::RunWait};
+
+    let starting = under_way(run(None, None));
+    let waiting_slot = RunSummary {
+        waits: Some(RunWait::Slot),
+        slots: Some(SlotOccupancy {
+            running: 4,
+            limit: 4,
+            interrupted: 3,
+            your_interrupted: 0,
+        }),
+        ..under_way(run(None, None))
+    };
+    let waiting_agent = RunSummary {
+        waits: Some(RunWait::Agent),
+        ..under_way(run(None, None))
+    };
+    let waiting_other = RunSummary {
+        waits: Some(RunWait::Other),
+        ..under_way(run(None, None))
+    };
+    let mut state = State::default();
+    let effect = state.update(Action::Select(Uuid::from_u128(7)));
+    let history = reply(
+        &mut state,
+        effect,
+        Response::Command(Box::new(command("Review", 3))),
+    );
+    reply(
+        &mut state,
+        history,
+        Response::History(vec![waiting_slot, waiting_agent, waiting_other, starting]),
+    );
+    assert_eq!(
+        shown_states(&state),
+        [
+            "Waiting for an agent slot",
+            "Waiting for agent",
+            "Waiting",
+            "Starting",
+        ]
+    );
 }
 
 /// An open page's runs go on without it being opened again, and are read only
