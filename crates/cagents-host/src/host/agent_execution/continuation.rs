@@ -3284,20 +3284,25 @@ pub(super) fn settings_on_the_way(host: &SharedHost, chat: TerminalId, command: 
     }
 }
 
-/// Whether a usage limit stopped the conversation of `lineage` and it is about
-/// to go on by itself. What starts another turn there first would keep it from
-/// that. One that hasn't gone on a while after its usage was back holds
-/// nothing up.
+/// Whether a limit stopped the conversation of `lineage` and it is about to go
+/// on by itself. What starts another turn there first would keep it from that.
+/// It holds that up for as long as it holds up messages: usage can be back for
+/// hours before there is a network to go on with. One that waits for something
+/// else and hasn't gone on a while after that was back holds nothing up.
 pub(in crate::host) fn goes_on_soon(host: &SharedHost, lineage: Lineage, now: u64) -> bool {
-    with_registry(host, |registry| registry.limit_wait(lineage))
-        .unwrap_or_else(|error| {
-            tracing::warn!(%lineage, %error, "cannot read whether a conversation goes on by itself");
-            None
-        })
-        .is_some_and(|wait| {
+    with_registry(host, |registry| {
+        if waits_for_usage_until(registry, lineage, now).is_some() {
+            return Ok(true);
+        }
+        Ok(registry.limit_wait(lineage)?.is_some_and(|wait| {
             wait.phase == WaitPhase::Waiting
                 && now <= after(wait.until_ms().unwrap_or(wait.stopped_ms), RECENT)
-        })
+        }))
+    })
+    .unwrap_or_else(|error| {
+        tracing::warn!(%lineage, %error, "cannot read whether a conversation goes on by itself");
+        false
+    })
 }
 
 /// The permission mode `chat` had before its process closed for another
