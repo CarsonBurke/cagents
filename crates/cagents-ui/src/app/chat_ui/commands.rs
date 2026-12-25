@@ -601,15 +601,33 @@ impl Outgoing {
     /// provider can take a message, and even begin its turn, before it keeps
     /// it: Codex does. One held for later comes back with the others held.
     fn went_down_in(&self, snapshot: &Snapshot, items: bool) -> bool {
-        let steered = self.mode == PromptMode::Steer;
-        (steered || self.in_transcript())
-            && !self.reached(snapshot, items)
-            && (snapshot.exited
-                || (steered
+        if self.reached(snapshot, items) {
+            return false;
+        }
+        match self.mode {
+            PromptMode::Steer => {
+                snapshot.exited
+                    || (snapshot.generation > self.generation
+                        && !snapshot.busy
+                        && snapshot.error.is_some()
+                        && snapshot.error != self.error)
+            }
+            PromptMode::Send => {
+                snapshot.exited
                     && snapshot.generation > self.generation
-                    && !snapshot.busy
-                    && snapshot.error.is_some()
-                    && snapshot.error != self.error))
+                    && !self.turn_over_in(snapshot)
+            }
+            PromptMode::Queue => false,
+        }
+    }
+
+    /// Whether `snapshot`, of a provider that is gone, shows that the turn
+    /// this message started was over by then. A long turn leaves the message
+    /// before the window, so the items alone can't tell. A provider is parked
+    /// only with nothing in hand, and a turn cut off has no finish.
+    fn turn_over_in(&self, snapshot: &Snapshot) -> bool {
+        snapshot.provider_parked
+            || (snapshot.turn_generation > self.turns && snapshot.finished_at.is_some())
     }
 
     /// The command that sends this message.
@@ -3520,6 +3538,26 @@ mod tests {
                 shown.turn_generation = before.turn_generation + 1;
                 shown.items.push(user_text("u-1", "Now the docs"));
                 let _ = commands.settle(&shown, true);
+                assert!(commands.unconfirmed().is_empty());
+            }
+        }
+
+        // The turn it started was over before the provider went, and too long
+        // for the window to reach back to it.
+        let mut finished = before.clone();
+        finished.generation += 1;
+        finished.turn_generation += 1;
+        finished.exited = true;
+        finished.has_earlier = true;
+        finished.items.clear();
+        let mut parked = finished.clone();
+        parked.provider_parked = true;
+        finished.finished_at = Some(1);
+        for over in [parked, finished] {
+            for items in [true, false] {
+                let mut commands = taken("Now the docs", PromptMode::Send, &before);
+                assert!(commands.settle(&over, items).failed.is_empty());
+                assert_eq!(commands.accepted().count(), 0);
                 assert!(commands.unconfirmed().is_empty());
             }
         }
