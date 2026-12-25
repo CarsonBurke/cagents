@@ -445,7 +445,10 @@ fn unread_pull_requests_are_named_but_hold_no_branch() {
         reason: "gh is not signed in".into(),
     };
     let (plan, judgement) = judged();
-    assert_eq!(judgement.reasons(), ["Its pull requests couldn't be read."]);
+    assert_eq!(
+        judgement.reasons(),
+        ["Its pull requests haven't been read."]
+    );
     let token = plan.inspection.token.unwrap();
     let removed = fixture
         .remove("landed", &token, Keep::Nothing, true)

@@ -168,10 +168,10 @@ fn a_branch_somebody_may_miss_is_not_ticked() {
         ),
         (
             Some(Judgement {
-                unread: Some("its pull requests couldn't be read".into()),
+                unread: Some("its pull requests haven't been read".into()),
                 ..Judgement::default()
             }),
-            vec!["Its pull requests couldn't be read."],
+            vec!["Its pull requests haven't been read."],
             None,
         ),
         // A service that didn't look may not tick it either.
@@ -201,7 +201,8 @@ fn a_branch_somebody_may_miss_is_not_ticked() {
     }
 }
 
-/// What Git said of an error doesn't fill the dialog.
+/// What Git said of an error doesn't fill the dialog; cagents' own words before
+/// it stay whole.
 #[test]
 fn a_doubt_takes_one_short_line() {
     let review = judged(
@@ -215,8 +216,32 @@ fn a_doubt_takes_one_short_line() {
         |_, _| {},
     );
     let doubts = branch_doubts(&review);
-    assert!(doubts[0].starts_with("The stash can't be read: fatal: a hint: b"));
-    assert!(doubts[0].ends_with("b…") && doubts[0].chars().count() <= 121);
+    let said = doubts[0].strip_prefix("The stash can't be read: ").unwrap();
+    assert!(said.starts_with("fatal: a hint: b") && said.ends_with("b…"));
+    assert!(said.chars().count() <= 121);
+}
+
+/// Names can be long, and what follows one says whether the work is safe.
+#[test]
+fn a_long_name_doesnt_cut_a_doubt_short() {
+    let branch = "b".repeat(100);
+    let project = format!("{}/{}", "o".repeat(39), "n".repeat(100));
+    for (elsewhere, doubt) in [
+        (
+            format!("it landed in origin/{branch}, not in the default branch"),
+            format!("It landed in origin/{branch}, not in the default branch."),
+        ),
+        (
+            format!("its pull request merged into {project}, which is a fork"),
+            format!("Its pull request merged into {project}, which is a fork."),
+        ),
+    ] {
+        let judgement = Judgement {
+            elsewhere: Some(elsewhere),
+            ..Judgement::default()
+        };
+        assert_eq!(branch_doubts(&judged(Some(judgement), |_, _| {})), [doubt]);
+    }
 }
 
 /// The project says which ignored folders tools fill again. Without its word,
@@ -719,6 +744,89 @@ fn the_deletion_sends_what_was_shown() {
         || panic!("a refusal needs no second look"),
     );
     assert_eq!(changed, Err(Failure::reconfirm("It changed.")));
+}
+
+/// A reason to keep the branch that came up after the review stops a deletion
+/// that would take the branch. One the person saw doesn't, and neither does any
+/// where the branch stays.
+#[test]
+fn a_stash_made_since_the_review_keeps_the_branch() {
+    const STASHED: &str = "it has changes stashed on its branch";
+    let review = |stash: Option<&str>| {
+        let judgement = Judgement {
+            stash: stash.map(Into::into),
+            base_of: Some(13),
+            ..Judgement::default()
+        };
+        judged(Some(judgement), |_, _| {})
+    };
+    // What became of it, and whether the daemon was asked to delete anything.
+    let delete = |confirmed: &Review, now: Answer| {
+        let mut asked = false;
+        let done = delete_looking_again(
+            &subject(),
+            confirmed,
+            true,
+            || now,
+            |_| {
+                asked = true;
+                Ok(Some(Reply::Deleted(Box::new(Deleted {
+                    worktree: None,
+                    snapshot: None,
+                    deleted_branch: Some("feature".into()),
+                    branch_error: None,
+                }))))
+            },
+            || panic!("an answer needs no second look"),
+        );
+        (done.map(|done| done.branch), asked)
+    };
+    let (clean, stashed) = (review(None), review(Some(STASHED)));
+    let reviewed = |review: &Review| Answer::Reviewed(Arc::new(review.clone()));
+    let kept = |failure| (Err(failure), false);
+    let deleted = (Ok(BranchOutcome::Deleted), true);
+    assert_eq!(
+        delete(&clean, reviewed(&stashed)),
+        kept(Failure::reconfirm("It has changes stashed on its branch."))
+    );
+    assert_eq!(delete(&clean, reviewed(&clean)), deleted);
+    assert_eq!(delete(&stashed, reviewed(&stashed)), deleted);
+    assert_eq!(delete(&stashed, reviewed(&clean)), deleted);
+
+    // Without a second look nobody knows, so nothing goes.
+    let gone = Review {
+        content: Content::Missing {
+            branch: Some("feature".into()),
+            token: "token".into(),
+        },
+        judgement: None,
+        ..clean.clone()
+    };
+    assert_eq!(
+        delete(&clean, reviewed(&gone)),
+        kept(Failure::reconfirm(WORKTREE_CHANGED))
+    );
+    assert_eq!(
+        delete(&clean, Answer::DeviceRemovable(None)),
+        kept(Failure::reconfirm(OUTDATED_SERVICE))
+    );
+    assert_eq!(
+        delete(&clean, Answer::Refused("Couldn't check.".into())),
+        kept(Failure::retry("Couldn't check."))
+    );
+
+    let kept_branch = delete_looking_again(
+        &subject(),
+        &clean,
+        false,
+        || panic!("the branch stays, so nothing about it matters"),
+        |request| {
+            assert!(matches!(&request, Request::Delete(confirmed) if !confirmed.delete_branch));
+            Err(WorktreeDeletionError::Refused("busy".into()))
+        },
+        || panic!("a refusal needs no second look"),
+    );
+    assert_eq!(kept_branch, Err(Failure::retry("busy")));
 }
 
 /// A lost answer is a deletion only when Git no longer lists the worktree,

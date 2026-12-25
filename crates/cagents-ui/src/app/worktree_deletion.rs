@@ -424,10 +424,11 @@ pub(super) fn delete(subject: &Subject, consent: &Consent) -> Result<Done, Failu
         Consent::Review {
             review,
             delete_branch,
-        } => delete_reviewed(
+        } => delete_looking_again(
             subject,
             review,
             *delete_branch,
+            || self::review(subject),
             crate::device_service::request_worktree_deletion,
             || project_ui::worktree_is_listed(subject),
         ),
@@ -467,6 +468,46 @@ fn delete_on_older_device(
                 Failure::retry(reason)
             }
         })
+}
+
+/// [`delete_reviewed`], once a second `look` found nothing new that speaks for
+/// a branch that goes too. The token binds what the worktree holds, not a stash
+/// or a pull request that came up while the dialog was open or the deletion
+/// waited.
+fn delete_looking_again(
+    subject: &Subject,
+    review: &Review,
+    delete_branch: bool,
+    look: impl FnOnce() -> Answer,
+    ask: impl FnOnce(Request) -> Result<Option<Reply>, WorktreeDeletionError>,
+    is_listed: impl FnOnce() -> Result<bool, String>,
+) -> Result<Done, Failure> {
+    if delete_branch {
+        nothing_new(review, &look())?;
+    }
+    delete_reviewed(subject, review, delete_branch, ask, is_listed)
+}
+
+/// Stops the deletion unless `now` has no [`branch_doubts`] beyond those of the
+/// `confirmed` review.
+fn nothing_new(confirmed: &Review, now: &Answer) -> Result<(), Failure> {
+    let now = match now {
+        Answer::Reviewed(now) => now,
+        Answer::DeviceRemovable(_) => return Err(Failure::reconfirm(OUTDATED_SERVICE)),
+        Answer::Refused(reason) => return Err(Failure::retry(reason.as_str())),
+    };
+    // A folder that is gone has no judgement to compare.
+    if now.inspection().is_none() {
+        return Err(Failure::reconfirm(WORKTREE_CHANGED));
+    }
+    let known = branch_doubts(confirmed);
+    let mut new = branch_doubts(now);
+    new.retain(|doubt| !known.contains(doubt));
+    if new.is_empty() {
+        Ok(())
+    } else {
+        Err(Failure::reconfirm(new.join(" ")))
+    }
 }
 
 fn delete_reviewed(

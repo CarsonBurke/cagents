@@ -29,7 +29,7 @@ use crate::{
 
 /// What [`Handle::forge_snapshot`] knows of a project.
 type PullRequests = Result<Option<std::sync::Arc<forge::Snapshot>>, &'static str>;
-const UNREAD: &str = "its pull requests couldn't be read";
+const UNREAD: &str = "its pull requests haven't been read";
 
 const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const CHANGED: &str = "The worktree changed since its removal plan; review the new plan and retry";
@@ -99,7 +99,7 @@ impl Handle {
     }
 
     /// The pull requests last read of `project`: `None` when it isn't on
-    /// GitHub, and an error while it is and none could be read.
+    /// GitHub, and an error while it is and none have been read.
     fn forge_snapshot(&self, project: &Path) -> PullRequests {
         let shared = self.shared();
         let tracked = shared.projects.get(project).ok_or(UNREAD)?;

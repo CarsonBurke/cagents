@@ -188,9 +188,11 @@ To be asked instead, turn off **Trust your projects in chats** under **Settings 
   has merged into the default branch. It stays unticked, with the reasons beneath
   it, while changes are stashed on the branch, when the work landed in another
   branch, while an open pull request merges into it, and when pull requests
-  couldn't be read; you can still tick it. A background service older than the
+  haven't been read; you can still tick it. A background service older than the
   window can't tell, so then it stays unticked too. If a deletion fails and the
-  dialog asks again, your tick is kept unless there is a new reason. You can press
+  dialog asks again, your tick is kept unless there is a new reason. A new
+  reason that turns up after you confirm stops the deletion of a ticked branch,
+  and of its worktree, until you confirm again. You can press
   **Delete worktree** while the check runs: the worktree is then deleted only if
   there is nothing to tell you, and otherwise the dialog shows what it found and
   waits for another press. The primary
@@ -1413,7 +1415,7 @@ judges what removal would lose:
 
 The plan also says when changes were stashed on the branch, when the work landed
 in a branch other than the default one, and when an open pull request merges into
-the branch or pull requests couldn't be read. None of these stops the removal of a
+the branch or pull requests haven't been read. None of these stops the removal of a
 worktree you name; [`--landed`](#remove-every-landed-worktree) keeps the worktree
 for the first two.
 

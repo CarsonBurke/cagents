@@ -779,7 +779,7 @@ fn a_review_says_what_is_stashed_and_which_ignored_folders_matter() {
     isolated(|fixture| {
         const LIST: &str = "cagents.cleanupDisposableDirectories";
         // This daemon has no Work board, which reads pull requests.
-        const UNREAD: &str = "Its pull requests couldn't be read.";
+        const UNREAD: &str = "Its pull requests haven't been read.";
         std::fs::write(fixture.worktree.join("tracked"), "one\n").unwrap();
         git(&fixture.worktree, &["add", "."]);
         git(&fixture.worktree, &["commit", "-q", "-m", "tracked"]);

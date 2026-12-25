@@ -1024,7 +1024,7 @@ fn a_plan_says_what_speaks_for_the_branch() {
         stash: Some("it has changes stashed on its branch".into()),
         elsewhere: Some("it landed in origin/part-1, not in the default branch".into()),
         base_of: Some(13),
-        unread: Some("its pull requests couldn't be read".into()),
+        unread: Some("its pull requests haven't been read".into()),
         disposable: None,
     };
     assert_eq!(
@@ -1033,7 +1033,7 @@ fn a_plan_says_what_speaks_for_the_branch() {
             "It has changes stashed on its branch.",
             "It landed in origin/part-1, not in the default branch.",
             "Open pull request #13 merges into its branch.",
-            "Its pull requests couldn't be read.",
+            "Its pull requests haven't been read.",
         ]
     );
     assert_eq!(said(&plan, None), [UNJUDGED]);
@@ -1050,7 +1050,7 @@ fn a_plan_says_what_speaks_for_the_branch() {
 fn a_removal_repeats_what_spoke_for_the_branch() {
     let judgement = Judgement {
         stash: Some("it has changes stashed on its branch".into()),
-        unread: Some("its pull requests couldn't be read".into()),
+        unread: Some("its pull requests haven't been read".into()),
         ..Judgement::default()
     };
     let said = |deleted: Option<&str>, judgement: Option<&Judgement>| {
@@ -1069,7 +1069,7 @@ fn a_removal_repeats_what_spoke_for_the_branch() {
     assert_eq!(said(None, Some(&judgement)), [STASHED]);
     assert_eq!(
         said(Some("fix/login"), Some(&judgement)),
-        [DELETED, STASHED, "Its pull requests couldn't be read."]
+        [DELETED, STASHED, "Its pull requests haven't been read."]
     );
     assert!(said(None, None).is_empty());
     assert_eq!(said(Some("fix/login"), None), [DELETED, UNJUDGED]);

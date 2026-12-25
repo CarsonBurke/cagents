@@ -122,10 +122,18 @@ impl Judgement {
     }
 }
 
-/// One line, so what Git said of an error is cut short; the field has it all.
+/// What Git said of an error follows a colon and is cut to one short line; the
+/// field has it all. The words before it are cagents' own and stay whole, since
+/// "…, not in the default branch" means the opposite without its end.
 fn sentence(reason: &str) -> String {
     const LIMIT: usize = 120;
-    let reason = crate::chat::unfinished::one_line(reason, LIMIT);
+    let reason = match reason.split_once(": ") {
+        Some((own, error)) => {
+            let error = crate::chat::unfinished::one_line(error, LIMIT);
+            format!("{own}: {error}")
+        }
+        None => reason.to_owned(),
+    };
     let mut characters = reason.trim_end_matches(['.', '…']).chars();
     let end = if reason.ends_with('…') { '…' } else { '.' };
     characters.next().map_or_else(String::new, |first| {
