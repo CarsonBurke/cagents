@@ -375,10 +375,12 @@ class PublisherSignatures(unittest.TestCase):
                         "--notes", str(notes)],
                        check=True, capture_output=True, timeout=HANG_GUARD)
 
-    def sign(self, dist: Path, signers: list[str]):
+    def sign(self, dist: Path, signers: list[str], namespace: str = "cagents-release"):
+        # ssh-keygen would ask before it replaces one.
+        (dist / "release-metadata.json.sig").unlink(missing_ok=True)
         signature = ""
         for signer in signers:
-            subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-n", "cagents-release", "-f", str(self.keys[signer]),
+            subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-n", namespace, "-f", str(self.keys[signer]),
                             str(dist / "release-metadata.json")], check=True, capture_output=True,
                            timeout=HANG_GUARD)
             made = dist / "release-metadata.json.sig"
@@ -1530,6 +1532,31 @@ class PublisherSignatures(unittest.TestCase):
                                         env=environment, text=True, capture_output=True, timeout=HANG_GUARD)
                 self.assertEqual(result.stdout.strip(), expected)
                 self.assertEqual(result.returncode, 1, result.stderr)
+
+    def test_what_vouches_for_update_statuses_vouches_for_no_release(self):
+        dist = self.bundle("0.2.5", ["new"])
+        bridge = self.bundle("0.2.4", ["old"])
+        self.assertEqual(self.verify("0.2.5", dist, "--bridge", str(bridge)).returncode, 0)
+        # The key of a statement that a release key signed, whatever it signs as.
+        statement = self.checkout / "packaging/update-status-keys/202001010000.json"
+        statement.parent.mkdir(parents=True)
+        key = " ".join(Path(f"{self.keys['stranger']}.pub").read_text().split()[:2])
+        text = json.dumps({"product": "cagents", "schema": 1, "turn": 202001010000, "key": key})
+        signature = subprocess.run(["ssh-keygen", "-q", "-Y", "sign", "-n", "cagents-status-key", "-f", str(self.keys["new"])],
+                                   input=text, text=True, check=True, capture_output=True, timeout=HANG_GUARD).stdout
+        statement.write_text(json.dumps({"signed": text, "signatures": signature}))
+        for signer, namespace in (("stranger", "cagents-release"), ("stranger", "cagents-status"),
+                                  # And a release key, when it signed something else.
+                                  ("new", "cagents-status"), ("new", "cagents-status-key")):
+            with self.subTest(signer=signer, namespace=namespace):
+                self.sign(dist, [signer], namespace)
+                self.assertRefused(self.verify("0.2.5", dist, "--bridge", str(bridge)),
+                                   "not a signature by a key the tagged source trusts")
+        self.sign(dist, ["new"])
+        for signer, namespace in (("stranger", "cagents-release"), ("old", "cagents-status-key")):
+            with self.subTest(bridge=signer, namespace=namespace):
+                self.sign(bridge, [signer], namespace)
+                self.assertRefused(self.verify("0.2.5", dist, "--bridge", str(bridge)), "not signed by a key v0.2.3 trusts")
 
     def test_a_signature_file_holds_only_signatures(self):
         dist = self.bundle("0.2.5", ["new"])
