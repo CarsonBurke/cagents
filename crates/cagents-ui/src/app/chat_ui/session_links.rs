@@ -7,9 +7,65 @@ pub enum Destination {
     Window(String, TerminalId),
 }
 
+/// How long the background service has to say which sessions it runs.
+const RUNNING_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The sessions the background service of the computer this window works on
+/// is running, whichever window shows them, if any.
+fn running_sessions() -> Result<Vec<TerminalId>, String> {
+    let socket = crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())?;
+    crate::control::ControlClient::connect_before(&socket, Instant::now() + RUNNING_TIMEOUT)
+        .and_then(|mut client| client.resident_terminals())
+        .map(|resident| resident.terminals)
+        .map_err(|error| error.to_string())
+}
+
+/// Why no window on this computer leads to the session whose ID starts with
+/// `prefix`: it is open or running elsewhere on `device`, or on this computer
+/// when there is none, or it is over. `open` is what this window knows to be
+/// open there, and `running` asks.
+fn session_not_here(
+    prefix: &str,
+    device: Option<&str>,
+    open: &[TerminalId],
+    running: impl FnOnce() -> Result<Vec<TerminalId>, String>,
+) -> String {
+    let named = |sessions: &[TerminalId]| {
+        sessions
+            .iter()
+            .any(|session| session.to_string().starts_with(prefix))
+    };
+    let there = if named(open) {
+        true
+    } else {
+        match running() {
+            Ok(running) => named(&running),
+            Err(error) => {
+                tracing::warn!(%error, "could not ask whether a linked session is running");
+                return match device {
+                    Some(device) => format!(
+                        "Couldn't ask {device} whether that session is still open. Open the link again once {device} is connected."
+                    ),
+                    None => "Couldn't check whether that session is still open. Open the link again in a moment.".into(),
+                };
+            }
+        }
+    };
+    match (there, device) {
+        (true, Some(device)) => {
+            format!("That session is open on {device}, but in no window on this computer.")
+        }
+        (true, None) => "That session is still going, but no window shows it.".into(),
+        (false, _) => "That session is no longer open.".into(),
+    }
+}
+
+/// The one session among `candidates` that `prefix` names, or why there is
+/// none, which `missing` says when nothing matches.
 fn unique_destination(
     prefix: &str,
     candidates: Vec<(TerminalId, Destination)>,
+    missing: impl FnOnce() -> String,
 ) -> Result<Destination, String> {
     // Saved windows can contain multiple views of the same canonical session.
     // Current-window candidates come first; ambiguity concerns distinct IDs.
@@ -22,7 +78,7 @@ fn unique_destination(
         (Some((_, destination)), None) => Ok(destination),
         // The prefix is the CLI's address for the session, not a name the
         // person was shown, so neither notice repeats it.
-        (None, _) => Err("That session is no longer open.".into()),
+        (None, _) => Err(missing()),
         _ => Err("More than one open session matches this link.".into()),
     }
 }
@@ -130,6 +186,19 @@ impl Cagents {
             .as_ref()
             .map(|session| session.database_path().to_owned());
         let current_slot = instance::window_slot().to_owned();
+        let device = crate::device::selected().map(|device| device.name.clone());
+        let open = self
+            .workspace_model
+            .agents
+            .iter()
+            .filter(|agent| !agent.closed)
+            .flat_map(|agent| {
+                let session = agent.session.as_ref().map(|session| session.id());
+                session
+                    .into_iter()
+                    .chain(agent.console.as_ref().map(|console| console.id))
+            })
+            .collect::<Vec<_>>();
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
                 let mut candidates = local;
@@ -173,7 +242,9 @@ impl Cagents {
                         candidates.push((id, Destination::Window(slot.clone(), id)));
                     }
                 }
-                unique_destination(&prefix, candidates)
+                unique_destination(&prefix, candidates, || {
+                    session_not_here(&prefix, device.as_deref(), &open, running_sessions)
+                })
             })
             .await
             .unwrap_or_else(|error| Err(error.to_string()));
@@ -326,6 +397,7 @@ mod tests {
                 (session, Destination::Local(session)),
                 (session, Destination::Window("peer".into(), session)),
             ],
+            || panic!("found"),
         )
         .unwrap();
         assert!(matches!(destination, Destination::Local(id) if id == session));
@@ -370,13 +442,56 @@ mod tests {
             (second, Destination::Window("other".into(), second)),
         ];
         // The prefix is an address the person was never shown.
-        let ambiguous = unique_destination("12345678", candidates.clone()).unwrap_err();
+        let ambiguous =
+            unique_destination("12345678", candidates.clone(), || panic!("found twice"))
+                .unwrap_err();
         assert!(ambiguous.contains("More than one"), "{ambiguous}");
         assert!(!ambiguous.contains("12345678"), "{ambiguous}");
         assert!(
-            matches!(unique_destination(&second.to_string(), candidates), Ok(Destination::Window(slot, id)) if slot == "other" && id == second)
+            matches!(unique_destination(&second.to_string(), candidates, || panic!("found")), Ok(Destination::Window(slot, id)) if slot == "other" && id == second)
         );
-        let missing = unique_destination("missing", Vec::new()).unwrap_err();
-        assert_eq!(missing, "That session is no longer open.");
+        let missing = unique_destination("missing", Vec::new(), || "why".into()).unwrap_err();
+        assert_eq!(missing, "why");
+    }
+
+    /// A session no window here shows may be open in the device's own window,
+    /// or nobody may have been able to ask. Only an answer without it says it
+    /// is over.
+    #[test]
+    fn a_session_is_over_only_when_its_computer_says_so() {
+        let session = TerminalId::new();
+        let prefix = &session.to_string()[..8];
+        assert_eq!(
+            session_not_here(prefix, Some("devbox"), &[session], || {
+                panic!("known already")
+            }),
+            "That session is open on devbox, but in no window on this computer."
+        );
+        let on_device = |running: Result<Vec<TerminalId>, String>| {
+            session_not_here(prefix, Some("devbox"), &[], || running)
+        };
+        assert_eq!(
+            on_device(Ok(vec![TerminalId::new(), session])),
+            "That session is open on devbox, but in no window on this computer."
+        );
+        assert_eq!(
+            on_device(Ok(vec![TerminalId::new()])),
+            "That session is no longer open."
+        );
+        assert_eq!(
+            on_device(Err("connection refused".into())),
+            "Couldn't ask devbox whether that session is still open. Open the link again once devbox is connected."
+        );
+        let here = |running: Result<Vec<TerminalId>, String>| {
+            session_not_here(prefix, None, &[], || running)
+        };
+        assert_eq!(
+            here(Ok(vec![session])),
+            "That session is still going, but no window shows it."
+        );
+        assert_eq!(
+            here(Err("connection refused".into())),
+            "Couldn't check whether that session is still open. Open the link again in a moment."
+        );
     }
 }
