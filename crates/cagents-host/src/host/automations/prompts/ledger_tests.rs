@@ -1034,3 +1034,63 @@ fn a_prompt_whose_session_stays_unreadable_is_given_up() {
     assert!(!ledger.retry_unread(&key, &prompt, 0));
     assert!(ledger.settle(&key, &prompt, 0));
 }
+
+#[test]
+fn restored_decisions_fence_reemitted_prompts_without_blocking_new_ones() {
+    let session = TerminalId::new();
+    let decided = request(&made("a"), "Push");
+    let fresh = request(&made("b"), "Push");
+    let mut ledger = Ledger::default();
+    ledger.restore_decided(
+        [(
+            (session, decided.id.clone()),
+            shared::title(&decided),
+            shared::summary(&decided),
+            100,
+        )],
+        1_000,
+    );
+    // The re-emitted prompt stays fenced, while a new prompt in the same
+    // session with a different ID is never swallowed by `take_renamed`.
+    let observed = ledger.observe(
+        to_a([(session, decided.clone()), (session, fresh.clone())]),
+        none(),
+        1_000,
+    );
+    assert_eq!(observed, [((session, decided.id.clone()), decided)]);
+    assert_eq!(due_for(&ledger, A), [((session, fresh.id.clone()), fresh)]);
+
+    // A raw provider ID blocks the same prompt, but allows a different prompt
+    // that later reuses the raw ID.
+    let same_raw = request("1", "Push");
+    let reused_raw = request("1", "Delete the branch");
+    let mut raw_ledger = Ledger::default();
+    raw_ledger.restore_decided(
+        [(
+            (session, "1".into()),
+            shared::title(&same_raw),
+            shared::summary(&same_raw),
+            100,
+        )],
+        1_000,
+    );
+    raw_ledger.observe(to_a([(session, same_raw)]), none(), 1_000);
+    assert!(due_for(&raw_ledger, A).is_empty());
+
+    let mut reused_ledger = Ledger::default();
+    let previous = request("1", "Push");
+    reused_ledger.restore_decided(
+        [(
+            (session, "1".into()),
+            shared::title(&previous),
+            shared::summary(&previous),
+            100,
+        )],
+        1_000,
+    );
+    reused_ledger.observe(to_a([(session, reused_raw.clone())]), none(), 1_000);
+    assert_eq!(
+        due_for(&reused_ledger, A),
+        [((session, "1".into()), reused_raw)]
+    );
+}

@@ -1180,3 +1180,124 @@ fn an_agents_task_is_known_as_claude_shows_the_record_of_a_command() {
         }
     }
 }
+
+#[test]
+fn record_decision_and_forget_settled_is_atomic() {
+    let (mut registry, _directory, _) = fixture();
+    let session = TerminalId::new();
+    let automation = Uuid::new_v4();
+    let decided = decision(session, Some(automation), 1_000);
+    let request_id = decided.request_id.clone();
+    registry
+        .settle_prompt(session, &request(&request_id), 1_000, 10_000)
+        .unwrap();
+
+    let forget = Some((session, request_id.as_str()));
+
+    // A failure while inserting the decision must not drop the settled fence.
+    registry.set_record_decision_failure_for_test(true).unwrap();
+    let result = registry.record_prompt_decision_and_forget_settled(&decided, forget);
+    assert!(result.is_err());
+    registry
+        .set_record_decision_failure_for_test(false)
+        .unwrap();
+    assert_eq!(settled_rows(&registry).len(), 1);
+    let decisions = registry.prompt_decisions(None, Some(session), 10).unwrap();
+    assert!(decisions.is_empty());
+
+    // A failure while deleting the settled row must roll back the decision insert too.
+    registry
+        .db
+        .execute_batch(
+            "CREATE TEMP TRIGGER refuse_forget_settled
+             BEFORE DELETE ON main.automation_prompt_settled
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected forget_settled failure');
+             END;",
+        )
+        .unwrap();
+    let result = registry.record_prompt_decision_and_forget_settled(&decided, forget);
+    assert!(result.is_err());
+    registry
+        .db
+        .execute_batch("DROP TRIGGER temp.refuse_forget_settled")
+        .unwrap();
+    assert_eq!(settled_rows(&registry).len(), 1);
+    let decisions = registry.prompt_decisions(None, Some(session), 10).unwrap();
+    assert!(decisions.is_empty());
+
+    // Once healthy, both commit in one transaction.
+    registry
+        .record_prompt_decision_and_forget_settled(&decided, forget)
+        .unwrap();
+    assert!(settled_rows(&registry).is_empty());
+    let decisions = registry.prompt_decisions(None, Some(session), 10).unwrap();
+    assert_eq!(decisions, vec![decided]);
+
+    // Leaving `forget_settled` as `None` (e.g. deferred) keeps the settled row.
+    let mut deferred = decision(session, Some(automation), 1_500);
+    deferred.outcome = Outcome::Deferred;
+    let deferred_id = deferred.request_id.clone();
+    registry
+        .settle_prompt(session, &request(&deferred_id), 1_500, 10_000)
+        .unwrap();
+    registry
+        .record_prompt_decision_and_forget_settled(&deferred, None)
+        .unwrap();
+    let rows = settled_rows(&registry);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, deferred_id);
+}
+
+#[test]
+fn recent_prompt_decisions_and_settled_prompt_report_retention_and_corruption() {
+    let (registry, _directory, _) = fixture();
+    let session = TerminalId::new();
+    let automation = Uuid::new_v4();
+    let old = decision(session, Some(automation), 500);
+    let recent = decision(session, Some(automation), 1_500);
+    registry.record_prompt_decision(&old).unwrap();
+    registry.record_prompt_decision(&recent).unwrap();
+
+    let (found, complete) = registry.recent_prompt_decisions(2_000, 1_000).unwrap();
+    assert!(complete);
+    assert_eq!(found, vec![recent.clone()]);
+
+    registry
+        .db
+        .execute(
+            "UPDATE automation_prompt_decisions SET record = '{}' WHERE id = ?1",
+            [old.id.to_string()],
+        )
+        .unwrap();
+    let (found, complete) = registry.recent_prompt_decisions(2_000, 2_000).unwrap();
+    assert!(!complete);
+    assert_eq!(found, vec![recent]);
+
+    registry
+        .settle_prompt(session, &request("r1"), 1_500, 10_000)
+        .unwrap();
+    let kept = registry
+        .settled_prompt(session, "r1", 2_000, 1_000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.request, SettledRequest::of(&request("r1")));
+    let expired = registry
+        .settled_prompt(session, "r1", 2_500, 1_000)
+        .unwrap();
+    assert!(expired.is_none());
+    let missing = registry
+        .settled_prompt(session, "missing", 2_000, 1_000)
+        .unwrap();
+    assert!(missing.is_none());
+
+    registry
+        .db
+        .execute(
+            "UPDATE automation_prompt_settled SET record = '{}' WHERE request_id = 'r1'",
+            [],
+        )
+        .unwrap();
+    let corrupt = registry.settled_prompt(session, "r1", 2_000, 1_000);
+    assert!(corrupt.is_err());
+}
