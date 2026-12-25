@@ -11,6 +11,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 /** What a page of [WorkPages] shows beside its item. */
@@ -41,7 +44,14 @@ internal fun WorkPages(places: List<WorkPlace>, place: WorkPlace, onShown: (Work
         LaunchedEffect(pager, place) {
             // Another one chosen in the list beside it: shown first, so the page left isn't told as swiped to.
             val asked = places.indexOf(place)
-            if (asked >= 0 && asked != pager.settledPage) pager.scrollToPage(asked)
+            if (asked >= 0 && asked != pager.settledPage) {
+                try {
+                    pager.scrollToPage(asked)
+                } catch (e: CancellationException) {
+                    // A finger on the pages decides where they go instead.
+                    currentCoroutineContext().ensureActive()
+                }
+            }
             snapshotFlow { pager.settledPage }.collect { settled -> places.getOrNull(settled)?.let(told) }
         }
         HorizontalPager(pager, Modifier.fillMaxSize(), key = { index -> places[index].let { "${it.computer}/${it.item}" } }) { index ->

@@ -13,6 +13,7 @@ mod history_mutations;
 mod index;
 #[cfg(feature = "ui")]
 mod pull_request;
+mod replaced_folders;
 mod stash;
 pub mod upstream;
 

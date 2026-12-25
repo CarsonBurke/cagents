@@ -285,10 +285,17 @@ impl Cagents {
     }
 
     /// [`Self::focused_pane`] as `event`, the latest key press, meets it, which
-    /// may have gone to the sidebar or an inspector.
+    /// may have gone to the sidebar or an inspector. A terminal that has just
+    /// ended keeps the chords typed for its shell.
     pub(super) fn pressed_pane(&self, event: &keyboard::Event) -> workspace_widget::FocusedPane {
-        self.focused_pane()
-            .with_keyboard(self.input_focus.input_trace.keyboard(event))
+        let pane = if self.shell_just_ended() {
+            workspace_widget::FocusedPane::Terminal {
+                keeps_shell_keys: self.settings.terminal_keeps_shell_keys,
+            }
+        } else {
+            self.focused_pane()
+        };
+        pane.with_keyboard(self.input_focus.input_trace.keyboard(event))
     }
 
     /// Whether the find field of `card`'s terminal has the keyboard.

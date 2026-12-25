@@ -389,32 +389,53 @@ impl Cagents {
         // returns only once the provider has let go of it, and one it has
         // begun on stays the turn it became.
         for (place, message) in provider {
-            let Some(runtime) = self.chat_runtime_mut(target) else {
-                break;
-            };
-            let id = message.id.clone();
-            let answered = runtime
-                .snapshot
-                .queue_removals
-                .iter()
-                .filter(|removal| removal.id == id)
-                .count();
-            let sent = runtime.next_command;
-            tasks.push(self.chat_send(target, Command::RemoveQueued { id: id.clone() }, false));
-            if let Some(runtime) = self.chat_runtime_mut(target)
-                && runtime.next_command != sent
-                && let Some(pending) = runtime.commands.newest_mut()
-            {
-                pending.recall = Some(id);
-                runtime.recalling.push(Recall {
-                    message,
-                    answered,
-                    returns: true,
-                    batch: Some(BatchMember { batch, place }),
-                });
-            }
+            let member = BatchMember { batch, place };
+            tasks.push(self.recall_queued(target, message, true, Some(member)));
         }
         Some(Task::batch(tasks))
+    }
+
+    /// Asks the provider to let go of its queued `message`, whose text comes
+    /// back to the composer once it has if `returns`. Asking again for one
+    /// whose answer was lost takes the place of having asked before.
+    fn recall_queued(
+        &mut self,
+        target: Target,
+        message: chat::QueuedMessage,
+        returns: bool,
+        batch: Option<BatchMember>,
+    ) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        let id = message.id.clone();
+        let answered = runtime
+            .snapshot
+            .queue_removals
+            .iter()
+            .filter(|removal| removal.id == id)
+            .count();
+        let sent = runtime.next_command;
+        let task = self.chat_send(target, Command::RemoveQueued { id: id.clone() }, false);
+        if let Some(runtime) = self.chat_runtime_mut(target)
+            && runtime.next_command != sent
+            && let Some(pending) = runtime.commands.newest_mut()
+        {
+            let asked = runtime.recalling.len();
+            runtime.recalling.retain(|recall| recall.message.id != id);
+            let again = runtime.recalling.len() != asked;
+            pending.recall = Some(id);
+            runtime.recalling.push(Recall {
+                message,
+                answered,
+                returns,
+                batch,
+                doubtful: false,
+                again,
+                asked: Instant::now(),
+            });
+        }
+        task
     }
 
     /// Has each conversation whose pane changed device since it was last
@@ -1159,7 +1180,11 @@ impl Cagents {
                     self.finish_reopening_chat(target, result)
                 });
             }
-            Action::Ready(target, ready) => return self.handle_chat_ready(target, ready),
+            Action::Ready(target, ready) => {
+                let task = self.handle_chat_ready(target, ready);
+                self.end_unstarted_idle_resume(target);
+                return task;
+            }
             Action::ChatCloseAccepted(target, handoff) => {
                 return self.background_close_accepted(target, handoff);
             }
@@ -1757,12 +1782,12 @@ impl Cagents {
                 let Some(entry) = entry.or_else(|| runtime.newest_take_back()) else {
                     // Up while the latest is already coming back: its row
                     // says it is leaving, and it lands in the composer.
-                    if runtime.recalling.iter().any(|recall| recall.returns) {
+                    if runtime.awaited_recalls().any(|recall| recall.returns) {
                         runtime.note_while(
                             composer_note::Cause::Recalling,
                             "That message is already on its way back to the composer.",
                         );
-                    } else if !runtime.recalling.is_empty() {
+                    } else if runtime.awaits_recall() {
                         runtime.note_while(
                             composer_note::Cause::Recalling,
                             "That message is being removed from the queue, so it can't be taken back.",
@@ -1833,27 +1858,7 @@ impl Cagents {
                         // The message returns to the composer only once the
                         // provider has let go of it: one it has already begun
                         // on stays the turn it became.
-                        let answered = runtime
-                            .snapshot
-                            .queue_removals
-                            .iter()
-                            .filter(|removal| removal.id == id)
-                            .count();
-                        let sent = runtime.next_command;
-                        let task =
-                            self.chat_send(target, Command::RemoveQueued { id: id.clone() }, false);
-                        if let Some(runtime) = self.chat_runtime_mut(target)
-                            && runtime.next_command != sent
-                            && let Some(pending) = runtime.commands.newest_mut()
-                        {
-                            pending.recall = Some(id);
-                            runtime.recalling.push(Recall {
-                                message,
-                                answered,
-                                returns: true,
-                                batch: None,
-                            });
-                        }
+                        let task = self.recall_queued(target, message, true, None);
                         return Task::batch([task, focus]);
                     }
                 }
@@ -1864,10 +1869,10 @@ impl Cagents {
                     // still coming back goes on as it was.
                     if let Some(runtime) = self.chat_runtime_mut(target) {
                         let refusal = runtime.take_back_all_refusal();
-                        if runtime.recalling.is_empty() {
-                            runtime.note_waiting_message(refusal);
-                        } else {
+                        if runtime.awaits_recall() {
                             runtime.note_while(composer_note::Cause::Recalling, refusal);
+                        } else {
+                            runtime.note_waiting_message(refusal);
                         }
                     }
                     return Task::none();
@@ -1938,28 +1943,7 @@ impl Cagents {
                     };
                     // Removing races the agent starting on the message as
                     // taking it back does, and is answered the same way.
-                    let answered = runtime
-                        .snapshot
-                        .queue_removals
-                        .iter()
-                        .filter(|removal| removal.id == id)
-                        .count();
-                    let sent = runtime.next_command;
-                    let task =
-                        self.chat_send(target, Command::RemoveQueued { id: id.clone() }, false);
-                    if let Some(runtime) = self.chat_runtime_mut(target)
-                        && runtime.next_command != sent
-                        && let Some(pending) = runtime.commands.newest_mut()
-                    {
-                        pending.recall = Some(id);
-                        runtime.recalling.push(Recall {
-                            message,
-                            answered,
-                            returns: false,
-                            batch: None,
-                        });
-                    }
-                    return task;
+                    return self.recall_queued(target, message, false, None);
                 }
             },
             Action::HistoryOlder(target) => {
@@ -3144,7 +3128,10 @@ impl Cagents {
                         let items = runtime.presents();
                         runtime.settle_commands(&snapshot, items);
                         runtime.prepare_local_prompt();
-                        if runtime.commands.turn_coming(&snapshot) {
+                        if runtime.commands.turn_coming(&snapshot)
+                            || (matches!(pending.choice, Some(commands::Choice::PermissionMode(_)))
+                                && runtime.commands.permission_mode_coming())
+                        {
                             due = commands_due(target);
                         }
                         save_accepted = runtime.commands.take_accepted_changed();
@@ -3212,21 +3199,8 @@ impl Cagents {
                     // answers the reader, said where they asked, and is not
                     // the conversation's failure.
                     (Err(error), None) if pending.recall.is_some() => {
-                        let id = pending.recall.as_deref();
-                        if let Some(index) = runtime
-                            .recalling
-                            .iter()
-                            .position(|recall| Some(recall.message.id.as_str()) == id)
-                        {
-                            let recall = runtime.recalling.remove(index);
-                            let listed = runtime
-                                .snapshot
-                                .queued_messages
-                                .iter()
-                                .any(|queued| queued.id == recall.message.id);
-                            let label = runtime.session.launch.provider.label();
-                            let note = recall.refused(label, listed, Some(&error));
-                            runtime.note_waiting_message(note);
+                        if let Some(id) = &pending.recall {
+                            runtime.recall_failed(id, &error);
                         }
                         None
                     }
@@ -3398,8 +3372,8 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
-                // Taken out only where it can go. Should it wait and be
-                // withdrawn or abandoned, it comes back as not confirmed.
+                // Should it wait and be withdrawn or abandoned, it comes back
+                // as not confirmed.
                 let Some(unconfirmed) = runtime
                     .commands
                     .find_unconfirmed(key)
@@ -3416,13 +3390,11 @@ impl Cagents {
                         super::super::device_refusals::attachments_elsewhere_reason(device),
                     );
                 }
-                let Some((outgoing, command)) = runtime.commands.take_unconfirmed(key) else {
-                    return Task::none();
-                };
+                let command = unconfirmed.command.clone();
                 return self.chat_send_step(
                     target,
                     command,
-                    Carrying::Again(outgoing),
+                    Carrying::Again(key),
                     None,
                     LatestReader::Follow,
                 );
@@ -3832,7 +3804,7 @@ impl Cagents {
             }
             Action::OpenArtifact(target, shown) => {
                 if self.chat_runtime_mut(target).is_some() {
-                    return self.open_artifact(&shown);
+                    return self.open_artifact(&shown, target.card);
                 }
             }
             Action::OpenDocument(target, raw) => {
@@ -3952,10 +3924,13 @@ impl Cagents {
                         _ => None,
                     });
                 if let Some(reference) = stored {
-                    return self.open_image_externally(images::External::Stored {
-                        reference,
-                        remote: crate::device::is_remote(),
-                    });
+                    return self.open_image_externally(
+                        images::External::Stored {
+                            reference,
+                            remote: crate::device::is_remote(),
+                        },
+                        Some(target.card),
+                    );
                 }
             }
             Action::OpenAttachedFile(target, row) => {
@@ -3965,7 +3940,7 @@ impl Cagents {
                     .and_then(|item| item.content.attached_file())
                     .map(PathBuf::from);
                 if let Some(path) = path {
-                    return self.open_in_system(path);
+                    return self.open_in_system(path, Some(target.card));
                 }
             }
             Action::OpenImage(..)

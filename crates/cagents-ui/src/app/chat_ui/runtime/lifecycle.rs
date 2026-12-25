@@ -241,7 +241,41 @@ impl Runtime {
 
     /// Whether something here acts on the chat's metadata while it is hidden.
     pub(in crate::app) fn sends_while_hidden(&self) -> bool {
-        self.queued.is_some() || !self.followups.is_empty()
+        // A message asked back returns only on the provider's word, and what
+        // woke the chat goes once its provider is ready.
+        self.queued.is_some()
+            || !self.followups.is_empty()
+            || self.awaits_recall()
+            || self.idle_resume.is_some()
+            || self.send_under_way()
+    }
+
+    /// Whether a message the person sent is still in the composer because it
+    /// waits to go: for an account, for a look at what its start would use,
+    /// for an attachment or the last dictated words, or for its chat's
+    /// provider. It goes by itself wherever the chat is, but not without
+    /// this window. One edited while its provider comes up no longer goes.
+    pub(in crate::app) fn send_under_way(&self) -> bool {
+        self.send_waits
+            || self.draft_permission.checking_start.is_some()
+            || self.attachment_inserts.admission.has_pending_send()
+            || self.has_deferred_dictation_send()
+            || matches!(
+                self.idle_resume,
+                Some((_, IdleResumeAction::Submit { revision, .. })) if revision == self.revision
+            )
+    }
+
+    /// Takes what waits for the start `attempted` to have its provider up.
+    pub(in crate::app::chat_ui) fn take_idle_resume(
+        &mut self,
+        attempted: Target,
+    ) -> Option<IdleResumeAction> {
+        let (_, pending) = self
+            .idle_resume
+            .take_if(|(waits_for, _)| *waits_for == attempted)?;
+        let _ = self.present();
+        Some(pending)
     }
 
     /// Whether this chat's presentation stays in place while it is hidden.
@@ -731,14 +765,28 @@ impl Runtime {
             None
         }
     }
+    /// Whether a permission mode chosen here is still on its way to the
+    /// provider, so that a terminal could start in the one before it.
+    fn permission_blocker(&self) -> Option<&'static str> {
+        (self.connected() && self.commands.permission_mode_coming()).then_some(PERMISSION_BLOCKER)
+    }
+    /// Why this chat cannot be replaced by a terminal right now, where the
+    /// daemon has no conversation of it to hand over.
+    pub(in crate::app) fn local_return_blocker(&self) -> Option<&'static str> {
+        self.transition_blocker()
+            .or_else(|| self.permission_blocker())
+    }
     /// Why this chat cannot give its conversation back to its terminal right
     /// now.
     ///
     /// A Codex thread keeps running across the handoff, with whatever command
     /// it was answering, so only a first message still waiting for its
     /// conversation, or a queued one on its way, holds it back; the terminal
-    /// would never send it.
+    /// would never send it. So does a permission change on its way.
     pub(in crate::app) fn handoff_blocker(&self) -> Option<&'static str> {
+        if let Some(reason) = self.permission_blocker() {
+            return Some(reason);
+        }
         if self.session.launch.provider == Provider::Codex {
             if self.queued.is_some() {
                 Some(QUEUED_BLOCKER)
@@ -755,14 +803,21 @@ impl Runtime {
     ///
     /// Composer text, attached files, managed image receipts and the messages
     /// waiting for their turn are included in the workspace snapshot flushed
-    /// before the window goes. An image whose
-    /// receipt is malformed, answers, in-flight work and what a device didn't
-    /// receive still need a live UI.
+    /// before the window goes. An image whose receipt is malformed, answers,
+    /// in-flight work and what a device didn't receive still need a live UI, a
+    /// message on its way out would come back as an unsent draft, and the text
+    /// of one on its way back would be lost.
     pub(in crate::app) fn restart_blocker(&self) -> Option<&'static str> {
         self.transition_blocker().or_else(|| {
-            self.attachment_inserts
-                .owes_device()
-                .then_some(attachment_inserts::UNSENT_BLOCKER)
+            if self.send_under_way() {
+                Some("Wait for your message to be sent first.")
+            } else if self.text_returning() {
+                Some("Wait for the message you took back first.")
+            } else {
+                self.attachment_inserts
+                    .owes_device()
+                    .then_some(attachment_inserts::UNSENT_BLOCKER)
+            }
         })
     }
 }
