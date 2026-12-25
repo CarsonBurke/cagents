@@ -228,6 +228,27 @@ fn a_store_names_the_build_that_opened_it_last() {
     assert_eq!(last(&registry), crate::version());
 }
 
+/// A start doesn't wait for the disk with that name. Whatever comes after does.
+#[test]
+fn a_store_that_another_build_had_is_opened_as_any_other() {
+    let Store { path, _directory } = store();
+    Registry::at(&path)
+        .unwrap()
+        .db
+        .execute("UPDATE last_opened SET build = 'another'", [])
+        .unwrap();
+    let registry = Registry::at(&path).unwrap();
+    let (last, waits): (String, i64) = registry
+        .db
+        .query_row(
+            "SELECT build, synchronous FROM last_opened, pragma_synchronous",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((last.as_str(), waits), (crate::version(), 2));
+}
+
 /// An older release deletes what an addition refers to, without knowing of it.
 #[test]
 fn an_older_release_can_delete_what_an_addition_refers_to() {

@@ -77,8 +77,8 @@ struct Inner {
     wake: Wake,
     workers: Mutex<BTreeMap<Uuid, Worker>>,
     // A claim made off the scheduler thread becomes durable before its
-    // precheck owner can be published. Only this daemon's exact in-flight
-    // launches defer recovery.
+    // launch (precheck worker or accepted run dispatch) completes. Only this
+    // daemon's exact in-flight launches defer recovery and unsent retry.
     launching: Mutex<BTreeSet<Uuid>>,
     // One lazy startup census catches receipts left after a committed result
     // followed by daemon loss. Each wake visits at most 32 entries.
@@ -1395,6 +1395,18 @@ impl Handle {
                 .unwrap_or_else(|p| p.into_inner())
                 .unsent_automation_run(&firing);
             match unsent.and_then(|unsent| match unsent {
+                Some(unsent) if unsent.answers_prompts => self
+                    .0
+                    .registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .fail_automation_start(
+                        firing.id,
+                        "The daemon ended before this prompt review started".into(),
+                        now,
+                        None,
+                    )
+                    .map(|()| None),
                 Some(unsent) => self.retry_run(host, &firing, unsent, seen, now),
                 // On its way: it is remembered in case it comes back.
                 None => Ok(seen.filter(|seen| seen.starting)),
