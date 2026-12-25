@@ -3859,12 +3859,19 @@ fn a_closed_pane_offered_open_again_stays_closed_and_fails_no_barrier() {
     state.cards.push(other.clone());
     runtime.snapshot(Arc::new(state.clone()));
     runtime.flush(timeout).unwrap();
-    let closed_card = state.cards.remove(0);
+    let closed_card = state.cards[0].clone();
+    state.cards.get_mut(0).unwrap().existence = Existence::Closed {
+        tombstone: crate::model::Tombstone {
+            operation_id: None,
+            closed_at_unix_ms: 1,
+            reason: Some("closed by user".into()),
+        },
+    };
     runtime.snapshot(Arc::new(state.clone()));
     runtime.flush(timeout).unwrap();
 
     let resurrected = closed_card.id;
-    state.cards.insert(0, closed_card);
+    state.cards.replace(0, closed_card);
     state.cards[1].title = "renamed beside it".into();
     // Even focused, as a pane back in view would be.
     state.focused = Some(resurrected);

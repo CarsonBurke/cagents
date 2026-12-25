@@ -2860,7 +2860,11 @@ impl Cagents {
         }
         // Includes tombstones: an explicit local close is never undone by an
         // old model read, a reconnect, or another window observing this agent.
-        if let Some(existing) = self.card_state(card_id) {
+        // A chat a save only left out is shown again like one never seen.
+        if let Some(existing) = self
+            .card_state(card_id)
+            .filter(|card| !cagents_window_store::chat_may_return(card))
+        {
             if !existing.existence.is_open() {
                 return None;
             }
@@ -2976,8 +2980,13 @@ impl Cagents {
             existence: Existence::Open,
             kind,
         };
+        let position = self.card_index(card_id);
+        self.return_detached_chat(card_id, &card.kind);
         let durable = Arc::make_mut(&mut self.durable);
-        durable.cards.push(card.clone());
+        match position {
+            Some(position) => durable.cards.replace(position, card.clone()),
+            None => durable.cards.push(card.clone()),
+        }
         let scope_path = match placement {
             Placement::Worktree { path, .. } => path.clone(),
             Placement::Channel(_) => display
