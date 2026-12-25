@@ -463,7 +463,11 @@ mod tests {
     async fn updating_asks_first_and_then_goes_through() {
         let (mut app, window, channel, requests, _directory) = fixture();
         app.daemon_health_ui.health = DAEMON_OUTAGE;
-        app.update_ui.superseded = Some("/nonexistent/current/bin/cagents-ui".into());
+        drop(
+            app.update(Message::UpdateUi(update_ui::Action::InstallationInspected(
+                Some("/nonexistent/current/bin/cagents-ui".into()),
+            ))),
+        );
         rename(&mut app, channel, "Lexer");
 
         let reopen = || Message::UpdateUi(update_ui::Action::Restart);

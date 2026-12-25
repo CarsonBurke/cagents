@@ -52,6 +52,7 @@ pub mod file_upload;
 pub mod image_upload;
 #[cfg(feature = "ui")]
 pub(crate) mod kept;
+#[cfg(any(feature = "ui", feature = "host"))]
 pub mod repository_change;
 #[cfg(feature = "ui")]
 mod steps;

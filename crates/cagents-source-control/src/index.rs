@@ -1277,7 +1277,7 @@ impl<'repository, E: ProcessExecutor> Index<'repository, E> {
             }));
         };
         let mut left = discard_recovery::left_by_git(&batch).map_err(io_error)?;
-        let mut put_back = |slot: &OsStr, path: &RepoPath, left: Option<&str>| {
+        let put_back = |slot: &OsStr, path: &RepoPath, left: Option<&str>| {
             self.may_go_on("restore", "moving the file", cancellation)
                 .and_then(|()| {
                     checkout
