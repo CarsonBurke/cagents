@@ -1202,9 +1202,9 @@ status's name. If it was cut off, run it again.
 
 A status replaces the one before it as a whole, so `make` never drops anything
 unsaid. A `--withdraw` for a version that is taken back already must cover the
-same platforms and keep its `--go-back`, or come with `--restore`. A release that everybody was offered
-and that is a prerelease now was taken back, so every status has to name it, and
-it can't be a candidate again.
+same platforms and keep its `--go-back`, or come with `--restore`. A release that
+everybody was offered and that is a prerelease now was taken back, so every
+status has to name it, and it can't be a candidate again.
 
 Once everybody is offered a candidate, publish a status without it. Until then,
 computers with `early_updates` would keep to it even if it is taken off `latest`
@@ -1297,10 +1297,10 @@ computers to go back, or begin a turn. To end it:
    had a turn never gets another.
 
 This needs a release key in somebody's hand, for GitHub Actions uses its own only
-for `v*` tags. Without the security key there is no way out but a new release.
-Computers that haven't read the new turn, such as new ones, still believe the old
-file if somebody serves it to them. To end that too, the next release would have
-to carry the lowest turn that counts, which isn't built yet.
+for `v*` tags: without the security key there is no way out. Computers that
+haven't read the new turn, such as new ones or those that lost their
+`state.json`, still believe the old file if somebody serves it to them. The next
+release then has to carry the lowest turn that counts, which isn't built yet.
 
 **When a release key is replaced**, builds that don't trust the one that signed
 the statement ignore every status the status key signs, and say so only in their
