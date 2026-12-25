@@ -71,6 +71,20 @@ const LONGEST_BACK_OFF: Duration = Duration::from_secs(60 * 60);
 /// How often in a row a conversation that can't be opened is tried again.
 const MOST_REOPENS: u16 = (OVERDUE.as_secs() / REOPEN.as_secs()) as u16;
 const WAITS_NO_MORE: &str = "This conversation no longer waits for usage.";
+const NEEDS_NEWER: &str =
+    "This needs a newer version of cagents, and goes on once that is installed.";
+
+/// Whether this version leaves `wait` alone for a later one, by its run or by
+/// the agent of its conversation.
+fn waits_for_newer(registry: &Registry, wait: &LimitWait) -> Result<bool, String> {
+    if let Some(run) = wait.run {
+        return registry.agent_run_waits_for_newer(run);
+    }
+    match registry.lineage_agent(wait.lineage)? {
+        Some(agent) => registry.agent_waits_for_newer(agent.id),
+        None => Ok(false),
+    }
+}
 
 /// What only this daemon knows of a [`LimitWait`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -370,12 +384,7 @@ impl Continuations {
                 // Whoever ended it, or took the agent over, decides what is next.
                 _ => return Ok(Look::Over(wait.into(), None)),
             }
-        } else if with_registry(host, |registry| {
-            match registry.lineage_agent(wait.lineage)? {
-                Some(agent) => registry.agent_waits_for_newer(agent.id),
-                None => Ok(false),
-            }
-        })? {
+        } else if with_registry(host, |registry| waits_for_newer(registry, &wait))? {
             return Ok(Look::At(None));
         }
         let live = match hosted(host, &wait)? {
@@ -1723,6 +1732,9 @@ pub(super) fn wait_again(
         let Some(wait) = wait.take() else {
             break;
         };
+        if with_registry(host, |registry| waits_for_newer(registry, &wait))? {
+            return Err(NEEDS_NEWER.into());
+        }
         if continuations.moving_lineage(host, lineage)? {
             // cagents can also be finding out by itself whether it can go on,
             // as it does just after the stop, and tries it for the person next.
@@ -1765,15 +1777,21 @@ fn views(host: &SharedHost, chats: &[TerminalId]) -> Result<LimitWaitsReply, Str
     let now = now();
     let waits = with_registry(host, |registry| {
         if chats.is_empty() {
-            return Ok(registry
-                .limit_waits()?
-                .into_iter()
-                .map(|wait| (wait.session.id, wait))
-                .collect::<Vec<_>>());
+            let mut waits = Vec::new();
+            for wait in registry.limit_waits()? {
+                if !waits_for_newer(registry, &wait)? {
+                    waits.push((wait.session.id, wait));
+                }
+            }
+            return Ok(waits);
         }
         let mut waits = Vec::new();
         for chat in chats {
-            waits.extend(registry.limit_wait_of(*chat)?.map(|wait| (*chat, wait)));
+            if let Some(wait) = registry.limit_wait_of(*chat)?
+                && !waits_for_newer(registry, &wait)?
+            {
+                waits.push((*chat, wait));
+            }
         }
         Ok(waits)
     })?;

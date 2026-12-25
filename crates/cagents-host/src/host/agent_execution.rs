@@ -3541,10 +3541,17 @@ fn note_takeover(registry: &Registry, run: &mut Run) -> Result<(), String> {
 }
 
 /// Tells whoever reads an unfinished `run` that it was cut off and cagents has
-/// it go on by itself. One that ended says so in its result.
+/// it go on by itself, or that it waits for a newer version of cagents. One
+/// that ended says in its result that it was cut off.
 fn note_cut(registry: &Registry, run: &mut Run) -> Result<(), String> {
-    if let Some(cut) = registry.agent_run_cut(run.id)? {
-        let said = cut.said(&crate::moment::Calendar::now());
+    let said = if run.state == State::Accepted && registry.agent_run_waits_for_newer(run.id)? {
+        Some("It waits for a newer version of cagents, and goes on once that is installed.".into())
+    } else {
+        registry
+            .agent_run_cut(run.id)?
+            .map(|cut| cut.said(&crate::moment::Calendar::now()))
+    };
+    if let Some(said) = said {
         run.result.diagnostic = Some(match run.result.diagnostic.take() {
             Some(other) => format!("{other}\n{said}"),
             None => said,
