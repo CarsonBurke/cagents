@@ -2258,6 +2258,24 @@ impl Line {
         self.lock().unfit.clone()
     }
 
+    /// The program currently in doubt, if this daemon returned to verify
+    /// whether missing work was its own fault.
+    pub(crate) fn doubted_program(&self) -> Option<PathBuf> {
+        self.lock()
+            .doubted
+            .as_ref()
+            .map(|unfit| unfit.program.clone())
+    }
+
+    /// Whether `program` was already excused in this daemon run, so a `put_off`
+    /// retry does not count a second automatic try.
+    pub(crate) fn is_excused(&self, program: &Path) -> bool {
+        self.lock()
+            .excused
+            .as_deref()
+            .is_some_and(|excused| same_program(excused, program))
+    }
+
     /// How this daemon does while it is on trial.
     pub(crate) fn trial(&self) -> Option<OnTrial> {
         let state = self.lock();
@@ -2517,6 +2535,16 @@ impl Line {
 
     pub(crate) fn keep_requested(&self) -> bool {
         self.lock().keep_after_trial
+    }
+
+    /// Simulates the supervisor putting off the pending replacement.
+    pub(crate) fn is_put_off(&self) {
+        self.put_off();
+    }
+
+    /// Marks `program` as excused in this daemon for tests.
+    pub(crate) fn is_excused_for_test(&self, program: PathBuf) {
+        self.change().excused = Some(program);
     }
 }
 

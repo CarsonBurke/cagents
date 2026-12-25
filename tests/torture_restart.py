@@ -7,12 +7,16 @@ import io
 import json
 import os
 from pathlib import Path
+import selectors
+import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import unittest.mock
+import uuid
 
 sys.dont_write_bytecode = True
 
@@ -417,6 +421,346 @@ class TortureProviderHookTests(unittest.TestCase):
             self.assertEqual(cron_step.returncode, 0, cron_step.stderr)
             cframes = [json.loads(l) for l in cron_step.stdout.splitlines() if l.strip()]
             self.assertEqual(cframes[0]["message"]["content"][0]["name"], "mcp__cagents__CronCreate")
+
+    def test_steer_hook_refuses_unmarked_claude_config_dir(self):
+        with tempfile.TemporaryDirectory(prefix="tw", dir="/var/tmp") as tmp:
+            cfg = Path(tmp) / "unmarked"
+            cfg.mkdir()
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "CLAUDE_CONFIG_DIR": str(cfg),
+            }
+            res = subprocess.run(
+                [sys.executable, "-I", "-B", str(TORTURE_SCRIPT), "_steer", str(cfg / "s.jsonl"), "1"],
+                input="Steered [torture-mail: mtok-1]",
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("fixture-home: refusing", res.stderr)
+
+            for bad_args in (["_steer"], ["_steer", str(cfg / "s.jsonl")]):
+                with self.subTest(bad_args=bad_args):
+                    missing = subprocess.run(
+                        [sys.executable, "-I", "-B", str(TORTURE_SCRIPT), *bad_args],
+                        input="",
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    self.assertEqual(missing.returncode, 2)
+                    self.assertIn("_steer requires HISTORY TURN", missing.stderr)
+
+    def test_steer_hook_records_batched_mail_and_retries_reply_back(self):
+        with tempfile.TemporaryDirectory(prefix="tw", dir="/var/tmp") as tmp:
+            root = Path(tmp)
+            (root / fixture_home.FIXTURE_ROOT_MARKER).touch()
+            cfg = root / "home/.claude"
+            rt = root / "rt"
+            bin_dir = root / "bin"
+            work_dir = root / "work"
+            for path in (cfg, rt, bin_dir, work_dir):
+                path.mkdir(parents=True)
+            (root / "ledger.jsonl").touch()
+
+            calls_log = work_dir / "cagents-calls.jsonl"
+            fail_once = work_dir / "fail-once"
+            fail_once.touch()
+            fake_cagents = bin_dir / "cagents"
+            fake_cagents.write_text(
+                f"#!{os.path.realpath(sys.executable)}\n"
+                "import json, os, sys\n"
+                f"fail_once = {str(fail_once)!r}\n"
+                "if os.path.exists(fail_once):\n"
+                "    os.unlink(fail_once)\n"
+                '    print("daemon is not running", file=sys.stderr)\n'
+                "    sys.exit(1)\n"
+                f"with open({str(calls_log)!r}, 'a', encoding='utf-8') as out:\n"
+                "    out.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                'print(json.dumps({"ok": True}))\n',
+                encoding="utf-8",
+            )
+            fake_cagents.chmod(0o755)
+
+            env = {
+                "PATH": f"{bin_dir}:/usr/local/bin:/usr/bin:/bin",
+                "HOME": str(root / "home"),
+                "XDG_RUNTIME_DIR": str(rt),
+                "CLAUDE_CONFIG_DIR": str(cfg),
+                "FIXTURE_MODE": "bypassPermissions",
+                "CAGENTS_AGENT_AUTHORITY": "test-authority",
+            }
+            history = str(cfg / "sess-steer.jsonl")
+            msg_id = "11111111-1111-4111-8111-111111111111"
+            batched_mail = (
+                "[cagents message from the user]\n"
+                "First steered [torture-mail: mtok-1] reply-back=rtok-1\n"
+                f'[Reply in a shell: cagents reply {msg_id} "…"]\n\n'
+                "[cagents message from peer]\n"
+                "Second steered relay [torture-mail: mtok-2]\n"
+            )
+            res = subprocess.run(
+                [sys.executable, "-I", "-B", str(TORTURE_SCRIPT), "_steer", history, "3"],
+                input=batched_mail,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse(fail_once.exists(), "transient daemon error should have been retried")
+
+            prompt_steer = "Relay [torture-prompt: ptok-1 send-mail-to=peer-2 mail-token=smtok-1]"
+            res2 = subprocess.run(
+                [sys.executable, "-I", "-B", str(TORTURE_SCRIPT), "_steer", history, "4"],
+                input=prompt_steer,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+
+            for extra_input in (
+                "Scheduled [torture-sched: stok-1]",
+                "Cron [torture-chat-cron: ctok-1]",
+                "Plain steered note without markers",
+            ):
+                extra = subprocess.run(
+                    [sys.executable, "-I", "-B", str(TORTURE_SCRIPT), "_steer", history, "5"],
+                    input=extra_input,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(extra.returncode, 0, extra.stderr)
+
+            ledger = [
+                json.loads(line)
+                for line in (root / "ledger.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertTrue(all(row.get("steered") is True for row in ledger), ledger)
+            self.assertEqual(
+                [(row["event"], row.get("token")) for row in ledger],
+                [
+                    ("mail_received", "mtok-1"),
+                    ("mail_received", "mtok-2"),
+                    ("mail_reply_sent", "rtok-1"),
+                    ("mail_done", "mtok-1"),
+                    ("mail_done", "mtok-2"),
+                    ("prompt_start", "ptok-1"),
+                    ("session_mail_sent", "smtok-1"),
+                    ("prompt_done", "ptok-1"),
+                    ("sched_start", "stok-1"),
+                    ("sched_done", "stok-1"),
+                    ("chat_cron_start", "ctok-1"),
+                    ("chat_cron_done", "ctok-1"),
+                    ("other_start", None),
+                    ("other_done", None),
+                ],
+            )
+            reply_row = next(row for row in ledger if row["event"] == "mail_reply_sent")
+            self.assertEqual(reply_row["source_token"], "mtok-1")
+            self.assertEqual(reply_row["reply_to"], msg_id)
+            self.assertEqual(reply_row["returncode"], 0)
+            self.assertEqual(reply_row["turn"], 3)
+            self.assertEqual(reply_row["session"], "sess-steer")
+
+            send_row = next(row for row in ledger if row["event"] == "session_mail_sent")
+            self.assertEqual(send_row["source_token"], "ptok-1")
+            self.assertEqual(send_row["target"], "peer-2")
+            self.assertEqual(send_row["returncode"], 0)
+            self.assertEqual(send_row["turn"], 4)
+
+            calls = [
+                json.loads(line)
+                for line in calls_log.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(
+                calls,
+                [
+                    ["--json", "--no-start", "reply", msg_id, "Reply from sess-ste [torture-reply: rtok-1]"],
+                    ["--json", "--no-start", "send", "peer-2", "Relay from sess-ste [torture-mail: smtok-1]"],
+                ],
+            )
+
+    def test_setup_installs_fixture_steer_and_claude_mid_turn_steer_runs_it(self):
+        with tempfile.TemporaryDirectory(prefix="ts", dir="/var/tmp") as tmp:
+            bins = Path(tmp) / "b"
+            bins.mkdir()
+            for program in ("cagents", "cagentsd"):
+                stub = bins / program
+                stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                stub.chmod(0o755)
+            root = Path(tmp) / "r"
+            options = torture.build_parser().parse_args([
+                "run",
+                "--binaries", str(bins),
+                "--root", str(root),
+                "--instance", "s",
+                "--codex-chats", "0",
+                "--acp-chats", "0",
+            ])
+            run = torture.TortureRun(options)
+            run.setup()
+
+            steer_hook = run.home / ".claude/fixture-steer"
+            self.assertTrue(steer_hook.is_file())
+            self.assertEqual(steer_hook.stat().st_mode & 0o777, 0o755)
+            self.assertIn(" _steer ", steer_hook.read_text(encoding="utf-8"))
+
+            calls_log = run.root / "work/cagents-calls.jsonl"
+            fake_cagents = run.root / "bin/cagents"
+            fake_cagents.write_text(
+                f"#!{os.path.realpath(sys.executable)}\n"
+                "import json, sys\n"
+                f"with open({str(calls_log)!r}, 'a', encoding='utf-8') as out:\n"
+                "    out.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                'print(json.dumps({"ok": True}))\n',
+                encoding="utf-8",
+            )
+            fake_cagents.chmod(0o755)
+
+            session = str(uuid.uuid4())
+            claude_env = {
+                **run.env(),
+                "PATH": f"{run.root / 'bin'}:{run.env()['PATH']}",
+                "CAGENTS_AGENT_AUTHORITY": "test-authority",
+            }
+            proc = subprocess.Popen(
+                [
+                    str(run.root / "bin/claude"),
+                    "--session-id", session,
+                    "--permission-mode", "bypassPermissions",
+                ],
+                cwd=run.project,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+                env=claude_env,
+            )
+            selector = selectors.DefaultSelector()
+            selector.register(proc.stdout, selectors.EVENT_READ)
+            buf = b""
+            frames = []
+
+            def read_until(predicate, timeout=15.0):
+                nonlocal buf
+                deadline = time.monotonic() + timeout
+                while True:
+                    while b"\n" in buf:
+                        line, buf = buf.split(b"\n", 1)
+                        frame = json.loads(line)
+                        frames.append(frame)
+                        if predicate(frame):
+                            return frame
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not selector.select(remaining):
+                        raise AssertionError(f"timed out waiting for Claude frame; saw {frames[-5:]}")
+                    chunk = os.read(proc.stdout.fileno(), 65536)
+                    if not chunk:
+                        raise AssertionError(f"Claude closed stdout early; saw {frames[-5:]}")
+                    buf += chunk
+
+            msg_id = "22222222-2222-4222-8222-222222222222"
+            try:
+                turn_prompt = {
+                    "type": "user",
+                    "uuid": "prompt-1",
+                    "origin": {"kind": "human"},
+                    "message": {
+                        "role": "user",
+                        "content": "Run [torture-prompt: ptok-e2e-1 steps=2 sleep=0.1]",
+                    },
+                }
+                steer_mail = {
+                    "type": "user",
+                    "uuid": "steer-mail-1",
+                    "priority": "next",
+                    "message": {
+                        "role": "user",
+                        "content": (
+                            "[cagents message from the user]\n"
+                            "Mid-turn mail [torture-mail: mtok-e2e-1] reply-back=rtok-e2e-1\n"
+                            f'[Reply in a shell: cagents reply {msg_id} "…"]'
+                        ),
+                    },
+                }
+                # Write both frames upfront so steer_mail stays buffered in fd 3 until
+                # step 1's wait_stream_input drains it deterministically.
+                proc.stdin.write(
+                    (json.dumps(turn_prompt) + "\n" + json.dumps(steer_mail) + "\n").encode("utf-8")
+                )
+                proc.stdin.flush()
+
+                read_until(lambda f: f.get("type") == "result")
+                stdout_rest, stderr_bytes = proc.communicate(timeout=15)
+                for line in (buf + stdout_rest).splitlines():
+                    if line.strip():
+                        frames.append(json.loads(line))
+                self.assertEqual(proc.returncode, 0, stderr_bytes.decode("utf-8", errors="replace"))
+            finally:
+                selector.close()
+                if proc.returncode is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait(timeout=10)
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    if stream is not None:
+                        stream.close()
+
+            steer_lifecycle = [
+                frame["state"]
+                for frame in frames
+                if frame.get("type") == "command_lifecycle" and frame.get("command_uuid") == "steer-mail-1"
+            ]
+            self.assertEqual(steer_lifecycle, ["queued", "started", "completed"])
+
+            ledger = [
+                json.loads(line)
+                for line in (run.root / "ledger.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(
+                [(row["event"], row.get("token")) for row in ledger],
+                [
+                    ("prompt_start", "ptok-e2e-1"),
+                    ("mail_received", "mtok-e2e-1"),
+                    ("mail_reply_sent", "rtok-e2e-1"),
+                    ("mail_done", "mtok-e2e-1"),
+                    ("prompt_done", "ptok-e2e-1"),
+                ],
+            )
+            reply_row = next(row for row in ledger if row["event"] == "mail_reply_sent")
+            self.assertEqual(reply_row["returncode"], 0)
+            self.assertEqual(reply_row["source_token"], "mtok-e2e-1")
+            self.assertEqual(reply_row["reply_to"], msg_id)
+            self.assertTrue(reply_row["steered"])
+
+            calls = [
+                json.loads(line)
+                for line in calls_log.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(
+                calls,
+                [[
+                    "--json",
+                    "--no-start",
+                    "reply",
+                    msg_id,
+                    f"Reply from {session[:8]} [torture-reply: rtok-e2e-1]",
+                ]],
+            )
 
     def test_find_matching_approval_request_supports_raw_and_opaque_ids(self):
         legacy = {

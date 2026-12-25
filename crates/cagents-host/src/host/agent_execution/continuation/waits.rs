@@ -2189,9 +2189,9 @@ pub(super) fn mode_arrived(
     {
         return false;
     }
-    // A mode that nobody chose, such as the one an agent plans in, isn't kept,
-    // so there can have been none for this one to take the place of.
-    if modes.row(&place.name).is_none() && super::starts_in_more(host, chat, mode) {
+    // Where nothing was kept, there was none for this one to take the place of,
+    // as where the agent only just began to plan.
+    if modes.row(&place.name).is_none() && place.starts_in_more(mode) {
         held.has(mode, place.instance, true, None);
     }
     if place.provider == Provider::Codex {
@@ -2573,6 +2573,7 @@ impl Continuations {
 #[cfg(test)]
 mod tests {
     use super::{super::Place, *};
+    use crate::model::LaunchRecipe;
 
     /// A mode of each provider that has them, and one that allows less.
     const MODES: [(Provider, &str, &str); 4] = [
@@ -2605,6 +2606,13 @@ mod tests {
                 name: String::new(),
                 instance: uuid::Uuid::new_v4(),
                 provider,
+                recipe: LaunchRecipe {
+                    program: String::new(),
+                    arguments: Vec::new(),
+                    working_directory: Default::default(),
+                    environment: Default::default(),
+                    unset_environment: Default::default(),
+                },
                 launched: PermissionPreview::Known(launched.map(str::to_owned)),
             };
             assert!(place(Some(wide)).outlasts(narrow), "{provider:?}");
