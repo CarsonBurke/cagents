@@ -1390,7 +1390,7 @@ fn leave_as(
 
 /// The session of `to` whose Stop a message `from` a caller of `origin` can
 /// lift, and as whom: the person, or the agent that started the one it is for.
-fn writes(
+pub(super) fn writes(
     registry: &crate::host::model::Registry,
     origin: &Origin,
     from: &Party,
@@ -1446,6 +1446,7 @@ fn stopped(
     let super::resume::Resolved::Stopped(id, _) = super::resume::resolve(
         listing.members(),
         agents,
+        origin,
         handle,
         |lineage| registry.lineage_succession(lineage),
         mine,
@@ -2210,7 +2211,7 @@ impl Handle {
                     handle,
                     || {
                         let account = accounts
-                            .get_or_insert_with(|| super::account_info::Accounts::load(now))
+                            .get_or_insert_with(|| super::account_info::Accounts::load(host, now))
                             .as_ref()
                             .and_then(|accounts| accounts.of(*provider, handle));
                         on = account.as_ref().map(|account| account.id.clone());

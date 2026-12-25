@@ -43,7 +43,7 @@ mod retention;
 pub(super) mod services;
 pub(super) use retention::{Retirement, TerminalRetirements};
 mod setup_restore;
-mod side_by_side;
+pub(in crate::host) mod side_by_side;
 mod subscriptions;
 mod transcript;
 pub(in crate::host) mod watchers;
@@ -71,7 +71,8 @@ use crate::terminal_ipc::MobileBridgeEndpoints;
 use crate::workspace_model::WorkspaceModel;
 use crate::{
     model::{
-        CardId, HostSessionProof, TerminalContinuity, TerminalExit, TerminalId, TerminalSession,
+        CardId, DaemonRun, DaemonTurn, HostSessionProof, TerminalContinuity, TerminalExit,
+        TerminalId, TerminalSession,
     },
     terminal::{RenderSnapshot, TerminalConfig, TerminalEvent, TerminalHandle, TerminalSendError},
     terminal_ipc::{
@@ -1105,6 +1106,7 @@ pub(crate) struct HostLock {
     claude_settings: Arc<super::chat::settings_watch::Watcher>,
     lifecycle: SharedLifecycle,
     device_id: SharedDeviceId,
+    turn: Option<DaemonTurn>,
 }
 
 impl HostLock {
@@ -1148,6 +1150,7 @@ impl HostLock {
         let claude_settings = Arc::clone(&state.claude_settings);
         let lifecycle = state.lifecycle.clone();
         let device_id = state.device_id.clone();
+        let turn = state.turn;
         Self {
             state: Arc::new(super::lock::HostMutex::new(state)),
             leaf_watch,
@@ -1190,6 +1193,7 @@ impl HostLock {
             claude_settings,
             lifecycle,
             device_id,
+            turn,
         }
     }
 
@@ -1266,6 +1270,17 @@ impl HostLock {
 
     pub(in crate::host) fn device_id(&self) -> Option<crate::device::DeviceId> {
         self.device_id.get()
+    }
+
+    pub(in crate::host) fn turn(&self) -> Option<DaemonTurn> {
+        self.turn
+    }
+
+    pub(in crate::host) fn run(&self) -> DaemonRun {
+        DaemonRun {
+            proof: self.proof.as_ref().clone(),
+            turn: self.turn,
+        }
     }
 
     #[cfg(test)]
@@ -2006,6 +2021,7 @@ pub(crate) struct HostState {
     /// subscriber's queue, and cloning three `String`s per subscriber per frame
     /// made per-frame allocation scale with the number of attached views.
     proof: Arc<HostSessionProof>,
+    turn: Option<DaemonTurn>,
     pub(super) leaf_watch: Arc<super::lock::LeafWatchSet>,
     pub(super) device_id: SharedDeviceId,
     /// Where this daemon allocates each Codex conversation's own listener.
@@ -2361,7 +2377,8 @@ impl HostState {
     pub(super) fn enable_holder_recovery(&mut self) {
         self.recover_holders = true;
     }
-    pub(crate) fn new(proof: HostSessionProof) -> Self {
+    pub(crate) fn new(run: impl Into<DaemonRun>) -> Self {
+        let DaemonRun { proof, turn } = run.into();
         let leaf_watch = super::lock::LeafWatchSet::new();
         let proof = Arc::new(proof);
         let mail_posted = Arc::<super::model::MailPosted>::default();
@@ -2391,6 +2408,7 @@ impl HostState {
             worktree_removals: Default::default(),
             worktree_restores: Default::default(),
             proof,
+            turn,
             device_id: SharedDeviceId::new(Arc::clone(&leaf_watch)),
             codex_listeners: super::chat::SharedCodexListenerRoots::new(
                 super::chat::CodexListenerRoots::at(std::env::temp_dir()),
@@ -4449,14 +4467,21 @@ impl HostState {
     }
 
     pub(super) fn startup_recovery(&self) -> Option<&str> {
+        self.failed_recovery().or_else(|| {
+            (self.startup_custody.awaiting() != 0)
+                .then_some("Original terminal ownership is awaiting its startup outcome")
+        })
+    }
+
+    /// Why this daemon's recovery failed as a whole. Unlike
+    /// [`Self::startup_recovery`], this leaves out originals that are only
+    /// being adopted, since each one's outcome is its own.
+    pub(super) fn failed_recovery(&self) -> Option<&str> {
         #[cfg(debug_assertions)]
         if let Some(held) = super::fixture_startup_recovery::held() {
             return Some(held.detail());
         }
-        self.startup_recovery.as_deref().or_else(|| {
-            (self.startup_custody.awaiting() != 0)
-                .then_some("Original terminal ownership is awaiting its startup outcome")
-        })
+        self.startup_recovery.as_deref()
     }
 
     /// Whether a terminal this daemon was asked to start runs, or may yet.
