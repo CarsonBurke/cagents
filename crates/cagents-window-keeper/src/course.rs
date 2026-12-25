@@ -389,6 +389,8 @@ impl Course {
             }
             return match self.next.as_ref().map(|next| next.stage) {
                 None if side.anew => {
+                    // It has come back from any later one, so none before it counts.
+                    self.before = None;
                     let crashed = side.lost_to.take();
                     self.start_again(side.come_back(), how, crashed, sight, now)
                 }
