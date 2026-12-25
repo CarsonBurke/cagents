@@ -1217,6 +1217,8 @@ async fn run_instance<P>(
 
                 if make_visible {
                     window.raw.set_visible(true);
+                } else {
+                    window.visibility.withhold();
                 }
                 x11_visibility.watch(id, window.raw.as_ref());
 
@@ -1677,7 +1679,9 @@ async fn run_instance<P>(
                 match presented {
                     Ok(()) => {
                         present_span.finish();
-                        window.visibility.presented();
+                        if window.visibility.presented() {
+                            window.raw.set_visible(true);
+                        }
                         if let Some(clock) = &frame_clock {
                             clock.presented();
                         }
@@ -3023,7 +3027,12 @@ where
             }
             window::Action::SetMode(id, mode) => {
                 if let Some(window) = window_manager.get_mut(id) {
-                    window.raw.set_visible(conversion::visible(mode));
+                    let visible = conversion::visible(mode);
+                    if visible && window.visibility.show() {
+                        window.request_draw();
+                    } else {
+                        window.raw.set_visible(visible);
+                    }
                     window.raw.set_fullscreen(conversion::fullscreen(
                         window.raw.current_monitor(),
                         mode,

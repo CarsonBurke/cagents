@@ -176,6 +176,9 @@ use cagents_os::user_runtime;
 pub mod git_lock;
 pub mod work;
 pub mod worktree_cleanup;
+#[cfg(feature = "ui")]
+pub mod window_host;
+pub use cagents_os::window_words;
 use cagents_os::worktree_protection;
 pub use cagents_repository::worktree_content;
 #[cfg(any(feature = "ui", feature = "host"))]

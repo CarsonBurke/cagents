@@ -1,0 +1,501 @@
+//! The host of a window that has no keeper: a thread in the window's own
+//! process, and for the first moments of the next program, when the window's
+//! process has ended, a small one of its own ([`watch`]).
+
+use std::{
+    io,
+    os::unix::net::UnixStream,
+    process::{Child, Command},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, RecvTimeoutError, Sender, channel},
+    },
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+
+use crate::window_words::{self, Heard, Listener, Program, Speaker, TRIED, Word};
+use swap::{Act, Event, Outcome, Swap};
+
+mod swap;
+
+/// How soon a hand that lets go of the old window is noticed.
+const HANDS: Duration = Duration::from_millis(20);
+/// How long a new program that ends unasked is still taken for a bad one.
+const SETTLE: Duration = Duration::from_secs(10);
+
+/// A window's own host.
+pub struct OwnHost {
+    /// Whether the person drags, presses or composes something in the window.
+    /// A keeper sees that for itself.
+    pub hands: Arc<AtomicBool>,
+    thread: JoinHandle<()>,
+}
+
+/// Starts the host of this process's window. `watcher` is the program that
+/// calls [`watch`]. The socket is the window's end of the words.
+pub fn start(watcher: Program) -> io::Result<(UnixStream, OwnHost)> {
+    let (window, host) = window_words::pair()?;
+    let hands = Arc::new(AtomicBool::new(false));
+    let (speaker, listener) = window_words::on(host)?;
+    let (say, said) = channel();
+    let mut host = Host {
+        swap: Swap::default(),
+        old: speaker,
+        new: None,
+        attempt: 0,
+        watcher,
+        follows: None,
+        hands: Arc::clone(&hands),
+        say: say.clone(),
+    };
+    listen(listener, say, None)?;
+    let thread = std::thread::Builder::new()
+        .name("window-host".into())
+        .spawn(move || host.run(&said))?;
+    Ok((window, OwnHost { hands, thread }))
+}
+
+impl OwnHost {
+    /// Waits until a program that was started for the window has ended or has
+    /// it. The window has hung up before.
+    pub fn wait(self) {
+        let _ = self.thread.join();
+    }
+}
+
+/// Starts `again` should the program at the other end of `words` crash in its
+/// first moments. One that says it closes is as good as one that lives on.
+/// `tried` is what this process was told, see [`TRIED`].
+pub fn watch(words: UnixStream, again: &Program, tried: Option<u32>) {
+    let until = Instant::now() + SETTLE;
+    let Ok((_speaker, mut listener)) = window_words::on(words) else {
+        return;
+    };
+    loop {
+        match listener.hear(Some(until)) {
+            Heard::Word(Word::Closing, _) | Heard::Nothing => return,
+            Heard::Word(..) => {}
+            Heard::End => break,
+        }
+    }
+    let mut command = crate::control::window_program(again);
+    tell_tried(&mut command, tried);
+    match command.spawn() {
+        Ok(_) => tracing::warn!("a window's new program ended at once, so the one before it runs"),
+        Err(error) => tracing::error!(%error, "could not start a window's program again"),
+    }
+}
+
+fn tell_tried(command: &mut Command, run: Option<u32>) {
+    if let Some(run) = run {
+        command.env(TRIED, run.to_string());
+    }
+}
+
+/// Something heard, from the old program or from the new one of an attempt.
+struct Said {
+    attempt: Option<u64>,
+    /// Nothing once that end is gone.
+    word: Option<Word>,
+}
+
+/// Hands on what `listener` hears, up to a new program's first picture:
+/// whatever that says afterwards is for its watcher.
+fn listen(mut listener: Listener, say: Sender<Said>, attempt: Option<u64>) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name("window-words".into())
+        .spawn(move || {
+            loop {
+                let word = match listener.hear(None) {
+                    // Nothing but facts goes from window to window here: both
+                    // programs open their own devices and helpers.
+                    Heard::Word(word, _) => Some(word),
+                    Heard::Nothing => continue,
+                    Heard::End => None,
+                };
+                let last = matches!(word, None | Some(Word::Show));
+                if say.send(Said { attempt, word }).is_err() || last {
+                    return;
+                }
+            }
+        })
+        .map(drop)
+}
+
+struct New {
+    child: Child,
+    speaker: Speaker,
+}
+
+struct Host {
+    swap: Swap,
+    old: Speaker,
+    new: Option<New>,
+    attempt: u64,
+    watcher: Program,
+    /// See [`window_words::Window::follows`].
+    follows: Option<u32>,
+    hands: Arc<AtomicBool>,
+    say: Sender<Said>,
+}
+
+impl Host {
+    fn run(&mut self, said: &Receiver<Said>) {
+        let mut old_ended = false;
+        while !(old_ended && self.swap.idle()) {
+            let event = match self.next(said) {
+                Ok(said) => match (said.attempt, said.word) {
+                    (None, Some(Word::Window(window))) => {
+                        self.follows = window.follows;
+                        continue;
+                    }
+                    (None, Some(word)) => Event::Old(word),
+                    (None, None) => {
+                        old_ended = true;
+                        Event::OldEnded
+                    }
+                    // What is left to read of a program that was given up.
+                    (Some(attempt), _) if attempt != self.attempt => continue,
+                    (Some(_), Some(word)) => Event::New(word),
+                    (Some(_), None) => Event::NewEnded,
+                },
+                Err(RecvTimeoutError::Timeout) => Event::Time,
+                // The host itself holds a sender.
+                Err(RecvTimeoutError::Disconnected) => return,
+            };
+            self.act(event);
+        }
+    }
+
+    fn next(&self, said: &Receiver<Said>) -> Result<Said, RecvTimeoutError> {
+        let now = Instant::now();
+        let look = if self.swap.waits_for_hands() {
+            Some(now + HANDS)
+        } else {
+            self.swap.next_look()
+        };
+        match look {
+            Some(at) => said.recv_timeout(at.saturating_duration_since(now)),
+            None => said.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        }
+    }
+
+    fn act(&mut self, event: Event) {
+        let acts = self
+            .swap
+            .happened(event, self.hands.load(Ordering::Relaxed), Instant::now());
+        for act in acts {
+            match act {
+                Act::Start(program) => self.start(&program),
+                Act::TellOld(word) => tell(&self.old, word),
+                Act::TellNew(word) => {
+                    if let Some(new) = &self.new {
+                        tell(&new.speaker, word);
+                    }
+                }
+                Act::EndNew => self.end_new(),
+                Act::Watch => self.watch(),
+                Act::Leave => {
+                    tracing::warn!("this window did not let go in time");
+                    // SAFETY: kill takes scalar arguments. Nothing that is
+                    // written at an end is waited for: what this window owes
+                    // is on disk as after any crash, and its next program
+                    // already waits.
+                    unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+                }
+                Act::Over(outcome) => {
+                    match outcome {
+                        Outcome::Replaced => tracing::info!("another program has this window now"),
+                        Outcome::Untouched(why) => {
+                            tracing::warn!(%why, "this window keeps its program");
+                        }
+                        Outcome::Back(why) => {
+                            tracing::warn!(%why, "this window goes back to its program");
+                        }
+                    }
+                    self.new = None;
+                    self.attempt += 1;
+                }
+            }
+        }
+    }
+
+    fn start(&mut self, program: &Program) {
+        self.attempt += 1;
+        let started = spawn(program).and_then(|(child, listener, speaker)| {
+            self.new = Some(New { child, speaker });
+            listen(listener, self.say.clone(), Some(self.attempt))
+        });
+        if let Err(error) = started {
+            // Heard like any other program that ends early.
+            let _ = self.say.send(Said {
+                attempt: Some(self.attempt),
+                word: Some(Word::Cant(format!("the new program didn't start: {error}"))),
+            });
+        }
+    }
+
+    /// Whatever only one of the programs can hold is free after this.
+    fn end_new(&mut self) {
+        self.attempt += 1;
+        if let Some(mut new) = self.new.take() {
+            let _ = new.child.kill();
+            let _ = new.child.wait();
+        }
+    }
+
+    /// Hands the conversation with the new program to a process that outlives
+    /// this one.
+    fn watch(&self) {
+        let Some(new) = &self.new else {
+            return;
+        };
+        let started = new.speaker.share().and_then(|words| {
+            let mut command = crate::control::window_program(&self.watcher);
+            tell_tried(&mut command, self.follows);
+            window_words::inherit(&mut command, words);
+            command.spawn()
+        });
+        // The window has its new program either way.
+        if let Err(error) = started {
+            tracing::warn!(%error, "nobody sees to this window's new program");
+        }
+    }
+}
+
+/// Starts `program` with somebody to speak to.
+fn spawn(program: &Program) -> io::Result<(Child, Listener, Speaker)> {
+    let (host, guest) = window_words::pair()?;
+    let (speaker, listener) = window_words::on(host)?;
+    let mut command = crate::control::window_program(program);
+    window_words::inherit(&mut command, guest);
+    // The child's end closes here with `command`, so that its end is heard.
+    Ok((command.spawn()?, listener, speaker))
+}
+
+fn tell(speaker: &Speaker, word: Word) {
+    if let Err(error) = speaker.say(word) {
+        // Its end is heard as well.
+        tracing::debug!(%error, "a window's program did not hear its host");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::window_words::{Facts, Inherited, Window as Named};
+
+    const PART: &str = "CAGENTS_TEST_WINDOW_PART";
+    /// Where a program that is started again leaves a trace.
+    const TRACE: &str = "CAGENTS_TEST_WINDOW_TRACE";
+
+    fn soon() -> Option<Instant> {
+        Some(Instant::now() + crate::test_timing::EVENTUALLY)
+    }
+
+    /// This test itself, as the program that takes over.
+    fn next(part: &str) -> Program {
+        program(part, Path::new(""))
+    }
+
+    fn program(part: &str, trace: &Path) -> Program {
+        Program {
+            program: "/usr/bin/env".into(),
+            arguments: [
+                format!("{PART}={part}"),
+                format!("{TRACE}={}", trace.display()),
+                std::env::current_exe().unwrap().display().to_string(),
+                "--exact".into(),
+                "--nocapture".into(),
+                "window_host::tests::the_next_program".into(),
+            ]
+            .into(),
+        }
+    }
+
+    /// Does nothing by itself: the other tests start it as another process.
+    #[test]
+    fn the_next_program() {
+        let Some(part) = std::env::var_os(PART) else {
+            return;
+        };
+        // SAFETY: nothing else here reads the environment or has taken what
+        // it names.
+        let Inherited { words, tried, .. } = unsafe { Inherited::take() };
+        let trace = std::env::var_os(TRACE).unwrap();
+        if part == "again" {
+            std::fs::write(trace, format!("{tried:?}")).unwrap();
+            return;
+        }
+        let words = words.unwrap();
+        if part == "watches" {
+            return watch(words, &program("again", Path::new(&trace)), tried);
+        }
+        let (speaker, mut listener) = window_words::on(words).unwrap();
+        if part == "cant" {
+            speaker.say(Word::Cant("Not today".into())).unwrap();
+        } else if part != "dies" {
+            speaker.say(Word::Ready).unwrap();
+        }
+        if part == "dies" {
+            return;
+        }
+        let Heard::Word(Word::Yours(facts), _) = listener.hear(soon()) else {
+            return;
+        };
+        if part == "fails" {
+            return;
+        }
+        assert_eq!(facts, facts_of_the_old_one());
+        speaker.say(Word::Show).unwrap();
+        // What has the window has it until somebody closes it, and says so.
+        let Heard::Word(Word::End, _) = listener.hear(Some(Instant::now() + SETTLE / 20)) else {
+            if part != "crashes" {
+                speaker.say(Word::Closing).unwrap();
+            }
+            return;
+        };
+        speaker.say(Word::Closing).unwrap();
+    }
+
+    fn facts_of_the_old_one() -> Facts {
+        Facts::from_iter([("focused".to_owned(), true.into())])
+    }
+
+    struct Window {
+        speaker: Speaker,
+        listener: Listener,
+        host: OwnHost,
+        trace: tempfile::TempDir,
+    }
+
+    impl Window {
+        fn asks_for(part: &str) -> Self {
+            let trace = tempfile::tempdir().unwrap();
+            let again = trace.path().join("again");
+            let (socket, host) = start(program("watches", &again)).unwrap();
+            let (speaker, listener) = window_words::on(socket).unwrap();
+            let named = Named {
+                follows: Some(5),
+                ..Named::default()
+            };
+            speaker.say(Word::Window(named)).unwrap();
+            speaker.say(Word::Replace(next(part))).unwrap();
+            Self {
+                speaker,
+                listener,
+                host,
+                trace,
+            }
+        }
+
+        fn hears(&mut self) -> Word {
+            match self.listener.hear(soon()) {
+                Heard::Word(word, _) => word,
+                other => panic!("expected a word, not {other:?}"),
+            }
+        }
+
+        /// What the program before is started again with after this, if it is.
+        fn leaves(self) -> Option<String> {
+            self.speaker.hang_up();
+            self.host.wait();
+            let again = self.trace.path().join("again");
+            let until = Instant::now() + SETTLE / 5;
+            while Instant::now() < until {
+                match std::fs::read_to_string(&again) {
+                    Ok(tried) if !tried.is_empty() => return Some(tried),
+                    _ => std::thread::sleep(HANDS),
+                }
+            }
+            None
+        }
+    }
+
+    #[test]
+    fn a_window_goes_to_the_next_program() {
+        for (part, again) in [("takes over", None), ("crashes", Some("Some(5)"))] {
+            let mut window = Window::asks_for(part);
+            assert_eq!(window.hears(), Word::LetGo);
+            window
+                .speaker
+                .say(Word::Gone(facts_of_the_old_one()))
+                .unwrap();
+            assert_eq!(window.hears(), Word::End);
+            assert_eq!(window.leaves().as_deref(), again, "{part}");
+        }
+    }
+
+    #[test]
+    fn a_window_whose_next_program_fails_stays_and_can_ask_again() {
+        let mut window = Window::asks_for("fails");
+        assert_eq!(window.hears(), Word::LetGo);
+        window.speaker.say(Word::Gone(Facts::new())).unwrap();
+        assert_eq!(window.hears(), Word::Stay);
+
+        window
+            .speaker
+            .say(Word::Replace(next("takes over")))
+            .unwrap();
+        assert_eq!(window.hears(), Word::LetGo);
+        window
+            .speaker
+            .say(Word::Gone(facts_of_the_old_one()))
+            .unwrap();
+        assert_eq!(window.hears(), Word::End);
+        window.leaves();
+    }
+
+    /// The window hears nothing of a program that is never ready, and works
+    /// on.
+    #[test]
+    fn a_program_that_is_never_ready_changes_nothing() {
+        for part in ["cant", "dies"] {
+            let mut window = Window::asks_for(part);
+            window
+                .speaker
+                .say(Word::Replace(Program {
+                    program: "/nonexistent/cagents-ui".into(),
+                    arguments: Vec::new(),
+                }))
+                .unwrap();
+            window
+                .speaker
+                .say(Word::Replace(next("takes over")))
+                .unwrap();
+            assert_eq!(window.hears(), Word::LetGo);
+            window
+                .speaker
+                .say(Word::Gone(facts_of_the_old_one()))
+                .unwrap();
+            assert_eq!(window.hears(), Word::End);
+            window.leaves();
+        }
+    }
+
+    #[test]
+    fn a_window_that_closes_meanwhile_takes_the_next_program_with_it() {
+        let window = Window::asks_for("takes over");
+        window.speaker.say(Word::Closing).unwrap();
+        window.leaves();
+    }
+
+    /// Whatever the person holds in the old window is waited for.
+    #[test]
+    fn a_hand_on_the_window_is_waited_for() {
+        let (socket, host) = start(Program::default()).unwrap();
+        host.hands.store(true, Ordering::Relaxed);
+        let (speaker, mut listener) = window_words::on(socket).unwrap();
+        let asked = Instant::now();
+        speaker.say(Word::Replace(next("takes over"))).unwrap();
+        assert!(matches!(listener.hear(soon()), Heard::Word(Word::LetGo, _)));
+        assert!(asked.elapsed() >= swap::HOLD);
+        speaker.say(Word::Closing).unwrap();
+        speaker.hang_up();
+        host.wait();
+    }
+}
