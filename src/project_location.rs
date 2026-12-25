@@ -15,6 +15,7 @@ use crate::{
 
 use cagents_repository::git_read;
 pub(crate) use cagents_repository::project_location::GIT_REPOSITORY_ENVIRONMENT;
+use cagents_repository::project_location::named_git_directory;
 pub use cagents_repository::project_location::{
     GitDirectories, common_directory, files_written, git_directories,
 };
@@ -249,10 +250,103 @@ fn discover_with_context(
     if missing && !has_git_metadata(&directory, inherit_git_context)? {
         return plain_folder(directory);
     }
+    // A folder of another user's is trusted first, with the command Git names.
+    if !diagnostic.starts_with("fatal: detected dubious ownership in repository at '")
+        && let Some(closed) = closed_to_account(&directory)
+    {
+        return Err(closed);
+    }
     Err(DiscoverError::GitDiscoveryFailed {
         directory,
         diagnostic: diagnostic.to_owned(),
     })
+}
+
+/// What the account isn't allowed to read of the project at `directory`, for a
+/// Git that failed there. Git takes a repository it may not read for none, so
+/// this asks the files themselves. It reads the disk, so never on the
+/// interface's thread.
+pub fn closed_to_account(directory: &Path) -> Option<DiscoverError> {
+    let inspected =
+        |path: PathBuf| refused(&path).map(|error| DiscoverError::InspectPath { path, error });
+    let repository_itself = directory.file_name().is_some_and(|name| name == ".git");
+    if !repository_itself && let Some(error) = refused(directory) {
+        return Some(DiscoverError::ReadFolder {
+            path: directory.to_path_buf(),
+            error,
+        });
+    }
+    let marker = directory
+        .ancestors()
+        .map(marker_at)
+        .find(|marker| crate::git_marker::present(marker).unwrap_or(true))
+        // A bare repository has no marker.
+        .unwrap_or_else(|| directory.to_path_buf());
+    if let Some(closed) = inspected(marker.clone()) {
+        return Some(closed);
+    }
+    let closed_in = |metadata: &Path| {
+        REPOSITORY_ENTRIES
+            .iter()
+            .find_map(|name| inspected(metadata.join(name)))
+    };
+    if marker.is_dir() {
+        return closed_in(&marker);
+    }
+    // A linked worktree's repository is in another folder, which is the one to
+    // name. The outermost folder that may not be entered hides all within it.
+    let private = named_git_directory(&marker)?;
+    let outermost = private
+        .ancestors()
+        .filter_map(|path| Some((path, entry_refused(path)?)))
+        .last();
+    if let Some((path, error)) = outermost {
+        return Some(DiscoverError::ReadFolder {
+            path: fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+            error,
+        });
+    }
+    let private = fs::canonicalize(private).ok()?;
+    closed_in(&private).or_else(|| closed_in(&git_directories(marker.parent()?)?.common))
+}
+
+/// What Git reads to take a directory for a repository, where it's there.
+const REPOSITORY_ENTRIES: [&str; 6] = [
+    "HEAD",
+    "commondir",
+    "objects",
+    "refs",
+    "config",
+    "config.worktree",
+];
+
+/// Why Git may not use `path`: a file it can't read, or a folder it can't
+/// enter. It need not list one.
+fn refused(path: &Path) -> Option<io::Error> {
+    match fs::metadata(path) {
+        Ok(entry) if entry.is_dir() => entry_refused(path).or_else(|| {
+            // macOS lets a protected folder be entered, but not listed.
+            fs::read_dir(path).err().filter(|error| {
+                cfg!(target_os = "macos") && error.raw_os_error() == Some(libc::EPERM)
+            })
+        }),
+        Ok(entry) if entry.is_file() => fs::File::open(path).err().filter(is_refusal),
+        // Opening a pipe would wait for its writer.
+        Ok(_) => None,
+        Err(error) => Some(error).filter(is_refusal),
+    }
+}
+
+/// Why the account may not enter the folder at `path`, which may be one it can
+/// enter without listing, as a shared `/home` often is.
+fn entry_refused(path: &Path) -> Option<io::Error> {
+    fs::symlink_metadata(path.join("."))
+        .err()
+        .filter(is_refusal)
+}
+
+fn is_refusal(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::PermissionDenied
 }
 
 /// A plain folder needs no Git, so it opens on a computer that has none.
@@ -298,11 +392,7 @@ fn has_git_metadata(directory: &Path, inherit_git_context: bool) -> Result<bool,
         return Ok(true);
     }
     for ancestor in directory.ancestors() {
-        let marker = if ancestor.file_name().is_some_and(|name| name == ".git") {
-            ancestor.to_owned()
-        } else {
-            ancestor.join(".git")
-        };
+        let marker = marker_at(ancestor);
         if crate::git_marker::present(&marker).map_err(|error| DiscoverError::InspectPath {
             path: marker,
             error,
@@ -313,6 +403,16 @@ fn has_git_metadata(directory: &Path, inherit_git_context: bool) -> Result<bool,
         }
     }
     Ok(false)
+}
+
+/// Where Git keeps the metadata of a checkout at `directory`, which may be
+/// that metadata itself.
+fn marker_at(directory: &Path) -> PathBuf {
+    if directory.file_name().is_some_and(|name| name == ".git") {
+        directory.to_owned()
+    } else {
+        directory.join(".git")
+    }
 }
 
 /// Where a directory sits: the checkout containing it and the open project it
@@ -1231,6 +1331,124 @@ mod tests {
             assert_eq!(path, locked);
             assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         }
+    }
+
+    /// A repository Git may not read is no repository to Git, and is one here.
+    #[cfg(any(feature = "ui", feature = "host", target_os = "linux"))]
+    #[test]
+    fn what_is_closed_in_a_repository_is_named() {
+        use std::os::unix::fs::PermissionsExt;
+        if crate::user_runtime::current_uid() == 0 {
+            // Root reads everything.
+            return;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let repository = root.join("repository");
+        let inside = repository.join("source");
+        fs::create_dir_all(&inside).unwrap();
+        git(&repository, &["init".as_ref(), "--quiet".as_ref()]);
+        let found_with = |closed: &Path, directory: &Path| {
+            let open = fs::metadata(closed).unwrap().permissions();
+            fs::set_permissions(closed, fs::Permissions::from_mode(0o000)).unwrap();
+            let found = discover_checkout(directory);
+            fs::set_permissions(closed, open).unwrap();
+            found
+        };
+        for name in ["", "HEAD", "objects", "refs", "config"] {
+            // Joining an empty name would add a slash.
+            let closed = match name {
+                "" => repository.join(".git"),
+                name => repository.join(".git").join(name),
+            };
+            for directory in [&repository, &inside] {
+                let found = found_with(&closed, directory);
+                let Err(DiscoverError::InspectPath { path, error }) = found else {
+                    panic!("{name}: {found:?}");
+                };
+                assert!(path.starts_with(&closed), "{name}: {}", path.display());
+                assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            }
+        }
+
+        // A linked worktree's repository is elsewhere, and is the one to open.
+        let linked = root.join("linked");
+        let private = repository.join(".git/worktrees/linked");
+        fs::create_dir_all(&private).unwrap();
+        fs::create_dir(&linked).unwrap();
+        fs::write(private.join("HEAD"), "ref: refs/heads/linked\n").unwrap();
+        fs::write(private.join("commondir"), "../..\n").unwrap();
+        fs::write(private.join("gitdir"), "../../../../linked/.git\n").unwrap();
+        fs::write(
+            linked.join(".git"),
+            "gitdir: ../repository/.git/worktrees/linked\n",
+        )
+        .unwrap();
+        assert_eq!(
+            discover_checkout(&linked).unwrap().key,
+            repository.join(".git")
+        );
+        for closed in [repository.clone(), repository.join(".git")] {
+            let found = found_with(&closed, &linked);
+            let Err(DiscoverError::ReadFolder { path, error }) = found else {
+                panic!("{}: {found:?}", closed.display());
+            };
+            assert_eq!(path, closed);
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        }
+        for closed in [
+            private.join("HEAD"),
+            private.join("commondir"),
+            repository.join(".git/objects"),
+        ] {
+            let found = found_with(&closed, &linked);
+            let Err(DiscoverError::InspectPath { path, error }) = found else {
+                panic!("{}: {found:?}", closed.display());
+            };
+            assert_eq!(path, closed);
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        }
+
+        // Git enters these folders without listing them, so a failure while
+        // they can't be listed has another reason.
+        for name in ["", ".git", ".git/objects", ".git/refs"] {
+            let folder = repository.join(name);
+            fs::set_permissions(&folder, fs::Permissions::from_mode(0o311)).unwrap();
+            let closed = [&repository, &linked].map(|directory| closed_to_account(directory));
+            fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(closed.iter().all(Option::is_none), "{name}: {closed:?}");
+        }
+    }
+
+    /// A Git the account may not run fails to start as in a closed folder.
+    #[cfg(any(feature = "ui", feature = "host", target_os = "linux"))]
+    #[test]
+    fn a_git_that_may_not_run_is_not_a_closed_folder() {
+        const FIXTURE: &str = "CAGENTS_PROJECT_LOCATION_CLOSED_GIT_FIXTURE";
+        if let Some(folder) = std::env::var_os(FIXTURE).map(PathBuf::from) {
+            let found = discover_checkout(&folder);
+            let Err(DiscoverError::RunGit { error }) = found else {
+                panic!("{found:?}");
+            };
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            return;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        for directory in ["bin", "folder"] {
+            fs::create_dir(root.join(directory)).unwrap();
+        }
+        // Written without the permission to run it.
+        fs::write(root.join("bin/git"), "#!/bin/sh\n").unwrap();
+        assert!(isolated_git_case_with(
+            concat!(
+                module_path!(),
+                "::a_git_that_may_not_run_is_not_a_closed_folder"
+            ),
+            |command| command
+                .env(FIXTURE, root.join("folder"))
+                .env("PATH", root.join("bin")),
+        ));
     }
 
     #[test]
