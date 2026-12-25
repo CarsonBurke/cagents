@@ -2892,7 +2892,6 @@ impl Cagents {
     }
     pub(super) fn retry_find(&mut self, target: Target) -> Task<Message> {
         if let Some(runtime) = self.chat_runtime_mut(target) {
-            runtime.find_navigation.asked();
             runtime.find_navigation.cancel_all();
             runtime.restore_find_disclosures();
             if !runtime.find_matches.is_empty() {
