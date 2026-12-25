@@ -1077,8 +1077,7 @@ fn change_workspace(path: &Path) -> Result<(), String> {
             return Err("a change isn't kept".into());
         }
     }
-    // A chat whose mode isn't kept here goes on with the one it started with,
-    // which can allow more than the person last chose.
+    // A chat keeps the permissions it had, so its mode has to be kept here.
     let owed = BTreeMap::from([("try-out".to_owned(), "plan".to_owned())]);
     registry.save_owed_modes(&owed)?;
     if registry.owed_modes()? != owed {
