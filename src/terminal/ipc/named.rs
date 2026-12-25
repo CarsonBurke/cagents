@@ -1821,6 +1821,18 @@ impl Operation for SearchFiles {
     type Reply = String;
 }
 
+/// Changes a checkout on the daemon's computer in a way its window can cancel,
+/// or cancels that: a `crate::device_service::repository_change::Request` as
+/// JSON, answered by its `Reply` as JSON. Closing the connection cancels
+/// nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepositoryChange(pub String);
+
+impl Operation for RepositoryChange {
+    const CAPABILITY: Capability = Capability::RepositoryChange;
+    type Reply = String;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5849,7 +5861,9 @@ mod tests {
     #[cfg(any(feature = "ui", feature = "host"))]
     #[test]
     fn device_work_frames_match_the_recordings() {
-        use crate::{file_search, file_watch, worktree_creation};
+        use crate::{
+            device_service::repository_change, file_search, file_watch, worktree_creation,
+        };
 
         json_exchanges_match_their_recording(
             WorktreeCreation,
@@ -5893,6 +5907,20 @@ mod tests {
                 r#"{"Names":{"paths":["src/plan.rs"],"hidden":3,"coverage":{"stopped":{"Entries":50000},"skipped_folders":false}}}"#,
             ],
             |text| file_search::Reply::decode(text)?.encode(),
+        );
+        json_exchanges_match_their_recording(
+            RepositoryChange,
+            &[
+                r#"{"Run":{"operation":"00000000-0000-0000-0000-000000000007","request":"{\"Fetch\":{\"worktree\":\"/project\",\"remote\":\"origin\"}}"}}"#,
+                r#"{"Cancel":{"operation":"00000000-0000-0000-0000-000000000007"}}"#,
+            ],
+            |text| repository_change::Request::decode(text)?.encode(),
+            &[
+                r#"{"Answered":"{\"Mutation\":{\"outcome\":\"applied\",\"warnings\":[]}}"}"#,
+                r#"{"Cancel":"Stopping"}"#,
+                r#"{"Cancel":"NotRunning"}"#,
+            ],
+            |text| repository_change::Reply::decode(text)?.encode(),
         );
     }
 

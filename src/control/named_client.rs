@@ -109,6 +109,21 @@ impl ControlClient {
         )
     }
 
+    /// Changes a checkout, or cancels that, as a window on another computer
+    /// does; see [`crate::device_service::repository_change`]. `Ok(None)` from
+    /// a daemon that predates it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn repository_change(
+        &mut self,
+        request: String,
+        timeout: Duration,
+    ) -> Result<Option<String>, ControlError> {
+        self.request_named_until(
+            crate::terminal_ipc::named::RepositoryChange(request),
+            Instant::now() + timeout,
+        )
+    }
+
     /// Whether a landed worktree may be cleared with others. `Ok(None)` from
     /// a daemon that predates it.
     pub fn plan_worktree_clearing(
@@ -777,9 +792,14 @@ impl ControlClient {
         deadline: Instant,
         cancel: &crate::process::CancellationToken,
     ) -> Result<Option<R::Reply>, ControlError> {
-        let connection = self.stream.try_clone().map_err(ControlError::Configure)?;
-        let _hang_up = cancel.hang_up(connection);
+        let _hang_up = cancel.hang_up(self.connection()?);
         self.request_named_until(request, deadline)
+    }
+
+    /// A handle to this connection, whose shutdown ends a wait for its answer.
+    #[cfg(feature = "ui")]
+    pub(crate) fn connection(&self) -> Result<std::os::unix::net::UnixStream, ControlError> {
+        self.stream.try_clone().map_err(ControlError::Configure)
     }
 
     fn request_named_at<R: Operation>(

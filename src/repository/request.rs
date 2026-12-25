@@ -372,6 +372,25 @@ impl RepositoryRequest {
         )
     }
 
+    /// Whether a person can cancel it part way: it may wait for a hook or the
+    /// network, or is staged for a commit that may, and stopping it leaves a
+    /// checkout that a cancelled Git command would.
+    pub fn stoppable(&self) -> bool {
+        matches!(
+            self,
+            Self::Stage(_)
+                | Self::Commit { .. }
+                | Self::Push(_)
+                | Self::PushCommit { .. }
+                | Self::Fetch { .. }
+                | Self::Pull { .. }
+                | Self::Continue { .. }
+                | Self::Skip { .. }
+                | Self::Stash { .. }
+                | Self::RestoreStash { .. }
+        )
+    }
+
     /// Use the physical checkout selected before waiting for the device lock.
     #[cfg(feature = "host")]
     pub fn use_selected_worktree(&mut self, selected: &Path) {
