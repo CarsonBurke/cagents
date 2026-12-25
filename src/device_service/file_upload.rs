@@ -937,10 +937,19 @@ fn send_source(
 /// the whole file is on its disk, which takes longer than a stalled link.
 #[cfg(any(feature = "ui", all(test, feature = "host")))]
 fn patience(part: &TerminalFilePart) -> std::time::Duration {
-    if part.offset + part.bytes.len() as u64 >= part.total {
+    super::image_upload::TRANSFER_STALL + last_part_extra(part.offset, part.total)
+}
+
+/// How much longer than any other part the one after `received` bytes of
+/// `total` may take: nothing, unless it is the last.
+#[cfg(any(feature = "ui", all(test, feature = "host")))]
+pub fn last_part_extra(received: u64, total: u64) -> std::time::Duration {
+    let left = total.saturating_sub(received);
+    if (1..=super::image_upload::TRANSFER_PART_BYTES as u64).contains(&left) {
         crate::control::DEVICE_OPERATION_DEADLINE
+            .saturating_sub(super::image_upload::TRANSFER_STALL)
     } else {
-        super::image_upload::TRANSFER_STALL
+        std::time::Duration::ZERO
     }
 }
 
@@ -1225,18 +1234,21 @@ mod tests {
 
     #[test]
     fn only_the_last_part_waits_for_the_devices_disk() {
+        use super::super::image_upload::{TRANSFER_PART_BYTES, TRANSFER_STALL};
+        let whole = TRANSFER_PART_BYTES as u64;
         let part = |offset| {
             super::patience(&TerminalFilePart {
                 upload: uuid::Uuid::nil(),
                 name: "handbook.pdf".into(),
-                total: 8,
+                total: whole + 4,
                 sha256: String::new(),
                 offset,
-                bytes: vec![0; 4],
+                bytes: Vec::new(),
             })
         };
-        assert_eq!(part(0), super::super::image_upload::TRANSFER_STALL);
-        assert_eq!(part(4), crate::control::DEVICE_OPERATION_DEADLINE);
+        assert_eq!(part(0), TRANSFER_STALL);
+        assert_eq!(part(whole), crate::control::DEVICE_OPERATION_DEADLINE);
+        assert!(super::last_part_extra(whole + 4, whole + 4).is_zero());
     }
 
     #[test]

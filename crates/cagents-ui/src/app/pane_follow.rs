@@ -30,6 +30,18 @@ pub(super) struct Departure {
     pub(super) follow: bool,
 }
 
+/// The pane in front that left the channel this window shows before the edit
+/// that moved it was applied: where the channel it went to is read on its own,
+/// that reading can hold the pane already.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ReadAhead {
+    card: CardId,
+    from: ChannelId,
+    /// What came to the front in its place, and when.
+    front: Option<CardId>,
+    at: Instant,
+}
+
 /// The worktree strip this window shows and the pane it is on, read before
 /// whatever may move the strip's panes into a channel.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -140,7 +152,13 @@ impl Cagents {
             .iter()
             .find(|channel| channel.id == from)
             .is_some_and(|channel| channel.cards.contains(&card));
-        let focused = self.workspace.focused() == Some(card);
+        let ahead = self
+            .input_focus
+            .read_ahead
+            .filter(|ahead| !shown && ahead.card == card && ahead.from == from);
+        let shown = shown || ahead.is_some();
+        let focused = self.workspace.focused() == Some(card)
+            || ahead.is_some_and(|ahead| self.still_on(ahead));
         (shown && (from != to || focused)).then(|| Departure {
             card: moved,
             from,
@@ -149,10 +167,41 @@ impl Cagents {
         })
     }
 
+    /// Notes that `card`, in front until now, is in another channel than the
+    /// one shown, for the edit that says so; see [`ReadAhead`].
+    pub(super) fn note_read_ahead(&mut self, card: CardId) {
+        let Some(from) = self.durable.active_channel else {
+            return;
+        };
+        let mut elsewhere = false;
+        for channel in channels_holding(&self.durable.channels, card) {
+            if channel.id == from {
+                return;
+            }
+            elsewhere = true;
+        }
+        if elsewhere {
+            self.input_focus.read_ahead = Some(ReadAhead {
+                card,
+                from,
+                front: self.workspace.focused(),
+                at: Instant::now(),
+            });
+        }
+    }
+
+    /// Whether the person hasn't turned to what took the place of the pane
+    /// that left: what they type is still for that one, or they did nothing.
+    fn still_on(&self, ahead: ReadAhead) -> bool {
+        let front = self.workspace.focused();
+        front == ahead.front
+            && (self.typing_waits(front) || !self.input_focus.input_trace.pressed_since(ahead.at))
+    }
+
     /// Whether the window may change channel on its own: not while it is
     /// closing, saving or held still for an update, as when it goes to a
     /// pane asking for attention.
-    fn may_follow(&self) -> bool {
+    pub(super) fn may_follow(&self) -> bool {
         self.window_exit.exit.is_none()
             && !self.workspace_inputs_blocked()
             && !self.focused_repository_is_saving()
@@ -162,6 +211,7 @@ impl Cagents {
     /// After the transfer is applied: follows the pane when this window was
     /// showing it, and says where it went either way.
     pub(super) fn pane_departed(&mut self, mut departure: Departure) -> Task<Message> {
+        self.input_focus.read_ahead = None;
         // A channel this window cannot show is not followed: it stays here
         // and offers the pane instead, without touching the sidebar first.
         departure.follow &= self.channel_directory(departure.to).is_some();
@@ -182,7 +232,9 @@ impl Cagents {
         // whose strip has yet to show it.
         if departure.from == departure.to {
             return if departure.follow && !self.slots_shown() {
-                self.focus_workspace_card(departure.card)
+                self.follow_unasked(departure.card, |app| {
+                    app.focus_workspace_card(departure.card)
+                })
             } else {
                 Task::none()
             };
@@ -198,7 +250,10 @@ impl Cagents {
                 .find(|channel| channel.id == departure.to)
                 .expect("found above")
                 .focused = Some(departure.card);
-            self.reveal_channel_card(departure.to, departure.card)
+            // The pane was in front already, whoever moved it.
+            self.follow_unasked(departure.card, |app| {
+                app.reveal_channel_card(departure.to, departure.card)
+            })
         } else {
             Task::none()
         };
@@ -342,7 +397,9 @@ impl Cagents {
         let moved = destination.cards.clone();
         // Leaving a strip discards the unused chats it opened with, but these
         // left it before the window did.
-        self.sparing_default_chats(&moved, |app| app.reveal_channel_card(channel, card))
+        self.sparing_default_chats(&moved, |app| {
+            app.follow_unasked(card, |app| app.reveal_channel_card(channel, card))
+        })
     }
 
     /// Moves strip panes into their channels as [`Self::adopt_strip_cards`]

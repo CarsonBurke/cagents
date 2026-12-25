@@ -1372,8 +1372,7 @@ impl Selectable {
             .is_some_and(|stop| stop.tip.is_some());
         let enter = !shift && *key == keyboard::Key::Named(Named::Enter);
         let space = !shift && matches!(key.as_ref(), keyboard::Key::Character(" "));
-        let menu = *key == keyboard::Key::Named(Named::ContextMenu)
-            || (shift && *key == keyboard::Key::Named(Named::F10));
+        let menu = crate::interaction::is_menu_key(key, modifiers);
         if !(enter || (has_card && (space || menu))) {
             return;
         }
@@ -1984,6 +1983,13 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             if state.card_is_keyed() {
                 state.link = None;
             }
+        }
+        if state.spans.is_some() && !same_logical {
+            // Nor is what was selected in it, even where the texts begin
+            // alike. The transcript's selection highlights this one's own.
+            state.anchor = 0;
+            state.end = 0;
+            state.dragging = false;
         }
         if !same_flow {
             let previous_ready = state.flow_ready.take();
