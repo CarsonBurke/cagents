@@ -94,10 +94,10 @@ Named windows are scoped to their device; the internal `device-` namespace is re
 
 Settings such as Appearance, Editor, and Keyboard are saved on this computer.
 What the device's own daemon reads is set in cagents on the device, or in its
-[`settings.toml`](configuration.md), and shows **Set on DEVICE, in its own
-cagents** here: where new worktrees go, trust, when work is stale, deleting
-finished worktrees, crediting cagents, sending problems back, reopening chats
-and agents, and the notice about a merged worktree that still has your files.
+[`settings.toml`](configuration.md), and shows **Chosen on DEVICE** here: where
+new worktrees go, trust, when work is stale, deleting finished worktrees,
+crediting cagents, sending problems back, reopening chats and agents, and the
+notice about a merged worktree that still has your files.
 Under **Settings → Accounts**, provider switches and usage display are also
 local preferences. Provider availability, default accounts, and sign-ins
 belong to the device named in the window. **Open Accounts** shows that device's

@@ -468,13 +468,13 @@ fn trust_settings<'a>(
 /// where to.
 fn daemon_setting<'a>(setting: Setting<'a, Action>, device: Option<&str>) -> Setting<'a, Action> {
     match device {
-        Some(device) => setting.set_elsewhere(set_on(device)),
+        Some(device) => setting.set_elsewhere(chosen_on(device)),
         None => setting,
     }
 }
 
-fn set_on(device: &str) -> String {
-    format!("Set on {device}, in its own cagents")
+fn chosen_on(device: &str) -> String {
+    format!("Chosen on {device}")
 }
 
 /// The switch for one experiment, saying when it waits for a restart.
@@ -1042,7 +1042,7 @@ vec![settings_group("", "", fields),            settings_group(
                             Some((device, days)) => stale_after.set_elsewhere(format!(
                                 "{days} {}. {}",
                                 if days == 1 { "day" } else { "days" },
-                                set_on(device)
+                                chosen_on(device)
                             )),
                             None => daemon_setting(stale_after, context.device),
                         },
@@ -2030,10 +2030,24 @@ fn settings_layout<'a>(
                     .into(),
             );
         }
-        let scope = if searching || category == SettingsCategory::Accounts {
-            format!(
-                "Preferences are saved on this computer. Default accounts and sign-ins are on {device}."
-            )
+        // Said once for the rows that have nothing to press.
+        let chosen_there = format!(
+            "Change those that say \u{201c}{}\u{201d} in cagents on {device}, or in its settings.toml.",
+            chosen_on(device)
+        );
+        let accounts =
+            "Preferences are saved on this computer. Default accounts and sign-ins are on";
+        let scope = if searching {
+            format!("{accounts} {device}. {chosen_there}")
+        } else if category == SettingsCategory::Accounts {
+            format!("{accounts} {device}.")
+        } else if matches!(
+            category,
+            SettingsCategory::General
+                | SettingsCategory::Projects
+                | SettingsCategory::Notifications
+        ) {
+            format!("Settings are saved on this computer. {chosen_there}")
         } else {
             "Settings are saved on this computer.".into()
         };
@@ -3543,6 +3557,26 @@ mod keyboard_table_tests {
                     "default accounts",
                     "Default accounts and sign-ins are on amd.",
                 ),
+                (
+                    SettingsCategory::General,
+                    "",
+                    "Change those that say \u{201c}Chosen on amd\u{201d} in cagents on amd",
+                ),
+                (
+                    SettingsCategory::Projects,
+                    "",
+                    "Change those that say \u{201c}Chosen on amd\u{201d} in cagents on amd",
+                ),
+                (
+                    SettingsCategory::Notifications,
+                    "",
+                    "Change those that say \u{201c}Chosen on amd\u{201d} in cagents on amd",
+                ),
+                (
+                    SettingsCategory::Appearance,
+                    "send_problems_back",
+                    "Change those that say \u{201c}Chosen on amd\u{201d} in cagents on amd",
+                ),
             ] {
                 let scope_is_visible = |device| {
                     laid_out_with(category, width, None, query, device)
@@ -3561,7 +3595,7 @@ mod keyboard_table_tests {
     /// still finds it.
     #[test]
     fn a_device_window_says_where_what_its_daemon_reads_is_set() {
-        const SET: &str = "Set on amd, in its own cagents";
+        const CHOSEN: &str = "Chosen on amd";
         for (category, key, lines) in [
             (
                 SettingsCategory::Notifications,
@@ -3585,7 +3619,7 @@ mod keyboard_table_tests {
                 laid_out_with(category, 900.0, None, key, device)
                     .1
                     .iter()
-                    .filter(|(text, _)| text == SET)
+                    .filter(|(text, _)| text == CHOSEN)
                     .count()
             };
             assert_eq!(shown(Some("amd")), lines, "{key}");
@@ -3599,10 +3633,7 @@ mod keyboard_table_tests {
     fn a_device_window_shows_when_the_device_calls_work_stale() {
         let draft = SettingsDraft::from_settings(&AppSettings::default());
         let invalid = HashMap::new();
-        for (days, expected) in [
-            (1, "1 day. Set on amd, in its own cagents"),
-            (30, "30 days. Set on amd, in its own cagents"),
-        ] {
+        for (days, expected) in [(1, "1 day. Chosen on amd"), (30, "30 days. Chosen on amd")] {
             let mut context = test_context(&invalid, DictationSettings::default());
             context.device = Some("amd");
             context.device_stale_after_days = Some(days);
