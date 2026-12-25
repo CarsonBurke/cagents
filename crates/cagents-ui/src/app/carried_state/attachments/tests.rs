@@ -489,6 +489,7 @@ fn editing_an_open_chat_keeps_unreadable_entries_from_a_newer_version() {
     // while keeping the unreadable foreign entry for a newer version.
     let mut app = window.open();
     assert_eq!(offered(&app, card), ["/fixture/notes.txt", "a picture"]);
+    attach_start(&mut app, card, Some("a thread"));
     let target = chat_runtime(&app, card).target;
     drop(app.update(Message::ChatUi(Action::DiscardUnsentAttachments(target))));
     app.carry_changes();
