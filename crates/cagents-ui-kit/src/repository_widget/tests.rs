@@ -16910,16 +16910,36 @@ fn more_names_how_a_diffs_lines_are_drawn() {
     use crate::ui_controls::focuses;
     let card = CardId::new();
     let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
-    let names = element_labels(super::view::diff_reading_choices(card, &runtime));
+    let listed = |runtime: &RepositoryRuntime| {
+        element_labels(super::view::overflow_commands(super::view::file_commands(
+            card, runtime, true,
+        )))
+    };
+    let names = listed(&runtime);
     for expected in ["Wrap long lines", "Ignore whitespace"] {
         assert!(names.iter().any(|name| name == expected), "{names:?}");
     }
+    // So is every editor, none behind another.
+    runtime.set_external_editors(
+        [("code", "VS Code"), ("zed", "Zed")]
+            .map(|(id, name)| crate::sidebar::SidebarEditor {
+                id: id.into(),
+                name: name.into(),
+                icon: id.into(),
+            })
+            .into(),
+    );
+    let names = listed(&runtime);
+    assert!(
+        names.ends_with(&["Open in VS Code".to_owned(), "Open in Zed".to_owned()]),
+        "{names:?}"
+    );
     // Each says whether it is on, as well as showing it with a check.
     for on in [false, true] {
         runtime.set_diff_ignore_whitespace(on);
         assert_eq!(
             toggled(
-                super::view::diff_reading_choices(card, &runtime),
+                super::view::overflow_commands(super::view::file_commands(card, &runtime, true)),
                 "Ignore whitespace"
             ),
             Some(on)

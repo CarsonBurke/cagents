@@ -111,9 +111,6 @@ pub(super) fn whitespace_note_id(card: CardId) -> widget::Id {
     widget::Id::new(format!("repository.{card}.whitespace-note"))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ExternalEditorCommand<'a>(CardId, &'a str);
-
 /// An entry in the editor's context menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EditorMenuCommand {
@@ -258,17 +255,6 @@ pub(super) fn editor_context_menu(
         });
     }
     widget::menu::items(&key_binds, items)
-}
-
-impl widget::menu::Action for ExternalEditorCommand<'_> {
-    type Message = RepositoryAction;
-
-    fn message(&self) -> RepositoryAction {
-        RepositoryAction::OpenExternal {
-            card: self.0,
-            editor_id: self.1.to_owned(),
-        }
-    }
 }
 
 fn toolbar_group<'a>(
@@ -541,32 +527,10 @@ fn file_chrome<'a, M: Clone + 'a>(
     }
     let mut controls: Vec<Element<'_, RepositoryAction>> =
         vec![crate::ui_controls::segmented_controls(modes)];
-    // File actions stay mounted whether or not they can run: an inactive
-    // icon renders muted but keeps its tooltip, so the toolbar never jumps
-    // around as edits, saves, and staging change what is available. What a
-    // pane can never do, such as staging in a folder without Git, is absent.
-    let mut document_actions = Vec::new();
     let mut note_save_as = None;
     // A file on its way keeps Discard and Save in place, inactive, so the
     // controls after them don't shift left and back as each file opens.
     if editable || matches!(runtime.document, DocumentState::Loading { .. }) {
-        document_actions.push(
-            icon_button(
-                Icon::RevertFile,
-                crate::interaction::RichTip::new("Discard unsaved edits").row(
-                    crate::interaction::TipRow::shortcut(
-                        "Undo restores them",
-                        format!("{}+Z", cagents::settings::ModifierNames::CURRENT.primary),
-                    ),
-                ),
-            )
-            .on_press_maybe(
-                runtime
-                    .can_discard_edits()
-                    .then(|| RepositoryAction::DiscardEdits { card }),
-            )
-            .into(),
-        );
         // A note is saved from its buffer, so a write of it under way does
         // not hold Save as back.
         let save_as = (runtime.note && matches!(runtime.document, DocumentState::Editable(_)))
@@ -608,32 +572,6 @@ fn file_chrome<'a, M: Clone + 'a>(
                     .into(),
             );
         }
-    }
-    // Stage and unstage follow the file the buffer is. On a symbolic link
-    // that is the target's row, or nothing when that row has no changes.
-    let subject = runtime.subject_file();
-    let staged = subject.as_ref().is_some_and(|file| file.staged);
-    let unstaged = subject.as_ref().is_some_and(|file| file.unstaged);
-    let staging = if in_header {
-        &[]
-    } else {
-        staging_choices(runtime)
-    };
-    for &(stage, icon, label) in staging {
-        let has_changes = if stage { unstaged } else { staged };
-        document_actions.push(
-            icon_button(icon, label)
-                .on_press_maybe(
-                    (has_changes
-                        && !runtime.mutation_refresh_pending
-                        && !runtime.blocks_navigation())
-                    .then(|| RepositoryAction::StageSelected { card, stage }),
-                )
-                .into(),
-        );
-    }
-    if !document_actions.is_empty() {
-        controls.push(toolbar_group(document_actions));
     }
     // Diff navigation follows the file it compares: view modes, file
     // actions, then diff scope.
@@ -678,56 +616,15 @@ fn file_chrome<'a, M: Clone + 'a>(
             "Show problems",
         ));
     }
-    let mut secondary = Vec::new();
-    if !runtime.standalone
-        && let Some(editor) = runtime.external_editors.first()
-    {
-        let icon = |editor: &crate::sidebar::SidebarEditor| {
-            if Path::new(&editor.icon).is_absolute() {
-                widget::icon::from_path(PathBuf::from(&editor.icon))
-            } else {
-                widget::icon::from_name(editor.icon.clone()).handle()
-            }
-        };
-        let button = icon_button(
-            icon(editor),
-            format!("Open in {} · right-click for other editors", editor.name),
-        )
-        .on_press_maybe(runtime.can_open_external().then(|| {
-            RepositoryAction::OpenExternal {
-                card,
-                editor_id: editor.id.clone(),
-            }
-        }));
-        if runtime.is_saving() {
-            secondary.push(button.into());
-        } else {
-            let entries = runtime
-                .external_editors
-                .iter()
-                .map(|editor| {
-                    widget::menu::Item::Button(
-                        editor.name.clone(),
-                        Some(icon(editor)),
-                        ExternalEditorCommand(card, editor.id.as_str()),
-                    )
-                })
-                .collect();
-            secondary.push(crate::interaction::context_menu(
-                button,
-                widget::menu::items(&HashMap::new(), entries),
-            ));
-        }
-    }
     // The common commands stay visible. File, reading, comparison and external
     // editor commands use a popover rather than clipping an icon rail.
     let primary_count = if editable { 2 } else { 1 };
     let mut overflow: Vec<_> = note_save_as.into_iter().collect();
     overflow.extend(controls.drain(primary_count..));
-    if runtime.source_surface == SourceSurface::Diff {
-        overflow.push(diff_reading_choices(card, runtime));
+    let commands = file_commands(card, runtime, in_header);
+    if !commands.is_empty() {
+        overflow.push(overflow_commands(commands));
     }
-    overflow.extend(secondary);
     overflow.extend(language_choice(card, runtime));
     // Tab doing something other than indenting is a mode the reader turned
     // on, so it stays in sight while it lasts, out of the overflow, and
@@ -818,8 +715,106 @@ fn file_chrome<'a, M: Clone + 'a>(
 /// is chosen so that the controls after it don't move.
 const BASIS_WIDTH: f32 = crate::design::GRID_UNIT * 40.0;
 
-/// How wide the named choices in the toolbar's overflow are.
-const OVERFLOW_CHOICE_WIDTH: f32 = crate::design::GRID_UNIT * 56.0;
+/// How wide the named commands in the toolbar's overflow are.
+const OVERFLOW_COMMAND_WIDTH: f32 = crate::design::GRID_UNIT * 56.0;
+
+/// A command in the toolbar's overflow, by name; muted while it can't run.
+fn overflow_command<'a>(
+    icon: impl Into<widget::icon::Handle>,
+    title: impl Into<Cow<'a, str>>,
+    description: impl Into<Cow<'a, str>> + 'a,
+    enabled: bool,
+    action: RepositoryAction,
+) -> Element<'a, RepositoryAction> {
+    crate::interaction::keyboard_list_row(
+        crate::ui_controls::popover_item(icon, title, description, action.clone())
+            .on_press_maybe(enabled.then_some(action))
+            .width(Length::Fixed(OVERFLOW_COMMAND_WIDTH)),
+    )
+}
+
+/// What the toolbar's overflow offers by name for the file: undoing its edits,
+/// staging it unless the diff's header does (`in_header`), how its diff is
+/// drawn, and the editors to open it in.
+///
+/// Each stays in place whether or not it can run, so nothing jumps around as
+/// edits, saves, and staging change what is available. What a pane can never
+/// do, such as staging in a folder without Git, is absent.
+pub(super) fn file_commands(
+    card: CardId,
+    runtime: &RepositoryRuntime,
+    in_header: bool,
+) -> Vec<Element<'_, RepositoryAction>> {
+    let mut commands = Vec::new();
+    if matches!(
+        runtime.document,
+        DocumentState::Editable(_) | DocumentState::Loading { .. }
+    ) {
+        commands.push(overflow_command(
+            Icon::RevertFile,
+            "Discard unsaved edits",
+            format!(
+                "{}+Z restores them",
+                cagents::settings::ModifierNames::CURRENT.primary
+            ),
+            runtime.can_discard_edits(),
+            RepositoryAction::DiscardEdits { card },
+        ));
+    }
+    // Stage and unstage follow the file the buffer is. On a symbolic link
+    // that is the target's row, or nothing when that row has no changes.
+    let subject = runtime.subject_file();
+    let staged = subject.as_ref().is_some_and(|file| file.staged);
+    let unstaged = subject.as_ref().is_some_and(|file| file.unstaged);
+    let staging = if in_header {
+        &[]
+    } else {
+        staging_choices(runtime)
+    };
+    for &(stage, icon, label) in staging {
+        let has_changes = if stage { unstaged } else { staged };
+        commands.push(overflow_command(
+            icon,
+            label,
+            "",
+            has_changes && !runtime.mutation_refresh_pending && !runtime.blocks_navigation(),
+            RepositoryAction::StageSelected { card, stage },
+        ));
+    }
+    if runtime.source_surface == SourceSurface::Diff {
+        commands.extend(diff_reading_choices(card, runtime));
+    }
+    if !runtime.standalone {
+        commands.extend(runtime.external_editors.iter().map(|editor| {
+            let icon = if Path::new(&editor.icon).is_absolute() {
+                widget::icon::from_path(PathBuf::from(&editor.icon))
+            } else {
+                widget::icon::from_name(editor.icon.clone()).handle()
+            };
+            overflow_command(
+                icon,
+                format!("Open in {}", editor.name),
+                "",
+                runtime.can_open_external(),
+                RepositoryAction::OpenExternal {
+                    card,
+                    editor_id: editor.id.clone(),
+                },
+            )
+        }));
+    }
+    commands
+}
+
+/// The overflow's commands as one list, which the arrow keys step through.
+pub(super) fn overflow_commands(
+    commands: Vec<Element<'_, RepositoryAction>>,
+) -> Element<'_, RepositoryAction> {
+    crate::ui_controls::pointer_moves_focus(crate::interaction::keyboard_list(
+        widget::column::with_children(commands),
+        true,
+    ))
+}
 
 /// The comparison whose notes belong beside its controls. Without lines to
 /// show, the pane says it in their place.
@@ -3045,10 +3040,10 @@ fn diff_basis_select(card: CardId, runtime: &RepositoryRuntime) -> Element<'_, R
 }
 
 /// How a diff's lines are drawn, by name, in the toolbar's overflow.
-pub(super) fn diff_reading_choices<'a>(
+fn diff_reading_choices<'a>(
     card: CardId,
     runtime: &RepositoryRuntime,
-) -> Element<'a, RepositoryAction> {
+) -> [Element<'a, RepositoryAction>; 2] {
     let enabled = runtime.can_change_diff_layout();
     let choice = |icon: Icon,
                   title: &'static str,
@@ -3058,30 +3053,27 @@ pub(super) fn diff_reading_choices<'a>(
         crate::interaction::keyboard_list_row(crate::interaction::pressed(
             crate::ui_controls::popover_choice(icon, title, "", chosen, action.clone())
                 .on_press_maybe(enabled.then_some(action))
-                .width(Length::Fixed(OVERFLOW_CHOICE_WIDTH)),
+                .width(Length::Fixed(OVERFLOW_COMMAND_WIDTH)),
             chosen,
         ))
     };
-    crate::ui_controls::pointer_moves_focus(crate::interaction::keyboard_list(
-        widget::column::with_children([
-            choice(
-                Icon::Wrap,
-                "Wrap long lines",
-                runtime.wraps_diff(),
-                RepositoryAction::ToggleDiffWrap { card },
-            ),
-            choice(
-                Icon::Whitespace,
-                "Ignore whitespace",
-                runtime.diff_ignore_whitespace,
-                RepositoryAction::SetDiffIgnoreWhitespace {
-                    card,
-                    ignore: !runtime.diff_ignore_whitespace,
-                },
-            ),
-        ]),
-        true,
-    ))
+    [
+        choice(
+            Icon::Wrap,
+            "Wrap long lines",
+            runtime.wraps_diff(),
+            RepositoryAction::ToggleDiffWrap { card },
+        ),
+        choice(
+            Icon::Whitespace,
+            "Ignore whitespace",
+            runtime.diff_ignore_whitespace,
+            RepositoryAction::SetDiffIgnoreWhitespace {
+                card,
+                ignore: !runtime.diff_ignore_whitespace,
+            },
+        ),
+    ]
 }
 
 /// The comparisons of a pane whose diff has no header, in its overflow.
