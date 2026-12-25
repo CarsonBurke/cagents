@@ -230,18 +230,10 @@ fn find_saved_agent_in_store(
 }
 
 impl Cagents {
-    fn saved_chat_of_agent(
+    pub(in crate::app) fn saved_chat_of_agent(
         &self,
         agent: &crate::agent_execution::Agent,
     ) -> Option<crate::persistence::SavedConversation> {
-        let Some(crate::agent_execution::HostedSession::Chat(session)) = &agent.session else {
-            return None;
-        };
-        session
-            .launch
-            .session_id
-            .as_deref()
-            .filter(|id| !id.is_empty())?;
         let title = self
             .chrome_ui
             .agent_labels
@@ -249,13 +241,7 @@ impl Cagents {
             .cloned()
             .or_else(|| agent.name.clone())
             .unwrap_or_default();
-        Some(crate::persistence::SavedConversation {
-            card: CardId::from_uuid(agent.id.as_uuid()),
-            title,
-            session: session.clone(),
-            open: false,
-            updated_at_unix_ms: 0,
-        })
+        crate::app::resume_ui::saved_chat_of_agent(agent, title)
     }
 
     /// Opens or resumes the agent whose ID starts with `prefix` from what this
@@ -350,10 +336,24 @@ impl Cagents {
                 self.status = Some(TransientNotice::warning(Raised::Asked, why));
                 return Some(Task::none());
             }
-            return Some(
-                self.reopen_closed_chat(&closed, "")
-                    .unwrap_or_else(Task::none),
-            );
+            if let Some(task) = self.try_reopen_closed_chat(&closed, false) {
+                return Some(task);
+            }
+            if self.automation_for_card(card_id).is_none()
+                && let Some(saved) = self
+                    .workspace_model
+                    .agents
+                    .iter()
+                    .find(|agent| agent.closed && agent.id.as_uuid() == card_id.as_uuid())
+                    .and_then(|agent| self.saved_chat_of_agent(agent))
+            {
+                return Some(self.resume_saved_conversation(saved));
+            }
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                "This agent's pane was closed in this window.",
+            ));
+            return Some(Task::none());
         }
         if let Some(session) = self
             .card_state(card_id)
@@ -459,20 +459,12 @@ impl Cagents {
             .filter(|card| !card.existence.is_open())
             .chain(self.recently_closed.iter().map(|(card, _)| card))
         {
-            if let CardKind::Chat(session) = &card.kind
-                && session.launch.session_id.is_some()
-                && !local.iter().any(|(id, _)| *id == session.id)
+            if let Some(saved) = crate::app::resume_ui::closed_chat(card)
+                && saved.session.launch.session_id.is_some()
+                && !local.iter().any(|(id, _)| *id == saved.session.id)
             {
-                local.push((
-                    session.id,
-                    Destination::Saved(Box::new(crate::persistence::SavedConversation {
-                        card: card.id,
-                        title: card.title.clone(),
-                        session: session.clone(),
-                        open: false,
-                        updated_at_unix_ms: 0,
-                    })),
-                ));
+                let session_id = saved.session.id;
+                local.push((session_id, Destination::Saved(Box::new(saved))));
             }
         }
         let store = self.session.as_ref().map(SessionRuntime::operation_store);
@@ -527,7 +519,7 @@ impl Cagents {
     /// and says why. The lookup and each step to another window can end
     /// long after the click, and what the link opens would take the keyboard
     /// from what was opened meanwhile.
-    fn session_link_held(&self) -> Option<&'static str> {
+    pub(in crate::app) fn session_link_held(&self) -> Option<&'static str> {
         Some(if self.window_exit.update_prepared {
             "An update is being prepared. Open the session link again if it doesn't go ahead."
         } else if self.modal_is_open() {
@@ -1299,5 +1291,36 @@ mod tests {
             notice.message,
             "This agent's pane was closed in this window."
         );
+    }
+
+    #[test]
+    fn open_agent_tab_falls_back_to_closed_agent_session_when_tombstone_lacks_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let tombstone = closed_agent_chat(directory.path(), None);
+        let CardKind::Chat(closed_session) =
+            closed_agent_chat(directory.path(), Some("from-closed-agent-session")).kind
+        else {
+            unreachable!()
+        };
+        let mut agent =
+            crate::agent_execution::Agent::fixture_placed_in(crate::model::ChannelId::new());
+        agent.id = crate::model::AgentId::from_uuid(tombstone.id.as_uuid());
+        agent.closed = true;
+        agent.session = Some(crate::agent_execution::HostedSession::Chat(closed_session));
+        let prefix = agent.id.to_string();
+        Arc::make_mut(&mut app.durable).cards.push(tombstone);
+        app.workspace_model.agents.push(agent);
+
+        drop(app.open_agent_tab(&prefix));
+        assert!(app.status.is_none(), "{:?}", app.status);
+        assert!(app.durable.cards.iter().any(|card| {
+            card.existence.is_open()
+                && matches!(
+                    &card.kind,
+                    CardKind::Chat(chat)
+                        if chat.launch.session_id.as_deref() == Some("from-closed-agent-session")
+                )
+        }));
     }
 }

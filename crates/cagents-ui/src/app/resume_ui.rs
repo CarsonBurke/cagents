@@ -844,13 +844,36 @@ pub(super) fn same_conversation(a: &chat::Session, b: &chat::Session) -> bool {
 }
 
 /// The chat of the closed pane `closed`, as Resume would open it.
-fn closed_chat(closed: &CardState) -> Option<SavedConversation> {
+pub(super) fn closed_chat(closed: &CardState) -> Option<SavedConversation> {
     let CardKind::Chat(session) = &closed.kind else {
         return None;
     };
     Some(SavedConversation {
         card: closed.id,
         title: closed.title.clone(),
+        session: session.clone(),
+        open: false,
+        updated_at_unix_ms: 0,
+    })
+}
+
+/// The chat of `agent` as a closed saved conversation, when its provider
+/// conversation ID is known so Resume can reopen it.
+pub(super) fn saved_chat_of_agent(
+    agent: &crate::agent_execution::Agent,
+    title: String,
+) -> Option<SavedConversation> {
+    let Some(crate::agent_execution::HostedSession::Chat(session)) = &agent.session else {
+        return None;
+    };
+    session
+        .launch
+        .session_id
+        .as_deref()
+        .filter(|id| !id.is_empty())?;
+    Some(SavedConversation {
+        card: CardId::from_uuid(agent.id.as_uuid()),
+        title,
         session: session.clone(),
         open: false,
         updated_at_unix_ms: 0,
@@ -3420,19 +3443,28 @@ impl Cagents {
             })
     }
 
-    /// Reopens the chat of `closed`, a pane this window closed, or goes to the
-    /// open pane that has it since. What it hadn't sent comes back with it.
-    /// `None` for a pane that stays closed, with a notice saying so that ends
-    /// in `remains`: one with neither a conversation nor anything unsent, and
-    /// an automation's, whose run could still be writing its own, unless it is
-    /// open in another pane already.
-    pub(super) fn reopen_closed_chat(
+    /// Reveals another open pane that already holds the conversation of
+    /// `closed`, when one exists.
+    pub(super) fn reveal_closed_chat_elsewhere(
         &mut self,
         closed: &CardState,
-        remains: &str,
+    ) -> Option<Task<Message>> {
+        let (open, session) = self.conversation_open_elsewhere(closed)?;
+        Some(self.reveal_resume_card(open, &session))
+    }
+
+    /// Reopens the chat of `closed`, a pane this window closed, or goes to the
+    /// open pane that has it since. What it hadn't sent comes back with it.
+    /// `None` without warning when `closed` stays closed: one with neither a
+    /// conversation nor anything unsent, or an automation's unless
+    /// `allow_automation` confirms its run is already over.
+    pub(super) fn try_reopen_closed_chat(
+        &mut self,
+        closed: &CardState,
+        allow_automation: bool,
     ) -> Option<Task<Message>> {
         if let Some(entry) = closed_chat(closed)
-            && self.automation_for_card(closed.id).is_none()
+            && (allow_automation || self.automation_for_card(closed.id).is_none())
         {
             let unsettled = self.unsent_unsettled(&entry);
             if !unsettled && self.offers_unsent_work(&entry) {
@@ -3445,8 +3477,22 @@ impl Cagents {
                 return Some(self.resume_saved_conversation(entry));
             }
         }
-        if let Some((open, session)) = self.conversation_open_elsewhere(closed) {
-            return Some(self.reveal_resume_card(open, &session));
+        self.reveal_closed_chat_elsewhere(closed)
+    }
+
+    /// Reopens the chat of `closed`, a pane this window closed, or goes to the
+    /// open pane that has it since. What it hadn't sent comes back with it.
+    /// `None` for a pane that stays closed, with a notice saying so that ends
+    /// in `remains`: one with neither a conversation nor anything unsent, and
+    /// an automation's, whose run could still be writing its own, unless it is
+    /// open in another pane already.
+    pub(super) fn reopen_closed_chat(
+        &mut self,
+        closed: &CardState,
+        remains: &str,
+    ) -> Option<Task<Message>> {
+        if let Some(task) = self.try_reopen_closed_chat(closed, false) {
+            return Some(task);
         }
         self.status = Some(TransientNotice::warning(
             Raised::Asked,

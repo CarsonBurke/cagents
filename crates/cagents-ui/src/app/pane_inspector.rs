@@ -1921,17 +1921,16 @@ impl Cagents {
         let trailing = self.card_trailing_gap(card);
         let sections = self.context_card_view(card, self.pane_inspector_toggle(card, open));
         let dismissible = open && !self.modal_is_open();
-        let sections = if layout == InspectorLayout::Overlay {
-            crate::interaction::focused_key(sections, move |event| {
-                (dismissible && is_escape_press(event)).then_some(Message::ClosePaneInspector(card))
+        let overlay = layout == InspectorLayout::Overlay;
+        // Escape acts on the inspector only once no control inside it (such as
+        // a non-empty search field) has a use for the key.
+        let sections = crate::interaction::focused_unclaimed_key(sections, move |event| {
+            (dismissible && is_escape_press(event)).then_some(if overlay {
+                Message::ClosePaneInspector(card)
+            } else {
+                Message::LeavePaneInspector(card)
             })
-        } else {
-            // It covers nothing, so Escape only leaves it, and only once no
-            // control inside has a use for the key.
-            crate::interaction::focused_unclaimed_key(sections, move |event| {
-                (dismissible && is_escape_press(event)).then_some(Message::LeavePaneInspector(card))
-            })
-        };
+        });
         let surface: Element<'_, Message> =
             widget::container(design::floating_primary_layer(sections).width(Length::Fill))
                 .padding(Padding::ZERO.left(CARD_GAP))

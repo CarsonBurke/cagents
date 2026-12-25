@@ -1143,7 +1143,14 @@ impl TerminalSession {
             && *owned_codex_listener == other.owned_codex_listener
             && *recovery_origin == other.recovery_origin
             && *predecessor == other.predecessor
-            && *launch == other.launch
+            && launch.starts_the_same(&other.launch)
+    }
+
+    /// Whether both name one terminal as one service had it. A holder and a
+    /// service of another version may each know something of a terminal that
+    /// the other leaves out when it repeats it.
+    pub fn same_ownership(&self, other: &Self) -> bool {
+        self.same_terminal(other) && self.continuity.live_proof() == other.continuity.live_proof()
     }
 
     pub fn owns_codex_listener(&self) -> bool {

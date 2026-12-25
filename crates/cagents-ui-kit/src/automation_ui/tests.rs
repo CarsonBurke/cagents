@@ -8898,3 +8898,110 @@ fn an_automation_that_is_gone_is_asked_for_once() {
     assert!(state.take_step().is_none());
     assert!(!state.is_returning() && state.draft.is_none());
 }
+
+#[test]
+fn escape_clears_automation_filter_when_non_empty_and_propagates_when_empty() {
+    use cosmic::iced::advanced::{
+        clipboard,
+        widget::{Operation, operation},
+    };
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Rectangle, Size, keyboard, mouse};
+
+    #[derive(Debug, Clone)]
+    enum Out {
+        Automation(Action),
+        Outer,
+    }
+
+    fn wrap(state: &State) -> Element<'_, Out> {
+        crate::interaction::focused_unclaimed_key(state.view().map(Out::Automation), |event| {
+            crate::ui_controls::is_escape(event).then_some(Out::Outer)
+        })
+    }
+
+    #[derive(Default)]
+    struct Focused(Option<widget::Id>);
+    impl Operation for Focused {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            _: Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if state.is_focused() {
+                self.0 = id.cloned();
+            }
+        }
+    }
+
+    let escape = Event::Keyboard(keyboard::Event::KeyPressed {
+        key: keyboard::Key::Named(keyboard::key::Named::Escape),
+        modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
+        physical_key: keyboard::key::Physical::Unidentified(
+            keyboard::key::NativeCode::Unidentified,
+        ),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+        text: None,
+        repeat: false,
+    });
+    let mut state = State {
+        rows: vec![automation().summary(None)].into(),
+        list_status: ListStatus::Loaded,
+        search: "daily".into(),
+        ..Default::default()
+    };
+    let search_id = widget::Id::new("automations.filter");
+    let size = Size::new(900.0, 700.0);
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+
+    let cache = {
+        let mut ui = UserInterface::build(wrap(&state), size, Cache::new(), &mut renderer);
+        ui.operate(
+            &renderer,
+            &mut operation::focusable::focus::<()>(search_id.clone()),
+        );
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            std::slice::from_ref(&escape),
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [Out::Automation(Action::Search(value))] if value.is_empty()
+            ),
+            "{messages:?}"
+        );
+        let mut focused = Focused::default();
+        ui.operate(&renderer, &mut focused);
+        assert_eq!(focused.0, Some(search_id.clone()));
+        ui.into_cache()
+    };
+
+    state.update(Action::Search(String::new()));
+    assert!(state.search.is_empty());
+    let mut ui = UserInterface::build(wrap(&state), size, cache, &mut renderer);
+    let mut focused = Focused::default();
+    ui.operate(&renderer, &mut focused);
+    assert_eq!(focused.0, Some(search_id));
+    let mut messages = Vec::new();
+    let _ = ui.update(
+        std::slice::from_ref(&escape),
+        mouse::Cursor::Unavailable,
+        &mut renderer,
+        &mut clipboard::Null,
+        &mut messages,
+    );
+    assert!(
+        matches!(messages.as_slice(), [Out::Outer]),
+        "empty Escape should propagate: {messages:?}"
+    );
+}

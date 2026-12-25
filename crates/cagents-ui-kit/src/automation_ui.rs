@@ -5383,14 +5383,14 @@ impl State {
         let body = if listing.is_empty() {
             content
         } else {
-            let mut search = crate::ui_controls::field::search("Filter automations", &self.search)
-                .on_input(Action::Search)
-                .width(Length::Fill);
-            if !self.search.is_empty() {
-                search = search.trailing_icon(crate::ui_controls::field::clear(Action::Search(
-                    String::new(),
-                )));
-            }
+            let search = crate::ui_controls::field::clearable(
+                crate::ui_controls::field::search("Filter automations", &self.search)
+                    .id(widget::Id::new("automations.filter"))
+                    .on_input(Action::Search)
+                    .width(Length::Fill),
+                &self.search,
+                Some(Action::Search(String::new())),
+            );
             let side_by_side = width >= SIDE_BY_SIDE_WIDTH;
             // The field stays put while its rows scroll beneath it.
             let list = widget::column::with_children(vec![
