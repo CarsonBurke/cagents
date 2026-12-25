@@ -2379,6 +2379,7 @@ impl Runtime {
         self.history_estimate.take();
         self.sought = None;
         self.kept_place = None;
+        self.saved_shown = None;
         self.own_message = None;
         self.window_held = false;
         self.deferred_hold = false;

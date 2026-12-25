@@ -148,8 +148,14 @@ impl Runtime {
         if let Some(shown) = self.over_saved_view_already(&read) {
             return shown.clone();
         }
-        let from = read.clone();
-        let read = Arc::unwrap_or_clone(read);
+        // A finished read of a long message installs what is shown again.
+        // That is still the same page, and the reader's next look at it has
+        // to find it so.
+        let from = match self.saved_shown.take() {
+            Some((from, shown)) if Arc::ptr_eq(self.with_kept_place(&shown), &read) => from,
+            _ => read,
+        };
+        let read = (*from).clone();
         let mut shown = (*self.snapshot).clone();
         shown.generation = read.generation;
         shown.items = read.items;
@@ -686,6 +692,47 @@ mod tests {
         assert_eq!(runtime.snapshot.error.as_deref(), Some("fixture: gone"));
         assert_eq!(runtime.snapshot.items.len(), 2);
         assert!(runtime.shows_publication());
+    }
+
+    /// A long message is read whole after its page is shown, and the page is
+    /// then installed with it, once.
+    #[test]
+    fn a_saved_page_stays_installed_after_a_long_message_is_read() {
+        let (mut app, card, _) = unconnected(Provider::Claude);
+        let view = opening(&app, card);
+        let handle = saved(&app, card, page("The shed is tidy."));
+        answer(&mut app, view, Ok(handle.clone()));
+        let runtime = chat_runtime_mut(&mut app, card);
+        preparation::drain_fixture(runtime);
+        Arc::make_mut(&mut runtime.snapshot).error = Some("fixture: gone".into());
+
+        // As `Action::LogicalProseRead` does.
+        let raw = runtime.logical_prose.raw().unwrap();
+        let clock = runtime.source_clock;
+        runtime.install_snapshot(raw, clock);
+        assert_eq!(runtime.snapshot.error.as_deref(), Some("fixture: gone"));
+        assert_eq!(runtime.snapshot.items.len(), 2);
+        assert!(runtime.shows_publication());
+        let (from, _) = runtime.saved_shown.as_ref().unwrap();
+        assert!(Arc::ptr_eq(from, &handle.snapshot()));
+    }
+
+    /// A chat out of sight keeps nothing of the page it showed.
+    #[test]
+    fn a_hidden_saved_page_is_let_go() {
+        let (mut app, card, _) = unconnected(Provider::Claude);
+        let view = opening(&app, card);
+        let handle = saved(&app, card, page("The shed is tidy."));
+        answer(&mut app, view, Ok(handle));
+        let runtime = chat_runtime_mut(&mut app, card);
+        preparation::drain_fixture(runtime);
+        let kept = Arc::downgrade(&runtime.saved_shown.as_ref().unwrap().1);
+
+        runtime.set_visible(false).unwrap();
+        runtime.cool();
+        assert!(runtime.snapshot.items.is_empty());
+        assert!(runtime.saved_shown.is_none());
+        assert!(kept.upgrade().is_none());
     }
 
     /// One line says that a saved conversation is opening, and none invites
