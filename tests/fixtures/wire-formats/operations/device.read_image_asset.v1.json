@@ -1,0 +1,131 @@
+{
+  "client": {
+    "Container": "cagents::device_service::stored_image::Request"
+  },
+  "server": {
+    "Container": "core::result::Result<cagents::device_service::stored_image::Part, cagents::chat::attachment_assets::ReadError>"
+  },
+  "containers": {
+    "cagents::chat::ImageReference": {
+      "Struct": [
+        [
+          "id",
+          "Bytes"
+        ],
+        [
+          "number",
+          "U64"
+        ],
+        [
+          "device",
+          "Bytes"
+        ],
+        [
+          "name",
+          "Str"
+        ],
+        [
+          "sha256",
+          "Str"
+        ],
+        [
+          "extension",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::chat::attachment_assets::ReadError": {
+      "Struct": [
+        [
+          "kind",
+          {
+            "Container": "cagents::chat::attachment_assets::ReadErrorKind"
+          }
+        ],
+        [
+          "message",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::chat::attachment_assets::ReadErrorKind": {
+      "Enum": [
+        [
+          "Invalid",
+          "Unit"
+        ],
+        [
+          "Foreign",
+          "Unit"
+        ],
+        [
+          "Missing",
+          "Unit"
+        ],
+        [
+          "TooLarge",
+          {
+            "Struct": [
+              [
+                "limit",
+                "U64"
+              ]
+            ]
+          }
+        ],
+        [
+          "Storage",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::device_service::stored_image::Part": {
+      "Struct": [
+        [
+          "total",
+          "U64"
+        ],
+        [
+          "bytes",
+          {
+            "Seq": "U8"
+          }
+        ]
+      ]
+    },
+    "cagents::device_service::stored_image::Request": {
+      "Struct": [
+        [
+          "reference",
+          {
+            "Container": "cagents::chat::ImageReference"
+          }
+        ],
+        [
+          "offset",
+          "U64"
+        ]
+      ]
+    },
+    "core::result::Result<cagents::device_service::stored_image::Part, cagents::chat::attachment_assets::ReadError>": {
+      "Enum": [
+        [
+          "Ok",
+          {
+            "Newtype": {
+              "Container": "cagents::device_service::stored_image::Part"
+            }
+          }
+        ],
+        [
+          "Err",
+          {
+            "Newtype": {
+              "Container": "cagents::chat::attachment_assets::ReadError"
+            }
+          }
+        ]
+      ]
+    }
+  }
+}

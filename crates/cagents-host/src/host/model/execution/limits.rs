@@ -23,8 +23,8 @@
 
 use super::{
     AWAITS_CONTINUATION, ExecutionError, Registry, Settler, advance_agent_run_in,
-    continuation_forgone, decode, encode, holds, read_agent, resumes_after_update, take_back_in,
-    update_suspension,
+    continuation_forgone, decode, encode, holds, read_agent, read_list, readable,
+    resumes_after_update, take_back_in, update_suspension,
 };
 use crate::{
     agent::Provider,
@@ -1033,6 +1033,9 @@ pub(in crate::host) struct CutRun {
     /// Whether it still waits to go on, rather than being under way in the
     /// process that took the agent over.
     pub waits: bool,
+    /// Whether it waits for a later version of cagents to be back, so that
+    /// this one doesn't have it go on.
+    pub waits_for_newer: bool,
 }
 
 impl CutRun {
@@ -1076,7 +1079,8 @@ impl Registry {
         let rows = self
             .db
             .prepare_cached(&format!(
-                "SELECT r.id, a.record, l.session, l.stopped_ms, l.stops, l.result, {newer}
+                "SELECT r.id, a.record, l.session, l.stopped_ms, l.stops, l.result, r.record,
+                        a.id, {newer}
                  FROM agent_run_limits l
                  JOIN agent_runs r ON r.id = l.run JOIN agents a ON a.id = r.agent
                  WHERE {HELD} ORDER BY r.rowid",
@@ -1091,32 +1095,41 @@ impl Registry {
                     row.get::<_, u64>(3)?,
                     row.get::<_, u32>(4)?,
                     row.get::<_, String>(5)?,
-                    row.get::<_, bool>(6)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, bool>(8)?,
                 ))
             })
             .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
             .map_err(|error| error.to_string())?;
-        rows.into_iter()
-            .map(
-                |(run, agent, session, stopped_ms, stops, result, waits_for_newer)| {
-                    let agent: Agent = decode(&agent)?;
-                    let cause =
-                        Cause::of(agent.spec.provider, &decode(&result)?).unwrap_or_default();
-                    Ok(HeldRun {
-                        run: run.parse().map_err(|_| "Invalid stored run ID")?,
-                        may_go_on: may_go_on(&self.db, &agent)?,
-                        agent,
-                        session: session.parse().map_err(|_| "Invalid stored session ID")?,
-                        stopped_ms,
-                        cause,
-                        again_ms: cause
-                            .asks_again_after(stops)
-                            .map(|wait| stopped_ms.saturating_add(wait)),
-                        waits_for_newer,
-                    })
-                },
-            )
-            .collect()
+        let mut held = Vec::new();
+        for (run, agent, session, stopped_ms, stops, result, record, id, waits_for_newer) in rows {
+            // One that can't be read stays held.
+            let (Some(agent), Some(_), Some(result)) = (
+                readable("agents", &id, decode::<Agent>(&agent)),
+                readable("agent_runs", &run, decode::<Run>(&record)),
+                readable("agent_run_limits", &run, decode(&result)),
+            ) else {
+                continue;
+            };
+            let Some(may_go_on) = readable("agents", &id, may_go_on(&self.db, &agent)) else {
+                continue;
+            };
+            let cause = Cause::of(agent.spec.provider, &result).unwrap_or_default();
+            held.push(HeldRun {
+                run: run.parse().map_err(|_| "Invalid stored run ID")?,
+                may_go_on,
+                agent,
+                session: session.parse().map_err(|_| "Invalid stored session ID")?,
+                stopped_ms,
+                cause,
+                again_ms: cause
+                    .asks_again_after(stops)
+                    .map(|wait| stopped_ms.saturating_add(wait)),
+                waits_for_newer,
+            });
+        }
+        Ok(held)
     }
 
     /// Whether `run` waits for the daemon to decide how it goes on past the
@@ -1287,16 +1300,19 @@ impl Registry {
         Ok(stopped(&self.db, run)?.is_some_and(|stopped| stopped.cut))
     }
 
-    /// The runs that were cut off and that the daemon has go on by themselves.
+    /// The runs that were cut off and that the daemon has go on by themselves,
+    /// this one or a later version once it is back.
     pub(in crate::host) fn cut_off_runs_going_on(&self) -> Result<Vec<CutRun>, String> {
         let rows = self
             .db
             .prepare_cached(&format!(
-                "SELECT a.record, l.session, r.id, r.state = 'accepted' FROM agent_run_limits l
+                "SELECT a.record, l.session, r.id, r.state = 'accepted',
+                        r.state = 'accepted' AND {newer}, a.id FROM agent_run_limits l
                  JOIN agent_runs r ON r.id = l.run JOIN live_agents a ON a.id = r.agent
                  WHERE l.cut IN ({CUT}, {CUT_COUNTED})
                    AND (r.state = 'accepted'
-                        OR r.state IN ('running', 'waiting') AND a.session_id IS NOT l.session)"
+                        OR r.state IN ('running', 'waiting') AND a.session_id IS NOT l.session)",
+                newer = holds::WAITS_FOR_NEWER,
             ))
             .map_err(|error| error.to_string())?
             .query_map([], |row| {
@@ -1305,31 +1321,40 @@ impl Registry {
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, bool>(3)?,
+                    row.get::<_, bool>(4)?,
+                    row.get::<_, String>(5)?,
                 ))
             })
             .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
             .map_err(|error| error.to_string())?;
         let mut runs = Vec::new();
-        for (agent, session, run, waits) in rows {
-            let agent = decode(&agent)?;
-            if may_go_on(&self.db, &agent)? {
+        for (agent, session, run, waits, waits_for_newer, id) in rows {
+            let Some(agent) = readable("agents", &id, decode(&agent)) else {
+                continue;
+            };
+            if readable("agents", &id, may_go_on(&self.db, &agent)) == Some(true) {
                 runs.push(CutRun {
                     run: run.parse().map_err(|_| "Invalid stored run ID")?,
                     agent,
                     session: session.parse().map_err(|_| "Invalid stored session ID")?,
                     waits,
+                    waits_for_newer,
                 });
             }
         }
         Ok(runs)
     }
 
-    /// The processes those runs were cut off in.
+    /// The processes those runs were cut off in that this version has go on.
     pub(in crate::host) fn cut_off_sessions_going_on(
         &self,
     ) -> Result<BTreeSet<TerminalId>, String> {
         let runs = self.cut_off_runs_going_on()?;
-        Ok(runs.into_iter().map(|cut| cut.session).collect())
+        Ok(runs
+            .into_iter()
+            .filter(|cut| !cut.waits_for_newer)
+            .map(|cut| cut.session)
+            .collect())
     }
 
     /// The run of `agent` that waits to go on after it was cut off, while its
@@ -1441,19 +1466,24 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let records = tx
-            .prepare(
-                "SELECT record FROM agent_runs r
-                 WHERE state IN ('running', 'waiting')
-                   AND NOT EXISTS(SELECT 1 FROM agent_run_update_suspensions u WHERE u.run = r.id)",
-            )
-            .map_err(|error| error.to_string())?
-            .query_map([], |row| row.get::<_, String>(0))
-            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
-            .map_err(|error| error.to_string())?;
+        let runs: Vec<Run> = {
+            let mut query = tx
+                .prepare(
+                    "SELECT id, record FROM agent_runs r
+                     WHERE state IN ('running', 'waiting')
+                       AND NOT EXISTS(SELECT 1 FROM agent_run_update_suspensions u WHERE u.run = r.id)",
+                )
+                .map_err(|error| error.to_string())?;
+            read_list("agent_runs", &mut query, [])?.collect::<Result<_, _>>()?
+        };
         let mut cut = 0;
-        for record in records {
-            cut += usize::from(cut_off(&tx, &decode(&record)?, false, now_ms)?.is_some());
+        for run in runs {
+            // One whose agent, or automation or its firings, can't be read is
+            // not this daemon's work.
+            let goes_on = read_agent(&tx, run.agent).and_then(|agent| may_go_on(&tx, &agent));
+            if readable("agents", &run.agent.to_string(), goes_on).is_some() {
+                cut += usize::from(cut_off(&tx, &run, false, now_ms)?.is_some());
+            }
         }
         tx.commit().map_err(|error| error.to_string())?;
         Ok(cut)

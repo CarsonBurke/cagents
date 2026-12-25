@@ -1270,6 +1270,18 @@ fn a_cut_off_session_goes_on_until_its_run_ends_or_a_person_takes_over() {
         registry.interrupt_unproven_agent_runs(6).unwrap();
         assert_eq!(going_on(&registry), BTreeSet::from([cut]), "{case}");
         assert_eq!(waits(&registry), [true], "{case}");
+        // One that a later version marked doesn't go on here, and can still be
+        // stopped.
+        registry
+            .db
+            .execute(
+                "INSERT INTO holds(subject, feature) VALUES (?1, 'a later one')",
+                [run.to_string()],
+            )
+            .unwrap();
+        assert!(going_on(&registry).is_empty(), "{case}");
+        assert_eq!(waits(&registry), [true], "{case}");
+        registry.db.execute("DELETE FROM holds", []).unwrap();
         if case == "taken over" {
             registry.claim_agent_interaction(agent, None).unwrap();
             assert!(going_on(&registry).is_empty());

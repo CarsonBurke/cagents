@@ -54,16 +54,18 @@ impl Adapter for Codex {
             .cloned()
     }
 
+    fn queue_pending(&self) -> bool {
+        self.queue_pending_at(std::time::Instant::now())
+    }
+
     fn may_begin_by_itself(&self) -> bool {
-        let queue_unsettled = self.pending.values().any(|pending| {
-            matches!(
-                pending,
-                Pending::QueueAdd
-                    | Pending::QueueStart
-                    | Pending::QueueDelete(_)
-                    | Pending::QueueList
-            )
-        });
+        // Keep reopening conservative even after `QUEUE_PENDING_WAIT` expires
+        // for readiness: an unanswered queue request still leaves unknown
+        // whether Codex holds a queued turn.
+        let queue_unsettled = self
+            .pending
+            .values()
+            .any(|pending| pending.queue_since().is_some());
         !self.goals.at_rest()
             || self.queue_available && (queue_unsettled || self.queue_stale || !self.queue_empty)
     }
@@ -378,9 +380,9 @@ impl Adapter for Codex {
                 matches!(
                     pending,
                     Pending::Turn { .. }
-                        | Pending::QueueAdd
-                        | Pending::QueueStart
-                        | Pending::QueueList
+                        | Pending::QueueAdd(_)
+                        | Pending::QueueStart(_)
+                        | Pending::QueueList(_)
                         | Pending::LoginRecovery { .. }
                 )
             })
@@ -484,7 +486,7 @@ impl Adapter for Codex {
                     // The turn has stopped, and what was written since is
                     // about to start the next.
                     None if self.stopped.as_ref().is_some_and(|stopped| !stopped.written.is_empty())
-                        && !self.pending.values().any(|pending| matches!(pending, Pending::QueueStart)) => {}
+                        && !self.pending.values().any(|pending| matches!(pending, Pending::QueueStart(_))) => {}
                     None => return Err("There is no known active Codex turn to interrupt".into()),
                 }
                 self.stop_queue();
@@ -515,9 +517,18 @@ impl Adapter for Codex {
                 if !self.queue_available || !self.direct_input { return Err("Codex queue controls are unavailable".into()); }
                 // It would join the turn that the stop can still interrupt.
                 if matches!(operation, Command::StartQueued { .. }) && self.stop_unconfirmed() { return Err(STILL_STOPPING.into()); }
+                let now = std::time::Instant::now();
                 let (method, id, pending) = match operation {
-                    Command::RemoveQueued { id } => ("thread/queue/delete", id.clone(), Pending::QueueDelete(id)),
-                    Command::StartQueued { id } => ("thread/queue/start", id, Pending::QueueStart),
+                    Command::RemoveQueued { id } => (
+                        "thread/queue/delete",
+                        id.clone(),
+                        Pending::QueueDelete { id, since: now },
+                    ),
+                    Command::StartQueued { id } => (
+                        "thread/queue/start",
+                        id,
+                        Pending::QueueStart(now),
+                    ),
                     _ => unreachable!(),
                 };
                 self.call(&mut step, method, json!({"threadId":self.thread,"queuedSubmissionId":id}), pending)?;
@@ -695,6 +706,13 @@ impl Adapter for Codex {
 const STILL_STOPPING: &str = "Codex is still stopping. Try again in a moment.";
 
 impl Codex {
+    pub(super) fn queue_pending_at(&self, now: std::time::Instant) -> bool {
+        self.pending
+            .values()
+            .filter_map(Pending::queue_since)
+            .any(|since| now.saturating_duration_since(since) < QUEUE_PENDING_WAIT)
+    }
+
     /// Whether an answer from Codex is still waited for. One to a stop that was
     /// given up may never come.
     fn awaits_answer(&self) -> bool {
@@ -799,7 +817,7 @@ impl Codex {
                     step,
                     "thread/queue/add",
                     json!({"threadId":self.thread,"clientUserMessageId":client,"input":input}),
-                    Pending::QueueAdd,
+                    Pending::QueueAdd(std::time::Instant::now()),
                 )?;
                 step.prompt_acknowledgement = Some(PromptAcknowledgement::Pending(sent_request(
                     step,

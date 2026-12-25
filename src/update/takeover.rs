@@ -372,9 +372,9 @@ impl Takeover<'_> {
         let selection = if served_version_root(self.candidate)? == *root {
             None
         } else {
-            let link = Path::new("versions").join(&self.candidate.version);
             let current = fs::read_link(prefix.join("current"))?;
-            Some(CurrentExchange::prepare(prefix, &link, &current)?)
+            let link = self.candidate.link()?;
+            Some(CurrentExchange::prepare(prefix, link, &current)?)
         };
         self.kept.begin(&self.previous)?;
         self.kept.reserve()?;
@@ -569,7 +569,8 @@ impl Takeover<'_> {
         let reason = error.record_message();
         eprintln!("{reason}");
         let new = self.job.version.clone();
-        let old = self.previous.file_name().unwrap_or_default().display();
+        let old = version_named(&self.candidate.prefix, &self.previous)
+            .unwrap_or("the version before it");
         let went_wrong = if self.kept.has_stores() {
             format!("cagents {new} didn't work here")
         } else {

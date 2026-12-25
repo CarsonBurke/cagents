@@ -589,6 +589,17 @@ impl Provider {
         }
     }
 
+    /// A variable that every command a session of this provider runs has, and
+    /// that the provider itself never has, whichever version of cagents
+    /// started it. That needs one that every version drops where it starts a
+    /// provider (see [`is_session_variable`]).
+    pub fn marks_its_commands_with(self) -> Option<&'static str> {
+        match self {
+            Self::Antigravity => Some("ANTIGRAVITY_CONVERSATION_ID"),
+            Self::Omp | Self::Claude | Self::Codex | Self::Muse => None,
+        }
+    }
+
     /// Every executable name this provider is recognised by, its own first.
     pub fn programs(self) -> impl Iterator<Item = &'static str> {
         let adapter = self.adapter();

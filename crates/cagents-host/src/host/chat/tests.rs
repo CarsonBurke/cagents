@@ -971,19 +971,16 @@ IFS= read -r finish < finish
         },
     };
     let (spec, adapter) = chat::protocol::create(&source.launch).unwrap();
-    let prepared = adapter
-        .provider_metadata()
-        .prepared_claude_identity()
-        .unwrap();
+    let prepared = chat::protocol::Prepared::of(&source.launch, adapter.as_ref()).unwrap();
     let weak = Arc::downgrade(&host);
     let owner = Arc::new(std::sync::OnceLock::new());
     let callback_owner = owner.clone();
     let handle = Handle::start_remote_owned(
         spec,
         source.clone(),
-        Some(prepared),
+        prepared,
         BTreeMap::new(),
-        None,
+        Vec::new(),
         move |update| {
             if let Some(instance) = callback_owner.get() {
                 changed_owned(&weak, id, *instance, update);
