@@ -15,13 +15,23 @@ impl Cagents {
     }
 
     pub(super) fn can_travel(&self, travel: Travel) -> bool {
-        self.editor_in_front()
-            .is_some_and(|(_, runtime)| runtime.can_travel(travel))
+        self.editor_in_front().is_some_and(|(card, runtime)| {
+            runtime.can_travel(travel) || travel == Travel::Back && self.is_back_to_edit_card(card)
+        })
     }
 
     /// Goes back to where the editor in front was before its last jump, or
-    /// forward again.
+    /// forward again. Before a comparison opened from an edit card, that was
+    /// the card, whatever its pane showed earlier.
     pub(super) fn travel(&mut self, travel: Travel) -> Task<Message> {
+        if travel == Travel::Back
+            && self
+                .editor_in_front()
+                .is_some_and(|(card, _)| self.is_back_to_edit_card(card))
+            && let Some(returned) = self.return_to_edit_card()
+        {
+            return returned;
+        }
         let Some((card, runtime)) = self.editor_in_front() else {
             return Task::none();
         };

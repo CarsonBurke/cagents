@@ -216,6 +216,12 @@ impl RepositoryRuntime {
         self.next_place(travel).is_some()
     }
 
+    /// How many places there are to go back to, which tells one visit to a
+    /// file from a later one.
+    pub fn places_behind(&self) -> usize {
+        self.trail.back.len()
+    }
+
     /// Whether unsaved text here holds the reader back from the next place
     /// that way, as saving on its own won't resolve.
     pub fn travel_needs_reader(&self, travel: Travel) -> bool {
