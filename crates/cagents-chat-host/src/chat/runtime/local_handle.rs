@@ -882,6 +882,12 @@ impl LocalHandle {
                 if parked {
                     actor.state.lock().unwrap_or_else(|p| p.into_inner()).provider_parked = true;
                 }
+                if closed
+                    && let Some(notice) = actor.adapter.unkept_change_at_exit()
+                    && let Err(error) = actor.record_note(notice)
+                {
+                    tracing::warn!(%error, "a settings change lost at exit could not be noted");
+                }
                 actor.apply(Event::Exited {
                     code: exit.and_then(|status| status.code()),
                 });
