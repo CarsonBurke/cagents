@@ -1365,7 +1365,9 @@ project.
 path, with its staged, changed and new files; `cagents work snapshots` lists the
 names. It is on its branch again, which is made anew if it went too. If the branch
 has moved on or is checked out elsewhere, the worktree is on the commit it was on
-and on no branch. Nothing happens if something is at the path now. Ignored files,
+and on no branch. Nothing happens if something is at the path now. If a later
+worktree there lost its folder, Git may still keep staged changes or commits of
+it, and the message has the commands that bring those back. Ignored files,
 such as `.env`, aren't in a snapshot, and the snapshot stays. The worktree
 appears once all of it is back: if that fails or is interrupted, nothing is left
 behind and you can try again. The repository's

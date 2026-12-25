@@ -10,7 +10,7 @@ use std::{
 
 use crate::{
     process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor},
-    repository::{RepositoryService, WorktreeRecord},
+    repository::{MissingWorktree, RepositoryService, WorktreeRecord},
     work::{Restore, Restored},
     worktree_cleanup::{Progress, underway},
     worktree_content::SNAPSHOT_REFS,
@@ -227,7 +227,7 @@ pub(super) fn unfinished(repository: &Path, path: &Path, progress: &Progress) ->
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => format!(
-            "{what}. Its folder should be {place}. If that is on a disk that isn't connected, connect it and try again. If you deleted that folder, or its disk is gone for good, run {unlock}, then `git -C {project} worktree remove -- {word}` and try again"
+            "{what}. Its folder should be {place}. If that is on a disk that isn't connected, connect it and try again. If you deleted that folder, or its disk is gone for good, run {unlock} and try again"
         ),
         Err(error) => format!(
             "{what}. Its folder should be {place}, which can't be looked at: {error}. Try again once it can"
@@ -268,6 +268,35 @@ pub(super) fn progress(
         return Ok(Some(Progress::Running));
     }
     Ok(progress)
+}
+
+/// Refuses while Git's record of a later worktree in the same place, whose
+/// folder is gone, holds work: the snapshot is of the earlier one.
+fn refuse_losing_later(
+    repository: &Path,
+    later: Option<&WorktreeRecord>,
+    snapshot: &str,
+    cancellation: &CancellationToken,
+) -> Result<(), String> {
+    let Some(later) = later else {
+        return Ok(());
+    };
+    let common = crate::project_location::common_directory(repository).ok_or_else(|| {
+        format!(
+            "Git still has a record of a worktree at {}, whose folder is gone, but the project's repository can't be read. Try again once it can",
+            later.path.display()
+        )
+    })?;
+    MissingWorktree::check_unsaved(
+        &RepositoryService::system("git"),
+        repository,
+        &common,
+        later,
+        &format!(
+            "To leave it as it is, run git stash apply --index {snapshot} in another worktree of the project instead."
+        ),
+        cancellation,
+    )
 }
 
 /// Refuses unless nothing is at `path` and Git may make a worktree there.
@@ -341,10 +370,13 @@ fn ensure_free(
                     shell_word(path)
                 )
             }),
-            None => format!(
-                "Git still has a record of a worktree at {shown}, whose folder is gone. Run {} and try again",
-                remove_command(repository, path)
-            ),
+            None => {
+                refuse_losing_later(repository, registered.as_ref(), snapshot, cancellation)?;
+                format!(
+                    "Git still has a record of a worktree at {shown}, whose folder is gone. Run {} and try again",
+                    remove_command(repository, path)
+                )
+            }
         }),
     }
 }
