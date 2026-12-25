@@ -50,24 +50,25 @@ pub(super) fn suggestion(
         return None;
     }
     let forecast = state.forecasts.accounts.get(&pinned.id);
-    let running_out = [
-        forecast.and_then(|forecast| forecast.session.as_ref()),
-        forecast.and_then(|forecast| forecast.weekly.as_ref()),
-    ]
-    .into_iter()
-    .flatten()
-    .any(|window| {
+    let has_week = pinned
+        .headline(state.now_ms)
+        .is_some_and(|window| window.kind == account::WindowKind::Weekly);
+    let lead_forecast = if has_week {
+        forecast.and_then(|forecast| forecast.weekly.as_ref())
+    } else {
+        forecast.and_then(|forecast| forecast.weekly.as_ref().or(forecast.session.as_ref()))
+    };
+    let running_out = lead_forecast.is_some_and(|window| {
         matches!(
             window.verdict,
             Verdict::RunsOut { .. } | Verdict::Exhausted { .. }
         )
     });
-    let limited = pinned.usage().snapshot.as_ref().is_some_and(|snapshot| {
-        matches!(
-            snapshot.summary_status(state.now_ms),
-            UsageStatus::Limited | UsageStatus::Warning
-        )
-    });
+    let limited = pinned
+        .usage()
+        .snapshot
+        .as_ref()
+        .is_some_and(|snapshot| snapshot.summary(state.now_ms).needs_attention);
     (running_out || limited).then_some((&pinned.id, next))
 }
 
@@ -555,35 +556,51 @@ pub(super) fn meter<'a>(
     }
     let now_seconds = unix_seconds(now) as u64;
     let countdown = reset_countdown(window, now);
-    // When the forecast has the window run out before it resets, or only
-    // its fastest plausible pace does. Without a forecast to go by, a
-    // window near its limit warns with its reset alone; one the forecast has
-    // lasting until its reset needs no warning, however little is left.
-    let low = !dim
+    // "Running low" (warning glyph, warning badge, and accessible label) goes
+    // by the leading window (the main week, or the longest main limit where a
+    // provider reports no week). A shorter limit colours only its own words
+    // when critical or out, and special allowances never show a "Running low"
+    // badge.
+    let is_lead = account.is_none_or(|account| {
+        account.headline(now).is_some_and(|lead| {
+            if !lead.key.is_empty() && !window.key.is_empty() {
+                lead.key == window.key
+            } else {
+                lead.kind == window.kind && lead.label == window.label
+            }
+        })
+    });
+    let reset_passed = window.resets_at.is_some_and(|at| at <= unix_seconds(now));
+    let low = is_lead
+        && !dim
         && account.is_some_and(|account| {
             matches!(
                 account.usage_tone(window, now),
                 ChipTone::Low | ChipTone::Exhausted
             )
         });
-    let (warning, running_low) = match forecast.map(|forecast| forecast.verdict) {
-        Some(Verdict::RunsOut { at, .. }) if at <= now_seconds => {
-            (Some("out now".to_owned()), false)
+    let (warning, running_low) = if is_lead {
+        match forecast.map(|forecast| forecast.verdict) {
+            Some(Verdict::RunsOut { at, .. }) if at <= now_seconds => {
+                (Some("out now".to_owned()), false)
+            }
+            Some(Verdict::RunsOut { at, .. }) => (
+                Some(format!(
+                    "out {}",
+                    cagents_ui_accounts::forecast::approximate_moment(at, now_seconds)
+                )),
+                false,
+            ),
+            Some(Verdict::MayRunOut { .. }) => (Some("may run out".to_owned()), false),
+            Some(Verdict::Exhausted { .. }) => (Some("out now".to_owned()), false),
+            _ if window.used >= 1.0 && !dim => (Some("out now".to_owned()), false),
+            // A forecast that has it last until its reset even at its fastest
+            // pace needs no warning. An idle one makes no such promise.
+            Some(Verdict::LastsUntilReset { .. }) => (None, false),
+            _ => (None, low),
         }
-        Some(Verdict::RunsOut { at, .. }) => (
-            Some(format!(
-                "out {}",
-                cagents_ui_accounts::forecast::approximate_moment(at, now_seconds)
-            )),
-            false,
-        ),
-        Some(Verdict::MayRunOut { .. }) => (Some("may run out".to_owned()), false),
-        Some(Verdict::Exhausted { .. }) => (Some("out now".to_owned()), false),
-        _ if window.used >= 1.0 && !dim => (Some("out now".to_owned()), false),
-        // A forecast that has it last until its reset even at its fastest
-        // pace needs no warning. An idle one makes no such promise.
-        Some(Verdict::LastsUntilReset { .. }) => (None, false),
-        _ => (None, low),
+    } else {
+        (None, false)
     };
     // When the window resets, which the glyph's tone warns of by itself. A
     // window with no reset to give has only the word.
@@ -624,6 +641,32 @@ pub(super) fn meter<'a>(
         .spacing(space::XS)
         .align_y(Alignment::Center)
         .into(),
+        None if !is_lead && !account::is_special_allowance(window) && !dim && !reset_passed => {
+            let ordinary_allowed = account
+                .and_then(|account| account.usage().snapshot.as_ref())
+                .and_then(|snapshot| snapshot.ordinary_usage_allowed);
+            if window.used >= 1.0 && ordinary_allowed != Some(true) {
+                let words = match &countdown {
+                    Some(countdown) if !narrow => format!("out · {countdown}"),
+                    Some(countdown) => countdown.clone(),
+                    None => "out".to_owned(),
+                };
+                design::caption(words)
+                    .class(cosmic::theme::Text::Custom(design::destructive_text))
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                    .into()
+            } else if window.used > account::CRITICAL_FRACTION {
+                design::caption(countdown.unwrap_or_else(|| "low".to_owned()))
+                    .class(cosmic::theme::Text::Custom(design::warning_text))
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                    .into()
+            } else {
+                design::caption(countdown.unwrap_or_default())
+                    .class(cosmic::theme::Text::Custom(design::faint_text))
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                    .into()
+            }
+        }
         None => design::caption(countdown.unwrap_or_default())
             .class(cosmic::theme::Text::Custom(design::faint_text))
             .wrapping(cosmic::iced::widget::text::Wrapping::None)
@@ -665,10 +708,11 @@ pub(super) fn meter<'a>(
         verdict
             .as_ref()
             .filter(|_| {
-                matches!(
-                    forecast.map(|forecast| forecast.verdict),
-                    Some(Verdict::RunsOut { .. } | Verdict::MayRunOut { .. })
-                )
+                is_lead
+                    && matches!(
+                        forecast.map(|forecast| forecast.verdict),
+                        Some(Verdict::RunsOut { .. } | Verdict::MayRunOut { .. })
+                    )
             })
             .map(|words| words.detail.clone()),
     ]

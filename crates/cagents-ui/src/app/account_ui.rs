@@ -3628,9 +3628,10 @@ impl StartsNewWork {
     }
 }
 
-/// What a conversation's footer shows of the account it runs on: the
-/// allowance the account has least of, as a ring in place of an avatar, and
-/// every window and limit reset behind it in words.
+/// What a conversation's footer shows of the account it runs on: the leading
+/// weekly allowance of the models it uses, as a ring in place of an avatar,
+/// with any warning shorter limit beside it and every window and limit reset
+/// behind it in words.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct AccountGauge {
     /// The ring's fill, as the usage display setting states the window:

@@ -46,8 +46,10 @@ pub enum Mark {
     Dot,
 }
 
-/// The palette a state is drawn in. Only what needs the user is yellow, and
-/// only a failure red; work in progress is calm and news is the accent.
+/// The palette a state is drawn in. Yellow is reserved for agents actively
+/// waiting on the user or stopped by a usage limit, red for failures, calm
+/// for work in progress, and the accent for unread updates (both finished and
+/// with an unknown outcome).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
     Activity,
@@ -124,7 +126,7 @@ impl State {
             ),
             Self::Unconfirmed => (
                 Mark::Glyph(Icon::Unconfirmed),
-                Tone::Attention,
+                Tone::News,
                 "Unread update with an unknown outcome",
             ),
             Self::Working => (Mark::Spinner, Tone::Activity, "Working"),
@@ -971,8 +973,10 @@ mod tests {
     }
 
     /// Every state has a mark of its own, so it is told apart without its
-    /// colour, and only what needs the user takes the attention or failure
-    /// tone: work and news never look like a problem.
+    /// colour. Yellow is reserved for active waits and usage limits, red for
+    /// failures, calm for work in progress, and news (including unread runs of
+    /// unknown outcome) takes the accent so it never looks like a waiting
+    /// decision.
     #[test]
     fn each_state_has_its_own_mark_and_only_what_needs_the_user_is_toned_as_such() {
         let expected = [
@@ -986,7 +990,7 @@ mod tests {
             (
                 State::Unconfirmed,
                 Mark::Glyph(Icon::Unconfirmed),
-                Tone::Attention,
+                Tone::News,
             ),
             (
                 State::Limited,

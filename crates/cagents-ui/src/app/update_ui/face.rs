@@ -15,7 +15,19 @@ use crate::{
     },
 };
 
-const CARRY_ON: &str = "Chats and terminals carry on";
+const CARRY_ON: &str = "chats and terminals carry on";
+
+fn chip_label(button: &Button) -> &'static str {
+    match button {
+        Button::Update { .. } => "Update",
+        Button::Updating { .. } => "Updating…",
+        Button::GoingBack { .. } => "Going back…",
+    }
+}
+
+fn chip_tip(button: &Button) -> String {
+    format!("{} — {CARRY_ON}", button.label())
+}
 
 #[derive(Default)]
 pub(super) struct Face {
@@ -24,7 +36,7 @@ pub(super) struct Face {
     pressed: Option<Button>,
     /// The button's label and its shaped width, measured as it changes rather
     /// than on every layout of the tab strip.
-    chip: Option<(String, f32)>,
+    chip: Option<(&'static str, f32)>,
     /// Whether this window said that it was updated, and so also says when
     /// the linked computers have followed.
     said_updated: bool,
@@ -49,10 +61,10 @@ impl Face {
     }
 
     fn measure(&mut self) {
-        let label = self.button().map(|button| button.label());
-        if label.as_ref() != self.chip.as_ref().map(|(label, _)| label) {
+        let label = self.button().map(|button| chip_label(&button));
+        if label != self.chip.map(|(label, _)| label) {
             self.chip = label.map(|label| {
-                let width = chrome_ui::measure_tab_title(&label);
+                let width = chrome_ui::measure_tab_title(label);
                 (label, width)
             });
         }
@@ -223,8 +235,13 @@ impl Cagents {
     pub(super) fn update_stands(&mut self, status: Status) -> Task<Message> {
         let mut task = Task::none();
         let running = &status.here.running;
+        let went_back_by_choice = status
+            .here
+            .updated
+            .as_ref()
+            .is_some_and(|from| precedes(running, from));
         let news = if status.here.updated.is_some() {
-            self.update_ui.face.said_updated = status.all_run().is_none();
+            self.update_ui.face.said_updated = !went_back_by_choice && status.all_run().is_none();
             task = seen(running.clone());
             Some(status.updated())
         } else if self.update_ui.face.said_updated {
@@ -235,8 +252,12 @@ impl Cagents {
             None
         };
         if let Some(news) = news {
-            let mut notice = TransientNotice::success(Raised::Asked, news)
-                .with_key(NoticeKey::Updated(running.clone()));
+            let key = if went_back_by_choice {
+                NoticeKey::WentBackByChoice(running.clone())
+            } else {
+                NoticeKey::Updated(running.clone())
+            };
+            let mut notice = TransientNotice::success(Raised::Asked, news).with_key(key);
             let exceptions = status.exceptions();
             if !exceptions.is_empty() {
                 notice = notice.with_details(exceptions.join("\n"));
@@ -349,20 +370,21 @@ impl Cagents {
 
     pub(super) fn face_control(&self) -> Option<Element<'_, Message>> {
         let button = self.update_ui.face.button()?;
-        let (hint, press) = match &button {
+        let (selected, press) = match &button {
             Button::Update { version } => (
-                CARRY_ON,
+                true,
                 (!self.modal_is_open())
                     .then(|| Message::UpdateUi(Action::UpdateTo(version.clone()))),
             ),
-            Button::Updating { .. } | Button::GoingBack { .. } => (CARRY_ON, None),
+            Button::Updating { .. } | Button::GoingBack { .. } => (false, None),
         };
-        let label = button.label();
+        let label = chip_label(&button);
+        let hint = chip_tip(&button);
         let content = widget::row::with_children(vec![
             widget::icon(Icon::Update.into())
                 .size(design::ROW_ICON_SIZE)
                 .into(),
-            widget::text(label.clone())
+            widget::text(label)
                 .size(design::TEXT_BODY)
                 .line_height(iced::widget::text::LineHeight::Absolute(
                     design::LINE_BODY.into(),
@@ -378,13 +400,17 @@ impl Cagents {
                 .center_y(Length::Fill),
         )
         .name(label)
-        .selected(true)
-        .class(crate::ui_controls::control_style(true, None))
+        .selected(selected)
+        .class(crate::ui_controls::control_style(selected, None))
         .height(design::PRIMARY_CONTROL_SIZE)
         .padding([0.0, space::S])
         .id(widget::Id::new(WAITING_CONTROL_ID))
         .on_press_maybe(press);
-        Some(crate::interaction::tooltip(control, hint))
+        Some(if selected {
+            crate::interaction::tooltip(control, hint)
+        } else {
+            crate::interaction::disabled_tooltip(control, hint)
+        })
     }
 
     /// Whether the service gets new versions and starts them, so that this
