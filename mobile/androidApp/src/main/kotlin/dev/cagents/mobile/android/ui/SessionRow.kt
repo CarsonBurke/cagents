@@ -84,7 +84,7 @@ internal fun SessionRow(
         name.text,
         // A limit says so itself, and until when.
         stateText(session).takeUnless { session.standing == AgentStanding.Limited && failure != null },
-        session.request?.summary?.takeIf { waiting && it.isNotBlank() },
+        (session.request?.summary ?: session.savedRequest)?.takeIf { waiting && it.isNotBlank() },
         provider,
         if (terminal) "in a terminal" else null,
         "open it on the computer".takeIf { !openable },

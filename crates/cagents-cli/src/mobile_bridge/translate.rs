@@ -98,8 +98,18 @@ pub fn projects(model: &WorkspaceModel, name: &mut NameWorktree<'_>) -> Vec<api:
         .collect()
 }
 
-pub fn session(member: &directory::Member, name: &mut NameWorktree<'_>) -> api::Session {
+/// `asks` is what the daemon says it asked to save or schedule that waits for
+/// the person.
+pub fn session(
+    member: &directory::Member,
+    asks: Option<&str>,
+    name: &mut NameWorktree<'_>,
+) -> api::Session {
     let entry = &member.session;
+    let saved_request = asks
+        .filter(|_| waits_for_saved_request(member))
+        .map(decided_on_the_computer);
+    let asks_to_save = saved_request.is_some();
     api::Session {
         id: entry.id.to_string(),
         lineage: entry.lineage.to_string(),
@@ -119,8 +129,16 @@ pub fn session(member: &directory::Member, name: &mut NameWorktree<'_>) -> api::
             .zip(entry.worktree.as_deref())
             .and_then(|(repository, checkout)| worktree(repository, checkout, name)),
         directory: entry.directory.as_ref().map(|path| path_text(path)),
-        activity: activity(entry.state),
-        waiting_for: waiting_for(entry.state),
+        activity: if asks_to_save {
+            api::Activity::Waiting
+        } else {
+            activity(entry.state)
+        },
+        waiting_for: if asks_to_save {
+            Some(api::WaitingFor::Approval)
+        } else {
+            waiting_for(entry.state)
+        },
         background: background(entry.state, member.background.as_ref()),
         standing: standing(member),
         request: member
@@ -128,6 +146,7 @@ pub fn session(member: &directory::Member, name: &mut NameWorktree<'_>) -> api::
             .as_ref()
             .filter(|_| entry.state.waits_on_user() && !member.exited)
             .map(request_summary),
+        saved_request,
         exited: member.exited,
         failure: member.failure.clone().filter(|_| !failure_over(member)),
         limit: member.limit.as_ref().map(|limit| api::SessionLimit {
@@ -154,6 +173,20 @@ pub fn session(member: &directory::Member, name: &mut NameWorktree<'_>) -> api::
         watchable: entry.surface == directory::Surface::Chat && !member.exited,
         terminal_watchable: terminal_provider(member).is_some(),
     }
+}
+
+/// Whether what it asked to save or schedule is what it waits for. What its
+/// provider asks comes first.
+fn waits_for_saved_request(member: &directory::Member) -> bool {
+    !member.exited
+        && !member.session.state.waits_on_user()
+        && member.standing == Some(Standing::Approval)
+}
+
+/// Leads with where to decide it, which a phone that cuts the line then still
+/// says.
+fn decided_on_the_computer(asks: &str) -> String {
+    notifications::presentation::plain_preview(&format!("Decide on your computer: {asks}"))
 }
 
 /// Whether what went wrong is behind it: the person settled it, or a lifted
@@ -219,9 +252,8 @@ pub fn activity(state: ActivityState) -> api::Activity {
 /// What a session is doing where [`activity`] alone would mislead. What waits
 /// for the person comes first, and an exit is said by itself.
 fn standing(member: &directory::Member) -> Option<api::Standing> {
-    let state = member.session.state;
     // An exit is said by itself, however it came about.
-    if state.waits_on_user() || member.exited {
+    if member.exited || member.waits_on_user() {
         return None;
     }
     match member.shown()? {
@@ -1025,7 +1057,15 @@ fn notice(notice: &notifications::Notice) -> api::Notice {
             }
         },
         conversation: content.and_then(|content| nonempty(&content.conversation)),
-        preview: content.and_then(|content| nonempty(&content.preview)),
+        preview: content
+            .and_then(|content| nonempty(&content.preview))
+            .map(|preview| {
+                if event.evidence.is_saved_request() {
+                    decided_on_the_computer(&preview)
+                } else {
+                    preview
+                }
+            }),
         request: content
             .and_then(|content| content.request)
             .map(|request| match request {

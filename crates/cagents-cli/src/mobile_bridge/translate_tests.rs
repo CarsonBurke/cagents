@@ -633,7 +633,7 @@ fn delegated_sessions_show_their_owners() {
         background: None,
         standing: None,
     };
-    let translated = session(&member, &mut unnamed);
+    let translated = session(&member, None, &mut unnamed);
     assert_eq!(translated.id, id.to_string());
     assert_eq!(translated.provider.as_deref(), Some("codex"));
     assert_eq!(translated.activity, api::Activity::Working);
@@ -747,7 +747,7 @@ fn a_session_names_its_place_and_what_it_waits_for() {
         background: None,
         standing: None,
     };
-    let translated = session(&member, &mut by_directory);
+    let translated = session(&member, None, &mut by_directory);
     assert_eq!(
         translated.project_id.as_deref(),
         Some("/home/person/project")
@@ -761,7 +761,7 @@ fn a_session_names_its_place_and_what_it_waits_for() {
     // says only that it waits.
     member.session.worktree = Some("/home/person/project".into());
     member.session.state = ActivityState::Waiting;
-    let translated = session(&member, &mut unnamed);
+    let translated = session(&member, None, &mut unnamed);
     assert_eq!(translated.worktree, None);
     assert_eq!(translated.activity, api::Activity::Waiting);
     assert_eq!(translated.waiting_for, None);
@@ -778,7 +778,7 @@ fn a_session_names_its_place_and_what_it_waits_for() {
         quick: Vec::new(),
     });
     assert_eq!(
-        session(&member, &mut unnamed).request,
+        session(&member, None, &mut unnamed).request,
         Some(api::RequestSummary {
             kind: api::RequestKind::Approval,
             summary: "Move invoices to the new ledger".into(),
@@ -806,7 +806,7 @@ fn a_session_names_its_place_and_what_it_waits_for() {
         }],
     });
     assert_eq!(
-        session(&member, &mut unnamed)
+        session(&member, None, &mut unnamed)
             .request
             .map(|request| request.quick),
         Some(vec![api::QuickAnswer {
@@ -822,10 +822,10 @@ fn a_session_names_its_place_and_what_it_waits_for() {
     member.session.state = ActivityState::Plan;
     // Once it stops waiting, or exits, a summary left behind is not sent.
     member.session.state = ActivityState::Working;
-    assert_eq!(session(&member, &mut unnamed).request, None);
+    assert_eq!(session(&member, None, &mut unnamed).request, None);
     member.session.state = ActivityState::Plan;
     member.exited = true;
-    assert_eq!(session(&member, &mut unnamed).request, None);
+    assert_eq!(session(&member, None, &mut unnamed).request, None);
 }
 
 #[test]
@@ -951,6 +951,18 @@ fn only_unacknowledged_notices_reach_the_phone_newest_first() {
     assert_eq!(sent[0].request, Some(api::RequestKind::Approval));
     assert_eq!(sent[0].title, "Agent needs your attention");
     assert!(sent.iter().all(|notice| notice.asks));
+
+    // What only the computer decides says so, for an app that offers a request.
+    let mut saved = notice(false, "Save the command “Release notes”");
+    saved.event.evidence = notifications::Evidence::saved_request(uuid::Uuid::new_v4());
+    let saved = notices(&notifications::Snapshot {
+        notices: vec![saved],
+        diagnostic: None,
+    });
+    assert_eq!(
+        saved[0].preview.as_deref(),
+        Some("Decide on your computer: Save the command “Release notes”")
+    );
 
     let mut question = notice(false, "question");
     question.event.content.as_mut().unwrap().request = Some(notifications::RequestType::Question);
@@ -1698,7 +1710,7 @@ fn a_phone_is_told_what_an_agent_is_really_doing() {
         standing,
     };
     let told = |member: &directory::Member| {
-        let session = session(member, &mut unnamed);
+        let session = session(member, None, &mut unnamed);
         (session.activity, session.standing, session.failure)
     };
     use ActivityState as Does;
@@ -1800,6 +1812,34 @@ fn a_phone_is_told_what_an_agent_is_really_doing() {
     assert_eq!(told(&gone).1, None);
     gone.standing = Some(Standing::Failed(Failure::Crashed));
     assert_eq!(told(&gone).1, None);
+    // Its provider knows nothing of what it asked to save, at work or not.
+    let asked = Some("Save the command “Release notes”");
+    for (state, activity) in [
+        (Does::Idle, api::Activity::Idle),
+        (Does::Working, api::Activity::Working),
+    ] {
+        let asks = member(state, Some(Standing::Approval), None);
+        let waits = session(&asks, asked, &mut unnamed);
+        assert_eq!(waits.activity, api::Activity::Waiting);
+        assert_eq!(waits.waiting_for, Some(api::WaitingFor::Approval));
+        assert_eq!((waits.standing, waits.request), (None, None));
+        assert_eq!(
+            waits.saved_request.as_deref(),
+            Some("Decide on your computer: Save the command “Release notes”")
+        );
+        // Its provider asked since the sessions were read, which the next
+        // read says with what it asks.
+        let since = session(&asks, None, &mut unnamed);
+        assert_eq!((since.activity, since.waiting_for), (activity, None));
+        // Decided, it goes at once.
+        let decided = member(state, Some(Standing::Idle), None);
+        assert_eq!(session(&decided, asked, &mut unnamed).saved_request, None);
+    }
+    // What its provider asks comes first.
+    let question = member(Does::Question, Some(Standing::Approval), None);
+    let question = session(&question, asked, &mut unnamed);
+    assert_eq!(question.waiting_for, Some(api::WaitingFor::Question));
+    assert_eq!(question.saved_request, None);
     // The person settled this failure on the computer.
     let settled = member(Does::Idle, Some(Standing::Idle), Some("Exited with 1"));
     assert_eq!(told(&settled), (api::Activity::Idle, None, None));

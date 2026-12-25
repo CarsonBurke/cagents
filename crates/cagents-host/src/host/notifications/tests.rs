@@ -2201,7 +2201,11 @@ fn a_saved_request_waits_until_it_is_decided() {
         event.evidence = crate::notifications::Evidence { key, kind };
         event
     };
-    let asks = |id| of(saved_request_key(id), Kind::Waiting);
+    let asks = |id| {
+        let mut event = attention_event(session, "");
+        event.evidence = crate::notifications::Evidence::saved_request(id);
+        event
+    };
     let request = Uuid::new_v4();
 
     handle.record(asks(request));
