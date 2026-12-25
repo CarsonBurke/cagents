@@ -35,7 +35,7 @@ mod state;
 #[cfg(target_os = "linux")]
 pub use entries::Desktop;
 pub use layout::{Install, Lock, Tree};
-pub use list::{Digest, Entry, FileList, LIST_NAME, Part, Patch, Pieces, Span};
+pub use list::{Digest, Entry, FileList, LIST_NAME, Part, Patch, Pieces, Span, version_in};
 pub use start::{CANNOT_RUN, cannot_run};
 pub use state::{Checked, Failed, Staged, State, Target, Wanted, Withdrawn};
 

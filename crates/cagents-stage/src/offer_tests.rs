@@ -5,7 +5,10 @@ use crate::{
 };
 use cagents_install::{Wanted, signature::Purpose};
 use serde_json::json;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::{
+    os::unix::fs::PermissionsExt,
+    sync::{Mutex, MutexGuard, PoisonError},
+};
 
 const OK: &str = "echo '{\"ok\":true}'";
 
@@ -34,6 +37,17 @@ fn alone() -> MutexGuard<'static, ()> {
 
 fn offer(world: &World) -> Result<Option<Tree>> {
     world.stager(false).offer(&mut |_| ())
+}
+
+/// Somebody presses the button for `version`.
+fn want(world: &World, version: &str) {
+    let lock = world.install.lock().unwrap();
+    let wanted = Wanted {
+        version: version.into(),
+        ..Wanted::default()
+    };
+    let press = |state: &mut State| assert!(state.want(wanted));
+    world.install.update_state(&lock, press).unwrap();
 }
 
 fn next(world: &World) -> Option<String> {
@@ -104,17 +118,7 @@ fn a_version_that_cannot_use_the_copies_is_not_offered() {
     assert_eq!(world.install.state().failed.len(), 1);
     // It is left alone from now on, until somebody asks for it.
     assert!(offer(&world).unwrap().is_none());
-    let lock = world.install.lock().unwrap();
-    world
-        .install
-        .update_state(&lock, |state| {
-            state.want(Wanted {
-                version: "0.2.21".into(),
-                ..Wanted::default()
-            });
-        })
-        .unwrap();
-    drop(lock);
+    want(&world, "0.2.21");
     assert_eq!(
         offer(&world).unwrap_err().to_string(),
         "it cannot read your chats"
@@ -212,16 +216,7 @@ fn what_is_spoiled_is_not_fetched_every_hour() {
     world.pieces("0.2.21", flip);
     assert!(offer(&world).unwrap().is_none());
     // Unless somebody asks for it.
-    let lock = world.install.lock().unwrap();
-    let want = Wanted {
-        version: "0.2.21".into(),
-        ..Wanted::default()
-    };
-    world
-        .install
-        .update_state(&lock, |state| assert!(state.want(want)))
-        .unwrap();
-    drop(lock);
+    want(&world, "0.2.21");
     assert_eq!(offer(&world).unwrap().unwrap().version(), "0.2.21");
 }
 
@@ -286,12 +281,15 @@ fn an_older_release_for_everybody_takes_back_the_newer_one() {
     let taken_back = || world.stager(false).taken_back(&tree).unwrap();
     assert_eq!(taken_back(), None);
     world.latest("0.2.20");
-    assert_eq!(
-        taken_back().unwrap(),
-        "cagents 0.2.21 is not offered any more"
-    );
+    let gone = "cagents 0.2.21 is not offered at the moment";
+    assert_eq!(taken_back().unwrap(), gone);
     assert!(offer(&world).unwrap().is_none());
     assert!(next(&world).is_none());
+    // Who pressed the button before that is told so, once.
+    want(&world, "0.2.21");
+    assert_eq!(offer(&world).unwrap_err().to_string(), gone);
+    assert_eq!(world.install.state().wanted, None);
+    assert!(offer(&world).unwrap().is_none());
     // Somebody who asks for this very one gets it, and it stays.
     let asked = Stager {
         first: Some("0.2.21"),
@@ -304,6 +302,46 @@ fn an_older_release_for_everybody_takes_back_the_newer_one() {
     // Until everybody is offered a newer one.
     world.publish("0.2.22", &version("0.2.22", OK), &[]);
     assert_eq!(offer(&world).unwrap().unwrap().version(), "0.2.22");
+}
+
+#[test]
+fn an_offer_goes_before_the_one_that_replaces_it_is_here() {
+    let _alone = alone();
+    let world = World::new("0.2.19", &version("0.2.19", OK));
+    world.publish("0.2.21", &version("0.2.21", OK), &[]);
+    assert!(offer(&world).unwrap().is_some());
+    world.publish("0.2.20", &version("0.2.20", OK), &[]);
+    let flip = |bytes: &mut Vec<u8>| bytes.iter_mut().for_each(|byte| *byte ^= 1);
+    world.pieces("0.2.20", flip);
+    assert!(matches!(offer(&world), Err(Error::Spoiled { .. })));
+    assert!(next(&world).is_none());
+    let checked = world.install.state().checked.unwrap();
+    assert_eq!(checked.version.unwrap(), "0.2.20");
+    assert!(checked.error.is_some());
+}
+
+#[test]
+fn what_was_taken_back_counts_even_if_it_cannot_be_written_down() {
+    let _alone = alone();
+    let world = World::new("0.2.20", &version("0.2.20", OK));
+    world.publish("0.2.21", &version("0.2.21", OK), &[]);
+    let tree = offer(&world).unwrap().unwrap();
+    let withdrawn = json!([{"version": "0.2.21", "reason": "it is slow"}]);
+    let status = json!({"number": 1, "withdrawn": withdrawn});
+    world.say(Purpose::Status, status);
+    let prefix = world.install.prefix();
+    let allow = |mode| fs::set_permissions(prefix, fs::Permissions::from_mode(mode)).unwrap();
+    allow(0o500);
+    let taken_back = world.stager(false).taken_back(&tree);
+    let noted = world.install.state().status_number;
+    allow(0o700);
+    assert_eq!(
+        taken_back.unwrap().unwrap(),
+        "cagents 0.2.21 was taken back: it is slow"
+    );
+    // Root can write everywhere.
+    // SAFETY: it only reads a number.
+    assert_eq!(noted, u64::from(unsafe { libc::geteuid() } == 0));
 }
 
 #[test]

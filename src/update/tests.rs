@@ -1542,14 +1542,8 @@ fn staged_update_always_uses_the_candidate_worker() {
         for window in [&old, &new] {
             for owner in [&old, &third] {
                 assert_eq!(
-                    installed_candidate_version(
-                        window,
-                        &new.version_root,
-                        Some(owner),
-                        protocol,
-                        Some(&proof)
-                    )
-                    .unwrap(),
+                    installed_candidate_version(window, &new, Some(owner), protocol, Some(&proof))
+                        .unwrap(),
                     "new"
                 );
             }
@@ -1559,7 +1553,7 @@ fn staged_update_always_uses_the_candidate_worker() {
     assert_eq!(
         installed_candidate_version(
             &old,
-            &new.version_root,
+            &new,
             Some(&new),
             crate::terminal_ipc::PROTOCOL_VERSION,
             Some(&proof)
@@ -1570,7 +1564,7 @@ fn staged_update_always_uses_the_candidate_worker() {
     assert_eq!(
         installed_candidate_version(
             &old,
-            &new.version_root,
+            &new,
             None,
             crate::terminal_ipc::PROTOCOL_VERSION,
             None
@@ -1585,7 +1579,7 @@ fn staged_update_always_uses_the_candidate_worker() {
     ] {
         let error = installed_candidate_version(
             &new,
-            &new.version_root,
+            &new,
             owner,
             crate::terminal_ipc::PROTOCOL_VERSION,
             proof,
@@ -1594,7 +1588,7 @@ fn staged_update_always_uses_the_candidate_worker() {
         .to_string();
         assert!(error.contains(refusal), "{error}");
     }
-    let error = installed_candidate_version(&new, &new.version_root, Some(&old), 127, Some(&proof))
+    let error = installed_candidate_version(&new, &new, Some(&old), 127, Some(&proof))
         .unwrap_err()
         .to_string();
     assert!(
@@ -1727,6 +1721,71 @@ fn installed_version_must_match_the_running_binary_including_build_metadata() {
     );
 }
 
+/// A version as the background service prepares it: its folder says more than
+/// its version, which its list knows.
+fn prepared_tree(root: &Path, version: &str, suffix: &str, programs: &[&str]) -> String {
+    let name = format!("{version}-0123456789ab{suffix}");
+    let folder = root.join("versions").join(&name);
+    fs::create_dir_all(folder.join("bin")).unwrap();
+    for program in programs {
+        fs::write(folder.join("bin").join(program), b"binary").unwrap();
+    }
+    let hash = "a".repeat(64);
+    let list = serde_json::json!({
+        "schema": 1, "product": "cagents", "version": version,
+        "target": "x86_64-unknown-linux-gnu", "source_commit": "0123abc", "protocol": 332,
+        "pieces": {"name": "cagents.pieces", "size": 10, "sha256": hash},
+        "files": [{"path": "bin/cagents", "mode": 0o755, "size": 6, "sha256": hash,
+                   "part": "base", "piece": {"offset": 0, "size": 4, "sha256": hash}}],
+    });
+    fs::write(folder.join(crate::install::LIST_NAME), list.to_string()).unwrap();
+    name
+}
+
+#[test]
+fn a_version_whose_folder_has_another_name_can_be_updated() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = &directory.path().canonicalize().unwrap();
+    install_tree(root, &["0.1.3"], "0.1.3");
+    let older = root.join("versions/0.1.3/bin/cagents-ui");
+    let version = crate::version();
+    let kinds: [(&str, &[&str]); 2] = [
+        ("", installed::PROGRAMS),
+        ("-base", &["cagents", "cagentsd"]),
+    ];
+    for (suffix, programs) in kinds {
+        let name = prepared_tree(root, version, suffix, programs);
+        let folder = root.join("versions").join(&name);
+        if suffix.is_empty() {
+            installed::write_dictation_fixture(&folder.join("bin"));
+        }
+        fs::remove_file(root.join("current")).unwrap();
+        std::os::unix::fs::symlink(format!("versions/{name}"), root.join("current")).unwrap();
+
+        let cli = root.join("current/bin/cagents");
+        let installation = Installation::from_executable(&cli).unwrap();
+        assert_eq!(installation.version, version);
+        assert_eq!(installation.root, folder);
+        let layout = locate(&cli).unwrap();
+        assert_eq!(layout.link().unwrap(), Path::new("versions").join(&name));
+        assert_eq!(layout.validated_programs().unwrap(), programs);
+        assert_eq!(served_version_root(&layout).unwrap(), folder);
+        assert_eq!(version_named(root, &folder), Some(version));
+        assert_eq!(version_named(&root.join("else"), &folder), None);
+        // An older window learns of the newer one, unless it has none.
+        assert_eq!(
+            superseding_ui_from(&older),
+            suffix.is_empty().then(|| folder.join("bin/cagents-ui"))
+        );
+        // The list says which programs that is; a list that is damaged is no
+        // reason to stop knowing the version.
+        fs::write(folder.join(crate::install::LIST_NAME), "{").unwrap();
+        assert_eq!(locate(&cli).unwrap().version, version);
+        fs::remove_file(folder.join("bin/cagentsd")).unwrap();
+        assert!(locate(&cli).is_err());
+    }
+}
+
 /// Builds complete installations and points `current` at `served`.
 fn install_tree(root: &Path, versions: &[&str], served: &str) {
     fs::write(root.join(".cagents-install-root"), b"cagents install root").unwrap();
@@ -1754,6 +1813,7 @@ fn only_macos_offers_a_newer_version_it_retains() {
     install_tree(root, &["0.1.3", "0.1.4"], "0.1.3");
     let installation = Installation {
         prefix: root.to_path_buf(),
+        root: root.join("versions/0.1.3"),
         version: "0.1.3".into(),
     };
     assert_eq!(
@@ -1993,6 +2053,7 @@ fn unsafe_update_directory_and_symlink_lock_are_rejected() {
     let root = tempfile::tempdir().unwrap();
     let installation = Installation {
         prefix: root.path().into(),
+        root: root.path().join("versions/1.0.0"),
         version: "1.0.0".into(),
     };
     fs::create_dir(root.path().join(".update")).unwrap();
@@ -2297,6 +2358,7 @@ fn transferred_lease_skips_source_prepare_and_survives_installer_start_failure()
     .then(|| LeaseHandoff::wait(&paths, std::process::id()).unwrap());
     let installation = Installation {
         prefix: root.path().into(),
+        root: root.path().join("versions/old"),
         version: "old".into(),
     };
     let selected = if failure == "selected-candidate-probe-timeout" {
@@ -2447,6 +2509,7 @@ if os.environ['CAGENTS_TEST_RECOVERY_FAILURE']=='start-nonzero-with-service': sy
         .unwrap();
         let state = Installation {
             prefix: root.path().into(),
+            root: root.path().join("versions/new"),
             version: "new".into(),
         }
         .state_dir()
@@ -2575,8 +2638,10 @@ if os.environ['CAGENTS_TEST_RECOVERY_FAILURE']=='start-nonzero-with-service': sy
             assert!(reopen.status().unwrap().success());
             assert!(HostLease::is_held(&paths).unwrap());
         }
-        let handoff =
-            settled.and_then(|_| verify_reopened_service(&context, root.path(), &job, None, true));
+        let target = installation.target(&job);
+        let handoff = settled.and_then(|_| {
+            verify_reopened_service(&context, root.path(), &target, &job, None, true)
+        });
         let final_result =
             finish_reopening_windows(root.path(), &mut job, installer_result, handoff, Ok(None));
         finish_worker(root.path(), &mut job, final_result, &mut survivors).unwrap();

@@ -446,8 +446,9 @@ impl UpdateJob {
 }
 
 /// One version directory inside an installation tree, established from a path
-/// alone: `<prefix>/versions/<version>/bin/<executable>` under a privately
-/// owned root that carries the installer's marker.
+/// alone: `<prefix>/versions/<name>/bin/<executable>` under a privately owned
+/// root that carries the installer's marker. The name need not be the version:
+/// see [`crate::install::Tree`].
 ///
 /// This deliberately says nothing about which version the installation is
 /// currently serving. A release update needs the running tree to be the served
@@ -456,51 +457,40 @@ impl UpdateJob {
 pub(crate) struct InstallLayout {
     pub(crate) prefix: PathBuf,
     pub(crate) version_root: PathBuf,
-    version: String,
+    pub(crate) version: String,
 }
 
 impl InstallLayout {
     pub(crate) fn validated_programs(&self) -> Result<&'static [&'static str], UpdateError> {
         installed::validated_programs(&self.version_root)
     }
+
+    /// What `current` says when it selects this version.
+    fn link(&self) -> Result<&Path, UpdateError> {
+        self.version_root
+            .strip_prefix(&self.prefix)
+            .map_err(|_| unsupported_install())
+    }
 }
 
 pub(crate) fn locate(executable: &Path) -> Result<InstallLayout, UpdateError> {
+    use crate::install::{Error, Install};
+
     let executable = executable.canonicalize()?;
-    let bin = executable.parent().ok_or_else(unsupported_install)?;
-    if bin.file_name().is_none_or(|name| name != "bin") {
-        return Err(unsupported_install());
-    }
-    let version_root = bin.parent().ok_or_else(unsupported_install)?;
-    let version = version_root
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(unsupported_install)?;
-    let versions = version_root.parent().ok_or_else(unsupported_install)?;
-    if versions.file_name().is_none_or(|name| name != "versions") {
-        return Err(unsupported_install());
-    }
-    let prefix = versions.parent().ok_or_else(unsupported_install)?;
-    let marker = prefix.join(".cagents-install-root");
-    let meta = fs::symlink_metadata(&marker).map_err(|_| unsupported_install())?;
-    if !meta.is_file()
-        || meta.uid() != unsafe { libc::geteuid() }
-        || meta.len() > 64
-        || fs::read_to_string(marker)?.trim_end_matches('\n') != "cagents install root"
-        || !installed::CORE_PROGRAMS
-            .iter()
-            .all(|name| bin.join(name).is_file())
+    let (install, tree) = Install::of(&executable).map_err(|error| match error {
+        Error::NotInstalled => unsupported_install(),
+        error => error.into(),
+    })?;
+    if !installed::core_programs(tree.root())
+        .iter()
+        .all(|name| tree.program(name).is_file())
     {
         return Err(unsupported_install());
     }
-    let prefix_meta = fs::metadata(prefix)?;
-    if prefix_meta.uid() != unsafe { libc::geteuid() } || prefix_meta.mode() & 0o022 != 0 {
-        return Err(invalid("installation root is not privately owned"));
-    }
     Ok(InstallLayout {
-        prefix: prefix.to_owned(),
-        version_root: version_root.to_owned(),
-        version: version.to_owned(),
+        prefix: install.prefix().to_owned(),
+        version_root: tree.root().to_owned(),
+        version: tree.version().to_owned(),
     })
 }
 
@@ -553,6 +543,8 @@ pub(crate) fn stable_ui_bundle(
 
 struct Installation {
     prefix: PathBuf,
+    /// The folder of the version whose programs do the updating.
+    root: PathBuf,
     version: String,
 }
 impl Installation {
@@ -591,6 +583,7 @@ impl Installation {
         }
         Ok(Self {
             prefix: layout.prefix,
+            root: layout.version_root,
             version: layout.version,
         })
     }
@@ -598,6 +591,25 @@ impl Installation {
     fn state_dir(&self) -> Result<PathBuf, UpdateError> {
         state_dir(&self.prefix)
     }
+
+    /// The version `job` installs. A build that was installed already updates
+    /// to itself, wherever it is; the installer puts a release in a folder
+    /// named after its version.
+    fn target(&self, job: &UpdateJob) -> PathBuf {
+        if self.version == job.version {
+            self.root.clone()
+        } else {
+            self.prefix.join("versions").join(&job.version)
+        }
+    }
+}
+
+/// The version the folder `root` is named for, if it is one of the
+/// installation at `prefix`. It may be damaged or gone; [`locate`] asks one
+/// that has to be whole.
+fn version_named<'a>(prefix: &Path, root: &'a Path) -> Option<&'a str> {
+    let name = root.file_name()?.to_str()?;
+    (root.parent()? == prefix.join("versions")).then(|| crate::install::version_in(name))
 }
 
 fn state_dir(prefix: &Path) -> Result<PathBuf, UpdateError> {
@@ -977,11 +989,12 @@ fn apply_installed_from(window_candidate: Option<&Path>) -> Result<UpdateJob, Up
     let source_layout = if candidate == served {
         layout
     } else {
-        locate(&served.join("bin/cagents-ui"))?
+        locate(&served.join("bin/cagents"))?
     };
     let (version, window_owner_bin) =
         installed_entry_worker(&source_layout, &candidate, window_candidate.is_none())?;
     installation.version = version;
+    installation.root.clone_from(&candidate);
     start_job(
         &installation,
         &installation.version,
@@ -1030,7 +1043,7 @@ fn installed_entry_worker(
     };
     let version = installed_candidate_version(
         window_owner.as_ref().unwrap_or(window),
-        served,
+        &locate(&served.join("bin/cagents"))?,
         owner.as_ref(),
         source.protocol,
         source.proof.as_ref(),
@@ -1045,7 +1058,7 @@ fn installed_entry_worker(
 /// check. The candidate updater rechecks the source and its installed owner.
 fn installed_candidate_version(
     window: &InstallLayout,
-    served: &Path,
+    served: &InstallLayout,
     daemon: Option<&InstallLayout>,
     source_protocol: u16,
     source_proof: Option<&crate::model::HostSessionProof>,
@@ -1055,19 +1068,15 @@ fn installed_candidate_version(
     }
     let replaces_daemon = source_proof.is_some()
         && (source_protocol != crate::terminal_ipc::PROTOCOL_VERSION
-            || daemon.is_some_and(|owner| owner.version_root != served));
-    if !replaces_daemon && served == window.version_root {
+            || daemon.is_some_and(|owner| owner.version_root != served.version_root));
+    if !replaces_daemon && served.version_root == window.version_root {
         return Err(invalid(if source_proof.is_some() {
             "the installed application is already running"
         } else {
             "This version is already installed, but its background service isn't running. Your chats are kept. Open Cagents to start it, or close Cagents first if it is open."
         }));
     }
-    served
-        .file_name()
-        .and_then(|name| name.to_str())
-        .map(str::to_owned)
-        .ok_or_else(unsupported_install)
+    Ok(served.version.clone())
 }
 
 fn installed_daemon_owner(layout: &InstallLayout) -> Result<Option<InstallLayout>, UpdateError> {
@@ -1223,6 +1232,7 @@ fn running_installation() -> Result<Installation, UpdateError> {
     }
     Ok(Installation {
         prefix: layout.prefix,
+        root: layout.version_root,
         version: layout.version,
     })
 }
@@ -1267,11 +1277,7 @@ fn start_job(
         recorded_by: Some(crate::version().into()),
     };
     let log = publish_worker_job(&state, &job, request)?;
-    let executable = installation
-        .prefix
-        .join("versions")
-        .join(&installation.version)
-        .join("bin/cagents");
+    let executable = installation.root.join("bin/cagents");
     match spawn_update_worker(&executable, &id, log, &lock) {
         Ok(mut child) => {
             // spawn confirmed exec; the worker now owns the inherited lease.
@@ -1992,7 +1998,8 @@ fn superseding_ui_from(executable: &Path) -> Option<PathBuf> {
         return None;
     }
     installed::validated_programs(&served).ok()?;
-    Some(served.join("bin/cagents-ui"))
+    // A version for a computer without a screen has none.
+    Some(served.join("bin/cagents-ui")).filter(|ui| ui.is_file())
 }
 
 /// The version directory this installation currently serves.
@@ -2002,7 +2009,7 @@ fn superseding_ui_from(executable: &Path) -> Option<PathBuf> {
 /// Verify the candidate's full set before selecting a different tree.
 fn served_version_root(layout: &InstallLayout) -> Result<PathBuf, UpdateError> {
     let served = layout.prefix.join("current").canonicalize()?;
-    let served_layout = locate(&served.join("bin/cagents-ui"))?;
+    let served_layout = locate(&served.join("bin/cagents"))?;
     if served_layout.prefix != layout.prefix || served_layout.version_root != served {
         return Err(invalid(
             "the installation does not serve a complete version of itself",

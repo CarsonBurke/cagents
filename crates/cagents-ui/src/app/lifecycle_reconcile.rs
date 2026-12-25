@@ -1638,6 +1638,11 @@ impl Cagents {
     /// page - is [`SidebarFocus::None`], which leaves the panel where it is
     /// rather than tearing it down.
     pub(super) fn sidebar_focus(&self) -> SidebarFocus {
+        if self.slots_shown()
+            && let Some(focused) = self.workspace.focused()
+        {
+            return self.slot_sidebar_focus(focused);
+        }
         // The panel reads and changes this computer's checkouts by path; a
         // channel or pane on another device binds none of them, even where
         // the primary has a checkout at the same path, and doesn't keep the
@@ -1671,7 +1676,43 @@ impl Cagents {
                 worktree: worktree.clone(),
             };
         }
-        let Some(card) = self.workspace.focused().and_then(|id| self.card_state(id)) else {
+        self.card_sidebar_focus(self.workspace.focused())
+    }
+
+    /// The focused slot's worktree for the source-control panel. Slots can
+    /// hold panes from different channels and checkouts while
+    /// `durable.active_channel` and `active_workspace` keep naming where
+    /// leaving the workspace returns.
+    fn slot_sidebar_focus(&self, focused: CardId) -> SidebarFocus {
+        if self.card_elsewhere(focused) {
+            return SidebarFocus::Removed;
+        }
+        if let Some(channel) = channels_holding(&self.durable.channels, focused)
+            .next()
+            .map(|channel| channel.id)
+        {
+            if self.channel_elsewhere(channel) {
+                return SidebarFocus::Removed;
+            }
+            if let Some(focus) = self.channel_checkout_focus(channel) {
+                return focus;
+            }
+            if let Some(worktree) = self.channel_directory(channel) {
+                return SidebarFocus::Repository { worktree };
+            }
+        }
+        if let Some(state) = self.card_state(focused)
+            && let Some(worktree) = self.unchanneled_card_worktree(state)
+        {
+            return SidebarFocus::Repository {
+                worktree: worktree.to_path_buf(),
+            };
+        }
+        self.card_sidebar_focus(Some(focused))
+    }
+
+    fn card_sidebar_focus(&self, focused: Option<CardId>) -> SidebarFocus {
+        let Some(card) = focused.and_then(|id| self.card_state(id)) else {
             return SidebarFocus::None;
         };
         match &card.kind {
