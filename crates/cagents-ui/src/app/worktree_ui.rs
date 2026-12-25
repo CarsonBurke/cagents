@@ -1416,6 +1416,28 @@ impl Cagents {
             }
             channel.focused = Some(card);
         }
+        // A directory under no listed row may lead into one by a link, which
+        // decides whether the pane is marked as working elsewhere.
+        if let Some(directory) = self.card_state(card).and_then(card_directory)
+            && self.worktree_paths.row_of(directory).is_none()
+        {
+            let directory = directory.to_path_buf();
+            self.resolve_pane_directory(&directory, crate::device::is_remote());
+        }
+    }
+
+    /// The canonical form of a new pane's `directory`, read once and kept.
+    fn resolve_pane_directory(&mut self, directory: &Path, remote: bool) -> Option<PathBuf> {
+        if let Some(cached) = self
+            .known_worktree_roots
+            .cached_canonical(directory, remote)
+        {
+            return cached;
+        }
+        let resolved = resolve_local_alias(directory, remote);
+        self.known_worktree_roots
+            .record_directory_alias(directory.to_path_buf(), resolved.clone());
+        resolved
     }
 
     /// The view a new terminal or conversation at `directory` opens in. A
@@ -1500,18 +1522,7 @@ impl Cagents {
             {
                 self.known_worktree_roots.resolve_new(&self.worktree_paths);
             }
-            let resolved = match self
-                .known_worktree_roots
-                .cached_canonical(&directory, remote)
-            {
-                Some(cached) => cached,
-                None => {
-                    let resolved = resolve_local_alias(&directory, remote);
-                    self.known_worktree_roots
-                        .record_directory_alias(directory.clone(), resolved.clone());
-                    resolved
-                }
-            };
+            let resolved = self.resolve_pane_directory(&directory, remote);
             directory_owner(
                 &self.known_worktree_roots,
                 &self.worktree_paths,
@@ -2308,19 +2319,12 @@ impl Cagents {
         let resolved = if listed.is_none() {
             self.known_worktree_roots
                 .cached_canonical(directory, crate::device::is_remote())
+                .flatten()
         } else {
             None
         };
-        let found = listed.or_else(|| {
-            self.worktree_paths
-                .row_above(resolved.as_ref()?.as_deref()?)
-        });
+        let found = listed.or_else(|| self.worktree_paths.row_above(resolved.as_deref()?));
         let Some((at, project, row)) = found else {
-            // A pane filed nowhere else may be at home through a link that
-            // isn't resolved yet.
-            if resolved.is_none() && !self.durable.card_scopes.contains_key(&card.id) {
-                return None;
-            }
             let home = self.sidebar_model.project(shown_in)?;
             let is_folder = home.kind == ProjectKind::Folder;
             let outside = home.unreachable.is_none()

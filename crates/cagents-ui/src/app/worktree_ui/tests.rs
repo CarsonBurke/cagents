@@ -2441,7 +2441,7 @@ fn a_terminal_opened_outside_a_folder_project_is_marked_with_where_it_works() {
         };
         drop(app.add_terminal_recipe(session.launch.clone()));
         let shell = app.workspace.focused().unwrap();
-        app.refresh_worktree_owners(None);
+        app.refresh_worktree_paths();
         drop(app.sync_chrome());
         app.card_chrome[&shell].works_in.clone()
     };
