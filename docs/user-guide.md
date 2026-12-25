@@ -1294,10 +1294,10 @@ If those commits can't be read, the worktree stays. `--discard` removes it
 without them and without anything unsaved in it, so commit what you want to keep
 on a branch first.
 
-Files you discarded in the app can be put back with **Undo** for 7 days. They are
-kept in a folder above the worktree or, where none is suitable, in Git's directory
-for it. From there they would go with the worktree, and no snapshot holds them, so
-the plan says how many there are, or that this can't be read, and the removal stops.
+Files you discarded in the app can be put back with **Undo** for 7 days, unless you
+dismissed that. They are kept in a folder above the worktree or, where none is
+suitable, in Git's directory for it. From there they would go with the worktree, and
+no snapshot holds them, so the plan says how many there are, or that this can't be read, and the removal stops.
 `--discard` also removes the worktree without those.
 
 ```sh
