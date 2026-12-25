@@ -3423,7 +3423,7 @@ impl Cagents {
         }
     }
 
-    /// In `/` mode, a command list not read yet, or that could not be.
+    /// In `/` mode, a command list not read yet, empty, or that could not be.
     fn command_catalog_caption(&self, query: &str) -> Option<String> {
         if self.palette_is_picker() || palette_query(query).0 != Some('/') {
             return None;
@@ -3431,6 +3431,11 @@ impl Cagents {
         match &self.commands.catalog {
             crate::command_ui::Catalog::Reading if self.commands.rows.is_empty() => {
                 Some("Loading commands…".into())
+            }
+            crate::command_ui::Catalog::Read
+                if self.commands.rows.is_empty() && palette_query(query).1.is_empty() =>
+            {
+                Some("No saved commands yet.".into())
             }
             crate::command_ui::Catalog::Failed(error) => Some(format!(
                 "Commands couldn't be loaded. {}",
