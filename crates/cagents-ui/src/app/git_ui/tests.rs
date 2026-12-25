@@ -1956,6 +1956,43 @@ fn a_created_pull_request_shows_at_once() {
     assert!(app.refresh_ui.is_stale(project));
 }
 
+/// It is a row like the ones GitHub listed: what is seen of it since shows.
+#[test]
+fn a_created_pull_request_shows_that_it_merged() {
+    use crate::{sidebar::WorktreePullRequestState as Shown, work::Read};
+    let directory = tempfile::tempdir().unwrap();
+    let (snapshot, key, found) = archived_fixture(directory.path());
+    let mut created = found.pull_request;
+    created.state.0 = "OPEN".into();
+    let (mut app, project) = catalog_app(&snapshot);
+    apply_local(&mut app.sidebar_model.projects[0], &snapshot, None);
+    drop(app.update_git(Action::Remote {
+        project: project.id,
+        generation: 1,
+        result: Ok(RemoteRead {
+            availability: GitHubAvailability::Ready {
+                repository_key: key,
+                pull_requests: Vec::new(),
+                read: Some(Read::new("me", 1)),
+            },
+            archived: ArchivedPrRefresh::default(),
+            binding: None,
+        }),
+    }));
+    let badge = |app: &Cagents| {
+        let row = &app.sidebar_model.projects[0].worktrees[0];
+        row.pull_request().and_then(|row| row.state)
+    };
+    drop(app.show_created_pull_request(project.id, Some(&created)));
+    assert_eq!(badge(&app), Some(Shown::Open));
+
+    let mut merged = created;
+    merged.state.0 = "MERGED".into();
+    merged.updated_at = "2026-01-02T00:00:00Z".into();
+    app.observe_pull_requests(|seen| seen.take_listed([(&merged, Some(Read::new("me", 2)))]));
+    assert_eq!(badge(&app), Some(Shown::Merged));
+}
+
 #[test]
 fn descendant_commit_revalidates_archived_pr_in_local_worker() {
     let directory = tempfile::tempdir().unwrap();

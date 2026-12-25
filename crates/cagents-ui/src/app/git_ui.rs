@@ -2162,7 +2162,7 @@ impl Cagents {
         let GitHubAvailability::Ready {
             repository_key,
             pull_requests,
-            ..
+            read,
         } = &mut availability
         else {
             return false;
@@ -2189,7 +2189,12 @@ impl Cagents {
         // GitHub lists the newest first.
         pull_requests.insert(0, (created.clone(), created.check_summaries()));
         let mut rows = row.pull_requests.clone();
-        rows.insert(0, SidebarPullRequest::from_github(project, created));
+        // As read by who read the rest, so that a merge or a close seen since
+        // shows on it too.
+        rows.insert(
+            0,
+            SidebarPullRequest::from_github(project, created).read_by(*read),
+        );
         row.replace_pull_requests(rows);
         if let Some(entry) = self.refresh_ui.git.entries.get(&project) {
             let snapshot = &entry.snapshot;
