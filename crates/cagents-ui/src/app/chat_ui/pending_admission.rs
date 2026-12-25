@@ -561,6 +561,7 @@ impl Cagents {
                 resume_committed: false,
                 shared_attachment: None,
                 reopening_admission: Some((scope, proof.clone())),
+                behind: None,
             })),
         );
         let sender = self.chat_ui.sender.clone();

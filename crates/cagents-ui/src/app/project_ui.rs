@@ -1145,12 +1145,21 @@ impl Cagents {
             let scope = self.project_session_scope(project);
             let project_sessions = self.project_session_ownership(project);
             let unpublished = self.unpublished_project_cards(project);
-            let pending = self.durable.cards.iter().any(|card| {
-                card.existence.is_open()
-                    && !unpublished.contains(&card.id)
-                    && self.project_owns_card(project, card, &scope)
-                    && (self.pending_terminal_spawn(card.id) || self.chat_start_in_flight(card.id))
-            });
+            let owned = self
+                .durable
+                .cards
+                .iter()
+                .filter(|card| {
+                    card.existence.is_open()
+                        && !unpublished.contains(&card.id)
+                        && self.project_owns_card(project, card, &scope)
+                })
+                .map(|card| card.id)
+                .collect::<Vec<_>>();
+            self.chat_ui.give_up_waiting(owned.iter().copied());
+            let pending = owned
+                .iter()
+                .any(|&card| self.pending_terminal_spawn(card) || self.chat_start_in_flight(card));
             if pending {
                 if self.project_ui.close_started[&project].elapsed() > Duration::from_secs(45) {
                     self.project_ui.close_failed.insert(project);
@@ -2693,11 +2702,18 @@ impl Cagents {
             }
             return Task::none();
         }
-        if self.durable.cards.iter().any(|card| {
-            card.existence.is_open()
-                && card_belongs_to(card, &target.path)
-                && (self.pending_terminal_spawn(card.id) || self.chat_start_in_flight(card.id))
-        }) {
+        let inside = self
+            .durable
+            .cards
+            .iter()
+            .filter(|card| card.existence.is_open() && card_belongs_to(card, &target.path))
+            .map(|card| card.id)
+            .collect::<Vec<_>>();
+        self.chat_ui.give_up_waiting(inside.iter().copied());
+        if inside
+            .iter()
+            .any(|&card| self.pending_terminal_spawn(card) || self.chat_start_in_flight(card))
+        {
             return cosmic::task::future(async move {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 Message::ProjectUi(Action::AwaitSessions(target, Box::new(capture)))
