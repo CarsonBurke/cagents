@@ -22,7 +22,7 @@ use cagents_ui_kit::{
     pull_request_review::{self, ReviewSource},
     repository_widget::{
         self, ClosingSave, CompletionTarget, HunkStaging, LspIntent, RepositoryAction,
-        RepositoryRuntime, UnsavedText,
+        RepositoryFile, RepositoryRuntime, UnsavedText,
     },
     sidebar::{
         self, ActiveWorktreeKey, FileCommand, FileSearch, FolderListing, MutationKind,

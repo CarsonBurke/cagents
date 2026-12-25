@@ -1158,6 +1158,14 @@ impl Editor {
                 tab.suppress_editor_focus = None;
             }
         }
+        // Comes before saving or leaving anything here: this tab keeps what
+        // it shows when the change belongs to another.
+        if let Some(tab) = self.tab(id) {
+            let file = tab.runtime.descriptor.worktree.join(path.as_path());
+            if let Some(owner) = self.file_owner(&file).filter(|owner| *owner != id) {
+                return self.open_change_in_owner(id, owner, path, area, origin);
+            }
+        }
         let travel = match origin {
             OpenOrigin::History(direction, _) => Some(direction),
             OpenOrigin::Initial(_) | OpenOrigin::Visit => None,
@@ -1201,36 +1209,11 @@ impl Editor {
         let Some(tab) = self.tab_mut(id) else {
             return Task::none();
         };
-        let Some((file, basis)) = tab
-            .sidebar
-            .source_control
-            .as_ref()
-            .and_then(|source| source.working_diff_target(path, area))
-        else {
+        let Some((file, basis)) = tab.working_diff_target(path, area) else {
             return Task::none();
         };
-        let file_name = path
-            .as_path()
-            .file_name()
-            .unwrap_or(path.as_path().as_os_str())
-            .to_string_lossy()
-            .into_owned();
         let changed = tab.runtime.selected_path() != Some(path.as_path());
-        tab.title = file_name;
-        // The row may not exist on disk. Record it anyway, so the session and
-        // the language-server document follow this change rather than the
-        // file that was open before the click.
-        tab.owned_file = Some(tab.runtime.descriptor.worktree.join(path.as_path()));
-        tab.opened_symlinks.clear();
-        tab.deleted = false;
-        tab.pending_file = None;
-        tab.clear_pending_view();
-        let task = repository_task(tab.runtime.update(RepositoryAction::OpenWorkingDiff {
-            card: id,
-            file,
-            basis,
-        }));
-        tab.sync_file_selection();
+        let task = tab.show_working_change(file, basis);
         if !matches!(origin, OpenOrigin::Initial(_))
             && (travel.is_some() || (changed && self.active == Some(id)))
             && let Some(previous) = previous
@@ -1239,6 +1222,66 @@ impl Editor {
             self.active = Some(id);
         }
         task
+    }
+
+    /// Opens a change listed in `id` in the tab that already has its file. A
+    /// second copy would take edits of its own, and the two would overwrite
+    /// or conflict with each other. Edits not saved yet stay on screen there
+    /// instead of the change.
+    fn open_change_in_owner(
+        &mut self,
+        id: CardId,
+        owner: CardId,
+        path: &RepoPath,
+        area: cagents::repository::ChangeArea,
+        origin: OpenOrigin,
+    ) -> Task<Message> {
+        // A tab opening in the background must not steal a later selection.
+        if matches!(origin, OpenOrigin::Initial(_)) && self.active != Some(id) {
+            return Task::none();
+        }
+        let Some(tab) = self.tab(id) else {
+            return Task::none();
+        };
+        // The list that was clicked is the fresher one: a tab in the
+        // background is not refreshed until it is shown.
+        let Some((file, basis)) = tab.working_diff_target(path, area) else {
+            return Task::none();
+        };
+        let root = tab.runtime.descriptor.worktree.clone();
+        let opened = root.join(path.as_path());
+        if let OpenOrigin::History(direction, _) = origin
+            && let Some(from) = self.current().map(Tab::location)
+        {
+            self.history.depart(from, Some(direction));
+            self.active = Some(owner);
+        }
+        let select = self.select_tab(owner);
+        let shown = match self.tab_mut(owner) {
+            Some(tab) if tab.git && tab.runtime.descriptor.worktree == root => {
+                if tab.runtime.blocks_navigation() {
+                    // Still leaving another file for this one: the change
+                    // opens once that file is saved. An open of anything
+                    // else gives way to this one.
+                    tab.pending_file = tab
+                        .pending_file
+                        .take()
+                        .filter(|pending| pending.canonical.as_ref() == Some(&opened))
+                        .map(|pending| PendingFile {
+                            origin: OpenOrigin::Visit,
+                            path: path.as_path().to_owned(),
+                            change: Some(area),
+                            ..pending
+                        });
+                    Task::none()
+                } else {
+                    tab.show_working_change(file, basis)
+                }
+            }
+            // Opened from another folder, it has no such change to show.
+            _ => Task::none(),
+        };
+        Task::batch([select, shown, self.focus_active_editor()])
     }
 
     pub(super) fn resume_pending_files(&mut self) -> Task<Message> {

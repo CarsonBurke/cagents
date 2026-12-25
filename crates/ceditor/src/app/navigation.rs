@@ -34,6 +34,48 @@ impl Tab {
         self.sync_file_selection();
     }
 
+    /// What to compare for the change listed at `path` in `area`.
+    pub(super) fn working_diff_target(
+        &self,
+        path: &RepoPath,
+        area: ChangeArea,
+    ) -> Option<(RepositoryFile, DiffBasis)> {
+        self.sidebar
+            .source_control
+            .as_ref()?
+            .working_diff_target(path, area)
+    }
+
+    /// Shows a change's diff in place of what the tab shows, which must have
+    /// nothing left to save.
+    pub(super) fn show_working_change(
+        &mut self,
+        file: RepositoryFile,
+        basis: DiffBasis,
+    ) -> Task<Message> {
+        self.title = file
+            .path
+            .file_name()
+            .unwrap_or(file.path.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        // The row may not exist on disk. Record it anyway, so the session and
+        // the language-server document follow this change rather than the
+        // file that was open before the click.
+        self.owned_file = Some(self.runtime.descriptor.worktree.join(&file.path));
+        self.opened_symlinks.clear();
+        self.deleted = false;
+        self.pending_file = None;
+        self.clear_pending_view();
+        let task = repository_task(self.runtime.update(RepositoryAction::OpenWorkingDiff {
+            card: self.id,
+            file,
+            basis,
+        }));
+        self.sync_file_selection();
+        task
+    }
+
     pub(super) fn sync_file_selection(&mut self) {
         if let Some(key) = self.navigation.active_worktree().cloned() {
             let basis = self

@@ -9475,6 +9475,108 @@ fn opening_a_change_tracks_that_file_instead_of_the_one_already_open() {
     );
 }
 
+/// A repository tab on its folder, and another holding `notes.txt`, which
+/// both list as changed. The folder tab is in front.
+fn a_changed_file_open_in_another_tab(root: &Path) -> (Editor, CardId, CardId) {
+    use cagents::repository::{ChangeArea, ChangeKind};
+    std::fs::write(root.join("notes.txt"), "alpha\n").unwrap();
+    let entries = || {
+        vec![changed_path(
+            "notes.txt",
+            None,
+            ChangeArea::Unstaged,
+            ChangeKind::Modified,
+        )]
+    };
+    let mut app = editor();
+    app.settings.editor_auto_save = false;
+    let owner = open_git(&mut app, root, Some("notes.txt"), entries());
+    file_loaded(&mut app, owner, root, "notes.txt");
+    let folder = open_git(&mut app, root, None, entries());
+    files_loaded(&mut app, folder);
+    assert_ne!(owner, folder);
+    (app, folder, owner)
+}
+
+#[test]
+fn a_change_opens_in_the_tab_that_already_has_its_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let (mut app, folder, owner) = a_changed_file_open_in_another_tab(root);
+    open_change(&mut app, folder, "notes.txt", ChangeArea::Unstaged);
+    assert_eq!(app.active, Some(owner));
+    assert!(app.tab(owner).unwrap().runtime.shows_diff());
+    let clicked = app.tab(folder).unwrap();
+    assert_eq!(
+        clicked.runtime.selected_path(),
+        None,
+        "a second copy opened"
+    );
+    assert!(clicked.owned_file.is_none());
+    // Back returns to the folder the change was chosen in.
+    drop(app.update(Message::Navigate(Direction::Back)));
+    assert_eq!(app.active, Some(folder));
+}
+
+#[test]
+fn a_change_to_a_file_with_unsaved_edits_elsewhere_shows_those_edits() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let (mut app, folder, owner) = a_changed_file_open_in_another_tab(root);
+    paste(&mut app, owner, "typed ");
+    open_change(&mut app, folder, "notes.txt", ChangeArea::Unstaged);
+    assert_eq!(app.active, Some(owner));
+    let tab = app.tab(owner).unwrap();
+    assert!(tab.runtime.is_dirty());
+    assert_eq!(tab.runtime.editor_text().as_deref(), Some("typed alpha\n"));
+    assert_eq!(app.tab(folder).unwrap().runtime.selected_path(), None);
+}
+
+#[test]
+fn back_to_a_change_another_tab_took_over_goes_to_that_tab() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let (mut app, folder, owner) = a_changed_file_open_in_another_tab(root);
+    drop(app.update(Message::CloseTab(owner)));
+    // The change is read here, then left for the folder.
+    open_change(&mut app, folder, "notes.txt", ChangeArea::Unstaged);
+    drop(
+        app.update(Message::Repository(RepositoryAction::BackToFiles {
+            card: folder,
+        })),
+    );
+    assert_eq!(app.tab(folder).unwrap().runtime.selected_path(), None);
+    // Its file opens in a tab of its own meanwhile.
+    let taken = open_git(
+        &mut app,
+        root,
+        Some("notes.txt"),
+        vec![changed_path(
+            "notes.txt",
+            None,
+            ChangeArea::Unstaged,
+            cagents::repository::ChangeKind::Modified,
+        )],
+    );
+    file_loaded(&mut app, taken, root, "notes.txt");
+    drop(app.update(Message::Select(folder)));
+    // Back over the two selections to the change itself.
+    for _ in 0..2 {
+        drop(app.update(Message::Navigate(Direction::Back)));
+    }
+    assert_eq!(app.active, Some(folder));
+    drop(app.update(Message::Navigate(Direction::Back)));
+    assert_eq!(app.active, Some(taken));
+    assert_eq!(
+        app.tab(folder).unwrap().runtime.selected_path(),
+        None,
+        "a second copy opened"
+    );
+    // The step was taken: Forward leads to where Back was pressed.
+    drop(app.update(Message::Navigate(Direction::Forward)));
+    assert_eq!(app.active, Some(folder));
+}
+
 /// A plain folder with `a.txt` and `b.txt`, nested in a private parent
 /// as a real checkout is, and a tab open on `a.txt` with an unsaved
 /// edit.
