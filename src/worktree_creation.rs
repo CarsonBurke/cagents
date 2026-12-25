@@ -13,6 +13,7 @@
 //! optional fields, which the frames' own encoding cannot.
 
 use crate::{
+    git_lock,
     linear::IssuePreview,
     model::OperationId,
     process::{ProcessFailure, ProcessFailureKind},
@@ -317,7 +318,7 @@ fn setup(repository: &Path, cancel: &CancellationToken) -> Result<Option<Setup>,
     if !repository.exists() {
         return Ok(None);
     }
-    let Ok(primary) = worktree_setup::primary_checkout(repository, cancel) else {
+    let Some(primary) = git_lock::primary_checkout(repository, cancel)? else {
         return Ok(None);
     };
     let Some(plan) = worktree_setup::load(&primary).map_err(|error| error.to_string())? else {

@@ -13,6 +13,7 @@ use cagents_repository::git_read;
 use crate::{
     fs_safety,
     process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor},
+    project_location,
 };
 
 /// Builds a Git command with inherited repository-redirection environment
@@ -31,7 +32,7 @@ pub(crate) fn git_base(
         .args(["-c", git_read::NO_MONITOR])
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat");
-    for variable in crate::project_location::GIT_REPOSITORY_ENVIRONMENT {
+    for variable in project_location::GIT_REPOSITORY_ENVIRONMENT {
         command = command.env_remove(variable);
     }
     command
@@ -128,11 +129,12 @@ pub(crate) fn git_dir(
     fs::canonicalize(path).map_err(|error| error.to_string())
 }
 
-/// Resolves the primary (non-bare) checkout of the Git repository containing `path`.
+/// Resolves the primary checkout of the Git repository containing `path`.
+/// `None` for a bare repository, which has none.
 pub(crate) fn primary_checkout(
     path: &Path,
     cancellation: &CancellationToken,
-) -> Result<PathBuf, String> {
+) -> Result<Option<PathBuf>, String> {
     let spec = git_reading("git", path, false).args([
         "-c",
         "core.hooksPath=/dev/null",
@@ -166,10 +168,22 @@ pub(crate) fn primary_checkout(
             first_bare = true;
         }
     }
-    let primary = first_path
-        .filter(|_| !first_bare)
-        .ok_or_else(|| "Worktree setup requires a repository with a primary checkout".to_owned())?;
-    fs::canonicalize(primary).map_err(|error| error.to_string())
+    if first_bare {
+        return Ok(None);
+    }
+    let primary = first_path.ok_or_else(|| "Git listed no worktrees".to_owned())?;
+    let primary = fs::canonicalize(primary).map_err(|error| error.to_string())?;
+    if project_location::git_directories(&primary).is_some() {
+        return Ok(Some(primary));
+    }
+    // Git lists the main checkout of a submodule, or of a repository made
+    // with `--separate-git-dir`, as the directory holding its own data.
+    project_location::primary_git_checkout(path, &primary, cancellation)
+        .map(Some)
+        .ok_or_else(|| {
+            "cagents can't find this project's main folder, only the one where Git keeps its data"
+                .to_owned()
+        })
 }
 
 /// Never publish file bytes or remove a foreign/stale lock. A crash leaves
