@@ -2113,6 +2113,10 @@ impl Application for Cagents {
                     app.repository_load_task(project.repository, Some(project.id), false)
                 }),
         );
+        // What was open may be what stopped it.
+        if !keeps_stopping {
+            tasks.push(app.reopen_carried());
+        }
         let task = Task::batch(tasks);
         app.sync_refresh_reconciliation_deadline();
         let chrome = app.sync_chrome();
@@ -2787,7 +2791,7 @@ impl Application for Cagents {
             None => task,
         };
         let task = match (self.dispatching == 0)
-            .then(|| self.take_up_looks())
+            .then(|| self.take_up_carried())
             .flatten()
         {
             Some(taken_up) => Task::batch([task, taken_up]),
