@@ -784,6 +784,7 @@ fn a_courier_prompt_the_actor_has_yet_to_reach_is_answered_later_as_unwritten() 
             "courier delivery".into(),
             CourierEntry::Prompt,
             None,
+            Vec::new(),
             std::time::Duration::from_millis(50),
         )
         .unwrap();
@@ -1266,6 +1267,7 @@ fn a_held_steer_is_refused_to_the_courier_when_cagents_closes_the_conversation_f
                 "into the turn".into(),
                 CourierEntry::Steer,
                 None,
+                Vec::new(),
                 Duration::from_millis(200),
             )
             .unwrap();
@@ -1309,6 +1311,7 @@ fn closing_a_conversation_that_holds_a_steer_for_its_next_turn_ends_promptly() {
                 "into the turn".into(),
                 CourierEntry::Steer,
                 None,
+                Vec::new(),
                 Duration::from_millis(200),
             )
             .unwrap();

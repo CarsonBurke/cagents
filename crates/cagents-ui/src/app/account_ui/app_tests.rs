@@ -5498,14 +5498,18 @@ fn a_busy_refusal_of_a_removal_keeps_the_account() {
         notice_messages(&app)
     );
 
-    // Trying again once the daemon is free removes it and says so in place of
-    // the warning, which would otherwise contradict the list.
+    // Trying again once the daemon is free removes it and withdraws the
+    // warning, which would otherwise contradict the list.
     let _ = app.update(Message::AccountUi(Action::Removed {
         id: managed.clone(),
         result: Ok(Box::new((without, None))),
     }));
     assert!(app.account_ui.account(&managed).is_none());
-    assert_eq!(notice_messages(&app), [format!("{name} was removed.")]);
+    assert!(
+        notice_messages(&app).is_empty(),
+        "{:?}",
+        notice_messages(&app)
+    );
 }
 
 /// The actions of an account go as its removal begins, and hand the keyboard

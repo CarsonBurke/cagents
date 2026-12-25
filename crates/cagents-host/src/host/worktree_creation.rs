@@ -9,18 +9,20 @@
 //! A worktree made by a device operation, as for a phone, has no journal: its
 //! request makes it and is only counted here while it does.
 //!
-//! Lock order: `journal`, then `creations`, then `unheard`. The journal lock is held while a
-//! creation is admitted and while leftovers are settled, never while one
-//! runs, so settling can't touch a journal entry whose creation is under way.
-//! Letting go of an interrupted pull request checkout only borrows the store:
-//! it takes each creation's own lease first.
+//! Lock order: `settling`, then `journal`, then `creations`, then `unheard`. The
+//! journal lock is held while a creation is admitted and while the journal is
+//! opened, which settles all of it, never while one runs, so that can't touch a
+//! journal entry whose creation is under way. Settling a known one again and
+//! letting go of an interrupted pull request checkout only borrow the store:
+//! they take each creation's own lease first.
 
 use crate::{
     model::OperationId,
-    persistence::StateStore,
+    persistence::{StateStore, StoreError},
     process::CancellationToken,
     repository::{
-        CreateWorktreeRequest, PrWorktreeCreationConsent, RepositoryService,
+        CreateWorktreeRequest, PendingOperation, PendingOperationStatus, PrWorktreeCreationConsent,
+        RepositoryError, RepositoryService, WorktreeCreationOutcome, WorktreeLockStatus,
         WorktreeOperationReport, WorktreeOperationState, WorktreeProgress, WorktreeProgressEvent,
         WorktreeProgressStage,
     },
@@ -28,20 +30,67 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicUsize, Ordering},
         mpsc::{self, SyncSender},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
-const FILE_NAME: &str = "worktree-creations.sqlite3";
+pub(super) const FILE_NAME: &str = "worktree-creations.sqlite3";
+
+/// Opens the copy at `path` and reads what it says is under way, without
+/// settling any of it: that is about real checkouts.
+pub(super) fn try_out(path: &Path) -> Result<(), String> {
+    let boot = crate::model::current_boot_id().map_err(|error| error.to_string())?;
+    let store = StateStore::open(path, boot).map_err(|error| error.to_string())?;
+    store
+        .journaled_worktree_operations()
+        .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// Writes to the copy at `path` as creations do.
+pub(super) fn try_writing(path: &Path) -> Result<(), String> {
+    let boot = crate::model::current_boot_id().map_err(|error| error.to_string())?;
+    let store = StateStore::open(path, boot).map_err(|error| error.to_string())?;
+    let ids = [OperationId::new(), OperationId::new()];
+    let (started, done) = (serde_json::json!({}), serde_json::json!({"done": true}));
+    let write = || -> Result<(), StoreError> {
+        for id in ids {
+            store.begin_operation(&PendingOperation {
+                id,
+                entity_kind: "worktree_creation".into(),
+                // One lease each.
+                entity_id: id.to_string(),
+                action: "try-out".into(),
+                base_generation: 0,
+                payload: started.clone(),
+                status: PendingOperationStatus::Pending,
+                created_at_unix_ms: 1,
+                updated_at_unix_ms: 1,
+            })?;
+        }
+        for id in ids {
+            store.update_operation(id, &started, &done, PendingOperationStatus::Applied)?;
+        }
+        ids.into_iter()
+            .try_for_each(|id| store.release_worktree_creation(id))
+    };
+    write().map_err(|error| error.to_string())
+}
 
 /// Creations running at once. Each is a checkout, so more would only slow the
 /// others down.
 const MAX_RUNNING: usize = 8;
+
+/// How often, and how many times, a starting daemon looks whether a Git that
+/// outlived the last one is done. What no evidence can settle waits for a
+/// window to ask.
+const RECOVERY_WAIT: Duration = Duration::from_secs(30);
+const RECOVERY_TRIES: usize = 20;
 
 /// Far more than the requests a stalled link can still deliver.
 const MAX_UNHEARD: usize = 1024;
@@ -51,9 +100,12 @@ const GENERATION: u64 = 1;
 
 #[derive(Default)]
 pub(in crate::host) struct Creations {
-    /// Opened by the first request that needs it: most daemons serve none.
+    /// Opened by the first request that needs it, or at the start where an
+    /// earlier daemon left one: most daemons serve none.
     journal: Mutex<Option<Arc<StateStore>>>,
     creations: Mutex<HashMap<OperationId, Creation>>,
+    /// Held while creations are settled again, by one caller at a time.
+    settling: Mutex<()>,
     /// Creations that a window was told never arrived, so that a request for
     /// one still on its way to here starts nothing. The oldest go first.
     unheard: Mutex<VecDeque<OperationId>>,
@@ -125,6 +177,43 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn unread(error: impl std::fmt::Display) -> String {
+    format!("Couldn't read the journal of worktree creations: {error}")
+}
+
+/// Lets go of a complete worktree whose creation was stopped before it could.
+/// Git refuses to delete one that is still locked. Any other lock stays.
+fn unlock_created(store: &StateStore, report: &mut WorktreeOperationReport) {
+    let (WorktreeOperationState::Created, Some(request)) = (report.state, &report.request) else {
+        return;
+    };
+    let Some(WorktreeCreationOutcome::Created { worktree, .. }) = &mut report.outcome else {
+        return;
+    };
+    // The journal doesn't hear of one that is deleted later on.
+    if !worktree.lock.locked || !request.destination.exists() {
+        return;
+    }
+    let git = RepositoryService::system("git");
+    let cancel = CancellationToken::new();
+    let (repository, path) = (&request.repository, &request.destination);
+    let unlocked = (|| -> Result<bool, RepositoryError> {
+        match git.classify_worktree_lock(store, repository, path, &cancel)? {
+            WorktreeLockStatus::Stale(creation) => git
+                .unlock_stale_worktree(store, repository, path, creation, &cancel)
+                .map(|()| true),
+            status => Ok(status == WorktreeLockStatus::Unlocked),
+        }
+    })();
+    match unlocked {
+        Ok(true) => worktree.lock = Default::default(),
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(%error, "could not clear the lock an interrupted creation left");
+        }
+    }
+}
+
 impl Creations {
     #[cfg(test)]
     pub(in crate::host) fn at(path: PathBuf) -> Self {
@@ -167,6 +256,67 @@ impl Creations {
         self.opened(&mut lock(&self.journal)).map(drop)
     }
 
+    /// Settles what an earlier daemon left, if one ever created a worktree
+    /// here. Blocks until Git is done with it, which a kill leaves running.
+    pub(in crate::host) fn recover(&self) {
+        // A journal that isn't there yet is only made by the first creation.
+        let recovered = self.path().and_then(|path| match path.try_exists() {
+            Ok(false) => Ok(()),
+            Ok(true) => self.settle_all(),
+            Err(error) => Err(error.to_string()),
+        });
+        if let Err(error) = recovered {
+            tracing::warn!(%error, "interrupted worktree creations were not settled");
+        }
+    }
+
+    fn settle_all(&self) -> Result<(), String> {
+        self.open()?;
+        for _ in 0..RECOVERY_TRIES {
+            if !lock(&self.creations).values().any(Creation::unsettled) {
+                break;
+            }
+            std::thread::sleep(RECOVERY_WAIT);
+            self.settle_again()?;
+        }
+        Ok(())
+    }
+
+    /// Opens the journal and looks again at each creation that isn't settled:
+    /// a Git that outlived the daemon that started it may be done since. None
+    /// of these runs here and none can start again, so nobody has to wait for
+    /// Git: like an interrupted checkout, each is guarded by its own lease and
+    /// its unchanged journal entry.
+    fn settle_again(&self) -> Result<(), String> {
+        let _settling = lock(&self.settling);
+        let store = self.opened(&mut lock(&self.journal))?;
+        let unsettled: Vec<_> = lock(&self.creations)
+            .iter()
+            .filter(|(_, creation)| creation.unsettled())
+            .map(|(operation, _)| *operation)
+            .collect();
+        for operation in unsettled {
+            let mut found = RepositoryService::system("git")
+                .rehydrate_worktree_operation(store.as_ref(), operation)
+                .map_err(unread)?;
+            if let Some(report) = &mut found {
+                unlock_created(&store, report);
+            }
+            if let Some(creation) = lock(&self.creations).get_mut(&operation)
+                && creation.unsettled()
+            {
+                if let Some(report) = found {
+                    *creation = Creation::finished(report);
+                } else if let Creation::Finished { report, .. } = creation {
+                    // Nothing is done before the journal has it, so one it
+                    // doesn't have did nothing.
+                    report.state = WorktreeOperationState::NotCreated;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn opened(&self, journal: &mut Option<Arc<StateStore>>) -> Result<Arc<StateStore>, String> {
         if let Some(store) = journal {
             return Ok(Arc::clone(store));
@@ -180,9 +330,12 @@ impl Creations {
 
     /// Caller holds the journal lock and no creation runs.
     fn settle(&self, store: &StateStore) -> Result<(), String> {
-        let reports = RepositoryService::system("git")
+        let mut reports = RepositoryService::system("git")
             .rehydrate_worktree_operations(store)
-            .map_err(|error| format!("Couldn't read the journal of worktree creations: {error}"))?;
+            .map_err(unread)?;
+        for report in &mut reports {
+            unlock_created(store, report);
+        }
         self.adopt(reports);
         Ok(())
     }
@@ -190,18 +343,6 @@ impl Creations {
     /// Takes what the journal says about every creation it has.
     fn adopt(&self, reports: Vec<WorktreeOperationReport>) {
         let mut creations = lock(&self.creations);
-        // Nothing is done before the journal has it, so one it doesn't have
-        // did nothing.
-        for (operation, creation) in creations.iter_mut() {
-            if creation.unsettled()
-                && !reports
-                    .iter()
-                    .any(|report| report.operation_id == *operation)
-                && let Creation::Finished { report, .. } = creation
-            {
-                report.state = WorktreeOperationState::NotCreated;
-            }
-        }
         for report in reports {
             // The journal can't say whether a setup still waits for a window,
             // so what is settled here keeps what it knows.
@@ -407,16 +548,7 @@ impl Creations {
     /// The creations that need a window or a person, and with `settled` the
     /// others too, those that need someone first.
     pub(in crate::host) fn operations(&self, settled: bool) -> Result<Vec<Operation>, String> {
-        {
-            let mut journal = lock(&self.journal);
-            let store = self.opened(&mut journal)?;
-            // Something may have settled since, such as a Git that outlived
-            // the daemon that started it.
-            if !self.journaled_running() && lock(&self.creations).values().any(Creation::unsettled)
-            {
-                self.settle(&store)?;
-            }
-        }
+        self.settle_again()?;
         let creations = lock(&self.creations);
         let mut listed: Vec<_> = creations
             .values()
@@ -512,7 +644,6 @@ impl Creations {
 mod tests {
     use super::*;
     use crate::repository::{BaseRevision, ValidatedBranchName};
-    use std::time::Duration;
 
     fn request(branch: &str) -> CreateWorktreeRequest {
         CreateWorktreeRequest {
@@ -711,12 +842,127 @@ mod tests {
                 created_at_unix_ms: 1,
             }),
         );
-        assert!(creations.operations(false).unwrap().is_empty());
+        // Another creation under way is no reason to wait, and left alone.
+        creations.run_for_test(request("running"));
+        let left = creations.operations(false).unwrap();
+        assert!(matches!(left[..], [Operation::Running { .. }]), "{left:?}");
         let Progress::Finished(report) = creations.progress(operation) else {
             panic!("it finished");
         };
         assert_eq!(report.state, WorktreeOperationState::NotCreated);
         assert_eq!(report.detail, "disk full");
+    }
+
+    /// Killed after Git was done, a creation leaves the worktree locked. The
+    /// next daemon lets go of it at its start, without being asked anything.
+    #[test]
+    fn a_worktree_whose_creation_was_killed_is_unlocked_at_the_next_start() {
+        use crate::process::{
+            CommandSpec, ProcessExecutor, ProcessFailure, ProcessOutput, SystemProcessExecutor,
+        };
+
+        /// Ends the creation as it is about to unlock the worktree.
+        struct Killed;
+
+        impl ProcessExecutor for Killed {
+            fn execute(
+                &self,
+                command: &CommandSpec,
+                token: &CancellationToken,
+            ) -> Result<ProcessOutput, ProcessFailure> {
+                if command
+                    .arguments
+                    .windows(2)
+                    .any(|pair| pair[0] == "worktree" && pair[1] == "unlock")
+                {
+                    std::panic::resume_unwind(Box::new("killed"));
+                }
+                SystemProcessExecutor.execute(command, token)
+            }
+        }
+
+        let test = std::thread::current();
+        let Some(_git) = crate::repository::isolated_git_test(test.name().unwrap()) else {
+            return;
+        };
+        let directory = crate::repository::retained_managed_fixture_directory();
+        let root = directory.path().canonicalize().unwrap();
+        let repository = root.join("repository");
+        let git = |arguments: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                ])
+                .arg("-C")
+                .arg(&root)
+                .args(arguments)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{arguments:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q", "-b", "main", "repository"]);
+        git(&[
+            "-C",
+            "repository",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "base",
+        ]);
+        let head = git(&["-C", "repository", "rev-parse", "HEAD"]);
+        let request = CreateWorktreeRequest {
+            repository: repository.clone(),
+            managed_root: repository.join(".worktrees"),
+            destination: repository.join(".worktrees/feature"),
+            base: BaseRevision::object_id(head).unwrap(),
+            ..request("feature")
+        };
+
+        let journal = root.join(FILE_NAME);
+        let killed = Creations::at(journal.clone());
+        let store = killed.opened(&mut lock(&killed.journal)).unwrap();
+        let creating = std::panic::AssertUnwindSafe(|| {
+            RepositoryService::new("git", Arc::new(Killed)).create_worktree_journaled(
+                store.as_ref(),
+                &request,
+                GENERATION,
+                &CancellationToken::new(),
+                &killed,
+            )
+        });
+        std::panic::catch_unwind(creating).unwrap_err();
+        drop((store, killed));
+        let marker = repository.join(".git/worktrees/feature/locked");
+        assert!(marker.is_file());
+
+        let next = Creations::at(journal);
+        next.recover();
+        assert!(!marker.exists());
+        let Progress::Finished(report) = next.progress(request.operation_id) else {
+            panic!("it finished");
+        };
+        assert_eq!(report.state, WorktreeOperationState::Created);
+        git(&[
+            "-C",
+            "repository",
+            "worktree",
+            "remove",
+            ".worktrees/feature",
+        ]);
+    }
+
+    /// Most daemons never create a worktree for another computer.
+    #[test]
+    fn a_start_makes_no_journal_where_there_is_none() {
+        let directory = tempfile::tempdir().unwrap();
+        let journal = directory.path().join(FILE_NAME);
+        Creations::at(journal.clone()).recover();
+        assert!(!journal.exists());
     }
 
     #[test]

@@ -117,6 +117,8 @@ open_app() {
 case $STEP in
     system)
         suite os cagents-os host
+        suite install cagents-install host
+        suite stage cagents-stage ''
         suite git-watch cagents-git-watch cagents/host
         suite tools cagents host account::probe::
         suite loopback cagents ui device::loopback::

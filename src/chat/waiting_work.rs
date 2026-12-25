@@ -61,6 +61,9 @@ pub enum For {
     /// The agent's account or model to take work again, for another reason
     /// than usage, such as a sign-in.
     Access,
+    /// A later version of cagents, which was there before and which this
+    /// needs.
+    Newer,
     /// The agent's turn, or something a later daemon names.
     #[default]
     #[serde(other)]
@@ -78,6 +81,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(entry.waits, For::Turn);
+        assert_eq!(serde_json::to_string(&For::Newer).unwrap(), r#""newer""#);
         assert_eq!(entry.files, 0);
         assert!(!entry.after_person);
     }

@@ -937,7 +937,6 @@ fn closing_the_dialog_that_deferred_an_update_review_reads_the_latest_job() {
 /// reason.
 #[test]
 fn a_refused_updates_review_says_why_and_leaves_the_refusing_window_usable() {
-    use crate::automation_ui;
     const REASON: &str = "A window isn't ready to update. Save or discard open editor changes.";
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let first = awaiting_confirmation();
@@ -963,13 +962,15 @@ fn a_refused_updates_review_says_why_and_leaves_the_refusing_window_usable() {
     drop(app.update(polled()));
     assert!(review(&app).iter().any(|text| text == REASON));
 
-    app.automation_ui.update(automation_ui::Action::New);
-    app.automation_ui.update(automation_ui::Action::Field(
-        automation_ui::Field::Name,
-        "Unsaved automation".into(),
-    ));
+    let (card, opened) = app.add_pull_requests_card("/fixture".into());
+    drop(opened);
+    let Some(CardRuntime::PullRequests(pane)) = app.cards.get_mut(&card) else {
+        panic!("a pull request pane")
+    };
+    let ticket = pane.review.fixture_existing_checkout_pending();
+    let selection = pane.review.selection_generation();
     drop(app.update(polled()));
-    assert!(!app.modal_is_open(), "the draft stays in reach");
+    assert!(!app.modal_is_open(), "the checkout stays in reach");
     assert!(app.notice_stands(NoticeKey::UpdateWaiting));
     let waits_for = |app: &Cagents, reason: &str| {
         app.status
@@ -981,19 +982,28 @@ fn a_refused_updates_review_says_why_and_leaves_the_refusing_window_usable() {
     };
 
     // Another blocker takes the first one's place, and gives it back.
-    let draft = app.window_update_blocker().unwrap();
-    assert!(waits_for(&app, &draft));
+    let checkout = app.window_update_blocker().unwrap();
+    assert!(waits_for(&app, &checkout));
     app.settings_ui
         .pending
         .insert(SettingsField::TerminalFontSize, (0, "18".into()));
     let pending = app.window_update_blocker().unwrap();
     drop(app.update(polled()));
-    assert!(waits_for(&app, &pending) && !waits_for(&app, &draft));
+    assert!(waits_for(&app, &pending) && !waits_for(&app, &checkout));
     app.settings_ui.pending.clear();
     drop(app.update(polled()));
-    assert!(waits_for(&app, &draft) && !waits_for(&app, &pending));
+    assert!(waits_for(&app, &checkout) && !waits_for(&app, &pending));
 
-    assert!(app.automation_ui.discard_draft_before_close());
+    drop(app.update(Message::PullRequestReview {
+        card,
+        action: pull_request_review::Action::ExistingCheckout(
+            pull_request_review::checkout_ui::Action::Finished {
+                generation: selection,
+                ticket,
+                result: Err("The checkout was refused.".into()),
+            },
+        ),
+    }));
     drop(app.update(Message::RefreshUi(refresh_ui::Action::Focused(
         window::Id::RESERVED,
         true,

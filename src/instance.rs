@@ -68,6 +68,7 @@ pub use daemon_admission::DAEMON_FENCE_ENV;
 #[cfg(feature = "host")]
 pub use daemon_admission::DaemonAdmissionGuard;
 pub use daemon_admission::DaemonStillStarting;
+pub(crate) use daemon_admission::has_inherited_fence;
 #[doc(hidden)]
 pub use daemon_admission::inherit_daemon_fence;
 pub(crate) use daemon_admission::{LaunchFence, daemon_launch_is_updating};
@@ -146,6 +147,14 @@ pub(crate) const UI_LAUNCH_PANE_NOTES_ENV: &str = "CAGENTS_UI_LAUNCH_PANE_NOTES"
 /// Set for the `cagents ui` that the startup error dialog or the tray runs,
 /// which nobody typed in a terminal.
 pub const UI_LAUNCH_FROM_APP_ENV: &str = "CAGENTS_UI_LAUNCH_FROM_APP";
+/// What a launcher tells the window it starts, and no other program behind that window.
+pub const UI_LAUNCH_ENVIRONMENT: [&str; 5] = [
+    UI_LAUNCH_HANDSHAKE_ENV,
+    UI_LAUNCH_RECOVERY_PROGRESS_ENV,
+    UI_LAUNCH_PANE_NOTES_ENV,
+    UI_LAUNCH_FROM_APP_ENV,
+    UI_LAUNCH_DEVICE_FAILURE_ENV,
+];
 pub const UI_LAUNCH_READY: &str = "ready";
 pub(crate) const UI_LAUNCH_PANE_NOTES_PREFIX: &str = "ready-with-pane-notes: ";
 pub const UI_LAUNCH_ERROR_PREFIX: &str = "error: ";
@@ -1260,6 +1269,12 @@ pub(crate) fn mark_window_opening_at(database: &Path) -> io::Result<()> {
 
 pub fn window_database_paths() -> io::Result<Vec<PathBuf>> {
     window_database_paths_at(window_database_path(PRIMARY_WINDOW)?, true)
+}
+
+/// The databases of the windows whose data directory is `data`.
+#[cfg(feature = "host")]
+pub fn window_database_paths_in(data: &Path) -> io::Result<Vec<PathBuf>> {
+    window_database_paths_at(data.join("sessions.sqlite3"), true)
 }
 
 /// The databases whose terminals and chats belong to this computer's daemon.

@@ -274,4 +274,83 @@ mod tests {
             Modifiers::CTRL
         ));
     }
+
+    /// Every modifier combination, with Caps Lock off and on.
+    fn every_combination() -> impl Iterator<Item = keyboard::Modifiers> {
+        use keyboard::Modifiers;
+        (0..32u32).map(|bits| {
+            [
+                Modifiers::SHIFT,
+                Modifiers::CTRL,
+                Modifiers::ALT,
+                Modifiers::LOGO,
+                Modifiers::CAPS_LOCK,
+            ]
+            .into_iter()
+            .enumerate()
+            .filter(|(index, _)| bits & (1 << index) != 0)
+            .fold(Modifiers::empty(), |held, (_, modifier)| held | modifier)
+        })
+    }
+
+    #[test]
+    fn tab_moves_the_focus_alone_or_with_shift_and_ctrl_tab_only_switches_tabs() {
+        use cosmic::keyboard_nav::{Action, action};
+        use keyboard::Modifiers;
+        let tab = Key::Named(Named::Tab);
+        for modifiers in every_combination() {
+            let held = modifiers.difference(Modifiers::CAPS_LOCK);
+            let expected = if held.is_empty() {
+                Some(Action::FocusNext)
+            } else if held == Modifiers::SHIFT {
+                Some(Action::FocusPrevious)
+            } else {
+                None
+            };
+            assert_eq!(action(&tab, modifiers), expected, "{modifiers:?}+Tab");
+            if is_chord(&tab, modifiers) {
+                assert_eq!(
+                    action(&tab, modifiers),
+                    None,
+                    "{modifiers:?}+Tab switches tabs"
+                );
+            }
+        }
+        assert!(is_chord(&tab, Modifiers::CTRL));
+        assert!(is_chord(&tab, Modifiers::CTRL | Modifiers::SHIFT));
+        assert_eq!(action(&tab, Modifiers::ALT), None);
+        assert_eq!(action(&tab, Modifiers::LOGO), None);
+        assert_eq!(action(&tab, Modifiers::ALT | Modifiers::SHIFT), None);
+        assert_eq!(
+            action(&tab, Modifiers::SHIFT | Modifiers::CAPS_LOCK),
+            Some(Action::FocusPrevious)
+        );
+    }
+
+    #[test]
+    fn libcosmic_shortcuts_ignore_chords_with_other_modifiers() {
+        use cosmic::keyboard_nav::{Action, action};
+        use keyboard::Modifiers;
+        let f = Key::Character("f".into());
+        for modifiers in every_combination() {
+            let held = modifiers.difference(Modifiers::CAPS_LOCK);
+            let alone = held.is_empty();
+            assert_eq!(
+                action(&Key::Named(Named::F11), modifiers),
+                alone.then_some(Action::Fullscreen),
+                "{modifiers:?}+F11"
+            );
+            assert_eq!(
+                action(&Key::Named(Named::Escape), modifiers),
+                alone.then_some(Action::Escape),
+                "{modifiers:?}+Escape"
+            );
+            assert_eq!(
+                action(&f, modifiers),
+                (held == Modifiers::CTRL).then_some(Action::Search),
+                "{modifiers:?}+F"
+            );
+        }
+        assert_eq!(action(&Key::Named(Named::Enter), Modifiers::empty()), None);
+    }
 }

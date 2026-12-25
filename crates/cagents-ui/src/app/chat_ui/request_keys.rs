@@ -976,6 +976,18 @@ mod tests {
         assert!(chat.runtime().waiting_for_keys().is_none());
     }
 
+    /// With nothing to close, answer or stop, Escape would only take the
+    /// keyboard from the message box and give it to nothing.
+    #[test]
+    fn an_escape_with_nothing_to_do_leaves_the_keyboard_in_the_message_box() {
+        let mut chat = Chat::asked(&[]);
+        Arc::make_mut(&mut chat.runtime_mut().snapshot).busy = false;
+        let composer = chat.composer();
+        let (pressed, focused) = chat.plays(focus(composer.clone()), [keys([escape(false)])]);
+        assert!(!pressed.contains(&"Interrupt"), "{pressed:?}");
+        assert_eq!(focused, Some(Some(composer)));
+    }
+
     #[test]
     fn no_key_answers_from_the_composer() {
         let mut chat = Chat::asked(&[approval("one")]);

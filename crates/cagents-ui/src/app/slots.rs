@@ -42,6 +42,9 @@ pub(super) struct State {
     /// Whether a slot's pane gave way to another that shows the same session,
     /// which the strip and the saved view have yet to show; see [`Cagents::replace_slot_pane`].
     replaced: bool,
+    /// How far the strip was scrolled when the window was saved, for the
+    /// first strip shown.
+    pub(super) saved_offset: Option<f32>,
 }
 
 #[cfg(test)]
@@ -91,7 +94,7 @@ impl Slots {
 
 /// A channel, or a worktree or folder outside every channel, that the window
 /// showed.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
 pub(super) struct EnteredFrom {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     channel: Option<ChannelId>,
@@ -124,6 +127,24 @@ impl Slots {
     /// Whether there is nothing to save.
     pub(super) fn is_empty(&self) -> bool {
         self.cards.is_empty() && !self.active
+    }
+
+    /// Hashes what a saved view holds of the slots.
+    pub(super) fn hash_saved(&self, state: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        let Self {
+            cards,
+            active,
+            widths,
+            entered_from,
+        } = self;
+        cards.hash(state);
+        active.hash(state);
+        for (card, width) in widths {
+            card.hash(state);
+            width.to_bits().hash(state);
+        }
+        entered_from.hash(state);
     }
 
     pub(super) fn cards(&self) -> &[CardId] {
@@ -1021,10 +1042,15 @@ impl Cagents {
             self.workspace.viewport_width(),
             self.panes_side_by_side(),
         );
-        if let Some(card) = arrived
-            .or(target)
-            .or_else(|| self.workspace.focused())
-            .filter(|card| self.slots_ui.slots.contains(*card))
+        if let Some(card) = [
+            arrived,
+            target,
+            self.workspace.focused(),
+            self.durable.focused,
+        ]
+        .into_iter()
+        .flatten()
+        .find(|card| self.slots_ui.slots.contains(*card))
         {
             let _ = strip.focus(card);
         }
@@ -1040,7 +1066,8 @@ impl Cagents {
         change: DurableChange,
     ) -> Task<Message> {
         self.slots_ui.installed = true;
-        let installed = self.install_strip(strip, None, change);
+        let offset = self.slots_ui.saved_offset.take();
+        let installed = self.install_strip(strip, offset, change);
         if changed {
             Task::batch([installed, self.save_window_view_soon()])
         } else {
@@ -1096,6 +1123,20 @@ impl Cagents {
         }
     }
 
+    /// Records where leaving the workspace returns when a restored workspace
+    /// has none yet, as one saved while the experiment was off does.
+    pub(super) fn ensure_slots_entered_from(&mut self) -> Task<Message> {
+        if self.slots_ui.slots.entered_from.is_none() {
+            self.slots_ui.slots.entered_from = Some(EnteredFrom {
+                channel: self.durable.active_channel,
+                path: self.active_workspace.clone(),
+            });
+            self.save_window_view_soon()
+        } else {
+            Task::none()
+        }
+    }
+
     /// Brings the strip in line with the mode: shows the workspace while it
     /// is on, shows the place the window returns to once it is off (the
     /// person left it, or turned the experiment off), and otherwise follows
@@ -1122,15 +1163,7 @@ impl Cagents {
                 // window leaves it for the workspace.
                 self.snapshot_workspace_scope();
                 // Back on after the experiment was off: entered from here.
-                let save = if self.slots_ui.slots.entered_from.is_none() {
-                    self.slots_ui.slots.entered_from = Some(EnteredFrom {
-                        channel: self.durable.active_channel,
-                        path: self.active_workspace.clone(),
-                    });
-                    self.save_window_view_soon()
-                } else {
-                    Task::none()
-                };
+                let save = self.ensure_slots_entered_from();
                 Task::batch([self.install_slots(), save])
             } else if self.slots_enabled() {
                 self.slots_ui.arrival = None;

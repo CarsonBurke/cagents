@@ -20,7 +20,7 @@ pub use super::remote::Restored;
 use std::{
     collections::BTreeMap,
     fs,
-    io::{self, Read, Write},
+    io::{self, Read},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
@@ -43,6 +43,11 @@ const VERSION_WITHOUT_SIGN_OUT: u32 = 5;
 // Older writers would discard pending and confirmed sign-out records.
 const VERSION_WITH_SIGN_OUT: u32 = 6;
 // Older writers cannot preserve the separate Antigravity records.
+//
+// After an update is undone, the version from before it starts no agent if this
+// one saved the accounts under a number it doesn't know. So a new number is
+// written only once the versions that can be returned to read it, and what is
+// added until then goes into a key of its own, which they keep.
 const VERSION: u32 = 7;
 /// A registry larger than this is not one cagents wrote.
 const MAX_BYTES: u64 = 256 * 1024;
@@ -204,6 +209,10 @@ pub struct Registry {
     /// leaves them alone even when they hold a working login.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     released: Vec<Uuid>,
+    /// What a later version saved beside these, kept for when it is back. What
+    /// it adds to an account isn't.
+    #[serde(flatten)]
+    others: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1700,7 +1709,7 @@ impl Store {
             .ok_or_else(|| io::Error::other("accounts revision exhausted"))
             .and_then(|revision| {
                 registry.revision = revision;
-                write(&self.directory, &self.path(), &registry)
+                write(&self.path(), &registry)
             });
         if let Err(error) = result {
             return Err(io::Error::other(format!(
@@ -2047,10 +2056,28 @@ impl Store {
                 .revision
                 .checked_add(1)
                 .ok_or_else(|| io::Error::other("accounts revision exhausted"))?;
-            registry.written = write(&self.directory, &path, &registry)?;
+            registry.written = write(&path, &registry)?;
         }
         after_write(&registry);
         Ok((registry, result))
+    }
+
+    /// Whether this version can use the accounts saved here, which is a copy
+    /// of the original. It leaves them as its next change to them would, also
+    /// where there were none.
+    #[cfg(feature = "host")]
+    pub fn try_out(&self) -> io::Result<()> {
+        let _lock = self.lock()?;
+        let path = self.path();
+        let mut registry = read(&path)?;
+        if registry.is_newer() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the accounts were saved by a newer cagents",
+            ));
+        }
+        registry.version = registry.version_for_write();
+        write(&path, &registry).map(drop)
     }
 
     /// Discovery grants no authority to rename or delete orphan/parked homes.
@@ -2083,7 +2110,8 @@ fn read(path: &Path) -> io::Result<Registry> {
 }
 
 /// Replaces the file at `path` with `registry`, and says when it was written.
-fn write(directory: &Path, path: &Path, registry: &Registry) -> io::Result<Written> {
+/// The caller holds the registry's lock.
+fn write(path: &Path, registry: &Registry) -> io::Result<Written> {
     #[cfg(all(any(test, feature = "test-support"), feature = "host"))]
     if FAIL_WRITE.with(|failure| {
         let mut failure = failure.borrow_mut();
@@ -2115,15 +2143,7 @@ fn write(directory: &Path, path: &Path, registry: &Registry) -> io::Result<Writt
             "the accounts update is too large; the existing registry was preserved",
         ));
     }
-    let mut temporary = tempfile::Builder::new()
-        .prefix(".accounts.toml.")
-        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))
-        .tempfile_in(directory)?;
-    temporary.write_all(document.as_bytes())?;
-    temporary.as_file().sync_all()?;
-    // The rename replaces whatever is at `path` - a link included - rather
-    // than writing through it.
-    let file = temporary.persist(path).map_err(|error| error.error)?;
+    let file = crate::secure_file::replace_private_file(path, document.as_bytes())?;
     Ok(Written::of(&file))
 }
 

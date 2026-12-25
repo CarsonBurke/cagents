@@ -38,11 +38,6 @@ pub(in crate::host) use startup::{
 /// Unit-only HostState fixtures intentionally exercise local transports without
 /// a daemon lease. The retained-actor integration fixture opts into the genuine
 /// exec/socket/lease boundary. Production uses the matched public protocol.
-///
-/// The helper binary and daemon validation/recovery layer support all
-/// JSON-lines providers (`supports_retained_json_lines`); live launch rollout
-/// stays gated on providers whose `retained_continuity` proves durable
-/// ownership across upgrades.
 pub(super) fn enabled(provider: Provider, transport: &chat::protocol::TransportSpec) -> bool {
     #[cfg(test)]
     let enabled = std::env::var_os("CAGENTS_RETAINED_ACTOR_FIXTURE").is_some();
@@ -50,7 +45,6 @@ pub(super) fn enabled(provider: Provider, transport: &chat::protocol::TransportS
     let enabled = true;
     enabled
         && chat::runtime::supports_retained_json_lines(provider)
-        && chat::runtime::retained_continuity(provider).retains_provider()
         && matches!(transport, chat::protocol::TransportSpec::JsonLines)
 }
 
@@ -72,7 +66,7 @@ impl ExecutionOwner {
             return Err("Pending cleanup intent cannot commit execution or affected-run loss; evidence remains unacknowledged".into());
         }
         if owner.actor() != identity.instance
-            || owner.owner() != &identity.record
+            || !owner.owner().same_holder(&identity.record)
             || owner.scope() != scope
         {
             return Err("Retained execution changed its registered actor or captured account; evidence remains unacknowledged".into());
@@ -878,6 +872,8 @@ fn commit_semantic_entry(
         Update::AttentionContext { evidence, content } => {
             NativeActorEvent::AttentionContext { evidence, content }
         }
+        // What an outcome of another version that can't be read is read as.
+        Update::Presentation => NativeActorEvent::Unread,
         _ => return Err("The retained semantic outbox contains an unsupported event".into()),
     };
     let execution = matches!(semantic, NativeActorEvent::Execution { .. });
@@ -1850,8 +1846,10 @@ fn enroll_pending_for_start(
     let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
     let existing = registry.native_actor_ownership_for_start(identity.instance)?;
     let source = if let Some(existing) = &existing {
-        if existing.owner() != &identity.record
-            || (existing.source() != issued && !aliases.contains(existing.source()))
+        if !existing.owner().same_holder(&identity.record)
+            || !existing
+                .source()
+                .names_one_of(aliases.iter().chain([issued]))
             || existing.scope() != scope
         {
             return Err(
@@ -1889,8 +1887,10 @@ fn verify_workspace_reopening_adoption(
             .native_actor_ownership(identity.instance)?
             .filter(|registered| {
                 !registered.is_pending()
-                    && registered.owner() == &identity.record
-                    && (registered.source() == issued || aliases.contains(registered.source()))
+                    && registered.owner().same_holder(&identity.record)
+                    && registered
+                        .source()
+                        .names_one_of(aliases.iter().chain([issued]))
                     && registered.scope() == scope
             })
             .ok_or("The live helper lacks its exact installed workspace ownership")?;
@@ -2054,32 +2054,38 @@ pub(super) fn publish_authenticated_source_for_start(
         super::console_relaunch::checkpoint("pair").map_err(SetupError::Unavailable)?;
     }
     if install && !publication.workspace_reopening() {
+        let prepared = super::super::model::PreparedNativeActorOwnership::prepare_installed(
+            identity.instance,
+            &identity.record,
+            &source,
+            handle.launch_account_scope(),
+        )
+        .map_err(SetupError::Unavailable)?;
         let registry =
             super::super::agent_execution::registry(host).map_err(SetupError::Unavailable)?;
-        let successor = crate::agent_execution::HostedSession::Chat(source.clone());
-        let adopted = {
-            let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            match publication {
-                // The checkpoint owns agent lineage. Bind it only once the
-                // replacement confirms its thread and restore keeps the actor.
-                Publication::UpgradeRestart | Publication::TerminalHandoff => false,
-                Publication::Console(intent) => registry
-                    .adopt_authenticated_console_session(retained, &successor, intent)
-                    .map_err(SetupError::Unavailable)?,
-                _ => {
-                    let released = console_released
-                        && registry
-                            .drop_released_console(retained, &source)
-                            .map_err(SetupError::Unavailable)?;
-                    registry
-                        .adopt_authenticated_agent_session(retained, &successor)
-                        .map_err(SetupError::Unavailable)?
-                        || released
-                }
-            }
-        };
         // Census promotion follows the exact helper ACK and precedes input.
-        register_ownership(host, handle, &source).map_err(SetupError::Unavailable)?;
+        let adopted = match publication {
+            // The checkpoint owns agent lineage. Bind it only once the
+            // replacement confirms its thread and restore keeps the actor.
+            Publication::UpgradeRestart | Publication::TerminalHandoff => {
+                registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .register_prepared_native_actor_ownership(&prepared)
+                    .map_err(SetupError::Unavailable)?;
+                false
+            }
+            Publication::Console(intent) => registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .adopt_and_register_native_actor(retained, false, Some(intent), &prepared)
+                .map_err(SetupError::Unavailable)?,
+            _ => registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .adopt_and_register_native_actor(retained, console_released, None, &prepared)
+                .map_err(SetupError::Unavailable)?,
+        };
         // The agent's record, and possibly its pane, now name the registered
         // successor; watching windows learn it from the edge.
         if adopted {
@@ -3202,8 +3208,10 @@ fn verify_close_ownership(
             if ownership.actor() != identity.instance {
                 continue;
             }
-            if ownership.owner() != &identity.record
-                || (ownership.source() != source && !aliases.contains(ownership.source()))
+            if !ownership.owner().same_holder(&identity.record)
+                || !ownership
+                    .source()
+                    .names_one_of(aliases.iter().chain([source]))
                 || ownership.scope() != scope
             {
                 return Err("Close-only attachment changed its registered actor, source or captured account".into());
@@ -4177,7 +4185,7 @@ fn close_verified_unattached(
             }
             _ => return Err("Retained cleanup execution changed to another surface".into()),
         };
-        if source != &receipt.source && !receipt.previous_sources.contains(source) {
+        if !source.names_one_of(receipt.previous_sources.iter().chain([&receipt.source])) {
             return Err("Retained cleanup execution is outside the exact issued lineage".into());
         }
         if ending == Ending::Closed {
@@ -4434,6 +4442,7 @@ fn finish_close_inner(
                 Update::AttentionContext { evidence, content } => {
                     NativeActorEvent::AttentionContext { evidence, content }
                 }
+                Update::Presentation => NativeActorEvent::Unread,
                 _ => {
                     return Err(
                         "Closing actor journal contains an unsupported semantic event".into(),
@@ -4610,7 +4619,7 @@ fn require_retirement_matches(
         .ok_or("Final retirement lost its exact retained actor identity")?;
     let receipt = verified.receipt();
     if receipt.identity != identity
-        || (&receipt.source != source && !receipt.previous_sources.contains(source))
+        || !source.names_one_of(receipt.previous_sources.iter().chain([&receipt.source]))
         || receipt
             .launch_account_scope
             .as_ref()
@@ -4624,6 +4633,7 @@ fn require_retirement_matches(
 
 /// No global state lock is held across the durable census publication. A
 /// failed publication leaves the exact helper owned, without exposing input.
+#[cfg(test)]
 pub(super) fn register_ownership(
     host: &SharedHost,
     handle: &Handle,
@@ -4665,7 +4675,7 @@ pub(super) fn publish_reopened_authority(
             .native_actor_ownership(identity.instance)?
             .filter(|registered| {
                 !registered.is_pending()
-                    && registered.owner() == &identity.record
+                    && registered.owner().same_holder(&identity.record)
                     && registered.scope() == scope
             })
             .ok_or("The installed workspace ownership changed during reopen")?;
@@ -4695,13 +4705,19 @@ pub(super) fn publish_reopened_authority(
     if handle.is_completed() || !handle.owns_work() {
         return Err("The helper stopped before the workspace reopened".into());
     }
+    let prepared = super::super::model::PreparedNativeActorOwnership::prepare_installed(
+        identity.instance,
+        &identity.record,
+        source,
+        scope,
+    )?;
     let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
     if registry.native_actor_ownership(identity.instance)?.as_ref() != Some(&registered) {
         return Err("The installed workspace ownership changed before publication".into());
     }
     // Update the census under its original physical account before moving the
     // agent binding. Any disagreement preserves the old issuing authority.
-    registry.register_native_actor_ownership(identity.instance, &identity.record, source, scope)?;
+    registry.register_prepared_native_actor_ownership(&prepared)?;
     registry.adopt_authenticated_agent_session(&retained, &HostedSession::Chat(source.clone()))
 }
 
@@ -4710,7 +4726,7 @@ mod provider_support_tests {
     use super::*;
 
     #[test]
-    fn json_lines_provider_support_and_rollout_gate_match_runtime_contract() {
+    fn every_provider_spoken_to_in_json_lines_has_a_helper() {
         for provider in [
             Provider::Claude,
             Provider::Omp,
@@ -4718,19 +4734,12 @@ mod provider_support_tests {
             Provider::Muse,
         ] {
             assert!(chat::runtime::supports_retained_json_lines(provider));
+            assert!(chat::runtime::retained_continuity(provider).retains_provider());
         }
         assert!(!chat::runtime::supports_retained_json_lines(
             Provider::Codex
         ));
-        assert!(chat::runtime::retained_continuity(Provider::Claude).retains_provider());
-        for provider in [
-            Provider::Omp,
-            Provider::Antigravity,
-            Provider::Muse,
-            Provider::Codex,
-        ] {
-            assert!(!chat::runtime::retained_continuity(provider).retains_provider());
-        }
+        assert!(!chat::runtime::retained_continuity(Provider::Codex).retains_provider());
         assert!(!enabled(
             Provider::Codex,
             &chat::protocol::TransportSpec::JsonLines

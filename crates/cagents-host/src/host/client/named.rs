@@ -10,19 +10,20 @@ use crate::terminal_ipc::named::{
     AutomationRunLookup, AutomationWithVisibility, AutomationWithVisibilityReply, CandidateItems,
     CandidateItemsReply, CandidateList, CandidateRevision, ChatAccountRoute, ChatAnswerPending,
     ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatContinueOn, ChatFind, ChatFindReply,
-    ChatLatest, ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatPendingRequests,
-    ChatPendingRequestsReply, ChatReopens, ChatRunningCommands, ChatRunningCommandsReply, ChatSent,
-    ChatSentReply, ChatSettle, ChatStop, ChatStopReply, ChatUnfinished, ChatUnfinishedReply,
-    ChatWaitingWork, ChatWaitingWorkReply, CheckoutChannel, HostedChat, InterruptAgent, LimitWaits,
-    MergePullRequest, MergePullRequestReply, MobileSession, MobileSessions, MobileSessionsV2,
-    NamedEnvelope, Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply,
-    PrepareTerminalTranscript, PresentNotices, PresentNoticesReply, Recorded, RecoverTerminal,
-    RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat,
-    RoutingUsage, SearchFiles, SendOnce, SessionListing, SessionListingV2, ShowDeviceNotices,
-    ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached, StartAttachedReply,
-    StewardQueue, StewardQueueReply, TerminalHookActivity, UpdateInterruptionImpact, UsageReport,
-    UsageReportReply, WatchFiles, WorkHolders, WorkHoldersReply, WorkSentBack, WorkSentBackReply,
-    WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply, WorktreeCreation,
+    ChatLatest, ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatOwnWindow,
+    ChatPendingRequests, ChatPendingRequestsReply, ChatReopens, ChatRunningCommands,
+    ChatRunningCommandsReply, ChatSent, ChatSentReply, ChatSettle, ChatStop, ChatStopReply,
+    ChatUnfinished, ChatUnfinishedReply, ChatWaitingWork, ChatWaitingWorkReply, CheckoutChannel,
+    HostedChat, InterruptAgent, LimitWaits, MergePullRequest, MergePullRequestReply, MobileSession,
+    MobileSessions, MobileSessionsV2, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
+    PhoneWatchingReply, PrepareTerminalTranscript, PresentNotices, PresentNoticesReply, Recorded,
+    RecoverTerminal, RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply,
+    ResolveExistingChat, RoutingUsage, SearchFiles, SendOnce, SessionListing, SessionListingV2,
+    ShowDeviceNotices, ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached,
+    StartAttachedReply, StewardQueue, StewardQueueReply, TerminalHookActivity,
+    UpdateInterruptionImpact, UsageReport, UsageReportReply, WatchFiles, WorkHolders,
+    WorkHoldersReply, WorkSentBack, WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence,
+    WorkspaceSequenceReply, WorktreeCreation,
 };
 
 mod accounts;
@@ -68,22 +69,6 @@ pub(super) fn serve(
     let proof = current_proof(host);
     if let Err(error) = validate_proof(Some(&frame.proof), &proof) {
         let _ = push_error(delivery, host, frame.request_id, error);
-        return false;
-    }
-    if frame.version != PROTOCOL_VERSION {
-        let _ = push_error(
-            delivery,
-            host,
-            frame.request_id,
-            ProtocolError::new(
-                ProtocolErrorCode::UnsupportedVersion,
-                format!(
-                    "protocol version {} is unsupported; expected {PROTOCOL_VERSION}",
-                    frame.version
-                ),
-                false,
-            ),
-        );
         return false;
     }
     let capability = frame.capability().filter(|&name| negotiated.contains(name));
@@ -223,6 +208,7 @@ fn dispatch(
         Some(ChatWaitingWork::CAPABILITY) => chats::waiting_work(host, client_id, frame, proof),
         Some(ChatSent::CAPABILITY) => chats::sent(host, client_id, frame, proof),
         Some(ChatFind::CAPABILITY) => chats::find(host, client_id, frame, proof),
+        Some(ChatOwnWindow::CAPABILITY) => chats::own_window(host, client_id, frame, proof),
         Some(HostedChat::CAPABILITY) => chats::hosted(host, client_id, frame, proof),
         Some(ChatStop::CAPABILITY) => chats::stop(host, client_id, frame, proof),
         Some(ChatAccountRoute::CAPABILITY) => {
@@ -382,12 +368,14 @@ fn dispatch(
 }
 
 /// A peer on [`AutomationWithVisibility`] predates automations an event
-/// starts and reads every definition as a schedule. It is refused anything
-/// about one, before it changes it, rather than sent a definition it can't
-/// read; [`AutomationJson`] carries them to newer peers.
-fn refuse_event_automation_to_older_peer(
+/// starts and reads every definition as a schedule, and one on
+/// [`AutomationJson`] may predate one of the events. It is refused anything
+/// about an automation it doesn't know the start of, before it changes it,
+/// rather than sent a definition it can't read.
+fn refuse_unknown_automation(
     host: &SharedHost,
     operation: &crate::automations::Request,
+    known: impl FnOnce(&crate::automations::When) -> bool,
 ) -> Result<(), ProtocolError> {
     use crate::automations::Request;
     let (Request::Show { id } | Request::Edit { id, .. } | Request::SetEnabled { id, .. }) =
@@ -398,12 +386,12 @@ fn refuse_event_automation_to_older_peer(
     let registry = super::super::agent_execution::registry(host)
         .map_err(|error| ProtocolError::new(ProtocolErrorCode::Internal, error, true))?;
     // A missing automation is the request's own refusal to give.
-    let event = registry
+    let unknown = registry
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .automation(*id)
-        .is_ok_and(|automation| automation.definition.when.is_event());
-    if event {
+        .is_ok_and(|automation| !known(&automation.definition.when));
+    if unknown {
         return Err(needs_newer_peer());
     }
     Ok(())
@@ -519,19 +507,18 @@ fn candidate_writer(
     host: &SharedHost,
     client: ClientId,
     authority: &crate::agent_execution::Authority,
+    request: crate::candidates::Request,
 ) -> Result<super::super::candidates::Handle, ProtocolError> {
     let gate = control_gate(host);
     let _shared = gate.shared();
-    // These writes are admitted as the baseline's that are only the person's.
+    // Admitted as the baseline's write of the same kind. Its handler then goes
+    // by the authority the request carries.
     admit_shared_request(
         host,
         client,
         &ClientRequest::Candidates {
             authority: authority.clone(),
-            request: crate::candidates::Request::MarkViewed {
-                id: uuid::Uuid::nil(),
-                through_ms: 0,
-            },
+            request,
         },
     )?;
     host.services()
