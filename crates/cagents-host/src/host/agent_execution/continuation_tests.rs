@@ -571,7 +571,10 @@ impl Limited {
         for _ in 0..3 {
             self.scan();
         }
-        assert!(!self.continuations().continuations().moving());
+        // A look at what it waits for counts as moving until it ends.
+        eventually("the look ending", || {
+            !self.continuations().continuations().moving()
+        });
         let home = self.accounts.default.resolved_home().unwrap();
         assert_eq!(
             self.running(),
