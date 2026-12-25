@@ -788,20 +788,72 @@ pub(in crate::host) fn cancel_agent_run_under_control(
         }
         agent
     };
-    if withdraw_undelivered(host, &mut dispatch, Some(expected.id))? {
+    stop_run(host, &registry, &mut dispatch, agent, expected.id)
+}
+
+/// The person stops the run that was cut off in `chat`, or that the agent there
+/// waits to go on with, whoever started the agent. False where none waits. One
+/// that goes on just now is stopped as any turn is. The caller holds shared
+/// control admission.
+pub(super) fn stop_cut_run(host: &SharedHost, chat: TerminalId) -> Result<bool, String> {
+    let registry = registry(host)?;
+    let cut = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .cut_off_runs_going_on()?
+        .into_iter()
+        .find(|cut| {
+            cut.waits && (cut.session == chat || cut.chat().is_some_and(|now| now.id == chat))
+        });
+    let Some(cut) = cut else {
+        return Ok(false);
+    };
+    let gate = agent_gate(host, cut.agent.id);
+    let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
+    let agent = {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        if registry.agent_run(cut.run)?.state.is_terminal() {
+            return Ok(false);
+        }
+        // It can be in another process by now.
+        registry.agent(cut.agent.id)?
+    };
+    let chat = match &agent.session {
+        Some(HostedSession::Chat(session)) => session.id,
+        _ => chat,
+    };
+    stop_run(host, &registry, &mut dispatch, agent, cut.run)?;
+    // It is no longer left out for going on by itself, nor left for anyone to do.
+    if let Some(unfinished) = host.services().unfinished() {
+        unfinished.stopped_after_cut(host, &[cut.session, chat]);
+    }
+    super::continuation::interrupted(host, chat);
+    Ok(true)
+}
+
+/// Stops `run`, the one `agent` has or waits to go on with. Requires the
+/// agent's gate, whose value `dispatch` is.
+fn stop_run(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    dispatch: &mut Option<Undelivered>,
+    agent: Agent,
+    run: RunId,
+) -> Result<(), String> {
+    if withdraw_undelivered(host, dispatch, Some(run))? {
         return Ok(());
     }
     let waits = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .agent_run_is_queued(expected.id)?;
+        .agent_run_is_queued(run)?;
     if waits {
-        super::keep_cut_turn(host, &registry, expected.id);
+        super::keep_cut_turn(host, registry, run);
         // No provider has it: it waits to start, or to go on. It ends before
         // the courier hears of it, which would end it as what stopped it did.
         if !finish_failure_registry(
-            &registry,
-            expected.id,
+            registry,
+            run,
             State::Cancelled,
             "Cancelled while it waited".into(),
         ) {
@@ -810,7 +862,7 @@ pub(in crate::host) fn cancel_agent_run_under_control(
         if let Some(HostedSession::Chat(source)) = &agent.session {
             super::continuation::interrupted(host, source.id);
         }
-        announce(host, &registry);
+        announce(host, registry);
         return Ok(());
     }
     let Some(HostedSession::Chat(source)) = agent.session else {
@@ -832,10 +884,8 @@ pub(in crate::host) fn cancel_agent_run_under_control(
             .map(|record| record.handle())
             .ok_or("The exact provider ownership is unavailable for cancellation")?
     };
-    crate::host::unfinished::stopping(host, Some(source.id), &handle, || {
-        handle.interrupt_run(expected.id)
-    })
-    .map_err(String::from)
+    crate::host::unfinished::stopping(host, Some(source.id), &handle, || handle.interrupt_run(run))
+        .map_err(String::from)
 }
 
 #[cfg(test)]

@@ -3843,7 +3843,10 @@ impl Cagents {
                     .continuing
                     .set(self.chat_ui.continuing_on.contains_key(&card));
                 runtime.has_keyboard.set(self.card_holds_keyboard(card));
-                runtime.left_unfinished(self.left_unfinished(&runtime.session));
+                runtime.left_unfinished(
+                    self.left_unfinished(&runtime.session),
+                    self.waits_after_cut(&runtime.session),
+                );
                 let reset_controls = self.chat_reset_controls(
                     runtime.session.launch.provider,
                     &runtime.session.launch.recipe,

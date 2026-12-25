@@ -17,7 +17,7 @@
 //! ends the wait: each changes the row only as they last read it.
 
 use super::{
-    super::directory,
+    super::{directory, ownership},
     Asked, Attempt, Continuations, FOLLOW_UP_FIRST, Kept, Lineage, MODE_NOT_SAVED, NEAR_RESET,
     Outcome, RECENT, RECHECK, RETRY, Registry, SETTINGS_ON_THE_WAY, SETTLING, SharedHost, State,
     Stop, Turn, Who,
@@ -1652,6 +1652,10 @@ fn decide(
     chat: TerminalId,
     change: LimitWaitChange,
 ) -> Result<(), String> {
+    // One that was cut off waits for no usage, and has a row of its own.
+    if change == LimitWaitChange::Stop && ownership::stop_cut_run(host, chat)? {
+        return Ok(());
+    }
     let stops = unfinished::stops(host);
     let lineage = lineage_of(host, chat)?;
     let continuations = courier.continuations();
