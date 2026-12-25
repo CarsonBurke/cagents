@@ -419,16 +419,17 @@ fn pictures_stand_above_the_message_in_the_box_and_in_it_in_a_pane() {
 #[test]
 fn a_key_that_closes_a_dialog_over_the_box_twice_sends_no_draft() {
     let storage = tempfile::tempdir().unwrap();
-    let (mut app, ..) = in_a_chat();
+    let (mut app, _, card) = in_a_chat();
     open_session_at(&mut app, storage.path().join("box.sqlite3"), "box-test");
-    drop(app.open_quick_chat());
-    settle_clipboard(&mut app, None);
+    let origin = app.card_keyboard_focus(card);
     let mut window = Window::new(&mut app);
-    let composer = composer(window.app);
-    window.focus(&composer);
+    window.focus(&origin);
+    press(&mut window, [shortcut()]);
+    settle_clipboard(window.app, None);
     write(&mut window, "Half a message");
     let back = window.app.focus_after_dialog();
     window.run(back);
+    assert_eq!(window.focused(), Some(composer(window.app)));
     press(&mut window, [named(Named::Enter)]);
     assert_eq!(text(window.app), "Half a message");
 
