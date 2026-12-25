@@ -783,9 +783,9 @@ impl PullRequestGit for DeviceReview {
     fn diff(
         &self,
         request: &DiffRequest,
-        _cancellation: &CancellationToken,
+        cancellation: &CancellationToken,
     ) -> Result<DiffContent, RepositoryError> {
-        (self.transport)(RepositoryRequest::Diff(request.clone()))
+        (self.transport)(RepositoryRequest::Diff(request.clone()), cancellation)
             .and_then(RepositoryReply::into_diff)
             .map_err(RepositoryError::Device)
     }

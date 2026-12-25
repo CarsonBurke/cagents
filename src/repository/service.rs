@@ -2025,12 +2025,14 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 )
             })?;
         let base_source = fetch.base_source();
-        // `fetch_lacks` reads Git's refusals.
+        // `fetch_lacks` reads Git's refusals. No maintenance is left running
+        // where cancelling the fetch can't reach it, as in `fetch` above.
         let mut command = self
             .git_mutation(
                 worktree,
                 [
                     "fetch",
+                    "--no-auto-maintenance",
                     "--quiet",
                     "--no-tags",
                     "--no-recurse-submodules",
