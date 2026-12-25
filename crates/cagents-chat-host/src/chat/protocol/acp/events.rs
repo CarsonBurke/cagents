@@ -1057,6 +1057,13 @@ impl Acp {
                 && segment.voice == voice
                 && (message.is_none() || segment.message == message)
         });
+        if continues
+            && role == Role::User
+            && message.is_none()
+            && let Some(replay) = &mut self.replay
+        {
+            replay.may_begin_message();
+        }
         if !continues {
             let base = message.as_ref().map(|message| {
                 format!(

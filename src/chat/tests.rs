@@ -127,11 +127,16 @@ fn a_move_to_another_account_reads_as_the_line_it_opens_with() {
             assert_eq!(summary, notice);
             assert!(body.starts_with(why));
             assert_eq!(super::OpeningTitle::from_text(&sent), None);
+            // With more after it, somebody else wrote some of it.
+            let more = format!("{sent}\n\nNow the tests.");
+            assert_eq!(internal_prompt(&item(&more)), None);
+            assert_eq!(super::OpeningTitle::from_text(&more), None);
         }
     }
     for other in [
         format!("Two\nlines\n\n{CONTINUE_ON_ACCOUNT}"),
         format!("What does this mean?\n\n> {CONTINUE_ON_ACCOUNT}"),
+        format!("What does this mean?\n\n{CONTINUE_ON_ACCOUNT}"),
         CONTINUE_ON_ACCOUNT.to_owned(),
     ] {
         assert_eq!(internal_prompt(&item(&other)), None, "{other:?}");
@@ -179,6 +184,8 @@ fn going_on_after_a_cut_says_that_nobody_asked_for_it() {
         let text = continue_after_cut("15:03 on 24 December", &cut);
         assert!(text.contains(CARRY_ON));
         assert_eq!(text.contains("went down"), went_down);
+        let more = format!("{text}\n\nNow the tests.");
+        assert_eq!(super::prompt_end(&more), Some(text.len()));
         let asked = Item {
             id: "prompt".into(),
             role: Role::User,

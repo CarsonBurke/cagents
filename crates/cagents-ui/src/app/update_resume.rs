@@ -236,9 +236,7 @@ fn continue_prompt(work: &InFlight) -> String {
             "- {count} queued messages, some of which you may not have received"
         )),
     }
-    lines.push(
-        "Check what finished and what didn't, then carry on from where you left off.".to_owned(),
-    );
+    lines.push(crate::chat::RESUME_STOPPED_WORK_ENDS.to_owned());
     lines.join("\n")
 }
 

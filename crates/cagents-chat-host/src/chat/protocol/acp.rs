@@ -535,6 +535,24 @@ struct Queued {
     bytes: usize,
 }
 
+/// Adds a message's `blocks` to `prompt`. An agent may keep the text of a
+/// prompt as one, so a message after another begins below a blank line, or
+/// nothing would tell where it does once the conversation is read back.
+fn add_message(prompt: &mut Vec<Value>, blocks: impl IntoIterator<Item = Value>) {
+    let begins = prompt.len();
+    prompt.extend(blocks);
+    if begins == 0 {
+        return;
+    }
+    let text = prompt[begins..]
+        .iter_mut()
+        .filter(|block| block["type"] == "text")
+        .find_map(|block| block.get_mut("text"));
+    if let Some(Value::String(text)) = text {
+        text.insert_str(0, "\n\n");
+    }
+}
+
 struct StagedQueue {
     inputs: Vec<QueuedInput>,
     bytes: usize,
@@ -1831,10 +1849,10 @@ impl Acp {
     /// goes on with; see [`Profile::steers`]. They wait in the queue until
     /// the agent reads them; see [`Steered`].
     fn steer(&mut self, messages: Vec<Queued>, courier: bool, step: &mut Step) {
-        let blocks = messages
-            .iter()
-            .flat_map(|message| message.blocks.iter().cloned())
-            .collect::<Vec<_>>();
+        let mut blocks = Vec::new();
+        for message in &messages {
+            add_message(&mut blocks, message.blocks.iter().cloned());
+        }
         let params = json!({"sessionId": self.session_id(), "prompt": blocks});
         let (id, frame) = self.request("session/prompt", params, Pending::Prompt);
         step.writes.push(frame);
@@ -2148,7 +2166,7 @@ impl Acp {
             bytes: 0,
         };
         for message in messages {
-            blocks.extend(message.blocks);
+            add_message(&mut blocks, message.blocks);
             items.extend(message.items);
             staged.inputs.push(message.input);
             staged.bytes += message.bytes;
