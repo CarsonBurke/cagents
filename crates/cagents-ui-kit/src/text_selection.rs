@@ -30,6 +30,7 @@ use iced_accessibility::{
 use unicode_segmentation::UnicodeSegmentation;
 
 pub mod document;
+pub(crate) mod edge_drag;
 pub mod links;
 
 use links::{LinkStop, StopFocus};

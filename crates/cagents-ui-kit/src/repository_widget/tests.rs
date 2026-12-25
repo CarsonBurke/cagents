@@ -3248,6 +3248,39 @@ fn post_persist_failure_uses_submitted_snapshot_as_baseline_and_fences_edit_back
     assert!(runtime.inspector_context().can_reload);
 }
 
+/// A save does nothing while an earlier one's file is still to be recovered,
+/// so the notice above the file offers none until then.
+#[test]
+fn a_file_notice_offers_no_save_while_a_recovery_is_pending() {
+    let card = CardId::new();
+    let mut runtime = RepositoryRuntime::post_persist_warning_fixture(card);
+    let disabled = |runtime: &RepositoryRuntime, name: &str| {
+        let DocumentState::Editable(document) = &runtime.document else {
+            panic!("document should remain editable");
+        };
+        let notice = super::view::disk_notice(card, runtime, document).expect("a notice");
+        let controls = element_controls(notice);
+        let control = controls.iter().find(|(label, _)| label == name);
+        control.expect("the notice offers the save").1
+    };
+    for name in ["Retry save", "Save again"] {
+        if name == "Save again" {
+            let DocumentState::Editable(document) = &mut runtime.document else {
+                panic!("document should remain editable");
+            };
+            document.note_disk_problem(DiskProblem::Deleted);
+        }
+        assert!(!disabled(&runtime, name), "{name}");
+        let held = crate::recovery_authority::RecoverySlot::reserve()
+            .unwrap()
+            .retain("a kept file".into(), || Ok(()));
+        runtime.editor_recovery = Some(held.clone());
+        assert!(disabled(&runtime, name), "{name}");
+        held.retry().unwrap();
+        assert!(!disabled(&runtime, name), "{name}");
+    }
+}
+
 #[test]
 fn pre_persist_failure_keeps_original_baseline_and_unsaved_buffer_dirty() {
     let card = CardId::new();
@@ -16197,6 +16230,24 @@ fn reverting_a_hunk_is_one_undoable_buffer_edit() {
     }
 }
 
+/// A comparison counts the byte order mark its file begins with, which the
+/// buffer leaves out.
+#[test]
+fn reverting_a_hunk_of_a_file_with_a_byte_order_mark_hits_its_lines() {
+    let card = CardId::new();
+    for (before, after, expected) in [
+        ("\u{feff}one\ntwo\n", "\u{feff}1\ntwo\n", "one\ntwo\n"),
+        ("\u{feff}one\ntwo\n", "\u{feff}one\n2\n", "one\ntwo\n"),
+        ("\u{feff}two\n", "\u{feff}one\ntwo\n", "two\n"),
+    ] {
+        let (mut runtime, _) = working_diff_runtime(card, before, after);
+        let hunk = runtime.current_diff_model().unwrap().hunk_ref(0).unwrap();
+        drop(runtime.update(RepositoryAction::RevertHunk { card, hunk }));
+        assert_eq!(buffer_text(&runtime), expected, "{after:?}");
+        assert_eq!(runtime.written_text().as_deref(), Some(before));
+    }
+}
+
 /// Reverting puts back the old lines' own endings, and leaves those of the
 /// lines between two changes, in a file that mixes them.
 #[test]
@@ -16778,7 +16829,13 @@ fn toolbar_labels(card: CardId, runtime: &RepositoryRuntime) -> Vec<String> {
 }
 
 /// The accessible names in `element`, laid out at a desktop pane's size.
-fn element_labels(mut element: Element<'_, RepositoryAction>) -> Vec<String> {
+fn element_labels(element: Element<'_, RepositoryAction>) -> Vec<String> {
+    let controls = element_controls(element).into_iter();
+    controls.map(|(label, _)| label).collect()
+}
+
+/// The accessible names in `element`, and whether each control is disabled.
+fn element_controls(mut element: Element<'_, RepositoryAction>) -> Vec<(String, bool)> {
     use cosmic::iced::Size;
     use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
     let renderer = headless_renderer();
@@ -16796,7 +16853,10 @@ fn element_labels(mut element: Element<'_, RepositoryAction>) -> Vec<String> {
         .root()
         .iter()
         .chain(nodes.children())
-        .filter_map(|node| node.node().label().map(str::to_owned))
+        .filter_map(|node| {
+            let node = node.node();
+            Some((node.label()?.to_owned(), node.is_disabled()))
+        })
         .collect()
 }
 

@@ -1233,10 +1233,10 @@ impl AttachmentState {
                 LspEvent::Status { status, .. } => RuntimeEventOutcome::Status(status),
                 LspEvent::Progress { progress, .. } => {
                     let label = (!progress.done).then(|| {
-                        let detail = progress
-                            .title
-                            .or(progress.message)
-                            .unwrap_or_else(|| progress.token.clone());
+                        let detail = match progress.message {
+                            Some(message) => format!("{}: {message}", progress.title),
+                            None => progress.title,
+                        };
                         match progress.percentage {
                             Some(percent) => format!("{detail} ({percent}%)"),
                             None => detail,

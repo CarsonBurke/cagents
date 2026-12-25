@@ -2,7 +2,9 @@
 //! assistive selections go through an explicit app callback, never synthesized
 //! key or pointer events.
 use super::*;
-use cosmic::iced::{advanced::text::highlighter::PlainText, widget::text_editor};
+use crate::text_selection::edge_drag::{self, EdgeDrag};
+use cosmic::iced::advanced::text::{LineHeight, Renderer as _, highlighter::PlainText};
+use cosmic::iced::widget::text_editor;
 use std::cell::RefCell;
 use std::sync::Arc;
 
@@ -60,6 +62,8 @@ struct EditorState {
     /// and which occurrence of that token it is, so that a chip keeps its
     /// own hover and focus when another before it goes.
     chips: Vec<(String, usize)>,
+    /// Scrolls the text while a selection is dragged past the editor's edge.
+    edge_drag: EdgeDrag,
 }
 
 /// Each chip's token and which occurrence of that token it is.
@@ -353,6 +357,7 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
             lines: RefCell::default(),
             lent_focus: Cell::default(),
             chips: chip_keys(&self.chips),
+            edge_drag: EdgeDrag::default(),
         })
     }
     fn children(&self) -> Vec<Tree> {
@@ -914,6 +919,32 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
             shell,
             viewport,
         );
+        if let Some(on_action) = &self.on_action {
+            let dragging = tree.children[0]
+                .state
+                .downcast_ref::<text_editor::State<PlainText>>()
+                .is_dragging();
+            let editor = editor_layout(layout).bounds();
+            let text = editor.shrink(self.padding);
+            let size = self
+                .text_size
+                .map_or_else(|| renderer.default_size(), Pixels);
+            let state = tree.state.downcast_mut::<EditorState>();
+            state.edge_drag.update(
+                event,
+                cursor,
+                dragging,
+                edge_drag::Text {
+                    editor,
+                    origin: text.position(),
+                    visible: text.intersection(viewport).unwrap_or(text),
+                    line_height: LineHeight::default().to_absolute(size).0,
+                    overflow: self.content.overflow(),
+                },
+                shell,
+                |action| on_action(action),
+            );
+        }
     }
 }
 

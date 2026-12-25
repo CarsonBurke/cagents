@@ -3127,6 +3127,30 @@ fn a_late_definition_neither_changes_tabs_nor_overtakes_a_newer_jump() {
     assert_eq!(caret(&app, card), Some((1, 6)));
 }
 
+/// A server counts a file's first line without its byte order mark, as the
+/// editor does, so a definition there opens at its name.
+#[test]
+fn a_location_after_a_byte_order_mark_opens_at_its_column() {
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = executor.enter();
+    let (mut app, directory, card, _doc) = completion_find_fixture();
+    let other = directory.path().join("other.rs");
+    std::fs::write(&other, "\u{feff}\u{1f600}name\n").unwrap();
+    // One character, two UTF-16 units, before the name.
+    let mut location = location_at(&other, 0, 2);
+    location.coordinates = cagents_ui_kit::lsp::LspCoordinates::Utf16;
+    let task = app.update(Message::OpenLocation(card, location));
+    for message in task_messages(&executor, task) {
+        drop(app.update(message));
+    }
+    let pending = app.tab(card).unwrap().pending_file.as_ref().unwrap();
+    assert_eq!(pending.path, Path::new("other.rs"));
+    assert_eq!(pending.line.as_ref().unwrap().column, Some(2));
+}
+
 /// #7817: typing a word or one of the server's trigger characters opens
 /// completions after a short pause, at the version and caret it was typed at.
 #[test]
@@ -3820,7 +3844,7 @@ fn standalone_find_round_trip_refuses_old_completion_and_preserves_fresh_scroll_
     drop(
         app.update(Message::Repository(RepositoryAction::EditorAction {
             card,
-            action: EditorAction::Scroll { lines: 2 },
+            action: EditorAction::Scroll { lines: 2.0 },
         })),
     );
     assert_eq!(
@@ -3832,7 +3856,7 @@ fn standalone_find_round_trip_refuses_old_completion_and_preserves_fresh_scroll_
     drop(
         app.update(Message::Repository(RepositoryAction::EditorAction {
             card,
-            action: EditorAction::Scroll { lines: 2 },
+            action: EditorAction::Scroll { lines: 2.0 },
         })),
     );
     assert_eq!(
@@ -9212,22 +9236,91 @@ fn cancelling_window_close_keeps_tabs_settled_before_the_prompt() {
     );
 }
 
+/// The chooser asked whether to replace the file, so nothing here refuses it.
 #[test]
-fn save_as_does_not_replace_an_existing_file() {
+fn save_as_replaces_the_file_the_chooser_asked_about() {
+    use std::os::unix::fs::PermissionsExt as _;
     let directory = tempfile::tempdir().unwrap();
     let mut app = configured(&directory);
     drop(app.update(Message::NewTab));
     let id = app.active.unwrap();
+    load_selected(&mut app, id);
+    paste(&mut app, id, "mine\n");
     let destination = directory.path().join("existing.md");
     std::fs::write(&destination, "original\n").unwrap();
+    let private = std::fs::Permissions::from_mode(0o600);
+    std::fs::set_permissions(&destination, private).unwrap();
     drop(app.save_as(id));
-    drop(app.finish_save_as(id, Ok(Some(destination.clone()))));
-    assert_eq!(std::fs::read_to_string(&destination).unwrap(), "original\n");
-    assert!(app.tab(id).is_some());
-    assert_eq!(
-        app.notice.as_deref(),
-        Some("A file already exists at that path.")
+    let agreed = file_version(&destination);
+    let task = app.update(Message::SavedAs(id, Ok(Some(destination.clone())), agreed));
+    run_tasks(&mut app, task);
+    assert_eq!(std::fs::read_to_string(&destination).unwrap(), "mine\n");
+    let mode = std::fs::metadata(&destination).unwrap().permissions();
+    assert_eq!(mode.mode() & 0o777, 0o600);
+    assert!(!app.sourced_notices.contains_key(&NoticeSource::SaveAs));
+    assert!(app.tab(id).is_none(), "the note is now that file");
+}
+
+/// Only the version the reader agreed to replace is replaced: of a file that
+/// changed since, or came since, the chooser asks again.
+#[test]
+fn save_as_asks_again_about_a_file_that_changed_since() {
+    for existed in [true, false] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = configured(&directory);
+        drop(app.update(Message::NewTab));
+        let id = app.active.unwrap();
+        load_selected(&mut app, id);
+        paste(&mut app, id, "mine\n");
+        let destination = directory.path().join("existing.md");
+        if existed {
+            std::fs::write(&destination, "original\n").unwrap();
+        }
+        drop(app.save_as(id));
+        let agreed = file_version(&destination);
+        assert_eq!(agreed.is_some(), existed);
+        let staged = directory.path().join("staged");
+        std::fs::write(&staged, "newer\n").unwrap();
+        std::fs::rename(&staged, &destination).unwrap();
+        // The chooser it opens again is answered below.
+        drop(app.update(Message::SavedAs(id, Ok(Some(destination.clone())), agreed)));
+        assert_eq!(std::fs::read_to_string(&destination).unwrap(), "newer\n");
+        assert_eq!(app.untitled_text(id), "mine\n");
+        assert!(app.pending_save_as.contains_key(&id), "it asks again");
+        assert!(app.notices_text().unwrap().contains("existing.md"));
+
+        let agreed = file_version(&destination);
+        let task = app.update(Message::SavedAs(id, Ok(Some(destination.clone())), agreed));
+        run_tasks(&mut app, task);
+        assert_eq!(std::fs::read_to_string(&destination).unwrap(), "mine\n");
+        assert!(!app.sourced_notices.contains_key(&NoticeSource::SaveAs));
+    }
+}
+
+/// Nothing is made where a link leads to no file, and the notice says so
+/// rather than that something changed.
+#[test]
+fn save_as_onto_a_link_that_leads_nowhere_says_so() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = configured(&directory);
+    drop(app.update(Message::NewTab));
+    let id = app.active.unwrap();
+    load_selected(&mut app, id);
+    paste(&mut app, id, "mine\n");
+    let destination = directory.path().join("link.md");
+    std::os::unix::fs::symlink("gone.md", &destination).unwrap();
+    drop(app.save_as(id));
+    let agreed = file_version(&destination);
+    // The chooser it opens again isn't answered.
+    drop(app.update(Message::SavedAs(id, Ok(Some(destination.clone())), agreed)));
+    assert!(destination.is_symlink() && !destination.exists());
+    assert_eq!(app.untitled_text(id), "mine\n");
+    let said = app.notices_text().unwrap();
+    assert!(
+        said.contains("is a link to a file that doesn't exist"),
+        "{said}"
     );
+    assert!(!said.contains("changed after"), "{said}");
 }
 
 #[test]

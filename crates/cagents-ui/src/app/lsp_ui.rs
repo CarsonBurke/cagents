@@ -160,7 +160,10 @@ impl State {
             {
                 self.documents.remove(&doc);
             }
+            // Nothing a document's server reported applies to the next one.
             state.context.clear_server_status();
+            state.failure = None;
+            state.progress = None;
             state.path = None;
             state.blocked_by_other_buffer = false;
         } else if let Some(runtime) = runtime {
@@ -367,11 +370,6 @@ impl Cagents {
             .and_then(|_| state.path.take());
         self.close_lsp_document(card);
         let state = self.lsp_ui.contexts.entry(card).or_default();
-        // The reopened document is analysed afresh, so nothing the old one
-        // reported still applies to it.
-        state.failure = None;
-        state.progress = None;
-        state.refresh_notice();
         state.dormant = true;
         released_path
     }
@@ -678,6 +676,10 @@ impl Cagents {
                 Some(LspEffect::WorkspaceEdit(card, edit, purpose))
             }
             RuntimeEventOutcome::Status(status) => {
+                // What the server is working on is told again after this, and
+                // a server that stopped works on nothing.
+                state.progress = None;
+                state.refresh_notice();
                 state.context.set_status(status);
                 None
             }

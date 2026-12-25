@@ -1042,6 +1042,32 @@ fn atomic_save_preserves_mode_and_detects_external_changes() {
 }
 
 #[test]
+fn only_the_version_agreed_on_is_replaced() {
+    let root = tempdir().unwrap();
+    let path = root.path().join("notes.md");
+    let link = root.path().join("link.md");
+    fs::write(&path, "before\n").unwrap();
+    symlink("notes.md", &link).unwrap();
+    let version = || fs_safety::FileRevision::from_metadata(&fs::metadata(&path).unwrap());
+
+    let agreed = version();
+    let staged = root.path().join("staged");
+    fs::write(&staged, "external\n").unwrap();
+    fs::rename(&staged, &path).unwrap();
+    assert!(!replace_version(&path, agreed, "mine\n").unwrap());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "external\n");
+
+    assert!(replace_version(&link, version(), "mine\n").unwrap());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "mine\n");
+    assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+
+    let agreed = version();
+    fs::remove_file(&path).unwrap();
+    assert!(!replace_version(&path, agreed, "mine\n").unwrap());
+    assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+}
+
+#[test]
 fn failure_before_publication_leaves_destination_unchanged_and_removes_temporary() {
     let root = tempdir().unwrap();
     let path = root.path().join("notes.txt");

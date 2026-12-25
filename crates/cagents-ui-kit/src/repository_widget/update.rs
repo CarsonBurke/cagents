@@ -473,13 +473,17 @@ impl RepositoryRuntime {
                 }
                 // A file that went away before its edits were saved: they are
                 // shown as they would be had it gone while they were open.
-                let gone =
-                    opening && unsaved.is_some() && matches!(&result, Err(FileIoError::Missing(_)));
-                let result = if gone {
+                let lost = unsaved
+                    .as_ref()
+                    .filter(|_| opening && matches!(&result, Err(FileIoError::Missing(_))));
+                let gone = lost.is_some();
+                let result = if let Some(lost) = lost {
+                    // Only the edits still tell of the file's mark.
+                    let (mark, _) = document::split_mark(lost.text.clone());
                     Ok(LoadedFile {
                         source: identity.path.clone(),
                         content: FileContent::Editable {
-                            text: String::new(),
+                            text: mark.to_owned(),
                             content_hash: blake3::hash(b""),
                             markdown: language::markdown_by_name(&identity.path).unwrap_or(false),
                         },
@@ -1587,7 +1591,7 @@ impl RepositoryRuntime {
                             // A read under way may hold the text from before
                             // this save, so it must not be the one let through.
                             self.document_discards = 0;
-                            document.saved_text = saved_text;
+                            document.saved_text = document.as_edited(&saved_text).to_owned();
                             document.disk_hash = content_hash;
                             document.saved_history_revision = ticket.history_revision;
                             document.saved_snapshot = ticket.snapshot_source;
