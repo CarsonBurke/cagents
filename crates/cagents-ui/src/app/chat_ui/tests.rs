@@ -7552,6 +7552,59 @@ fn moving_the_window_through_an_idle_chat_is_not_new_activity() {
     );
 }
 
+/// Narrowing a held window from its end while keeping its first item, or
+/// presenting a chat for the first time while scrolled away from the bottom,
+/// must not invent "New activity" on an idle chat.
+#[test]
+fn narrowing_a_held_window_or_first_presentation_away_from_bottom_is_not_new_activity() {
+    let (mut app, card, target, handle) = history_app();
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.scroll = view::Scroll::new(200.0, 1000.0, 400.0);
+    runtime.last_presented_tail = None;
+    runtime.last_presented_start = None;
+    runtime.cache.edit().clear();
+    runtime.unseen_activity = false;
+
+    let show = |app: &mut Cagents, first: u64, count: u64, after: u64| {
+        publish(app, target, &handle, |snapshot| {
+            snapshot.has_earlier = first > 0;
+            snapshot.has_later = after > 0;
+            snapshot.history = chat::HistoryExtent {
+                before: first,
+                after,
+                unfetched: Some(0),
+            };
+            snapshot.items = (first..first + count)
+                .map(|index| presentation_text(&format!("step-{index}"), "Ran 2 commands"))
+                .collect();
+        });
+    };
+
+    // First presentation while already scrolled up is not new activity.
+    show(&mut app, 50, 6, 0);
+    assert!(
+        !chat_runtime(&app, card).unseen_activity,
+        "first presentation away from bottom must not invent new activity"
+    );
+
+    // Seeking holds the window; shrinking its tail while keeping the same
+    // first item increases `after` without any new messages arriving.
+    drop(app.chat_send(target, Command::Seek { index: 51 }, false));
+    assert!(chat_runtime(&app, card).window_held);
+    show(&mut app, 50, 3, 3);
+    assert!(
+        !chat_runtime(&app, card).unseen_activity,
+        "tail items leaving a held window are not new activity"
+    );
+
+    // A genuine item arriving after the held window still signals new activity.
+    show(&mut app, 50, 3, 4);
+    assert!(
+        chat_runtime(&app, card).unseen_activity,
+        "new items arriving after the held window still signal new activity"
+    );
+}
+
 /// The button goes with its press, so a key that pressed it has the keyboard
 /// in the message box, where the key pressed twice sends nothing.
 #[test]

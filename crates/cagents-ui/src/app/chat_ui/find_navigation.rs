@@ -3239,7 +3239,7 @@ fn raw_scan_inner(
             // A message reads its pull request addresses as their labels.
             let labelled = |text: &str, seen| {
                 pull_request_links::rendition(text, &input.labels).map_or(Some(0), |read| {
-                    query.look(&read, find::Reading::Written, seen, current)
+                    query.look(&read, find::Reading::Prose, seen, current)
                 })
             };
             let prose = |text: &str| {
@@ -3288,12 +3288,20 @@ fn raw_scan_inner(
                 let home = input.home.as_deref();
                 excerpt.read_item(item, &input.directory, home, current)?;
                 let author = find::Author::of(item);
-                if let ItemContent::Text { text, .. } | ItemContent::Delivery { body: text, .. } =
-                    &item.content
+                let labelled_text = match &item.content {
+                    ItemContent::Text { text, .. } => Some(text.as_str()),
+                    ItemContent::Delivery { kind, body, .. }
+                        if *kind != chat::DeliveryKind::Notice =>
+                    {
+                        Some(body.as_str())
+                    }
+                    _ => None,
+                };
+                if let Some(text) = labelled_text
                     && let Some(read) = pull_request_links::rendition(text, &input.labels)
                 {
-                    let written = find::Reading::Written;
-                    excerpt.read(&read, written, author, (false, false), current)?;
+                    let prose = find::Reading::Prose;
+                    excerpt.read(&read, prose, author, (false, false), current)?;
                 }
                 for text in folded {
                     let prose = find::Reading::Prose;
