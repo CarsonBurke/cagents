@@ -3233,6 +3233,7 @@ impl Cagents {
                             && error == chat::failure::delivery::TURN_BEGAN =>
                     {
                         runtime.commands.expect_turn(&pending);
+                        resave = true;
                         let _ = runtime.present();
                         None
                     }
