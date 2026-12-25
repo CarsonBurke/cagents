@@ -23,7 +23,7 @@ pub(in crate::app) async fn close_save_reply(task: Task<Message>) -> Message {
     panic!("window save did not answer");
 }
 
-fn chat_window() -> (Cagents, window::Id, CardId, tempfile::TempDir) {
+pub(in crate::app) fn chat_window() -> (Cagents, window::Id, CardId, tempfile::TempDir) {
     let mut app = context_inspector_test_app(true);
     let window = window::Id::unique();
     app.core.set_main_window_id(Some(window));

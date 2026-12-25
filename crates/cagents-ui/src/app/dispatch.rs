@@ -1689,6 +1689,7 @@ impl Cagents {
                 // Saving can take a while, and what was begun meanwhile has a
                 // question of its own.
                 if self.window_close_transient_blocker().is_some()
+                    || self.unsent_changes_at_close().is_some()
                     || self.dirty_window_editors().next().is_some()
                 {
                     return self.request_window_close(window);
@@ -1794,6 +1795,16 @@ impl Cagents {
                     return Task::none();
                 }
                 self.dialogs.transient_work_close = None;
+                cosmic::task::message(Message::WindowCloseRequested(window))
+            }
+            Message::DiscardUnsentChangesAndClose(generation) => {
+                if generation != self.dialogs.automation_close_generation {
+                    return Task::none();
+                }
+                let Some(window) = self.dialogs.transient_work_close.take() else {
+                    return Task::none();
+                };
+                self.give_up_unsent_changes();
                 cosmic::task::message(Message::WindowCloseRequested(window))
             }
             Message::ReturnToDeviceBeforeClose => {

@@ -810,7 +810,9 @@ impl Cagents {
     pub(super) fn request_window_close(&mut self, window: window::Id) -> Task<Message> {
         let _ = crate::operation_recovery::note_close_blocked_shared(&self.operation_recovery);
         self.dialogs.close_save_error = None;
-        if self.window_close_transient_blocker().is_some() {
+        if self.window_close_transient_blocker().is_some()
+            || self.unsent_changes_at_close().is_some()
+        {
             self.dialogs.automation_close_generation =
                 self.dialogs.automation_close_generation.wrapping_add(1);
             self.dialogs.transient_work_close = Some(window);
@@ -980,6 +982,7 @@ impl Cagents {
             return Task::none();
         }
         if self.window_close_transient_blocker().is_some()
+            || self.unsent_changes_at_close().is_some()
             || self.dirty_window_editors().next().is_some()
         {
             return self.request_window_close(save.window);
@@ -1038,6 +1041,7 @@ impl Cagents {
         // launcher waits for this process to release the window lease and
         // starts a fresh window.
         self.activation_rx.close();
+        self.external_opens.end_fetches();
         let reaped = self.lsp_ui.manager.begin_shutdown();
         let reap = cosmic::task::future(async move {
             reaped.await;

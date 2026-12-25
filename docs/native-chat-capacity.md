@@ -57,9 +57,9 @@ Lowering the limit leaves existing residents and their work untouched. New
 admissions wait until usage falls below the limit; exact recovery of an existing
 resident that holds a slot does not allocate another. The daemon saves this setting in
 `native-chat-capacity.toml` beside its window settings, with a private atomic
-replacement. Window settings saves cannot overwrite it. A malformed or unsafe
-capacity file causes daemon startup to report an error rather than silently
-change the limit. If the atomic replacement succeeds but directory syncing fails,
+replacement. Window settings saves cannot overwrite it. When the capacity file
+is malformed or unsafe, the daemon starts with the default limit, logs a warning
+and leaves the file as it is; setting a limit replaces a malformed file. If the atomic replacement succeeds but directory syncing fails,
 the new limit takes effect and the CLI reports a durability warning.
 
 Cooperative upgrades and retained recovery inventories use the same 4096-chat
@@ -75,39 +75,22 @@ oversized recovery report preserves existing evidence and the replay checkpoint.
 Reduce the inventory or launch environment and retry. This count bound does not
 qualify 4096-provider performance or a multi-pane native upgrade.
 
-## Repair a capacity file that prevents startup
+## Repair a damaged capacity file
 
-`chat capacity set` needs a running daemon. If this setting prevents startup,
-repair it offline on the selected daemon's host. Do this only for the daemon
-that failed to start; leave a healthy daemon's configuration alone.
+A damaged file doesn't stop the daemon: `cagents chat capacity` then shows the
+default limit of 128. Set the limit you want with `cagents chat capacity set`,
+which writes the file afresh. If that is refused because of an unsafe path,
+inspect the path components and ownership before repairing them. Do not follow
+a symlink to edit its target or replace files whose ownership you have not
+established. The file is:
 
-First select the correct application instance. On Linux, the configuration
-base is an absolute `XDG_CONFIG_HOME`, or `~/.config` when that variable is
-unset or relative. The file is:
-
-- Production: `cagents/native-chat-capacity.toml` beneath that base.
+- Production: `cagents/native-chat-capacity.toml` beneath the configuration base.
 - Development: `cagents-development/native-chat-capacity.toml` beneath that base.
 
-Debug builds and builds with the `development` feature use the development
-instance. A remote device uses its own host's configuration base, not the
-local CLI's directory.
-
-For a malformed regular file owned by your user, preserve the existing file by
-renaming it to an unused backup name in the same directory. Check that the
-backup name is absent and use a move that refuses to overwrite an existing
-file; do not replace an earlier backup. Then choose one recovery:
-
-- Leave the capacity file absent and start normally to intentionally restore
-  the default limit of 128.
-- Create a private replacement regular file owned by your user, with mode
-  `0600`, containing only `limit = 128` or another chosen integer from 1 through
-  4096, then start normally.
-
-If startup reports an unsafe path, inspect the path components and ownership
-before repairing them. Do not follow a symlink to edit its target or replace
-files whose ownership you have not established. This procedure changes only
-the capacity preference; leave saved conversations, drafts and provider files
-untouched.
+On Linux the configuration base is an absolute `XDG_CONFIG_HOME`, or `~/.config`
+when that variable is unset or relative. Debug builds and builds with the
+`development` feature use the development instance. A remote device uses its own
+host's configuration base, not the local CLI's directory.
 
 To inspect one handle, run:
 

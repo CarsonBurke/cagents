@@ -744,8 +744,10 @@ in your clone, without a change to `.gitignore`.
 
 If cagents stops while a worktree is being made, it checks what was created when
 it starts again, and never repeats the command by itself. If it can't tell what
-was created, look before you try again. **Cancel** stops the
-command but may leave files behind.
+was created, look before you try again. **Cancel** stops the command. When the
+files couldn't all be written, or you cancelled, Git removes the folder and keeps
+the branch it made; the message says so, and creating the worktree again uses
+that branch.
 
 ## Linear tickets from the CLI
 
@@ -1440,8 +1442,9 @@ stopped continues in the same chat with a short prompt saying what happened; its
 prompt is never sent twice.
 
 Pausing or resuming an automation, or closing its project, ends a run of it that is
-waiting. A run you start with **Run now…** while the automation is paused still goes
-on after its wait.
+waiting, and the run says so. One that is working goes on, but if something stops it
+before it is done, it ends there instead of waiting. A run you start with
+**Run now…** while the automation is paused still goes on after its wait.
 
 ### Keep one chat across runs
 
@@ -2596,6 +2599,14 @@ when something arrives below where you are reading, to jump to the latest.
   text. Hold Alt to send a drag to the agent, or Shift to select text in other
   mouse-aware terminal applications. Empty rows and right-side padding do not
   start selections.
+
+On a Mac, what Option does in a terminal depends on the keyboard layout. On
+**ABC**, **U.S.** and **U.S. International** it is Alt, so Option+B goes back a
+word in most shells. On every other layout, **ABC – Extended** and
+**U.S. International – PC** included, it types that layout's further characters,
+such as `{` or `@` on a German one. With an arrow key or Backspace it is Alt on
+every layout. This holds for terminals on your other devices too, whatever
+system they run. In a window on Linux, Alt is always Alt.
 
 A program that rings the bell or asks for a notification (OSC 9 or OSC 777)
 marks its pane as having something new until you look at it.
