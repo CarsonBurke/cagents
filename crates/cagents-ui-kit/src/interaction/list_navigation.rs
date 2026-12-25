@@ -152,27 +152,37 @@ impl UniformRows {
         let room = |rows: usize| -> Element<'a, Message> {
             iced::widget::Space::new().height(self.span(rows)).into()
         };
+        // Each row by its index, and the room above and below by the two past
+        // the last. By their place in the column instead, a row under the
+        // pointer would hand its hover on to another as the window of built
+        // rows moves, and the row that came under it never hear of one.
         let mut rows = Vec::with_capacity(built.len() + 2);
         if built.start > 0 {
-            rows.push(room(built.start));
+            rows.push((count, room(built.start)));
         }
-        rows.extend(built.clone().map(&mut row));
+        rows.extend(built.clone().map(|index| (index, row(index))));
         if built.end < count {
-            rows.push(room(count - built.end));
+            rows.push((count + 1, room(count - built.end)));
         }
-        let column = widget::column::with_children(rows)
-            .spacing(self.gap)
-            .padding(self.column_padding());
         if !list {
-            return column.into();
+            return super::keyed_list::vertical_observed(
+                rows,
+                self.gap,
+                self.column_padding(),
+                None,
+                None,
+            );
         }
-        let positions = (built.start > 0)
-            .then_some(None)
+        let (keys, rows): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+        let positions = keys
             .into_iter()
-            .chain(built.clone().map(Some))
-            .chain((built.end < count).then_some(None))
+            .map(|key| (key < count).then_some(key))
             .collect::<Vec<_>>();
-        column.a11y_virtual_list(count, positions).into()
+        widget::column::with_children(rows)
+            .spacing(self.gap)
+            .padding(self.column_padding())
+            .a11y_virtual_list(count, positions)
+            .into()
     }
 
     /// Like [`Self::column`], with widget state kept by row identity as the
@@ -771,6 +781,60 @@ mod tests {
         assert_eq!(step(ListStep::PageUp, 5), Some(2));
         assert_eq!(step(ListStep::PageDown, 19), Some(19));
         assert_eq!(step(ListStep::Next, 19), Some(0));
+    }
+
+    /// As a scroll builds other rows, each keeps its own state: the row that
+    /// came under the pointer hears it enter once the pointer moves, rather
+    /// than having the hover of the row that was there.
+    #[test]
+    fn the_row_scrolled_under_the_pointer_hears_it_enter() {
+        use cosmic::iced::{
+            Event, Point, Rectangle, Size,
+            advanced::{Layout, Shell, clipboard, layout, widget::Tree},
+            mouse,
+        };
+        let view = 8.0 * ROWS.pitch();
+        let count = 1_000;
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let list = |scroll| {
+            ROWS.options(scroll, view, count, |index| {
+                widget::mouse_area(
+                    iced::widget::Space::new()
+                        .width(iced::Length::Fill)
+                        .height(ROWS.height),
+                )
+                .on_enter(index)
+                .into()
+            })
+        };
+        let mut tree = Tree::new(list(0.0).as_widget());
+        // The pointer stays where it is in the view, but for a pixel, as the
+        // list moves beneath it: `row` is the one there.
+        let mut point = |scroll: f32, row: usize, by: f32| {
+            let mut element = list(scroll);
+            tree.diff(element.as_widget_mut());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(300.0, f32::INFINITY)),
+            );
+            let position = Point::new(100.0 + by, ROWS.top(row) + 20.0);
+            let mut entered: Vec<usize> = Vec::new();
+            element.as_widget_mut().update(
+                &mut tree,
+                &Event::Mouse(mouse::Event::CursorMoved { position }),
+                Layout::new(&node),
+                mouse::Cursor::Available(position),
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut entered),
+                &Rectangle::with_size(node.size()),
+            );
+            entered
+        };
+        assert_eq!(point(ROWS.top(100), 104, 0.0), [104]);
+        assert_eq!(point(ROWS.top(103), 107, 1.0), [107]);
+        assert!(point(ROWS.top(103), 107, 2.0).is_empty(), "it is there");
     }
 
     #[test]
