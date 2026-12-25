@@ -443,11 +443,15 @@ fn a_worktree_deleted_without_git_can_be_created_again_where_it_was() {
 
 /// Git keeps a worktree's detached HEAD and its index apart from its folder,
 /// and creating it again would drop both. It is refused until they are kept
-/// as the refusal says.
+/// as the refusal says, with the project's own hooks on and in a folder whose
+/// name a shell would split.
 #[test]
 fn creating_a_missing_worktree_again_keeps_the_work_only_its_record_holds() {
     let mut fixture = Fixture::new();
-    fixture.resolve(fixture.input("foo"));
+    let folder = fixture.directory.path().join("Foo's copy");
+    let mut first = fixture.input("foo");
+    first.destination = folder.to_str().unwrap().to_owned();
+    fixture.resolve(first);
     let original = fixture.run(&CancellationToken::new());
     assert_eq!(
         original.state,
@@ -456,12 +460,14 @@ fn creating_a_missing_worktree_again_keeps_the_work_only_its_record_holds() {
     );
     let destination = fixture.request.destination.clone();
     let folder = destination.to_str().unwrap().to_owned();
-    let admin = fixture.removal(&destination).admin_dir;
+    let removed = fixture.removal(&destination);
+    let admin = removed.admin_dir.clone();
     fixture.git(&["-C", &folder, "checkout", "--quiet", "--detach"]);
     fixture.git(&["-C", &folder, "commit", "--allow-empty", "-m", "only here"]);
     let commit = fixture.git(&["-C", &folder, "rev-parse", "HEAD"]);
     fs::write(destination.join("staged.txt"), "staged only\n").unwrap();
-    fixture.git(&["-C", &folder, "add", "staged.txt"]);
+    fs::write(destination.join("tracked.txt"), "staged change\n").unwrap();
+    fixture.git(&["-C", &folder, "add", "."]);
     fs::remove_dir_all(&destination).unwrap();
 
     let mut again = fixture.input("foo");
@@ -490,21 +496,72 @@ fn creating_a_missing_worktree_again_keeps_the_work_only_its_record_holds() {
     );
     fixture.git(&["branch", "kept", short]);
 
-    let detail = refused(&fixture);
-    let git_dir = format!("--git-dir={}", admin.display());
-    assert!(detail.contains("staged changes"), "{detail}");
-    assert!(
-        detail.contains(&format!("`git {git_dir} commit`")),
-        "{detail}"
-    );
-    fixture.git(&[&git_dir, "commit", "--quiet", "-m", "was staged"]);
-    let staged = fixture.git(&[&git_dir, "rev-parse", "HEAD"]);
-    fixture.git(&["branch", "--force", "kept", &staged]);
+    // A formatter's hook, which stages again what is in the folder it runs in.
+    let hooks = fixture.directory.path().join("hooks");
+    fs::create_dir(&hooks).unwrap();
+    let hook = hooks.join("pre-commit");
+    fs::write(&hook, "#!/bin/sh\nexec git add --update\n").unwrap();
+    fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    fixture.git(&["config", "core.hooksPath", hooks.to_str().unwrap()]);
+    fixture.git(&["config", "user.name", "Test"]);
+    fixture.git(&["config", "user.email", "test@example.invalid"]);
+    // As a person does in the project, with its configuration.
+    let shell = |script: &str| {
+        let output = Command::new("sh")
+            .args(["-c", script])
+            .current_dir(&fixture.request.repository)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{script}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
 
+    let detail = refused(&fixture);
+    assert!(detail.contains("staged changes"), "{detail}");
+    let commands = detail
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let [bring_back, repair, discard] = commands.as_slice() else {
+        panic!("{detail}");
+    };
+    assert_eq!(repair, "git worktree repair");
+
+    shell(bring_back);
+    assert_eq!(
+        fixture.git(&["-C", &folder, "status", "--porcelain"]),
+        "A  staged.txt\nM  tracked.txt"
+    );
+    shell("git -C \"../Foo's copy\" commit --quiet -m 'was staged'");
+    let staged = fixture.git(&["-C", &folder, "rev-parse", "HEAD"]);
+    fixture.git(&["branch", "--force", "kept", &staged]);
+    assert_eq!(fixture.git(&["show", "kept:staged.txt"]), "staged only");
+    assert_eq!(fixture.git(&["show", "kept:tracked.txt"]), "staged change");
+
+    // Given up as the refusal says.
+    fs::write(destination.join("staged.txt"), "not wanted\n").unwrap();
+    fixture.git(&["-C", &folder, "add", "staged.txt"]);
+    fs::remove_dir_all(&destination).unwrap();
+    refused(&fixture);
+    shell(discard);
+    assert!(!admin.exists());
+    release_deleted_worktree_creations(&fixture.store, &removed).unwrap();
+    let mut again = fixture.input("foo");
+    again.destination.clone_from(&folder);
+    fixture.resolve(again);
     let report = fixture.run(&CancellationToken::new());
     assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
-    assert!(destination.join("tracked.txt").is_file());
-    assert_eq!(fixture.git(&["show", "kept:staged.txt"]), "staged only");
+    assert_eq!(
+        fs::read_to_string(destination.join("tracked.txt")).unwrap(),
+        "committed content\n"
+    );
 }
 
 /// `git add --intent-to-add` stages a name, whose content is gone with the

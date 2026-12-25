@@ -1,6 +1,7 @@
 //! What Git's record of a worktree still holds once its folder is gone.
 
 use super::*;
+use crate::pull_request_signals::shell_quote;
 use crate::worktree_content::{OPERATIONS, Operation};
 
 /// Work that Git keeps in a worktree's administrative directory rather than
@@ -146,7 +147,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             return Err(format!(
                 "The worktree that was at {place} has {count} commit{plural} on no branch, tag \
                  or remote, which making a worktree there again would lose. Keep {them} with \
-                 `git branch NAME {short}` in the project, then try again."
+                 `git branch NAME {short}` in the project, then try again. {ELSEWHERE}"
             ));
         }
         let common = self
@@ -164,18 +165,45 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         else {
             return Ok(());
         };
-        let keep = match work {
-            RecordedWork::Staged => format!(
-                "Commit them with `git --git-dir={} commit`, then try again.",
-                admin.display()
-            ),
-            _ => "If its folder was moved, run `git worktree repair` in it to keep using it there."
-                .into(),
+        let conflicts = match work {
+            RecordedWork::Unfinished(_) => {
+                " A file still in conflict comes back with `git restore --merge FILE` there."
+            }
+            _ => "",
         };
         Err(format!(
             "Git still keeps {work} of the worktree that was at {place}, which making a worktree \
-             there again would lose. {keep} To do without {work}, run `git worktree remove \
-             --force {place}` in the project first."
+             there again would lose. To bring that worktree back with it, run `{bring_back}`.\
+             {conflicts} If its folder was moved, run `git worktree repair` in the folder instead. \
+             To do without {work}, run `git worktree remove --force {quoted}` in the project, then \
+             try again. {ELSEWHERE}",
+            bring_back = bring_back_command(&admin, path),
+            quoted = quoted(path),
         ))
     }
+}
+
+/// The window may show a project of another computer.
+const ELSEWHERE: &str = "If the project is on another device, do this there.";
+
+fn quoted(path: &Path) -> String {
+    shell_quote(&path.to_string_lossy())
+}
+
+/// One line for a shell that makes the folder of the worktree recorded at
+/// `admin` again at `path`, with its files as they were staged. It works from
+/// anywhere, changes nothing in the record and commits nothing: a commit made
+/// with only the record would run the project's hooks on the files of the
+/// folder it is run in, and could store those instead. A folder that has
+/// appeared there since is left alone.
+fn bring_back_command(admin: &Path, path: &Path) -> String {
+    let place = quoted(path);
+    let parent = quoted(path.parent().unwrap_or(path));
+    let marker = quoted(&path.join(".git"));
+    let admin = quoted(admin);
+    // Not `--merge`, which would also bring back conflicts already resolved.
+    format!(
+        "mkdir -p {parent} && mkdir {place} && printf 'gitdir: %s\\n' {admin} > {marker} && \
+         git -C {place} restore --ignore-unmerged ."
+    )
 }
