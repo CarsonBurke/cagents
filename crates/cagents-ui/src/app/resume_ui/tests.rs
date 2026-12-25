@@ -4074,6 +4074,42 @@ fn a_chat_is_found_by_what_was_said_in_the_middle_of_it() {
     assert_eq!(listed(&app), ["Sweep warnings", "Port a rewrite"]);
 }
 
+/// The message a chat was found by is from somewhere in the middle, so the
+/// preview doesn't set it as the answer to the first one.
+#[test]
+fn what_a_chat_was_found_by_does_not_read_as_an_answer_to_its_first_message() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = searching(directory.path(), &["Port a rewrite"]);
+    let summary = Arc::make_mut(app.resume_ui.rows[0].summary.as_mut().unwrap());
+    summary.first_prompt = Some("Port the rewrite".into());
+    summary.last_prompt = Some("Commit it".into());
+    summary.last_reply = Some("All of it is committed".into());
+    (summary.prompts, summary.replies) = (12, 12);
+    let asides = |app: &Cagents| {
+        let row = app.resume_ui.selected_row().unwrap();
+        let drawn = crate::app::chat_ui::tests::texts(
+            app.resume_conversation(row),
+            iced::Size::new(500.0, 800.0),
+        );
+        drawn
+            .into_iter()
+            .filter(|text| text == "Further on" || text.contains("more message"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(asides(&app), ["21 more messages"]);
+
+    let _ = app.update_resume(Action::Query("marmalade clause".into()));
+    let line = "It is the marmalade clause that fails";
+    let told = said_in(&app, "Port a rewrite", 2, line);
+    hears(&mut app, vec![told], false);
+    assert_eq!(asides(&app), ["Further on", "20 more messages"]);
+
+    // Alone at the top it answers nothing.
+    let summary = Arc::make_mut(app.resume_ui.rows[0].summary.as_mut().unwrap());
+    summary.first_prompt = summary.last_prompt.clone();
+    assert_eq!(asides(&app), ["21 more messages"]);
+}
+
 /// A chat opens at the words that were said in it. Its title and place are
 /// not in its messages, so their words would find nothing there.
 #[test]
