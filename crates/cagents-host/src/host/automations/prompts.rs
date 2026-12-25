@@ -4636,8 +4636,9 @@ mod tests {
         // 1. Prompt already settled in the ledger before `take_up` claims it.
         {
             let deciding = Deciding::new();
-            let (_, answers) = deciding.finish_with("allow", || {});
-            let [pending] = <[_; 1]>::try_from(answers).unwrap();
+            let (_, mut answers) = deciding.finish_with("allow", || {});
+            assert_eq!(answers.len(), 1);
+            let pending = answers.remove(0);
             let [request] = <[_; 1]>::try_from(deciding.handle.requests()).unwrap();
             deciding.answering.work().ledger.adopt_settled([(
                 deciding.key.clone(),
@@ -4662,8 +4663,9 @@ mod tests {
         // 2. Prompt gone from the ledger before `take_up` claims it.
         {
             let deciding = Deciding::new();
-            let (_, answers) = deciding.finish_with("allow", || {});
-            let [pending] = <[_; 1]>::try_from(answers).unwrap();
+            let (_, mut answers) = deciding.finish_with("allow", || {});
+            assert_eq!(answers.len(), 1);
+            let pending = answers.remove(0);
             deciding.answering.work().ledger.observe([], [], 2);
             deciding.answering.answer(
                 &deciding.host,
@@ -4686,8 +4688,9 @@ mod tests {
         // `prompt_settled_generation`) while `take_up` is in flight.
         {
             let deciding = Deciding::new();
-            let (_, answers) = deciding.finish_with("allow", || {});
-            let [pending] = <[_; 1]>::try_from(answers).unwrap();
+            let (_, mut answers) = deciding.finish_with("allow", || {});
+            assert_eq!(answers.len(), 1);
+            let pending = answers.remove(0);
             let [request] = <[_; 1]>::try_from(deciding.handle.requests()).unwrap();
             let session = deciding.key.0;
             {
