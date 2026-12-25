@@ -11738,6 +11738,57 @@ fn a_message_sent_again_under_its_id_starts_one_run() {
     assert_eq!(prompts(root), before + 1);
 }
 
+/// The daemon went away before its answer arrived, and the sender asks again
+/// while an update installs. Refused, they would send it as a new one later.
+#[test]
+fn what_was_accepted_before_is_answered_while_an_update_installs() {
+    if isolated("what_was_accepted_before_is_answered_while_an_update_installs").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let send = |request: &Submit| submit(&host, &Authority::default(), request.clone());
+    let first = send(&request).unwrap();
+    assert_eq!(settled(&host, first.run.id).state, State::Succeeded);
+    let follow_up = Submit {
+        name: None,
+        destination: Destination::Existing(first.agent.id),
+        prompt: "Also check the docs".into(),
+        idempotency_key: "follow-up".into(),
+    };
+    let second = send(&follow_up).unwrap();
+    assert_eq!(settled(&host, second.run.id).state, State::Succeeded);
+    let before = prompts(root);
+
+    let runtime = root.join("update");
+    std::fs::create_dir(&runtime).unwrap();
+    let _courier = mailbox::Courier::start_in(&host, Some(runtime.clone())).unwrap();
+    let fence = if crate::instance::IS_DEVELOPMENT {
+        "cagents-development-ui.lock.update"
+    } else {
+        "cagents-ui.lock.update"
+    };
+    let fence = crate::instance::owned_file_lock(
+        std::fs::File::create(runtime.join(fence)).unwrap(),
+        libc::LOCK_EX,
+    )
+    .unwrap();
+    for (known, run) in [(&request, first.run.id), (&follow_up, second.run.id)] {
+        let again = send(known).unwrap();
+        assert!(!again.created);
+        assert_eq!(again.run.id, run);
+        let mut other = known.clone();
+        other.idempotency_key.push_str("-other");
+        let refused = send(&other).unwrap_err();
+        assert!(
+            matches!(refused, AcceptanceError::UpdateInProgress),
+            "{refused}"
+        );
+    }
+    drop(fence);
+    assert_eq!(prompts(root), before);
+}
+
 #[test]
 fn a_message_to_a_settled_agent_starts_a_run_with_it() {
     use crate::agent_execution::{
