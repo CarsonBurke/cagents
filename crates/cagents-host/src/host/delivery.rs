@@ -129,8 +129,13 @@ impl Outbound {
     /// decode is withheld. The reply to a named request reads the same in every
     /// protocol, and answers in the version it was asked in.
     fn for_older(mut self, client: OlderClient) -> Option<Self> {
-        if let Encoding::Named(reply) = &self.encoding {
-            debug_assert_eq!(reply.version, client.protocol);
+        if let Encoding::Named(frame) = &mut self.encoding {
+            // Unlike a reply, the last word to every client was asked for by
+            // none, so it doesn't have this one's number yet.
+            if frame.request_id == 0 {
+                frame.version = client.protocol;
+            }
+            debug_assert_eq!(frame.version, client.protocol);
             return Some(self);
         }
         // Older peers must be checked against the actual response variant.

@@ -518,7 +518,9 @@ fn helper_lives(id: TerminalId) -> bool {
 mod tests {
     use super::*;
     use crate::{
-        host::{control_gate::ControlGate, delivery::DeliveryQueue},
+        host::{
+            client::older_clients::OlderClient, control_gate::ControlGate, delivery::DeliveryQueue,
+        },
         model::{BootId, HostIncarnation, HostSessionId},
         terminal_ipc::{
             FrameCodec, MAX_FRAME_BYTES,
@@ -624,6 +626,20 @@ mod tests {
             Frame::Named(word) if Leaving::is_said_by(&word)
         ));
         assert!(queue.pop().is_none());
+    }
+
+    #[test]
+    fn a_client_greeted_in_an_older_number_hears_the_last_word_in_it() {
+        let queue = queue();
+        queue.speak_older(OlderClient::knowing(7, 7, 2));
+        queue.knows_last_word();
+        queue.part(&proof());
+
+        let Frame::Named(word) = read(&queue.pop().unwrap()) else {
+            panic!("it knows the name");
+        };
+        assert!(Leaving::is_said_by(&word));
+        assert_eq!(word.version, 7);
     }
 
     #[test]
