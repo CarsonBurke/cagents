@@ -2702,6 +2702,56 @@ fn a_steer_auth_or_allowance_refusal_holds_the_queue_after_older_success() {
     }
 }
 
+/// A steer whose own work showed before it ran out of sign-in or allowance
+/// did run: the turn failed with it, and only what was queued waits.
+#[test]
+fn a_steer_that_ran_before_an_auth_or_allowance_error_fails_the_turn() {
+    for (code, reason) in [
+        (rpc::AUTH_REQUIRED, "Authentication required"),
+        (-32603, "No subscription allowance"),
+    ] {
+        let mut acp = adapter(&[], None);
+        let session = ready(&mut acp);
+        let first = prompt(&mut acp, "Start work");
+        let steered = steer(&mut acp, "More work");
+        acp.command(send("one", PromptMode::Queue)).unwrap();
+        // The response under way when the message was sent ends without it.
+        acp.receive(update(
+            &session,
+            json!({"sessionUpdate": "usage_update", "used": 12000, "size": 1048576}),
+        ))
+        .unwrap();
+        acp.receive(reply(&first, json!({"stopReason": "end_turn"})))
+            .unwrap();
+        let work = acp
+            .receive(update(
+                &session,
+                json!({"sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Checking that too."}}),
+            ))
+            .unwrap();
+        assert_eq!(user_texts(&work), ["More work"]);
+
+        let failed = acp
+            .receive(refusal(only_write(&steered), code, reason))
+            .unwrap();
+        assert_eq!(finished(&failed), Some(Kind::Failed));
+        assert_eq!(
+            failed
+                .events
+                .iter()
+                .filter(|event| matches!(event, Event::Error { .. }))
+                .count(),
+            1
+        );
+        // It isn't handed back, and the queue still waits for the reader.
+        assert_eq!(queue_texts(&acp), ["one"]);
+        assert!(!acp.queued_turn_pending());
+        let next = acp.command(send("Retry", PromptMode::Send)).unwrap();
+        assert_eq!(prompt_texts(only_write(&next)), ["one", "Retry"]);
+    }
+}
+
 #[test]
 fn newer_work_can_release_the_queue_after_a_steer_refusal() {
     let mut acp = adapter(&[], None);

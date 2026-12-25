@@ -2111,7 +2111,7 @@ impl Acp {
             .is_err_and(|error| (self.profile.sign_in_required)(error) || no_allowance(error));
         let refused_steer = request != turn.first_request
             && outcome.is_err()
-            && (blocks_queue || turn.observed_steer != Some(request));
+            && turn.observed_steer != Some(request);
         let has_stop_reason = outcome.is_ok_and(|result| result["stopReason"].is_string());
         let (outcome, notice) = self.turn_outcome(outcome, cancelling);
         // The courier hears of a refusal of its own message, unless it says
