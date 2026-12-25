@@ -2547,6 +2547,55 @@ fn press_in_box(state: &State, name: &str) -> Option<Action> {
     asked.first().map(|action| (*action).clone())
 }
 
+/// What pressing "Ask about this" on the discussion of line 7 asks for.
+fn press_ask(state: &State) -> Option<Action> {
+    let pressed = crate::pull_request_review::tests::press_named(
+        || state.annotation("file.rs", None, Some(7), false),
+        "Ask about this",
+    )?;
+    let [super::super::Action::Discussion(asked)] = &pressed[..] else {
+        panic!("one action: {pressed:?}");
+    };
+    Some(asked.clone())
+}
+
+#[test]
+fn asking_about_a_discussion_hands_over_its_quote() {
+    let mut state = ready().with_agents();
+    read_discussion(&mut state, pending_comment());
+    write_comment(&mut state, "Something else");
+    drop(state.take_effects());
+    let asked = press_ask(&state).expect("it can be pressed");
+    drop(state.update_discussion(asked));
+    let effects = state.take_effects();
+    let [Effect::AskAbout(quote)] = &effects[..] else {
+        panic!("{effects:?}");
+    };
+    assert!(quote.starts_with("About file.rs:7, in a discussion on pull request #1:\n"));
+    assert!(quote.contains("\n> Rename this\n"));
+    assert_eq!(state.answer_text().trim_end(), "Something else");
+}
+
+/// It writes nothing on GitHub, so nothing being sent there holds it.
+#[test]
+fn a_discussion_can_be_asked_about_while_github_is_busy() {
+    let mut state = ready().with_agents();
+    read_discussion(&mut state, pending_comment());
+    drop(state.take_effects());
+    state.discussion.busy = true;
+    assert!(!state.can_mutate_discussion());
+    let asked = press_ask(&state).expect("it can be pressed");
+    drop(state.update_discussion(asked));
+    assert!(matches!(&state.take_effects()[..], [Effect::AskAbout(_)]));
+}
+
+#[test]
+fn a_shell_without_agents_offers_none() {
+    let mut state = ready();
+    read_discussion(&mut state, pending_comment());
+    assert!(press_ask(&state).is_none());
+}
+
 /// What Ctrl+Enter in the box `id` of `element` asks for, unfenced.
 fn sent_from<'a>(
     element: Element<'a, super::super::Action>,

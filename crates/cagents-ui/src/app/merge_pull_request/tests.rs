@@ -42,6 +42,7 @@ fn question(against: Vec<Against>, held: Option<Held>) -> Question {
             against,
             held,
             without_checks: false,
+            failed: Vec::new(),
         },
         message: Some(MergeMessage {
             title: "Keep the cache warm (#1)".into(),

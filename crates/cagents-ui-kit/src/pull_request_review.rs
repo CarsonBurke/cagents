@@ -108,9 +108,11 @@ pub mod discussion;
 pub mod discussion_ui;
 pub mod file_pages;
 mod merging;
+mod quotation;
 pub mod request_ui;
 mod stewarding;
 mod viewed;
+pub use quotation::Quoted;
 pub use viewed::ShownPart;
 
 /// Indent per tree level, matching the sidebar's file tree.
@@ -499,6 +501,8 @@ pub enum Effect {
     Steward(crate::steward_ui::Command),
     /// Put what the person wrote about it in an agent's chat.
     AskAgent(AgentAsk),
+    /// Put this quote of the open pull request in an agent's chat.
+    AskAbout(String),
     /// Say that something the person asked for was refused, where nothing in
     /// the review may show it.
     Refused(String),
@@ -882,6 +886,9 @@ pub struct State {
     existing_checkout: checkout_ui::Confirmation,
     /// Whether the shell merges pull requests, so the review offers it.
     merges: bool,
+    /// Whether the shell has chats to ask an agent in about part of a pull
+    /// request.
+    agents: bool,
     /// The steward queue, where the shell has one.
     steward: crate::steward_ui::Shared,
     /// The review whose steward menu is open, by its generation, so that
@@ -1231,6 +1238,7 @@ impl State {
             discussion: discussion_ui::DiscussionState::default(),
             existing_checkout: checkout_ui::Confirmation::default(),
             merges: false,
+            agents: false,
             steward: None,
             steward_menu: None,
             steward_asked: None,
@@ -1659,6 +1667,8 @@ pub struct AppliedRepositoryEffects {
     pub steward: Option<crate::steward_ui::Command>,
     /// What the person wants to ask an agent, if anything (last wins).
     pub ask_agent: Option<AgentAsk>,
+    /// The quote the person wants to ask an agent about, if any (last wins).
+    pub ask_about: Option<String>,
     /// What was refused that the review may not show, if anything (last wins).
     pub refused: Option<String>,
 }
@@ -1688,6 +1698,7 @@ impl State {
             merge: None,
             steward: None,
             ask_agent: None,
+            ask_about: None,
             refused: None,
         };
         // Before the file an effect opens is shown, or not, for them.
@@ -1729,6 +1740,7 @@ impl State {
                 Effect::Merge(asked) => applied.merge = Some(asked),
                 Effect::Steward(command) => applied.steward = Some(command),
                 Effect::AskAgent(ask) => applied.ask_agent = Some(ask),
+                Effect::AskAbout(quote) => applied.ask_about = Some(quote),
                 Effect::Refused(said) => applied.refused = Some(said),
             }
         }
@@ -3719,7 +3731,7 @@ impl State {
                     })
                     .into(),
             );
-            rows.extend(self.merge_notes());
+            rows.extend(self.merge_notes(modal_open));
         }
         rows.extend(self.steward_note());
         if let Some(confirmation) = self.existing_checkout_view(modal_open) {

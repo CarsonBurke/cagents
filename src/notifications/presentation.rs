@@ -236,10 +236,11 @@ pub fn line_ending_with(text: &str, ending: &str, limit: usize) -> String {
     }
 }
 
-/// Whether [`line`] leaves `character` out of what it shows, or starts a
-/// terminal escape whose text it leaves out with it: a control character
-/// other than a line break or tab, or an invisible one. Text holding one
-/// reads as less than it is.
+/// Whether `character` shows as nothing: a control character other than a line
+/// break or tab, or an invisible one. Text holding one reads as less than it
+/// is. [`line`] keeps some of these, such as the variation selectors that
+/// colour an emoji, and tag characters, which can spell out words. Where
+/// nothing may go unseen, take these out first.
 pub fn hides(character: char) -> bool {
     (character.is_control() && !matches!(character, '\n' | '\t')) || invisible(character)
 }

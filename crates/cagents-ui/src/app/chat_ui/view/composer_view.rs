@@ -619,14 +619,7 @@ impl Runtime {
         )
         .on_open(Some(action(Action::ToggleQuote(target, index))))
         .on_history(history(false), history(true));
-        crate::interaction::tooltip_above(
-            tile,
-            if open {
-                "Hide these lines"
-            } else {
-                "Show these lines"
-            },
-        )
+        crate::interaction::tooltip_above(tile, quote_tip(open))
     }
 
     /// Whether the draft is fixed: while the provider starts or changes

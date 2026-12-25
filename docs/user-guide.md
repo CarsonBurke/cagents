@@ -696,6 +696,16 @@ Threads whose lines are unavailable,
 including non-text files, also appear above the file so their replies and
 resolution controls remain reachable.
 
+**Ask about this** beside **Reply** puts the discussion, with its file and
+lines, in the message box of an open chat that works on the pull request. With
+none, it goes to a chat in the same folder that already quotes the pull request,
+to the one that last took a discussion or the failed checks of it from that
+page, or to a new one, and a notice says which. It is quoted as
+[lines you ask about](#images-and-diffs-in-the-editor) are, for you to send. Of
+a long discussion, the first comment and the newest of the first 100 are quoted.
+HTML comments and invisible characters are left out; open the quote to read
+exactly what is sent.
+
 **Review** opens a popover with an optional pull request comment and
 **Comment**, **Approve**, or **Request changes**; once you have pending
 comments the button becomes **Finish review** with their count. Save or cancel
@@ -715,6 +725,8 @@ Press **Merge** on an open pull request's page, or on its Work row in the
 inspector. The page shows what stands against merging: a reviewer who asked for
 changes, and whether commits came since, and checks that failed or are still
 running. When GitHub hasn't said whether it can be merged, the page says that.
+**Ask about these** under the failed checks quotes their results and links in
+the same way. It doesn't fetch their logs.
 
 Merging asks first. The question names the branch, the commit and everything
 that stands against it, and shows the commit message, which you can edit. Lines

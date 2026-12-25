@@ -3391,10 +3391,13 @@ impl Runtime {
                 snapshot.stopping(),
             )
         };
-        let placeholder = match self.composer.quotes().len() {
-            0 => placeholder,
+        let placeholder = match self.composer.quotes() {
+            [] => placeholder,
             _ if transitioning || unsendable.is_some() || changes_plan => placeholder,
-            _ => "Ask about these lines",
+            quotes if quotes.iter().all(|quote| quote.subject() == Quoted::Lines) => {
+                "Ask about these lines"
+            }
+            _ => "Ask about this, or say what to do",
         };
         // Key bindings must remain available while the editor changes its own
         // contents. The action handler checks the current draft before sending;

@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::{
-    github::merging::{Asked, Held, Standing, said},
+    github::merging::{Against, Asked, Held, Standing, said},
     ui_controls::button,
 };
 
@@ -113,21 +113,54 @@ impl State {
         })
     }
 
-    /// What stands against merging it, and why it can't be, a line each.
-    pub(super) fn merge_notes(&self) -> Vec<Element<'_, Action>> {
+    /// Where it stood, if checks failed that the shell can ask an agent about.
+    pub(super) fn failed_checks(&self) -> Option<&Standing> {
+        self.standing()
+            .filter(|standing| self.agents && !standing.failed.is_empty())
+    }
+
+    /// What stands against merging it, and why it can't be, a line each. The
+    /// one that names the checks that didn't pass can ask an agent about them.
+    pub(super) fn merge_notes(&self, modal_open: bool) -> Vec<Element<'_, Action>> {
         if !self.offers_merging() {
             return Vec::new();
         }
         let line =
             |text: String| design::caption(text).wrapping(iced::widget::text::Wrapping::Word);
+        let failed = self.failed_checks().map_or_else(Vec::new, |standing| {
+            let failed = |against: &&Against| matches!(against, Against::FailedCheck(_));
+            said(
+                &standing
+                    .against
+                    .iter()
+                    .filter(failed)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
+        });
         self.standing()
             .map(|standing| said(&standing.against))
             .unwrap_or_default()
             .into_iter()
             .map(|against| {
-                line(against)
-                    .class(cosmic::theme::Text::Custom(design::warning_text))
-                    .into()
+                let asks = failed.contains(&against);
+                let against =
+                    line(against).class(cosmic::theme::Text::Custom(design::warning_text));
+                if !asks {
+                    return against.into();
+                }
+                let ask = discussion_ui::Action::AskAboutChecks;
+                // Beneath it, where a narrow pane leaves the names their width.
+                widget::column::with_children(vec![
+                    against.into(),
+                    crate::interaction::tooltip(
+                        button::quiet("Ask about these")
+                            .on_press_maybe((!modal_open).then(|| self.review_action(ask))),
+                        "Puts the failed checks in a chat, where you send it",
+                    ),
+                ])
+                .spacing(space::XS)
+                .into()
             })
             .chain(self.held().map(|held| line(held).into()))
             .chain(self.unsaid().then(|| {
@@ -140,10 +173,7 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::{super::test_support, *};
-    use crate::github::{
-        Objection,
-        merging::{Against, MergeMethod},
-    };
+    use crate::github::{Objection, PullRequestCheck, RemoteValue, merging::MergeMethod};
 
     fn standing(against: Vec<Against>, held: Option<Held>) -> Standing {
         Standing {
@@ -153,6 +183,7 @@ mod tests {
             against,
             held,
             without_checks: false,
+            failed: Vec::new(),
         }
     }
 
@@ -179,23 +210,78 @@ mod tests {
         )));
         assert!(state.offers_merging());
         assert_eq!(state.held(), None);
-        assert_eq!(state.merge_notes().len(), 1);
+        assert_eq!(state.merge_notes(false).len(), 1);
+    }
+
+    /// Only the line that names the checks that failed can be asked about, in
+    /// a shell with agents.
+    #[test]
+    fn only_failed_checks_offer_an_agent() {
+        const ASK: &str = "Ask about these";
+        let offers = |state: &State| {
+            state
+                .merge_notes(false)
+                .into_iter()
+                .map(crate::pull_request_review::tests::element_texts)
+                .map(|texts| texts.iter().any(|text| text == ASK))
+                .collect::<Vec<_>>()
+        };
+        let mut failing = standing(
+            vec![
+                Against::FailedCheck("test".into()),
+                Against::RunningCheck("lint".into()),
+            ],
+            None,
+        );
+        failing.failed.push(PullRequestCheck {
+            bucket: RemoteValue("fail".into()),
+            completed_at: None,
+            description: String::new(),
+            event: String::new(),
+            link: Url::parse("https://github.com/o/r/actions/runs/1/job/2").unwrap(),
+            name: "test".into(),
+            started_at: None,
+            state: RemoteValue("FAILURE".into()),
+            workflow: "CI".into(),
+        });
+        let state = reviewing(Some(failing)).with_agents();
+        assert_eq!(offers(&state), [true, false]);
+        let unnamed = standing(vec![Against::Checks], None);
+        assert_eq!(offers(&reviewing(Some(unnamed)).with_agents()), [false]);
+
+        let mut state = state;
+        drop(state.take_effects());
+        drop(state.update_discussion(discussion_ui::Action::AskAboutChecks));
+        let effects = state.take_effects();
+        let [Effect::AskAbout(quote)] = &effects[..] else {
+            panic!("{effects:?}");
+        };
+        assert!(quote.starts_with(
+            "About 1 check that didn't pass, in the failed checks of pull request #1:\n"
+        ));
+
+        state.agents = false;
+        assert_eq!(offers(&state), [false, false]);
     }
 
     #[test]
     fn a_conflict_holds_it_back_and_one_github_is_working_out_does_not() {
         let held = reviewing(Some(standing(Vec::new(), Some(Held::Conflicts))));
         assert!(held.held().unwrap().contains("conflicts with main"));
-        assert_eq!(held.merge_notes().len(), 1);
+        assert_eq!(held.merge_notes(false).len(), 1);
         let settling = reviewing(Some(standing(Vec::new(), Some(Held::Settling))));
         assert_eq!(settling.held(), None);
-        assert_eq!(settling.merge_notes().len(), 1, "it isn't shown as ready");
+        assert_eq!(
+            settling.merge_notes(false).len(),
+            1,
+            "it isn't shown as ready"
+        );
         // A device's review says nothing of it; the question does.
         let unsaid = reviewing(None);
         assert!(unsaid.offers_merging() && unsaid.held().is_none());
-        assert_eq!(unsaid.merge_notes().len(), 1);
+        assert_eq!(unsaid.merge_notes(false).len(), 1);
         let ready = reviewing(Some(standing(Vec::new(), None)));
-        assert!(ready.merge_notes().is_empty());
+        assert!(ready.merge_notes(false).is_empty());
     }
 
     #[test]

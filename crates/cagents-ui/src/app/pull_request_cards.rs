@@ -437,6 +437,9 @@ impl Cagents {
         if let Some(ask) = applied.ask_agent {
             tasks.push(self.ask_agent_about(card, ask));
         }
+        if let Some(quote) = applied.ask_about {
+            tasks.push(self.ask_agent_about_quote(card, quote));
+        }
         if let Some(said) = applied.refused {
             self.status = Some(TransientNotice::warning(Raised::Asked, said));
         }

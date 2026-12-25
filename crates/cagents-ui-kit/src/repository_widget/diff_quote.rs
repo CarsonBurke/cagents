@@ -11,8 +11,8 @@ use std::path::Path;
 
 /// How much of a selection a message quotes; an agent reads the rest from the
 /// file, whose lines the quote names.
-const QUOTED_LINES: usize = 200;
-const QUOTED_BYTES: usize = 16 * 1024;
+pub(crate) const QUOTED_LINES: usize = 200;
+pub(crate) const QUOTED_BYTES: usize = 16 * 1024;
 
 /// The 1-based old and new line of a selected row, and whether it changes them.
 pub type Numbers = (Option<u32>, Option<u32>, bool);
@@ -267,13 +267,7 @@ pub fn quote<'a>(
             .filter(|extension| extension.chars().all(char::is_alphanumeric))
             .unwrap_or("")
     };
-    // Longer than any run of backticks in the code, which would end it.
-    let ticks = code
-        .split(|character| character != '`')
-        .map(str::len)
-        .max()
-        .unwrap_or(0);
-    let fence = "`".repeat((ticks + 1).max(3));
+    let fence = fence(&code);
     let mut quote = format!("About {reference}, in {comparison}:\n\n");
     let _ = write!(quote, "{fence}{language}\n{code}{fence}\n");
     if shown < count {
@@ -281,6 +275,17 @@ pub fn quote<'a>(
     }
     quote.push('\n');
     quote
+}
+
+/// A code fence for `text`, longer than any run of backticks in it, which
+/// would end it.
+pub(crate) fn fence(text: &str) -> String {
+    let ticks = text
+        .split(|character| character != '`')
+        .map(str::len)
+        .max()
+        .unwrap_or(0);
+    "`".repeat((ticks + 1).max(3))
 }
 
 /// Where lines are, as `path:12` or `path:12-18`: in the new version, or in

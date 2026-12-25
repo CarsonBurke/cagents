@@ -5,8 +5,12 @@
 use super::{Pictures, Table, links};
 use crate::{code_fence, github::GitHubRepoKey, table_layout::Measure};
 use cosmic::widget::markdown::{self, Bullet, Column, Item, Row, Run, Text};
-use pulldown_cmark::{Event, Parser, Tag, TagEnd};
-use std::{borrow::Cow, collections::HashMap};
+use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
+    ops::Range,
+};
 
 /// A text's items, before its sections are told apart.
 #[derive(Default)]
@@ -177,6 +181,130 @@ fn with_pictures(source: &str) -> Cow<'_, str> {
     }
     written.push_str(&source[end..]);
     Cow::Owned(written)
+}
+
+/// `source` without its HTML comments, and without the link definitions no
+/// link uses, which can say anything (`[//]: # (like this)`) and show as
+/// nothing. Either in code is part of the code, and stays. So does a
+/// definition repeated under one label inside or right after a list, or
+/// inside a quotation.
+pub(crate) fn without_comments(source: &str) -> Cow<'_, str> {
+    if !source.contains("<!--") && !source.contains("]:") {
+        return Cow::Borrowed(source);
+    }
+    let mut hidden: Vec<Range<usize>> = Vec::new();
+    let mut labels = Vec::new();
+    // The parser keeps only the first definition of a label. No block holds
+    // the others, so they are in what is between the outermost ones.
+    let mut between: Vec<Range<usize>> = Vec::new();
+    let (mut depth, mut end) = (0_usize, 0);
+    let mut parser = Parser::new_ext(source, markdown::OPTIONS).into_offset_iter();
+    for (event, range) in parser.by_ref() {
+        if matches!(event, Event::End(_)) {
+            depth = depth.saturating_sub(1);
+        } else {
+            if depth == 0 {
+                between.push(end..range.start);
+                end = range.end;
+            }
+            depth += usize::from(matches!(event, Event::Start(_)));
+        }
+        match event {
+            Event::InlineHtml(tag) if tag.starts_with("<!--") => hidden.push(range),
+            Event::Start(Tag::HtmlBlock) => hidden.extend(
+                comments(&source[range.clone()])
+                    .into_iter()
+                    .map(|comment| range.start + comment.start..range.start + comment.end),
+            ),
+            Event::Start(
+                Tag::Link {
+                    link_type: LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut,
+                    id,
+                    ..
+                }
+                | Tag::Image {
+                    link_type: LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut,
+                    id,
+                    ..
+                },
+            ) => labels.push(id),
+            _ => {}
+        }
+    }
+    between.push(end..source.len());
+    let definitions = parser.reference_definitions();
+    let used: BTreeMap<usize, usize> = labels
+        .iter()
+        .filter_map(|label| definitions.get(label))
+        .map(|definition| (definition.span.start, definition.span.end))
+        .collect();
+    for gap in between.into_iter().filter(|gap| gap.start < gap.end) {
+        let mut start = gap.start;
+        let kept = used.range(gap.clone()).map(|(start, end)| (*start, *end));
+        for (stop, next) in kept.chain([(gap.end, gap.end)]) {
+            let text = source.get(start..stop).unwrap_or_default();
+            let shown = text.trim_start();
+            if shown.starts_with('[') {
+                let from = stop - shown.len();
+                hidden.push(from..from + shown.trim_end().len());
+            }
+            start = next;
+        }
+    }
+    hidden.extend(
+        definitions
+            .iter()
+            .map(|(_, definition)| definition.span.clone())
+            .filter(|span| !used.contains_key(&span.start)),
+    );
+    hidden.sort_unstable_by_key(|range| range.start);
+    let mut written = String::with_capacity(source.len());
+    let mut end = 0;
+    for range in hidden {
+        if let Some(shown) = source.get(end..range.start) {
+            written.push_str(shown);
+        }
+        end = end.max(range.end);
+    }
+    written.push_str(&source[end..]);
+    Cow::Owned(written)
+}
+
+/// Where the comments are in a block of HTML. One in a tag's attribute is
+/// none, and one never closed goes on to the end of the block.
+fn comments(html: &str) -> Vec<Range<usize>> {
+    let mut comments = Vec::new();
+    let mut at = 0;
+    while let Some(found) = html[at..].find('<') {
+        let start = at + found;
+        let rest = &html[start..];
+        if rest.starts_with("<!--") {
+            // `<!-->` is a whole one.
+            at = rest[2..]
+                .find("-->")
+                .map_or(html.len(), |close| start + 2 + close + 3);
+            comments.push(start..at);
+            continue;
+        }
+        let tag = rest[1..].starts_with(|next: char| next == '/' || next.is_ascii_alphabetic());
+        let mut quote = None;
+        let close = rest.bytes().position(|byte| match (quote, byte) {
+            _ if !tag => true,
+            (Some(open), _) => {
+                if byte == open {
+                    quote = None;
+                }
+                false
+            }
+            (None, b'"' | b'\'') => {
+                quote = Some(byte);
+                false
+            }
+            (None, _) => byte == b'>',
+        });
+        at = close.map_or(html.len(), |close| start + close + 1);
+    }
+    comments
 }
 
 /// The pictures of a `line` that has nothing else on it, as Markdown.
@@ -594,6 +722,44 @@ mod tests {
             ("One <video src=\"https://example.com/a.mp4\"> here", true),
         ] {
             assert_eq!(read(source, None).leaves_out, leaves_out, "{source}");
+        }
+    }
+
+    #[test]
+    fn what_shows_as_nothing_is_taken_out_except_from_code() {
+        for (source, left) in [
+            ("One <!-- two --> three", "One  three"),
+            ("<!-- one\ntwo -->\n\nThree", "\n\nThree"),
+            ("One\n\n<!-- never closed\n\ntwo", "One\n\n"),
+            ("> <!-- one -->\n> two", "> \n> two"),
+            ("`<!-- one -->`", "`<!-- one -->`"),
+            ("```\n<!-- one -->\n```", "```\n<!-- one -->\n```"),
+            ("<b>One</b> <!-- two -->", "<b>One</b> "),
+            ("One\n\n[//]: # (also push)", "One\n\n"),
+            (
+                "[a], [b][c]\n\n[a]: /x\n[C]: /y\n[d]: /z",
+                "[a], [b][c]\n\n[a]: /x\n[C]: /y\n",
+            ),
+            ("```\n[a]: /x\n```", "```\n[a]: /x\n```"),
+            // However often a label is defined, only its first can be used.
+            (
+                "One\n\n[//]: # (a)\n[//]: # (b)\n\n[//]: # (c)\n\nTwo\n\n[//]: # (d)",
+                "One\n\n\n\nTwo\n\n",
+            ),
+            (
+                "[a]\n\n[a]: /x\n[a]: /y (also push)\n\n[b] is text",
+                "[a]\n\n[a]: /x\n\n\n[b] is text",
+            ),
+            (
+                "One <a title=\"<!--\">two</a> three",
+                "One <a title=\"<!--\">two</a> three",
+            ),
+            (
+                "<div title=\"<!--\">one</div>\n<!-- two -->\n",
+                "<div title=\"<!--\">one</div>\n\n",
+            ),
+        ] {
+            assert_eq!(without_comments(source), left, "{source}");
         }
     }
 
