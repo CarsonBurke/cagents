@@ -6,9 +6,15 @@ use cagents::{
         Lineage, State,
         directory::{Context, Delegation},
     },
-    model::{BootId, CardId, HostIncarnation, HostSessionId},
+    browser_agent::BrowserPane,
+    model::{
+        BootId, BrowserRestoreFidelity, BrowserSession, CardId, HostIncarnation, HostSessionId,
+    },
     terminal_ipc::ProtocolError,
-    workspace_model::views::{Pane, View},
+    workspace_model::{
+        metadata,
+        views::{Pane, View},
+    },
 };
 use std::sync::{Arc, Mutex};
 
@@ -50,9 +56,16 @@ struct Daemon {
     members: Vec<Member>,
     chats: Vec<chat::Session>,
     terminals: Vec<TerminalDescriptor>,
+    agents: Vec<Agent>,
+    /// The pages agents opened.
+    pages: Vec<BrowserPane>,
     receipts: HashMap<uuid::Uuid, ChatCloseOutcome>,
     /// Sessions that refuse to stop.
     stuck: HashSet<TerminalId>,
+    /// Starts work once another session was stopped.
+    wakes: Option<TerminalId>,
+    /// The caller is an agent whose approvals are limited.
+    limited: bool,
     stopped: Vec<TerminalId>,
     edits: Vec<ModelEdit>,
 }
@@ -102,8 +115,12 @@ impl Daemon {
             members: Vec::new(),
             chats: Vec::new(),
             terminals: Vec::new(),
+            agents: Vec::new(),
+            pages: Vec::new(),
             receipts: HashMap::new(),
             stuck: HashSet::new(),
+            wakes: None,
+            limited: false,
             stopped: Vec::new(),
             edits: Vec::new(),
         }
@@ -127,21 +144,63 @@ impl Daemon {
         });
     }
 
+    /// A page in the first channel: the person's own, or one that the agent
+    /// session `opened` opened and `control` now has.
+    fn page(&mut self, opened: Option<(TerminalId, BrowserControl)>) {
+        let url: url::Url = "https://example.com/".parse().unwrap();
+        let browser = BrowserId::new();
+        self.show(
+            0,
+            "Example",
+            CardKind::Browser(BrowserSession {
+                id: browser,
+                current_url: url.clone(),
+                history: vec![url.clone()],
+                history_index: 0,
+                scroll_x: 0.0,
+                scroll_y: 0.0,
+                fidelity: BrowserRestoreFidelity::UrlOnly,
+            }),
+        );
+        if let Some((session, control)) = opened {
+            self.pages.push(BrowserPane {
+                pane: self.model.views[0].panes.last().unwrap().id,
+                browser,
+                scope: Scope::Channel(self.channel()),
+                url,
+                title: "Example".into(),
+                control,
+                owner: "helper".into(),
+                lineage: Lineage(session),
+            });
+        }
+    }
+
+    /// Whether the first channel shows a page the calling agent doesn't
+    /// control, for which the daemon refuses to delete it.
+    fn keeps_a_page(&self) -> bool {
+        self.model.views[0].panes.iter().any(|pane| {
+            matches!(&pane.kind, CardKind::Browser(shown) if !self.pages.iter().any(|page| {
+                page.browser == shown.id && page.control == BrowserControl::Agent
+            }))
+        })
+    }
+
+    /// The chat of an open agent that an earlier daemon hosted.
+    fn lost_agent(&mut self, title: &str, origin: Origin) -> TerminalId {
+        let session = conversation();
+        let id = session.id;
+        self.show(0, title, CardKind::Chat(session.clone()));
+        let mut agent = Agent::fixture_placed_in(self.channel());
+        agent.origin = origin;
+        agent.session = Some(HostedSession::Chat(session));
+        self.agents.push(agent);
+        id
+    }
+
     /// A live chat in the first channel.
     fn chat(&mut self, title: &str, state: ActivityState, relation: Relation) -> TerminalId {
-        let session = chat::Session {
-            id: TerminalId::new(),
-            launch: chat::Launch {
-                provider: Provider::Claude,
-                recipe: recipe("claude"),
-                session_id: None,
-                draft_model: None,
-            },
-            proof: Some(proof()),
-            terminal: None,
-            owned_codex_listener: None,
-            native_continuity: Default::default(),
-        };
+        let session = conversation();
         let id = session.id;
         self.show(0, title, CardKind::Chat(session.clone()));
         self.chats.push(session);
@@ -163,6 +222,17 @@ impl Daemon {
         self.chats.retain(|chat| chat.id != id);
         self.terminals.retain(|terminal| terminal.session.id != id);
         self.members.retain(|member| member.session.id != id);
+        self.agents.retain(|agent| !runs_as(agent, id));
+        for page in &mut self.pages {
+            if page.lineage == Lineage(id) {
+                page.control = BrowserControl::Ended;
+            }
+        }
+        for member in &mut self.members {
+            if Some(member.session.id) == self.wakes {
+                member.session.state = ActivityState::Working;
+            }
+        }
     }
 
     fn answer(&mut self, request: ClientRequest) -> ServerMessage {
@@ -185,9 +255,34 @@ impl Daemon {
                 },
                 lineage_channel: None,
             })),
+            ClientRequest::ChatList if self.limited => {
+                return denied("This agent's approvals are limited");
+            }
             ClientRequest::ChatList => ServerResponse::ChatListed {
                 sessions: self.chats.clone(),
             },
+            ClientRequest::ReadWorkspaceMetadata {
+                query: metadata::Query::Agents,
+            } => ServerResponse::WorkspaceMetadata(metadata::Reply::Agents {
+                identity: self.model.identity,
+                agents: self.agents.clone(),
+            }),
+            ClientRequest::Browser(browser_agent::Request::List) => {
+                ServerResponse::Browser(browser_agent::Reply::Listed(self.pages.clone()))
+            }
+            ClientRequest::Browser(browser_agent::Request::Close { browser }) => {
+                let index = self
+                    .pages
+                    .iter()
+                    .position(|page| page.browser == browser)
+                    .unwrap();
+                let page = self.pages.remove(index);
+                assert_eq!(page.control, BrowserControl::Agent);
+                self.model.views[0]
+                    .panes
+                    .retain(|pane| pane.id != page.pane);
+                ServerResponse::Browser(browser_agent::Reply::Closed(page))
+            }
             ClientRequest::ListPage { after: None } => {
                 let mut terminals = self.terminals.clone();
                 terminals.sort_by_key(|terminal| terminal.session.id);
@@ -217,13 +312,13 @@ impl Daemon {
                 self.receipts.remove(&receipt);
                 ServerResponse::Accepted
             }
+            ClientRequest::ChatCloseRetained { session } => {
+                self.end(session.id);
+                ServerResponse::Accepted
+            }
             ClientRequest::Attach { terminal_id, .. } => {
                 if self.stuck.contains(&terminal_id) {
-                    return ServerMessage::Error(ProtocolError::new(
-                        ProtocolErrorCode::PermissionDenied,
-                        "Its process would not end",
-                        false,
-                    ));
+                    return denied("Its process would not end");
                 }
                 let terminal = self
                     .terminals
@@ -244,6 +339,9 @@ impl Daemon {
                     outcome: TerminalCloseResult::Closed,
                 }
             }
+            ClientRequest::EditWorkspaceModel { .. } if self.limited || self.keeps_a_page() => {
+                return denied("The channel isn't this agent's to delete");
+            }
             ClientRequest::EditWorkspaceModel { edit } => {
                 self.edits.push(edit);
                 ServerResponse::WorkspaceModel {
@@ -253,6 +351,30 @@ impl Daemon {
             request => panic!("a close should not send {request:?}"),
         };
         ServerMessage::Response { response }
+    }
+}
+
+fn denied(reason: &str) -> ServerMessage {
+    ServerMessage::Error(ProtocolError::new(
+        ProtocolErrorCode::PermissionDenied,
+        reason,
+        false,
+    ))
+}
+
+fn conversation() -> chat::Session {
+    chat::Session {
+        id: TerminalId::new(),
+        launch: chat::Launch {
+            provider: Provider::Claude,
+            recipe: recipe("claude"),
+            session_id: None,
+            draft_model: None,
+        },
+        proof: Some(proof()),
+        terminal: None,
+        owned_codex_listener: None,
+        native_continuity: Default::default(),
     }
 }
 
@@ -437,6 +559,80 @@ fn an_idle_or_empty_channel_closes_without_a_question() {
 }
 
 #[test]
+fn an_idle_agents_terminal_is_named_and_left_alone_until_confirmed() {
+    let mut daemon = Daemon::new();
+    daemon.chat("Finished", ActivityState::Idle, Relation::Peer);
+    let terminal = daemon.shell("Claude");
+    daemon
+        .members
+        .push(member(terminal, ActivityState::Idle, Relation::Peer));
+    let (result, daemon) = close(daemon, Authority::default(), false);
+    let error = refused(result);
+    assert_eq!(error.kind, "confirmation");
+    assert!(
+        error
+            .message
+            .contains(&format!("{terminal}\tterminal\tidle\tClaude")),
+        "{}",
+        error.message
+    );
+    assert!(daemon.stopped.is_empty(), "not even the idle chat");
+    assert!(daemon.edits.is_empty());
+}
+
+#[test]
+fn a_chat_that_starts_work_during_the_close_is_not_stopped_unasked() {
+    let mut daemon = Daemon::new();
+    let first = daemon.chat("First", ActivityState::Idle, Relation::Peer);
+    let second = daemon.chat("Second", ActivityState::Idle, Relation::Peer);
+    daemon.wakes = Some(second);
+    let (result, daemon) = close(daemon, Authority::default(), false);
+    let error = refused(result);
+    assert_eq!(error.kind, "confirmation");
+    assert!(
+        error
+            .message
+            .contains(&format!("{second}\tchat\tworking\tSecond")),
+        "{}",
+        error.message
+    );
+    assert_eq!(error.details.unwrap()["stopped"][0]["id"], json!(first));
+    assert_eq!(daemon.stopped, [first]);
+    assert!(daemon.edits.is_empty());
+}
+
+#[test]
+fn an_agent_a_restarted_daemon_does_not_host_is_named_then_closed() {
+    let mut daemon = Daemon::new();
+    let lost = daemon.lost_agent("Reviewer", Origin::User);
+    let (result, daemon) = close(daemon, Authority::default(), false);
+    let error = refused(result);
+    assert_eq!(error.kind, "confirmation");
+    assert!(
+        error
+            .message
+            .contains(&format!("{lost}\tchat\tnot connected\tReviewer")),
+        "{}",
+        error.message
+    );
+    assert_eq!(daemon.agents.len(), 1);
+    assert!(daemon.edits.is_empty());
+
+    let (result, daemon) = close(daemon, Authority::default(), true);
+    assert_eq!(result.unwrap().data["stopped"][0]["id"], json!(lost));
+    assert!(daemon.agents.is_empty());
+    assert_eq!(daemon.edits, deleted(&daemon));
+
+    let mut daemon = Daemon::new();
+    let id = uuid::Uuid::new_v4();
+    let run = daemon.lost_agent("Nightly", Origin::Automation { id });
+    let (result, daemon) = close(daemon, Authority::default(), false);
+    assert_eq!(result.unwrap().data["left_running"][0]["id"], json!(run));
+    assert_eq!(daemon.agents.len(), 1);
+    assert_eq!(daemon.edits, deleted(&daemon));
+}
+
+#[test]
 fn a_chat_also_shown_in_another_channel_keeps_running() {
     let mut daemon = Daemon::new();
     daemon.chat("Shared", ActivityState::Working, Relation::Peer);
@@ -504,6 +700,56 @@ fn an_agent_stops_its_own_agents_and_nobody_elses() {
 }
 
 #[test]
+fn an_agent_closes_its_helpers_pages_before_the_helper() {
+    let mut daemon = Daemon::new();
+    let helper = daemon.chat("Helper", ActivityState::Working, Relation::Child);
+    daemon.page(Some((helper, BrowserControl::Agent)));
+    let (result, daemon) = close(daemon, Authority::session("fixture-agent".into()), true);
+    result.unwrap();
+    assert!(daemon.pages.is_empty());
+    assert_eq!(daemon.stopped, [helper]);
+    assert_eq!(daemon.edits, deleted(&daemon));
+}
+
+#[test]
+fn a_page_the_agent_may_not_close_keeps_everything_running() {
+    for control in [
+        None,
+        Some(BrowserControl::Person),
+        Some(BrowserControl::Ended),
+    ] {
+        let mut daemon = Daemon::new();
+        let helper = daemon.chat("Helper", ActivityState::Working, Relation::Child);
+        daemon.shell("server");
+        daemon.page(Some((helper, BrowserControl::Agent)));
+        daemon.page(control.map(|control| (helper, control)));
+        let (result, daemon) = close(daemon, Authority::session("fixture-agent".into()), true);
+        let error = refused(result);
+        assert_eq!(error.kind, "permission_denied");
+        assert!(
+            error.message.contains("example.com") && error.message.contains("ask the person"),
+            "{}",
+            error.message
+        );
+        assert!(daemon.stopped.is_empty());
+        assert_eq!(daemon.model.views[0].panes.len(), 4, "its own page stays");
+        assert!(daemon.edits.is_empty());
+    }
+}
+
+#[test]
+fn an_agent_that_may_not_delete_the_channel_stops_nothing_in_it() {
+    let mut daemon = Daemon::new();
+    daemon.shell("its own");
+    daemon.limited = true;
+    let (result, daemon) = close(daemon, Authority::session("fixture-agent".into()), true);
+    let error = refused(result);
+    assert!(error.message.contains("limited"), "{}", error.message);
+    assert!(daemon.stopped.is_empty());
+    assert!(daemon.edits.is_empty());
+}
+
+#[test]
 fn the_session_running_the_command_is_not_stopped() {
     let mut daemon = Daemon::new();
     let shell = daemon.shell("here");
@@ -527,7 +773,11 @@ fn an_automations_unfinished_run_goes_on() {
     let (result, daemon) = close(daemon, Authority::default(), false);
     let output = result.unwrap();
     assert_eq!(output.data["left_running"][0]["id"], json!(run));
-    assert!(output.human.contains("still running"), "{}", output.human);
+    assert!(
+        output.human.contains("left to their automations"),
+        "{}",
+        output.human
+    );
     assert!(daemon.stopped.is_empty());
     assert_eq!(daemon.edits, deleted(&daemon));
 }

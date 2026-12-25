@@ -3182,7 +3182,7 @@ fn close_project(
     repository: PathBuf,
     confirmed: bool,
 ) -> Result<CommandOutput, AppError> {
-    let mut closing = closing::Closing::new(Authority::from_environment());
+    let mut closing = closing::Closing::new(Authority::from_environment(), confirmed);
     remove_project(client, &mut closing, repository, confirmed).map_err(|error| closing.told(error))
 }
 
@@ -3236,7 +3236,7 @@ fn remove_project(
             }
             if !running.is_empty() {
                 effects.push(format!(
-                    "stops {} session(s) still running in it",
+                    "stops {} session(s) that may still be running in it",
                     running.len()
                 ));
                 listed.push(closing::lines(&running));
@@ -3254,7 +3254,7 @@ fn remove_project(
             });
         }
         if !found.stop.is_empty() {
-            closing.stop(client, found.stop, "project")?;
+            closing.stop(client, found, "project")?;
             continue;
         }
         match client.edit_workspace_model(ModelEdit::CloseConfirmedProject {

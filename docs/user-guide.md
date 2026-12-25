@@ -130,10 +130,11 @@ To be asked instead, turn off **Trust your projects in chats** under **Settings 
   closes it and keeps what you wrote.
 - Deleting a channel in the app stops and closes its chats and terminals. You can
   open the chats again from **Resume chat**, but the channel and its terminals
-  can't be brought back. `cagents channel close` does the same. When something
-  is still running there, it says what and does nothing until you add `--yes`.
-  If something can't be stopped, it keeps the channel. `cagents project close`
-  does this for every channel in a project.
+  can't be brought back. `cagents channel close` does the same, but leaves
+  an automation's unfinished run going. When a chat isn't idle, or a terminal is
+  open there, it names them and does nothing until you add `--yes`. If something
+  can't be stopped, it keeps the channel. `cagents project close` does this for
+  every channel in a project.
 
 ### Move and reorder panes
 

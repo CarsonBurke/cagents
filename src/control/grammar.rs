@@ -959,8 +959,8 @@ pub enum ChannelCommand {
         /// The shared channel ID.
         channel_id: ChannelId,
         /// Confirm stopping what still runs in the channel. Without this, the
-        /// close is refused and names it. A channel whose agents are all idle
-        /// needs no confirmation; a plain shell counts as running.
+        /// close is refused and names it. Idle chats need no confirmation; a
+        /// terminal always does, since it can't be opened again.
         #[arg(long)]
         yes: bool,
     },
