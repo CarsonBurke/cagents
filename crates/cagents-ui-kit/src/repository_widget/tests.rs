@@ -5635,6 +5635,9 @@ fn file_discussion_is_offered_only_where_the_diff_can_show_it() {
     assert_eq!(runtime.comment_room(), CommentRoom::Shown);
     runtime.source_surface = SourceSurface::Editor;
     assert_eq!(runtime.comment_room(), CommentRoom::Covered);
+    let selected = runtime.selected.take();
+    assert_eq!(runtime.comment_room(), CommentRoom::Elsewhere);
+    runtime.selected = selected;
     runtime.source_surface = SourceSurface::Diff;
     runtime.set_diff_state(
         DiffBasis::IndexToWorktree,

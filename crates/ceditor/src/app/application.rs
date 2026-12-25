@@ -2752,7 +2752,7 @@ impl Application for Editor {
             if !listed
                 && let Some(left) = tab
                     .review
-                    .left_draft_notice(self.modal_open(), tab.runtime.comment_room())
+                    .left_draft_notice(self.modal_open(), tab.review.draft_room(&tab.runtime))
             {
                 editor.push(left.map(move |action| Message::PullRequestReview(tab.id, action)));
             }
@@ -2878,7 +2878,7 @@ impl Application for Editor {
                         review_panel(
                             &tab.review,
                             self.modal_open(),
-                            tab.runtime.comment_room(),
+                            tab.review.draft_room(&tab.runtime),
                             &self.shortcuts.chords(),
                         )
                         .map(move |action| Message::PullRequestReview(id, action)),

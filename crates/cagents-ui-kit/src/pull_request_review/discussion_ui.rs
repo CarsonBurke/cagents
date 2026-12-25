@@ -96,6 +96,8 @@ struct Composer {
     range: Option<PullRequestRange>,
     destination: Destination,
     content: text_editor::Content<cosmic::Renderer>,
+    /// What GitHub last had of the comment it edits, which may be gone since.
+    original: String,
     preview: bool,
     /// What the reader wrote, parsed when they last turned to the preview.
     ///
@@ -112,6 +114,19 @@ impl Composer {
         self.markdown = crate::code_fence::parse(&self.content.text());
         self.fences.sync(theme, [&self.markdown]);
     }
+}
+
+/// Why what a draft answers or edits has no place in the changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lost {
+    /// Its file isn't one the pull request changes.
+    Unlisted,
+    /// GitHub returned only part of the discussions, without it.
+    Unread,
+    /// It was deleted.
+    Gone,
+    /// It may be in a pending review only the account that wrote this can see.
+    OtherAccount,
 }
 
 /// A comment cancelled or deleted, kept while the review is open.
@@ -626,6 +641,7 @@ impl State {
             range: draft.range,
             destination: draft.destination,
             content: text_editor::Content::with_text(&draft.body),
+            original: String::new(),
             preview: false,
             markdown: Arc::default(),
             fences: crate::code_fence::Fences::default(),
@@ -767,11 +783,16 @@ impl State {
     fn compose(&self, destination: Destination, body: &str) -> Composer {
         let mut content = text_editor::Content::with_text(body);
         content.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+        let original = match destination {
+            Destination::Edit(_) => body.to_owned(),
+            _ => String::new(),
+        };
         Composer {
             authority: self.authority().expect("loaded review authority"),
             range: self.range.clone(),
             destination,
             content,
+            original,
             preview: false,
             markdown: Arc::default(),
             fences: crate::code_fence::Fences::default(),
@@ -827,7 +848,9 @@ impl State {
         let original = match &composer.destination {
             Destination::Edit(id) => self
                 .comment(id)
-                .map_or("", |(_, comment)| comment.body.as_str()),
+                .map_or(composer.original.as_str(), |(_, comment)| {
+                    comment.body.as_str()
+                }),
             _ => "",
         };
         !text.trim().is_empty() && text.trim() != original.trim()
@@ -1069,6 +1092,17 @@ impl State {
                             .fences
                             .sync(self.syntax_theme, self.discussion.markdown.values());
                         self.discussion.conversation = Some(conversation);
+                        let edited = (self.discussion.composer.as_ref())
+                            .and_then(|composer| match &composer.destination {
+                                Destination::Edit(id) => self.comment(id),
+                                _ => None,
+                            })
+                            .map(|(_, comment)| comment.body.clone());
+                        if let (Some(composer), Some(body)) =
+                            (&mut self.discussion.composer, edited)
+                        {
+                            composer.original = body;
+                        }
                         // GitHub never said whether this one was deleted.
                         if !self.discussion.busy
                             && !truncated
@@ -1331,13 +1365,9 @@ impl State {
                 if basis.is_some() {
                     self.discussion.cache_version = basis;
                 }
-                let gone = self.discussion.conversation.is_some()
-                    && match &composer.destination {
-                        Destination::Reply(id) => self.thread(id).is_none(),
-                        Destination::Edit(id) => self.comment(id).is_none(),
-                        Destination::Line(_) | Destination::File(_) => false,
-                    };
-                if gone && let Some(place) = &place {
+                if self.lost(&composer) == Some(Lost::Gone)
+                    && let Some(place) = &place
+                {
                     composer.destination = place.clone();
                 }
                 self.discussion.composer = Some(composer);
@@ -2481,7 +2511,7 @@ impl State {
     /// Where the words are that were left half written on another file. It
     /// comes and goes as files are chosen, so [`Self::file_list`] has it
     /// beneath the files; a shell that hides those shows it beneath the diff.
-    /// `room` is what the file open there leaves for them.
+    /// `room` is the [`Self::draft_room`] there.
     pub fn left_draft_notice(
         &self,
         modal_open: bool,
@@ -2529,21 +2559,14 @@ impl State {
     }
 
     /// What goes to the words [`Self::left_draft`] tells of: to their own file,
-    /// or past an open one that can't show them. `None` where no file can.
+    /// or for ones above every file past an open one that can't show them.
+    /// `None` where no file can.
     fn way_to_draft(&self, room: CommentRoom) -> Option<Action> {
-        let Some(selected) = self
-            .selected
-            .as_ref()
-            .filter(|_| room == CommentRoom::Failed)
-        else {
+        if room != CommentRoom::Failed {
             return (!self.files.is_empty()).then_some(Action::ShowComposer);
-        };
-        let elsewhere = self
-            .draft_path()
-            .is_some_and(|path| self.lists(path) && selected.as_path() != Path::new(path));
-        if elsewhere {
-            return Some(Action::ShowComposer);
         }
+        let composer = self.discussion.composer.as_ref()?;
+        let selected = self.selected.as_ref().filter(|_| self.adrift(composer))?;
         let at = self
             .files
             .iter()
@@ -2556,6 +2579,18 @@ impl State {
             .find(|path| *path != selected)
             .map(|path| Action::ShowComposerOn(path.clone()))
     }
+}
+
+/// The first line of `body` that says something, cut to a sentence's length.
+fn first_line(body: &str) -> Option<String> {
+    const LONGEST: usize = 80;
+    let line = body.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let mut rest = line.chars();
+    let mut cut: String = rest.by_ref().take(LONGEST).collect();
+    if rest.next().is_some() {
+        cut.push('…');
+    }
+    Some(cut)
 }
 
 /// Why a cached review's thread controls are disabled, in the words of its
@@ -2807,20 +2842,27 @@ impl State {
         (!sent && self.is_written(composer)).then_some(composer)
     }
 
-    /// Whether the reader can still send words that aren't on what is open,
-    /// which leaves `room` for the ones shown above every file.
-    fn left_draft(&self, room: CommentRoom) -> bool {
-        let Some(composer) = self.written() else {
-            return false;
-        };
-        let Some(selected) = &self.selected else {
-            return self.adrift(composer) || self.draft_path().is_some_and(|path| self.lists(path));
-        };
-        if self.adrift(composer) {
-            return room != CommentRoom::Shown;
+    /// Whether the comment being written shows in `runtime`, and if not, why.
+    pub fn draft_room(&self, runtime: &crate::repository_widget::RepositoryRuntime) -> CommentRoom {
+        let on_it = (self.discussion.composer.as_ref())
+            .is_some_and(|composer| self.adrift(composer))
+            || (self.draft_path().map(Path::new))
+                .is_some_and(|path| runtime.selected_path() == Some(path));
+        match runtime.comment_room() {
+            CommentRoom::Shown if on_it => CommentRoom::Shown,
+            // The selected file may show it, unless that is the one on screen.
+            room if on_it && !self.opening_waits && !self.is_left_in(runtime) => room,
+            _ => CommentRoom::Elsewhere,
         }
-        self.draft_path()
-            .is_some_and(|path| self.lists(path) && selected.as_path() != Path::new(path))
+    }
+
+    /// Whether the reader can still send words that aren't on screen, where
+    /// there is `room` for them.
+    fn left_draft(&self, room: CommentRoom) -> bool {
+        room != CommentRoom::Shown
+            && self.written().is_some_and(|composer| {
+                self.adrift(composer) || self.draft_path().is_some_and(|path| self.lists(path))
+            })
     }
 
     /// Whether `composer` has no place of its own in the changes any more, and
@@ -2828,28 +2870,77 @@ impl State {
     fn adrift(&self, composer: &Composer) -> bool {
         match composer.destination {
             Destination::Line(_) | Destination::File(_) => self.composer_stale(composer),
-            Destination::Reply(_) | Destination::Edit(_) => self.orphaned(composer),
+            Destination::Reply(_) | Destination::Edit(_) => self.lost(composer).is_some(),
         }
     }
 
-    /// Whether the discussion `composer` answers, or the comment it edits, is
-    /// gone from GitHub or on a file the pull request doesn't change.
-    fn orphaned(&self, composer: &Composer) -> bool {
-        let Some(conversation) = &self.discussion.conversation else {
-            return false;
+    /// Why the discussion `composer` answers, or the comment it edits, has no
+    /// place in the changes. `None` while it has one, and until the discussions
+    /// are read.
+    fn lost(&self, composer: &Composer) -> Option<Lost> {
+        let conversation = self.discussion.conversation.as_ref()?;
+        let (thread, unread) = match &composer.destination {
+            Destination::Reply(id) => (self.thread(id), conversation.threads_truncated),
+            Destination::Edit(id) => (
+                self.comment(id).map(|(thread, _)| thread),
+                conversation.threads_truncated
+                    || conversation.threads.iter().any(|thread| thread.truncated),
+            ),
+            Destination::Line(_) | Destination::File(_) => return None,
         };
-        let thread = match &composer.destination {
-            Destination::Reply(id) => self.thread(id),
-            Destination::Edit(id) => self.comment(id).map(|(thread, _)| thread),
-            Destination::Line(_) | Destination::File(_) => return false,
-        };
-        match thread {
-            Some(thread) => self.context.is_some() && !self.lists(&thread.path),
-            // What wasn't read isn't gone.
-            None => {
-                !conversation.threads_truncated
-                    && !conversation.threads.iter().any(|thread| thread.truncated)
+        if let Some(thread) = thread {
+            return (self.context.is_some() && !self.lists(&thread.path)).then_some(Lost::Unlisted);
+        }
+        // A pending review shows to the account that is writing it only.
+        let wrote = &composer.authority.context.viewer;
+        Some(
+            if (self.context.as_ref()).is_some_and(|context| context.viewer != *wrote) {
+                Lost::OtherAccount
+            } else if unread {
+                Lost::Unread
+            } else {
+                Lost::Gone
+            },
+        )
+    }
+
+    /// What a draft shown above every file for having `lost` its place says.
+    fn lost_draft(&self, composer: &Composer, lost: Lost) -> String {
+        let edits = matches!(composer.destination, Destination::Edit(_));
+        match (lost, edits) {
+            (Lost::Unlisted, _) => {
+                let path = self.draft_path().unwrap_or_default();
+                let first = match &composer.destination {
+                    Destination::Reply(id) => self
+                        .thread(id)
+                        .and_then(|thread| thread.comments.first())
+                        .and_then(|comment| first_line(&comment.body)),
+                    _ => None,
+                };
+                match first {
+                    Some(first) => format!(
+                        "This answers “{first}” on {path}, which isn’t in the latest changes."
+                    ),
+                    None => format!("This is on {path}, which isn’t in the latest changes."),
+                }
             }
+            (Lost::Unread, true) => {
+                "GitHub didn’t return the comment this edits, so it can’t be shown here.".into()
+            }
+            (Lost::Unread, false) => {
+                "GitHub didn’t return the discussion this answers, so it can’t be shown here."
+                    .into()
+            }
+            (Lost::Gone, true) => {
+                "This comment is gone from GitHub, so your edit can’t be saved. Copy it before you cancel it.".into()
+            }
+            (Lost::Gone, false) => {
+                "The discussion this answers is gone from GitHub, so it can’t be sent. Copy it before you cancel it.".into()
+            }
+            (Lost::OtherAccount, _) => format!(
+                "You wrote this as {}. Switch back to that account to send it.",
+                composer.authority.context.viewer
+            ),
         }
     }
 
@@ -2925,12 +3016,12 @@ impl State {
             Destination::Reply(id) => {
                 self.threads_at(path, old, new, leading, bounds)
                     .any(|t| &t.id == id)
-                    || (leading && self.orphaned(composer))
+                    || (leading && self.lost(composer).is_some())
             }
             Destination::Edit(id) => {
                 self.threads_at(path, old, new, leading, bounds)
                     .any(|t| t.comments.iter().any(|c| c.id.as_ref() == Some(id)))
-                    || (leading && self.orphaned(composer))
+                    || (leading && self.lost(composer).is_some())
             }
         }
     }
@@ -3246,24 +3337,14 @@ impl State {
                     .into(),
                 );
             }
+            let lost = self.lost(composer);
             // GitHub still takes a reply on a file that isn't changed.
-            let orphaned = self.orphaned(composer);
-            let gone = orphaned && self.draft_path().is_none();
-            if orphaned {
+            let gone = matches!(lost, Some(Lost::Gone | Lost::OtherAccount));
+            if let Some(lost) = lost {
                 rows.push(
-                    design::caption(match (self.draft_path(), &composer.destination) {
-                        (Some(path), _) => {
-                            format!("This is on {path}, which isn’t in the latest changes.")
-                        }
-                        (None, Destination::Edit(_)) => {
-                            "This comment is gone from GitHub, so your edit can’t be saved. Copy it before you cancel it.".into()
-                        }
-                        (None, _) => {
-                            "The discussion this answers is gone from GitHub, so it can’t be sent. Copy it before you cancel it.".into()
-                        }
-                    })
-                    .wrapping(iced::widget::text::Wrapping::Word)
-                    .into(),
+                    design::caption(self.lost_draft(composer, lost))
+                        .wrapping(iced::widget::text::Wrapping::Word)
+                        .into(),
                 );
                 rows.push(copy().into());
             }

@@ -5021,8 +5021,10 @@ impl RepositoryRuntime {
     }
 
     /// Whether a comment that shows above every file shows above this one.
-    pub fn comment_room(&self) -> CommentRoom {
-        if self.source_surface != SourceSurface::Diff {
+    pub(crate) fn comment_room(&self) -> CommentRoom {
+        if self.selected.is_none() {
+            CommentRoom::Elsewhere
+        } else if self.source_surface != SourceSurface::Diff {
             CommentRoom::Covered
         } else if self.working_diff_failure().is_some()
             || matches!(

@@ -1696,7 +1696,7 @@ impl State {
         };
         // Before the file an effect opens is shown, or not, for them.
         runtime.set_discussed_files(self.discussed_files());
-        for effect in self.take_effects() {
+        for effect in self.effects_on(runtime) {
             match effect {
                 Effect::OpenFile {
                     path,
@@ -1737,6 +1737,29 @@ impl State {
             }
         }
         applied
+    }
+
+    /// Takes the effects to carry out on `runtime`. What scrolls the selected
+    /// file opens it first where `runtime` has gone from it, as by Back or to a
+    /// file of the worktree.
+    fn effects_on(&mut self, runtime: &crate::repository_widget::RepositoryRuntime) -> Vec<Effect> {
+        let mut effects = self.take_effects();
+        let scrolls = |effect: &Effect| {
+            matches!(
+                effect,
+                Effect::RevealFileDiscussion | Effect::RevealLineDiscussion { .. }
+            )
+        };
+        let opens = |effect: &Effect| matches!(effect, Effect::OpenFile { .. });
+        if effects.iter().any(scrolls)
+            && !effects.iter().any(opens)
+            && self.is_left_in(runtime)
+            && let Some(index) = (self.selected.as_ref()).and_then(|path| self.file_index(path))
+        {
+            self.emit_open(index);
+            effects.splice(..0, self.take_effects());
+        }
+        effects
     }
 
     /// Resolves `Action::Select(number)` against the review's listed PRs (with
@@ -1870,14 +1893,14 @@ impl State {
     }
 
     /// Whether `runtime` shows another file or version than the selected one,
-    /// which hasn't just changed.
+    /// which hasn't just changed, or none.
     fn is_left_in(&self, runtime: &crate::repository_widget::RepositoryRuntime) -> bool {
-        let (Some(selected), Some(shown)) = (&self.selected, runtime.selected_path()) else {
-            return false;
-        };
-        self.context.is_some()
-            && !self.opening_waits
-            && (selected.as_path() != shown || !self.is_current(runtime.selected_diff_basis()))
+        self.selected.as_ref().is_some_and(|selected| {
+            self.context.is_some()
+                && !self.opening_waits
+                && (runtime.selected_path() != Some(selected.as_path())
+                    || !self.is_current(runtime.selected_diff_basis()))
+        })
     }
 
     /// Takes the effects accumulated since the last drain, oldest first.
@@ -3929,7 +3952,7 @@ impl State {
     /// directory. Folders start open and may be folded independently. Beneath
     /// it, where it moves no row, is the way to a comment left half written.
     ///
-    /// `room` is what the file shown beside it leaves for that comment, and
+    /// `room` is the [`Self::draft_room`] of what is shown beside it, and
     /// `chords` are the shell's bindings for the review's commands, which the
     /// controls that run them show in their tooltips.
     pub fn file_list(

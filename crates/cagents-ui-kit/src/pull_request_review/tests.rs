@@ -3847,13 +3847,13 @@ fn going_on_from_a_half_written_comment_leads_back_to_it() {
     );
     let write = text_editor::Action::Edit(text_editor::Edit::Insert('?'));
     discuss(&mut state, Discussion::Composer(write));
-    let leads_back = |state: &State| {
+    let leads_back = |state: &State, runtime: &_| {
         state
-            .left_draft_notice(false, crate::repository_widget::CommentRoom::Shown)
+            .left_draft_notice(false, state.draft_room(runtime))
             .map(element_texts)
             .is_some_and(|texts| texts[0] == "Your comment on c.rs isn’t sent yet.")
     };
-    assert!(!leads_back(&state), "it is on screen");
+    assert!(!leads_back(&state, &runtime), "it is on screen");
     assert_eq!(step_change(&mut state, &mut runtime, true), None);
     for key in [
         None,
@@ -3865,13 +3865,13 @@ fn going_on_from_a_half_written_comment_leads_back_to_it() {
         }
         assert_eq!(state.selected, Some(path("d.rs")));
         assert_eq!(state.draft_path(), Some("c.rs"));
-        assert!(leads_back(&state));
+        assert!(leads_back(&state, &runtime));
 
         let back = state.review_action(Discussion::ShowComposer);
         let _ = state.apply_action(card, back, &mut runtime);
         assert_eq!(state.selected, Some(path("c.rs")));
         assert_eq!(runtime.selected_path(), Some(Path::new("c.rs")));
-        assert!(!leads_back(&state));
+        assert!(!leads_back(&state, &runtime));
         // The keyboard follows once there is a box to have it.
         assert!(state.discussion.focus_waits);
         drop(state.changes_read(&runtime));
@@ -3879,6 +3879,41 @@ fn going_on_from_a_half_written_comment_leads_back_to_it() {
         read_changes(&mut runtime);
         drop(state.changes_read(&runtime));
         assert!(!state.discussion.focus_waits);
+    }
+
+    // The pane can go from the file without the review knowing, as to one of
+    // the worktree or to none, or not be able to show the comment.
+    let back = |state: &State| state.review_action(Discussion::ShowComposer);
+    let leave = crate::repository_widget::RepositoryAction::BackToFiles { card };
+    drop(runtime.update(leave));
+    assert_eq!(runtime.selected_path(), None);
+    assert_eq!(state.selected, Some(path("c.rs")));
+    assert!(leads_back(&state, &runtime));
+    let action = back(&state);
+    let _ = state.apply_action(card, action, &mut runtime);
+    assert_eq!(runtime.selected_path(), Some(Path::new("c.rs")));
+    assert!(!leads_back(&state, &runtime));
+
+    let current = state.range.as_ref().unwrap().basis();
+    let mut earlier = current.clone();
+    if let DiffBasis::PullRequest { head, .. } = &mut earlier {
+        *head = Oid::parse("2".repeat(40)).unwrap();
+    }
+    assert_ne!(earlier, current);
+    for (name, basis) in [("d.rs", current), ("c.rs", earlier)] {
+        drop(runtime.update(
+            crate::repository_widget::RepositoryAction::OpenCommittedFile {
+                card,
+                path: path(name),
+                old_path: None,
+                basis,
+            },
+        ));
+        assert_eq!(leads_back(&state, &runtime), name == "d.rs");
+        let action = back(&state);
+        let _ = state.apply_action(card, action, &mut runtime);
+        assert_eq!(runtime.selected_path(), Some(Path::new("c.rs")));
+        assert!(state.is_current(runtime.selected_diff_basis()), "{name}");
     }
 
     // Without words there is nothing to lose, or to stand in the way of a
