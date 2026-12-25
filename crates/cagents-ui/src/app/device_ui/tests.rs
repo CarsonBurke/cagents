@@ -1388,6 +1388,8 @@ fn remote_row_navigation_and_metadata_keep_daemon_paths() {
             _ => None,
         })
         .unwrap();
+    // Whatever the dialog last showed, the folder's files are shown.
+    links.device_ui.panel = Panel::Changes;
     drop(
         links.update(Message::Repository(RepositoryAction::OpenInDeviceFiles {
             card: folder,
@@ -1396,6 +1398,7 @@ fn remote_row_navigation_and_metadata_keep_daemon_paths() {
     );
     assert!(links.device_ui.open);
     assert_eq!(links.device_ui.path, "/remote/folder");
+    assert_eq!(links.device_ui.panel, Panel::Files);
     // Searching text there isn't offered, and its shortcut says so.
     drop(links.search_files());
     assert!(
