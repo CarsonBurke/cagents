@@ -5401,8 +5401,8 @@ pub fn git_confirmation_dialog<'a>(
             (
                 format!("Abort the {noun} in {worktree}?"),
                 format!(
-                    "The {noun} ends unfinished. Conflicts you resolved and changes \
-                     you staged for it can be lost."
+                    "The {noun} ends unfinished, and any conflicts you resolved are \
+                     lost. Your other changes are kept."
                 ),
                 "There is no undo for this.",
                 "Abort",

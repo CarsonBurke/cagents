@@ -218,14 +218,15 @@ fn commit_in(file: &Path) -> Option<Oid> {
     Oid::parse_object(fs::read_to_string(file).ok()?.trim()).ok()
 }
 
-/// What aborting `operation` puts back.
-pub(crate) fn put_back_by_abort<E: ProcessExecutor>(
+/// The commit that aborting `operation` goes back to, if it isn't the one the
+/// checkout is at.
+pub(crate) fn begun_at<E: ProcessExecutor>(
     repository: &RepositoryService<E>,
     worktree: &Path,
     operation: OperationKind,
     cancellation: &CancellationToken,
-) -> Result<Vec<Written>, RepositoryError> {
-    let begun_at = match operation {
+) -> Result<Option<Oid>, RepositoryError> {
+    Ok(match operation {
         OperationKind::Merge => None,
         OperationKind::Rebase => {
             let state = StateFolders::locate(repository, worktree, cancellation)?;
@@ -236,8 +237,34 @@ pub(crate) fn put_back_by_abort<E: ProcessExecutor>(
             let state = StateFolders::locate(repository, worktree, cancellation)?;
             commit_in(&state.sequencer.join("head"))
         }
-    };
-    let begun_at = match begun_at {
+    })
+}
+
+/// Whether aborting `operation` only forgets it and leaves every file as it
+/// is. Git does that where somebody else has moved the branch since.
+pub(crate) fn leaves_files<E: ProcessExecutor>(
+    repository: &RepositoryService<E>,
+    worktree: &Path,
+    operation: OperationKind,
+    head: &Oid,
+    cancellation: &CancellationToken,
+) -> Result<bool, RepositoryError> {
+    if !matches!(operation, OperationKind::CherryPick | OperationKind::Revert) {
+        return Ok(false);
+    }
+    let state = StateFolders::locate(repository, worktree, cancellation)?;
+    // A single commit has no such file, and is always taken back.
+    Ok(commit_in(&state.sequencer.join("abort-safety")).is_some_and(|safe| safe != *head))
+}
+
+/// What aborting `operation` puts back.
+pub(crate) fn put_back_by_abort<E: ProcessExecutor>(
+    repository: &RepositoryService<E>,
+    worktree: &Path,
+    operation: OperationKind,
+    cancellation: &CancellationToken,
+) -> Result<Vec<Written>, RepositoryError> {
+    let begun_at = match begun_at(repository, worktree, operation, cancellation)? {
         Some(commit) => commit,
         None => match repository.resolve_head(worktree, cancellation)? {
             Some(head) => head,

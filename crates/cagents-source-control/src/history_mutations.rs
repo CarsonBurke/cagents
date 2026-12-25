@@ -1,6 +1,6 @@
 //! Commits and stopped Git operations for local and device checkouts.
 
-use crate::replaced_folders;
+use crate::{kept_edits::KeptEdits, replaced_folders};
 use cagents::{
     repository::{
         CancellationToken, CommandSpec, CommitOutcome, CommitRequest, HeadState, MutationFailure,
@@ -51,7 +51,10 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
 
     /// Abandons the operation the worktree stopped in, restoring what it
     /// held before the operation began. Resolutions already made are lost,
-    /// which is why the panel asks first.
+    /// which is why the panel asks first. Any other change stays, staged or
+    /// not. Where the operation changed the same file it goes to a snapshot,
+    /// which a partly applied outcome names. If there is no saving the
+    /// changes first, nothing is aborted.
     ///
     /// `expected` is the operation the user saw; a worktree that has since
     /// moved on to a different one, or finished, is refused rather than
@@ -77,6 +80,19 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
         let command = self
             .repository
             .git_mutation(worktree, [expected.command(), "--abort"]);
+        match KeptEdits::save(self.repository, worktree, expected, cancellation) {
+            Ok(Some(kept)) => return Ok(kept.through(&command, cancellation)),
+            Ok(None) => {}
+            Err(error) => {
+                return Ok(MutationOutcome::NotApplied {
+                    failure: MutationFailure::Rejected {
+                        reason: format!(
+                            "Your other changes couldn't be saved first, so nothing was aborted: {error}"
+                        ),
+                    },
+                });
+            }
+        }
         Ok(self.repository.run_mutation(
             &command,
             Vec::new(),

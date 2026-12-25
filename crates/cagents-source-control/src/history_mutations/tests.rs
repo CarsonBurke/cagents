@@ -627,12 +627,13 @@ impl Stopped {
     }
 
     /// `run` is refused for the repository at `named`, and goes through once
-    /// that is moved away as the refusal says.
+    /// that is moved away as the refusal says. Returns whether a file has the
+    /// folder's place then.
     fn refused_until_moved(
         &self,
         named: &str,
         run: impl Fn(&Path) -> Result<MutationOutcome, RepositoryError>,
-    ) {
+    ) -> bool {
         let work = self.work();
         let head = git_output(&work, &["rev-parse", "HEAD"]);
         let outcome = run(&work).unwrap();
@@ -654,13 +655,13 @@ impl Stopped {
             "{:?}: {outcome:?}",
             self.kind
         );
-        assert!(work.join("lib").is_file());
         assert_eq!(
             service()
                 .operation_kind(&work, &CancellationToken::new())
                 .unwrap(),
             None
         );
+        work.join("lib").is_file()
     }
 }
 
@@ -683,9 +684,9 @@ fn an_abort_does_not_delete_a_repository_in_a_folder_it_replaces() {
     for (kind, begin) in cases {
         let stopped = Stopped::new(&steps, kind, &[begin]);
         stopped.nest();
-        stopped.refused_until_moved("lib/.git", |work| {
+        assert!(stopped.refused_until_moved("lib/.git", |work| {
             HistoryMutations::new(&service()).abort_operation(work, kind, &CancellationToken::new())
-        });
+        }));
     }
 }
 
@@ -702,9 +703,15 @@ fn a_rebase_abort_does_not_delete_a_repository_in_a_file_s_place() {
     let stopped = Stopped::new(&steps, kind, &[&["rebase", "--merge", "side"]]);
     fs::remove_file(stopped.work().join("lib")).unwrap();
     stopped.nest();
-    stopped.refused_until_moved("lib", |work| {
+    let file = stopped.refused_until_moved("lib", |work| {
         HistoryMutations::new(&service()).abort_operation(work, kind, &CancellationToken::new())
     });
+    // Deleting it was a change like any other, and is kept.
+    assert!(!file);
+    assert_eq!(
+        git_output(&stopped.work(), &["status", "--porcelain"]),
+        b" D lib\n"
+    );
 }
 
 /// Going on applies the steps that are left, and one of them has the file.
@@ -757,7 +764,7 @@ fn a_later_step_does_not_delete_a_repository_in_a_folder_it_replaces() {
                 fs::write(work.join("file"), "resolved\n").unwrap();
             }
             git(&work, &["add", "file"]);
-            stopped.refused_until_moved("lib/.git", |work| {
+            let file = stopped.refused_until_moved("lib/.git", |work| {
                 let service = service();
                 let history = HistoryMutations::new(&service);
                 let cancel = CancellationToken::new();
@@ -767,6 +774,7 @@ fn a_later_step_does_not_delete_a_repository_in_a_folder_it_replaces() {
                     history.continue_operation(work, kind, None, None, &cancel)
                 }
             });
+            assert!(file);
         }
     }
 }
@@ -822,9 +830,9 @@ fn an_abort_does_not_delete_a_submodule_in_conflict_with_a_file() {
             ],
         );
         stopped.nest();
-        stopped.refused_until_moved("lib", |work| {
+        assert!(stopped.refused_until_moved("lib", |work| {
             HistoryMutations::new(&service()).abort_operation(work, kind, &CancellationToken::new())
-        });
+        }));
     }
 }
 
@@ -891,5 +899,213 @@ fn going_on_does_not_ask_about_the_folder_that_the_stopped_step_would_replace() 
         assert_eq!(service.operation_kind(&work, &cancel).unwrap(), None);
         assert_eq!(fs::read_to_string(work.join("file")).unwrap(), "side\n");
         assert!(work.join("lib/.git").exists());
+    }
+}
+
+/// Every operation that can be aborted, and how it is begun on `main` with
+/// `side` as the other side.
+const BEGUN: [(OperationKind, &[&str]); 6] = [
+    (OperationKind::Merge, &["merge", "--no-edit", "side"]),
+    (OperationKind::CherryPick, &["cherry-pick", "side"]),
+    // The first of them is committed by the time the second stops.
+    (OperationKind::CherryPick, &["cherry-pick", "start..side"]),
+    (OperationKind::Revert, &["revert", "--no-edit", "undone"]),
+    (OperationKind::Rebase, &["rebase", "--merge", "side"]),
+    (OperationKind::Rebase, &["rebase", "--apply", "side"]),
+];
+
+/// A checkout where `begin` stopped at a conflict in `conflicted` after it
+/// changed `merged` without one. Nothing touched the other files.
+fn stopped_at_conflict(begin: &[&str]) -> tempfile::TempDir {
+    let directory = tempfile::tempdir().unwrap();
+    let work = directory.path();
+    let commit = |files: &[(&str, &str)], name: &str| {
+        for (file, content) in files {
+            fs::write(work.join(file), content).unwrap();
+        }
+        git(work, &["add", "--all"]);
+        git(work, &["commit", "--quiet", "-m", name]);
+    };
+    git(work, &["init", "--quiet", "-b", "start"]);
+    // Git stores such a file without the lines that begin with "output".
+    git(work, &["config", "filter.strip.clean", "sed /^output/d"]);
+    let mut files = vec![
+        (".gitattributes", "notebook filter=strip\n"),
+        ("conflicted", "base\n"),
+        ("merged", "1\n2\n3\n4\n5\n6\n7\n8\n9\n"),
+    ];
+    files.extend(
+        ["both", "gone", "notebook", "removed", "staged", "unstaged"].map(|file| (file, "base\n")),
+    );
+    commit(&files, "start");
+    git(work, &["checkout", "--quiet", "-b", "side"]);
+    commit(&[("picked", "picked\n")], "earlier");
+    commit(
+        &[
+            ("conflicted", "side\n"),
+            ("merged", "side\n2\n3\n4\n5\n6\n7\n8\n9\n"),
+        ],
+        "side",
+    );
+    git(work, &["checkout", "--quiet", "-b", "main", "start"]);
+    commit(
+        &[
+            ("conflicted", "undone\n"),
+            ("merged", "1\n2\n3\n4\n5\n6\n7\n8\nundone\n"),
+        ],
+        "undone",
+    );
+    git(work, &["tag", "undone"]);
+    commit(&[("conflicted", "main\n")], "main");
+    let service = service();
+    let stopped = service
+        .run(
+            &service.git_read(work, begin.iter().copied()),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+    assert!(!stopped.success, "{begin:?} stops at a conflict");
+    directory
+}
+
+/// Changes files that the operation has nothing to do with, in every way.
+fn edit_other_files(work: &Path) {
+    let write = |file: &str, content: &str| fs::write(work.join(file), content).unwrap();
+    write("staged", "staged\n");
+    write("both", "staged\n");
+    write("new", "new\n");
+    git(work, &["add", "staged", "both", "new"]);
+    git(work, &["rm", "--quiet", "gone"]);
+    write("both", "unstaged\n");
+    write("unstaged", "unstaged\n");
+    write("notebook", "mine\noutput\n");
+    fs::remove_file(work.join("removed")).unwrap();
+}
+
+fn abort(work: &Path, kind: OperationKind) -> MutationOutcome {
+    HistoryMutations::new(&service())
+        .abort_operation(work, kind, &CancellationToken::new())
+        .unwrap()
+}
+
+fn snapshots(work: &Path) -> String {
+    let format = "--format=%(refname)";
+    let listed = git_output(work, &["for-each-ref", format, "refs/cagents/snapshots/"]);
+    String::from_utf8(listed).unwrap().trim_end().to_owned()
+}
+
+#[test]
+fn an_abort_keeps_changes_to_other_files() {
+    for (kind, begin) in BEGUN {
+        let directory = stopped_at_conflict(begin);
+        let work = directory.path();
+        edit_other_files(work);
+        // Half of the conflict's resolution is not a change to keep.
+        fs::write(work.join("conflicted"), "resolved\n").unwrap();
+        git(work, &["add", "conflicted"]);
+
+        let outcome = abort(work, kind);
+        assert!(
+            matches!(outcome, MutationOutcome::Applied { .. }),
+            "{begin:?}: {outcome:?}"
+        );
+        assert_eq!(
+            String::from_utf8(git_output(work, &["status", "--porcelain"])).unwrap(),
+            "MM both\nD  gone\nA  new\n M notebook\n D removed\nM  staged\n M unstaged\n",
+            "{begin:?}"
+        );
+        assert_eq!(git_output(work, &["show", ":both"]), b"staged\n");
+        for (file, content) in [
+            ("both", "unstaged\n"),
+            ("new", "new\n"),
+            // What Git stores of it lacks the second line.
+            ("notebook", "mine\noutput\n"),
+            ("staged", "staged\n"),
+            ("unstaged", "unstaged\n"),
+            ("conflicted", "main\n"),
+        ] {
+            assert_eq!(
+                fs::read_to_string(work.join(file)).unwrap(),
+                content,
+                "{file} after {begin:?}"
+            );
+        }
+        assert_eq!(
+            git_output(work, &["rev-parse", "HEAD"]),
+            git_output(work, &["rev-parse", "main"])
+        );
+        assert_eq!(snapshots(work), "", "nothing is left to keep");
+    }
+}
+
+/// The change sits on top of one that the abort takes back.
+#[test]
+fn an_abort_saves_a_change_to_a_file_the_operation_changed() {
+    for (kind, begin) in BEGUN {
+        let directory = stopped_at_conflict(begin);
+        let work = directory.path();
+        edit_other_files(work);
+        let mut mine = fs::read_to_string(work.join("merged")).unwrap();
+        mine.push_str("mine\n");
+        fs::write(work.join("merged"), &mine).unwrap();
+        git(work, &["add", "merged"]);
+
+        let outcome = abort(work, kind);
+        let saved = snapshots(work);
+        let MutationOutcome::PartiallyApplied { failures, .. } = &outcome else {
+            panic!("{begin:?}: {outcome:?}");
+        };
+        let [MutationFailure::Rejected { reason }] = failures.as_slice() else {
+            panic!("{begin:?}: {failures:?}");
+        };
+        assert!(reason.contains("changes to merged couldn't"), "{reason}");
+        assert!(reason.contains(&format!("--source={saved} ")), "{reason}");
+        assert_eq!(
+            git_output(work, &["show", &format!("{saved}:merged")]),
+            mine.as_bytes()
+        );
+        // The others are back all the same.
+        assert_eq!(
+            fs::read_to_string(work.join("unstaged")).unwrap(),
+            "unstaged\n"
+        );
+        assert_eq!(git_output(work, &["show", ":staged"]), b"staged\n");
+    }
+}
+
+#[test]
+fn an_abort_that_cannot_save_other_changes_first_changes_nothing() {
+    for (kind, begin) in BEGUN {
+        let directory = stopped_at_conflict(begin);
+        let work = directory.path();
+        edit_other_files(work);
+        let state = || {
+            (
+                git_output(work, &["status", "--porcelain"]),
+                git_output(work, &["ls-files", "--stage"]),
+                git_output(work, &["rev-parse", "HEAD"]),
+                fs::read(work.join("notebook")).unwrap(),
+            )
+        };
+        let before = state();
+        // No ref can be written below a file.
+        fs::create_dir_all(work.join(".git/refs/cagents")).unwrap();
+        fs::write(work.join(".git/refs/cagents/snapshots"), "").unwrap();
+
+        let outcome = abort(work, kind);
+        let MutationOutcome::NotApplied {
+            failure: MutationFailure::Rejected { reason },
+        } = &outcome
+        else {
+            panic!("{begin:?}: {outcome:?}");
+        };
+        assert!(reason.contains("nothing was aborted"), "{reason}");
+        assert_eq!(state(), before, "{begin:?}");
+        assert_eq!(
+            service()
+                .operation_kind(work, &CancellationToken::new())
+                .unwrap(),
+            Some(kind)
+        );
     }
 }

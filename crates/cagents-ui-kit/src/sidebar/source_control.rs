@@ -1507,6 +1507,9 @@ impl MutationReport {
                         MutationOperation::Skip => {
                             format!("Skipped a step{in_loc}, then stopped.")
                         }
+                        MutationOperation::Abort(kind) => {
+                            format!("Aborted the {}{in_loc}.", operation_noun(kind))
+                        }
                         MutationOperation::Pull => {
                             format!("The pull{in_loc} didn't finish cleanly.")
                         }
@@ -2155,6 +2158,20 @@ mod report_tests {
             "Continued part of the rebase in ~/repo, then stopped."
         );
         assert_eq!(rebase_stopped.cause, "next commit has conflicts");
+        let aborted = mutation_report(
+            MutationOperation::Abort(Some(OperationKind::Rebase)),
+            Ok(MutationOutcome::PartiallyApplied {
+                paths: Vec::new(),
+                failures: vec![MutationFailure::Rejected {
+                    reason: "Your changes to a.rs are saved".into(),
+                }],
+            }),
+        )
+        .expect("an abort that couldn't put everything back says so");
+        assert_eq!(
+            aborted.headline_for(Some("~/repo")),
+            "Aborted the rebase in ~/repo."
+        );
     }
 
     #[test]
