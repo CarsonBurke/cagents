@@ -57,6 +57,8 @@ pub(super) fn run_absent(arguments: Vec<OsString>) {
         "the background service must be gone"
     );
     let _fence = hold_launch_fence();
+    // A route that starts none looks for the one the update brings.
+    let _time = cagents::control::takeover_time::quick();
     let result = run_from_with_staged_lookup(arguments, |_, _| Ok(None));
     assert_eq!(result, ExitCode::FAILURE);
     assert!(

@@ -28,6 +28,9 @@ const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(5);
 const DAEMON_READY_POLL_INTERVAL: Duration = Duration::from_millis(25);
 /// How long a listener that closes connections unanswered is looked at again.
 /// A killed daemon's descriptors close within moments of each other.
+#[cfg(not(test))]
+const DAEMON_LEAVING_TIMEOUT: Duration = crate::control::TAKEOVER;
+#[cfg(test)]
 const DAEMON_LEAVING_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long an explicit start waits for the previous daemon to finish
 /// stopping, as long as the CLI waits for a stop it asked for.
@@ -387,6 +390,10 @@ fn ensure_daemon_ready_at(
     let timeout = crate::upgrade::handoff::startup_timeout()
         .map_err(HostedTerminalStartError::HostStartup)?;
 
+    if let Some(client) = outwait_lease_holder(socket, timeout)? {
+        return Ok(client);
+    }
+
     // User scopes execute the command locally and preserve explicitly
     // forwarded descriptors, including both update admission and inventory.
     // Recovery authority belongs to the verified daemon itself. A scope
@@ -533,6 +540,31 @@ fn connect_remaining_daemon(
             result => return result,
         }
     }
+}
+
+/// The daemon that holds the lease without listening, once it answers: it is
+/// about to serve. `None` once the lease is free, as when that daemon was
+/// ending. One started while another holds the lease could only exit.
+fn outwait_lease_holder(
+    socket: &Path,
+    timeout: Duration,
+) -> Result<Option<crate::control::ControlClient>, HostedTerminalStartError> {
+    let deadline = Instant::now() + timeout;
+    let mut pauses = crate::control::Pauses::begin();
+    while another_daemon_holds_lease(socket)? {
+        if let Some(client) = connect_remaining_daemon(socket)? {
+            return Ok(Some(client));
+        }
+        refuse_update_launch(socket)?;
+        if Instant::now() >= deadline {
+            return Err(HostedTerminalStartError::HostReadyTimeout {
+                path: socket.to_owned(),
+                timeout,
+            });
+        }
+        pauses.pause(deadline);
+    }
+    Ok(None)
 }
 
 /// A bound listener may still be restoring. A full backlog and a slow hello
