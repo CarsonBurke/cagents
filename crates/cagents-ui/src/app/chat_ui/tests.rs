@@ -15971,6 +15971,42 @@ fn a_provider_draft_is_offered_unless_it_was_put_in_the_composer() {
     assert_eq!(append(&mut app), "My own draft\nRun the tests");
 }
 
+/// A hidden chat puts nothing in the composer by itself, but still learns that
+/// what it put there earlier is no longer the offer.
+#[test]
+fn a_draft_offered_again_while_the_chat_is_hidden_is_shown_once_it_opens() {
+    let (mut app, card, _) = live_app(Some("history"));
+    let suggest = |app: &mut Cagents, text: Option<&str>| {
+        let runtime = chat_runtime_mut(app, card);
+        let mut snapshot = (*runtime.snapshot).clone();
+        snapshot.generation += 1;
+        snapshot.composer = text.map(Into::into);
+        runtime.install_snapshot(Arc::new(snapshot), None);
+    };
+    // `set_visible` would also read the fixture's own snapshot again.
+    let show = |app: &mut Cagents, shown| {
+        let runtime = chat_runtime_mut(app, card);
+        runtime.visible.store(shown, Ordering::Relaxed);
+        assert_eq!(runtime.presents(), shown);
+    };
+    let offers = |app: &Cagents| {
+        visible_text(app, card)
+            .iter()
+            .any(|text| text == "Append provider's suggested draft")
+    };
+
+    show(&mut app, true);
+    suggest(&mut app, Some("Check the docs"));
+    chat_runtime_mut(&mut app, card).replace_draft(text_editor::Content::with_text("My own draft"));
+    assert!(!offers(&app));
+    show(&mut app, false);
+    suggest(&mut app, None);
+    suggest(&mut app, Some("Check the docs"));
+    show(&mut app, true);
+    assert_eq!(chat_runtime(&app, card).composer.text(), "My own draft");
+    assert!(offers(&app));
+}
+
 #[test]
 fn dropped_mentions_restart_completion_and_promote_the_recalled_prompt() {
     let _admission = attachment_draft::test_admission();

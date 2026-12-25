@@ -166,6 +166,15 @@ impl Runtime {
             .unwrap_or_else(|| offer.to_owned())
     }
 
+    /// Forgets the suggested draft this window put in the composer once the
+    /// provider offers something else, also while the chat is hidden: the same
+    /// text offered again after that is another offer.
+    pub(super) fn follow_placed_offer(&mut self, snapshot: &Snapshot) {
+        let offer = snapshot.composer.as_deref().unwrap_or_default();
+        self.placed_offer =
+            (self.placed_offer.take()).filter(|placed| offer_beyond(placed, offer).is_some());
+    }
+
     /// Replaces the unsent draft, including any draft set aside during recall.
     pub(super) fn replace_edited_draft(&mut self, composer: impl Into<quotes::Composer>) {
         self.replace_draft(composer);

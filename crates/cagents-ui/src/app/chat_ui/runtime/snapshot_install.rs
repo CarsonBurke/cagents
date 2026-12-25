@@ -109,6 +109,7 @@ impl Runtime {
         // number it first appeared with for as long as it stays listed.
         self.child_ordinals.observe(&snapshot.subagents);
         self.observe_stopped_followups(&snapshot);
+        self.follow_placed_offer(&snapshot);
         // The turn that was told to stop has ended. An agent started again
         // here counts its turns anew, so a later one could share its number.
         if self.snapshot.busy && !snapshot.busy {
@@ -592,16 +593,12 @@ impl Runtime {
             .follow(&snapshot.requests, self.syntax_theme);
         self.leave_gone_request();
         self.aim_empty_draft();
-        if snapshot.composer != self.snapshot.composer {
-            let offer = snapshot.composer.as_deref().unwrap_or_default();
-            self.placed_offer = (self.placed_offer.take())
-                .filter(|placed| composer_history::offer_beyond(placed, offer).is_some());
-            if self.composer.text().trim().is_empty()
-                && let Some(text) = &snapshot.composer
-            {
-                self.replace_draft(text_editor::Content::with_text(text));
-                self.placed_offer = Some(text.clone());
-            }
+        if snapshot.composer != self.snapshot.composer
+            && self.composer.text().trim().is_empty()
+            && let Some(text) = &snapshot.composer
+        {
+            self.replace_draft(text_editor::Content::with_text(text));
+            self.placed_offer = Some(text.clone());
         }
         if snapshot.session_id.is_some() || self.snapshot.session_id.is_some() {
             self.session.launch.session_id = snapshot.session_id.clone();
