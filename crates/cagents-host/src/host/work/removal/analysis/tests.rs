@@ -949,11 +949,13 @@ fn reftable_abandoned_commits_handle_old_oid_orphan_head_and_unreadable_pack() {
     let fixture = Fixture::with_init(&["--ref-format=reftable"]);
     let expired_away = fixture.empty_commit("only in old_oid");
     git(&fixture.worktree, &["reset", "-q", "--hard", "main"]);
+    git(&fixture.worktree, &["update-ref", "-d", "ORIG_HEAD"]);
     assert_eq!(fixture.abandoned(false), Ok(vec![expired_away]));
     git(
         &fixture.worktree,
         &["reflog", "expire", "--expire=now", "--all"],
     );
+    assert!(been_at(&fixture.admin()).unwrap().is_empty());
     assert_eq!(fixture.abandoned(false), Ok(Vec::new()));
 
     let reset_from = fixture.empty_commit("reset from after expire");
@@ -962,6 +964,8 @@ fn reftable_abandoned_commits_handle_old_oid_orphan_head_and_unreadable_pack() {
         &["reflog", "expire", "--expire=now", "--all"],
     );
     git(&fixture.worktree, &["reset", "-q", "--hard", "main"]);
+    // Delete ORIG_HEAD so discovery proves the reftable `old_oid` reader works.
+    git(&fixture.worktree, &["update-ref", "-d", "ORIG_HEAD"]);
     assert_eq!(fixture.abandoned(false), Ok(vec![reset_from]));
 
     // 2. An orphan/unborn HEAD with prior reflog entries must not fail with
