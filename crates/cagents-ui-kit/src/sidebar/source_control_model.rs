@@ -875,10 +875,15 @@ pub(super) fn file_rows_from_tree(entries: Vec<crate::repository::FileTreeEntry>
     entries
         .into_iter()
         .map(|entry| {
-            let kind = if entry.directory { "folder" } else { "file" };
+            // A folder's row says whether it is open.
+            let kind = if entry.directory {
+                "Folder"
+            } else {
+                "Open file"
+            };
             let chrome = FileRowChrome {
                 folded: fold(&entry.path.display()),
-                accessible_name: format!("Open {kind} {}", entry.path.display()).into_boxed_str(),
+                accessible_name: format!("{kind} {}", entry.path.display()).into_boxed_str(),
                 label: entry.label.into_boxed_str(),
             };
             FileRow {

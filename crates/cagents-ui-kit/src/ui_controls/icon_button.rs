@@ -63,6 +63,7 @@ pub struct IconButton<'a, Message> {
     /// control can't be pressed.
     disabled_reason: Option<Cow<'a, str>>,
     focus_stop: bool,
+    tab_stop: bool,
     tone: Option<Tone>,
     /// Drawn on [`design::soft_lift`] rather than the quiet surface.
     soft: bool,
@@ -108,6 +109,7 @@ fn control<'a, Message>(glyph: Glyph, label: TipBody<'a>) -> IconButton<'a, Mess
         name: None,
         disabled_reason: None,
         focus_stop: false,
+        tab_stop: true,
         tone: None,
         soft: false,
         tip_above: false,
@@ -151,6 +153,14 @@ impl<'a, Message> IconButton<'a, Message> {
     /// label should say why it is disabled then.
     pub fn focus_stop(mut self) -> Self {
         self.focus_stop = true;
+        self
+    }
+
+    /// Whether Tab stops at the control, as it does by default. A chevron
+    /// whose row folds as it does would otherwise be a second stop for one
+    /// action.
+    pub fn tab_stop(mut self, tab_stop: bool) -> Self {
+        self.tab_stop = tab_stop;
         self
     }
 
@@ -248,6 +258,7 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
             name,
             disabled_reason,
             focus_stop,
+            tab_stop,
             tone,
             soft,
             tip_above,
@@ -280,6 +291,7 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
             .name(name.clone())
             .selected(selected)
             .focus_stop(focus_stop)
+            .tab_stop(tab_stop)
             .class(if soft {
                 soft_control_style(selected, tone)
             } else {

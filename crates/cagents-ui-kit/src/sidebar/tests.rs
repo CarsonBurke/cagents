@@ -2443,10 +2443,9 @@ fn worktree_display_rolls_up_strongest_attention_without_opening_group() {
     assert!(!state.nav.worktree_group_expanded(&model.projects[0]));
     let names = accessible_names(&renderer, project_list(&model, &state, false, false));
     assert!(
-        names
-            .iter()
-            .any(|name| name.starts_with("Expand Worktrees (1)")
-                && name.contains("waiting for your input"))
+        names.iter().any(
+            |name| name.starts_with("Worktrees (1)") && name.contains("waiting for your input")
+        )
     );
     state.set_sidebar_worktrees(crate::settings::SidebarWorktrees::Hidden);
     let names = accessible_names(&renderer, project_list(&model, &state, false, false));
@@ -12598,17 +12597,24 @@ fn attention_lists_working_rows_last_under_in_progress() {
     let names = accessible_names(&renderer, project_list(&model, &state, false, false));
     for name in [
         "Open pane Agent in main, 1 agent waiting for your input",
-        "Collapse Working, 2 agents working",
+        "Working, 2 agents working",
         "Open channel Investigate in Cagents, 1 agent working",
         "Open pane Agent in Cagents › fix-sidebar, 1 agent working",
     ] {
         assert!(names.iter().any(|known| known == name), "{name}: {names:?}");
     }
+    let working_is_open = |state: &SidebarState, compact| {
+        accessible_buttons(project_list(&model, state, compact, false))
+            .iter()
+            .find(|node| node.label() == Some("Working, 2 agents working"))
+            .and_then(|node| node.is_expanded())
+    };
+    assert_eq!(working_is_open(&state, false), Some(true));
     let compact = accessible_names(&renderer, project_list(&model, &state, true, false));
     assert!(
         compact
             .iter()
-            .any(|name| name == "Collapse Working, 2 agents working"),
+            .any(|name| name == "Working, 2 agents working"),
         "{compact:?}"
     );
 
@@ -12624,11 +12630,10 @@ fn attention_lists_working_rows_last_under_in_progress() {
         assert_eq!(visible_selection_rows(&model, &state, compact), needs_you);
         let names = accessible_names(&renderer, project_list(&model, &state, compact, false));
         assert!(
-            names
-                .iter()
-                .any(|name| name == "Expand Working, 2 agents working"),
+            names.iter().any(|name| name == "Working, 2 agents working"),
             "compact={compact}: {names:?}"
         );
+        assert_eq!(working_is_open(&state, compact), Some(false));
         // Folded, the Working rows are gone; the project header still
         // counts the work in its checkouts.
         assert!(
@@ -12906,7 +12911,7 @@ fn in_progress_rows_say_where_they_are() {
             "Open pane Agent in Cagents › {}, 1 agent working",
             feature.label()
         ),
-        "Collapse Working, 2 agents working".to_owned(),
+        "Working, 2 agents working".to_owned(),
     ] {
         assert!(names.contains(&name), "{name}: {names:?}");
     }
@@ -12956,9 +12961,7 @@ fn in_progress_rows_say_where_they_are() {
     refresh_attention(&mut state, &mut model, &durable);
     let names = accessible_names(&renderer, project_list(&model, &state, false, false));
     assert!(
-        names
-            .iter()
-            .any(|name| name == "Collapse Working, 1 agent working"),
+        names.iter().any(|name| name == "Working, 1 agent working"),
         "{names:?}"
     );
 }
@@ -13470,6 +13473,230 @@ fn projects_header_keeps_its_controls_whole_within_the_minimum_width() {
 }
 
 /// The accessible names an element publishes, in tree order.
+/// The buttons an element publishes to a screen reader, radio buttons among
+/// them, in tree order.
+fn accessible_buttons(
+    mut element: Element<'_, SidebarAction>,
+) -> Vec<iced_accessibility::accesskit::Node> {
+    use iced_accessibility::accesskit::Role;
+
+    let mut tree = Tree::new(element.as_widget());
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &headless_renderer(),
+        &layout::Limits::new(Size::ZERO, Size::new(1280.0, 4_000.0)),
+    );
+    let nodes = element.as_widget().a11y_nodes(
+        Layout::new(&node),
+        &tree,
+        cosmic::iced::advanced::mouse::Cursor::Unavailable,
+    );
+    nodes
+        .root()
+        .iter()
+        .chain(nodes.children())
+        .map(|node| node.node())
+        .filter(|node| matches!(node.role(), Role::Button | Role::RadioButton))
+        .cloned()
+        .collect()
+}
+
+/// A heading that folds its project and the chevron beside it do one thing,
+/// so Tab stops once. With nothing to fold the heading opens the project, and
+/// the chevron keeps the stop that is then its own.
+#[test]
+fn a_chevron_is_a_tab_stop_only_where_its_heading_does_not_fold() {
+    #[derive(Default)]
+    struct Stops(Vec<(Id, bool)>);
+    impl cosmic::iced::advanced::widget::Operation for Stops {
+        fn traverse(
+            &mut self,
+            visit: &mut dyn FnMut(&mut dyn cosmic::iced::advanced::widget::Operation),
+        ) {
+            visit(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&Id>,
+            _: Rectangle,
+            state: &mut dyn cosmic::iced::advanced::widget::operation::Focusable,
+        ) {
+            self.0
+                .extend(id.cloned().map(|id| (id, state.is_focus_stop())));
+        }
+    }
+
+    let renderer = headless_renderer();
+    let folding = display_project();
+    let mut alone = display_project();
+    alone.channels.clear();
+    alone.worktrees.truncate(1);
+    for (project, folds) in [(folding, true), (alone, false)] {
+        let heading = project.chrome.open_id.clone();
+        let chevron = project.chrome.toggle_id.clone();
+        let model = SidebarModel::ready(SidebarMode::Expanded, vec![project]);
+        let mut element = project_list(&model, &expanded_worktree_state(), false, false);
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(320.0, 4_000.0)),
+        );
+        let mut stops = Stops::default();
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut stops);
+        let stop = |wanted: &Id| {
+            stops
+                .0
+                .iter()
+                .find(|(id, _)| id == wanted)
+                .map(|(_, stop)| *stop)
+        };
+        assert_eq!(stop(&heading), Some(true), "folds: {folds}");
+        assert_eq!(stop(&chevron), Some(!folds), "folds: {folds}");
+    }
+}
+
+/// A row that folds what is under it says whether it is open, and its name
+/// stays the same.
+#[test]
+fn rows_that_fold_say_whether_they_are_open() {
+    fn open(element: Element<'_, SidebarAction>, name: &str) -> Option<bool> {
+        let buttons = accessible_buttons(element);
+        let button = buttons
+            .iter()
+            .find(|node| node.label().is_some_and(|label| label.starts_with(name)));
+        button
+            .unwrap_or_else(|| {
+                let names: Vec<_> = buttons.iter().map(|node| node.label()).collect();
+                panic!("{name}: {names:?}")
+            })
+            .is_expanded()
+    }
+
+    let model = SidebarModel::ready(SidebarMode::Expanded, vec![display_project()]);
+    let project = model.projects[0].id;
+    for compact in [false, true] {
+        let mut state = SidebarState::default();
+        state.set_sidebar_worktrees(crate::settings::SidebarWorktrees::Grouped);
+        let heading = if compact {
+            "Cagents"
+        } else {
+            "Project Cagents"
+        };
+        let list = |state: &SidebarState| project_list(&model, state, compact, false);
+        let group = state.nav.worktree_group_expanded(&model.projects[0]);
+        assert_eq!(open(list(&state), "Worktrees (1)"), Some(group));
+        state.apply(&SidebarAction::ToggleWorktrees(project));
+        assert_eq!(open(list(&state), "Worktrees (1)"), Some(!group));
+        assert_eq!(open(list(&state), heading), Some(true), "{compact}");
+        state.apply(&SidebarAction::ToggleProject(project));
+        assert_eq!(open(list(&state), heading), Some(false), "{compact}");
+    }
+
+    let model = panel_model();
+    let mut state = panel_state(&model);
+    state.apply(&SidebarAction::SetChangeListMode {
+        key: main_key(),
+        mode: FileListMode::Tree,
+    });
+    let git = |state: &SidebarState| {
+        ["Staged", "Folder src"]
+            .map(|name| open(git_inspector_panel(&model, state, false).body, name))
+    };
+    assert_eq!(git(&state), [Some(true), Some(true)]);
+    // Conflicts, drawn first, has a folder of the same name.
+    state.apply(&SidebarAction::ToggleChangeDirectory {
+        key: main_key(),
+        scope: ChangeTreeScope::Area(ChangeArea::Conflict),
+        path: repo_path("src"),
+        innermost: repo_path("src"),
+    });
+    state.apply(&SidebarAction::ToggleSection {
+        key: main_key(),
+        section: PanelSection::Staged,
+    });
+    assert_eq!(git(&state), [Some(false), Some(false)]);
+
+    let files = |state: &SidebarState| {
+        open(
+            files_inspector_panel(&model, state, false).body,
+            "Folder src",
+        )
+    };
+    assert_eq!(files(&state), Some(false));
+    state.apply(&SidebarAction::ToggleDirectory {
+        key: main_key(),
+        path: repo_path("src"),
+    });
+    assert_eq!(files(&state), Some(true));
+}
+
+/// The row on screen is drawn as selected, and says that it is.
+#[test]
+fn current_rows_say_they_are_selected() {
+    let selected = |element: Element<'_, SidebarAction>| -> Vec<String> {
+        accessible_buttons(element)
+            .iter()
+            .filter(|node| node.is_selected() == Some(true))
+            .filter_map(|node| node.label().map(str::to_owned))
+            .collect()
+    };
+    let model = SidebarModel::ready(SidebarMode::Expanded, vec![display_project()]);
+    let project = &model.projects[0];
+    let mut state = expanded_worktree_state();
+    assert_eq!(
+        selected(project_list(&model, &state, false, false)),
+        Vec::<String>::new()
+    );
+    state.select_checkout_row(SelectionRow::Worktree(project.id, project.worktrees[1].id));
+    let rows = selected(project_list(&model, &state, false, false));
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].contains("fix-sidebar"), "{rows:?}");
+
+    let model = panel_model();
+    let mut state = panel_state(&model);
+    let path = repo_path("README.md");
+    state.select_file(&main_key(), Some((path.as_path(), None)));
+    assert_eq!(
+        selected(files_inspector_panel(&model, &state, false).body),
+        ["Open file README.md"]
+    );
+}
+
+/// The remotes a branch can be published to are one choice.
+#[test]
+fn remotes_to_publish_to_are_radio_buttons() {
+    use iced_accessibility::accesskit::{Role, Toggled};
+    let mut model = panel_model();
+    let mut snapshot = snapshot();
+    snapshot
+        .remotes
+        .push(panel_remote("fork", "https://github.com/fork/cagents.git"));
+    model.source_control = Some(SourceControlModel::ready(main_key(), &snapshot));
+    let mut state = panel_state(&model);
+    state.apply(&SidebarAction::OpenPublish {
+        key: main_key(),
+        branch: ValidatedBranchName::parse("main").unwrap(),
+        remotes: vec!["origin".into(), "fork".into()],
+    });
+    let chosen = |state: &SidebarState| -> Vec<Option<Toggled>> {
+        accessible_buttons(git_inspector_panel(&model, state, false).body)
+            .iter()
+            .filter(|node| node.role() == Role::RadioButton)
+            .map(|node| node.toggled())
+            .collect()
+    };
+    let (on, off) = (Some(Toggled::True), Some(Toggled::False));
+    assert_eq!(chosen(&state), [on, off]);
+    state.apply(&SidebarAction::PublishRemoteChanged {
+        key: main_key(),
+        remote: "fork".into(),
+    });
+    assert_eq!(chosen(&state), [off, on]);
+}
+
 fn accessible_names(
     renderer: &cosmic::Renderer,
     element: Element<'_, SidebarAction>,
@@ -17791,7 +18018,7 @@ fn the_files_tree_marks_untracked_files_a_collapsed_section_left_out() {
         rows,
         [
             (
-                "Open folder docs, contains untracked files",
+                "Folder docs, contains untracked files",
                 Some(TreeGitStatus::Untracked)
             ),
             (
@@ -17799,7 +18026,7 @@ fn the_files_tree_marks_untracked_files_a_collapsed_section_left_out() {
                 Some(TreeGitStatus::Untracked)
             ),
             (
-                "Open folder src, contains changes",
+                "Folder src, contains changes",
                 Some(TreeGitStatus::Modified)
             ),
             ("Open file src/lib.rs", None),
@@ -21605,7 +21832,11 @@ fn the_inspector_commit_box_heads_the_uncommitted_view_only() {
         if let Some(commit) = commit {
             let first_change = body
                 .iter()
-                .position(|name| name.starts_with("Collapse ") || name.starts_with("Expand "))
+                .position(|name| {
+                    PanelSection::ALL
+                        .iter()
+                        .any(|section| name == section.title())
+                })
                 .expect("a group of changes");
             assert!(commit < first_change, "{body:?}");
         }

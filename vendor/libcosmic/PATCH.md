@@ -71,6 +71,21 @@ The application regression `disabled_buttons_are_not_focus_stops` in
 directions, locating, disabling a focused button and one kept a stop. Those in
 `icon_button.rs` there cover a disabled button's focus and release.
 
+`Button::tab_stop(false)` passes over a button that can be pressed, for one
+that does what the control beside it does, such as a project's chevron beside
+a heading that folds. `a_chevron_is_a_tab_stop_only_where_its_heading_does_not_fold`
+in `crates/cagents-ui-kit/src/sidebar/tests.rs` covers it.
+
+# A button can say it is the selected one
+
+`Button::selected` only draws a button as selected. `Button::current` also
+sets `selected` on its accessibility node. It is set apart because a toggle is
+drawn the same way and says `toggled` instead, and an option in a list already
+says it is selected. `current_rows_say_they_are_selected` in
+`crates/cagents-ui-kit/src/sidebar/tests.rs` and
+`the_current_tab_says_it_is_selected` in
+`crates/cagents-ui-kit/src/ui_controls/tabs.rs` cover it.
+
 # The settings portal reconnects with a backoff
 
 `desktop_settings` reconnected to the desktop settings portal as soon as both

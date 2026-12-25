@@ -55,6 +55,9 @@ pub struct Button<'a, Message> {
     variant: Variant<Message>,
     force_enabled: bool,
     focus_stop: bool,
+    tab_stop: bool,
+    #[cfg(feature = "a11y")]
+    current: bool,
 }
 
 impl<'a, Message: Clone + 'a> Button<'a, Message> {
@@ -79,6 +82,9 @@ impl<'a, Message: Clone + 'a> Button<'a, Message> {
             variant: Variant::Normal,
             force_enabled: false,
             focus_stop: false,
+            tab_stop: true,
+            #[cfg(feature = "a11y")]
+            current: false,
         }
     }
 
@@ -94,6 +100,9 @@ impl<'a, Message: Clone + 'a> Button<'a, Message> {
             description: None,
             force_enabled: false,
             focus_stop: false,
+            tab_stop: true,
+            #[cfg(feature = "a11y")]
+            current: false,
             #[cfg(feature = "a11y")]
             label: None,
             content: content.into(),
@@ -255,6 +264,24 @@ impl<'a, Message: Clone + 'a> Button<'a, Message> {
         self
     }
 
+    /// Whether Tab stops at the [`Button`], as it does by default. One that
+    /// does what the control beside it does, such as a row's chevron, needs no
+    /// stop of its own. It can still be pressed, and focused by its id.
+    #[inline]
+    pub fn tab_stop(mut self, tab_stop: bool) -> Self {
+        self.tab_stop = tab_stop;
+        self
+    }
+
+    /// Announces the [`Button`] as the selected one of its list, which
+    /// [`Self::selected`] only draws.
+    #[cfg(feature = "a11y")]
+    #[inline]
+    pub fn current(mut self, current: bool) -> Self {
+        self.current = current;
+        self
+    }
+
     /// Sets the widget to a selected state.
     ///
     /// Displays a selection indicator on image buttons.
@@ -367,10 +394,12 @@ impl<'a, Message: 'a + Clone> Widget<Message, crate::Theme, crate::Renderer>
             );
         });
         let state = tree.state.downcast_mut::<State>();
-        if self.on_press.is_some() || self.on_press_down.is_some() || self.focus_stop {
+        let stops = self.tab_stop
+            && (self.on_press.is_some() || self.on_press_down.is_some() || self.focus_stop);
+        if stops {
             operation.focusable(Some(&self.id), layout.bounds(), state);
         } else {
-            operation.focusable(Some(&self.id), layout.bounds(), &mut Disabled(state));
+            operation.focusable(Some(&self.id), layout.bounds(), &mut PassedOver(state));
         }
     }
 
@@ -753,6 +782,9 @@ impl<'a, Message: 'a + Clone> Widget<Message, crate::Theme, crate::Renderer>
 
         if self.on_press.is_none() {
             node.set_disabled();
+        }
+        if self.current {
+            node.set_selected(true);
         }
         // TODO hover
         // if is_hovered {
@@ -1169,11 +1201,11 @@ impl operation::Focusable for State {
     }
 }
 
-/// The focus of a [`Button`] nothing can activate: keyboard traversal passes
+/// The focus of a [`Button`] that is no Tab stop: keyboard traversal passes
 /// it over, while operations still find it and focus aimed at it by id lands.
-struct Disabled<'a>(&'a mut State);
+struct PassedOver<'a>(&'a mut State);
 
-impl operation::Focusable for Disabled<'_> {
+impl operation::Focusable for PassedOver<'_> {
     #[inline]
     fn is_focused(&self) -> bool {
         self.0.is_focused()
