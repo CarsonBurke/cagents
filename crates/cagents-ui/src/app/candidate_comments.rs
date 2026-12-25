@@ -7,12 +7,13 @@ use super::work_ui::transport::{Context, Purpose};
 use super::*;
 use crate::agent::Provider;
 use crate::agent_execution::{
-    self, Accepted, AgentId, Destination, Operation, Placement, Reply, Run, Spec, Submit, Surface,
+    self, Accepted, Destination, Operation, Placement, Reply, Run, Spec, Start, Submit, Surface,
     Target, WAITS_FOR_SLOT,
     mailbox::{self, Handoff, Outgoing, To},
 };
 use crate::candidates::CommentOutcome;
 use crate::control::{ControlClient, ControlError};
+use crate::model::AgentId;
 use crate::pull_request_review::{
     Action as ReviewAction, AgentAsk, Answering, Triage, discussion_ui::Action as Discussion,
 };
@@ -22,24 +23,26 @@ use std::sync::PoisonError;
 
 const ACTIVITY: Activity = Activity::SendComment;
 
-/// How long a new chat has to take its comment up: the background service
-/// gives its provider 30 s to be ready.
+/// How long a chat has to take its comment up: the background service gives
+/// its provider 30 s to be ready.
 const STARTS_WITHIN: Duration = Duration::from_secs(40);
 const LOOKS_EVERY: Duration = Duration::from_millis(300);
 
-/// The agents that comments were given to because nobody was known to have
-/// made their pull requests, by address. What is written there next goes to
-/// the same one. Held while one is started, so that two comments sent
-/// together don't start two.
-pub(super) type Chats = HashMap<String, Arc<Mutex<Option<AgentId>>>>;
+/// The keys that chats were started under with a comment, because nobody was
+/// known to have made its pull request, by address. The background service
+/// knows the agent from the key, also where its answer was lost, and what is
+/// written there next goes to the same one. Held while one is started, so
+/// that two comments sent together don't start two.
+pub(super) type Chats = HashMap<String, Arc<Mutex<Option<String>>>>;
 
 /// Where a comment arrived.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arrival {
     /// With the agent that has the work.
     ItsAgent,
-    /// In a chat started with it, for the pull request of this number.
-    NewChat(u64),
+    /// In a chat started with it, for the pull request of this number, which
+    /// may have to wait for an agent slot.
+    NewChat { number: u64, waits: bool },
 }
 
 impl Cagents {
@@ -85,13 +88,13 @@ impl Cagents {
             provider,
             permission_mode: (self.new_chat_defaults().chosen_permission_mode(provider))
                 .map(|mode| crate::chat::permission_mode::spec_mode(provider, mode).to_owned()),
-            key: format!("cagents-pull-request-comment:{comment}"),
         });
+        let key = format!("cagents-pull-request-comment:{comment}");
         let number = target.pull_request.number;
         let context = Context::capture();
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
-                deliver(&context, asked, body, new_chat, &started, number)
+                deliver(&context, asked, body, new_chat, key, &started, number)
             })
             .await
             .unwrap_or_else(|error| Err(CommentOutcome::Unsure(error.to_string())));
@@ -106,13 +109,15 @@ impl Cagents {
         result: Result<Arrival, CommentOutcome>,
     ) -> Task<Message> {
         let mut tasks = Vec::new();
-        if let Ok(Arrival::NewChat(number)) = result {
-            self.status = Some(TransientNotice::success(
-                Raised::Asked,
+        if let Ok(Arrival::NewChat { number, waits }) = result {
+            let said = if waits {
                 format!(
-                    "Your comment on pull request #{number} started a new chat in its worktree"
-                ),
-            ));
+                    "A new chat for your comment on pull request #{number} will start once an agent slot is free"
+                )
+            } else {
+                format!("Your comment on pull request #{number} started a new chat in its worktree")
+            };
+            self.status = Some(TransientNotice::success(Raised::Asked, said));
         }
         let result = result.map(|_| ());
         if let Some(effect) = self.candidates_ui.comment_answered(comment, result) {
@@ -236,20 +241,19 @@ struct NewChat {
     provider: Provider,
     /// The one the person chose for new chats.
     permission_mode: Option<String>,
-    /// Starts it at most once, however often it is asked for.
-    key: String,
 }
 
 /// Hands `body` to the session that has the work `asked` about, reopening its
 /// conversation if it stopped. Where nobody is known to have it, that is the
 /// agent `started` for an earlier comment, or else `new_chat` in the work's
-/// worktree.
+/// worktree. Under `key` the background service takes `body` at most once.
 fn deliver(
     context: &Context,
     asked: crate::work::show::Asked,
     body: String,
     new_chat: Option<NewChat>,
-    started: &Mutex<Option<AgentId>>,
+    key: String,
+    started: &Mutex<Option<String>>,
     number: u64,
 ) -> Result<Arrival, CommentOutcome> {
     use CommentOutcome::NotSent;
@@ -266,20 +270,43 @@ fn deliver(
         return hand_over(context, &mut client, session, body);
     }
     let mut started = started.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(agent) = *started {
-        let mut client = connect()?;
-        let session = reopen(context, &mut client, agent.to_string())
-            // It is gone for good, perhaps: the next try starts another.
-            .inspect_err(|_| *started = None)?;
-        return hand_over(context, &mut client, session, body);
+    if let Some(earlier) = started.as_deref()
+        && let Some(agent) = started_under(context, &mut connect()?, earlier)?
+    {
+        let request = Submit {
+            name: None,
+            destination: Destination::Existing(agent),
+            prompt: body,
+            idempotency_key: key,
+        };
+        return ask(context, connect, request).map(|_| Arrival::ItsAgent);
     }
-    let request = first_message(shown, body, new_chat).map_err(NotSent)?;
-    let (agent, outcome) = start(context, &mut connect()?, request)?;
+    let request = first_message(shown, body, new_chat, key.clone()).map_err(NotSent)?;
+    let outcome = ask(context, connect, request);
     // One whose start isn't known may still have the comment.
-    if !matches!(outcome, Err(NotSent(_))) {
-        *started = Some(agent);
+    *started = (!matches!(outcome, Err(NotSent(_)))).then_some(key);
+    outcome.map(|waits| Arrival::NewChat { number, waits })
+}
+
+/// The agent the background service started under `key`, while it is open.
+/// Nothing of the next comment has been handed over yet.
+fn started_under(
+    context: &Context,
+    client: &mut ControlClient,
+    key: &str,
+) -> Result<Option<AgentId>, CommentOutcome> {
+    // An older one can't tell.
+    if !client.continues_saved_conversations() {
+        return Ok(None);
     }
-    outcome.map(|()| Arrival::NewChat(number))
+    match client.agent(context.authority(), Operation::Submitted(key.to_owned())) {
+        Ok(Reply::Submitted(kept)) => Ok(kept
+            .map(|kept| kept.accepted.agent)
+            .filter(|agent| !agent.closed)
+            .map(|agent| agent.id)),
+        Ok(_) => Err(CommentOutcome::NotSent(UNEXPECTED.to_owned())),
+        Err(error) => Err(CommentOutcome::NotSent(failure(context, error))),
+    }
 }
 
 fn failure(context: &Context, error: ControlError) -> String {
@@ -321,14 +348,14 @@ fn hand_over(
     Ok(Arrival::ItsAgent)
 }
 
-/// Starts the agent `request` asks for, and says what came of its message once
-/// its provider has it or never will. Errs where no agent was started, or
-/// that isn't known.
-fn start(
+/// Has a new or an open agent take up what `request` says, and answers once
+/// its provider has it, or whether it waits for an agent slot first.
+fn ask(
     context: &Context,
-    client: &mut ControlClient,
+    connect: impl Fn() -> Result<ControlClient, CommentOutcome>,
     mut request: Submit,
-) -> Result<(AgentId, Result<(), CommentOutcome>), CommentOutcome> {
+) -> Result<bool, CommentOutcome> {
+    let mut client = connect()?;
     // That daemon starts it in the person's mode, or the nearest stricter one
     // its policy allows.
     if client.supports(Capability::StartAgent)
@@ -336,22 +363,44 @@ fn start(
     {
         spec.permission_mode = None;
     }
-    let failed = |error| failure(context, error);
+    let failed = |error: ControlError| failure(context, error);
     let key = request.idempotency_key.clone();
-    let accepted = match client.start_agent(context.authority(), request) {
-        Ok(started) => started.accepted,
-        // It can also fail after it took the request on.
-        Err(refused @ ControlError::Remote { .. }) => {
-            let kept = client.agent(context.authority(), Operation::Submitted(key));
-            accepted_anyway(refused, kept, failed)?
+    let answer = if matches!(request.destination, Destination::Existing(_)) {
+        let prompt = Operation::Prompt {
+            request,
+            interrupt: false,
+        };
+        match client.agent(context.authority(), prompt) {
+            Ok(Reply::Prompted { accepted, start }) => {
+                if matches!(start, Start::Queued { .. }) {
+                    return Ok(waits_for_slot(&accepted.run));
+                }
+                Ok(accepted)
+            }
+            Ok(_) => return Err(CommentOutcome::Unsure(UNEXPECTED.to_owned())),
+            Err(error) => Err(error),
         }
-        Err(error) => return Err(undelivered(error, failed)),
+    } else {
+        (client.start_agent(context.authority(), request)).map(|started| started.accepted)
+    };
+    let accepted = match answer {
+        Ok(accepted) => accepted,
+        Err(error @ ControlError::NotSent(_)) => return Err(undelivered(error, failed)),
+        // It can also fail after it took the request on.
+        Err(error) => {
+            client = match connect() {
+                Ok(client) => client,
+                Err(_) => return Err(CommentOutcome::Unsure(failed(error))),
+            };
+            let kept = client.agent(context.authority(), Operation::Submitted(key));
+            accepted_anyway(error, kept, failed)?
+        }
     };
     let deadline = Instant::now() + STARTS_WITHIN;
     let run = accepted.run.id;
-    let outcome = taken_up(accepted.run, || {
+    taken_up(accepted.run, || {
         if Instant::now() >= deadline {
-            return Err("The new chat is still starting.".to_owned());
+            return Err("The agent hasn’t taken it up yet.".to_owned());
         }
         std::thread::sleep(LOOKS_EVERY);
         match client.agent(context.authority(), Operation::Run(run)) {
@@ -359,49 +408,57 @@ fn start(
             Ok(_) => Err(UNEXPECTED.to_owned()),
             Err(error) => Err(failed(error)),
         }
-    });
-    Ok((accepted.agent.id, outcome))
+    })
 }
 
-/// What the daemon has of a request it `refused`, from what it `kept` under
-/// the request's key.
+/// What the daemon has of a request that `error` came of, from what it `kept`
+/// under the request's key.
 fn accepted_anyway(
-    refused: ControlError,
+    error: ControlError,
     kept: Result<Reply, ControlError>,
     failed: impl Fn(ControlError) -> String,
 ) -> Result<Accepted, CommentOutcome> {
     match kept {
         Ok(Reply::Submitted(Some(submitted))) => Ok(submitted.accepted),
-        Ok(Reply::Submitted(None)) => Err(CommentOutcome::NotSent(failed(refused))),
-        Ok(_) | Err(_) => Err(CommentOutcome::Unsure(failed(refused))),
+        // After a lost answer it may still be on its way there.
+        Ok(Reply::Submitted(None)) => Err(undelivered(error, failed)),
+        Ok(_) | Err(_) => Err(CommentOutcome::Unsure(failed(error))),
     }
 }
 
-/// What came of the message `run` started with, once that is known. `next`
-/// reads the run again, or says why it no longer can.
+/// Whether `run` goes by itself once an agent slot is free.
+fn waits_for_slot(run: &Run) -> bool {
+    run.result.diagnostic.as_deref() == Some(WAITS_FOR_SLOT)
+}
+
+/// What came of the message `run` started with, once that is known, and
+/// whether it waits for an agent slot. `next` reads the run again, or says why
+/// it no longer can.
 fn taken_up(
     mut run: Run,
     mut next: impl FnMut() -> Result<Run, String>,
-) -> Result<(), CommentOutcome> {
+) -> Result<bool, CommentOutcome> {
     use agent_execution::State;
     loop {
-        // Its provider has it, or it goes once an agent slot is free.
-        if run.provider_key.is_some() || run.result.diagnostic.as_deref() == Some(WAITS_FOR_SLOT) {
-            return Ok(());
+        if run.provider_key.is_some() {
+            return Ok(false);
+        }
+        if waits_for_slot(&run) {
+            return Ok(true);
         }
         let why = |run: Run, otherwise: &str| {
             (run.result.diagnostic).unwrap_or_else(|| otherwise.to_owned())
         };
         match run.state {
             State::Failed | State::Cancelled => {
-                let why = why(run, "The new chat didn’t start.");
+                let why = why(run, "The agent didn’t start.");
                 return Err(CommentOutcome::NotSent(why));
             }
             State::Interrupted => {
-                let why = why(run, "The new chat was cut off as it started.");
+                let why = why(run, "The agent was cut off as it started.");
                 return Err(CommentOutcome::Unsure(why));
             }
-            State::Succeeded => return Ok(()),
+            State::Succeeded => return Ok(false),
             State::Accepted | State::Running | State::Waiting => {
                 run = next().map_err(CommentOutcome::Unsure)?;
             }
@@ -411,7 +468,12 @@ fn taken_up(
 
 /// The request for `new_chat` in the worktree of the work `shown`, with `body`
 /// as its first message, or why there is none to make.
-fn first_message(shown: Shown, body: String, new_chat: Option<NewChat>) -> Result<Submit, String> {
+fn first_message(
+    shown: Shown,
+    body: String,
+    new_chat: Option<NewChat>,
+    key: String,
+) -> Result<Submit, String> {
     // Its maker would get no word of what another agent is told meanwhile.
     if shown.reading {
         return Err(
@@ -445,7 +507,7 @@ fn first_message(shown: Shown, body: String, new_chat: Option<NewChat>) -> Resul
             reasoning_effort: None,
         }),
         prompt: body,
-        idempotency_key: new_chat.key,
+        idempotency_key: key,
     })
 }
 
@@ -492,7 +554,6 @@ mod tests {
         Some(NewChat {
             provider: Provider::Claude,
             permission_mode: None,
-            key: "key".into(),
         })
     }
 
@@ -512,7 +573,8 @@ mod tests {
     /// new chat in its worktree, with the comment as its first message.
     #[test]
     fn a_comment_on_work_of_no_known_agent_starts_a_chat_in_its_worktree() {
-        let request = first_message(checked_out(), "Split this".into(), new_chat()).unwrap();
+        let request =
+            first_message(checked_out(), "Split this".into(), new_chat(), "key".into()).unwrap();
         request.validate_client().unwrap();
         assert_eq!(request.prompt, "Split this");
         assert_eq!(request.idempotency_key, "key");
@@ -534,7 +596,8 @@ mod tests {
     #[test]
     fn a_comment_no_chat_can_take_says_why() {
         let refused = |shown, new_chat| {
-            first_message(shown, "Split this".into(), new_chat).expect_err("nowhere to go")
+            first_message(shown, "Split this".into(), new_chat, "key".into())
+                .expect_err("nowhere to go")
         };
         let reading = Shown {
             reading: true,
@@ -551,7 +614,7 @@ mod tests {
 
     fn run(state: agent_execution::State, diagnostic: Option<&str>) -> Run {
         Run {
-            id: agent_execution::RunId::new(),
+            id: crate::model::RunId::new(),
             agent: AgentId::new(),
             state,
             revision: 1,
@@ -577,7 +640,7 @@ mod tests {
             ..run(State::Running, None)
         };
         let mut reads = vec![had, accepted()];
-        assert_eq!(taken_up(accepted(), || Ok(reads.pop().unwrap())), Ok(()));
+        assert_eq!(taken_up(accepted(), || Ok(reads.pop().unwrap())), Ok(false));
         assert!(reads.is_empty(), "looked until it was known");
 
         let ended = |state| taken_up(accepted(), || Ok(run(state, Some("Not signed in."))));
@@ -591,22 +654,25 @@ mod tests {
         assert_eq!(lost, Err(CommentOutcome::Unsure("Lost.".into())));
         let waits = run(State::Accepted, Some(WAITS_FOR_SLOT));
         let waits = taken_up(waits, || panic!("it goes by itself"));
-        assert_eq!(waits, Ok(()));
+        assert_eq!(waits, Ok(true));
     }
 
-    /// A refusal is only surely one if the daemon kept nothing of the request.
+    /// A failure only surely leaves a comment unsent if it is a refusal, and
+    /// the daemon kept nothing of the request.
     #[test]
-    fn a_refused_chat_that_was_kept_anyway_is_not_called_unsent() {
-        let said = |kept| {
-            let refused = ControlError::NotSent(Box::new(ControlError::ConnectionClosed));
-            accepted_anyway(refused, kept, |error| error.to_string())
-        };
+    fn a_failed_request_that_was_kept_anyway_is_not_called_unsent() {
+        let refused = || ControlError::NotSent(Box::new(ControlError::ConnectionClosed));
+        let said = |error, kept| accepted_anyway(error, kept, |error| error.to_string());
         assert!(matches!(
-            said(Ok(Reply::Submitted(None))),
+            said(refused(), Ok(Reply::Submitted(None))),
             Err(CommentOutcome::NotSent(_))
         ));
         assert!(matches!(
-            said(Err(ControlError::ConnectionClosed)),
+            said(refused(), Err(ControlError::ConnectionClosed)),
+            Err(CommentOutcome::Unsure(_))
+        ));
+        assert!(matches!(
+            said(ControlError::ConnectionClosed, Ok(Reply::Submitted(None))),
             Err(CommentOutcome::Unsure(_))
         ));
     }

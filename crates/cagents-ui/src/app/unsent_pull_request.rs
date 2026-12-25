@@ -107,14 +107,17 @@ impl Cagents {
     ) -> Task<Message> {
         let mut closed = Task::none();
         if let Ok(PullRequestCreationOutcome::Created { .. }) = result {
+            let open = self.dialogs.pull_request.as_ref();
+            let open = open.map(|open| open.unsent(true));
+            // One closed again meanwhile is among those kept.
+            dialog.candidate = dialog.candidate.or_else(|| {
+                (open.iter().chain(&self.dialogs.unsent_pull_requests))
+                    .filter(|unsent| dialog.takes_back(unsent))
+                    .find_map(|unsent| unsent.candidate)
+            });
             self.dialogs
                 .unsent_pull_requests
                 .retain(|unsent| !dialog.is_as_sent(unsent));
-            let open = self.dialogs.pull_request.as_ref();
-            let open = open.map(|open| open.unsent(true));
-            if let Some(open) = open.as_ref().filter(|open| dialog.takes_back(open)) {
-                dialog.candidate = dialog.candidate.or(open.candidate);
-            }
             if open.is_some_and(|open| dialog.is_as_sent(&open)) {
                 self.dialogs.pull_request = None;
                 self.pull_request_dictation_forget();
