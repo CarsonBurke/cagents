@@ -868,27 +868,25 @@ fn listings_name_their_enumerations_as_other_listings_do() {
 #[test]
 fn a_refusal_after_a_lost_answer_still_tells_the_key() {
     let key = Uuid::new_v4();
-    let refused = || AppError {
-        kind: "protocol",
-        message: "The session isn't running".into(),
-        details: Some(json!({ "retryable": false })),
+    let refused = || {
+        Ok(Response::Refused(RunError::PermissionDenied(
+            "The session isn't running".into(),
+        )))
     };
-    let told = |error| {
-        retry_error(
-            error,
-            "Retry with this key",
-            json!({ "idempotency_key": key }),
-        )
-    };
-
-    let lost = told(perhaps_done(refused()));
+    let lost = retry_error(
+        keyed_answer(refused(), true).unwrap_err(),
+        "Retry with this key",
+        json!({ "idempotency_key": key }),
+    );
     assert_eq!(lost.kind, "connection");
     assert!(lost.message.contains("may have been done"));
     assert!(lost.message.contains("The session isn't running"));
     assert!(lost.message.ends_with("Retry with this key"));
     assert_eq!(lost.details.unwrap()["idempotency_key"], json!(key));
 
-    let plain = told(refused());
-    assert_eq!(plain.message, "The session isn't running");
-    assert_eq!(plain.kind, "protocol");
+    // Asked once, it is the daemon's own refusal.
+    assert!(matches!(
+        keyed_answer(refused(), false),
+        Ok(Response::Refused(RunError::PermissionDenied(_)))
+    ));
 }
