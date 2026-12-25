@@ -302,11 +302,6 @@ const OMITTED_FIELDS: &[(&str, &[&str], u16)] = &[
         &["pruned"],
         TERMINAL_PRUNED_ROWS,
     ),
-    (
-        "cagents::work::RemovalPlan",
-        &["blocker"],
-        REMOVAL_PLAN_BLOCKERS,
-    ),
 ];
 
 /// Fields a later protocol added to a variant of a request's enum, which this
