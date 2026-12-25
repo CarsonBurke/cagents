@@ -2148,7 +2148,7 @@ impl ClientHandle {
         intent: Intent,
         source: Option<HostSessionProof>,
         terminate_source: bool,
-        account_recovery: Option<(Session, Option<(u64, SwitchCancel)>)>,
+        account_recovery: Option<AccountMove<'_>>,
         attachment: Option<AttachmentTarget>,
         pane: Option<PaneConnection>,
         window_environment: WindowEnvironment,
