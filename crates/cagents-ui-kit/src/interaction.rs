@@ -1212,6 +1212,31 @@ pub fn menu_tooltip_above<'a, Message: 'a>(
     }
 }
 
+/// A tooltip with the whole of what the control names, such as a file's path,
+/// that opens only while a [`FadeText`](crate::ui_controls::FadeText) in it is
+/// drawn short of its text. Where all of it shows there is nothing to add. The
+/// control's name should hold the whole of it already, so a screen reader is
+/// told nothing more.
+pub(crate) fn tooltip_where_short<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    whole: impl Into<TipBody<'a>>,
+) -> Element<'a, Message> {
+    Effect {
+        content: content.into(),
+        kind: Kind::Tooltip,
+        tip: Some(Tip {
+            source: TipSource::Static(whole.into()),
+            placement: TipPlacement::Below,
+            explains_disabled: false,
+            only_where_short: true,
+            spoken: Some(Cow::Borrowed("")),
+            content: None,
+        }),
+        on_focused_key: None,
+    }
+    .into()
+}
+
 /// Like [`tooltip_above`], but builds its body on demand while open and
 /// refreshes it only when `generation` advances. Used by live status
 /// indicators that redraw without rebuilding the window's view.
@@ -1231,6 +1256,7 @@ pub fn tooltip_above_live<'a, Message: 'a>(
             },
             placement: TipPlacement::Above,
             explains_disabled: false,
+            only_where_short: false,
             spoken: None,
             content: None,
         }),
@@ -1268,6 +1294,7 @@ pub fn disabled_tooltip<'a, Message: 'a>(
             source: TipSource::Static(reason.into()),
             placement: TipPlacement::Below,
             explains_disabled: true,
+            only_where_short: false,
             spoken: None,
             content: None,
         }),
@@ -1356,6 +1383,7 @@ fn tooltip_with<'a, Message: 'a>(
             source: TipSource::Static(label.into()),
             placement,
             explains_disabled: false,
+            only_where_short: false,
             spoken,
             content: None,
         }),
@@ -3835,6 +3863,9 @@ struct Tip<'a, Message> {
     /// Whether the label says why the control is disabled, so it shows while
     /// the control is; see [`disabled_tooltip`].
     explains_disabled: bool,
+    /// Whether it shows only while the control draws some text short; see
+    /// [`tooltip_where_short`].
+    only_where_short: bool,
     /// What a screen reader is told in place of what the tip shows; see
     /// [`tooltip_described`].
     spoken: Option<Cow<'a, str>>,
@@ -5452,7 +5483,12 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         let explains_disabled = self.tip.as_ref().is_some_and(|tip| tip.explains_disabled);
         // A [`tipless_tooltip`] keeps a tooltip's place with nothing to
         // show, so it never opens, to the pointer or to focus.
-        let has_tip = self.tip.is_some();
+        // Neither does one for text drawn short while all of it shows.
+        let has_tip = self.tip.as_ref().is_some_and(|tip| {
+            !tip.only_where_short
+                || ((inside || state.focus.opens_at().is_some())
+                    && crate::ui_controls::draws_text_short(&tree.children[0]))
+        });
         if matches!(self.kind, Kind::Tooltip)
             && has_tip
             && !explains_disabled

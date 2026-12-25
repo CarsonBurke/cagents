@@ -3219,6 +3219,7 @@ fn change_row_view<'a>(
         selected,
         modal_open,
     );
+    let identity = crate::interaction::tooltip_where_short(identity, &*chrome.label);
     let identity = if modal_open {
         identity
     } else {
