@@ -16,7 +16,7 @@ use crate::{
         capabilities::{Capabilities, Hello, read_answer},
         client_session::{
             DeadlineReader, DeadlineWriter, HandshakeError, ReplyError, connect_until,
-            greet_again_in, validate_handshake,
+            Greeting, validate_handshake,
         },
         write_frame,
     },
@@ -415,6 +415,13 @@ struct HandshakeClient {
     policy: HandshakePolicy,
 }
 
+/// A daemon's answer to one greeting.
+enum Answer {
+    Greeted(Greeted),
+    /// It wants to be greeted in this older protocol.
+    Older(u16),
+}
+
 /// What a daemon that took a greeting said about itself.
 struct Greeted {
     protocol: u16,
@@ -424,40 +431,33 @@ struct Greeted {
 }
 
 impl HandshakeClient {
-    /// Greets the daemon in this build's protocol, and once more in the
-    /// daemon's if that is an older one this build still speaks.
+    /// Greets the daemon in the policy's protocol, and once more in the
+    /// daemon's own if that is an older one this build still speaks.
     fn handshake(
         &mut self,
         deadline: Instant,
         write_deadline: Instant,
         mut extend: Option<impl FnOnce() -> Instant>,
     ) -> Result<Greeted, ControlError> {
-        let first = self.policy.protocol();
-        let refused = match self.greet(first, deadline, write_deadline, &mut extend) {
-            Err(ControlError::UnsupportedVersion { actual }) => actual,
-            greeted => return greeted,
-        };
-        let Some(protocol) = greet_again_in(first, refused) else {
-            return Err(ControlError::UnsupportedVersion { actual: refused });
-        };
-        match self.greet(protocol, deadline, write_deadline, &mut extend) {
-            // It takes no second greeting, so its refusal stands.
-            Err(ControlError::ConnectionClosed) => {
-                Err(ControlError::UnsupportedVersion { actual: refused })
+        let request_id = self.next_request_id;
+        self.next_request_id += 1;
+        let mut protocol = self.policy.protocol();
+        loop {
+            match self.greet(protocol, request_id, deadline, write_deadline, &mut extend)? {
+                Answer::Greeted(greeted) => return Ok(greeted),
+                Answer::Older(older) => protocol = older,
             }
-            greeted => greeted,
         }
     }
 
     fn greet(
         &mut self,
         protocol: u16,
+        request_id: u64,
         deadline: Instant,
         write_deadline: Instant,
         extend: &mut Option<impl FnOnce() -> Instant>,
-    ) -> Result<Greeted, ControlError> {
-        let request_id = self.next_request_id;
-        self.next_request_id += 1;
+    ) -> Result<Answer, ControlError> {
         let remote = match self.policy {
             HandshakePolicy::Correlated(_) | HandshakePolicy::ReportCapacity => {
                 crate::device::remote_handshake(&self.stream)
@@ -516,6 +516,10 @@ impl HandshakeClient {
                 )
             })?
             .ok_or(ControlError::ConnectionClosed)?;
+        let protocol = match Greeting::of(&envelope, protocol, request_id) {
+            Greeting::Answered(protocol) => protocol,
+            Greeting::Again(older) => return Ok(Answer::Older(older)),
+        };
         if envelope.version == protocol
             && let ServerMessage::Error(error) = &mut envelope.message
         {
@@ -579,12 +583,12 @@ impl HandshakeClient {
             proof: proof.clone(),
             turn,
         };
-        Ok(Greeted {
+        Ok(Answer::Greeted(Greeted {
             protocol,
             run,
             capabilities,
             device_id,
-        })
+        }))
     }
 }
 

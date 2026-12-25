@@ -3033,11 +3033,15 @@ negotiation. Give an incompatible revision its own name and recording.
 Additive features leave `PROTOCOL_VERSION`, the numeric snapshots,
 `proven_at` and the update-source lists alone.
 
-A daemon serves every client from `OLDEST_PROTOCOL` on in the client's number. A
-client doesn't yet speak an older daemon's, so what connects to one, such as a
-window of a linked computer, still needs its own version there. Between them a
-request, reply or notification is therefore only ever added by name, never as a
-variant of a baseline enum. A field added to a baseline type is left out for an
+Between two releases the newer side speaks the older one's number. A daemon
+serves every client from `OLDEST_PROTOCOL` on in the client's. A daemon that
+refuses a newer greeting says its own number and reads another greeting on the
+same connection, and a client that still speaks that number greets once more in
+it (`Greeting` in `src/terminal/ipc/client_session.rs`) and goes on in it, so
+use the connection's number (`ControlClient::protocol`, `FrameCodec::protocol`)
+rather than `PROTOCOL_VERSION` for whatever is sent on a connection. A request,
+reply or notification is only ever added by name, never as a variant of a
+baseline enum. A field added to a baseline type is left out for an
 older peer and read as absent from one (`OMITTED_FIELDS` and `DECODED_WITHOUT`
 in `src/terminal/ipc/wire_contract.rs`), and a variant added to a nested enum is
 sent to it as one it knows. `every_protocol_in_the_range_is_read_in_both_directions`

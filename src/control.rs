@@ -742,8 +742,9 @@ impl ControlClient {
     }
 
     /// The stream and daemon of a connection that has asked nothing since its
-    /// handshake, for a client that goes on in a protocol of its own, as a
-    /// native chat does, without connecting and handshaking again.
+    /// handshake, for a client that goes on in a way of its own, as a native
+    /// chat does, without connecting and handshaking again. It speaks
+    /// [`Self::protocol`].
     ///
     /// Panics if anything was asked on it: a reply or notification it read
     /// would be lost to the new owner.
@@ -757,12 +758,13 @@ impl ControlClient {
         (stream, DaemonRun { proof, turn })
     }
 
-    /// Hand over a current-protocol connection after ordinary round trips.
-    /// The new owner keeps the request sequence, and must subscribe itself.
+    /// Hand over a connection after ordinary round trips. The new owner keeps
+    /// the request sequence and speaks [`Self::protocol`] on it, and must
+    /// subscribe itself.
     #[doc(hidden)]
     pub fn into_unsubscribed_stream(self) -> (UnixStream, HostSessionProof, u64) {
         assert!(
-            self.protocol == PROTOCOL_VERSION
+            self.protocol >= OLDEST_PROTOCOL
                 && self.observed.is_empty()
                 && self.observed_model.is_empty()
                 && self.observed_notifications.is_empty()
@@ -771,7 +773,7 @@ impl ControlClient {
                 && self.observed_conversation.is_none()
                 && self.attached_chats.is_empty()
                 && self.terminal_streams.is_empty(),
-            "only an unsubscribed current-protocol connection can be handed over"
+            "only an unsubscribed connection to a daemon in this build's range can be handed over"
         );
         (self.stream, self.run.proof, self.next_request_id)
     }

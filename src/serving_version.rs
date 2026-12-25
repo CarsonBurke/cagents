@@ -2,8 +2,8 @@
 //!
 //! An update replaces the service under chats and terminals that go on, and
 //! what they start keeps calling the `cagents` it began with, by its full path
-//! or by the `PATH` it inherited, for as long as it runs. Once the service no
-//! longer reads that version's messages, its commands, hooks and tool servers
+//! or by the `PATH` it inherited, for as long as it runs. Once the service and
+//! that version have no protocol in common, its commands, hooks and tool servers
 //! let the serving version's own `cagents` do their work, rather than fail in
 //! the middle of an agent's turn. The same holds after going back to an older
 //! version, for what the newer one started.
@@ -17,7 +17,7 @@
 use crate::{
     pinned_process::peer_credentials,
     terminal_ipc::{
-        PROTOCOL_VERSION,
+        OLDEST_PROTOCOL, PROTOCOL_VERSION,
         any_version::{Ask, HELLO, Hello, ask_on},
         client_session::connect_until,
         local_daemon_socket_path,
@@ -36,8 +36,8 @@ use std::{
 /// Enough for a service that is busy, and little beside what follows.
 pub const WAIT: Duration = Duration::from_secs(2);
 
-/// The serving version's `cagents`, when the service here doesn't read this
-/// version's messages. `None` as well when there is no other one to run or the
+/// The serving version's `cagents`, when the service here and this version have
+/// no protocol in common. `None` as well when there is no other one to run or the
 /// service doesn't say within `wait`: then this one goes on, and reports what
 /// it meets.
 pub fn cli(wait: Duration) -> Option<PathBuf> {
@@ -61,8 +61,10 @@ pub fn cli(wait: Duration) -> Option<PathBuf> {
 
 fn other_cli(hello: &Hello, own: &Path) -> Option<PathBuf> {
     // A service that doesn't name its number hasn't said that it can't read
-    // this one's.
-    if hello.protocol == 0 || (hello.oldest_protocol..=hello.protocol).contains(&PROTOCOL_VERSION) {
+    // this one's. Of two that share one, the newer side speaks the older's.
+    if hello.protocol == 0
+        || (hello.oldest_protocol <= PROTOCOL_VERSION && OLDEST_PROTOCOL <= hello.protocol)
+    {
         return None;
     }
     let tree = hello.tree.as_deref().filter(|tree| tree.is_absolute())?;

@@ -584,7 +584,7 @@ fn serve_connection_inner<R: Into<Answer>>(
             let error = unsupported(envelope.version, protocol);
             let told = push_error(&delivery, &host, envelope.request_id, error);
             // A newer client that still speaks this protocol greets once more
-            // in it: see `client_session::greet_again_in`.
+            // in it: see `client_session::Greeting`.
             if protocol.is_none() && envelope.version > PROTOCOL_VERSION && told.is_ok() {
                 continue;
             }

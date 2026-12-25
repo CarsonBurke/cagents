@@ -192,14 +192,31 @@ fn remaining(deadline: Instant, message: &'static str) -> io::Result<Duration> {
     Ok(duration)
 }
 
-/// The protocol to greet a service in once more, on the same connection, after
-/// it answered a greeting in `greeted` with a refusal in `actual`, its own. The
-/// newer side speaks the older one's, so there is none if the service is the
-/// newer one, nor if this build no longer speaks what the service does.
-pub fn greet_again_in(greeted: u16, actual: u16) -> Option<u16> {
-    (OLDEST_PROTOCOL..greeted)
-        .contains(&actual)
-        .then_some(actual)
+/// What to do with a service's answer to a greeting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Greeting {
+    /// Take it for an answer in this protocol.
+    Answered(u16),
+    /// The service is an older one that this build still speaks with. Greet it
+    /// once more on the same connection, in its own protocol.
+    Again(u16),
+}
+
+impl Greeting {
+    /// Reads the `answer` to the greeting `request_id` in `greeted`. The newer
+    /// side speaks the older one's protocol, so nothing is left to try with a
+    /// newer service, nor with one from before [`OLDEST_PROTOCOL`].
+    pub fn of(answer: &ServerEnvelope, greeted: u16, request_id: u64) -> Self {
+        if !(OLDEST_PROTOCOL..greeted).contains(&answer.version) {
+            Self::Answered(greeted)
+        } else if answer.request_id == Some(request_id) {
+            Self::Again(answer.version)
+        } else {
+            // It came before the greeting was read, such as from a service
+            // that has as many clients as it can take, and closes.
+            Self::Answered(answer.version)
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]

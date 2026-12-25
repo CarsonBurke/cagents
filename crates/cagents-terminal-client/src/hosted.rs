@@ -21,7 +21,7 @@ use cagents::terminal::{
     HostedTerminalStartError, KeyAction, KeyInput, MouseInput, PasteOrigin, RenderSnapshot,
     TerminalEvent, TerminalSendError, TerminalSize, TerminalWake,
     client_session::{
-        DeadlineReader, DeadlineWriter, HandshakeError, ReplyError, connect_until,
+        DeadlineReader, DeadlineWriter, Greeting, HandshakeError, ReplyError, connect_until,
         validate_handshake,
     },
     ipc::{
@@ -34,7 +34,6 @@ use cagents::terminal::{
         named::{
             AttachCheckedTerminal, AttachCheckedTerminalReply, Frame, NamedEnvelope, Operation,
         },
-        write_frame,
     },
 };
 
@@ -1902,7 +1901,7 @@ struct ConnectionIo {
 }
 
 impl ConnectionIo {
-    fn new(writer: UnixStream, terminal_id: TerminalId) -> io::Result<Self> {
+    fn new(writer: UnixStream, terminal_id: TerminalId, protocol: u16) -> io::Result<Self> {
         writer.set_read_timeout(None)?;
         let mut reader_stream = writer.try_clone()?;
         let (incoming_tx, incoming_rx) = crossbeam_channel::bounded(EVENT_CAPACITY);
@@ -1910,6 +1909,7 @@ impl ConnectionIo {
             .name(format!("hosted-terminal-reader-{terminal_id}"))
             .spawn(move || {
                 let mut codec = FrameCodec::new(MAX_FRAME_BYTES);
+                codec.speak(protocol);
                 loop {
                     let message = match codec.read::<ServerEnvelope>(&mut reader_stream) {
                         Ok(Some(envelope)) => ServerRead::Envelope(Box::new(envelope)),
@@ -1921,9 +1921,11 @@ impl ConnectionIo {
                     }
                 }
             })?;
+        let mut codec = FrameCodec::new(MAX_FRAME_BYTES);
+        codec.speak(protocol);
         Ok(Self {
             writer,
-            codec: FrameCodec::new(MAX_FRAME_BYTES),
+            codec,
             incoming: Some(incoming_rx),
             reader: Some(reader),
         })
@@ -2255,14 +2257,15 @@ fn checked_attachment(
     let terminal_id = request.terminal_id;
     let worker = request.worker;
     let frame = NamedEnvelope::new(
-        PROTOCOL_VERSION,
+        codec.protocol(),
         request_id,
         proof.clone(),
         AttachCheckedTerminal::CAPABILITY,
         request,
     )
     .map_err(|_| ConnectionEnd::Retry)?;
-    write_frame(&mut DeadlineWriter::new(stream, deadline), &frame.wire())
+    codec
+        .write(&mut DeadlineWriter::new(stream, deadline), &frame.wire())
         .map_err(|_| ConnectionEnd::Retry)?;
     let response = loop {
         if stop.is_requested() {
@@ -2285,7 +2288,7 @@ fn checked_attachment(
         Frame::Named(reply) => (reply.version, &reply.proof, Some(reply.request_id)),
         Frame::Baseline(reply) => (reply.version, &reply.proof, reply.request_id),
     };
-    if version != PROTOCOL_VERSION || peer != proof {
+    if version != codec.protocol() || peer != proof {
         return Err(reject_handshake(
             events,
             published,
@@ -2447,25 +2450,17 @@ fn serve_connection(
         None => (None, false),
     };
     let connect_id = 1;
-    let connect = ClientEnvelope {
-        version: PROTOCOL_VERSION,
-        request_id: connect_id,
-        proof: None,
-        request: ClientRequest::Connect {
-            expected_host,
-            // Checked attachments confirm after their source check; initial
-            // attachments on a bound device verify identity first so a
-            // pre-identity daemon cannot prepare a resume before refusal.
-            resume: if intent.requires_checked_attachment() || defer_resume {
-                Vec::new()
-            } else {
-                vec![ResumeCursor {
-                    terminal_id,
-                    generation: published.snapshot_cursor(),
-                    event_sequence: published.event_sequence.load(Ordering::Acquire),
-                }]
-            },
-        },
+    // Checked attachments confirm after their source check; initial
+    // attachments on a bound device verify identity first so a
+    // pre-identity daemon cannot prepare a resume before refusal.
+    let resume = if intent.requires_checked_attachment() || defer_resume {
+        Vec::new()
+    } else {
+        vec![ResumeCursor {
+            terminal_id,
+            generation: published.snapshot_cursor(),
+            event_sequence: published.event_sequence.load(Ordering::Acquire),
+        }]
     };
     let mut offer = Capabilities::default();
     if matches!(intent, ConnectionIntent::AttachRecovered { .. }) {
@@ -2480,18 +2475,28 @@ fn serve_connection(
         device_id: expected_device,
         turn: published.turn(),
     };
-    if write_frame(
-        &mut DeadlineWriter::new(&mut stream, handshake_deadline),
-        &offer.with_frame(connect),
-    )
-    .is_err()
-    {
-        return ConnectionEnd::Retry;
-    }
-
+    let greet = |stream: &mut UnixStream, codec: &mut FrameCodec| {
+        let connect = ClientEnvelope {
+            version: codec.protocol(),
+            request_id: connect_id,
+            proof: None,
+            request: ClientRequest::Connect {
+                expected_host: expected_host.clone(),
+                resume: resume.clone(),
+            },
+        };
+        codec.write(
+            &mut DeadlineWriter::new(stream, handshake_deadline),
+            &offer.with_frame(connect),
+        )
+    };
     // Keep partially received frames across the short polling timeout. A
     // timeout can interrupt either the length prefix or its payload.
     let mut handshake_codec = FrameCodec::new(MAX_FRAME_BYTES);
+    if greet(&mut stream, &mut handshake_codec).is_err() {
+        return ConnectionEnd::Retry;
+    }
+
     let (proof, mut attached, negotiated) = loop {
         published.expire_retained(Instant::now());
         if stop.is_requested() {
@@ -2508,7 +2513,7 @@ fn serve_connection(
         } = match handshake_codec.read_decoding(
             &mut DeadlineReader::new(&mut stream, handshake_deadline)
                 .with_poll_interval(HANDSHAKE_POLL_INTERVAL),
-            Hello::<ServerEnvelope>::decode,
+            Hello::decode_answer,
         ) {
             Ok(Some(envelope)) => envelope,
             Ok(None) => return ConnectionEnd::Retry,
@@ -2538,14 +2543,24 @@ fn serve_connection(
                 return ConnectionEnd::Retry;
             }
         };
+        match Greeting::of(&envelope, handshake_codec.protocol(), connect_id) {
+            Greeting::Answered(protocol) => handshake_codec.speak(protocol),
+            Greeting::Again(protocol) => {
+                handshake_codec.speak(protocol);
+                if greet(&mut stream, &mut handshake_codec).is_err() {
+                    return ConnectionEnd::Retry;
+                }
+                continue;
+            }
+        }
         // A capacity refusal can arrive before the daemon reads Connect.
-        if envelope.version == PROTOCOL_VERSION
+        if envelope.version == handshake_codec.protocol()
             && envelope.request_id.is_none()
             && let ServerMessage::Error(error) = envelope.message
         {
             return reject_handshake(events, published, stop, error);
         }
-        let error = match validate_handshake(&envelope, PROTOCOL_VERSION, connect_id) {
+        let error = match validate_handshake(&envelope, handshake_codec.protocol(), connect_id) {
             Ok(proof) => {
                 let identity = remote.as_ref().map_or(Ok(()), |remote| {
                     capabilities.as_ref().map_err(ToString::to_string)?;
@@ -2706,17 +2721,16 @@ fn serve_connection(
         let mut exchange = |request| -> Result<ServerResponse, ConnectionEnd> {
             let request_id = next_request_id;
             next_request_id += 1;
-            if write_frame(
+            let sent = handshake_codec.write(
                 &mut DeadlineWriter::new(&mut stream, handshake_deadline),
                 &ClientEnvelope {
-                    version: PROTOCOL_VERSION,
+                    version: handshake_codec.protocol(),
                     request_id,
                     proof: Some(proof.clone()),
                     request,
                 },
-            )
-            .is_err()
-            {
+            );
+            if sent.is_err() {
                 return Err(ConnectionEnd::Retry);
             }
             loop {
@@ -2735,7 +2749,7 @@ fn serve_connection(
                     Err(FrameError::Io(error)) if is_timeout(&error) => continue,
                     Err(_) => return Err(ConnectionEnd::Retry),
                 };
-                if envelope.version != PROTOCOL_VERSION || envelope.proof != proof {
+                if envelope.version != handshake_codec.protocol() || envelope.proof != proof {
                     return Err(reject_handshake(
                         events,
                         published,
@@ -2855,7 +2869,7 @@ fn serve_connection(
     {
         return ConnectionEnd::Retry;
     }
-    let mut connection = match ConnectionIo::new(stream, terminal_id) {
+    let mut connection = match ConnectionIo::new(stream, terminal_id, handshake_codec.protocol()) {
         Ok(connection) => connection,
         Err(_) => return ConnectionEnd::Retry,
     };
@@ -3149,7 +3163,7 @@ fn serve_connection(
             }
             ClientWork::ServerClosed => return ConnectionEnd::Retry,
         };
-        if envelope.version != PROTOCOL_VERSION {
+        if envelope.version != connection.codec.protocol() {
             #[cfg(feature = "ui")]
             cagents::daemon_health::incompatible(
                 socket,
@@ -3674,7 +3688,7 @@ fn send_request(
     let result = codec.write(
         stream,
         &ClientEnvelope {
-            version: PROTOCOL_VERSION,
+            version: codec.protocol(),
             request_id,
             proof: Some(proof.clone()),
             request,
