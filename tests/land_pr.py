@@ -1173,6 +1173,26 @@ unittest.main()
         self.assertEqual(self.merged()["sha"], head)
         self.assertEqual(self.sleeps, [land.MINIMUM_WAIT])
 
+    def test_a_hold_that_begins_as_main_moves_stops_the_second_merge(self):
+        head = self.remote_head()
+        (self.root / "merge-errors.json").write_text(json.dumps([{"error": self.BASE_MOVED}]))
+        with patch.object(land, "sleep", lambda _: self.hold("ui-build: only the repair lands")):
+            self.assertEqual(self.run_land(), land.REFUSED, self.output)
+        self.assertEqual(self.merge_attempts(), [head])
+
+    def test_a_hold_stops_an_update_before_it_is_pushed(self):
+        head = self.remote_head()
+        self.advance_main("unrelated.txt", "x\n")
+        closing = land.closing_issues
+
+        def held_meanwhile(*args):
+            self.hold("ui-build: only the repair lands")
+            return closing(*args)
+
+        with patch.object(land, "closing_issues", held_meanwhile):
+            self.assertEqual(self.run_land("--update"), land.REFUSED, self.output)
+        self.assertEqual(self.remote_head(), head)
+
     def test_main_moving_into_a_conflict_during_the_merge_takes_the_conflict_path(self):
         old = self.remote_head()
         self.advance_main("unrelated.txt", "x\n")

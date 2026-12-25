@@ -11,7 +11,7 @@ repository, which all its worktrees share:
   git config --local --unset-all cagents.landingHold
 
 Its name is what stands before the first colon. --during-hold ui-build lands a
-PR the reason lets through; the name of an earlier hold lands nothing.
+PR the reason lets through; a later hold needs its own name.
 
 No CI runs on pull requests, and nothing here waits for any: main is what CI
 builds and tests, several landings at once when they come quickly. What this
@@ -1494,6 +1494,7 @@ def land(root, repository, number, update=False, dry_run=False, allow_restore=Fa
                 check_accounts(number, pr.get("body") or "", {
                     issue: read for issue, read in closing.items() if issue not in kept})
             dirty = pr.get("mergeable_state") == "dirty"
+            check_hold(root, during_hold)  # Before anything is pushed.
             target = sync(root, branch, head, expect_head is None and (update or dirty), dry_run)
             if dirty and expect_head is not None:
                 raise Stop(CONFLICT, f"GitHub reports #{number} at {head[:12]} conflicting with {BASE}, though Git "
@@ -1512,7 +1513,7 @@ def land(root, repository, number, update=False, dry_run=False, allow_restore=Fa
                 say(f"dry run: would merge {target[:12]} as:")
                 print(f"\n{title}\n\n{body}\n", flush=True)
                 return 0
-            check_hold(root, during_hold)  # The checks take a while; one may have begun.
+            check_hold(root, during_hold)  # The checks take a while.
             reword_description(repository, number, kept)
             try:
                 merged = merge(repository, number, target, title, body)

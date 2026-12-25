@@ -3428,11 +3428,11 @@ git config --local --unset-all cagents.landingHold   # let landings go on
 ```
 
 Until it is cleared, the helper refuses every PR, in dry runs too, and prints the
-reason. It looks again just before it merges. For a PR the reason lets through,
-pass the hold's name, which is what stands before the first colon:
-`--during-hold ui-build`. A name left over from an earlier hold lands nothing.
-A copy of the helper from before this setting doesn't know it, so land from a
-worktree that is up to date with `origin/main`.
+reason. It looks again before it updates the branch and before it merges. For a
+PR the reason lets through, pass the hold's name, which is what stands before the
+first colon: `--during-hold ui-build`. A later hold needs its own name. A copy of
+the helper from before this setting doesn't know it, so land from a worktree that
+is up to date with `origin/main`.
 
 It squash-merges the PR pinned to the head it checked (a REST merge with
 `sha=`), so a push made meanwhile can't land unseen. The squash message is the PR
