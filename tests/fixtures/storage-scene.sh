@@ -45,43 +45,8 @@ look() { printf -- '-- window: %s\n' "$1" >>"$said"; evidence drive --observer a
 
 # The session's daemon again, with the disk between it and the fixture.
 cc -shared -fPIC -O1 -o "$CAGENTS_EVIDENCE_TASK/storage-fault.so" "$here/storage-fault.c"
-python3 -I - "$runtime" "$CAGENTS_EVIDENCE_TASK/storage-fault.so" "$CAGENTS_EVIDENCE_TASK/logs/storage-daemon.log" <<'PY'
-import os, signal, subprocess, sys, time
-runtime, library, log = sys.argv[1:]
-wanted = f"XDG_RUNTIME_DIR={runtime}".encode()
-
-def daemon():
-    for pid in filter(str.isdigit, os.listdir("/proc")):
-        try:
-            environ = open(f"/proc/{pid}/environ", "rb").read().split(b"\0")
-            exe = os.readlink(f"/proc/{pid}/exe")
-            if os.path.basename(exe) == "cagentsd" and wanted in environ:
-                return int(pid), environ, exe, os.readlink(f"/proc/{pid}/cwd")
-        except OSError:
-            continue
-
-pid, environ, exe, cwd = daemon() or sys.exit("no daemon runs in this session")
-env = dict(e.split(b"=", 1) for e in environ if b"=" in e)
-env[b"LD_PRELOAD"] = library.encode()
-# The app starts a daemon of its own as soon as it misses this one.
-for attempt in range(8):
-    if found := daemon():
-        os.kill(found[0], signal.SIGKILL if attempt else signal.SIGTERM)
-        for _ in range(6000):
-            if not os.path.exists(f"/proc/{found[0]}"):
-                break
-            time.sleep(.005)
-        else:
-            sys.exit("the session's daemon didn't stop")
-    ours = subprocess.Popen([exe], env=env, cwd=cwd, start_new_session=True, stdin=subprocess.DEVNULL,
-                            stdout=open(log, "a"), stderr=subprocess.STDOUT)
-    time.sleep(2)
-    if ours.poll() is None:
-        print("daemon", ours.pid, "after", attempt)
-        break
-else:
-    sys.exit("another daemon always came first")
-PY
+python3 -I "$here/lib/replace-daemon.py" "$runtime" "$CAGENTS_EVIDENCE_TASK/storage-fault.so" \
+    "$CAGENTS_EVIDENCE_TASK/logs/storage-daemon.log"
 evidence cli project open "$project" >/dev/null
 answer() {
     cat >"$frames" <<'FRAMES'

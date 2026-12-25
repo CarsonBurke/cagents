@@ -105,6 +105,7 @@ SCENES = (
     "account-switch-busy-scene.sh",
     "busy-workspace-scene.sh",
     "storage-scene.sh",
+    "finished-worktrees-scene.sh",
     "artifact-card-scene.sh",
     "chat-loop-scene.sh", "chat-names-scene.sh", "inspector-activity-scene.sh", "inspector-started-scene.sh",
     "automation-account-scene.sh", "automation-channel-scene.sh", "automation-missed-scene.sh",
@@ -141,9 +142,11 @@ NOT_APPLICABLE = {
     "file-drag-source.py": "window that offers the given URIs to a drag; reads and writes no files",
     "neutral-host-name.c": "library that only answers the host name; opens no files",
     "storage-fault.c": "library that only reads its marker below HOME; the scene that preloads it is guarded",
+    "later-clock.c": "library that only moves the wall clock; opens no files",
     "notification-server.py": "notification recorder on the session bus; writes only the record, cursor and shot paths native-evidence gives it",
     "many-subagents-frames.py": "generates a static JSONL asset from an explicit output path",
     "activity-timeline-scene/frames.py": "writes only the frames path the guarded scene gives it",
+    "finished-worktrees-scene/judge.py": "reads the repository; writes only the record the guarded scene names",
     "busy-workspace-scene/summary.py": "read-only log summarizer; no provider or app state",
     "streaming-chats-scene/frames.py": "writes only the frames path the guarded scene gives it",
     "streaming-chats-scene/summary.py": "read-only log summarizer; no provider or app state",
@@ -157,6 +160,7 @@ NOT_APPLICABLE = {
     "lib/fixture-home.js": "shared guard definition for future JavaScript fixtures",
     "lib/fixture-link.py": "relay library loaded by the guarded fixture SSH entry point",
     "lib/palette.sh": "opens the command palette for the guarded scenes; writes nothing",
+    "lib/replace-daemon.py": "restarts a guarded scene's daemon; writes only the log path it is given",
     "lib/scene-agents.sh": "agents the guarded scenes start; writes only the frames and turns paths they checked",
 }
 

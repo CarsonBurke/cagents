@@ -2691,6 +2691,29 @@ with `opening` into the window too:
 write `full` or `stalled` to `$HOME/.cagents-fixture-storage` to change it while
 the session runs, and remove the file to give it back.
 
+## Deleting finished worktrees
+
+`tests/fixtures/finished-worktrees-scene.sh` checks that "Delete finished
+worktrees" deletes what it should and nothing else. It makes a repository with
+one worktree for each reason to keep one (unsaved, ignored or stashed changes,
+pinned, locked, in use, changed today and so on) and two that must go, turns
+the setting on in the window and waits for the daemon to look. Every branch is
+merged, and the offline GitHub reports its pull request as merged.
+
+It needs a session started afresh with `--limit 1800` and takes up to 28
+minutes, as the daemon first looks ten minutes after it starts. The task's
+`logs/finished-worktrees/report.txt` has a line for each worktree: what was
+expected, what happened, and the daemon's reason, or "not considered" and why
+the Work board ruled it out. The scene fails if any differs, or if a file, a
+branch or a stash of what stays has changed. If there is time, it then turns
+the setting off and checks that one more finished worktree stays.
+
+Only worktrees nobody touched for a day are deleted, and a folder's creation
+time can't be set back. So the daemon runs with
+`tests/fixtures/later-clock.c` preloaded, which moves its wall clock ahead by
+`FIXTURE_LATER_SECONDS`. The monotonic clocks, the times of files, and the
+programs the daemon starts stay in the present.
+
 ## A refused shared-view seed
 
 [`seed-refusal-scene.sh`](../tests/fixtures/seed-refusal-scene.sh) creates an
