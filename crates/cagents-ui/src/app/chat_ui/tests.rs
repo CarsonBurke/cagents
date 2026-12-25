@@ -22639,6 +22639,18 @@ fn finish_parked_resume(app: &mut Cagents, card: CardId, ready: bool) -> Arc<Cli
     handle
 }
 
+/// [`finish_parked_resume`] for a chat in sight: one out of sight keeps none
+/// of its messages.
+fn wake_in_sight(app: &mut Cagents, card: CardId, ready: bool) -> Arc<ClientHandle> {
+    let items = chat_runtime(app, card).snapshot.items.clone();
+    let handle = finish_parked_resume(app, card, ready);
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.items = items;
+    show_chat_snapshot_for_test(app, card, snapshot);
+    handle
+}
+
 /// The start that wakes a parked chat, and the connection that answers it.
 fn parked_resume(app: &Cagents, card: CardId, ready: bool) -> (Target, Arc<ClientHandle>) {
     let attempt = app.chat_ui.attempt(card).expect("parked chat wakes");
@@ -22692,7 +22704,7 @@ fn editable_claude_chat() -> (Cagents, CardId, Target) {
 fn an_earlier_message_is_edited_in_a_chat_from_before_it() {
     let (mut app, card, target) = editable_claude_chat();
     drop(app.handle_chat_ui(Action::EditInNewChat(target, EDITED_MESSAGE.into())));
-    let _live = finish_parked_resume(&mut app, card, true);
+    let _live = wake_in_sight(&mut app, card, true);
     let runtime = chat_runtime(&app, card);
     assert!(runtime.fork_requested, "the woken chat asks for the copy");
     assert_eq!(
@@ -22839,7 +22851,7 @@ fn a_chat_cleared_while_a_second_copy_is_made_still_opens_it() {
 fn a_copy_that_fails_again_for_the_same_reason_says_so_again() {
     let (mut app, card, target) = editable_claude_chat();
     drop(app.handle_chat_ui(Action::EditInNewChat(target, EDITED_MESSAGE.into())));
-    let live = finish_parked_resume(&mut app, card, true);
+    let live = wake_in_sight(&mut app, card, true);
     for attempt in 1..=2 {
         let target = acknowledge_edited_copy(&mut app, card);
         let mut snapshot = (*live.snapshot()).clone();
@@ -22907,7 +22919,7 @@ fn the_first_message_is_edited_with_a_mode_the_chat_still_wakes_to_take() {
     assert!(runtime.idle_resume.is_some());
     assert_ne!(runtime.snapshot.permission_mode.as_deref(), Some("plan"));
     // It has started, but Claude is not ready to take the mode.
-    let _live = finish_parked_resume(&mut app, card, false);
+    let _live = wake_in_sight(&mut app, card, false);
     let runtime = chat_runtime(&app, card);
     assert!(runtime.idle_resume.is_some());
     let target = runtime.target;
@@ -22932,7 +22944,7 @@ fn the_first_message_is_edited_with_a_mode_the_chat_still_wakes_to_take() {
 fn a_second_press_while_the_chat_wakes_keeps_the_edited_message() {
     let (mut app, card, target) = editable_claude_chat();
     drop(app.handle_chat_ui(Action::EditInNewChat(target, EDITED_MESSAGE.into())));
-    let _live = finish_parked_resume(&mut app, card, false);
+    let _live = wake_in_sight(&mut app, card, false);
     assert!(!app.chat_start_pending(card));
     let runtime = chat_runtime(&app, card);
     assert!(runtime.wakes_to_edit());
@@ -22960,7 +22972,7 @@ fn a_chat_that_wakes_to_work_says_what_the_edit_waits_for() {
     assert!(
         runtime
             .composer_note()
-            .is_some_and(|note| note.contains("Wait for Claude to finish"))
+            .is_some_and(|note| note.contains("Wait for Claude Code to finish"))
     );
     assert!(!app.chat_ui.editing.contains_key(&card));
 }
@@ -23007,7 +23019,7 @@ fn a_message_is_not_edited_while_the_chat_works_or_without_all_of_it() {
     assert!(
         runtime
             .composer_note()
-            .is_some_and(|note| note.contains("Wait for Claude to finish"))
+            .is_some_and(|note| note.contains("Wait for Claude Code to finish"))
     );
     assert!(runtime.commands.is_idle());
     assert!(!app.chat_ui.editing.contains_key(&card));
