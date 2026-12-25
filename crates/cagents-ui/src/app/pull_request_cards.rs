@@ -380,6 +380,23 @@ impl Cagents {
             pane.read = None;
         }
         let attends = attends(&action);
+        let (returns, empties) = match &action {
+            pull_request_review::Action::Discussion(action) => {
+                use pull_request_review::discussion_ui::Action as Discussion;
+                (
+                    matches!(action, Discussion::ToggleSteward),
+                    matches!(
+                        action,
+                        Discussion::CommentBox(_)
+                            | Discussion::Send
+                            | Discussion::HandedOver(_)
+                            | Discussion::Finished { .. }
+                            | Discussion::Settle { .. }
+                    ),
+                )
+            }
+            _ => (asked, false),
+        };
         let wanted = match &action {
             pull_request_review::Action::Open(target) => Some(target.pull_request.number),
             pull_request_review::Action::OpenNumber(number)
@@ -389,6 +406,9 @@ impl Cagents {
         };
         let (review_task, applied) = pane.review.apply_action(card, action, &mut pane.runtime);
         pane.keep_origin();
+        // The keyboard comes back to the box from a file, and from a button
+        // that marked the pull request.
+        pane.focus_answer |= pane.from_candidates.is_some() && returns;
         // A draft can keep the pane from opening another. The person asked
         // for that one, not for what is new in this.
         let refused = wanted.is_some_and(|wanted| {
@@ -486,7 +506,7 @@ impl Cagents {
         self.cancel_stale_pr_creations();
         tasks.push(self.complete_closed_projects());
         tasks.push(self.pull_request_read(card));
-        tasks.push(self.settle_candidate(card));
+        tasks.push(self.settle_candidate(card, empties));
         Task::batch(tasks)
     }
 
@@ -1163,6 +1183,9 @@ mod tests {
             review::finish_load(&mut open.review, loaded);
         };
         assert_eq!(step(&mut app, false), (Some(5), None));
+        // The box has the keyboard while the pull request loads.
+        let boxed = pane(&app, card).review.triage_id().cloned();
+        assert_eq!(boxed, Some(app.card_keyboard_focus(card)));
         load(&mut app, 5);
         answer(&mut app, Discussion::Send);
         assert_eq!(shown(&app), Some(9));
@@ -1189,6 +1212,12 @@ mod tests {
         assert_eq!(pane(&app, card).review.answer_text(), "Split this");
         assert_eq!(app.candidates_ui.unsent_comments().len(), 1);
         assert_eq!(step(&mut app, true), (Some(9), None));
+
+        // One opened from anywhere else is no longer one of the candidates.
+        let project = app.sidebar_model.projects[0].id;
+        drop(app.review_pull_request(project, 9, false));
+        assert_eq!(shown(&app), Some(9));
+        assert_eq!(pane(&app, card).from_candidates, None);
 
         // Back in the pane's own list, the next is that list's.
         let mut send = |action| drop(app.update(Message::PullRequestReview { card, action }));

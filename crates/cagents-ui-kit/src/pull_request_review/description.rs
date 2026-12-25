@@ -76,12 +76,22 @@ impl State {
     /// The comment box, while it is on the page, takes text and has nothing
     /// open over it.
     pub fn answer_id(&self) -> Option<&widget::Id> {
+        self.triage_id().filter(|_| self.can_write_comment())
+    }
+
+    /// The comment box, while it is on the page and has nothing open over it.
+    /// Where a list is gone through it has the keyboard before it takes text.
+    pub fn triage_id(&self) -> Option<&widget::Id> {
         let description = self.description.as_ref()?;
-        let covered = self.is_submitting_review()
-            || (self.steward_menu == Some(self.generation) && self.offers_stewarding())
-            || self.existing_checkout_question().is_some();
-        (self.shows_description() && self.can_write_comment() && !covered)
+        (self.target.is_some() && self.shows_description() && !self.is_covered())
             .then_some(&description.answer)
+    }
+
+    /// Whether a popover or a question over the page has the keyboard.
+    pub(super) fn is_covered(&self) -> bool {
+        self.is_submitting_review()
+            || (self.steward_menu == Some(self.generation) && self.offers_stewarding())
+            || self.existing_checkout_question().is_some()
     }
 
     /// Reads the open pull request's description, unless it already has.

@@ -69,6 +69,8 @@ pub enum Action {
     TurnPage {
         forward: bool,
     },
+    /// A key that goes on through the list, still held down.
+    HeldKey,
     /// Gives the keyboard back to that list.
     BackToList,
     /// Marks the pull request for stewarding, or takes it off the queue.
@@ -1518,6 +1520,7 @@ impl State {
             | Action::Preview
             | Action::Summary(_)
             | Action::CommentBox(_)
+            | Action::HeldKey
             | Action::Cancel => {}
             Action::PostComment => {
                 let body = self.discussion.comment.text();
@@ -1846,19 +1849,27 @@ impl State {
             .then_some(Action::AskAgent);
         let editor = crate::ui_controls::field::editor("Comment", &self.discussion.comment)
             .id(id)
-            .placeholder(if answering.list.is_some() {
-                "Say what its agent should change, or press Enter to go on"
-            } else {
-                "Write a comment, or what an agent should do"
+            .placeholder(match answering.list {
+                Some(_) if self.load == LoadState::Loading => "Loading…",
+                Some(_) => "Say what its agent should change, or press Enter to go on",
+                None => "Write a comment, or what an agent should do",
             })
             .height(COMMENT_BOX_HEIGHT);
-        let mut editor = match answering.list {
-            Some(enter_sends) => self.triage_keys(editor, enter_sends),
-            None => sends(editor, ask.clone()),
+        let editor: Element<'_, Action> = match answering.list {
+            // The keys that go on through a list don't wait for the pull
+            // request to load, and a box with no action can't have the
+            // keyboard. It takes text only once it can keep it.
+            Some(enter_sends) => {
+                self.triage_keys(editor.on_action(Action::CommentBox), enter_sends)
+            }
+            None => {
+                let mut editor = sends(editor, ask.clone());
+                if self.can_write_comment() {
+                    editor = editor.on_action(Action::CommentBox);
+                }
+                editor.into()
+            }
         };
-        if self.can_write_comment() {
-            editor = editor.on_action(Action::CommentBox);
-        }
         let written = !self.discussion.comment.text().trim().is_empty();
         let post = crate::ui_controls::button::secondary("Comment on GitHub")
             .instead(

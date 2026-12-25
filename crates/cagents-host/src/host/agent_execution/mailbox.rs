@@ -1183,7 +1183,12 @@ fn leave_as(
             registry.post_message(&message)?;
         }
         let wrote = match to {
-            Some(to) => writes(&registry, &origin, &message.from, to)?,
+            // The message is kept by now: an error here would have its
+            // sender send it again.
+            Some(to) => writes(&registry, &origin, &message.from, to).unwrap_or_else(|error| {
+                tracing::warn!(%error, "could not lift the stop of a session sent a message");
+                None
+            }),
             None => None,
         };
         (message, reach, recipient, wrote)

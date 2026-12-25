@@ -7,12 +7,12 @@ use super::{
 };
 use crate::{
     candidates::{CommentOutcome, SentComment},
-    interaction::{RichTip, latin_key, tooltip},
+    interaction::{RichTip, focused_key, latin_key, tooltip},
     steward_ui,
 };
-use cosmic::iced::{
-    keyboard::{Key, Modifiers, key::Named},
-    widget::text_editor::{Binding, KeyPress, Status},
+use cosmic::iced::keyboard::{
+    self, Key, Modifiers,
+    key::{Named, Physical},
 };
 use uuid::Uuid;
 
@@ -54,6 +54,28 @@ impl State {
         let url = &self.target.as_ref()?.pull_request.url;
         self.can_write_comment()
             .then(|| (url, self.written_comment()))
+    }
+
+    /// What a key that no control took does while a list is gone through:
+    /// the same as in the box, and on a file's changes, Escape goes back to
+    /// the description.
+    pub fn triage_key(&self, event: &keyboard::Event, enter_sends: bool) -> Option<Action> {
+        if self.is_covered() {
+            return None;
+        }
+        if self.selected.is_some() {
+            let number = self.target.as_ref()?.pull_request.number;
+            return matches!(
+                event,
+                keyboard::Event::KeyPressed {
+                    key: Key::Named(Named::Escape),
+                    modifiers,
+                    ..
+                } if modifiers.is_empty()
+            )
+            .then_some(Action::ShowDescription(number));
+        }
+        key_action(event, enter_sends, self.answer_is_empty()).map(Action::Discussion)
     }
 
     /// What the steward key does with the pull request now, if anything.
@@ -107,18 +129,15 @@ impl State {
         self.effects.push(Effect::Triage(effect));
     }
 
-    /// The keys of the box while a list is gone through. Up and Down move the
-    /// caret once something is written.
+    /// `editor`, the box, with its keys while a list is gone through. Up and
+    /// Down move the caret once something is written.
     pub(super) fn triage_keys<'a>(
         &self,
-        editor: crate::ui_controls::field::TextEditor<'a, Discussion>,
+        editor: impl Into<Element<'a, Discussion>>,
         enter_sends: bool,
-    ) -> crate::ui_controls::field::TextEditor<'a, Discussion> {
+    ) -> Element<'a, Discussion> {
         let blank = self.answer_is_empty();
-        editor.key_binding(move |press| match pressed(&press, enter_sends, blank) {
-            Some(action) => Some(Binding::Custom(action)),
-            None => Binding::from_key_press(press),
-        })
+        focused_key(editor, move |event| key_action(event, enter_sends, blank))
     }
 
     /// The controls beneath the box while a list is gone through. `post` puts
@@ -181,7 +200,7 @@ impl State {
                     .push(
                         widget::row::with_capacity(3)
                             .push(said(format!("This may not have arrived: {why}")))
-                            .push(button("Put it back").on_press_maybe(
+                            .push(button("Put back in the box").on_press_maybe(
                                 self.can_write_comment().then(|| Discussion::PutBack {
                                     comment: Some(kept.id),
                                     text: kept.text.clone(),
@@ -206,14 +225,38 @@ impl State {
     }
 }
 
-/// What a key in the box does other than write.
-fn pressed(press: &KeyPress, enter_sends: bool, blank: bool) -> Option<Discussion> {
-    if !matches!(press.status, Status::Focused { .. }) {
+/// What a key does as a list is gone through, other than write in the box.
+fn key_action(event: &keyboard::Event, enter_sends: bool, blank: bool) -> Option<Discussion> {
+    let keyboard::Event::KeyPressed {
+        key,
+        physical_key,
+        modifiers,
+        repeat,
+        ..
+    } = event
+    else {
         return None;
-    }
-    let modifiers = press.modifiers;
+    };
+    let action = pressed(key, *physical_key, *modifiers, enter_sends, blank)?;
+    // A key held down goes on reading, but not past what nobody has read.
+    Some(
+        if *repeat && !matches!(action, Discussion::TurnPage { .. }) {
+            Discussion::HeldKey
+        } else {
+            action
+        },
+    )
+}
+
+fn pressed(
+    key: &Key,
+    physical_key: Physical,
+    modifiers: Modifiers,
+    enter_sends: bool,
+    blank: bool,
+) -> Option<Discussion> {
     let plain = modifiers.is_empty();
-    match press.key.as_ref() {
+    match key.as_ref() {
         Key::Named(Named::Enter)
             if (enter_sends && plain)
                 || (modifiers.command() && !modifiers.shift() && !modifiers.alt()) =>
@@ -228,9 +271,7 @@ fn pressed(press: &KeyPress, enter_sends: bool, blank: bool) -> Option<Discussio
         Key::Named(Named::PageDown) if plain => Some(Discussion::TurnPage { forward: true }),
         Key::Named(Named::PageUp) if plain => Some(Discussion::TurnPage { forward: false }),
         Key::Named(Named::Escape) if plain => Some(Discussion::BackToList),
-        _ if modifiers == Modifiers::ALT
-            && latin_key(&press.key, press.physical_key) == Some('s') =>
-        {
+        _ if modifiers == Modifiers::ALT && latin_key(key, physical_key) == Some('s') => {
             Some(Discussion::ToggleSteward)
         }
         _ => None,
@@ -241,7 +282,7 @@ fn pressed(press: &KeyPress, enter_sends: bool, blank: bool) -> Option<Discussio
 mod tests {
     use super::{super::test_support, *};
     use crate::candidates::steward::Request;
-    use cosmic::iced::{keyboard::key, widget::text_editor};
+    use cosmic::iced::{keyboard::key::NativeCode, widget::text_editor};
 
     fn open() -> State {
         let mut state = test_support::state().0.with_descriptions(true);
@@ -309,38 +350,70 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn keys_go_on_only_from_an_empty_box_that_has_the_keyboard() {
-        let key = |key: Named, modifiers, is_focused: bool| KeyPress {
+    fn key(key: Named, modifiers: Modifiers, repeat: bool) -> keyboard::Event {
+        keyboard::Event::KeyPressed {
             key: Key::Named(key),
             modified_key: Key::Named(key),
-            physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+            physical_key: Physical::Unidentified(NativeCode::Unidentified),
+            location: keyboard::Location::Standard,
             modifiers,
             text: None,
-            status: if is_focused {
-                Status::Focused { is_hovered: false }
-            } else {
-                Status::Active
-            },
-        };
+            repeat,
+        }
+    }
+
+    #[test]
+    fn keys_go_on_only_from_an_empty_box() {
         let none = Modifiers::empty();
-        let down = key(Named::ArrowDown, none, true);
+        let down = key(Named::ArrowDown, none, false);
         assert!(matches!(
-            pressed(&down, true, true),
+            key_action(&down, true, true),
             Some(Discussion::GoOn { forward: true })
         ));
-        assert!(pressed(&down, true, false).is_none());
-        assert!(pressed(&key(Named::ArrowDown, none, false), true, true).is_none());
+        assert!(key_action(&down, true, false).is_none());
+        let held = key(Named::PageDown, none, true);
         assert!(matches!(
-            pressed(&key(Named::PageDown, none, true), true, false),
+            key_action(&held, true, false),
             Some(Discussion::TurnPage { forward: true })
         ));
-        let enter = key(Named::Enter, none, true);
+        let enter = key(Named::Enter, none, false);
         assert!(matches!(
-            pressed(&enter, true, false),
+            key_action(&enter, true, false),
             Some(Discussion::Send)
         ));
-        assert!(pressed(&enter, false, false).is_none());
-        assert!(pressed(&key(Named::Enter, Modifiers::SHIFT, true), true, false).is_none());
+        assert!(key_action(&enter, false, false).is_none());
+        assert!(key_action(&key(Named::Enter, Modifiers::SHIFT, false), true, false).is_none());
+        assert!(matches!(
+            key_action(&key(Named::Enter, none, true), true, true),
+            Some(Discussion::HeldKey)
+        ));
+    }
+
+    #[test]
+    fn the_keys_work_before_the_pull_request_has_loaded_and_from_a_file() {
+        let mut state = test_support::state().0.with_descriptions(true);
+        drop(state.update(Action::Open(test_support::target(1))));
+        assert!(state.answer_id().is_none());
+        assert!(state.triage_id().is_some());
+        let none = Modifiers::empty();
+        assert!(matches!(
+            state.triage_key(&key(Named::Enter, none, false), true),
+            Some(Action::Discussion(Discussion::Send))
+        ));
+        assert_eq!(
+            send(&mut state, Discussion::Send),
+            [Effect::Triage(Triage::GoOn { forward: true })]
+        );
+
+        state.selected = Some(RepoPath::parse("a.rs").unwrap());
+        assert!(
+            state
+                .triage_key(&key(Named::Enter, none, false), true)
+                .is_none()
+        );
+        assert!(matches!(
+            state.triage_key(&key(Named::Escape, none, false), true),
+            Some(Action::ShowDescription(1))
+        ));
     }
 }

@@ -6,7 +6,7 @@ use crate::candidates::{CommentOutcome, SentComment};
 use uuid::Uuid;
 
 /// The outcome of a comment whose answer a closed window never saw.
-const CLOSED: &str = "cagents closed before it was known";
+const CLOSED: &str = "cagents closed before the answer came.";
 
 #[derive(Debug, Default)]
 pub(super) struct Outbox {
@@ -128,7 +128,9 @@ impl State {
         let comment = &mut self.outbox.comments[place];
         let (said, why) = match &outcome {
             CommentOutcome::Sending => return None,
-            CommentOutcome::NotSent(why) => ("wasn’t sent. Open it to try again.", why),
+            CommentOutcome::NotSent(why) => {
+                ("wasn’t sent. Its text is on the pull request’s page.", why)
+            }
             CommentOutcome::Unsure(why) => (
                 "may not have arrived. Ask its agent before you send it again.",
                 why,
@@ -162,17 +164,29 @@ impl State {
 
     /// The text of comments on `pull_request` that surely didn't arrive and
     /// aren't in its comment box again, which now holds `written`: it is to go
-    /// back there. Those that were in it are forgotten once it is empty.
-    pub fn text_to_put_back(&mut self, pull_request: &str, written: &str) -> Option<String> {
+    /// back there. Those that were in it are forgotten once the person
+    /// `emptied` it; one that came back without its text gets them again.
+    pub fn text_to_put_back(
+        &mut self,
+        pull_request: &str,
+        written: &str,
+        emptied: bool,
+    ) -> Option<String> {
         let Outbox {
             comments, put_back, ..
         } = &mut self.outbox;
-        if written.trim().is_empty() {
+        let blank = written.trim().is_empty();
+        if blank && emptied {
             comments.retain(|comment| {
                 comment.pull_request != pull_request || !put_back.contains(&comment.id)
             });
         }
-        put_back.retain(|id| comments.iter().any(|comment| comment.id == *id));
+        put_back.retain(|id| {
+            (comments.iter()).any(|comment| {
+                comment.id == *id && !(blank && comment.pull_request == pull_request)
+            })
+        });
+        let written = format!("\n\n{}\n\n", written.trim());
         let mut texts = Vec::new();
         for comment in comments.iter() {
             if comment.pull_request == pull_request
@@ -181,7 +195,7 @@ impl State {
             {
                 put_back.push(comment.id);
                 // A window that closed since has it among its drafts.
-                if !written.contains(comment.text.trim()) {
+                if !written.contains(&format!("\n\n{}\n\n", comment.text.trim())) {
                     texts.push(comment.text.as_str());
                 }
             }
@@ -287,12 +301,14 @@ mod tests {
         assert!(state.unsent_blocker().is_some());
 
         // Its row says so until the box it went back to is sent or emptied.
-        let put_back = state.text_to_put_back(TWO, "");
+        let put_back = state.text_to_put_back(TWO, "Rename items", false);
         assert_eq!(put_back.as_deref(), Some("Rename it"));
-        assert_eq!(state.text_to_put_back(TWO, "Rename it"), None);
-        assert_eq!(state.text_to_put_back(ONE, ""), None);
+        let lost = state.text_to_put_back(TWO, "", false);
+        assert_eq!(lost.as_deref(), Some("Rename it"));
+        assert_eq!(state.text_to_put_back(TWO, "Rename it", false), None);
+        assert_eq!(state.text_to_put_back(ONE, "", true), None);
         assert!(state.comment_to_return(TWO).is_some());
-        assert_eq!(state.text_to_put_back(TWO, ""), None);
+        assert_eq!(state.text_to_put_back(TWO, "", true), None);
         assert_eq!(state.outbox.standing(TWO), None);
         assert!(state.unsent_blocker().is_none());
     }

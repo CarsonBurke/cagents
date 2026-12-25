@@ -2414,7 +2414,7 @@ fn press_in_box(state: &State, name: &str) -> Option<Action> {
     let pressed = crate::pull_request_review::tests::press_named(
         || {
             state
-                .comment_box(widget::Id::unique())
+                .comment_box(widget::Id::unique(), Answering::default())
                 .expect("a pull request is open")
         },
         name,
@@ -2485,7 +2485,12 @@ fn sent_from<'a>(
 fn ctrl_enter_in_the_comment_box_asks_an_agent() {
     let (state, _) = commented("Rename this");
     let id = widget::Id::unique();
-    let asked = sent_from(state.comment_box(id.clone()).expect("it is open"), &id);
+    let asked = sent_from(
+        state
+            .comment_box(id.clone(), Answering::default())
+            .expect("it is open"),
+        &id,
+    );
     assert!(
         matches!(
             asked.as_slice(),
@@ -2590,7 +2595,9 @@ fn a_comment_that_was_not_posted_stays_in_the_box() {
     assert_eq!(state.discussion.comment.text(), "Reads well.");
     assert!(state.notice.is_none());
     let texts = crate::pull_request_review::tests::element_texts(
-        state.comment_box(widget::Id::unique()).unwrap(),
+        state
+            .comment_box(widget::Id::unique(), Answering::default())
+            .unwrap(),
     );
     assert!(
         texts.contains(&"Not posted. The conversation is locked.".to_owned()),

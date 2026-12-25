@@ -760,8 +760,13 @@ impl Cagents {
     fn focus_strip_card(&mut self, id: CardId) -> Task<Message> {
         match self.workspace.focus(id) {
             Ok(update) => {
-                let claim =
-                    self.open_automation_pane_for_input(id, || automation_pane::Interaction::Read);
+                // Nobody means to read or type in a pane they didn't ask for.
+                let claim = if self.shows_unasked().is_some() {
+                    None
+                } else {
+                    self.input_focus.arriving = None;
+                    self.open_automation_pane_for_input(id, || automation_pane::Interaction::Read)
+                };
                 // The toolbar holds the keyboard while an offscreen pane
                 // travels into view. Its eventual handoff can only take the
                 // keyboard from there, even if a model reply mounts the pane.

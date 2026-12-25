@@ -1499,6 +1499,10 @@ impl Cagents {
             Some(card) => (card, Task::none()),
             None => self.add_pull_requests_card(repository),
         };
+        // Whoever opens it from the candidates says so afterwards.
+        if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
+            pane.leave_candidates();
+        }
         let focus = cosmic::task::message(Message::FocusCard(card));
         let source = self.ensure_pull_request_source(card);
         let action = target.map_or(

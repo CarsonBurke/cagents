@@ -6,7 +6,7 @@ use super::work_ui::transport::{Context, Purpose};
 use super::*;
 use crate::agent_execution::{
     Operation, Reply,
-    mailbox::{Handoff, Outgoing, To},
+    mailbox::{self, Handoff, Outgoing, To},
 };
 use crate::candidates::CommentOutcome;
 use crate::control::ControlError;
@@ -27,7 +27,16 @@ impl Cagents {
                 }
                 self.send_to_its_agent(ask)
             }
-            Triage::GoOn { forward } => self.step_pull_request(card, forward),
+            Triage::GoOn { forward } => {
+                // An emptied box is still being saved as empty.
+                if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card)
+                    && pane.review.is_saving_draft()
+                {
+                    pane.goes_on = Some(forward);
+                    return Task::none();
+                }
+                self.step_pull_request(card, forward)
+            }
             Triage::Back => self.open_candidates(None),
             Triage::DropComment(comment) => {
                 self.candidates_ui.forget_comment(comment);
@@ -69,15 +78,15 @@ impl Cagents {
             .map(|(card, _)| *card)
             .collect();
         for card in panes {
-            tasks.push(self.put_comment_back(card));
+            tasks.push(self.put_comment_back(card, false));
         }
         tasks.push(self.save_unsent_text_soon());
         Task::batch(tasks)
     }
 
     /// Puts a comment that surely didn't arrive back in the box of `card`, if
-    /// that shows its pull request.
-    fn put_comment_back(&mut self, card: CardId) -> Task<Message> {
+    /// that shows its pull request, unless the person just `emptied` it.
+    fn put_comment_back(&mut self, card: CardId, emptied: bool) -> Task<Message> {
         let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card) else {
             return Task::none();
         };
@@ -86,7 +95,7 @@ impl Cagents {
         };
         let text = self
             .candidates_ui
-            .text_to_put_back(address.as_str(), &written);
+            .text_to_put_back(address.as_str(), &written, emptied);
         text.map_or_else(Task::none, |text| {
             let put_back = Discussion::PutBack {
                 comment: None,
@@ -98,10 +107,14 @@ impl Cagents {
 
     /// Goes on with what waited for `card` to be ready: a comment to put back,
     /// the next pull request once the last draft is saved, or the keyboard
-    /// once there is a box to give it to.
-    pub(super) fn settle_candidate(&mut self, card: CardId) -> Task<Message> {
+    /// once there is a box to give it to. `emptied` says whether what was just
+    /// done could have emptied the box.
+    pub(super) fn settle_candidate(&mut self, card: CardId, emptied: bool) -> Task<Message> {
         let returned = if self.candidates_ui.keeps_comments() {
-            Task::batch([self.put_comment_back(card), self.save_unsent_text_soon()])
+            Task::batch([
+                self.put_comment_back(card, emptied),
+                self.save_unsent_text_soon(),
+            ])
         } else {
             Task::none()
         };
@@ -113,7 +126,7 @@ impl Cagents {
         {
             return Task::batch([returned, self.step_pull_request(card, forward)]);
         }
-        let answer = pane.review.answer_id().cloned();
+        let answer = pane.review.triage_id().cloned();
         let Some(answer) = answer.filter(|_| std::mem::take(&mut pane.focus_answer)) else {
             return returned;
         };
@@ -122,6 +135,23 @@ impl Cagents {
         }
         let focus = iced::widget::operation::focus(answer).map(cosmic::Action::App);
         Task::batch([returned, focus])
+    }
+
+    /// What a key that no control took does in a pull request that was
+    /// opened from the candidates.
+    pub(super) fn candidate_key(&mut self, event: &keyboard::Event) -> Option<Task<Message>> {
+        let card = self.workspace.focused()?;
+        let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card) else {
+            return None;
+        };
+        pane.from_candidates?;
+        if !self.card_holds_keyboard(card) || self.pane_content_inputs_blocked(card) {
+            return None;
+        }
+        let action = pane
+            .review
+            .triage_key(event, self.settings.chat_enter_sends)?;
+        Some(self.handle_pull_request_review(card, action))
     }
 
     /// How `pane`'s comment box answers the pull request it shows.
@@ -184,7 +214,12 @@ fn came_of(
 ) -> Result<(), CommentOutcome> {
     match answer {
         Ok(Reply::Handed(handed)) => match handed.agent {
-            Some(Handoff::Unknown { reason, .. }) => Err(CommentOutcome::Unsure(reason)),
+            // The agent may have read it by itself meanwhile.
+            Some(Handoff::Unknown { reason, .. })
+                if handed.delivery.sent.message.state != mailbox::State::Read =>
+            {
+                Err(CommentOutcome::Unsure(reason))
+            }
             _ => Ok(()),
         },
         Ok(_) => Err(CommentOutcome::Unsure(UNEXPECTED.to_owned())),

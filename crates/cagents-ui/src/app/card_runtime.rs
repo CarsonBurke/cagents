@@ -423,9 +423,15 @@ impl PullRequestPane {
             .from_candidates
             .filter(|number| review.is_on(*number) || review.unfound() == Some(*number));
         if self.from_candidates.is_none() {
-            self.focus_answer = false;
-            self.goes_on = None;
+            self.leave_candidates();
         }
+    }
+
+    /// Has what is shown be a pull request opened by itself.
+    pub(super) fn leave_candidates(&mut self) {
+        self.from_candidates = None;
+        self.focus_answer = false;
+        self.goes_on = None;
     }
 
     pub(super) fn project(&self, model: &sidebar::SidebarModel) -> Option<ProjectId> {
