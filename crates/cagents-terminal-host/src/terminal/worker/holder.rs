@@ -669,11 +669,16 @@ pub(super) fn spawn_reserved(
     if let Some(mut endpoint) = report_endpoint.take() {
         endpoint.disarm_retirement();
     }
-    if let Some(mut residence) = residence.take() {
+    let freeze_scope = residence.take().map(|mut residence| {
         residence.retire_on_drop = false;
+        let scope = super::close_processes::FreezeScope::from_record(
+            residence.directory.clone(),
+            &residence.record,
+        );
         holder.record = Some(residence.record.clone());
         holder.fresh_start_pending = true;
-    }
+        scope
+    });
     let (report, mut descriptors) = receive_start(&holder.control)
         .map_err(|error| format!("start terminal holder: {error}"))?;
     let (pid, launch_directory, root_started, adopts_orphans, report_token) = match report {
@@ -729,6 +734,7 @@ pub(super) fn spawn_reserved(
         adopts_orphans,
         history,
         conversation_reports,
+        freeze_scope,
     )
 }
 
@@ -1004,6 +1010,11 @@ fn attach_with_replay_protection(
             .map_err(|error| format!("decode held terminal: {error}"))
     };
     let (screen, output) = (decode(screen)?, decode(output)?);
+    let freeze_scope = evidence.as_ref().and_then(|record| {
+        socket.parent().map(|directory| {
+            super::close_processes::FreezeScope::from_record(directory.to_path_buf(), record)
+        })
+    });
     holder.protocol = protocol;
     holder.adoption_pending = evidence.is_some();
     holder.replay_protected = protect_replay && evidence.is_some();
@@ -1026,6 +1037,7 @@ fn attach_with_replay_protection(
         adopts_orphans,
         history,
         conversation_reports,
+        freeze_scope,
     )?;
     held.holder.detached = false;
     let parkable = held.holder.registered && protocol >= PARKABLE;
@@ -1057,6 +1069,7 @@ fn watched(
     adopts_orphans: bool,
     history: Option<Arc<History>>,
     conversation_reports: Option<(Token, OwnedFd)>,
+    freeze_scope: Option<super::close_processes::FreezeScope>,
 ) -> Result<Held, String> {
     let (master, root, launch_directory) = decode_held_descriptors(
         holder.protocol,
@@ -1121,6 +1134,7 @@ fn watched(
             pid,
             pin: root,
             reaper,
+            freeze_scope,
             pinned_family,
         },
         holder,
@@ -1780,6 +1794,8 @@ pub(super) struct HeldChild {
     pin: PinnedProcess,
     /// The holder, when the terminal's family is confined to its tree.
     reaper: Option<super::close_processes::FamilyReaper>,
+    /// Registry scope for close-time crash recovery journals.
+    freeze_scope: Option<super::close_processes::FreezeScope>,
     /// Family members pinned while the root was still unreaped (live
     /// observation on Linux/macOS plus pre-reap holder capture on macOS).
     pinned_family: Arc<std::sync::Mutex<Vec<super::close_processes::PinnedMember>>>,
@@ -1792,6 +1808,21 @@ impl HeldChild {
 
     pub(super) fn reaper(&self) -> Option<&super::close_processes::FamilyReaper> {
         self.reaper.as_ref()
+    }
+
+    pub(super) fn freeze_scope(&self) -> Option<&super::close_processes::FreezeScope> {
+        self.freeze_scope.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_pin_for_test(pid: libc::pid_t, pin: PinnedProcess) -> Self {
+        Self {
+            pid,
+            pin,
+            reaper: None,
+            freeze_scope: None,
+            pinned_family: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }
     }
 
     pub(super) fn record_pinned_family(&self, members: Vec<super::close_processes::PinnedMember>) {
@@ -1847,6 +1878,7 @@ impl HeldChild {
             start,
             pidfd,
             self.reaper.as_ref(),
+            self.freeze_scope.clone(),
         ))
     }
 
@@ -2598,6 +2630,11 @@ fn serve(control: UnixStream) -> i32 {
             }
             Attendance::Lost => match &residence {
                 Some(residence) => {
+                    super::close_processes::freeze_journal::recover_for_holder(
+                        &residence.directory,
+                        &residence.record,
+                        Duration::from_secs(2),
+                    );
                     let replay = pending_replay
                         .take()
                         .filter(|replay| {
