@@ -24037,6 +24037,7 @@ fn reopen_with(
             host: Some(daemon_proof(queue_daemon)),
             messages: waiting,
             stopped: false,
+            returning: Vec::new(),
             restored: None,
         },
     );
@@ -24365,6 +24366,7 @@ fn a_provider_queue_is_saved_while_it_holds_messages() {
             host: Some(daemon_proof("fixture")),
             messages: saved_queue(),
             stopped: false,
+            returning: Vec::new(),
             restored: None,
         })
     );
@@ -42114,6 +42116,74 @@ fn retained_exit_queue_replay_restores_only_unseen_messages_after_reopen() {
             }
         ));
         assert!(!app.durable.kept_chat_drafts.contains_key(&card));
+    }
+}
+
+/// A chat went on in another session with a message on its way back, and this
+/// window closed before attaching there. By the time it opens again that
+/// session has ended, and its last queue, which never held the message, says
+/// nothing of it.
+#[test]
+fn an_ended_sessions_queue_leaves_a_message_asked_back_to_return() {
+    for refused_first in [false, true] {
+        let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+        let source = chat_runtime(&app, card).session.clone();
+        app.card_state_mut(card).unwrap().kind = CardKind::Chat(source.clone());
+        app.cards.remove(&card);
+        app.chat_ui.drafts.insert(card, "typed after".into());
+        let asked = provider_message("asked-1", "Asked back");
+        app.chat_ui.waiting.insert(
+            card,
+            SavedQueue {
+                messages: vec![provider_message("held-1", "Settled"), asked.clone()],
+                returning: vec![asked.id.clone()],
+                stopped: true,
+                ..SavedQueue::default()
+            },
+        );
+        let saved = app.persistent_workspace();
+        app.chat_ui = State::for_workspace(&saved);
+
+        let mut attempts = vec![true];
+        if refused_first {
+            attempts.insert(0, false);
+        }
+        for connects in attempts {
+            drop(app.start_chat(card, source.clone(), chat::Intent::Start, None, false));
+            let target = chat_runtime_attempt(&app, card);
+            let result = if connects {
+                Ok(fixture_handle(&app, card, Some(KNOWN_THREAD)))
+            } else {
+                Err(chat::StartFailure::retry("The start was refused"))
+            };
+            drop(app.handle_chat_ui(Action::ReadyAfterExitedQueue(
+                target,
+                source.id,
+                Arc::new(Vec::new()),
+                Ready(Arc::new(Mutex::new(Some(result)))),
+            )));
+            if !connects {
+                let saved = app.persistent_workspace();
+                assert_eq!(
+                    saved.chat_waiting_messages[&card].messages,
+                    std::slice::from_ref(&asked)
+                );
+                assert_eq!(saved.chat_drafts[&card], "typed after");
+            }
+        }
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(
+            runtime.composer.text().trim(),
+            "Asked back\ntyped after",
+            "refused_first={refused_first}"
+        );
+        assert_eq!(
+            runtime
+                .restored_waiting
+                .map(|notice| (notice.count, notice.delivery)),
+            Some((1, RecoveredDelivery::Uncertain))
+        );
+        assert!(!app.chat_ui.waiting.contains_key(&card));
     }
 }
 
