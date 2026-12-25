@@ -1,7 +1,7 @@
 //! The commits a worktree moved away from, by a reset, a rebase or leaving a
 //! detached HEAD. Its own log of HEAD, which goes with it, may be all that
 //! still knows them.
-use super::{ContentError, Git, SNAPSHOT_REFS, Snapshot};
+use super::{ContentError, SNAPSHOT_REFS, Snapshot, checked, git_command};
 use crate::process::CancellationToken;
 use std::{
     collections::HashSet,
@@ -21,7 +21,7 @@ const LIMIT: usize = 1000;
 ///
 /// A branch that `stays` keeps its own log, and with it what it moved away
 /// from. One that goes takes that along.
-pub(in super::super) fn abandoned(
+pub fn abandoned(
     repository: &Path,
     common: &Path,
     admin: &Path,
@@ -40,30 +40,21 @@ pub(in super::super) fn abandoned(
 /// Deletes the snapshot of a removal that failed, which was taken only for
 /// abandoned commits, if the log of the worktree at `admin` still names each
 /// of them. Otherwise it stays.
-pub(in super::super) fn forget(
+pub fn forget(
     repository: &Path,
     admin: &Path,
     snapshot: &Snapshot,
     cancellation: &CancellationToken,
 ) -> bool {
-    let git = Git {
-        worktree: repository,
-        index: None,
-        quarantine: None,
-        cancellation,
-    };
+    let git = |arguments: &[&str]| checked(&git_command(repository).args(arguments), cancellation);
     let Ok(log) = logged(&admin.join("logs/HEAD")) else {
         return false;
     };
-    git.read(["rev-parse", &format!("{}^2^@", snapshot.oid)])
-        .is_ok_and(|kept| {
-            kept.trim_ascii_end()
-                .split(|byte| *byte == b'\n')
-                .all(|commit| log.contains(commit))
-        })
-        && git
-            .read(["update-ref", "-d", &snapshot.refname, &snapshot.oid])
-            .is_ok()
+    git(&["rev-parse", &format!("{}^2^@", snapshot.oid)]).is_ok_and(|kept| {
+        kept.trim_ascii_end()
+            .split(|byte| *byte == b'\n')
+            .all(|commit| log.contains(commit))
+    }) && git(&["update-ref", "-d", &snapshot.refname, &snapshot.oid]).is_ok()
 }
 
 fn find(
@@ -80,6 +71,10 @@ fn find(
     }
     let head = std::fs::read(admin.join("HEAD")).map_err(|error| format!("HEAD: {error}"))?;
     if let Some(branch) = head.trim_ascii_end().strip_prefix(b"ref: ") {
+        // What a reftable repository has there, whose logs are in its tables.
+        if branch == b"refs/heads/.invalid" {
+            return Err("the logs of a reftable repository can't be read".into());
+        }
         let log = logged(&common.join("logs").join(OsStr::from_bytes(branch)));
         // Without its log, a branch that stays keeps none of them.
         let commits = if stays { log.unwrap_or_default() } else { log? };
@@ -94,17 +89,11 @@ fn find(
     let default = crate::repository::RepositoryService::system("git")
         .default_branch_ref(repository, cancellation)
         .map_err(|error| error.to_string())?;
-    let git = Git {
-        worktree: admin,
-        index: None,
-        quarantine: None,
-        cancellation,
-    };
     let mut directory = OsString::from("--git-dir=");
     directory.push(admin);
     let last = |commit_graph: bool| {
-        let command = git
-            .command([
+        let command = git_command(admin)
+            .args([
                 OsString::from("-c"),
                 format!("core.commitGraph={commit_graph}").into(),
                 directory.clone(),
@@ -125,7 +114,7 @@ fn find(
             .arg(format!("--glob={SNAPSHOT_REFS}"))
             .args(default.clone())
             .stdin(revisions.clone());
-        git.checked(&command)
+        checked(&command, cancellation)
             .map(|listed| last_of(&String::from_utf8_lossy(&listed)))
             .map_err(|error| error.to_string())
     };

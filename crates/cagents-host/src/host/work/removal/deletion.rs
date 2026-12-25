@@ -24,6 +24,7 @@ use crate::{
     },
     worktree_content::{self, Verdict},
     worktree_deletion::{Confirmed, Content, Deleted, Reply, Review, Session},
+    worktree_snapshot::save_abandoned,
 };
 
 const CONTENT_CHANGED: &str =
@@ -604,23 +605,7 @@ fn keep_abandoned(
     cancellation: &CancellationToken,
 ) -> Result<Option<worktree_content::Snapshot>, ContentError> {
     let abandoned = analysis::abandoned(repository, common, admin, true, cancellation)?;
-    if abandoned.is_empty() {
-        return Ok(None);
-    }
-    let head = record
-        .head_oid
-        .as_deref()
-        .ok_or_else(|| ContentError::Abandoned("its branch has no commits".into()))?;
-    analysis::snapshot_missing(
-        repository,
-        common,
-        &record.path,
-        head,
-        short_branch(record),
-        &abandoned,
-        cancellation,
-    )
-    .map(Some)
+    save_abandoned(repository, record, &abandoned, cancellation)
 }
 
 /// Tells the rest of the daemon that the worktree is gone.

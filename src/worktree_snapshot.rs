@@ -1,0 +1,240 @@
+//! Saving in a snapshot what would go with a worktree. The removals of the
+//! daemon's work board and the device service's own share this.
+use crate::{
+    process::{
+        CancellationToken, CommandSpec, DEFAULT_STDERR_LIMIT, ProcessExecutor, ProcessFailure,
+        ProcessFailureKind, SystemProcessExecutor,
+    },
+    repository::{MAX_FILE_INVENTORY_OUTPUT_BYTES, WorktreeRecord, git_read},
+    worktree_content::{Blocker, SNAPSHOT_REFS, Snapshot},
+};
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime},
+};
+
+mod abandoned;
+
+pub use abandoned::{abandoned, forget};
+
+#[derive(Debug, thiserror::Error)]
+pub enum ContentError {
+    #[error("{0} is not a canonical absolute path")]
+    Path(PathBuf),
+    #[error("{0} is not the top level of a worktree")]
+    NotTopLevel(PathBuf),
+    #[error("{0}")]
+    Git(String),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error("removal is refused: {0}")]
+    Blocked(Blocker),
+    #[error("the worktree changed since it was inspected")]
+    Changed,
+    #[error("the inspection was cancelled")]
+    Cancelled,
+    #[error("the worktree holds too much to check what removing it would lose")]
+    TooMuchToRead,
+    #[error("the commits the worktree moved away from can't be kept: {0}")]
+    Abandoned(String),
+}
+
+impl From<ProcessFailure> for ContentError {
+    fn from(failure: ProcessFailure) -> Self {
+        match failure.kind {
+            ProcessFailureKind::OutputLimit => Self::TooMuchToRead,
+            _ => Self::Git(failure.to_string()),
+        }
+    }
+}
+
+const TIMEOUT: Duration = Duration::from_secs(120);
+/// Inherited variables that would change what Git reads, ignores, merges or
+/// fetches. The daemon's environment is not the user's repository config.
+const SCRUBBED: [&str; 16] = [
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_ATTR_SOURCE",
+    "GIT_SHALLOW_FILE",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_QUARANTINE_PATH",
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+    "GIT_TEST_SPLIT_INDEX",
+    "GIT_LFS_SKIP_SMUDGE",
+];
+/// Who makes a snapshot's commits.
+pub const IDENTITY: [(&str, &str); 4] = [
+    ("GIT_AUTHOR_NAME", "cagents"),
+    ("GIT_AUTHOR_EMAIL", "cagents@localhost"),
+    ("GIT_COMMITTER_NAME", "cagents"),
+    ("GIT_COMMITTER_EMAIL", "cagents@localhost"),
+];
+
+/// Git in `directory`, for judging and saving what a worktree holds.
+pub fn git_command(directory: &Path) -> CommandSpec {
+    let mut command = crate::repository::RepositoryService::system("git")
+        .git_base(directory, false)
+        .timeout(TIMEOUT)
+        .output_limits(MAX_FILE_INVENTORY_OUTPUT_BYTES, DEFAULT_STDERR_LIMIT)
+        .args([
+            "-c",
+            git_read::NO_FOUND_BARE_REPOSITORY,
+            "-c",
+            "core.splitIndex=false",
+            "-c",
+            "index.sparse=false",
+            "-c",
+            "core.untrackedCache=false",
+            // A case-folding repository copied onto a case-sensitive
+            // filesystem would hide files that differ only in case.
+            "-c",
+            "core.ignoreCase=false",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "maintenance.auto=false",
+        ])
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        // Replace refs could fake both ancestry and HEAD's tree.
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        // A partial clone must not fetch while it is judged.
+        .env("GIT_NO_LAZY_FETCH", "1");
+    for name in SCRUBBED {
+        command = command.env_remove(name);
+    }
+    command
+}
+
+/// What `command` prints, provided it succeeds.
+pub fn checked(
+    command: &CommandSpec,
+    cancellation: &CancellationToken,
+) -> Result<Vec<u8>, ContentError> {
+    let output = SystemProcessExecutor.execute(command, cancellation)?;
+    if output.success {
+        return Ok(output.stdout);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = stderr.lines().find(|line| !line.is_empty()).unwrap_or("");
+    Err(ContentError::Git(format!(
+        "git exited with {:?}: {}",
+        output.exit_code,
+        detail.chars().take(240).collect::<String>()
+    )))
+}
+
+/// The object `command` names on its one line.
+fn object(command: &CommandSpec, cancellation: &CancellationToken) -> Result<String, ContentError> {
+    checked(command, cancellation)
+        .map(|output| String::from_utf8_lossy(output.trim_ascii_end()).into_owned())
+}
+
+/// What a [`Snapshot`] is made of.
+pub struct Contents<'a> {
+    /// Where Git runs.
+    pub repository: &'a Path,
+    pub worktree: &'a Path,
+    pub branch: Option<&'a str>,
+    pub head: &'a str,
+    /// Trees that are already in the repository.
+    pub index: &'a str,
+    pub work: &'a str,
+    pub untracked: Option<&'a str>,
+    /// Commits that nothing else keeps.
+    pub abandoned: &'a [String],
+}
+
+impl Contents<'_> {
+    /// Writes the stash-shaped commits and a ref that keeps them.
+    ///
+    /// The `abandoned` commits become further parents of the index's commit,
+    /// where Git looks for nothing. A third parent of the snapshot itself
+    /// would be taken for its untracked files.
+    pub fn store(&self, cancellation: &CancellationToken) -> Result<Snapshot, ContentError> {
+        let short = &self.head[..12.min(self.head.len())];
+        let subject = format!("{}: {short}", self.branch.unwrap_or("(no branch)"));
+        let commit = |tree: &str, parents: &[&str], message: &str| {
+            let mut command = git_command(self.repository).args(["commit-tree", tree]);
+            for parent in parents {
+                command = command.args(["-p", parent]);
+            }
+            for (name, value) in IDENTITY {
+                command = command.env(name, value);
+            }
+            object(&command.args(["-m", message]), cancellation)
+        };
+        let parents = std::iter::once(self.head)
+            .chain(self.abandoned.iter().map(String::as_str))
+            .collect::<Vec<_>>();
+        let index = commit(self.index, &parents, &format!("index on {subject}"))?;
+        let untracked = self
+            .untracked
+            .map(|tree| commit(tree, &[], &format!("untracked files on {subject}")))
+            .transpose()?;
+        let mut parents = vec![self.head, index.as_str()];
+        parents.extend(untracked.as_deref());
+        let message = format!(
+            "WIP on {subject}\n\nCagents-Worktree: {}\n",
+            self.worktree.display()
+        );
+        let oid = commit(self.work, &parents, &message)?;
+        let millis = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let refname = format!("{SNAPSHOT_REFS}{millis}-{short}");
+        // An empty old value creates the ref only if it does not exist.
+        let create = git_command(self.repository).args([
+            "update-ref",
+            "-m",
+            "cagents: snapshot before worktree removal",
+            &refname,
+            &oid,
+            "",
+        ]);
+        checked(&create, cancellation)?;
+        Ok(Snapshot { refname, oid })
+    }
+}
+
+/// Saves the `abandoned` commits, if there are any, of a worktree that holds
+/// nothing else to save: the snapshot's content is HEAD's.
+pub fn save_abandoned(
+    repository: &Path,
+    worktree: &WorktreeRecord,
+    abandoned: &[String],
+    cancellation: &CancellationToken,
+) -> Result<Option<Snapshot>, ContentError> {
+    if abandoned.is_empty() {
+        return Ok(None);
+    }
+    let head = worktree
+        .head_oid
+        .as_deref()
+        .ok_or_else(|| ContentError::Abandoned("its branch has no commits".into()))?;
+    let tree = object(
+        &git_command(repository).args(["rev-parse", "--verify", &format!("{head}^{{tree}}")]),
+        cancellation,
+    )?;
+    let contents = Contents {
+        repository,
+        worktree: &worktree.path,
+        branch: worktree
+            .branch
+            .as_deref()
+            .map(|branch| branch.strip_prefix("refs/heads/").unwrap_or(branch)),
+        head,
+        index: &tree,
+        work: &tree,
+        untracked: None,
+        abandoned,
+    };
+    contents.store(cancellation).map(Some)
+}
