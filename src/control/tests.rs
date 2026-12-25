@@ -136,6 +136,61 @@ fn a_request_without_an_answer_may_have_been_carried_out() {
     }
 }
 
+/// The operating system's words say nothing about what became of a request.
+#[test]
+fn a_lost_connection_is_told_in_a_sentence() {
+    use std::io::ErrorKind;
+    let frame = |kind: ErrorKind| ControlError::Frame(super::FrameError::Io(kind.into()));
+    for (lost, told) in [
+        (
+            frame(ErrorKind::ConnectionReset),
+            "The background service went away before it answered",
+        ),
+        (
+            ControlError::Unacknowledged(Box::new(ControlError::ConnectionClosed)),
+            "The background service went away before it answered",
+        ),
+        (
+            ControlError::NotSent(Box::new(frame(ErrorKind::BrokenPipe))),
+            "The background service went away before it got this",
+        ),
+        (
+            ControlError::Connect(ErrorKind::ConnectionRefused.into()),
+            "The background service isn't running, or isn't ready to answer yet",
+        ),
+    ] {
+        assert_eq!(lost.told(), told, "{lost:?}");
+    }
+    let refusal = ControlError::Remote {
+        code: ProtocolErrorCode::InvalidRequest,
+        message: "There is no such run.".into(),
+        retryable: false,
+    };
+    assert_eq!(refusal.told(), "There is no such run.");
+}
+
+/// A daemon that leaves can refuse a connection before it reads what it asks.
+#[test]
+fn a_refusal_in_place_of_a_greeting_says_that_the_daemon_leaves() {
+    let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+    let server = thread::spawn(move || {
+        let _: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
+        write_frame(
+            &mut server_stream,
+            &ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: None,
+                proof: proof("session", "boot", "incarnation"),
+                message: ServerMessage::Error(ProtocolError::daemon_shutdown_committed()),
+            },
+        )
+        .unwrap();
+    });
+    let refused = ControlClient::from_stream(client_stream).err().unwrap();
+    assert!(refused.is_daemon_changing(), "{refused:?}");
+    server.join().unwrap();
+}
+
 #[test]
 fn timeout_classification_unwraps_unsent_requests() {
     use std::{io::ErrorKind, time::Duration};
@@ -979,7 +1034,7 @@ fn handshake_rejects_versions_incomplete_proofs_mismatches_and_streaming() {
             (0, ControlError::UnsupportedVersion { .. })
                 | (1, ControlError::IncompleteProof)
                 | (2, ControlError::ProofMismatch)
-                | (3, ControlError::UnexpectedMessage { .. })
+                | (3, ControlError::ConnectionClosed)
         ));
         server.join().unwrap();
     }
@@ -2581,6 +2636,8 @@ fn terminal_snapshot_shares_one_deadline_from_attachment_through_detach() {
         DetachRemote,
         Remote,
         InvalidMessage,
+        LastWord,
+        LastWordInReplay,
         ReplayBehindSync,
         Complete,
     }
@@ -2597,6 +2654,8 @@ fn terminal_snapshot_shares_one_deadline_from_attachment_through_detach() {
         Case::DetachRemote,
         Case::Remote,
         Case::InvalidMessage,
+        Case::LastWord,
+        Case::LastWordInReplay,
         Case::ReplayBehindSync,
         Case::Complete,
     ] {
@@ -2690,6 +2749,10 @@ fn terminal_snapshot_shares_one_deadline_from_attachment_through_detach() {
             );
             if matches!(case, Case::HoldReplay) {
                 expect_disconnect(&mut server_stream);
+                return;
+            }
+            if matches!(case, Case::LastWordInReplay) {
+                send(&mut server_stream, None, ServerMessage::HostShuttingDown);
                 return;
             }
             if matches!(case, Case::HoldVisibility) {
@@ -2792,8 +2855,15 @@ fn terminal_snapshot_shares_one_deadline_from_attachment_through_detach() {
                 );
                 return;
             }
-            if matches!(case, Case::InvalidMessage) {
-                send(&mut server_stream, None, ServerMessage::HostShuttingDown);
+            if matches!(case, Case::InvalidMessage | Case::LastWord) {
+                let message = if matches!(case, Case::LastWord) {
+                    ServerMessage::HostShuttingDown
+                } else {
+                    ServerMessage::Response {
+                        response: ServerResponse::Accepted,
+                    }
+                };
+                send(&mut server_stream, None, message);
                 expect_disconnect(&mut server_stream);
                 return;
             }
@@ -2902,6 +2972,10 @@ fn terminal_snapshot_shares_one_deadline_from_attachment_through_detach() {
             ),
             Case::InvalidMessage => assert!(
                 matches!(result, Err(ControlError::UnexpectedMessage { .. })),
+                "{result:?}"
+            ),
+            Case::LastWord | Case::LastWordInReplay => assert!(
+                matches!(result, Err(ControlError::ConnectionClosed)),
                 "{result:?}"
             ),
             Case::HoldReplay
@@ -3160,7 +3234,7 @@ fn terminal_wait_cancels_unfinished_exchanges_and_preserves_an_observed_match() 
             }
             // The client cancels the unfinished exchange, handing
             // attachment cleanup back to the daemon.
-            assert_eq!(server_stream.read(&mut [0; 1]).unwrap(), 0);
+            assert_eq!(server_stream.read_to_end(&mut Vec::new()).unwrap(), 0);
         });
         let mut client = ControlClient::from_stream(client_stream).unwrap();
         let knows_match = matches!(case, Case::Acknowledge | Case::Detach | Case::Complete);

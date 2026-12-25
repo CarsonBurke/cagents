@@ -4,8 +4,8 @@
 //! A service that leaves says so as its last word, and what it hasn't answered
 //! by then it hasn't taken. The next one is there within a moment. So a command
 //! caught between the two is put off rather than failed: it stays on its way,
-//! and what shows it stays as it is, for as long as a service may take to be
-//! replaced.
+//! and what shows it stays as it is, for as long as the chat reconnects
+//! quietly.
 //!
 //! Once the chat is back, each goes again, once, in the order they were given
 //! and ahead of what was given since. A message goes under the key it had, by
@@ -17,6 +17,7 @@
 //! that fails.
 
 use super::*;
+use crate::daemon_health::UNMENTIONED;
 use chat::client::{CommandFailure, Fate};
 
 /// How soon a command goes again that a connected chat turned away, as it does
@@ -28,12 +29,21 @@ const TURNED_AWAY_WAIT: Duration = Duration::from_millis(250);
 pub(super) struct Attempts {
     /// What the last attempt came to, while the next is waited for.
     put_off: Option<CommandFailure>,
+    /// Whether one of them may have been taken, whatever the last came to.
+    doubted: bool,
     /// Since when a connected chat has turned it away.
     turned_away: Option<Instant>,
     /// Whether this is not the first.
     repeated: bool,
     /// Whether it is the last, whatever it came to.
     given_up: bool,
+}
+
+impl Attempts {
+    fn put_off(&mut self, failure: CommandFailure) {
+        self.doubted |= failure.fate == Fate::Unknown;
+        self.put_off = Some(failure);
+    }
 }
 
 /// How a chat that lost its connection came back.
@@ -57,6 +67,7 @@ enum Verdict {
 }
 
 /// A command that doesn't go again.
+#[allow(clippy::large_enum_variant)] // Only a few exist at a time.
 enum LetGo {
     /// The conversation has the command of this ID, which is still in place.
     Done(u64),
@@ -71,7 +82,33 @@ impl PendingCommand {
 
     /// Whether this was put off with nothing having taken it.
     pub(super) fn is_not_taken(&self) -> bool {
-        matches!(&self.attempts.put_off, Some(failure) if failure.fate == Fate::NotTaken)
+        self.is_put_off() && !self.attempts.doubted
+    }
+
+    /// Whether an attempt before the last may have been taken.
+    pub(in crate::app::chat_ui) fn is_doubted(&self) -> bool {
+        self.attempts.doubted
+    }
+
+    /// What this ends with where its last attempt came to `failure`. That one
+    /// says nothing of those before it, so a message can have arrived even if
+    /// the last wasn't taken, or was refused before anybody looked at its key.
+    fn ends_with(&self, failure: CommandFailure) -> CommandFailure {
+        if !self.attempts.doubted || failure.fate == Fate::Unknown {
+            failure
+        } else if self.message().is_some() {
+            CommandFailure {
+                failure: chat::failure::delivery::LOST_DELIVERY_OUTCOME.into(),
+                fate: Fate::Unknown,
+            }
+        } else if failure.fate == Fate::NotTaken {
+            CommandFailure {
+                fate: Fate::Unknown,
+                ..failure
+            }
+        } else {
+            failure
+        }
     }
 
     /// Whether this went before, over a connection that was lost or to a chat
@@ -102,9 +139,7 @@ impl PendingCommand {
         provider_ran_on: bool,
         opener: Option<Verdict>,
     ) -> Verdict {
-        // One still waiting never went.
-        let unknown =
-            matches!(&self.attempts.put_off, Some(failure) if failure.fate == Fate::Unknown);
+        let unknown = self.attempts.doubted;
         let queued = |id: &str| {
             snapshot
                 .queued_messages
@@ -238,13 +273,12 @@ impl Commands {
             let Some(pending) = sent else { continue };
             pending.attempts.turned_away = None;
             // Its answer, still on its way here, goes by the chat's last target.
-            pending
-                .attempts
-                .put_off
-                .get_or_insert_with(|| CommandFailure {
+            if !pending.is_put_off() {
+                pending.attempts.put_off(CommandFailure {
                     failure: chat::failure::delivery::LOST_DELIVERY_OUTCOME.into(),
                     fate: Fate::Unknown,
                 });
+            }
             for message in pending.outgoing.iter_mut().chain(&mut pending.carried) {
                 message.sent = SentFrom::EarlierConnection;
             }
@@ -291,11 +325,20 @@ impl Commands {
         }
         if self.back.is_some() {
             for (mut pending, command) in std::mem::take(&mut self.waiting) {
-                if verdict(&mut pending, &command) == Verdict::Moot {
-                    let_go.push(LetGo::Moot(pending));
-                } else {
-                    self.waiting.push_back((pending, command));
+                match verdict(&mut pending, &command) {
+                    Verdict::Moot => {
+                        let_go.push(LetGo::Moot(pending));
+                        continue;
+                    }
+                    // It went before, and was in line to go again.
+                    Verdict::Done => let_go.push(LetGo::Done(pending.id)),
+                    Verdict::Untold => {
+                        let_go.push(LetGo::Untold(command));
+                        continue;
+                    }
+                    Verdict::Again => {}
                 }
+                self.waiting.push_back((pending, command));
             }
         }
         let_go
@@ -330,6 +373,7 @@ impl Commands {
             .filter_map(|pending| {
                 let failure = pending.attempts.put_off.take()?;
                 pending.attempts.given_up = true;
+                let failure = pending.ends_with(failure);
                 Some((pending.id, pending.went.clone()?, failure))
             })
             .collect()
@@ -338,44 +382,50 @@ impl Commands {
 
 impl Cagents {
     /// Puts off command `id` of `target`, which came to nothing with
-    /// `failure`, where it is to go again. `None` where it ends with that.
+    /// `failure`, where it is to go again. Otherwise says what it ends with.
     pub(in crate::app::chat_ui) fn put_off(
         &mut self,
         target: Target,
         id: u64,
-        failure: &CommandFailure,
-    ) -> Option<Task<Message>> {
-        if failure.fate == Fate::Settled {
-            return None;
-        }
-        let runtime = self.chat_runtime_mut(target)?;
-        let connected = runtime.handle()?.is_connected();
+        failure: CommandFailure,
+    ) -> Result<Task<Message>, CommandFailure> {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Err(failure);
+        };
+        let Some(connected) = runtime.handle().map(|handle| handle.is_connected()) else {
+            return Err(failure);
+        };
         // The end of the connection can be heard of only after this. It then
         // decides whether the chat is coming back.
         let coming_back =
-            runtime.is_waited_for() || (!runtime.disconnected && runtime.reopening.is_none());
-        let pending = [&mut runtime.commands.in_flight, &mut runtime.commands.ahead]
+            runtime.reconnects_quietly() || (!runtime.disconnected && runtime.reopening.is_none());
+        let Some(pending) = [&mut runtime.commands.in_flight, &mut runtime.commands.ahead]
             .into_iter()
             .flatten()
-            .find(|pending| pending.id == id)?;
-        if !coming_back || pending.attempts.given_up || pending.reads_history() {
-            return None;
-        }
-        if connected {
-            let since = *pending
+            .find(|pending| pending.id == id)
+        else {
+            return Err(failure);
+        };
+        let mut goes_again = failure.fate != Fate::Settled
+            && coming_back
+            && !pending.attempts.given_up
+            && !pending.reads_history();
+        if goes_again && connected {
+            let since = pending
                 .attempts
                 .turned_away
                 .get_or_insert_with(Instant::now);
-            if failure.fate == Fate::Unknown || since.elapsed() >= reattach::WAITED_FOR {
-                return None;
-            }
+            goes_again = failure.fate == Fate::NotTaken && since.elapsed() < UNMENTIONED;
         }
-        pending.attempts.put_off = Some(failure.clone());
+        if !goes_again {
+            return Err(pending.ends_with(failure));
+        }
+        pending.attempts.put_off(failure);
         // The window can go before the chat is back.
         if pending.message().is_some() {
             self.persist();
         }
-        Some(if connected {
+        Ok(if connected {
             cosmic::task::future(async move {
                 tokio::time::sleep(TURNED_AWAY_WAIT).await;
                 Message::ChatUi(Action::CommandsDue(target))
@@ -460,6 +510,7 @@ impl Cagents {
                         && !(runtime.fork_requested && snapshot.forked == runtime.fork_seen) => {}
                 LetGo::Untold(command) => {
                     runtime.fork_requested = false;
+                    runtime.going_back = None;
                     runtime.note_attempt(refused::untold(&command));
                 }
             }

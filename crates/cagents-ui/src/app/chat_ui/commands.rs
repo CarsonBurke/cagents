@@ -990,6 +990,7 @@ impl Commands {
     pub(super) fn first_prompt_awaits_receipt(&self) -> bool {
         self.in_flight.as_ref().is_some_and(|pending| {
             pending.queued == Some(QueuedStep::Prompt)
+                && !pending.is_not_taken()
                 && pending
                     .message()
                     .is_some_and(|message| message.service.is_some())
@@ -1168,6 +1169,12 @@ impl Commands {
         [&mut self.in_flight, &mut self.ahead]
             .into_iter()
             .find_map(|sent| sent.take_if(|pending| pending.id == id))
+            .or_else(|| {
+                // The conversation answered for one in line to go again.
+                let mut waiting = self.waiting.iter();
+                let at = waiting.position(|(pending, _)| pending.id == id)?;
+                Some(self.waiting.remove(at)?.0)
+            })
     }
 
     /// The window could not anchor the dispatch `id` to the live transcript.

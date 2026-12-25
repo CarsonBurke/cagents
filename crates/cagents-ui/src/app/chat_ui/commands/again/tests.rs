@@ -1,4 +1,6 @@
-use super::super::super::reattach::tests::{attempt, end_the_wait, make_attempt, test_app};
+use super::super::super::reattach::tests::{
+    attempt, end_the_silence, make_attempt, nobody_is_there, test_app,
+};
 use super::super::super::tests::{
     KNOWN_THREAD, answer_start, chat_runtime, chat_runtime_mut, fixture_handle_continuing,
     provider_message, republish, settle, starting_chat_in, submit, visible_text, write,
@@ -186,7 +188,7 @@ impl Chat {
         if !before {
             self.connection_ends();
         }
-        assert!(self.runtime().is_waited_for());
+        assert!(self.runtime().reconnects_quietly());
         assert!(self.going().is_empty());
     }
 
@@ -278,9 +280,11 @@ fn a_message_the_chat_already_has_does_not_go_again() {
             snapshot.items.push(user_text("u-1", "Run the tests"));
         });
         assert_eq!(chat.going().is_empty(), fate == Fate::Unknown);
-        let shown = visible_text(&chat.app, chat.card);
-        let rows = shown.iter().filter(|line| *line == "Run the tests");
-        assert_eq!(rows.count(), 1 + usize::from(fate == Fate::NotTaken));
+        // The conversation's own row stands for it, or it has one beside that.
+        assert_eq!(
+            chat.runtime().commands.outgoing().count(),
+            usize::from(fate == Fate::NotTaken)
+        );
         chat.says_nothing();
     }
 }
@@ -457,7 +461,7 @@ fn a_chat_that_stays_away_gives_up_what_waited() {
         let mut chat = Chat::open();
         chat.say("Run the tests");
         chat.service_goes(fate, true);
-        end_the_wait(&mut chat.app);
+        end_the_silence(&mut chat.app);
         let runtime = chat.runtime();
         assert!(runtime.commands.is_idle(), "{fate:?}");
         let (draft, unconfirmed) = match fate {
@@ -470,7 +474,7 @@ fn a_chat_that_stays_away_gives_up_what_waited() {
         let mut chat = Chat::open();
         chat.give(Command::Compact);
         chat.service_goes(fate, true);
-        end_the_wait(&mut chat.app);
+        end_the_silence(&mut chat.app);
         let said = match fate {
             Fate::NotTaken => refused::not_taken(&Command::Compact).unwrap(),
             _ => refused::untold(&Command::Compact),
@@ -478,9 +482,114 @@ fn a_chat_that_stays_away_gives_up_what_waited() {
         let runtime = chat.runtime();
         assert!(runtime.commands.is_idle());
         assert_eq!(runtime.error.as_deref(), Some(&*said));
-        end_the_wait(&mut chat.app);
+        end_the_silence(&mut chat.app);
         assert_eq!(chat.runtime().failures.len(), 1, "it is said once");
     }
+}
+
+/// An attempt that comes to nothing says nothing of one before it, which may
+/// have arrived. Back in the composer, the message would go under another key.
+#[test]
+fn a_message_that_may_have_arrived_never_comes_back_to_be_sent_anew() {
+    for (first, refused) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut chat = Chat::starting(RETAINED);
+        if !first {
+            settle(&mut chat.app, chat.card, Ok(()));
+            chat.publish(|_| {});
+            chat.say("Run the tests");
+        }
+        let sent = chat.going();
+        chat.service_goes(Fate::Unknown, true);
+        chat.is_back(|_| {});
+        assert_eq!(chat.going(), sent);
+        chat.says_nothing();
+        if refused {
+            // It was turned down before anybody looked for its key.
+            let refusal = "fixture: the messages sent before can't be read";
+            settle(&mut chat.app, chat.card, Err(refusal.into()));
+        } else {
+            chat.service_goes(Fate::NotTaken, true);
+            end_the_silence(&mut chat.app);
+            if first {
+                nobody_is_there(&mut chat.app, chat.card);
+            }
+        }
+        let runtime = chat.runtime();
+        assert!(runtime.commands.is_idle() && runtime.queued.is_none());
+        assert_eq!(runtime.composer.text().trim(), "", "{first} {refused}");
+        let [unconfirmed] = runtime.commands.unconfirmed() else {
+            panic!("{first} {refused}: the message isn't kept as not confirmed");
+        };
+        assert_eq!(Some(unconfirmed.outgoing.delivery), sent[0].1);
+    }
+}
+
+/// An answer that went ahead of a message still waits behind it once both go
+/// again. Lost once more, it isn't told from one that arrived.
+#[test]
+fn an_answer_in_line_behind_its_message_is_let_go_of_with_its_question() {
+    let mut chat = Chat::open();
+    let question = chat::Request {
+        kind: Default::default(),
+        id: "1".into(),
+        title: "Delete it?".into(),
+        description: String::new(),
+        fields: Vec::new(),
+        actions: vec![chat::Choice {
+            id: "submit".into(),
+            label: "Submit".into(),
+            description: String::new(),
+        }],
+        subject: None,
+    };
+    chat.say("Run the tests");
+    let message = chat.going();
+    chat.publish(|snapshot| {
+        snapshot.turn_generation += 1;
+        snapshot.busy = true;
+        snapshot.requests = vec![question.clone()];
+    });
+    submit_answer(&mut chat.app, chat.card);
+    assert_eq!(chat.going().len(), 2);
+    chat.service_goes(Fate::Unknown, true);
+    chat.is_back(|snapshot| snapshot.busy = false);
+    assert_eq!(chat.going(), message, "one at a time");
+    assert!(chat.runtime().commands.answering("1"));
+
+    chat.service_goes(Fate::Unknown, true);
+    chat.is_back(|snapshot| {
+        snapshot.requests.clear();
+        snapshot.items.push(user_text("u-1", "Run the tests"));
+    });
+    assert!(chat.runtime().commands.is_idle());
+    chat.says_nothing();
+}
+
+/// What waited behind a command that was answered as the service left was
+/// never sent. It is given up in time all the same.
+#[test]
+fn what_waits_behind_an_answered_command_is_given_up_too() {
+    let mut chat = Chat::open();
+    chat.give(Command::SetModel {
+        model: "opus".into(),
+        reasoning: None,
+    });
+    chat.say("Run the tests");
+    chat.runtime().handle().unwrap().disconnect_for_test();
+    chat.connection_ends();
+    settle(&mut chat.app, chat.card, Ok(()));
+    assert!(chat.going().is_empty());
+    chat.says_nothing();
+
+    end_the_silence(&mut chat.app);
+    settle(
+        &mut chat.app,
+        chat.card,
+        Err("fixture: the chat is disconnected".into()),
+    );
+    let runtime = chat.runtime();
+    assert!(runtime.commands.is_idle());
+    assert_eq!(runtime.composer.text().trim(), "Run the tests");
 }
 
 /// A chat still connected can turn a command away for a moment. It goes again
@@ -512,7 +621,7 @@ fn a_command_turned_away_goes_again() {
     let sent = &mut chat_runtime_mut(&mut chat.app, chat.card)
         .commands
         .in_flight;
-    sent.as_mut().unwrap().attempts.turned_away = Instant::now().checked_sub(reattach::WAITED_FOR);
+    sent.as_mut().unwrap().attempts.turned_away = Instant::now().checked_sub(UNMENTIONED);
     chat.update(Action::CommandFinished(target, id, Err(turned_away)));
     let runtime = chat.runtime();
     assert!(runtime.commands.is_idle());
@@ -524,21 +633,13 @@ fn a_command_turned_away_goes_again() {
 /// only if the chat isn't in time.
 #[test]
 fn a_first_message_goes_again_before_its_draft_is_back() {
-    let nobody_there = |chat: &mut Chat| {
-        let target = attempt(&chat.app, chat.card).expect("an attempt is out");
-        let refusal = chat::StartFailure {
-            message: "fixture: nobody there".into(),
-            recovery: chat::Recovery::Unreached,
-        };
-        answer_start(&mut chat.app, target, Err(refusal));
-    };
     for comes_back in [true, false] {
         let mut chat = Chat::starting(RETAINED);
         let sent = chat.going();
         assert_eq!(sent.len(), 1);
         chat.service_goes(Fate::NotTaken, true);
         make_attempt(&mut chat.app, chat.card);
-        nobody_there(&mut chat);
+        nobody_is_there(&mut chat.app, chat.card);
         assert!(chat.runtime().queued.is_some());
         chat.says_nothing();
         if comes_back {
@@ -549,9 +650,9 @@ fn a_first_message_goes_again_before_its_draft_is_back() {
             chat.says_nothing();
         } else {
             // An attempt that is out decides whether there is a chat.
-            end_the_wait(&mut chat.app);
+            end_the_silence(&mut chat.app);
             assert!(chat.runtime().queued.is_some());
-            nobody_there(&mut chat);
+            nobody_is_there(&mut chat.app, chat.card);
             let runtime = chat.runtime();
             assert!(runtime.queued.is_none());
             assert_eq!(runtime.composer.text().trim(), "hello");
@@ -562,7 +663,7 @@ fn a_first_message_goes_again_before_its_draft_is_back() {
 /// Another device's service is waited for once it said that it gives way to
 /// the next.
 #[test]
-fn a_remote_service_that_leaves_is_waited_for() {
+fn a_remote_chat_reconnects_quietly_once_its_service_left() {
     for leaves in [true, false] {
         let mut chat = Chat::open();
         crate::app::device_keys::place_card_on(
@@ -577,7 +678,7 @@ fn a_remote_service_that_leaves_is_waited_for() {
             handle.disconnect_for_test();
         }
         chat.connection_ends();
-        assert_eq!(chat.runtime().is_waited_for(), leaves);
+        assert_eq!(chat.runtime().reconnects_quietly(), leaves);
     }
 }
 

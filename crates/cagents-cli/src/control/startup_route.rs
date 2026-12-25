@@ -57,12 +57,24 @@ pub(super) fn run_absent(arguments: Vec<OsString>) {
         "the background service must be gone"
     );
     let _fence = hold_launch_fence();
+    // A route that starts none looks for the one the update brings.
+    let _time = cagents::control::takeover_time::quick();
     let result = run_from_with_staged_lookup(arguments, |_, _| Ok(None));
     assert_eq!(result, ExitCode::FAILURE);
     assert!(
         UnixStream::connect(&socket).is_err(),
         "no background service was started"
     );
+}
+
+/// Runs the public command `arguments`, which may start no daemon, where there
+/// is none and nobody is bringing one: it says so at once.
+pub(super) fn run_unserved(arguments: Vec<OsString>) {
+    let began = Instant::now();
+    let result = run_from_with_staged_lookup(arguments, |_, _| Ok(None));
+    assert_eq!(result, ExitCode::FAILURE);
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(1), "waited {took:?} for nobody");
 }
 
 /// Asserts the JSON errors in `stderr` that report an absent daemon name

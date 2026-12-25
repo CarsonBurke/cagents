@@ -6819,6 +6819,64 @@ fn a_claude_chat_resumed_under_another_id_returns_to_a_terminal() {
     }
 }
 
+/// The daemon opens the CLI of a native Codex thread under the chat's own ID,
+/// so there the terminal from before the resume is the only one with another.
+#[test]
+fn a_codex_chat_resumed_under_another_id_returns_to_its_cli() {
+    // The app records the CLI as the chat's source before it converts the
+    // card, but the writer may coalesce the two into one write.
+    for paired_first in [true, false] {
+        let directory = tempdir().unwrap();
+        let store =
+            StateStore::open(directory.path().join("chat.sqlite3"), boot("chat-boot")).unwrap();
+        let (mut workspace, chat) = agent_workspace(crate::agent::Provider::Codex);
+        let card = workspace.cards[0].id;
+        let source = chat.terminal.as_deref().unwrap().clone();
+        let proof = source.continuity.live_proof().unwrap();
+        let mut lane = SaveLane::default();
+        assert!(lane.save(&store, &workspace).unwrap().refused.is_empty());
+        workspace.cards[0].kind = CardKind::Chat(chat.clone());
+        assert!(lane.save(&store, &workspace).unwrap().refused.is_empty());
+
+        let resumed = crate::chat::Session {
+            id: TerminalId::new(),
+            proof: Some(proof.clone()),
+            terminal: None,
+            ..chat.clone()
+        };
+        store.adopt_chat_identity(card, chat.id, &resumed).unwrap();
+        let view = TerminalSession {
+            id: resumed.id,
+            launch: resumed
+                .launch
+                .terminal_recipe_with_permission_mode(None)
+                .unwrap(),
+            transcript_path: None,
+            resume_hint: None,
+            ..source.clone()
+        };
+        if paired_first {
+            workspace.cards[0].kind = CardKind::Chat(crate::chat::Session {
+                terminal: Some(Box::new(view.clone())),
+                ..resumed
+            });
+            assert!(lane.save(&store, &workspace).unwrap().refused.is_empty());
+        }
+        workspace.cards[0].kind = CardKind::Terminal(view.clone());
+        let commit = lane.save(&store, &workspace).unwrap();
+
+        assert!(commit.refused.is_empty(), "{:?}", commit.refused);
+        assert_eq!(
+            store.load_card(card, Some(&proof)).unwrap().unwrap().kind,
+            CardKind::Terminal(view.clone())
+        );
+        let claimed = store.claimed_transcript_names().unwrap();
+        for terminal in [source.id, view.id] {
+            assert!(claimed.names.contains(&terminal.to_string()));
+        }
+    }
+}
+
 /// The daemon resumes a Claude chat's terminal under the mode the provider
 /// last confirmed. Refusing that recipe left the window on a terminal
 /// while storage kept the retired chat, for every mode Claude can report.
@@ -7972,6 +8030,67 @@ fn normal_snapshot_cannot_replace_stable_terminal_identity() {
     let error = card_refusal(lane.save(&store, &next), next.cards[0].id);
 
     assert!(matches!(error, StoreError::InvalidState(_)));
+}
+
+/// Restart gives a terminal another ID. A window where nobody pressed it only
+/// finds the new terminal in its pane, perhaps after several restarts, and has
+/// to save it over the one it holds. One from before that, or from another
+/// pane, is still refused.
+#[test]
+fn a_terminal_restarted_in_another_window_saves_over_the_one_before() {
+    let directory = tempdir().unwrap();
+    let boot_id = boot("boot-a");
+    let store = StateStore::open(directory.path().join("state.sqlite3"), boot_id.clone()).unwrap();
+    let mut workspace = workspace_with_terminal(&boot_id);
+    let card = workspace.cards[0].id;
+    let CardKind::Terminal(first) = workspace.cards[0].kind.clone() else {
+        panic!("expected terminal card");
+    };
+    let restarted = |before: &TerminalSession| {
+        let id = TerminalId::new();
+        TerminalSession {
+            id,
+            recovery_origin: Some(before.recovery_origin.unwrap_or(before.id)),
+            predecessor: Some(before.id),
+            transcript_path: Some(format!("/transcripts/{id}.log").into()),
+            ..before.clone()
+        }
+    };
+    let second = restarted(&first);
+    let third = restarted(&second);
+    let fourth = restarted(&third);
+    let unrelated = restarted(&TerminalSession {
+        id: TerminalId::new(),
+        ..first.clone()
+    });
+    let mut lane = SaveLane::default();
+    lane.save(&store, &workspace).unwrap();
+
+    for (shown, stored) in [
+        (&second, &second),
+        (&fourth, &fourth),
+        (&third, &fourth),
+        (&first, &fourth),
+        (&unrelated, &fourth),
+    ] {
+        workspace.cards[0].kind = CardKind::Terminal(shown.clone());
+        let refused = lane.save(&store, &workspace).unwrap().refused;
+        assert_eq!(refused.is_empty(), shown.id == stored.id, "{refused:?}");
+        let held = store.load_card(card, None).unwrap().unwrap().kind;
+        assert!(
+            matches!(&held, CardKind::Terminal(held) if held.id == stored.id),
+            "{held:?}"
+        );
+    }
+
+    let claimed = store.claimed_transcript_names().unwrap();
+    for terminal in [&first, &second, &fourth] {
+        assert!(
+            claimed.names.contains(&terminal.id.to_string()),
+            "{}: {claimed:?}",
+            terminal.id
+        );
+    }
 }
 
 #[test]

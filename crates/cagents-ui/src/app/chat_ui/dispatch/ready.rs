@@ -459,7 +459,7 @@ impl Cagents {
                             && snapshot.turn_generation < previous.turn_generation);
                     // What went over the lost connection goes again, where the
                     // chat can tell what it has.
-                    let goes_again = runtime.is_waited_for()
+                    let goes_again = runtime.reconnects_quietly()
                         || runtime.commands.has_put_off()
                         || runtime.commands.awaits_chat();
                     if other_daemon || !provider_ran_on {
@@ -784,8 +784,9 @@ impl Cagents {
                 let confirmed = (confirmed_idle_resume || confirmed_reconnect) && !disconnected;
                 let mut idle_resume_action = None;
                 if let Some(runtime) = self.chat_card_runtime_mut(target)
-                    && let Some(&(attempted, _)) = runtime.idle_resume.as_ref()
+                    && let Some((waits_for, _)) = runtime.idle_resume.as_mut()
                 {
+                    let attempted = *waits_for.get_or_insert(target);
                     if !confirmed || attempted != target {
                         self.end_idle_resume(attempted);
                     } else if runtime.snapshot.ready || runtime.silently_parked() {
@@ -1174,12 +1175,12 @@ impl Cagents {
                     runtime.set_disconnected(!runtime.resume_failed);
                     runtime.connect.fail();
                     runtime.retry_saved_view();
-                    let waited_for = runtime.is_waited_for();
+                    let quiet = runtime.reconnects_quietly();
                     self.end_idle_resume(target);
-                    self.observe_agent_activity_for_card(target.card, None);
-                    let given_up = if waited_for {
+                    let given_up = if quiet {
                         Task::none()
                     } else {
+                        self.observe_agent_activity_for_card(target.card, None);
                         self.give_up_put_off(target)
                     };
                     let coming_up = if coming_up {

@@ -272,6 +272,14 @@ fn round_trip(stream: &mut UnixStream, message: &[u8]) {
     assert_eq!(reply, message);
 }
 
+/// Waits for the other side to end `stream` without another byte. The signal
+/// that a child of any test has ended interrupts a read with a deadline: this
+/// reads on, where a single `read` fails.
+#[track_caller]
+fn assert_ends(stream: &mut UnixStream) {
+    assert_eq!(stream.read_to_end(&mut Vec::new()).unwrap(), 0);
+}
+
 #[test]
 fn frames_arrive_whole_however_the_pipe_cuts_them() {
     let mut outbound = Outbound::default();
@@ -473,7 +481,7 @@ fn a_replaced_daemon_is_reached_over_the_same_session() {
             connection.shutdown(std::net::Shutdown::Both).unwrap();
         }
         for stream in &mut streams {
-            assert_eq!(stream.read(&mut [0; 1]).unwrap(), 0);
+            assert_ends(stream);
         }
     }
     assert_eq!(bridge.sessions.load(Ordering::SeqCst), 1);
@@ -1029,7 +1037,7 @@ fn a_device_known_down_fails_unattended_connections_without_dialling() {
         });
     for _ in 0..3 {
         let mut client = unattended.connect();
-        assert_eq!(client.read(&mut [0]).unwrap(), 0);
+        assert_ends(&mut client);
         let stream = unattended.transport.newest_stream().unwrap();
         let error = failed_request_error(
             &unattended.transport.device,
@@ -1106,7 +1114,7 @@ fn an_unattended_replacement_on_an_explicit_bridge_honors_down_backoff() {
     // Advance the clock past the 15 s backoff: the silent session is replaced
     // and its open connection ends so its owner can reconnect.
     *clock.lock().unwrap() = base + Duration::from_secs(20);
-    assert_eq!(open.read(&mut [0; 1]).unwrap(), 0);
+    assert_ends(&mut open);
     assert_eq!(bridge.sessions.load(Ordering::SeqCst), 2);
     assert_eq!(destination().down_reason(*clock.lock().unwrap()), None);
     held.store(false, Ordering::SeqCst);
@@ -1244,7 +1252,7 @@ fn admission_down_records_down_until_and_clears_on_subsequent_stream() {
     );
 
     let mut blocked = unattended.connect();
-    assert_eq!(blocked.read(&mut [0]).unwrap(), 0);
+    assert_ends(&mut blocked);
     let stream = unattended.transport.newest_stream().unwrap();
     let failure = stream.failure();
     assert!(
@@ -1266,7 +1274,7 @@ fn admission_down_records_down_until_and_clears_on_subsequent_stream() {
     // A later non-down refusal also reports `down_until == None`.
     absent.store(true, Ordering::SeqCst);
     let mut refused = unattended.connect();
-    assert_eq!(refused.read(&mut [0]).unwrap(), 0);
+    assert_ends(&mut refused);
     let absent_stream = unattended.transport.newest_stream().unwrap();
     let absent_failure = absent_stream.failure();
     assert!(absent_failure.daemon_missing);
@@ -1316,7 +1324,7 @@ fn a_connection_that_waited_on_a_failed_dial_fails_with_it() {
     let now = SystemTime::now();
     destination().record_down(reason, now, now).unwrap();
     drop(dial);
-    assert_eq!(client.read(&mut [0]).unwrap(), 0);
+    assert_ends(&mut client);
     let stream = bridge.transport.newest_stream().unwrap();
     assert!(
         matches!(silence(&stream, &stream.failure()), Some(Silence::Unreachable(recorded)) if recorded.to_string() == reason)
@@ -1369,7 +1377,7 @@ fn peer_offline_is_recorded_before_the_waiting_connection_ends() {
         })
     });
     let mut client = bridge.connect();
-    assert_eq!(client.read(&mut [0]).unwrap(), 0);
+    assert_ends(&mut client);
     let stream = bridge.transport.newest_stream().unwrap();
     assert_eq!(
         stream.failure().diagnostic(stream.carrier()).as_deref(),
@@ -1405,7 +1413,7 @@ fn a_relayed_session_keeps_its_path_and_latency_on_the_stream() {
         Ok(link)
     });
     let mut client = bridge.connect();
-    assert_eq!(client.read(&mut [0]).unwrap(), 0);
+    assert_ends(&mut client);
     let stream = bridge.transport.newest_stream().unwrap();
     assert_eq!(stream.carrier().connection(), Some(connection));
     assert_eq!(
@@ -1524,7 +1532,7 @@ fn a_device_window_uses_its_carrier_for_both_start_policies_and_teardown() {
     );
     context.close();
     for mut stream in open {
-        assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+        assert_ends(&mut stream);
     }
     assert_eq!(settled.load(Ordering::Relaxed), 2);
 }
@@ -1707,7 +1715,7 @@ fn a_silent_session_ends_its_connections_once_another_reaches_the_device() {
     let mut open = bridge.connect();
     round_trip(&mut open, b"before the link died");
     held.store(true, Ordering::SeqCst);
-    assert_eq!(open.read(&mut [0; 1]).unwrap(), 0);
+    assert_ends(&mut open);
     assert_eq!(bridge.sessions.load(Ordering::SeqCst), 2);
     let mut again = bridge.connect();
     round_trip(&mut again, b"after connecting again");
@@ -1765,7 +1773,7 @@ fn a_silent_session_is_replaced_once_the_device_can_be_reached_again() {
     let mut open = bridge.connect();
     round_trip(&mut open, b"before the link died");
     held.store(true, Ordering::SeqCst);
-    assert_eq!(open.read(&mut [0; 1]).unwrap(), 0);
+    assert_ends(&mut open);
     assert_eq!(bridge.sessions.load(Ordering::SeqCst), 3);
     held.store(false, Ordering::SeqCst);
 }
@@ -1838,7 +1846,7 @@ fn a_wake_replaces_a_dead_link_without_waiting_for_the_next_check() {
     let mut asked = bridge.connect();
     round_trip(&mut asked, b"asked on waking");
     assert!(woke.elapsed() < PING_DEADLINE, "{:?}", woke.elapsed());
-    assert_eq!(open.read(&mut [0; 1]).unwrap(), 0);
+    assert_ends(&mut open);
     assert_eq!(bridge.sessions.load(Ordering::SeqCst), 2);
     held.store(false, Ordering::SeqCst);
 }
@@ -1927,7 +1935,7 @@ fn a_network_that_returns_after_a_wake_is_tried_again_soon() {
     round_trip(&mut open, b"before the sleep");
     held.store(true, Ordering::SeqCst);
     bridge.sleep();
-    assert_eq!(open.read(&mut [0; 1]).unwrap(), 0);
+    assert_ends(&mut open);
     let attempts = attempts.lock().unwrap();
     assert_eq!(attempts.len(), 5);
     let after = |index: usize| attempts[index].duration_since(attempts[index - 1]);
@@ -2000,9 +2008,10 @@ fn a_reply_sent_just_before_the_daemon_closes_arrives_whole() {
     let mut buffer = vec![0u8; 16 * 1024];
     loop {
         thread::sleep(Duration::from_millis(5));
-        match stream.read(&mut buffer).unwrap() {
-            0 => break,
-            count => received += count,
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => received += count,
+            Err(error) => assert_eq!(error.kind(), io::ErrorKind::Interrupted, "{error}"),
         }
     }
     assert_eq!(received, REPLY);
@@ -2220,9 +2229,10 @@ impl Attended {
             if let Some(frame) = self.decoder.next().unwrap() {
                 return Some(frame);
             }
-            match self.window.read(&mut buffer).unwrap() {
-                0 => return None,
-                count => self.decoder.extend(&buffer[..count]),
+            match self.window.read(&mut buffer) {
+                Ok(0) => return None,
+                Ok(count) => self.decoder.extend(&buffer[..count]),
+                Err(error) => assert_eq!(error.kind(), io::ErrorKind::Interrupted, "{error}"),
             }
         }
     }

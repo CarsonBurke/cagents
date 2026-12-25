@@ -1,0 +1,16 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::StartUpdate"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::StartUpdateReply"
+  },
+  "containers": {
+    "cagents::terminal::ipc::named::StartUpdate": {
+      "Newtype": "Str"
+    },
+    "cagents::terminal::ipc::named::StartUpdateReply": {
+      "Newtype": "Str"
+    }
+  }
+}

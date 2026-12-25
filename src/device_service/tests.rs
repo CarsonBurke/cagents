@@ -3418,14 +3418,14 @@ fn repository_reads_carry_the_shared_settings() {
     assert_ne!(settings(&bare), git_read::NO_FOUND_BARE_REPOSITORY);
 }
 
-/// `daemon upgrade` works only in an installation on Linux; elsewhere the
+/// `update` goes on to an installed version only on Linux; elsewhere the
 /// command's own service has to be started in place of the older one.
 #[test]
 fn an_older_service_is_updated_by_the_command_that_can() {
     let terminal = "in a terminal outside cagents";
     assert_eq!(
         update_command(true, terminal),
-        "Run `cagents daemon upgrade` in a terminal outside cagents to update it."
+        "Run `cagents update` in a terminal outside cagents to update it."
     );
     assert_eq!(
         update_command(false, terminal),
