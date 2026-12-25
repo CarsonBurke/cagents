@@ -148,6 +148,20 @@ pub(crate) struct ConversationClaim {
     token: [u8; 32],
 }
 
+/// An unsettled ordinary conversation hand-over left by an earlier courier.
+pub(crate) struct OrphanedConversationClaim {
+    pub(crate) claim: ConversationClaim,
+    pub(crate) settled_ms: u64,
+    pub(crate) messages: Vec<Message>,
+    /// When siblings from the same `(session, settled_ms)` batch were already
+    /// settled or read before recovery, the full batch in delivery order
+    /// (normalized to pending state) for `delivered_frames` lookup.
+    pub(crate) settled_batch: Vec<Message>,
+}
+
+const ORPHANED_CLAIM: &str = "state = 'delivered' AND typeof(delivery_claim) = 'blob'
+     AND length(delivery_claim) = 32 AND substr(delivery_claim, 1, 16) <> ?1";
+
 impl ConversationClaim {
     /// The claim of those among `ids`, and that of the others.
     pub(crate) fn partition(self, ids: &[MessageId]) -> (Self, Self) {
@@ -1228,7 +1242,7 @@ impl Registry {
         claim: &ConversationClaim,
         outcome: ClaimOutcome,
     ) -> Result<(), AcceptanceError> {
-        self.try_claim_write(|db| {
+        self.try_claim_op(|db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let mut failed_row = None;
             {
@@ -1262,6 +1276,102 @@ impl Registry {
         })
     }
 
+    /// Unsettled ordinary conversation hand-overs left by earlier couriers,
+    /// grouped by claim token, delivered session and claim timestamp, with
+    /// each batch ordered as `deliverable_to` delivered it.
+    pub(crate) fn orphaned_conversation_claims(
+        &mut self,
+        courier: uuid::Uuid,
+    ) -> Result<Vec<OrphanedConversationClaim>, AcceptanceError> {
+        let epoch = courier.as_bytes().as_slice();
+        self.try_claim_op(|db| {
+            let mut grouped: BTreeMap<_, Vec<Message>> = BTreeMap::new();
+            {
+                let mut query = db.prepare_cached(&format!(
+                    "SELECT {COLUMNS}, delivery_claim, settled_ms FROM messages
+                     WHERE {ORPHANED_CLAIM} AND exact_recipient IS NULL
+                     ORDER BY created_ms, rowid"
+                ))?;
+                let rows = query.query_map([epoch], |row| {
+                    let msg = message(row)?;
+                    let raw_token: Vec<u8> = row.get(12)?;
+                    let token = <[u8; 32]>::try_from(raw_token).map_err(|_| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            12,
+                            rusqlite::types::Type::Blob,
+                            "stored delivery claim is not 32 bytes".into(),
+                        )
+                    })?;
+                    let settled_ms: Option<i64> = row.get(13)?;
+                    Ok((msg, token, settled_ms))
+                })?;
+                for row in rows {
+                    let (mut msg, token, settled_ms) = row?;
+                    let (Some(session), Some(settled_ms)) =
+                        (msg.to.session, settled_ms.map(|ms| ms as u64))
+                    else {
+                        continue;
+                    };
+                    msg.state = State::Pending;
+                    grouped
+                        .entry((token, session, settled_ms))
+                        .or_default()
+                        .push(msg);
+                }
+            }
+            if grouped.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut siblings = db.prepare_cached(&format!(
+                "SELECT {COLUMNS} FROM messages
+                 WHERE delivered_session = ?1 AND settled_ms = ?2
+                   AND exact_recipient IS NULL AND state IN ('delivered', 'read')
+                   AND (delivery_claim IS NULL OR delivery_claim = ?3)
+                   AND recipient_lineage IS ?4
+                 ORDER BY created_ms, rowid"
+            ))?;
+            let mut claims = Vec::with_capacity(grouped.len());
+            for ((token, session, settled_ms), messages) in grouped {
+                let ids = messages.iter().map(|msg| msg.id).collect();
+                let is_cagents = messages.first().is_some_and(|msg| msg.from.is_cagents());
+                let recipient_lineage = messages.first().and_then(|msg| msg.to.lineage);
+                let mut batch: Vec<Message> = siblings
+                    .query_map(
+                        params![
+                            session.to_string(),
+                            settled_ms as i64,
+                            token.as_slice(),
+                            Recipient(recipient_lineage),
+                        ],
+                        message,
+                    )?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+                    .into_iter()
+                    .filter(|msg| msg.from.is_cagents() == is_cagents)
+                    .collect();
+                let settled_batch = if batch.len() > messages.len() {
+                    for msg in &mut batch {
+                        msg.state = State::Pending;
+                    }
+                    batch
+                } else {
+                    Vec::new()
+                };
+                claims.push(OrphanedConversationClaim {
+                    claim: ConversationClaim {
+                        ids,
+                        session,
+                        token,
+                    },
+                    settled_ms,
+                    messages,
+                    settled_batch,
+                });
+            }
+            Ok(claims)
+        })
+    }
+
     /// Recover hand-overs whose answers were never durably settled by a
     /// previous courier. Legacy tokens cannot tell those apart from settled
     /// deliveries. The current courier may claim messages during recovery.
@@ -1272,15 +1382,13 @@ impl Registry {
         &mut self,
         courier: uuid::Uuid,
     ) -> Result<(), AcceptanceError> {
-        const ORPHANED: &str = "state = 'delivered' AND typeof(delivery_claim) = 'blob'
-             AND length(delivery_claim) = 32 AND substr(delivery_claim, 1, 16) <> ?1";
         const RESET: &str = "UPDATE messages SET delivery_claim = NULL,
              state = CASE WHEN exact_recipient IS NULL THEN 'pending' ELSE state END,
              delivered_session = CASE WHEN exact_recipient IS NOT NULL THEN delivered_session END,
              settled_ms = CASE WHEN exact_recipient IS NOT NULL THEN settled_ms END";
         let epoch = courier.as_bytes().as_slice();
-        self.try_claim_write(|db| {
-            match db.execute(&format!("{RESET} WHERE {ORPHANED}"), [epoch]) {
+        self.try_claim_op(|db| {
+            match db.execute(&format!("{RESET} WHERE {ORPHANED_CLAIM}"), [epoch]) {
                 Ok(_) => return Ok(()),
                 Err(error) if row_constraint(&error) => {}
                 Err(error) => return Err(error),
@@ -1289,10 +1397,13 @@ impl Registry {
             // A row-specific write error must leave the other old claims
             // recoverable. Recheck the predicate for every individual write.
             let rows = db
-                .prepare(&format!("SELECT rowid FROM messages WHERE {ORPHANED}"))?
+                .prepare(&format!(
+                    "SELECT rowid FROM messages WHERE {ORPHANED_CLAIM}"
+                ))?
                 .query_map([epoch], |row| row.get::<_, i64>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            let mut reset = db.prepare(&format!("{RESET} WHERE {ORPHANED} AND rowid = ?2"))?;
+            let mut reset =
+                db.prepare(&format!("{RESET} WHERE {ORPHANED_CLAIM} AND rowid = ?2"))?;
             let mut failure = None;
             for rowid in rows {
                 match reset.execute(params![epoch, rowid]) {
@@ -1309,15 +1420,18 @@ impl Registry {
 
     /// A conversation has already answered. Queue a retry on contention so
     /// the registry and the sender need not wait out the normal busy timeout.
-    fn try_claim_write(
+    fn try_claim_op<T>(
         &mut self,
-        write: impl FnOnce(&mut Connection) -> rusqlite::Result<()>,
-    ) -> Result<(), AcceptanceError> {
+        op: impl FnOnce(&mut Connection) -> rusqlite::Result<T>,
+    ) -> Result<T, AcceptanceError> {
         let mut db =
             super::PragmaOverride::set(&mut self.db, "busy_timeout", 0).map_err(store_error)?;
-        let result = write(&mut db);
+        let result = op(&mut db);
         let restored = db.restore();
-        result.and(restored).map_err(store_error)
+        match (result, restored) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Err(error), _) | (Ok(_), Err(error)) => Err(store_error(error)),
+        }
     }
 
     /// Settles a pending message as given to its recipient agent and accepts
@@ -2976,6 +3090,91 @@ mod tests {
             registry.message(live.id).unwrap().unwrap().state,
             State::Delivered
         );
+    }
+
+    #[test]
+    fn orphaned_conversation_claims_groups_batches_and_captures_settled_siblings() {
+        let (mut store, _directory) = registry();
+        let session = TerminalId::new();
+        let lineage = Lineage(session);
+        let other_lineage = Lineage(TerminalId::new());
+        let recipient = party(lineage);
+        let first = message(Party::user(), recipient.clone(), 10);
+        let second = message(Party::user(), recipient.clone(), 10);
+        let other = message(Party::user(), party(other_lineage), 10);
+        let third = message(Party::user(), recipient.clone(), 20);
+        let exact = message(Party::user(), recipient.clone(), 30);
+        let live = message(Party::user(), recipient.clone(), 40);
+        let legacy = message(Party::user(), recipient, 50);
+        for entry in [&first, &second, &other, &third, &live, &legacy] {
+            store.post_message(entry).unwrap();
+        }
+        store.post_exact_user_message(&exact, session).unwrap();
+
+        let old_epoch = uuid::Uuid::new_v4();
+        let current_epoch = uuid::Uuid::new_v4();
+        store
+            .deliver_messages(&[first.id, second.id], session, 100, old_epoch)
+            .unwrap();
+        assert!(store.deliver_message(other.id, session, 100).unwrap());
+        store
+            .deliver_messages(&[third.id], session, 200, old_epoch)
+            .unwrap();
+        store
+            .deliver_messages(&[exact.id], session, 300, old_epoch)
+            .unwrap();
+        store
+            .deliver_messages(&[live.id], session, 400, current_epoch)
+            .unwrap();
+        assert!(store.deliver_message(legacy.id, session, 500).unwrap());
+        store
+            .db
+            .execute(
+                "UPDATE messages SET delivery_claim = randomblob(16) WHERE id = ?1",
+                [legacy.id.to_string()],
+            )
+            .unwrap();
+        // Reading one message of the first batch clears its claim while keeping
+        // its original delivery timestamp and session.
+        store
+            .acknowledge_messages(
+                Some(lineage),
+                Some(session),
+                &Receipt {
+                    ids: vec![second.id],
+                },
+                150,
+            )
+            .unwrap();
+
+        let mut orphaned = store.orphaned_conversation_claims(current_epoch).unwrap();
+        orphaned.sort_by_key(|entry| entry.settled_ms);
+        assert_eq!(orphaned.len(), 2);
+
+        assert_eq!(orphaned[0].claim.session, session);
+        assert_eq!(orphaned[0].claim.ids, [first.id]);
+        assert_eq!(orphaned[0].settled_ms, 100);
+        assert_eq!(
+            orphaned[0]
+                .messages
+                .iter()
+                .map(|msg| (msg.id, msg.state))
+                .collect::<Vec<_>>(),
+            [(first.id, State::Pending)]
+        );
+        assert_eq!(
+            orphaned[0]
+                .settled_batch
+                .iter()
+                .map(|msg| (msg.id, msg.state))
+                .collect::<Vec<_>>(),
+            [(first.id, State::Pending), (second.id, State::Pending)]
+        );
+
+        assert_eq!(orphaned[1].claim.session, session);
+        assert_eq!(orphaned[1].claim.ids, [third.id]);
+        assert_eq!(orphaned[1].settled_ms, 200);
+        assert!(orphaned[1].settled_batch.is_empty());
     }
 
     #[test]
