@@ -714,10 +714,9 @@ fetches main's by itself, and pushing a tag any other way skips these checks.
    once FILE says that the [canaries](#canaries) passed. It asks you to type the
    version (`--yes` skips that), then runs `scripts/publish-release --offer`,
    which downloads every asset again and repeats the checks of publication on
-   them, except the smoke install. It refuses if the metadata hasn't the digest
-   that was rehearsed, or for a local release the signed bundle's; if a file
-   list or pieces are missing for either platform; if FILE is not about this
-   version and digest; if any asset changes while it reads them; or if the
+   them, except the smoke install. It refuses if FILE is not about this version
+   and the digest GitHub gives for its metadata; if a file list or pieces are
+   missing for either platform; if any asset changes while it reads them; or if the
    release was offered before and [taken back](#taking-a-release-back). It then
    ends the prerelease, makes the release GitHub's latest and notes in its
    description that it was offered, in one request, and every installed cagents
@@ -1162,10 +1161,11 @@ temporary token; revoke it once the run is done. Merge that line before
 cutting 0.2.4, which the security key signs. From 0.2.5 on, Actions signs.
 
 The rehearsal record lives on the build host, which agents running as the
-same user can write, and promotion uses your own `gh` login. It stops a
-release from being published before its update was rehearsed, or published or
-offered with other bytes than were rehearsed, by mistake; like the checks above, it does not stop
-someone who can already publish on GitHub.
+same user can write, and promotion uses your own `gh` login. It stops
+`publish` from publishing a release before its update was rehearsed, or with
+other bytes than were rehearsed, by mistake. What the canaries showed does the
+same for the offer, of the bytes they downloaded. Like the checks above,
+neither stops someone who can already publish on GitHub.
 
 What this does not protect against: GitHub, and whoever can administer the
 repository, are trusted. A holder of an admin or write token can push a tag
