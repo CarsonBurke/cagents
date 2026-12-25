@@ -2197,10 +2197,11 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
         for (index, (stop, lines)) in stops.iter().zip(lines).enumerate() {
             // A link of text that shows nothing yet keeps its place.
             let bounds = enclosing(lines).map_or(layout.bounds(), |lines| lines + origin);
-            operation.focusable(
-                Some(&stop.id),
+            links::operate(
+                operation,
+                &stop.id,
                 bounds,
-                &mut StopFocus {
+                StopFocus {
                     focused: focused_link,
                     index,
                 },
@@ -2245,6 +2246,13 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             let in_view = layout.bounds().intersection(viewport).is_some();
             let active_frame = flow_layout::active_redraw_frame(self.target);
             if in_view {
+                if state
+                    .inlines
+                    .as_ref()
+                    .is_some_and(|inlines| !inlines.formulas.is_empty())
+                {
+                    math::frame(*now);
+                }
                 state.last_visible_frame = active_frame;
                 if active_frame.is_some() {
                     flow_layout::note_scroll(self.target, viewport.y);

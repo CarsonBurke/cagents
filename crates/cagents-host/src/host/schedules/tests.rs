@@ -1840,7 +1840,9 @@ mod service {
         fixture.exit(&chat);
         fixture.host.lock().unwrap().chats.remove(&chat.id);
         let mut session = chat.session.clone();
-        session.native_continuity = chat::NativeContinuity::retained_actor_for(Provider::Claude);
+        session.native_continuity = chat::NativeContinuity::RetainedClaudeActor {
+            protocol: chat::NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+        };
         session.proof.as_mut().unwrap().boot_id = crate::model::BootId::new("earlier-boot");
 
         crate::host::client::process_request(
@@ -1869,8 +1871,9 @@ mod service {
         let chat = fixture.chat(true, false);
         fixture.exit(&chat);
         let mut conversation = chat.session.clone();
-        conversation.native_continuity =
-            chat::NativeContinuity::retained_actor_for(Provider::Claude);
+        conversation.native_continuity = chat::NativeContinuity::RetainedClaudeActor {
+            protocol: chat::NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+        };
         conversation.proof.as_mut().unwrap().boot_id = crate::model::BootId::new("earlier-boot");
         let registry = agent_execution::registry(&fixture.host).unwrap();
         fixture

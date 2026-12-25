@@ -2890,19 +2890,32 @@ impl Cagents {
                         "Created pull request {url}"
                     )));
                     let promoted = match dialog.candidate {
-                        Some(candidate) => self.promote_candidate(candidate, url.to_string()),
+                        Some(candidate) => self.promote_candidate(candidate, url.to_string(), None),
                         None => Task::none(),
                     };
-                    let reread = self
-                        .show_created_pull_request(dialog.project_id, pull_request.as_deref());
-                    // Only the page waits for an open dialog: the form this
-                    // answers may itself be open again.
-                    let open = cosmic::task::message(Message::OpenCreatedPullRequest(url));
-                    Task::batch([promoted, open, reread])
+                    let shown =
+                        self.show_pull_request(dialog.project_id, url, pull_request.as_deref());
+                    Task::batch([promoted, shown])
                 }
-                Ok(PullRequestCreationOutcome::NotCreated { failure }) => {
-                    self.status = Some(super::pull_request_cards::not_created_notice(&failure));
-                    self.restore_pull_request_dialog(dialog, generation)
+                Ok(PullRequestCreationOutcome::NotCreated { failure, existing }) => {
+                    let promoted = existing.as_deref().map_or_else(Task::none, |existing| {
+                        self.promote_to_existing(&dialog, existing)
+                    });
+                    let shown = match existing {
+                        Some(existing) if dialog.is_said_by(&existing) => {
+                            let url = existing.url.clone();
+                            self.status = Some(TransientNotice::success(Raised::Asked, format!(
+                                "This pull request exists already: {url}"
+                            )));
+                            self.show_pull_request(dialog.project_id, url, Some(&existing))
+                        }
+                        _ => {
+                            self.status =
+                                Some(super::pull_request_cards::not_created_notice(&failure));
+                            self.restore_pull_request_dialog(dialog, generation)
+                        }
+                    };
+                    Task::batch([promoted, shown])
                 }
                 Ok(PullRequestCreationOutcome::OutcomeUnknown { failure }) => {
                     self.status = Some(

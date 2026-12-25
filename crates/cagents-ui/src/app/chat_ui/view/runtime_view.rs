@@ -903,12 +903,30 @@ impl Runtime {
         let (shown, words) =
             self.closing_line(glyph, label.clone(), failure.is_some(), selected)?;
         let named = failure.is_none() && words != label;
-        let row = activity_row(shown, words, failure);
+        let elapsed = selected
+            .is_none()
+            .then(|| self.closing_elapsed(shown))
+            .flatten();
+        let row = activity_row(shown, words, elapsed, failure);
         Some(if named {
             crate::ui_controls::labelled(row, label)
         } else {
             row
         })
+    }
+
+    /// How long the turn under way has taken, for a closing line that alone
+    /// says it is: where a step or a thought does, its own row counts.
+    pub(super) fn closing_elapsed(&self, shown: TurnStateGlyph) -> Option<disclosure::Elapsed> {
+        if shown != TurnStateGlyph::Spinner
+            || !self.snapshot.busy
+            || self.snapshot.has_later
+            || self.stopping_turn()
+        {
+            return None;
+        }
+        self.turn_began
+            .map(|start_ms| disclosure::Elapsed::live(start_ms, self.shared_source_clock()))
     }
 
     /// The settled turn-state row closing an idle transcript (e.g.
@@ -929,6 +947,7 @@ impl Runtime {
             TurnStateGlyph::Icon(outcome.icon()),
             caption,
             Some(full),
+            None,
             again.map(|words| self.closing_schedule_control(words)),
         );
         let mut controls = Vec::new();
@@ -2675,7 +2694,7 @@ impl Runtime {
         // The bar's field names the row the list is at, so the list says
         // first how many it has room for.
         let find_list = self.find_list_view(pane_height, content_width);
-        content.extend(self.find_bar());
+        content.extend(self.find_bar(content_width));
         let covered = find_list.map_or(0.0, |(list, height)| {
             content.push(list);
             height + space::S
@@ -2762,7 +2781,7 @@ impl Runtime {
             match main_transcript {
                 Some(built) => {
                     let preparing_owned: HashSet<Cow<'static, str>> =
-                        if self.scroll_memory.preserve_arrived(None) {
+                        if self.scroll_memory.awaits_rows(None) {
                             snapshot
                                 .items
                                 .iter()
@@ -2919,7 +2938,7 @@ impl Runtime {
                     .center_x(Length::Fill);
                     let preparing: HashSet<Cow<'_, str>> = if self
                         .scroll_memory
-                        .preserve_arrived(self.selected_subagent.as_deref())
+                        .awaits_rows(self.selected_subagent.as_deref())
                     {
                         selected
                             .map_or(snapshot.items.as_slice(), |agent| agent.items.as_slice())
@@ -3976,13 +3995,23 @@ impl Runtime {
         // Where a pane shown in another project works, at every
         // width: it says which files the conversation edits.
         if let Some(works_in) = &place.works_in {
+            // The tightest footer has room for the place alone, which the
+            // folder's icon and the tooltip introduce.
+            let shown = match works_in.strip_prefix("Works in ") {
+                Some(place) if fit == FooterFit::Tight => place,
+                _ => works_in.as_str(),
+            };
+            let label = crate::ui_controls::FadeText::caption(shown.to_owned()).limit(FOOTER_LABEL);
+            let label: Element<'_, Message> = if fit == FooterFit::Tight {
+                crate::ui_controls::labelled(label, works_in.clone())
+            } else {
+                label.into()
+            };
             status.push(crate::interaction::tooltip_above(
                 footer_cell(
                     widget::row::with_children(vec![
                         crate::ui_controls::passive_icon(Icon::Folder.handle(), 12),
-                        crate::ui_controls::FadeText::caption(works_in.clone())
-                            .limit(FOOTER_LABEL)
-                            .into(),
+                        label,
                     ])
                     .spacing(step::GAP_XS)
                     .align_y(Alignment::Center),
@@ -3996,7 +4025,7 @@ impl Runtime {
             let label =
                 crate::ui_controls::FadeText::caption(branch.clone()).limit(fit.label_limit());
             let label = if fit == FooterFit::Narrow {
-                label.least(ACCOUNT_NAME_LEAST)
+                label.least(FOOTER_NAME_LEAST)
             } else {
                 label
             };
@@ -4018,9 +4047,9 @@ impl Runtime {
             Some(footer) if footer.part == DefaultPart::Model => (Some(footer), None),
             footer => (None, footer),
         };
-        let mut engine = Vec::new();
+        let mut controls = SessionControls::default();
         if !self.closed_elsewhere {
-            let (context, controls) = self.session_controls(
+            controls = self.session_controls(
                 transitioning,
                 accounts,
                 offers,
@@ -4029,8 +4058,12 @@ impl Runtime {
                 fit,
                 status_bar,
             );
-            status.extend(context);
-            engine = controls;
+            // The tightest footer sets the account with what the reader acts
+            // on, whose glyphs keep their width while a project's name gives
+            // way beside them.
+            if fit != FooterFit::Tight {
+                status.extend(controls.account.take());
+            }
         }
         let notice = permissions::notice(snapshot).map(|notice| {
             // A narrow footer shows the mark alone, so the tooltip says what
@@ -4130,15 +4163,26 @@ impl Runtime {
             } else if usage.input_tokens + usage.output_tokens > 0 {
                 // Without a context window there is no proportion to draw, so the
                 // figures the provider does report stay legible as text.
-                spend.push(
-                    design::caption(format!(
-                        "{} tokens in · {} out",
-                        token_count(usage.input_tokens),
-                        token_count(usage.output_tokens)
-                    ))
-                    .wrapping(iced::widget::text::Wrapping::None)
-                    .into(),
+                let counts = format!(
+                    "{} tokens in · {} out",
+                    token_count(usage.input_tokens),
+                    token_count(usage.output_tokens)
                 );
+                spend.push(if fit == FooterFit::Tight {
+                    // Their sum, which leaves the model's name its room.
+                    let sum = token_count(usage.input_tokens + usage.output_tokens);
+                    crate::interaction::tooltip_above(
+                        crate::ui_controls::labelled(
+                            crate::ui_controls::FadeText::caption(format!("{sum} tokens")),
+                            counts.clone(),
+                        ),
+                        counts,
+                    )
+                } else {
+                    design::caption(counts)
+                        .wrapping(iced::widget::text::Wrapping::None)
+                        .into()
+                });
             }
         }
         if !cost_shown && let Some((label, tooltip)) = cost {
@@ -4152,22 +4196,50 @@ impl Runtime {
         }
         // A footer with nothing spent yet, as a fresh draft's is, ends on its
         // last picker rather than on an empty cell's inset.
-        if !spend.is_empty() {
-            engine.push(footer_cell(
+        let spend = (!spend.is_empty()).then(|| {
+            footer_cell(
                 widget::row::with_children(spend)
                     .spacing(step::GAP_S)
                     .align_y(Alignment::Center),
-            ));
-        }
+            )
+        });
         // What the reader acts on: a blocked permission and the schedule.
-        let mut actions: Vec<Element<'_, Message>> = notice.into_iter().collect();
+        let mut actions: Vec<Element<'_, Message>> =
+            controls.account.into_iter().chain(notice).collect();
         actions.extend(self.schedule_controls(fit, status_bar.schedule));
         // Every item carries `CONTROL_PADDING` on each side, so the items
         // themselves sit only `GAP_XS` apart, as the composer's controls do.
-        let trailing: Element<'_, Message> = widget::row::with_children(engine)
+        let trailing: Element<'_, Message> = if fit == FooterFit::Tight {
+            // Here the model's name gives way first, then the permission
+            // mode's; the icons, chevrons and context ring stay.
+            let beside = |lead: Option<Element<'a, Message>>,
+                          trail: Option<Element<'a, Message>>,
+                          keep: f32|
+             -> Option<Element<'a, Message>> {
+                match (lead, trail) {
+                    (Some(lead), Some(trail)) => Some(crate::ui_controls::trailing_keeping(
+                        lead,
+                        trail,
+                        step::GAP_XS,
+                        keep,
+                    )),
+                    (lead, trail) => lead.or(trail),
+                }
+            };
+            let mode = beside(controls.permissions, spend, TIGHT_PERMISSIONS_LEAST);
+            beside(controls.model, mode, TIGHT_MODEL_LEAST).unwrap_or_else(|| {
+                widget::row::with_children(Vec::<Element<'a, Message>>::new()).into()
+            })
+        } else {
+            widget::row::with_children(
+                [controls.model, controls.permissions, spend]
+                    .into_iter()
+                    .flatten(),
+            )
             .spacing(step::GAP_XS)
             .align_y(Alignment::Center)
-            .into();
+            .into()
+        };
         let footer_row: Element<'_, Message> = if fit == FooterFit::Wide {
             // The leading group wraps when the place is long; the trailing
             // one holds the footer's far edge. The flex row stays shrink-wide
@@ -4210,16 +4282,28 @@ impl Runtime {
                     step::GAP_XS,
                 )
             };
-            widget::row::with_children(vec![
-                widget::container(crate::ui_controls::shrinkable(leading))
-                    .width(Length::Fill)
-                    .into(),
-                trailing,
-            ])
-            .spacing(step::GAP_S)
-            .align_y(Alignment::Center)
-            .width(Length::Fill)
-            .into()
+            if fit == FooterFit::Tight {
+                // The leading group is little more than glyphs here, so it
+                // is sure of their room while the trailing one, its model's
+                // name first, is cut to the rest.
+                crate::ui_controls::trailing_apart(
+                    leading,
+                    trailing,
+                    step::GAP_S,
+                    TIGHT_LEADING_LEAST,
+                )
+            } else {
+                widget::row::with_children(vec![
+                    widget::container(crate::ui_controls::shrinkable(leading))
+                        .width(Length::Fill)
+                        .into(),
+                    trailing,
+                ])
+                .spacing(step::GAP_S)
+                .align_y(Alignment::Center)
+                .width(Length::Fill)
+                .into()
+            }
         };
         let footer = crate::ui_controls::scrolling_popover(
             footer_row,

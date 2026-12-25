@@ -161,6 +161,15 @@ impl Launch {
             return true;
         }
         if self.provider == Provider::Antigravity {
+            if mode.as_deref() == Some(ANTIGRAVITY_BYPASS) {
+                // Older daemons issued the switch without the session mode.
+                return confirmed.is_ok_and(|mut legacy| {
+                    if let Some(acp) = self.provider.acp() {
+                        write_acp_permission_mode(&mut legacy, self.provider, acp, None);
+                    }
+                    legacy == *recipe
+                });
+            }
             if let Some(range) =
                 crate::agent::antigravity::terminal_permission_override(&recipe.arguments)
             {
@@ -353,6 +362,12 @@ pub(super) fn apply_antigravity_terminal_permission_mode(
     };
     if mode == ANTIGRAVITY_BYPASS {
         apply_native_permission_mode(recipe, provider, ANTIGRAVITY_BYPASS);
+        write_acp_permission_mode(
+            recipe,
+            provider,
+            acp,
+            Some(crate::agent::antigravity::BYPASS_SESSION_MODE),
+        );
         return Ok(());
     }
 

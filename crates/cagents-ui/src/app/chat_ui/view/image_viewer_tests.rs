@@ -593,7 +593,7 @@ fn the_viewer_lets_go_of_the_pixels_the_transcript_sheds() {
     // the place it steps to.
     let shed: [(fn(&mut Runtime), (usize, usize)); 2] = [
         (
-            |runtime| assert_eq!(images::evict_ready(runtime, usize::MAX), usize::MAX - 8),
+            |runtime| assert_eq!(images::make_room([runtime], usize::MAX), usize::MAX - 8),
             (2, 2),
         ),
         // Released caches hold no grouping either, so until the pane shows
@@ -714,6 +714,122 @@ fn a_whole_picture_waiting_for_memory_displaces_other_panes_previews_first() {
     );
 }
 
+/// Making that room takes the previews nobody sees first, wherever they are:
+/// one on screen in another pane stays while there are others to take.
+#[test]
+fn a_whole_picture_takes_the_room_of_previews_out_of_view_first() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let other = live_chat(&mut app, Some("other"));
+    let other_target = chat_runtime(&app, other).target;
+    let runtime = app.chat_runtime_mut(other_target).unwrap();
+    runtime.visible.store(true, Ordering::Relaxed);
+    let elsewhere = show_images(runtime, 2);
+    // The older one, which would go first by age, is the one on screen.
+    runtime.scroll_memory.save_window(None, &[&elsewhere[0].0]);
+    let (card, target, images) = viewing(&mut app);
+    let host = ViewerHost::Pane(target);
+    let (serial, id) = app.image_viewer(host).unwrap().awaiting();
+    // Two 1x1 previews' pixels.
+    drop(app.update(Message::ChatUi(Action::ViewerLoaded(
+        host,
+        serial,
+        id,
+        images::Loaded::Deferred(images::Pressure::on_pixels(8)).into(),
+    ))));
+    let cache = &chat_runtime(&app, other).cache;
+    assert!(cache[&elsewhere[0].0].image.is_some(), "still on screen");
+    assert!(cache[&elsewhere[1].0].image.is_none());
+    let cache = &chat_runtime(&app, card).cache;
+    assert!(
+        cache[&images[0].0].image.is_none(),
+        "the viewer's own pane gives up what is out of view too"
+    );
+    assert!(cache[&images[1].0].image.is_some());
+}
+
+/// A whole picture whose memory never comes free, as when another viewer
+/// holds it, ends in words that say so rather than in loading for good.
+#[test]
+fn a_whole_picture_that_never_gets_its_memory_says_so() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, _) = viewing(&mut app);
+    let host = ViewerHost::Pane(target);
+    let deferred = |app: &mut Cagents| {
+        let (serial, id) = app.image_viewer(host).unwrap().awaiting();
+        drop(app.update(Message::ChatUi(Action::ViewerLoaded(
+            host,
+            serial,
+            id,
+            images::Loaded::Deferred(images::Pressure::on_pixels(4)).into(),
+        ))));
+        serial
+    };
+    let caption = |app: &Cagents| {
+        super::tests::lay_out(chat_runtime(app, card), 900.0, None, &[])
+            .placed_text
+            .into_iter()
+            .map(|(_, text)| text)
+            .find(|text| text.starts_with("Chart 0 · "))
+            .expect("the shown picture's caption")
+    };
+    let first = deferred(&mut app);
+    assert_eq!(caption(&app), "Chart 0 · Loading full size…");
+    let second = deferred(&mut app);
+    assert_ne!(first, second, "it waited for the room previews made");
+    assert_eq!(caption(&app), "Chart 0 · Loading full size…");
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.image_viewer.as_mut().unwrap().wait_no_longer();
+    let last = deferred(&mut app);
+    assert!(
+        caption(&app).starts_with("Chart 0 · Full-size copy unavailable."),
+        "{}",
+        caption(&app)
+    );
+    assert_eq!(
+        app.image_viewer(host).unwrap().awaiting().0,
+        last,
+        "and no read goes on"
+    );
+    assert!(shown(&app, target).is_some(), "the preview stays");
+}
+
+/// A picture stepped to waits for memory as long as any does, however long the
+/// one before it had waited, whose late answer says nothing of it.
+#[test]
+fn a_picture_stepped_to_waits_for_memory_a_while_of_its_own() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, _) = viewing(&mut app);
+    let host = ViewerHost::Pane(target);
+    let awaiting = |app: &Cagents| app.image_viewer(host).unwrap().awaiting();
+    let deferred = |app: &mut Cagents, (serial, id): (u64, String)| {
+        drop(app.update(Message::ChatUi(Action::ViewerLoaded(
+            host,
+            serial,
+            id,
+            images::Loaded::Deferred(images::Pressure::on_pixels(4)).into(),
+        ))));
+    };
+    let first = awaiting(&app);
+    deferred(&mut app, first);
+    let left = awaiting(&app);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.image_viewer.as_mut().unwrap().wait_no_longer();
+
+    drop(app.update(Message::ChatUi(Action::ImageNext(host, true))));
+    let stepped_to = awaiting(&app);
+    deferred(&mut app, left);
+    assert_eq!(awaiting(&app), stepped_to);
+    deferred(&mut app, stepped_to.clone());
+    assert_ne!(awaiting(&app), stepped_to, "it waits");
+    let captions = super::tests::lay_out(chat_runtime(&app, card), 900.0, None, &[]).placed_text;
+    assert!(
+        captions
+            .iter()
+            .any(|(_, text)| text == "Chart 1 · Loading full size…"),
+        "{captions:?}"
+    );
+}
+
 /// The shown image keeps its pixels through memory pressure only while it is
 /// shown: stepping off it lets them go, so they don't hold the budget a
 /// newer image's decode waits on.
@@ -724,7 +840,7 @@ fn stepping_off_an_evicted_image_lets_its_pixels_go() {
     let host = ViewerHost::Pane(target);
     // The oldest image, the one shown, is the first to go.
     let runtime = app.chat_runtime_mut(target).unwrap();
-    assert_eq!(images::evict_ready(runtime, 1), 0);
+    assert_eq!(images::make_room([&mut *runtime], 1), 0);
     assert!(runtime.cache[&images[0].0].image.is_none());
     assert_eq!(
         shown(&app, target),

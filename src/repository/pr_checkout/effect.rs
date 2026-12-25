@@ -128,7 +128,7 @@ impl PinnedDirectories {
 /// Build a Git lock below an already-open administrative directory. Names in
 /// `.git` are not trusted to remain beneath it through a second path lookup.
 pub(super) fn lock_at(root: &fs_safety::Root, relative: &Path) -> Result<GitFileLock, String> {
-    let (parent, mut name) = match fs_safety::open_parent_beneath(root, relative) {
+    let (parent, name) = match fs_safety::open_parent_beneath(root, relative) {
         Ok(parent) => parent,
         Err(error) if error.is_not_found() && relative.starts_with("refs/heads") => {
             // Packed branches need not have any loose-ref parent directory.
@@ -174,24 +174,7 @@ pub(super) fn lock_at(root: &fs_safety::Root, relative: &Path) -> Result<GitFile
         }
         Err(error) => return Err(error.to_string()),
     };
-    name.push(".lock");
-    let (file, temporary) =
-        fs_safety::create_temporary_in(&parent, 0o600).map_err(|error| error.to_string())?;
-    if let Err(error) = fs_safety::rename_new_within(&parent, &temporary, &name) {
-        let _ = fs_safety::unlink_within(&parent, &temporary);
-        return Err(format!(
-            "Git operation is busy; the existing {} was preserved: {error}",
-            Path::new(&name).display()
-        ));
-    }
-    let version = GitFileLock::version(&file.metadata().map_err(|error| error.to_string())?);
-    Ok(GitFileLock {
-        parent,
-        name,
-        file,
-        version,
-        active: true,
-    })
+    GitFileLock::acquire_beneath(&parent, &name)
 }
 
 #[cfg(test)]
