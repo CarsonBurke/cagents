@@ -164,6 +164,18 @@ impl WorkspaceDaemon {
         let socket = RuntimePaths::discover().unwrap().socket;
         let mut client = ControlClient::connect(&socket).unwrap();
         client.authenticate(Authority::default()).unwrap();
+        // It answers before the workspace is open. A candidate only answers
+        // once it has everything, which is what its tests look at.
+        let deadline = Instant::now() + WAIT;
+        while !candidate
+            && matches!(
+                client.startup_state().unwrap(),
+                StartupState::Restoring { .. }
+            )
+        {
+            assert!(Instant::now() < deadline, "{}", daemon_log());
+            thread::sleep(Duration::from_millis(20));
+        }
         (daemon, client)
     }
 }

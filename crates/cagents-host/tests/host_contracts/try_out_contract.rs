@@ -236,4 +236,6 @@ fn a_try_out_reaches_nothing_that_the_copies_name() {
         helper
     );
     assert_eq!(confirmed_chat(&mut client), chat);
+    // The turn ends once it is told to, and the service with it.
+    fs::write(root.join("interrupt-release"), "").unwrap();
 }
