@@ -390,7 +390,7 @@ fn a_refusal_to_wait_for_a_save_goes_when_the_save_ends() {
     let saved = open_saving_editor(&mut app, first);
     drop(app.project_workspace(true));
     assert!(app.focused_repository_is_saving());
-    drop(app.update(Message::RunCommand(Command::FocusPane2)));
+    drop(app.update(Message::RunCommand(Command::ToggleInspector)));
     assert!(said(&app));
     drop(app.update(Message::LifecycleSweep));
     assert!(said(&app), "the save is still running");
@@ -400,7 +400,7 @@ fn a_refusal_to_wait_for_a_save_goes_when_the_save_ends() {
 
     // A pane that is gone saves no more.
     drop(open_saving_editor(&mut app, first));
-    drop(app.update(Message::RunCommand(Command::FocusPane2)));
+    drop(app.update(Message::RunCommand(Command::ToggleInspector)));
     assert!(said(&app));
     app.cards.remove(&first);
     app.resolve_card_notices();
