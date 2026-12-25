@@ -234,11 +234,33 @@ stream. Each transport carries eight streams, below sshd's default
 connecting separately. Where SSH cannot share a connection, each stream
 connects separately under your own configuration, as before.
 
-Closing the window leaves the device's jobs running. When the connection is
+Closing the window doesn't stop the device's terminals and agents, but the
+device itself may. A Linux computer stops an account's programs, the background
+service and its terminals and agents included, soon after the account's last
+sign-out: 10 seconds later, unless its `logind.conf` says otherwise. Your
+connection ending counts as one when you aren't signed in there some other way,
+whether you close your last window on the device or this computer goes to sleep
+and the device notices that it is gone. To keep them running, turn lingering on
+once for your account, in a terminal on the device:
+
+```sh
+loginctl enable-linger
+```
+
+If the device refuses, an administrator can run
+`sudo loginctl enable-linger NAME` with your account's name there. Your
+account's programs then go on while you're signed out, and those set to start
+with it start when the computer does. `loginctl show-user "$USER" -p Linger`
+says whether it is on, and `loginctl disable-linger` turns it off again.
+
+When the connection is
 lost, as when this computer sleeps or changes network, a banner says so, and
 open terminals and chats reconnect by themselves once the device answers. Chats
 and terminals rejoin only what still runs there; otherwise a chat keeps
-**Reconnect** and a terminal **Retry**. Startup failures identify the selected device and include
+**Reconnect** and a terminal **Retry**. When this computer wakes, a window asks
+the device at once whether their connection still works, and tries another
+after three seconds without an answer. One that does answer is kept, with
+everything under way on it. Startup failures identify the selected device and include
 SSH diagnostics. When SSH itself cannot reach the device (no answer within its
 15-second connect timeout, a name that does not resolve, a refused login), the
 window or command says so after that one attempt, with SSH's reason. A device
@@ -263,6 +285,11 @@ connection banner; a switch or new window that failed shows it in the window you
 started from, one device at a time. When this computer cannot update the
 device, such as one whose cagents was not installed with `install.sh`, the
 banner says why instead of offering to.
+
+A device that hears nothing from a window for two and a half minutes, as when
+the window's computer went to sleep, ends that window's connections itself. The
+person then no longer counts as reading there, and other windows can size its
+terminals.
 
 ## Links to a device's localhost
 
@@ -510,12 +537,3 @@ with. When `unlink` reaches the device, the device
 closes that computer's connections at once, as it does when a device is linked
 again with a new key. Unlinking deletes the key here at once, so no connection
 can be proved again even when the device cannot be reached to forget it.
-
-## Explicit daemon endpoints
-
-Resolve the device at the start of an operation and pass its
-`DeviceEndpoint` into the worker. The status-bar stats subscription gets its
-endpoint from `device::registry().primary()`. Every reconnect uses that same
-endpoint's `existing_socket_path()` so the watch can wait for the daemon
-without starting it. As channels gain device assignments, resolve the channel's
-device at the same boundary and carry that endpoint through each request.

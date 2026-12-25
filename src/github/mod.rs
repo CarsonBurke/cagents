@@ -1,8 +1,11 @@
 //! GitHub adapters that use the shared library's checkout and UI services.
 
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
-use crate::repository::{CancellationToken, ProcessExecutor, RemoteRecord, RepositoryService};
+use crate::{
+    process::{CancellationToken, ProcessExecutor},
+    repository::{RemoteRecord, RepositoryService},
+};
 
 pub use cagents_repository::github::*;
 
@@ -33,7 +36,17 @@ pub mod review_requests {
     }
 }
 
+/// The repository `worktree` pushes `branch` to.
 pub fn worktree_head_repository(
+    worktree: &Path,
+    branch: &str,
+    cancellation: &CancellationToken,
+) -> Option<GitHubRepoKey> {
+    pushed_repository(&GitHubService::system("gh"), worktree, branch, cancellation)
+}
+
+fn pushed_repository<E: ProcessExecutor>(
+    gh: &GitHubService<E>,
     worktree: &Path,
     branch: &str,
     cancellation: &CancellationToken,
@@ -42,29 +55,36 @@ pub fn worktree_head_repository(
     let remote = RepositoryService::system("git")
         .branch_remote(worktree, &branch, cancellation)
         .ok()??;
-    published_repository(&remote)
+    gh.remote_repository(worktree, &published_url(remote)?, cancellation)
 }
 
 /// [`worktree_head_repository`] for each checkout and its branch, in their
 /// order. One command answers all of a repository's usual checkouts.
-pub fn worktree_head_repositories<'a, E: ProcessExecutor>(
+pub fn worktree_head_repositories<'a, E: ProcessExecutor, G: ProcessExecutor>(
     service: &RepositoryService<E>,
+    gh: &GitHubService<G>,
     checkouts: impl IntoIterator<Item = (&'a Path, &'a str)>,
     cancellation: &CancellationToken,
 ) -> Vec<Option<GitHubRepoKey>> {
-    service
-        .branch_remotes(checkouts, cancellation)
+    let checkouts = checkouts.into_iter().collect::<Vec<_>>();
+    let remotes = service.branch_remotes(checkouts.iter().copied(), cancellation);
+    // Most branches push to the same few remotes, and naming one over SSH can
+    // take a command.
+    let mut published = HashMap::new();
+    checkouts
         .iter()
-        .map(|remote| published_repository(remote.as_ref()?))
+        .zip(remotes)
+        .map(|((checkout, _), remote)| {
+            published
+                .entry(published_url(remote?)?)
+                .or_insert_with_key(|url| gh.remote_repository(checkout, url, cancellation))
+                .clone()
+        })
         .collect()
 }
 
-fn published_repository(remote: &RemoteRecord) -> Option<GitHubRepoKey> {
-    remote
-        .push_url
-        .as_deref()
-        .or(remote.fetch_url.as_deref())
-        .and_then(remote_repository_key)
+fn published_url(remote: RemoteRecord) -> Option<String> {
+    remote.push_url.or(remote.fetch_url)
 }
 
 #[cfg(test)]
@@ -147,6 +167,7 @@ mod tests {
         let reads = Arc::new(ConfigReads::default());
         let together = worktree_head_repositories(
             &RepositoryService::new("git", reads.clone()),
+            &GitHubService::system("gh"),
             checkouts
                 .iter()
                 .map(|(checkout, branch)| (checkout.as_path(), *branch)),
@@ -245,6 +266,70 @@ mod tests {
         assert_eq!(reads, 1 + checkouts.len());
     }
 
+    /// An SSH configuration in which every host is an alias of GitHub's, and
+    /// how often it was read.
+    #[derive(Default)]
+    struct Aliased(AtomicUsize);
+
+    impl ProcessExecutor for Aliased {
+        fn execute(
+            &self,
+            command: &CommandSpec,
+            _: &CancellationToken,
+        ) -> Result<ProcessOutput, ProcessFailure> {
+            assert_eq!(command.program.as_os_str(), "ssh");
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(ProcessOutput {
+                success: true,
+                exit_code: Some(0),
+                signal: None,
+                stdout: b"hostname github.com\n".to_vec(),
+                stderr: Vec::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn a_remote_behind_an_ssh_alias_is_named_once_for_all_its_checkouts() {
+        let thread = std::thread::current();
+        let Some(_git_fixture) = isolated_git_test(thread.name().unwrap()) else {
+            return;
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let checkouts = clone_with_worktrees(temp.path());
+        let main = &checkouts[0].0;
+        for remote in ["origin", "fork", "mirror"] {
+            let url = format!("git@github-work:{remote}/example-project.git");
+            git(main, &["remote", "set-url", remote, &url]);
+        }
+        git(main, &["config", "branch.pushing.pushRemote", "mirror"]);
+        let ssh = Arc::new(Aliased::default());
+        let keys = worktree_head_repositories(
+            &RepositoryService::system("git"),
+            &GitHubService::new("gh", ssh.clone()),
+            checkouts
+                .iter()
+                .map(|(checkout, branch)| (checkout.as_path(), *branch)),
+            &CancellationToken::new(),
+        );
+        let named = keys
+            .iter()
+            .map(|key| {
+                let key = key.as_ref().unwrap();
+                (key.host.as_str(), key.owner.as_str())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            named,
+            [
+                ("github.com", "origin"),
+                ("github.com", "mirror"),
+                ("github.com", "mirror"),
+            ]
+        );
+        assert_eq!(ssh.0.load(Ordering::Relaxed), 2);
+    }
+
     #[test]
     fn local_head_identity_uses_git_configuration_and_push_url() {
         let thread = std::thread::current();
@@ -290,6 +375,19 @@ mod tests {
             .unwrap();
         assert_eq!(key.owner, "ActualPublisher");
         assert_eq!(key.name, "example-project");
+        // Its pull requests are GitHub's, however SSH is told to get there.
+        git(&[
+            "config",
+            "remote.origin.pushurl",
+            "git@github-work:ActualPublisher/example-project.git",
+        ]);
+        let aliased = pushed_repository(
+            &GitHubService::new("gh", Arc::new(Aliased::default())),
+            temp.path(),
+            "Feature/Case",
+            &CancellationToken::new(),
+        );
+        assert_eq!(aliased, Some(key));
         git(&["config", "branch.Feature/Case.pushRemote", "unknown"]);
         assert!(
             worktree_head_repository(temp.path(), "Feature/Case", &CancellationToken::new())

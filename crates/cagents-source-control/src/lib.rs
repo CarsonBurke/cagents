@@ -11,6 +11,7 @@ mod discard_recovery;
 mod files;
 mod history_mutations;
 mod index;
+mod replaced_folders;
 mod stash;
 pub mod upstream;
 
@@ -307,6 +308,7 @@ fn read_github<E: ProcessExecutor, G: ProcessExecutor>(
     // Before GitHub, whose answer can use up the request's time.
     let head_repositories = cagents::github::worktree_head_repositories(
         service,
+        github,
         branches
             .iter()
             .map(|(checkout, branch)| (checkout.as_path(), branch.as_str())),

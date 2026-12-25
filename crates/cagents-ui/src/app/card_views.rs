@@ -56,7 +56,7 @@ impl Cagents {
             side.push(review.notice(modal_open));
             side.push(review.file_list(
                 modal_open,
-                pane.runtime.comment_room(),
+                review.draft_room(&pane.runtime),
                 &crate::shortcut_hints::EditorChords::workspace(&self.settings.keyboard_shortcuts),
             ));
         } else {
@@ -215,7 +215,8 @@ impl Cagents {
             );
         }
         if collapsed
-            && let Some(left) = review.left_draft_notice(modal_open, pane.runtime.comment_room())
+            && let Some(left) =
+                review.left_draft_notice(modal_open, review.draft_room(&pane.runtime))
         {
             main.push(left.map(in_review));
         }
@@ -1043,9 +1044,9 @@ impl Cagents {
                         crate::ui_controls::activity_spinner(24.0, design::accent_color),
                         design::title(labels.starting).into(),
                         design::caption(if self.waits_for_disk_space(id) {
-                            "The disk is full. This opens once there is space."
+                            format!("{} This opens once there is space.", Self::full_disk())
                         } else {
-                            "Preparing this pane…"
+                            "Preparing this pane…".to_owned()
                         })
                             .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                             .into(),

@@ -45,7 +45,7 @@ use std::collections::VecDeque;
 /// while the conversation still reports the one before it. A provider
 /// confirms a choice in a later report than its answer to the command; one
 /// that never does has not made the change.
-const CHOICE_PATIENCE: Duration = Duration::from_secs(5);
+pub(super) const CHOICE_PATIENCE: Duration = Duration::from_secs(5);
 
 /// How long a message the provider took may go without its turn beginning
 /// before what the conversation shows is taken as final: a conversation
@@ -314,6 +314,15 @@ impl Choice {
             Self::PermissionMode(mode) => snapshot.permission_mode.as_ref() == Some(mode),
         }
     }
+}
+
+/// Whether the provider answers `command` with its permission settings, in a
+/// later report than its answer to the command.
+pub(super) fn reports_permission_settings(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::RefreshPermissions | Command::UpdatePermissionSettings { .. }
+    )
 }
 
 /// The model and reasoning effort a conversation is set to.
@@ -589,10 +598,29 @@ impl Outgoing {
     }
 
     /// Whether `snapshot` shows a message that arrived since this one went,
-    /// in the transcript or among those held for later.
+    /// in the transcript or among those held for later. Codex and Oh My Pi
+    /// don't list one steered into their turn, so another queued behind it
+    /// says nothing of it: only a steered one does, or this very message, put
+    /// off to a turn of its own.
     fn reached(&self, snapshot: &Snapshot, items: bool) -> bool {
         (items && self.newer_user_message_in(snapshot))
-            || held_messages(snapshot).any(|id| !self.held.iter().any(|held| held == id))
+            || snapshot.queued_messages.iter().any(|message| {
+                !self.held.contains(&message.id)
+                    && (self.mode != PromptMode::Steer
+                        || message.delivery != chat::QueueDelivery::NextTurn
+                        || self.is_held_as(message, snapshot))
+            })
+    }
+
+    /// Whether `message`, held for later, reads as this one does: as it was
+    /// written, or with its skills spelled as they were sent.
+    fn is_held_as(&self, message: &chat::QueuedMessage, snapshot: &Snapshot) -> bool {
+        let text = self.prompt.text().trim();
+        let reads = |text: &str| match message.cut_text() {
+            Some(beginning) => text.starts_with(beginning.trim()),
+            None => message.text.trim() == text,
+        };
+        reads(text) || reads(&completion::invocations(text, &snapshot.skills))
     }
 
     /// Whether `snapshot` shows the provider gone, or its turn failed, before
@@ -677,7 +705,7 @@ impl Outgoing {
         let held = snapshot
             .queued_messages
             .iter()
-            .any(|message| !self.held.contains(&message.id) && message.text.trim() == text);
+            .any(|message| !self.held.contains(&message.id) && self.is_held_as(message, snapshot));
         let told = !self.in_transcript()
             || snapshot.turn_generation > self.turns
             || (self.from_end
@@ -711,10 +739,9 @@ impl Outgoing {
                 && self.newer_user_message_in(snapshot)
                 && newest_user_message(snapshot).is_some_and(|(_, shown)| shown.trim() == text)
         } else {
-            snapshot
-                .queued_messages
-                .iter()
-                .any(|message| !self.held.contains(&message.id) && message.text.trim() == text)
+            snapshot.queued_messages.iter().any(|message| {
+                !self.held.contains(&message.id) && self.is_held_as(message, snapshot)
+            })
         }
     }
 }
@@ -752,6 +779,8 @@ fn newest_user_message(snapshot: &Snapshot) -> Option<(&str, &str)> {
 enum Effect {
     Outgoing(Outgoing),
     Choice(Choice),
+    /// The permission settings of a conversation that reported none yet.
+    PermissionSettings,
 }
 
 struct Settling {
@@ -773,6 +802,16 @@ impl Settling {
             || snapshot.exited
             || (snapshot.generation > self.after
                 && (snapshot.error != self.error || self.accepted.elapsed() >= CHOICE_PATIENCE))
+    }
+
+    /// Whether permission settings the provider was asked for are no longer
+    /// to be waited for: `snapshot` reports them, or an error since, or they
+    /// have had their time to come.
+    fn permission_settings_settled_by(&self, snapshot: &Snapshot) -> bool {
+        snapshot.permissions.is_some()
+            || snapshot.exited
+            || (snapshot.error.is_some() && snapshot.error != self.error)
+            || self.accepted.elapsed() >= CHOICE_PATIENCE
     }
 }
 
@@ -821,7 +860,7 @@ pub(super) enum Standing {
 /// A message the provider may or may not have taken.
 pub(super) struct Unconfirmed {
     pub(super) outgoing: Outgoing,
-    command: Command,
+    pub(super) command: Command,
     doubt: Doubt,
 }
 
@@ -1068,6 +1107,31 @@ impl Commands {
                 matches!(&settling.effect, Effect::Outgoing(outgoing)
                     if outgoing.in_transcript() && snapshot.turn_generation == outgoing.turns)
             })
+    }
+
+    /// Whether a permission mode chosen here has yet to reach the provider,
+    /// or was taken so lately that its report may still be on its way.
+    pub(super) fn permission_mode_coming(&self) -> bool {
+        self.iter()
+            .any(|pending| matches!(pending.choice, Some(Choice::PermissionMode(_))))
+            || self.settling.iter().any(|settling| {
+                matches!(settling.effect, Effect::Choice(Choice::PermissionMode(_)))
+                    && settling.accepted.elapsed() < CHOICE_PATIENCE
+            })
+    }
+
+    /// Whether the provider's permission settings were asked for, or a change
+    /// to them, and a conversation that shows none has yet to report them.
+    pub(super) fn permission_settings_coming(&self) -> bool {
+        self.iter().any(|pending| {
+            pending
+                .repeat
+                .as_ref()
+                .is_some_and(reports_permission_settings)
+        }) || self
+            .settling
+            .iter()
+            .any(|settling| matches!(settling.effect, Effect::PermissionSettings))
     }
 
     /// Whether the message in flight is one the provider answers from
@@ -1406,6 +1470,14 @@ impl Commands {
         if let Some(choice) = pending.choice.clone() {
             self.settling.push(settling(Effect::Choice(choice)));
         }
+        if snapshot.permissions.is_none()
+            && pending
+                .repeat
+                .as_ref()
+                .is_some_and(reports_permission_settings)
+        {
+            self.settling.push(settling(Effect::PermissionSettings));
+        }
     }
 
     /// Lets go of what `snapshot` now shows. A choice the provider took
@@ -1422,6 +1494,11 @@ impl Commands {
             match settling.effect {
                 Effect::Choice(ref choice) => {
                     if !settling.choice_settled_by(choice, snapshot) {
+                        self.settling.push(settling);
+                    }
+                }
+                Effect::PermissionSettings => {
+                    if !settling.permission_settings_settled_by(snapshot) {
                         self.settling.push(settling);
                     }
                 }
@@ -1716,7 +1793,7 @@ impl Commands {
             .iter()
             .filter_map(|settling| match &settling.effect {
                 Effect::Outgoing(outgoing) => Some(outgoing),
-                Effect::Choice(_) => None,
+                Effect::Choice(_) | Effect::PermissionSettings => None,
             })
     }
 
@@ -1731,7 +1808,7 @@ impl Commands {
             .iter_mut()
             .filter_map(|settling| match &mut settling.effect {
                 Effect::Outgoing(outgoing) => Some(outgoing),
-                Effect::Choice(_) => None,
+                Effect::Choice(_) | Effect::PermissionSettings => None,
             })
             .chain(
                 self.in_flight
@@ -1820,7 +1897,7 @@ impl Commands {
                     .rev()
                     .filter_map(|settling| match &settling.effect {
                         Effect::Choice(choice) => Some(choice),
-                        Effect::Outgoing(_) => None,
+                        Effect::Outgoing(_) | Effect::PermissionSettings => None,
                     }),
             )
             .find(|choice| matches!(choice, Choice::Model { .. }) == model)
@@ -2168,8 +2245,8 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::super::tests::{
-        KNOWN_THREAD, chat_runtime, chat_runtime_mut, composer_key_messages, live_chat,
-        live_chat_for_provider, permission_key, settle, texts, visible_text,
+        KNOWN_THREAD, chat_runtime, chat_runtime_mut, composer_key_messages, history_app_for,
+        live_chat, live_chat_for_provider, permission_key, settle, texts, visible_text,
     };
     use super::*;
 
@@ -2281,6 +2358,22 @@ mod tests {
                     assert!(chat_runtime(&app, card).commands.in_flight().is_none());
                 }
             });
+        }
+
+        #[test]
+        fn a_message_a_stop_kept_from_oh_my_pi_returns_without_a_chat_error() {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let card =
+                live_chat_for_provider(&mut app, crate::agent::Provider::Omp, Some(KNOWN_THREAD));
+            sending(&mut app, card, "Check the docs");
+            let stopped = chat::failure::OMP_PROMPT_STOPPED;
+            settle(&mut app, card, Err(stopped.into()));
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(runtime.composer.text(), "Check the docs");
+            assert!(runtime.commands.in_flight().is_none());
+            assert_eq!(runtime.composer_note(), Some(stopped));
+            assert_eq!(runtime.error, None);
+            assert!(runtime.failures.is_empty());
         }
 
         #[test]
@@ -3005,6 +3098,40 @@ mod tests {
         assert!(runtime.composer.text().trim().is_empty());
     }
 
+    /// Send again pressed as the connection ends, before the chat has heard
+    /// that it did, sends nothing: the message stays where it was and the
+    /// chat says so.
+    #[test]
+    fn a_message_that_cannot_go_again_stays_not_confirmed() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat(&mut app, Some(KNOWN_THREAD));
+        let target = sending(&mut app, card, "Only once");
+        settle(
+            &mut app,
+            card,
+            Err(chat::failure::delivery::UNACKNOWLEDGED_INPUT.into()),
+        );
+        nobody_knows(&mut app, card);
+        let runtime = chat_runtime(&app, card);
+        let [unconfirmed] = runtime.commands.unconfirmed() else {
+            panic!("it is not confirmed");
+        };
+        assert!(runtime.can_retry(unconfirmed));
+        let key = unconfirmed.outgoing.delivery;
+        runtime.handle().unwrap().disconnect_for_test();
+        drop(app.update(Message::ChatUi(Action::RetryUnconfirmed(target, key))));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle());
+        assert!(runtime.commands.find_unconfirmed(key).is_some());
+        assert!(
+            runtime
+                .composer_note()
+                .is_some_and(|note| note.contains("nothing was sent")),
+            "{:?}",
+            runtime.composer_note()
+        );
+    }
+
     /// Answers for the daemon, asked about `card`'s messages not confirmed,
     /// that it can't say what became of them.
     fn nobody_knows(app: &mut Cagents, card: CardId) {
@@ -3289,6 +3416,29 @@ mod tests {
         assert!(!saved.chat_drafts.contains_key(&card));
     }
 
+    /// A message the conversation comes to show is no longer saved as not
+    /// confirmed, also where the answer to a request for the latest page is
+    /// what brings it.
+    #[test]
+    fn a_message_that_settles_with_the_latest_page_is_saved_so() {
+        for changed in [false, true] {
+            let (mut app, card, target, handle) = history_app_for(Provider::Codex);
+            super::super::tests::publish(&mut app, target, &handle, |snapshot| {
+                snapshot.has_later = true;
+            });
+            drop(app.handle_chat_ui(Action::Latest(target)));
+            let commands = &mut app.chat_runtime_mut(target).unwrap().commands;
+            commands.accepted_changed = changed;
+            let sent = commands.in_flight.as_ref().unwrap();
+            assert_eq!(sent.page, Some(view::Page::Latest));
+            let id = sent.id;
+            app.navigation_save = None;
+            drop(app.handle_chat_ui(Action::CommandFinished(target, id, Ok(()))));
+            assert_eq!(app.navigation_save.is_some(), changed);
+            assert!(!chat_runtime(&app, card).commands.accepted_changed);
+        }
+    }
+
     /// A conversation in its third turn, with `texts` as the reader's
     /// messages.
     fn third_turn(texts: &[&str]) -> Snapshot {
@@ -3421,6 +3571,58 @@ mod tests {
                 let _ = commands.settle(&shown, true);
                 assert!(commands.unconfirmed().is_empty());
             }
+        }
+    }
+
+    /// Another message queued behind a steered one says nothing of whether the
+    /// agent read it: some providers list only what is queued.
+    #[test]
+    fn a_message_queued_behind_a_steered_one_does_not_stand_for_it() {
+        let mut before = third_turn(&["Fix the tests"]);
+        before.skills = vec![chat::Skill {
+            name: "commits".into(),
+            description: String::new(),
+            invocation: "$commits".into(),
+        }];
+        let long = "Leave the docs alone. ".repeat(1_000);
+        let listed = |text: &str, delivery| chat::QueuedMessage {
+            delivery,
+            ..chat::QueuedMessage::new("held-1".into(), text.into())
+        };
+        let next_turn = chat::QueueDelivery::NextTurn;
+        for (text, message, its_own) in [
+            ("Look here", listed("Then commit", next_turn), false),
+            // One that holds only files.
+            ("", listed("Then commit", next_turn), false),
+            // Put off to a turn of its own, whole or by its beginning.
+            ("Look here", listed("Look here", next_turn), true),
+            (long.as_str(), listed(&long, next_turn), true),
+            (
+                "/commits, then push",
+                listed("$commits, then push", next_turn),
+                true,
+            ),
+            // Listed as steered, however the provider words it.
+            (
+                "Look here",
+                listed("Look here now", chat::QueueDelivery::WithAgent),
+                true,
+            ),
+        ] {
+            let mut commands = steered(text, &before);
+            let mut queued = before.clone();
+            queued.generation += 1;
+            queued.queued_messages = vec![message];
+            let _ = commands.settle(&queued, true);
+            assert_eq!(commands.accepted().count(), usize::from(!its_own));
+
+            let mut exited = queued.clone();
+            exited.generation += 1;
+            exited.busy = false;
+            exited.exited = true;
+            let _ = commands.settle(&exited, true);
+            assert_eq!(commands.accepted().count(), 0);
+            assert_eq!(commands.unconfirmed().len(), usize::from(!its_own));
         }
     }
 
@@ -5053,6 +5255,63 @@ mod tests {
                 Some(sent.to_owned())
             );
         }
+    }
+
+    /// Why something was refused goes once the conversation has gone on to
+    /// another turn, wherever that began, rather than marking each later
+    /// turn as ended with an error.
+    #[test]
+    fn a_refusal_goes_when_the_conversation_begins_another_turn() {
+        use super::super::tests::publish;
+        for shown in [true, false] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let card = live_chat(&mut app, Some(KNOWN_THREAD));
+            let target = sending(&mut app, card, "Look at the logs");
+            let refusal = "Codex is not answering";
+            settle(&mut app, card, Err(refusal.into()));
+            app.chat_runtime_mut(target).unwrap().show(shown);
+            let handle = chat_runtime(&app, card).handle().unwrap().clone();
+            publish(&mut app, target, &handle, |snapshot| {
+                snapshot.detail = "Ready".into();
+            });
+            assert_eq!(chat_runtime(&app, card).error.as_deref(), Some(refusal));
+
+            // Such as from a phone, or as a background command ends.
+            publish(&mut app, target, &handle, |snapshot| {
+                snapshot.busy = true;
+                snapshot.turn_generation += 1;
+            });
+            publish(&mut app, target, &handle, |snapshot| {
+                snapshot.busy = false;
+                snapshot.finished_at = chat::now_ms();
+            });
+            app.chat_runtime_mut(target).unwrap().show(true);
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(runtime.error, None, "shown: {shown}");
+            assert_eq!(runtime.failure_ui.local_error, None);
+            assert_eq!(runtime.finished_outcome().label(), "Finished");
+        }
+    }
+
+    /// A command sent while messages wait here stays one: it isn't joined to
+    /// them as more words for the agent, and doesn't send them.
+    #[test]
+    fn a_command_does_not_join_the_messages_that_wait() {
+        let (mut app, card, target) = holding_for_the_next_turn(&["Then fix them"]);
+        end_turn(&mut app, card, chat::TURN_INTERRUPTED);
+        publish(&mut app, card, |snapshot| {
+            snapshot.capabilities.compact = true;
+        });
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .replace_draft(text_editor::Content::with_text("/compact"));
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle());
+        assert_eq!(runtime.followups.len(), 1);
+        assert_eq!(runtime.composer.text().trim_end(), "/compact");
+        let note = runtime.composer_note().unwrap();
+        assert!(note.contains("messages waiting here"), "{note}");
     }
 
     /// A refused steer and a follow-up held for the next turn come back
