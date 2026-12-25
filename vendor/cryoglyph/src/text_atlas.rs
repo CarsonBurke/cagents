@@ -155,7 +155,10 @@ impl InnerAtlas {
                 GpuCacheStatus::SkipRasterization => continue,
             };
 
-            let image = cache.get_image_uncached(font_system, cache_key).unwrap();
+            // cagents: a glyph that can no longer be drawn stays blank.
+            let Some(image) = cache.get_image_uncached(font_system, cache_key) else {
+                continue;
+            };
 
             let width = image.placement.width as usize;
             let height = image.placement.height as usize;

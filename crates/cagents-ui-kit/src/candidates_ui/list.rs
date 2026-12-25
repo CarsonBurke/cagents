@@ -663,11 +663,11 @@ impl<'a> View<'a> {
         let steward = state.steward.as_deref();
         let stewarded = steward.zip(state.stewarded(&row.card));
         about.extend(stewarded.map(|(queue, stewarded)| {
-            let merged = state.item(row).and_then(steward_ui::merged);
+            let landing = state.landing(row, stewarded);
             steward_ui::state_text(
-                steward_ui::words(queue, stewarded, merged),
+                steward_ui::words(queue, stewarded, landing),
                 stewarded,
-                merged,
+                landing,
             )
         }));
         about.push(entry.status());
@@ -975,11 +975,7 @@ impl<'a> View<'a> {
         if let Some((queue, stewarded)) = state.steward.as_deref().zip(state.stewarded(&row.card)) {
             name.push(format!(
                 "{} in the steward queue",
-                steward_ui::words(
-                    queue,
-                    stewarded,
-                    state.item(row).and_then(steward_ui::merged)
-                )
+                steward_ui::words(queue, stewarded, state.landing(row, stewarded))
             ));
         }
         name.extend(size_words(&row.size));

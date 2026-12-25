@@ -10,4 +10,6 @@ Atlas growth keeps every glyph's position, and the shader scales positions by th
 
 `TextAtlas::evictions` counts the glyphs evicted. While it stands still, prepared text can be rendered again without even a `reuse`.
 
+When the atlas grows it draws its glyphs again. One the rasterizer no longer draws (vendor/cosmic-text leaves out a glyph that made it panic) stays blank there instead of failing the frame.
+
 Remove this patch when the pinned upstream renderer can keep prepared text across frames.

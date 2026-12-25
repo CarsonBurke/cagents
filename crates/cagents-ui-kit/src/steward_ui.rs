@@ -18,7 +18,7 @@ use crate::{
     interaction::{RichTip, tooltip},
     model::AgentId,
     ui_controls::{Icon, owned, pointer_moves_focus, popover_item},
-    work::{Item, ItemKey, PullRequestState},
+    work::{Forge, Item, ItemKey, Project, PullRequestState},
 };
 
 const MENU_WIDTH: f32 = 280.0;
@@ -215,12 +215,43 @@ pub fn choices_for_all(queue: &Queue, items: &[ItemRef]) -> Vec<Choice> {
     choices
 }
 
-/// Whether the pull request that has all of `item`'s work has merged, where
-/// one is known.
-pub fn merged(item: &Item) -> Option<bool> {
-    let whole = ItemRef::of(item).pull_request.is_some();
-    let shown = item.pull_request.as_ref().filter(|_| whole)?;
-    Some(shown.state == PullRequestState::Merged)
+/// What came of the pull request of an entry's work, as far as GitHub was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Landing {
+    Merged,
+    NotMerged,
+    /// None was found from its branch.
+    NoneFound,
+}
+
+/// How long GitHub may take to list a pull request that was just opened.
+const LISTED_WITHIN_MS: u64 = 60 * 1000;
+
+/// What came of the pull request of `item`, which `entry` is about, where that
+/// is known. That none was found is said of a branch once GitHub was read after
+/// its run; without a branch, nothing says which would be its own.
+pub fn landing(entry: &Entry, item: &Item, projects: &[Project]) -> Option<Landing> {
+    if let Some(shown) = &item.pull_request {
+        // One that lacks some of the work doesn't speak for it.
+        ItemRef::of(item).pull_request?;
+        return Some(if shown.state == PullRequestState::Merged {
+            Landing::Merged
+        } else {
+            Landing::NotMerged
+        });
+    }
+    if matches!(item.key, ItemKey::Worktree(_)) {
+        return None;
+    }
+    let finished = entry.finished_at_unix_ms?;
+    let project = projects
+        .iter()
+        .find(|project| project.repository == item.project)?;
+    let Forge::Synced { at_unix_ms, .. } = &project.forge else {
+        return None;
+    };
+    (entry.item.pull_request.is_none() && *at_unix_ms >= finished.saturating_add(LISTED_WITHIN_MS))
+        .then_some(Landing::NoneFound)
 }
 
 /// Whether `entry`'s run ended and it was to be merged.
@@ -228,22 +259,34 @@ fn was_to_merge(entry: &Entry) -> bool {
     entry.state == State::Done && entry.mode == Mode::Merge
 }
 
+/// Whether `entry`'s run finished with work left in the background, which its
+/// agent may have been waiting for and which ended with its chat.
+fn left_work(entry: &Entry) -> bool {
+    entry.state == State::Done
+        && entry
+            .note
+            .as_deref()
+            .is_some_and(|note| note.starts_with(crate::automations::STOPPED_WITH_IT))
+}
+
 /// An entry's state in a few words, with its place while it waits and whether
 /// something besides its turn keeps it waiting. One that was to be merged says
-/// whether it is, as far as `merged` tells; see [`merged`].
-pub fn words(queue: &Queue, entry: &Entry, merged: Option<bool>) -> Cow<'static, str> {
+/// whether it is, as far as `landing` tells.
+pub fn words(queue: &Queue, entry: &Entry, landing: Option<Landing>) -> Cow<'static, str> {
     let label = entry.state.label();
-    if let Some(merged) = merged.filter(|_| was_to_merge(entry)) {
-        return if merged {
-            "Merged".into()
-        } else {
-            format!("{label} · not merged").into()
+    if let Some(landing) = landing.filter(|_| was_to_merge(entry)) {
+        return match landing {
+            Landing::Merged => "Merged".into(),
+            Landing::NotMerged => format!("{label} · not merged").into(),
+            Landing::NoneFound => format!("{label} · no pull request found").into(),
         };
     }
     if entry.state != State::Queued {
-        // Its run has something to say only while it can't go on.
         return if entry.state == State::Running && entry.note.is_some() {
+            // Its run has something to say only while it can't go on.
             format!("{label} · held up").into()
+        } else if left_work(entry) {
+            format!("{label} · background work stopped").into()
         } else {
             label.into()
         };
@@ -266,13 +309,13 @@ pub fn words(queue: &Queue, entry: &Entry, merged: Option<bool>) -> Cow<'static,
 }
 
 /// The same with what it is about, for where nothing beside it says that.
-pub fn line(queue: &Queue, entry: &Entry, merged: Option<bool>) -> String {
-    format!("{}: {}", entry.mode.label(), words(queue, entry, merged))
+pub fn line(queue: &Queue, entry: &Entry, landing: Option<Landing>) -> String {
+    format!("{}: {}", entry.mode.label(), words(queue, entry, landing))
 }
 
 /// What the state doesn't say by itself: how far it is to be taken, by which
 /// automation, and why it is in that state.
-pub fn tip(entry: &Entry, merged: Option<bool>) -> RichTip<'static> {
+pub fn tip(entry: &Entry, landing: Option<Landing>) -> RichTip<'static> {
     let automation = entry.automation.as_ref().map(|it| it.name.as_str());
     let taken = match (entry.state, automation) {
         // The note says what else it waits for.
@@ -291,9 +334,16 @@ pub fn tip(entry: &Entry, merged: Option<bool>) -> RichTip<'static> {
         (State::NeedsMe, Some(name)) if entry.is_held() => {
             Some(format!("“{name}” is working on it and waits for you"))
         }
-        (State::Done, Some(name)) if was_to_merge(entry) && merged == Some(false) => Some(format!(
-            "“{name}” worked on it, and its pull request hasn’t merged. Its chat says how far it came"
-        )),
+        (State::Done, Some(name)) if was_to_merge(entry) && landing == Some(Landing::NotMerged) => {
+            Some(format!(
+                "“{name}” worked on it, and its pull request hasn’t merged. Its chat says how far it came"
+            ))
+        }
+        (State::Done, Some(name)) if was_to_merge(entry) && landing == Some(Landing::NoneFound) => {
+            Some(format!(
+                "“{name}” worked on it, and cagents found no pull request from its branch. One opened by another account can take half an hour to show. Its chat says how far it came"
+            ))
+        }
         (State::NeedsMe | State::Done | State::Failed, Some(name)) => {
             Some(format!("“{name}” worked on it"))
         }
@@ -307,10 +357,16 @@ pub fn tip(entry: &Entry, merged: Option<bool>) -> RichTip<'static> {
 }
 
 /// How an entry's state is drawn as text.
-fn text_class(entry: &Entry, merged: Option<bool>) -> fn(&Theme) -> iced::widget::text::Style {
+pub fn text_class(
+    entry: &Entry,
+    landing: Option<Landing>,
+) -> fn(&Theme) -> iced::widget::text::Style {
     match entry.state {
         // Green only once it is what was asked for.
-        State::Done if was_to_merge(entry) && merged != Some(true) => design::muted_text,
+        State::Done if was_to_merge(entry) && landing != Some(Landing::Merged) => {
+            design::muted_text
+        }
+        State::Done if !was_to_merge(entry) && left_work(entry) => design::muted_text,
         State::Queued => design::muted_text,
         State::Running => design::accent_text,
         State::NeedsMe => design::warning_text,
@@ -324,13 +380,13 @@ fn text_class(entry: &Entry, merged: Option<bool>) -> fn(&Theme) -> iced::widget
 pub fn state_text<'a, Message: 'a>(
     text: impl Into<Cow<'a, str>> + 'a,
     entry: &Entry,
-    merged: Option<bool>,
+    landing: Option<Landing>,
 ) -> Element<'a, Message> {
     tooltip(
         design::caption(text)
-            .class(cosmic::theme::Text::Custom(text_class(entry, merged)))
+            .class(cosmic::theme::Text::Custom(text_class(entry, landing)))
             .wrapping(iced::widget::text::Wrapping::None),
-        tip(entry, merged),
+        tip(entry, landing),
     )
 }
 
@@ -573,17 +629,52 @@ mod tests {
     fn one_to_be_merged_says_whether_it_was() {
         let mut done = entry(branch("one"), State::Done);
         let queue = Queue::default();
-        assert_eq!(words(&queue, &done, Some(false)), "Finished");
+        assert_eq!(words(&queue, &done, Some(Landing::NotMerged)), "Finished");
         done.mode = Mode::Merge;
         assert_eq!(words(&queue, &done, None), "Finished");
-        assert_eq!(words(&queue, &done, Some(true)), "Merged");
-        assert_eq!(words(&queue, &done, Some(false)), "Finished · not merged");
+        assert_eq!(words(&queue, &done, Some(Landing::Merged)), "Merged");
         assert_eq!(
-            tip(&done, Some(false)).plain(),
+            words(&queue, &done, Some(Landing::NotMerged)),
+            "Finished · not merged"
+        );
+        assert_eq!(
+            tip(&done, Some(Landing::NotMerged)).plain(),
             "Steward and merge\n“Nightly” worked on it, and its pull request hasn’t merged. Its chat says how far it came"
         );
+        let none = Some(Landing::NoneFound);
+        assert_eq!(
+            words(&queue, &done, none),
+            "Finished · no pull request found"
+        );
+        assert_eq!(
+            tip(&done, none).plain(),
+            "Steward and merge\n“Nightly” worked on it, and cagents found no pull request from its branch. One opened by another account can take half an hour to show. Its chat says how far it came"
+        );
+        done.mode = Mode::Soft;
+        assert_eq!(words(&queue, &done, none), "Finished", "none was asked for");
+        done.mode = Mode::Merge;
         done.state = State::Failed;
-        assert_eq!(words(&queue, &done, Some(false)), "Failed");
+        assert_eq!(words(&queue, &done, Some(Landing::NotMerged)), "Failed");
+    }
+
+    #[test]
+    fn one_whose_background_work_was_stopped_says_so_beside_what_its_agent_said() {
+        let stopped = format!("{}gh pr checks", crate::automations::STOPPED_WITH_IT);
+        let said = "When its run ended, its agent said: “Waiting for the checks.”";
+        let mut done = entry(branch("one"), State::Done);
+        let queue = Queue::default();
+        done.note = Some(said.into());
+        assert_eq!(words(&queue, &done, None), "Finished");
+        done.note = Some(format!("{stopped}. {said}"));
+        let left = "Finished · background work stopped";
+        assert_eq!(words(&queue, &done, None), left);
+        assert_eq!(
+            tip(&done, None).plain(),
+            format!("Steward\n“Nightly” worked on it\n{stopped}. {said}")
+        );
+        done.mode = Mode::Merge;
+        assert_eq!(words(&queue, &done, None), left);
+        assert_eq!(words(&queue, &done, Some(Landing::Merged)), "Merged");
     }
 
     #[test]
