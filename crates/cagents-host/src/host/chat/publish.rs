@@ -689,29 +689,88 @@ fn start_publishing_inner(
         resume_environment = Some(environment);
         resume_launch = Some(launch);
     }
+    let terminal_origin = if !saved_history_only
+        && source.is_none()
+        && resume_environment.is_none()
+        && direct_resume.is_none()
+        && restart_launch.is_none()
+        && parked_codex.is_none()
+        && session.terminal.is_none()
+        && let Some(session_id) = recorded_process_launch.session_id.as_deref()
+    {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let moving_account = state
+            .account_moves
+            .values()
+            .any(|moving| *moving == session.id);
+        (!moving_account)
+            .then(|| {
+                state.terminal_conversation_origin(
+                    recorded_process_launch.provider,
+                    session_id,
+                    &recorded_process_launch.recipe,
+                )
+            })
+            .flatten()
+    } else {
+        None
+    };
+    let (terminal_launch, terminal_exact_environment, terminal_from_daemon) = match terminal_origin
+    {
+        Some(super::super::state::TerminalConversationOrigin::Exact(environment)) => {
+            (None, Some(environment.0), false)
+        }
+        Some(super::super::state::TerminalConversationOrigin::Daemon {
+            environment,
+            unset_environment,
+        }) => {
+            let mut launch = recorded_process_launch.clone();
+            launch.recipe.environment = environment;
+            launch.recipe.unset_environment.extend(unset_environment);
+            (Some(launch), None, true)
+        }
+        None => (None, None, false),
+    };
+    let effective_launch = resume_launch
+        .as_ref()
+        .or(terminal_launch.as_ref())
+        .unwrap_or(recorded_process_launch);
+    let effective_source = if saved_history_only {
+        None
+    } else {
+        resume_environment
+            .as_ref()
+            .or(source_execution.as_ref())
+            .or(terminal_exact_environment.as_ref())
+    };
     let mut process_launch = prepare_native_process_launch(
-        resume_launch.as_ref().unwrap_or(recorded_process_launch),
-        (!saved_history_only && source.is_none() && resume_environment.is_none()).then(|| {
+        effective_launch,
+        (!saved_history_only && source.is_none() && effective_source.is_none()).then(|| {
             crate::model::agent_recovery::fresh_native_environment(session.launch.provider, false)
         }),
-        // A parked Codex chat was eligible only under this saved recipe and
-        // daemon defaults. The window can belong to a different account.
-        if saved_history_only || parked_codex.is_some() {
+        // A parked Codex chat or a conversation coming from a terminal was
+        // eligible only under its own / daemon settings. The window can belong
+        // to a different account.
+        if saved_history_only
+            || parked_codex.is_some()
+            || terminal_from_daemon
+            || terminal_exact_environment.is_some()
+        {
             &empty_execution_environment
         } else {
             &execution_environment.0
         },
-        if saved_history_only {
-            None
-        } else {
-            resume_environment.as_ref().or(source_execution.as_ref())
-        },
+        effective_source,
     )?;
-    if !saved_history_only && source.is_none() {
+    if !saved_history_only && source.is_none() && terminal_exact_environment.is_none() {
         take_current_session(
             &mut process_launch.recipe,
-            &recorded_process_launch.recipe,
-            &execution_environment.0,
+            &effective_launch.recipe,
+            if terminal_from_daemon {
+                &empty_execution_environment
+            } else {
+                &execution_environment.0
+            },
             crate::session_environment::from_user_manager().unwrap_or_default(),
             &crate::instance::GRAPHICAL_SESSION_VARIABLES
                 .iter()
@@ -725,6 +784,7 @@ fn start_publishing_inner(
         && reconnect.is_none()
         && execution.is_none()
         && resume_environment.is_none()
+        && terminal_exact_environment.is_none()
         && !saved_history_only
         && !process_launch.recipe.unset_environment.contains("PATH")
     {
@@ -734,13 +794,13 @@ fn start_publishing_inner(
         // Use the request's user-scoped launcher settings here. A saved or
         // project recipe can set provider environment, but cannot select the
         // profile the daemon's discovery shell runs.
-        let caller = if parked_codex.is_some() {
+        let caller = if parked_codex.is_some() || terminal_from_daemon {
             &empty_execution_environment
         } else {
             &execution_environment.0
         };
         daemon_shell_search_path(Some(caller), restart_launch.is_none()).and_then(|shell_path| {
-            let selected = recorded_process_launch
+            let selected = effective_launch
                 .recipe
                 .environment
                 .get("PATH")

@@ -3355,7 +3355,7 @@ impl Cagents {
 
     fn resume_saved_conversation_checked(
         &mut self,
-        entry: SavedConversation,
+        mut entry: SavedConversation,
         read_history: bool,
     ) -> Task<Message> {
         let read_history = read_history || self.reads_history_only(&entry.session.launch);
@@ -3432,18 +3432,32 @@ impl Cagents {
             }
             return task;
         }
-        let session = &entry.session;
         if read_history {
             let reader = history_reader(entry.session.clone());
             return self.place_resumed_conversation(entry, reader, None, true).1;
         }
-        if self.directory_gone(&session.launch.recipe.working_directory) {
+        if self.directory_gone(&entry.session.launch.recipe.working_directory) {
             if self.kept_chat_entry(entry.card).is_some() && !self.is_discarded(entry.card) {
                 return self.recover_kept_chat_in_active_workspace(entry);
             }
-            self.resume_error(&missing_directory(session));
+            self.resume_error(&missing_directory(&entry.session));
             return Task::none();
         }
+        // When Resume chat opens a conversation that an ended terminal still
+        // holds on the strip, take that terminal's recipe rather than a fresh
+        // window seed so window-only settings do not override the terminal's.
+        if entry.session.terminal.is_none()
+            && entry.session.proof.is_none()
+            && !entry.session.native_continuity.retains_provider()
+            && let Some(terminal_card) = self.ended_terminal_of(&entry)
+            && let Some(CardKind::Terminal(terminal)) =
+                self.card_state(terminal_card).map(|state| &state.kind)
+            && let Ok(converted) = chat_ui::conversion(terminal)
+        {
+            entry.session.launch = converted.launch;
+            entry.session.terminal = converted.terminal;
+        }
+        let session = &entry.session;
         let prepare = session.native_continuity.retains_provider()
             || chat::is_unstarted_resume_successor(session);
         let direct_history = !prepare
@@ -4558,6 +4572,7 @@ impl Cagents {
         let title = entry.title.clone();
         let unstarted = session.is_unstarted();
         let source = entry.session.id;
+        let from_terminal = ended.is_some() || entry.session.terminal.is_some();
         let reopening = attempt.map(|attempt| Reopening {
             attempt,
             entry,
@@ -4565,13 +4580,14 @@ impl Cagents {
             pending_reader: read_history.then(|| Box::new(session.clone())),
             direct_history: false,
         });
-        let (card, insert) = self.insert_resumed_chat_card(
+        let (card, insert) = self.insert_resumed_chat_card_with_origin(
             session,
             ended.or(replace),
             user_title,
             draft_from,
             reopening,
             read_history,
+            from_terminal,
         );
         if claims_draft && unstarted {
             self.restore_reopened_queue_to_unstarted_draft(card, source);
