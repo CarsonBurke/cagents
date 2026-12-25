@@ -206,7 +206,17 @@ fn what_holds_for_launch(
         )?;
         let socket = crate::daemon::holder_registry::socket(&directory, session.id);
         match std::fs::symlink_metadata(&socket) {
-            Ok(_) => return Ok(Some(Holds::Unproved)),
+            Ok(_) => {
+                // If `<id>.json` is present as a regular file, `has_native_owner`
+                // above already validated it and proved the holder/provider dead.
+                let record = socket.with_extension("json");
+                if !matches!(
+                    std::fs::symlink_metadata(&record),
+                    Ok(meta) if meta.file_type().is_file()
+                ) {
+                    return Ok(Some(Holds::Unproved));
+                }
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => return Ok(Some(Holds::Unproved)),
         }
