@@ -33,6 +33,8 @@ pub enum Action {
     Finished {
         offer: uuid::Uuid,
         results: Vec<(Deleted, Result<Restored, Unrestored>)>,
+        /// The worktrees that came back without the files setup copies.
+        uncopied: Vec<PathBuf>,
     },
 }
 
@@ -56,6 +58,17 @@ fn restore_each(
             };
             (deleted, result)
         })
+        .collect()
+}
+
+/// Which of the worktrees that came back setup copies files into. Blocks.
+fn uncopied(results: &[(Deleted, Result<Restored, Unrestored>)]) -> Vec<PathBuf> {
+    let cancellation = cagents::process::CancellationToken::new();
+    results
+        .iter()
+        .filter_map(|(_, result)| Some(&result.as_ref().ok()?.path))
+        .filter(|path| crate::worktree_setup::copies_files(path, &cancellation))
+        .cloned()
         .collect()
 }
 
@@ -176,6 +189,21 @@ fn report(results: &[(Deleted, Result<Restored, Unrestored>)]) -> TransientNotic
     notice.with_details(details.join("\n"))
 }
 
+/// Adds how to copy the files that setup copies into `worktrees` again.
+fn with_copying(mut notice: TransientNotice, worktrees: &[PathBuf]) -> TransientNotice {
+    if worktrees.is_empty() {
+        return notice;
+    }
+    let lines = worktrees.iter().map(|worktree| {
+        format!(
+            "Files that setup copied aren't back. To copy them, run cagents work setup prepare {}",
+            cagents::process::shell_quote(&worktree.display().to_string())
+        )
+    });
+    let details: Vec<_> = notice.details.take().into_iter().chain(lines).collect();
+    notice.with_details(details.join("\n")).until_dismissed()
+}
+
 impl Cagents {
     /// Lets `notice`, which reports these deletions, undo them. It takes the
     /// place of an earlier notice that reported some of them, so no two offer
@@ -244,23 +272,38 @@ impl Cagents {
                 ));
                 cosmic::task::future(async move {
                     let asked = deleted.clone();
-                    let results = tokio::task::spawn_blocking(move || {
-                        restore_each(asked, crate::device_service::request_worktree_restore)
+                    let (results, uncopied) = tokio::task::spawn_blocking(move || {
+                        let results =
+                            restore_each(asked, crate::device_service::request_worktree_restore);
+                        let uncopied = uncopied(&results);
+                        (results, uncopied)
                     })
                     .await
                     .unwrap_or_else(|error| {
-                        deleted
+                        let results = deleted
                             .into_iter()
                             .map(|deleted| {
                                 (deleted, Err(Unrestored::Unanswered(error.to_string())))
                             })
-                            .collect()
+                            .collect();
+                        (results, Vec::new())
                     });
-                    Message::WorktreeRestore(Action::Finished { offer, results })
+                    Message::WorktreeRestore(Action::Finished {
+                        offer,
+                        results,
+                        uncopied,
+                    })
                 })
             }
-            Action::Finished { offer, results } => {
-                self.status = Some(report(&results).with_key(NoticeKey::WorktreeRestore(offer)));
+            Action::Finished {
+                offer,
+                results,
+                uncopied,
+            } => {
+                self.status = Some(
+                    with_copying(report(&results), &uncopied)
+                        .with_key(NoticeKey::WorktreeRestore(offer)),
+                );
                 let mut projects = HashMap::new();
                 let mut failed = Vec::new();
                 for (deleted, result) in results {

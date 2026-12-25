@@ -225,7 +225,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         let mut copies = self
             .list_worktrees(worktree, cancellation)
             .ok()
-            .and_then(|records| UnchangedCopies::between(worktree, &records));
+            .and_then(|records| UnchangedCopies::between(worktree, &records))
+            .map(UnchangedCopies::remembering);
         Ok(notable
             .into_iter()
             .filter(|path| {

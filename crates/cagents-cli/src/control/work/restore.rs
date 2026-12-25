@@ -68,9 +68,20 @@ pub(super) fn restore(
         }
         Err(error) => return Err(unanswered(error)),
     };
+    let copying = cagents::worktree_setup::copies_files(
+        &restored.path,
+        &cagents::process::CancellationToken::new(),
+    )
+    .then(|| {
+        let path = restored.path.display().to_string();
+        format!(
+            "{program} work setup prepare {}",
+            super::super::format::shell_word(&path)
+        )
+    });
     Ok(CommandOutput {
         command: "work.restore",
-        human: human(&restored),
+        human: human(&restored, copying.as_deref()),
         data: json!({ "snapshot": snapshot, "restored": restored }),
     })
 }
@@ -103,7 +114,8 @@ fn named<'a>(snapshots: &'a [SavedSnapshot], name: &str) -> Result<&'a SavedSnap
     }
 }
 
-fn human(restored: &Restored) -> String {
+/// `copying` is the command that copies the files setup copies, if any.
+fn human(restored: &Restored, copying: Option<&str>) -> String {
     let mut text = format!(
         "Restored {}",
         super::super::format::plain(&restored.path.display().to_string())
@@ -112,6 +124,11 @@ fn human(restored: &Restored) -> String {
         text.push_str(&format!(" on {}", super::super::format::plain(branch)));
     }
     text.push_str(" with what its snapshot kept. Ignored files such as .env were not kept.");
+    if let Some(command) = copying {
+        text.push_str(&format!(
+            "\nFiles that setup copied aren't back. `{command}` copies them."
+        ));
+    }
     if let Some(note) = &restored.note {
         text.push_str(&format!("\n{}.", super::super::format::plain(note)));
     }
@@ -155,14 +172,14 @@ mod tests {
             note: None,
         };
         assert_eq!(
-            human(&restored),
+            human(&restored, None),
             "Restored /project/wt on feature with what its snapshot kept. Ignored files such as .env were not kept."
         );
         restored.branch = None;
         restored.note = Some("feature has moved on".into());
         assert_eq!(
-            human(&restored),
-            "Restored /project/wt with what its snapshot kept. Ignored files such as .env were not kept.\nfeature has moved on."
+            human(&restored, Some("cagents work setup prepare /project/wt")),
+            "Restored /project/wt with what its snapshot kept. Ignored files such as .env were not kept.\nFiles that setup copied aren't back. `cagents work setup prepare /project/wt` copies them.\nfeature has moved on."
         );
     }
 }

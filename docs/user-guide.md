@@ -1565,7 +1565,10 @@ Only you can restore a worktree, not an agent.
 
 In the app, **Restore** in the notice after a deletion does the same. The result
 names the ignored files that didn't come back, except those that were unchanged
-copies of the main checkout's.
+copies of the main checkout's. If the project's setup copies files, it also gives
+the `cagents work setup prepare` command that copies them again, as
+`cagents work restore` does. For a project on a device, run that command on the
+device; the result doesn't mention it.
 
 A snapshot is a stash-shaped commit under `refs/cagents/snapshots/`. To get the
 work into another worktree of the project, run `git stash apply --index REF` there,

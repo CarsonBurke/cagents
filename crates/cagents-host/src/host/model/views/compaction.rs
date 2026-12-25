@@ -33,8 +33,11 @@ const UNUSED_WORKTREE: &str = "s.worktree IS NOT NULL
                 AND json_extract(a.record, '$.definition.agent.target.placement.Worktree.path') = s.worktree)))";
 
 /// Whether a pane only shows what setting up its worktree printed. The command
-/// ended with success, so nobody can have typed in it since: starting it again
-/// saves it as running.
+/// ended with success, and a command that has ended takes no more input.
+///
+/// Starting it again saves it as running. If the window ends before it saved
+/// that, the pane still shows the earlier success; only the checks for open
+/// terminals and running processes then keep the worktree.
 fn finished_setup(kind: &CardKind) -> bool {
     let CardKind::Terminal(session) = kind else {
         return false;
