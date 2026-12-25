@@ -351,18 +351,15 @@ pub(super) fn inherited_worktree_lease(lease: &fs::File) -> Result<i32, Reposito
     Ok(lease.as_raw_fd())
 }
 
-/// How long a checkout that is told to stop may take to remove the folder it
-/// began, which Git does itself.
+/// How long `git worktree add` that is told to stop may take to remove the
+/// folder it began, which Git does itself. No other command here has one.
 const CHECKOUT_CLEANUP: Duration = Duration::from_secs(10);
 
 /// A checkout takes as long as its files, filters and hooks do: whoever asked
 /// for the worktree can cancel it. It is over when Git is, not when what a
 /// hook left running in the background is.
 fn checking_out(command: CommandSpec) -> CommandSpec {
-    command
-        .without_timeout()
-        .termination_grace(CHECKOUT_CLEANUP)
-        .keep_output_ends()
+    command.without_timeout().keep_output_ends()
 }
 
 /// Whether Git holds the lock on `branch`, or left it behind. It is evidence,
@@ -994,7 +991,8 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                     .into());
                 }
                 self.create_worktree_command(&journal.request, &oid)?
-            });
+            })
+            .termination_grace(CHECKOUT_CLEANUP);
             command.inherited_lease = Some(inherited_worktree_lease(&lease)?);
             emit(WorktreeProgressStage::RunningGit);
             self.run_checked(&command, cancellation)?;
