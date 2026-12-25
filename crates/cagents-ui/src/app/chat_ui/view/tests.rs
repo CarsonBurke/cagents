@@ -16013,6 +16013,10 @@ fn a_held_queue_row_has_its_own_glyph() {
     }
     assert_eq!(glyph(QueueTiming::Held), Some(Icon::AgentWaiting));
     assert_eq!(glyph(QueueTiming::Leaving), None);
+    assert!(
+        glyph(QueueTiming::Overdue).is_some(),
+        "it no longer spins as on its way"
+    );
 }
 
 /// While a Send now is under way, each queued row says when its message

@@ -1141,13 +1141,7 @@ impl Runtime {
                 queued("waiting for compaction")
             }
             Some(_) if send_now > 0 && self.send_now_overdue() => {
-                let stop = self.overdue_way_out();
-                match (self.can_take_back_all(), send_now) {
-                    (true, 1) => queued(&format!("hasn't gone yet · {stop} brings it back")),
-                    (true, _) => queued(&format!("not gone yet · {stop} brings them back")),
-                    (false, 1) => queued("hasn't gone yet"),
-                    (false, _) => queued("not gone yet"),
-                }
+                ("Queued", Some(self.overdue_words()))
             }
             Some(chat::SendNow::Requested) if send_now > 0 => queued("sending now…"),
             Some(chat::SendNow::Delivering) if send_now > 0 => {
@@ -1232,27 +1226,7 @@ impl Runtime {
                  once the queue changes."
             )
             .into(),
-            Some(_) if self.send_now_overdue() => {
-                let still = if one {
-                    "it still waits"
-                } else {
-                    "they still wait"
-                };
-                let stop = self.overdue_way_out();
-                let mut says = format!(
-                    "{provider} hasn't taken {it} yet, so {still} here. Press {stop} to end this turn"
-                );
-                says.push_str(match (self.can_take_back_all(), one) {
-                    (true, true) => {
-                        " and have it back in the message box, or take it back to edit."
-                    }
-                    (true, false) => {
-                        " and have them back in the message box, or take them back one by one."
-                    }
-                    (false, _) => ".",
-                });
-                says.into()
-            }
+            Some(_) if self.send_now_overdue() => self.overdue_reason(one).into(),
             Some(chat::SendNow::Requested) => format!("Asking {provider} to take {it} now…").into(),
             Some(chat::SendNow::Delivering) => format!(
                 "{} in at {provider}'s next step, which can wait for work already under way, \
