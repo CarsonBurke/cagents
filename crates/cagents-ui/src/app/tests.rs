@@ -12572,8 +12572,8 @@ mod repository_clone_navigation {
         );
     }
 
-    /// A wait for a worktree's changes ends whether they are read or not, or
-    /// as its reader scrolls on.
+    /// A wait for a worktree's changes ends whether they are read or not, and
+    /// scrolling meanwhile doesn't drop what was pressed.
     #[tokio::test]
     async fn an_edit_waits_only_so_long_for_changes_to_be_read() {
         let fixture = Fixture::new().await;
@@ -12610,7 +12610,9 @@ mod repository_clone_navigation {
             },
         ));
         assert!(app.held_edit_due().is_none());
-        assert!(app.input_focus.held_edit.is_none(), "they scrolled on");
+        assert!(app.input_focus.held_edit.is_some(), "it still waits");
+        app.refresh_ui.source_cancel = None;
+        assert!(app.held_edit_due().is_some());
     }
 
     /// The file whose row in `card`'s inspector has the keyboard once `task`

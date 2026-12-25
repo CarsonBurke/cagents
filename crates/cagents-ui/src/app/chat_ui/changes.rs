@@ -1537,14 +1537,13 @@ impl Cagents {
     }
 
     /// Once the changes a held edit waits on are read, what opens it. Someone
-    /// who went on typing, pressing, scrolling or to another pane is not
-    /// brought back.
+    /// who went on typing, pressing or to another pane is not brought back;
+    /// one who only scrolled still waits for what they pressed.
     pub(in crate::app) fn held_edit_due(&mut self) -> Option<Task<Message>> {
         let held = (self.input_focus.held_edit.as_ref()).filter(|held| !held.released)?;
         if self.workspace.focused() != held.focused
             || self.workspace_inputs_blocked()
             || self.input_focus.input_trace.pressed_since(held.since)
-            || self.input_focus.input_trace.scrolled_since(held.since)
         {
             self.input_focus.held_edit = None;
             return None;
