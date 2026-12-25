@@ -2057,7 +2057,7 @@ fn the_palette_reads_in_the_order_it_is_drawn() {
 
     let (mut app, _, _) = inactive_palette_pane(false);
     drop(app.update_palette(Action::Open));
-    drop(app.update_palette(Action::Query(">inspector".into())));
+    drop(app.update_palette(Action::Query(">toggle projects sidebar".into())));
     let (label, chords) = app
         .palette
         .results()
@@ -2067,7 +2067,7 @@ fn the_palette_reads_in_the_order_it_is_drawn() {
             }
             _ => None,
         })
-        .expect("showing the inspector has a shortcut");
+        .expect("showing the projects sidebar has a shortcut");
     let renderer = crate::app::tests::headless_renderer();
     let mut element = app.palette_surface().unwrap();
     let mut tree = Tree::new(element.as_widget());
