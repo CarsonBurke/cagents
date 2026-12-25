@@ -210,7 +210,20 @@ pub(super) fn publish_selection(
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Stamp(Vec<BinaryStamp>);
 
-type BinaryStamp = (u64, u64, u64, i64, i64, i64, i64);
+/// Device, inode and size, then when its contents and when anything about it
+/// last changed. Another build may read it from a handoff, so it stays whole.
+#[derive(Clone, Serialize, Deserialize)]
+struct BinaryStamp(u64, u64, u64, i64, i64, i64, i64);
+
+impl PartialEq for BinaryStamp {
+    /// Versions share equal files through hard links where the disk can do no
+    /// better, so preparing or deleting another one moves the last time.
+    fn eq(&self, other: &Self) -> bool {
+        (self.0, self.1, self.2, self.3, self.4) == (other.0, other.1, other.2, other.3, other.4)
+    }
+}
+
+impl Eq for BinaryStamp {}
 
 impl Stamp {
     fn open_ui(&self, root: &Path) -> Result<File, UpdateError> {
@@ -243,7 +256,7 @@ impl Stamp {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn daemon_inode(&self) -> (u64, u64) {
-        let &(device, inode, ..) = self.of(DAEMON_BINARY).unwrap();
+        let &BinaryStamp(device, inode, ..) = self.of(DAEMON_BINARY).unwrap();
         (device, inode)
     }
 }
@@ -277,7 +290,7 @@ fn stamp_programs(root: &Path, programs: &[&str], max_size: u64) -> Result<Stamp
 }
 
 fn binary_stamp(metadata: &fs::Metadata) -> BinaryStamp {
-    (
+    BinaryStamp(
         metadata.dev(),
         metadata.ino(),
         metadata.len(),
@@ -3344,6 +3357,30 @@ exit 1"#,
             assert!(stamp(&root).is_err());
             assert!(candidate.digest().is_err());
         }
+    }
+
+    #[test]
+    fn a_version_that_shares_a_program_does_not_change_a_confirmed_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("0.2.21");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        for &binary in CORE_PROGRAMS {
+            fs::write(root.join("bin").join(binary), binary).unwrap();
+        }
+        // As a handoff from an earlier build has it.
+        let written = serde_json::to_string(&core_stamp(&root).unwrap()).unwrap();
+        let programs: Vec<Vec<serde_json::Number>> = serde_json::from_str(&written).unwrap();
+        assert_eq!(programs.len(), CORE_PROGRAMS.len());
+        assert!(programs.iter().all(|program| program.len() == 7));
+        let confirmed: Stamp = serde_json::from_str(&written).unwrap();
+
+        let shared = directory.path().join("cagentsd");
+        fs::hard_link(root.join("bin/cagentsd"), &shared).unwrap();
+        assert!(core_stamp(&root).unwrap() == confirmed);
+        fs::remove_file(&shared).unwrap();
+        assert!(core_stamp(&root).unwrap() == confirmed);
+        fs::write(root.join("bin/cagentsd"), "another build").unwrap();
+        assert!(core_stamp(&root).unwrap() != confirmed);
     }
 
     #[test]
