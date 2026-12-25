@@ -307,7 +307,7 @@ fn with_a_channel(path: &Path) -> (ModelEdit, Scope, [Pane; 2]) {
     let id = ChannelId::new();
     let create = ModelEdit::CreateChannel {
         id,
-        repository,
+        repository: repository.clone(),
         title: "Release review".into(),
         title_source: Default::default(),
         checkout: None,
@@ -341,6 +341,17 @@ fn with_a_channel(path: &Path) -> (ModelEdit, Scope, [Pane; 2]) {
             })
             .unwrap();
     }
+    // One without a channel, as an early version kept them.
+    registry
+        .apply(&ModelEdit::SeedView {
+            scope: Scope::Worktree {
+                repository: repository.clone(),
+                path: repository.join("tree"),
+            },
+            panes: vec![],
+            closed: vec![CardId::new()],
+        })
+        .unwrap();
     drop(registry);
     Connection::open(path)
         .unwrap()
@@ -364,6 +375,8 @@ fn a_window_brings_back_the_open_panes_of_a_lost_channel_but_no_closed_one() {
         let path = damaged_copy(&saved, page, directory.path());
         let mut registry = start(&path, &table);
         if table == "channels" {
+            let others = "SELECT count(*) FROM view_scopes WHERE channel IS NULL";
+            assert_eq!(count(&registry.db, others), 1);
             registry.apply(&create).unwrap();
         }
         registry

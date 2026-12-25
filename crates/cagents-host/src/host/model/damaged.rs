@@ -180,7 +180,8 @@ fn restore_projects(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 
 /// Removes the views whose channel or project is lost, and what is left of lost
 /// ones. What was closed in them stays closed, but not what was open: a window
-/// that has it offers it again.
+/// that has it offers it again. A view has only one of the two, and SQLite finds
+/// NULL to be not in a table without rows.
 fn remove_unowned_views(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     tx.execute_batch(
         "INSERT OR IGNORE INTO scope_retired_panes(pane)
@@ -193,14 +194,16 @@ fn remove_unowned_views(tx: &Transaction<'_>) -> rusqlite::Result<()> {
          CREATE TEMP TABLE open_unowned AS
              SELECT id FROM panes WHERE scope IN (
                  SELECT id FROM view_scopes
-                 WHERE channel NOT IN (SELECT id FROM channels)
-                    OR repository NOT IN (SELECT repository FROM projects)
+                 WHERE (channel IS NOT NULL AND channel NOT IN (SELECT id FROM channels))
+                    OR (repository IS NOT NULL
+                        AND repository NOT IN (SELECT repository FROM projects))
              ) AND id NOT IN (SELECT pane FROM scope_retired_panes);
          -- Its triggers retire every pane of the view, as when a person
          -- deletes a channel.
          DELETE FROM view_scopes
-             WHERE channel NOT IN (SELECT id FROM channels)
-                OR repository NOT IN (SELECT repository FROM projects);
+             WHERE (channel IS NOT NULL AND channel NOT IN (SELECT id FROM channels))
+                OR (repository IS NOT NULL
+                    AND repository NOT IN (SELECT repository FROM projects));
          DELETE FROM scope_retired_panes WHERE pane IN (SELECT id FROM open_unowned);
          DROP TABLE open_unowned;",
     )
@@ -369,6 +372,18 @@ fn damaged_trees(from: &Connection) -> BTreeSet<i64> {
     trees
 }
 
+/// The columns that hold JSON, in one table or in any. Damage SQLite can't
+/// notice can leave some that isn't, and reading one such row would fail that
+/// of all beside it.
+const JSON: [(Option<&str>, &str); 6] = [
+    (None, "record"),
+    (Some("agent_runs"), "request"),
+    (Some("automation_revisions"), "definition"),
+    (Some("automation_revisions"), "target_identity"),
+    (Some("panes"), "descriptor"),
+    (Some("native_actor_ownerships"), "ownership"),
+];
+
 /// Copies the rows of `table` before the first damage in it, then those after
 /// the last. Returns whether that is all of them.
 fn copy_table(from: &Connection, into: &Transaction<'_>, table: &str) -> rusqlite::Result<bool> {
@@ -403,8 +418,14 @@ fn copy_table(from: &Connection, into: &Transaction<'_>, table: &str) -> rusqlit
         vec!["?"; names.len()].join(", ")
     ))?;
 
-    // Most rows are one JSON value beside what is looked up of it.
-    let record = names.iter().position(|name| *name == "\"record\"");
+    let json = names
+        .iter()
+        .map(|name| {
+            JSON.iter().any(|(of, column)| {
+                of.is_none_or(|of| quoted(of) == table) && quoted(column) == *name
+            })
+        })
+        .collect::<Vec<_>>();
 
     let mut whole = true;
     for direction in ["ASC", "DESC"] {
@@ -433,11 +454,10 @@ fn copy_table(from: &Connection, into: &Transaction<'_>, table: &str) -> rusqlit
                 .map(|column| row.get_ref(column).map(readable))
                 .collect::<rusqlite::Result<Option<Vec<_>>>>()?;
             let values = values.filter(|values| {
-                !matches!(
-                    record.map(|record| &values[record]),
-                    Some(Value::Text(record))
-                        if serde_json::from_str::<serde::de::IgnoredAny>(record).is_err()
-                )
+                !values.iter().zip(&json).any(|(value, json)| {
+                    matches!(value, Value::Text(text) if *json
+                        && serde_json::from_str::<serde::de::IgnoredAny>(text).is_err())
+                })
             });
             let inserted = match values.map(|values| insert.execute(params_from_iter(values))) {
                 Some(Ok(rows)) => rows == 1,

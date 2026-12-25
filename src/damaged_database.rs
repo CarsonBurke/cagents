@@ -175,8 +175,9 @@ pub fn replace(path: &Path, loss: Option<Loss>) -> io::Result<PathBuf> {
     let noted = loss_path(path);
     remove_if_exists(&noted)?;
     if let Some(loss) = loss {
-        crate::secure_file::open_private_append_file(&noted)?
-            .write_all(&serde_json::to_vec(&loss)?)?;
+        let mut file = crate::secure_file::open_private_append_file(&noted)?;
+        file.write_all(&serde_json::to_vec(&loss)?)?;
+        file.sync_all()?;
     }
     let kept = keep(path)?;
     swap(path, &kept)?;
