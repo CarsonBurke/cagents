@@ -5,30 +5,31 @@
 //! start it a second time. The pane then takes the chat that runs.
 
 use super::*;
-use crate::chat::client::StillClosing;
+use crate::chat::client::{LeftAlone, WhyLeft};
 
 const STILL_CLOSING: &str = "This chat is still closing. Try again in a moment.";
 
-/// Why a pane doesn't take the chat it found.
 const RUN_BY_AUTOMATION: &str = "An automation is running this chat, so it can’t open here.";
+
+const WORKSPACE_LOADING: &str = "cagents is still loading your workspace. Try again in a moment.";
 
 /// What a refused start looks for.
 pub(super) struct MovedChat {
     source: chat::Session,
-    /// The chats other panes of this window show, or an automation runs.
-    shown: BTreeSet<TerminalId>,
-    /// The chats this window is still closing, or deleting with their channel.
-    closing: BTreeSet<TerminalId>,
+    /// The chats it doesn't take. Those of a channel being deleted count as
+    /// closing.
+    left: LeftAlone,
 }
 
 impl Cagents {
-    /// What to look for if `card`'s conversation `source` can't start. Nothing
-    /// until the window has read which agents there are: a chat it found could
-    /// be an automation's.
+    /// What to look for if `card`'s conversation `source` can't start. Until
+    /// the window has read which agents there are, a chat it finds could be an
+    /// automation's, so none is taken. Nothing if it can't read them.
     pub(super) fn moved_chat(&self, card: CardId, source: &chat::Session) -> Option<MovedChat> {
+        let read = self.workspace_model.identity != crate::workspace_model::NO_REGISTRY;
         if source.launch.session_id.is_none()
             || source.terminal.is_some()
-            || self.workspace_model.identity == crate::workspace_model::NO_REGISTRY
+            || !(read || self.shared_registry_connecting())
         {
             return None;
         }
@@ -48,10 +49,8 @@ impl Cagents {
         // An automation's chat can run with no pane. An ordinary pane of it
         // wouldn't say whose it is, and would end the automation's agent as
         // it closes. Only the agent's own pane may show it.
-        let mut shown = self
-            .automation_chats_beside(card)
-            .filter(|chat| !closing.contains(chat))
-            .collect::<BTreeSet<_>>();
+        let automations = read.then(|| self.automation_chats_beside(card).collect::<BTreeSet<_>>());
+        let mut shown = BTreeSet::new();
         let deleting = self
             .durable
             .channels
@@ -63,7 +62,13 @@ impl Cagents {
             let CardKind::Chat(session) = kind else {
                 continue;
             };
-            if other == card || closing.contains(&session.id) || shown.contains(&session.id) {
+            if other == card
+                || closing.contains(&session.id)
+                || shown.contains(&session.id)
+                || automations
+                    .as_ref()
+                    .is_some_and(|chats| chats.contains(&session.id))
+            {
                 continue;
             }
             if deleting.contains(&other) {
@@ -79,8 +84,11 @@ impl Cagents {
         }
         Some(MovedChat {
             source: source.clone(),
-            shown,
-            closing,
+            left: LeftAlone {
+                shown,
+                closing,
+                automations,
+            },
         })
     }
 
@@ -259,17 +267,20 @@ impl MovedChat {
         let Ok(endpoint) = endpoint else {
             return Err(refused);
         };
-        match ClientHandle::attach_where_it_runs(
-            endpoint,
-            &self.source,
-            &self.shown,
-            &self.closing,
-            wake,
-        ) {
+        match ClientHandle::attach_where_it_runs(endpoint, &self.source, &self.left, wake) {
             Some(Ok(handle)) => Ok(handle),
-            Some(Err(StillClosing)) => Err(chat::StartFailure::retry(STILL_CLOSING)),
+            Some(Err(why)) => Err(chat::StartFailure::retry(said_of(why))),
             None => Err(refused),
         }
+    }
+}
+
+/// What the pane says of the chat it found and left where it runs.
+fn said_of(why: WhyLeft) -> &'static str {
+    match why {
+        WhyLeft::Closing => STILL_CLOSING,
+        WhyLeft::Automation => RUN_BY_AUTOMATION,
+        WhyLeft::AgentsUnread => WORKSPACE_LOADING,
     }
 }
 
@@ -735,7 +746,7 @@ mod tests {
         let other = live_chat(&mut app, Some("another-conversation"));
         app.workspace_model.identity = uuid::Uuid::new_v4();
         let source = chat_runtime(&app, card).session.clone();
-        let shown = app.moved_chat(card, &source).unwrap().shown;
+        let shown = app.moved_chat(card, &source).unwrap().left.shown;
         assert!(shown.contains(&chat_runtime(&app, other).session.id));
         assert!(!shown.contains(&source.id));
 
@@ -759,12 +770,12 @@ mod tests {
                 reason: None,
             },
         };
-        let left = app.moved_chat(card, &source).unwrap();
+        let left = app.moved_chat(card, &source).unwrap().left;
         assert!(!left.shown.contains(&id) && !left.closing.contains(&id));
         // What its pane started or attached isn't settled.
         let target = app.chat_ui.next_target(other);
         app.chat_ui.retiring.insert(target);
-        let ending = app.moved_chat(card, &source).unwrap();
+        let ending = app.moved_chat(card, &source).unwrap().left;
         assert!(!ending.shown.contains(&id) && ending.closing.contains(&id));
 
         let mut unnamed = source;
@@ -773,9 +784,9 @@ mod tests {
     }
 
     /// An automation's chat runs with no pane. A row of its conversation is
-    /// refused as before, rather than shown in a pane that doesn't say whose
-    /// it is. Only the agent's own pane, or anyone's once a person took the
-    /// agent over, may show it.
+    /// refused, and says that an automation runs it, rather than shown in a
+    /// pane that doesn't say whose it is. Only the agent's own pane, or
+    /// anyone's once a person took the agent over, may show it.
     #[test]
     fn a_chat_an_automation_runs_is_not_looked_for() {
         use crate::agent_execution::{HostedSession, Origin};
@@ -786,35 +797,44 @@ mod tests {
         assert_eq!(agent.session, Some(HostedSession::Chat(running.clone())));
         app.workspace_model.identity = uuid::Uuid::new_v4();
         app.workspace_model.agents.push(agent);
-        let shown = |app: &Cagents| {
-            let found = app.moved_chat(card, &source).unwrap();
-            assert!(!found.closing.contains(&running.id));
-            found.shown.contains(&running.id)
+        let automation = |app: &Cagents| {
+            let left = app.moved_chat(card, &source).unwrap().left;
+            assert!(!left.closing.contains(&running.id));
+            assert!(!left.shown.contains(&running.id));
+            left.automations.unwrap().contains(&running.id)
         };
-        assert!(shown(&app), "it isn't this pane's");
+        assert!(automation(&app), "it isn't this pane's");
+        assert_eq!(said_of(WhyLeft::Automation), RUN_BY_AUTOMATION);
 
         let own = crate::model::AgentId::from_uuid(card.as_uuid());
         let other = std::mem::replace(&mut app.workspace_model.agents[0].id, own);
-        assert!(!shown(&app), "the agent's own pane");
+        assert!(!automation(&app), "the agent's own pane");
         app.workspace_model.agents[0].id = other;
 
         app.workspace_model.agents[0].closed = true;
-        assert!(!shown(&app), "it ended");
+        assert!(!automation(&app), "it ended");
         app.workspace_model.agents[0].closed = false;
         app.workspace_model.agents[0].origin = Origin::User;
-        assert!(!shown(&app), "a person took it over");
+        assert!(!automation(&app), "a person took it over");
     }
 
     /// Before the window has read the shared workspace it knows of no agents,
-    /// so it can't tell whose a chat is, and looks for none.
+    /// so it can't tell whose a chat is, takes none, and says that it is still
+    /// loading. One that can't read the workspace doesn't say so for ever.
     #[test]
-    fn no_chat_is_looked_for_before_the_agents_are_known() {
+    fn no_chat_is_taken_before_the_agents_are_known() {
         let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
         let source = chat_runtime(&app, card).session.clone();
         app.workspace_model.identity = crate::workspace_model::NO_REGISTRY;
+        app.shared_views.registry_unavailable = false;
+        let found = app.moved_chat(card, &source).unwrap();
+        assert_eq!(found.left.automations, None);
+        assert_eq!(said_of(WhyLeft::AgentsUnread), WORKSPACE_LOADING);
+        app.shared_views.registry_unavailable = true;
         assert!(app.moved_chat(card, &source).is_none());
         app.workspace_model.identity = uuid::Uuid::new_v4();
-        assert!(app.moved_chat(card, &source).is_some());
+        let found = app.moved_chat(card, &source).unwrap();
+        assert_eq!(found.left.automations, Some(BTreeSet::new()));
     }
 
     /// An automation can turn out to run the chat while the pane looks for
@@ -857,9 +877,10 @@ mod tests {
             .find(|channel| channel.cards.contains(&other))
             .unwrap()
             .id;
-        assert!(app.moved_chat(card, &source).unwrap().shown.contains(&id));
+        let left = app.moved_chat(card, &source).unwrap().left;
+        assert!(left.shown.contains(&id));
         app.channel_ui.delete_for_test(channel);
-        let ending = app.moved_chat(card, &source).unwrap();
+        let ending = app.moved_chat(card, &source).unwrap().left;
         assert!(!ending.shown.contains(&id) && ending.closing.contains(&id));
     }
 }

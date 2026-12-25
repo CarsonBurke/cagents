@@ -1345,6 +1345,63 @@ fn a_refused_chat_is_found_where_its_conversation_runs() {
     assert_eq!(runs_as(&source, &live, &shown).count(), 0);
 }
 
+/// A chat that is closing, or that an automation runs, isn't attached, and the
+/// window hears which. Until it knows which chats automations run, none is.
+#[test]
+fn a_chat_left_where_it_runs_says_why() {
+    let (source, moved) = moved_conversation();
+    let live = [source.clone(), moved.clone()];
+    let one = || BTreeSet::from([moved.id]);
+    let known = || LeftAlone {
+        automations: Some(BTreeSet::new()),
+        ..LeftAlone::default()
+    };
+    assert_eq!(to_attach(&source, &live, &known()), (vec![&moved], None));
+    for (left, why) in [
+        (
+            LeftAlone {
+                automations: Some(one()),
+                ..known()
+            },
+            Some(WhyLeft::Automation),
+        ),
+        (LeftAlone::default(), Some(WhyLeft::AgentsUnread)),
+        (
+            LeftAlone {
+                closing: one(),
+                ..LeftAlone::default()
+            },
+            Some(WhyLeft::Closing),
+        ),
+        // Another pane has it, so nothing is said here.
+        (
+            LeftAlone {
+                shown: one(),
+                ..LeftAlone::default()
+            },
+            None,
+        ),
+    ] {
+        assert_eq!(to_attach(&source, &live, &left), (vec![], why), "{left:?}");
+    }
+    // Nothing runs the conversation, so the start's own refusal stands.
+    let unread = LeftAlone::default();
+    assert_eq!(to_attach(&source, &live[..1], &unread), (vec![], None));
+
+    // One that can be attached is, whatever else runs.
+    let mut free = moved.clone();
+    free.id = TerminalId::new();
+    let live = [moved.clone(), free.clone()];
+    let left = LeftAlone {
+        automations: Some(one()),
+        ..known()
+    };
+    assert_eq!(
+        to_attach(&source, &live, &left),
+        (vec![&free], Some(WhyLeft::Automation))
+    );
+}
+
 /// A look that a daemon never answers, which ends only once the sender goes.
 fn unanswered_look() -> (
     std::sync::mpsc::Sender<()>,
