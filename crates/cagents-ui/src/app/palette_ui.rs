@@ -139,6 +139,9 @@ impl State {
 #[derive(Debug)]
 struct Entry {
     label: String,
+    /// The kind prefix stripped from `label`, lowercased (such as
+    /// `"settings: "`), or `""` when `label` has none.
+    prefix: &'static str,
     /// What a query is matched against: the label without its kind's prefix,
     /// lowercased.
     search: String,
@@ -462,22 +465,63 @@ fn palette_mode_query(query: &str, moving: bool) -> (Option<char>, &str) {
     }
 }
 
-fn search_label(label: &str, moving: bool) -> &str {
+/// The kind prefix stripped from a destination's label in the move picker,
+/// lowercased.
+const MOVE_PANE_PREFIX: &str = "move pane to channel: ";
+
+/// The kind prefixes stripped from palette labels when indexing their names,
+/// paired with their lowercased forms.
+const LABEL_PREFIXES: [(&str, &str); 5] = [
+    ("Focus pane: ", "focus pane: "),
+    ("Open project: ", "open project: "),
+    ("Open worktree: ", "open worktree: "),
+    ("Open channel: ", "open channel: "),
+    ("Settings: ", "settings: "),
+];
+
+/// Splits a label into its lowercased kind prefix (or `""`) and the rest.
+fn split_search_label(label: &str, moving: bool) -> (&'static str, &str) {
     if moving {
         return label
             .strip_prefix("Move pane to channel: ")
-            .unwrap_or(label);
+            .map_or(("", label), |rest| (MOVE_PANE_PREFIX, rest));
     }
-    [
-        "Focus pane: ",
-        "Open project: ",
-        "Open worktree: ",
-        "Open channel: ",
-        "Settings: ",
-    ]
-    .into_iter()
-    .find_map(|prefix| label.strip_prefix(prefix))
-    .unwrap_or(label)
+    LABEL_PREFIXES
+        .into_iter()
+        .find_map(|(prefix, lower)| label.strip_prefix(prefix).map(|rest| (lower, rest)))
+        .unwrap_or(("", label))
+}
+
+/// Strips `lower_prefix` (a lowercased ASCII kind prefix such as
+/// `"settings: "`) from the start of `query`, matching either its colon form
+/// (`"Settings: Keyboard"`, `"Settings:Keyboard"`, `"Settings:"`) or its words
+/// followed by whitespace and a name (`"settings keyboard"`).
+fn strip_label_prefix_ascii<'a>(query: &'a str, lower_prefix: &str) -> Option<&'a str> {
+    if lower_prefix.is_empty() {
+        return None;
+    }
+    let colon = lower_prefix.trim_end();
+    if let Some((head, tail)) = query.split_at_checked(colon.len())
+        && head.eq_ignore_ascii_case(colon)
+    {
+        return Some(tail.trim_start());
+    }
+    let stem = colon.trim_end_matches(':');
+    if let Some((head, tail)) = query.split_at_checked(stem.len())
+        && head.eq_ignore_ascii_case(stem)
+        && let Some(rest) = tail
+            .strip_prefix(char::is_whitespace)
+            .map(str::trim_start)
+            .filter(|rest| !rest.is_empty())
+    {
+        return Some(rest);
+    }
+    None
+}
+
+#[cfg(test)]
+fn search_label(label: &str, moving: bool) -> &str {
+    split_search_label(label, moving).1
 }
 
 fn entry_category(message: &Message) -> char {
@@ -749,8 +793,9 @@ fn label_marks(
     moving: bool,
     placed: bool,
 ) -> Vec<(std::ops::Range<usize>, bool)> {
-    let searchable = search_label(label, moving);
+    let (prefix, searchable) = split_search_label(label, moving);
     let offset = label.len() - searchable.len();
+    let query = strip_label_prefix_ascii(query, prefix).unwrap_or(query);
     let matches = if query.is_empty() {
         Vec::new()
     } else {
@@ -2018,8 +2063,11 @@ impl Cagents {
             Message::RunCommand(Command::OpenSettings) => 2,
             _ => 3,
         };
+        let (prefix, searchable) = split_search_label(&label, moving);
+        let search = matching::lowercase(searchable);
         Entry {
-            search: matching::lowercase(search_label(&label, moving)),
+            prefix,
+            search,
             also: ranking::other_names(&message),
             choices: self.palette_choices(&message),
             kind: ranking::Kind::of(&message),
@@ -2072,7 +2120,13 @@ impl Cagents {
         }
         let query = matching::lowercase(query);
         let picked = moving.then(|| crate::search_match::PreparedQuery::new(&query));
-        let ranked = ranking::Query::new(&query);
+        let picked_move = if moving {
+            strip_label_prefix_ascii(&query, MOVE_PANE_PREFIX)
+                .map(crate::search_match::PreparedQuery::new)
+        } else {
+            None
+        };
+        let ranked = (!moving).then(|| ranking::Query::new(&query));
         let mut scored: Vec<_> = entries
             .iter()
             .enumerate()
@@ -2087,20 +2141,33 @@ impl Cagents {
                 }
                 let (recent, common) = entry.rank;
                 let score = match &picked {
-                    Some(picked) => score_prepared(&entry.search, picked)?,
+                    Some(picked) => {
+                        let direct = score_prepared(&entry.search, picked);
+                        let stripped = picked_move
+                            .as_ref()
+                            .filter(|_| entry.prefix == MOVE_PANE_PREFIX)
+                            .and_then(|rest| rest.score(&entry.search));
+                        match (direct, stripped) {
+                            (Some(a), Some(b)) => Some(a.min(b)),
+                            (a, b) => a.or(b),
+                        }?
+                    }
                     None => 0,
                 };
-                let ((quality, lead), kind) = if moving || query.is_empty() {
-                    // Nothing typed says what kind of thing is wanted: what
-                    // was used last leads.
-                    ((ranking::Quality::Named, 0), ranking::Kind::Command)
-                } else {
-                    #[cfg(test)]
-                    SCORES.with(|scores| scores.set(scores.get() + 1));
-                    (
-                        ranked.rate(&entry.search, entry.also, entry.choices)?,
-                        entry.kind,
-                    )
+                let ((quality, lead), kind) = match &ranked {
+                    Some(ranked) if !query.is_empty() => {
+                        #[cfg(test)]
+                        SCORES.with(|scores| scores.set(scores.get() + 1));
+                        (
+                            ranked.rate(entry.prefix, &entry.search, entry.also, entry.choices)?,
+                            entry.kind,
+                        )
+                    }
+                    _ => {
+                        // Nothing typed says what kind of thing is wanted: what
+                        // was used last leads.
+                        ((ranking::Quality::Named, 0), ranking::Kind::Command)
+                    }
                 };
                 // Of two that answer alike, the shorter is the closer.
                 let length = if query.is_empty() || moving {
@@ -2520,11 +2587,14 @@ impl Cagents {
             "Edit the settings file".into(),
             Message::Palette(Action::OpenSettingsFile),
         ));
-        entries.push((
-            "Next failed chat".into(),
-            super::decision_inbox::failed_detail(self.sidebar_state.decisions()).into(),
-            Message::Sidebar(SidebarAction::NextFailed),
-        ));
+        let decisions = self.sidebar_state.decisions();
+        if decisions.failed > 0 {
+            entries.push((
+                "Next failed chat".into(),
+                super::decision_inbox::failed_detail(decisions).into(),
+                Message::Sidebar(SidebarAction::NextFailed),
+            ));
+        }
         let unread = self.sidebar_state.unread_updates().len();
         if unread > 0 {
             entries.push((
@@ -2674,9 +2744,8 @@ impl Cagents {
                 focused.is_some_and(|card| self.chat_control_opens(card, command))
             }
             Command::Dictate => crate::dictation::available(),
-            Command::FilterAttention | Command::ToggleCheckouts => {
-                !self.sidebar_model.projects.is_empty()
-            }
+            Command::FilterAttention => !self.sidebar_model.projects.is_empty(),
+            Command::ToggleCheckouts => self.has_git_project(),
             Command::FocusProjectSearch => {
                 sidebar::search_is_reachable(&self.sidebar_model, self.projects_sidebar_mode())
             }
@@ -2729,6 +2798,14 @@ impl Cagents {
             Command::SearchFiles => self.file_search_pane().is_some(),
             _ => true,
         }
+    }
+
+    /// Whether any open project is a Git repository with checkouts to show or hide.
+    fn has_git_project(&self) -> bool {
+        self.sidebar_model
+            .projects
+            .iter()
+            .any(|project| project.kind == ProjectKind::Git)
     }
 
     /// The pane a Focus pane shortcut goes to, if the window shows as many.
@@ -3081,7 +3158,6 @@ impl Cagents {
                 ),
             );
         }
-        column.push(design::horizontal_rule());
         // The reason a result was refused stands over the keys, both on the
         // field glyph's column.
         fn foot(line: Element<'_, Message>) -> Element<'_, Message> {
@@ -3574,7 +3650,7 @@ impl Cagents {
             Command::Dictate => self.dictate_focused(None),
             Command::ToggleProjects => self.update_chrome(chrome_ui::Action::ToggleProjects),
             Command::FilterAttention => self.toggle_attention_filter(),
-            Command::ToggleCheckouts if self.sidebar_model.projects.is_empty() => Task::none(),
+            Command::ToggleCheckouts if !self.has_git_project() => Task::none(),
             Command::ToggleCheckouts => {
                 self.dispatch(Message::Sidebar(SidebarAction::ToggleCheckouts))
             }

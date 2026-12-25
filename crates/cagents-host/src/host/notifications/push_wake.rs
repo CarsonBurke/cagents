@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use super::{
-    journal::Journal,
+    journal::{Journal, Reader},
     mobile_relay,
     phone_watch::{PhoneWatch, Watching},
 };
@@ -80,7 +80,8 @@ const CONTACT: &str = "mailto:push@cagents.invalid";
 const TOKEN_LIFETIME: Duration = Duration::from_secs(12 * 60 * 60);
 /// Notices remembered as woken for at most; the oldest are forgotten.
 const MAX_WOKEN: usize = 1024;
-/// Notices kept for a new daemon to wake one phone for at most, the newest.
+/// Notices kept of one phone for a new daemon at most, the newest: those to wake
+/// it for, and as many that show on it.
 const MAX_OWED: usize = 256;
 
 /// What a wake is for, in increasing urgency. Each class has its own push
@@ -274,7 +275,7 @@ fn run(
     // What that file says, as far as this daemon knows.
     let mut saved = None;
     let mut save_failed = false;
-    let mut journal = None;
+    let mut journal = Reader::default();
     // Journal reads that failed in a row, which lengthen the wait before
     // the next.
     let mut failures = 0u32;
@@ -310,7 +311,7 @@ fn run(
         if !enrolled {
             // Nothing to wake: forget the journal, so registering starts
             // from the attention of that moment.
-            journal = None;
+            journal = Reader::default();
             wakes = Wakes::default();
             failures = 0;
             saved = None;
@@ -321,26 +322,13 @@ fn run(
                 tracing::warn!(%error, "Could not forget the phone wakes to send");
             }
         } else {
-            if journal.is_none() {
-                match Journal::open_reader(&paths.journal) {
-                    Ok(reader) => {
-                        journal = Some(reader);
-                        if wakes.through.is_none() {
-                            wakes.owed = Owed::load(&owed_path);
-                        }
-                    }
-                    Err(error) => {
-                        if failures == 0 {
-                            tracing::warn!(%error, "Could not read attention to wake phones");
-                        }
-                        failures += 1;
-                    }
-                }
-            }
             let finished = Settings::load(&paths.settings).is_ok_and(|settings| settings.finished);
-            if let Some(reader) = &mut journal {
+            let outcome = journal.at(&paths.journal).and_then(|reader| {
+                if wakes.through.is_none() {
+                    wakes.owed = Owed::load(&owed_path);
+                }
                 let now = Instant::now();
-                let outcome = wakes.poll(
+                let gone = wakes.poll(
                     now,
                     now_seconds(),
                     reader,
@@ -360,41 +348,42 @@ fn run(
                         }
                     },
                 );
-                match outcome {
-                    Ok(gone) => {
-                        failures = 0;
-                        if !gone.is_empty() {
-                            let _ = Enrolments::update(&paths.enrolments, |enrolments| {
-                                enrolments.phones.retain(|phone| {
-                                    !gone.iter().any(|gone| {
-                                        gone.phone == phone.phone && gone.endpoint == phone.endpoint
-                                    })
+                gone.map_err(|error| error.to_string())
+            });
+            match outcome {
+                Ok(gone) => {
+                    failures = 0;
+                    if !gone.is_empty() {
+                        let _ = Enrolments::update(&paths.enrolments, |enrolments| {
+                            enrolments.phones.retain(|phone| {
+                                !gone.iter().any(|gone| {
+                                    gone.phone == phone.phone && gone.endpoint == phone.endpoint
                                 })
-                            });
-                        }
-                    }
-                    Err(error) => {
-                        if failures == 0 {
-                            tracing::warn!(%error, "Could not read attention to wake phones");
-                        }
-                        failures += 1;
-                        // Reopen on the next pass.
-                        journal = None;
+                            })
+                        });
                     }
                 }
-                let owed = wakes.owed();
-                if owed.is_some() && owed != saved {
-                    match owed.as_ref().map(|owed| owed.save(&owed_path)) {
-                        Some(Err(error)) => {
-                            if !save_failed {
-                                tracing::warn!(%error, "Could not save the phone wakes to send");
-                            }
-                            save_failed = true;
+                Err(error) => {
+                    if failures == 0 {
+                        tracing::warn!(%error, "Could not read attention to wake phones");
+                    }
+                    failures += 1;
+                    // Reopen on the next pass.
+                    journal = Reader::default();
+                }
+            }
+            let owed = wakes.owed();
+            if owed.is_some() && owed != saved {
+                match owed.as_ref().map(|owed| owed.save(&owed_path)) {
+                    Some(Err(error)) => {
+                        if !save_failed {
+                            tracing::warn!(%error, "Could not save the phone wakes to send");
                         }
-                        _ => {
-                            save_failed = false;
-                            saved = owed;
-                        }
+                        save_failed = true;
+                    }
+                    _ => {
+                        save_failed = false;
+                        saved = owed;
                     }
                 }
             }
@@ -432,6 +421,9 @@ struct Owed {
     through: i64,
     /// The phones owed a wake, by fingerprint.
     phones: BTreeMap<String, OwedPhone>,
+    /// The unread notices that may show on each phone. One read by the time
+    /// the next daemon looks still has to leave it.
+    shown: BTreeMap<String, BTreeSet<i64>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -668,9 +660,18 @@ impl Wakes {
             let clear = pending.is_some_and(|pending| pending.clear);
             (clear || !notices.is_empty()).then(|| (phone.clone(), OwedPhone { notices, clear }))
         });
+        let shown = self
+            .phones
+            .iter()
+            .filter(|(_, lane)| !lane.shown.is_empty())
+            .map(|(phone, lane)| {
+                let newest = lane.shown.iter().rev().take(MAX_OWED);
+                (phone.clone(), newest.copied().collect())
+            });
         Some(Owed {
             through: self.through?,
             phones: phones.collect(),
+            shown: shown.collect(),
         })
     }
 
@@ -692,7 +693,8 @@ impl Wakes {
             // Whatever is unread when the wakes start may already show on a
             // phone registered then, so reading it later wakes that phone to
             // clear it. That leaves out what the last daemon had yet to wake
-            // it for, or never saw.
+            // it for, or never saw. What the last daemon knew to show there and
+            // was read since is cleared by the next pass.
             let through = self
                 .owed
                 .as_ref()
@@ -708,12 +710,15 @@ impl Wakes {
             for enrolment in phones {
                 let lane = self.phones.entry(enrolment.phone.clone()).or_default();
                 lane.registered(&enrolment.endpoint);
+                let shown = owed.shown.remove(&enrolment.phone).unwrap_or_default();
                 let owed = owed.phones.remove(&enrolment.phone).unwrap_or_default();
                 lane.shown = initial
                     .iter()
                     .filter(|ordinal| !owed.notices.contains_key(*ordinal))
                     .copied()
+                    .chain(shown)
                     .collect();
+                cap_set(&mut lane.shown);
                 lane.pending = Pending::owed(owed, now, wall);
             }
             self.through = Some(through);
