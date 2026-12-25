@@ -69,13 +69,14 @@ std::thread_local! {
 
 /// Tell every activity spinner whether its window is focused.
 ///
-/// The application calls this for its main window's focus changes; spinners
-/// are drawn only there. While unfocused, spinners turn slowly and ask for a
-/// frame every [`SPINNER_BACKGROUND_FRAME`] instead of every display frame. A
-/// window that is minimized, on another workspace or behind a lock screen has
-/// lost focus too, and the compositor's frame callbacks may throttle it
-/// further. Regaining focus restores the full cadence on the redraw that
-/// follows the application's update.
+/// The application calls this for its main window's focus changes. A small
+/// window that only waits, such as the startup one, calls it once and lets its
+/// spinner turn at full rate. While unfocused, spinners turn slowly and ask
+/// for a frame every [`SPINNER_BACKGROUND_FRAME`] instead of every display
+/// frame. A window that is minimized, on another workspace or behind a lock
+/// screen has lost focus too, and the compositor's frame callbacks may
+/// throttle it further. Regaining focus restores the full cadence on the
+/// redraw that follows the application's update.
 pub fn animate_activity(focused: bool) {
     ANIMATE_ACTIVITY.set(focused);
 }

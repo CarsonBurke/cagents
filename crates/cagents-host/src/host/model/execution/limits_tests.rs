@@ -625,6 +625,50 @@ fn stops_close_together_are_carried_on_only_so_often() {
     }
 }
 
+/// An agent whose requests vanish tries for many minutes before it gives up,
+/// and is still stopped by one trouble. One over its account is another.
+#[test]
+fn lost_connections_are_one_trouble_however_long_each_try_took() {
+    const MINUTE: u64 = 60 * 1000;
+    let last = |cause, stops| Stopped {
+        stopped_ms: 0,
+        stops,
+        cause: Some(cause),
+        result: ResultSummary::default(),
+        prompt: None,
+        cut: false,
+        counted: true,
+        updated: false,
+    };
+    let lost = last(Cause::Connection, 6);
+    assert!(Cause::Connection.recurs(&lost, (30 + 59) * MINUTE));
+    assert!(!Cause::Connection.recurs(&lost, (30 + 60) * MINUTE));
+    assert!(Cause::Capacity.recurs(&lost, 39 * MINUTE));
+    assert!(!Cause::Usage.recurs(&lost, MINUTE));
+    assert!(!Cause::Connection.recurs(&last(Cause::SignIn, 1), MINUTE));
+}
+
+/// What a provider printed before it crashed may be about something else it
+/// connects to.
+#[test]
+fn a_crash_is_no_lost_connection() {
+    let of = |diagnostic: &str| {
+        let result = ResultSummary {
+            diagnostic: Some(diagnostic.into()),
+            ..Default::default()
+        };
+        Cause::of(Provider::Claude, &result)
+    };
+    let refused = "connect: connection refused";
+    assert_eq!(of(refused), Some(Cause::Connection));
+    assert_eq!(
+        of(&format!(
+            "The provider exited with status 3{LAST_ERROR_OUTPUT}{refused}"
+        )),
+        None
+    );
+}
+
 /// What was sent to carry a run on may have reached its provider, so the next
 /// daemon asks the agent to look at what it did instead of sending it again.
 #[test]
@@ -694,6 +738,39 @@ fn a_run_cut_off_with_its_daemon_goes_on_as_the_same_run() {
         assert!(stopped(&registry.db, run).unwrap().is_none());
         assert_eq!(registry.run_ahead_of(queued).unwrap(), None);
     }
+}
+
+/// At a logout or a shutdown a provider can end a moment before the daemon has
+/// cut its run off, and says that the turn failed. The run goes on all the
+/// same, unless someone had asked it to stop.
+#[test]
+fn a_run_whose_provider_ends_before_its_daemon_goes_on() {
+    for (state, asked) in [
+        (State::Failed, false),
+        (State::Interrupted, false),
+        (State::Cancelled, false),
+        (State::Cancelled, true),
+    ] {
+        let (mut registry, _directory, spawn) = fixture();
+        let (run, queued) = at_work(&mut registry, &spawn);
+        if asked {
+            let chat = chat(&registry, run);
+            registry.ask_agent_to_stop(chat, true).unwrap();
+        }
+        TOLD_TO_END.set(true);
+        report(&mut registry, run, state, ResultSummary::default(), 5);
+        TOLD_TO_END.set(false);
+        if asked {
+            assert_eq!(registry.agent_run(run).unwrap().state, state);
+        } else {
+            assert_cut(&registry, run, queued);
+        }
+    }
+    // Its own failure, with nothing ending the daemon, stays one.
+    let (mut registry, _directory, spawn) = fixture();
+    let (run, _queued) = at_work(&mut registry, &spawn);
+    report(&mut registry, run, State::Failed, Default::default(), 5);
+    assert_eq!(registry.agent_run(run).unwrap().state, State::Failed);
 }
 
 /// Cuts `run` off, and adds `turn`, which its transcript has of the turn it
@@ -1098,6 +1175,29 @@ fn a_run_asked_to_stop_does_not_go_on_after_a_cut() {
         let state = registry.agent_run(run).unwrap().state;
         assert_eq!(state == State::Interrupted, !refused);
     }
+}
+
+/// An older daemon kept no stop and no permission mode, so what was under way
+/// there doesn't go on by itself. What starts afterwards does.
+#[test]
+fn a_run_from_before_stops_were_kept_does_not_go_on_after_a_cut() {
+    let (mut registry, directory, spawn) = fixture();
+    let (run, _queued) = at_work(&mut registry, &spawn);
+    drop(registry);
+    let path = directory.path().join("model.sqlite3");
+    crate::host::model::schema::downgrade(&path, 65).unwrap();
+    let mut registry = Registry::at(&path).unwrap();
+    assert_eq!(registry.agent_run(run).unwrap().state, State::Running);
+    let other = Submit {
+        idempotency_key: "another".into(),
+        ..spawn
+    };
+    let (later, _source) = agent_in_a_turn(&mut registry, &other);
+    registry.interrupt_unproven_agent_runs(6).unwrap();
+    let ended = registry.agent_run(run).unwrap();
+    assert_eq!(ended.state, State::Interrupted);
+    assert!(!registry.agent_run_was_cut_off(run).unwrap());
+    assert!(registry.agent_run_was_cut_off(later.run.id).unwrap());
 }
 
 /// An older daemon would send a cut off run on as one a limit stopped.

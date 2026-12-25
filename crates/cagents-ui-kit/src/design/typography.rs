@@ -218,6 +218,12 @@ pub fn description<'a>(text: impl Into<Cow<'a, str>> + 'a) -> ShellText<'a> {
         .class(cosmic::theme::Text::Custom(muted_text))
 }
 
+/// `text` that a screen reader says as it appears or changes, for what answers
+/// something the person did while the keyboard stays where it was.
+pub fn announced(text: ShellText<'_>) -> ShellText<'_> {
+    text.live(iced_accessibility::accesskit::Live::Polite)
+}
+
 /// The fixed air between the text roles, from the top of a page down.
 pub mod rhythm {
     use super::space;

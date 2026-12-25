@@ -106,22 +106,33 @@ pub(super) fn open_existing(directory: &Path) -> Result<Root, String> {
 }
 
 /// The store for opening a page: any directory of this account's, even one
-/// reached through a link or readable by others.
+/// reached through a link or readable by others. One that others can write to
+/// is refused: they could replace a page after it was checked.
 fn open_owned(directory: &Path) -> Result<Root, String> {
     let directory = std::fs::canonicalize(directory).map_err(storage_error)?;
     let root = Root::open_local(&directory).map_err(storage_error)?;
-    if root.metadata().map_err(storage_error)?.uid() != effective_uid() {
-        return Err("Artifact storage must belong to this account.".into());
+    let metadata = root.metadata().map_err(storage_error)?;
+    if metadata.uid() != effective_uid() || writable_by_others(&metadata) {
+        return Err(
+            "Artifact storage must belong to this account, and others can't write to it.".into(),
+        );
     }
     Ok(root)
 }
 
 fn validate_owned(file: &std::fs::File) -> Result<(), String> {
     let metadata = file.metadata().map_err(storage_error)?;
-    if !metadata.is_file() || metadata.uid() != effective_uid() {
-        return Err("Artifact storage requires regular files of this account.".into());
+    if !metadata.is_file() || metadata.uid() != effective_uid() || writable_by_others(&metadata) {
+        return Err(
+            "Artifact storage requires regular files of this account that others can't write to."
+                .into(),
+        );
     }
     Ok(())
+}
+
+fn writable_by_others(metadata: &std::fs::Metadata) -> bool {
+    metadata.mode() & 0o002 != 0
 }
 
 pub(super) fn validate_private(file: &std::fs::File) -> Result<(), String> {

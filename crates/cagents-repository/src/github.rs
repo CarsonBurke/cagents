@@ -9,7 +9,6 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex, MutexGuard, mpsc},
-    thread,
     time::{Duration, Instant},
 };
 
@@ -29,6 +28,7 @@ pub mod checkout;
 #[cfg(feature = "host")]
 mod command_context;
 mod conditional;
+mod failing_checks;
 pub mod issue_status;
 pub mod merging;
 mod numbered;
@@ -46,6 +46,7 @@ pub use authored::AuthoredPullRequests;
 pub use base_checks::{BaseChecks, OnBase};
 pub use branch_heads::{BRANCH_HEAD_BATCH, BranchHead, BranchPullRequest};
 pub use conditional::{ProbeOutcome, ProbeState, Revalidation, checks_settling, issues_probe_path};
+pub use failing_checks::{BROWSING_CHECKS_WAIT, REFRESH_CHECKS_WAIT};
 pub use numbered::{Issue, Numbered, PULL_REQUEST_CHECKS_BATCH, PULL_REQUEST_NUMBER_BATCH};
 pub use objections::{Objection, asked_for_changes};
 pub use review_batches::VIEWED_BATCH_SIZE;
@@ -55,6 +56,7 @@ pub use sidebar::{
     append_recent_history,
 };
 pub use work::Reading;
+pub(crate) use work::required_checks_reported;
 
 /// Hosts that are never GitHub, so gh isn't needed to rule them out.
 const OTHER_FORGES: [&str; 3] = ["gitlab.com", "bitbucket.org", "codeberg.org"];
@@ -67,8 +69,6 @@ const REVIEW_COMMENT_FIELDS: &str = "id author{login} body createdAt url viewerD
 const REVIEW_THREAD_FIELDS: &str = "id path line originalLine startLine originalStartLine diffSide startDiffSide isOutdated isResolved isCollapsed viewerCanResolve viewerCanUnresolve comments(first:50){nodes{id author{login} body createdAt url viewerDidAuthor viewerCanUpdate viewerCanDelete commentState:state} pageInfo{hasNextPage endCursor}}";
 /// How many pages of changed files one listing reads before reporting truncation.
 const FILE_PAGE_LIMIT: usize = 30;
-const PR_CHECK_FIELDS: &str =
-    "bucket,completedAt,description,event,link,name,startedAt,state,workflow";
 
 /// How many `gh` processes may be in flight across the whole process.
 ///
@@ -76,54 +76,13 @@ const PR_CHECK_FIELDS: &str =
 /// bound alone would still multiply by the project count. This ceiling is above
 /// the one-`gh`-per-project the serial code reached, so it bounds the burst
 /// without making a many-project refresh slower than it used to be. Every
-/// invocation takes a permit, not only the checks fetch: a review pane's
-/// file-by-file mutations and the sidebar's refresh share one budget.
+/// invocation takes a permit: a review pane's file-by-file mutations and the
+/// sidebar's refresh share one budget.
 const GH_PROCESS_CONCURRENCY: usize = 12;
-
-/// How long a completed checks result may be reused.
-///
-/// Check runs belong to the head commit rather than to the pull request record,
-/// so re-running a workflow or a late external status changes the checks without
-/// changing `updatedAt`. Identity and version alone would therefore pin a green
-/// result indefinitely; the expiry bounds how long a stale one can survive.
-const CHECKS_CACHE_TTL: Duration = Duration::from_secs(30);
-
-/// Completed check results, keyed by pull request identity and version.
-///
-/// The cache is process-wide because a [`GitHubService`] is constructed per
-/// refresh, so an instance-local cache would never see a second lookup.
-static CHECKS_CACHE: LazyLock<Mutex<HashMap<ChecksCacheKey, CachedChecks>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-static CHECKS_FLIGHTS: LazyLock<Mutex<HashMap<ChecksCacheKey, Arc<CheckPermits>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Permits shared by every `gh` invocation; see [`GH_PROCESS_CONCURRENCY`].
 static GH_PERMITS: LazyLock<CheckPermits> =
     LazyLock::new(|| CheckPermits::new(GH_PROCESS_CONCURRENCY));
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct ChecksCacheKey {
-    pull_request: PullRequestKey,
-    /// `gh` reports this for every pull request it lists, and it changes whenever
-    /// the pull request record does, so it is the version half of the key.
-    updated_at: String,
-    head_oid: String,
-}
-
-#[derive(Debug, Clone)]
-struct CachedChecks {
-    ttl: Duration,
-    fetched_at: Instant,
-    checks: Vec<PullRequestCheck>,
-}
-
-/// A panic elsewhere must not disable the cache, and the guarded map holds no
-/// invariant that a panic could leave broken.
-fn lock_checks_cache() -> MutexGuard<'static, HashMap<ChecksCacheKey, CachedChecks>> {
-    CHECKS_CACHE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
 
 /// A blocking counting semaphore whose waits wake on capacity or cancellation.
 /// Both signals share a bounded channel, while availability and waiter order
@@ -432,6 +391,9 @@ pub enum PullRequestCheckRollup {
         /// The workflow the run belongs to, when Actions ran it.
         #[serde(default)]
         workflow_name: String,
+        /// What started that workflow, where a listing asked.
+        #[serde(default)]
+        event: String,
     },
     #[serde(rename_all = "camelCase")]
     StatusContext {
@@ -448,7 +410,7 @@ impl PullRequestCheckRollup {
     /// It in the shape of `gh pr checks`, linking `otherwise` where GitHub
     /// gave no link of its own.
     fn summary(&self, otherwise: &Url) -> PullRequestCheck {
-        let (name, state, link, started_at, completed_at, workflow) = match self {
+        let (name, state, link, started_at, completed_at, workflow, event) = match self {
             PullRequestCheckRollup::CheckRun {
                 name,
                 status,
@@ -457,6 +419,7 @@ impl PullRequestCheckRollup {
                 started_at,
                 completed_at,
                 workflow_name,
+                event,
             } => (
                 name,
                 if status.0 == "COMPLETED" {
@@ -471,6 +434,7 @@ impl PullRequestCheckRollup {
                 started_at.clone(),
                 completed_at.clone(),
                 workflow_name.clone(),
+                event.clone(),
             ),
             PullRequestCheckRollup::StatusContext {
                 context,
@@ -483,6 +447,7 @@ impl PullRequestCheckRollup {
                 target_url,
                 created_at.clone(),
                 None,
+                String::new(),
                 String::new(),
             ),
         };
@@ -499,7 +464,7 @@ impl PullRequestCheckRollup {
             bucket: RemoteValue(bucket.into()),
             completed_at,
             description: String::new(),
-            event: String::new(),
+            event,
             link: link
                 .as_deref()
                 .and_then(|link| Url::parse(link).ok())
@@ -541,15 +506,35 @@ impl PullRequest {
 
 /// These checks of one commit, less each a later run replaced.
 fn without_replaced(checks: Vec<PullRequestCheck>) -> Vec<PullRequestCheck> {
-    let replaced: Vec<_> = checks
-        .iter()
-        .map(|check| checks.iter().any(|other| other.replaces(check)))
-        .collect();
+    let replaced = replaced(&checks);
     checks
         .into_iter()
         .zip(replaced)
         .filter_map(|(check, replaced)| (!replaced).then_some(check))
         .collect()
+}
+
+/// Which of these checks of one commit a later run replaced.
+fn replaced(checks: &[PullRequestCheck]) -> Vec<bool> {
+    checks
+        .iter()
+        .map(|check| checks.iter().any(|other| other.replaces(check)))
+        .collect()
+}
+
+/// As [`replaced`], for contexts as GraphQL gives them. None is, unless all of
+/// them can be read.
+pub(crate) fn replaced_contexts(contexts: &[serde_json::Value], link: &Url) -> Vec<bool> {
+    contexts
+        .iter()
+        .map(|context| {
+            let mut context = context.clone();
+            authored::name_workflow(&mut context);
+            let check: PullRequestCheckRollup = serde_json::from_value(context).ok()?;
+            Some(check.summary(link))
+        })
+        .collect::<Option<Vec<_>>>()
+        .map_or_else(|| vec![false; contexts.len()], |checks| replaced(&checks))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -574,16 +559,35 @@ pub struct PullRequestCheck {
 impl PullRequestCheck {
     /// Whether this is a later run of `cancelled`, a check that was. One that
     /// failed counts however often it runs again, and one that was skipped ran
-    /// nothing in its place.
+    /// nothing in its place. Nor does a run for another event, such as a push,
+    /// stand for a pull request's: each can check different things.
     fn replaces(&self, cancelled: &Self) -> bool {
-        // GitHub writes every time in UTC, so their text orders them. A run
-        // still to finish is the later one, and may have no start yet.
+        // When they finished doesn't order them: an older run can outlast a
+        // newer one that was cancelled.
+        let later = match (self.run_and_job(), cancelled.run_and_job()) {
+            (Some(run), Some(cancelled)) => run > cancelled,
+            // GitHub writes every time in UTC, so their text orders them. One
+            // still to finish may have no start yet.
+            _ => self.bucket.0 == "pending" || self.started_at > cancelled.started_at,
+        };
         cancelled.state.0 == "CANCELLED"
             && !matches!(self.state.0.as_str(), "CANCELLED" | "SKIPPED")
             && !self.workflow.is_empty()
             && self.workflow == cancelled.workflow
+            && self.event == cancelled.event
             && self.name == cancelled.name
-            && (self.bucket.0 == "pending" || self.started_at > cancelled.started_at)
+            && later
+    }
+
+    /// The Actions run and job its link names. GitHub numbers both as it makes
+    /// them, so a later run has the higher pair, as has a job run again.
+    fn run_and_job(&self) -> Option<(u64, u64)> {
+        // After the owner and the repository, which can have any name.
+        let path = self.link.path_segments()?.skip(2).collect::<Vec<_>>();
+        let ["actions", "runs", run, "job", job] = path[..] else {
+            return None;
+        };
+        Some((run.parse().ok()?, job.parse().ok()?))
     }
 
     /// The check's actual state. gh's coarse buckets treat cancellation as
@@ -599,15 +603,6 @@ impl PullRequestCheck {
             _ => None,
         }
     }
-}
-
-/// Read-only inspector data. A failed section remains an error, never an empty
-/// successful section; callers can still display the independently loaded data.
-#[derive(Debug, Clone)]
-pub struct PullRequestInspection {
-    pub pull_request: PullRequest,
-    pub checks: Result<Vec<PullRequestCheck>, String>,
-    pub conversation: Result<PullRequestConversation, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -691,6 +686,10 @@ pub struct PullRequestConversation {
     pub comments: Vec<PullRequestComment>,
     pub reviews: Vec<PullRequestReview>,
     pub truncated: bool,
+    /// The account it was read as, whose pending comments are in it. A device
+    /// with an older version doesn't say.
+    #[serde(default)]
+    pub viewer: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1135,7 +1134,8 @@ impl ReplyToThreadRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubmitReviewRequest {
     pub pull_request_id: String,
-    /// The immutable diff head shown by the confirmation surface.
+    /// The commit the confirmation surface names: the pending review's own, or
+    /// the head a new one is created on.
     pub commit_oid: String,
     pub review_id: Option<String>,
     pub event: ReviewEvent,
@@ -1546,11 +1546,6 @@ pub enum GitHubError {
     },
     #[error("gh returned no active account for {0}")]
     NoActiveAccount(String),
-    #[error("pull request checks are pending")]
-    ChecksPending {
-        checks: Vec<PullRequestCheck>,
-        process: ProcessOutput,
-    },
     #[error("{0}")]
     Inspection(String),
 }
@@ -2064,18 +2059,6 @@ impl<E: ProcessExecutor> GitHubService<E> {
         ])
     }
 
-    pub fn checks_command(&self, key: &PullRequestKey) -> CommandSpec {
-        self.gh_command([
-            OsString::from("pr"),
-            OsString::from("checks"),
-            key.number.to_string().into(),
-            OsString::from("-R"),
-            key.repository.gh_selector().into(),
-            OsString::from("--json"),
-            PR_CHECK_FIELDS.into(),
-        ])
-    }
-
     pub fn create_command(
         &self,
         request: &CreatePullRequestRequest,
@@ -2231,51 +2214,6 @@ impl<E: ProcessExecutor> GitHubService<E> {
         Ok(pull_request)
     }
 
-    pub fn invalidate_checks(repository: &GitHubRepoKey, number: u64) {
-        lock_checks_cache().retain(|key, _| {
-            key.pull_request.repository != *repository || key.pull_request.number != number
-        });
-        if let Some(root) = polling::shared_root() {
-            let _ = repo_cache::invalidate_checks(&root, repository, number, polling::now());
-        }
-    }
-
-    pub fn inspect_pull_request(
-        &self,
-        repository: &GitHubRepoKey,
-        pull_request: PullRequest,
-        cancellation: &CancellationToken,
-    ) -> Result<PullRequestInspection, GitHubError> {
-        let key = PullRequestKey::new(repository.clone(), pull_request.number)?;
-        let (checks, conversation) = thread::scope(|scope| {
-            let checks =
-                scope.spawn(|| self.cached_checks(repository, &pull_request, cancellation));
-            let conversation = self
-                .conversation(&key, cancellation)
-                .map_err(|error| error.reported_detail());
-            (
-                checks
-                    .join()
-                    .unwrap_or_else(|_| Err("Checks worker failed.".into())),
-                conversation,
-            )
-        });
-        // Do not attach checks fetched across a remote HEAD transition.
-        let latest = self.view(&key, cancellation)?;
-        if latest.head_ref_oid != pull_request.head_ref_oid
-            || latest.head_ref_name != pull_request.head_ref_name
-        {
-            return Err(GitHubError::Inspection(
-                "The pull request head changed while loading. Try again.".into(),
-            ));
-        }
-        Ok(PullRequestInspection {
-            pull_request: latest,
-            checks,
-            conversation,
-        })
-    }
-
     fn graphql_command(
         &self,
         repository: &GitHubRepoKey,
@@ -2370,6 +2308,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 // host's quota, exactly as for a successful request.
                 let headers =
                     &output.stdout[..output.stdout.len() - graphql_body(&output.stdout).len()];
+                polling::observed(&repository.authority(), headers);
                 match polling::classify(&String::from_utf8_lossy(headers), polling::now()) {
                     Some(limit) => polling::failed(
                         &repository.authority(),
@@ -2419,6 +2358,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
             {
                 let headers =
                     &output.stdout[..output.stdout.len() - graphql_body(&output.stdout).len()];
+                polling::observed(&authority, headers);
                 let headers = String::from_utf8_lossy(headers);
                 // Titles in the data can say anything; only errors and headers
                 // speak of a limit.
@@ -2478,7 +2418,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 _ => "id author{login} body createdAt url viewerDidAuthor",
             };
             let query = format!(
-                "query($owner:String!,$name:String!,$number:Int!,$cursor:String){{repository(owner:$owner,name:$name){{pullRequest(number:$number){{{section}(first:50,after:$cursor){{nodes{{{fields}}} pageInfo{{hasNextPage endCursor}}}}}}}}}}"
+                "query($owner:String!,$name:String!,$number:Int!,$cursor:String){{viewer{{login}} repository(owner:$owner,name:$name){{pullRequest(number:$number){{{section}(first:50,after:$cursor){{nodes{{{fields}}} pageInfo{{hasNextPage endCursor}}}}}}}}}}"
             );
             let mut cursor: Option<String> = None;
             for page in 0..4 {
@@ -2487,6 +2427,15 @@ impl<E: ProcessExecutor> GitHubService<E> {
                     variables.push(("cursor", cursor.as_str().into()));
                 }
                 let data = self.graphql(&key.repository, &query, variables, cancellation)?;
+                if let Some(viewer) = data
+                    .pointer("/viewer/login")
+                    .and_then(serde_json::Value::as_str)
+                    && result.viewer.get_or_insert_with(|| viewer.to_owned()) != viewer
+                {
+                    return Err(GitHubError::Inspection(
+                        "The GitHub account changed while the discussion was read.".into(),
+                    ));
+                }
                 let connection = data
                     .pointer(&format!("/repository/pullRequest/{section}"))
                     .ok_or_else(|| {
@@ -2545,166 +2494,6 @@ impl<E: ProcessExecutor> GitHubService<E> {
             }
         }
         Ok(result)
-    }
-
-    pub fn checks(
-        &self,
-        key: &PullRequestKey,
-        cancellation: &CancellationToken,
-    ) -> Result<Vec<PullRequestCheck>, GitHubError> {
-        self.with_transport_scope(&key.repository.authority(), "graphql", || {
-            if let Some(limit) = polling::rate_limit(&key.repository.authority()) {
-                return Err(GitHubError::RateLimited { limit });
-            }
-            let result = (|| {
-                key.validate()?;
-                let command = self.checks_command(key);
-                let output = self.execute(&command, cancellation)?;
-                match output.exit_code {
-                    Some(8) => {
-                        let checks = attach_process(parse_json(&output.stdout), &output)?;
-                        Err(GitHubError::ChecksPending {
-                            checks,
-                            process: output,
-                        })
-                    }
-                    _ if output.success => attach_process(parse_json(&output.stdout), &output),
-                    // gh uses exit 1 both for failed checks and operational errors.
-                    // Only a structured checks array is evidence of the former.
-                    Some(1) if !output.stdout.is_empty() => {
-                        attach_process(parse_json(&output.stdout), &output)
-                    }
-                    Some(1)
-                        if std::str::from_utf8(&output.stderr).is_ok_and(|stderr| {
-                            let message = stderr.trim();
-                            message.starts_with("no checks reported on the '")
-                                && message.ends_with("' branch")
-                                && !message.contains('\n')
-                        }) =>
-                    {
-                        Ok(Vec::new())
-                    }
-                    Some(4) => Err(GitHubError::AuthenticationRequired {
-                        host: key.repository.host.clone(),
-                        failure: Box::new(output.require_success(&self.gh).unwrap_err()),
-                    }),
-                    _ => Err(output.require_success(&self.gh).unwrap_err().into()),
-                }
-            })();
-            match &result {
-                Err(GitHubError::ChecksPending { .. }) => {}
-                Err(error) => polling::failed(&key.repository.authority(), error),
-                Ok(_) => polling::succeeded(&key.repository.authority()),
-            }
-            result
-        })
-    }
-
-    /// Inspector refreshes share a versioned cache and a per-key in-flight lock.
-    /// Failed/cancelled results are never cached. Expiry covers rerun workflows
-    /// that change checks without changing updatedAt or the head commit.
-    fn cached_checks(
-        &self,
-        repository: &GitHubRepoKey,
-        pr: &PullRequest,
-        cancellation: &CancellationToken,
-    ) -> Result<Vec<PullRequestCheck>, String> {
-        if cancellation.is_cancelled() {
-            return Err("Checks request cancelled.".into());
-        }
-        let key = ChecksCacheKey {
-            pull_request: PullRequestKey {
-                repository: repository.clone(),
-                number: pr.number,
-            },
-            updated_at: pr.updated_at.clone(),
-            head_oid: pr.head_ref_oid.clone(),
-        };
-        let flight = {
-            let mut flights = CHECKS_FLIGHTS
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            flights.retain(|_, flight| Arc::strong_count(flight) > 1);
-            flights
-                .entry(key.clone())
-                .or_insert_with(|| Arc::new(CheckPermits::new(1)))
-                .clone()
-        };
-        let _flight = flight
-            .acquire(cancellation)
-            .ok_or_else(|| "Checks request cancelled.".to_owned())?;
-        {
-            let now = Instant::now();
-            let mut cache = lock_checks_cache();
-            cache.retain(|cached_key, entry| {
-                now.duration_since(entry.fetched_at) < entry.ttl
-                    && (cached_key.pull_request != key.pull_request || cached_key == &key)
-            });
-            if let Some(entry) = cache.get(&key) {
-                return Ok(entry.checks.clone());
-            }
-        }
-        let shared_checks_key = (!cancellation.is_cancelled())
-            .then(|| {
-                let root = polling::shared_root()?;
-                let credential = crate::github_status::credential_fingerprint().ok()?;
-                let fp = repo_cache::checks_fingerprint(
-                    &credential,
-                    &key.pull_request,
-                    &key.updated_at,
-                    &key.head_oid,
-                );
-                Some((root, fp))
-            })
-            .flatten();
-        if let Some((root, disk_key)) = &shared_checks_key {
-            let now_unix = polling::now();
-            if let Some(cached) = repo_cache::lookup_checks(root, disk_key, now_unix) {
-                let remaining = Duration::from_secs(cached.expires_at.saturating_sub(now_unix));
-                lock_checks_cache().insert(
-                    key,
-                    CachedChecks {
-                        fetched_at: Instant::now(),
-                        ttl: remaining.min(CHECKS_CACHE_TTL),
-                        checks: cached.checks.clone(),
-                    },
-                );
-                return Ok(cached.checks);
-            }
-        }
-        let (checks, ttl) = match self.checks(&key.pull_request, cancellation) {
-            Ok(checks) => (checks, CHECKS_CACHE_TTL),
-            Err(GitHubError::ChecksPending { checks, .. }) => (checks, Duration::from_secs(2)),
-            Err(error) => return Err(error.reported_detail()),
-        };
-        if !cancellation.is_cancelled() {
-            let pr_number = key.pull_request.number;
-            lock_checks_cache().insert(
-                key,
-                CachedChecks {
-                    fetched_at: Instant::now(),
-                    ttl,
-                    checks: checks.clone(),
-                },
-            );
-            if let Some((root, disk_key)) = shared_checks_key {
-                let now_unix = polling::now();
-                let _ = repo_cache::record_checks(
-                    &root,
-                    disk_key,
-                    repo_cache::CachedPrChecks {
-                        recorded_at: now_unix,
-                        expires_at: now_unix.saturating_add(ttl.as_secs().max(1)),
-                        pull_request_key: Some(repo_cache::pull_request_identity_fingerprint(
-                            repository, pr_number,
-                        )),
-                        checks: checks.clone(),
-                    },
-                    now_unix,
-                );
-            }
-        }
-        Ok(checks)
     }
 
     pub fn create(
@@ -2897,6 +2686,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
             {
                 polling::failed(&repository.authority(), &GitHubError::RateLimited { limit });
             }
+            polling::observed(&repository.authority(), headers);
             Ok(output)
         } else if output.exit_code == Some(4) {
             Err(GitHubError::AuthenticationRequired {
@@ -2966,9 +2756,10 @@ impl<E: ProcessExecutor> GitHubService<E> {
     /// `payload` is the JSON pointer, under `data`, of the mutation's payload
     /// object. A payload that arrived is proof the mutation applied even if
     /// the response also carries errors for some field of it; a response
-    /// with errors and no payload is proof it did not; anything else after
-    /// the process started is unknown, because the request may have reached
-    /// the forge before the failure.
+    /// with errors and no payload, or a 4xx status other than a timeout, which
+    /// GitHub answers before it runs the mutation, is proof it did not;
+    /// anything else after the process started is unknown, because the request
+    /// may have reached the forge before the failure.
     fn mutate(
         &self,
         repository: &GitHubRepoKey,
@@ -3020,10 +2811,10 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 &output.stdout[..output.stdout.len() - graphql_body(&output.stdout).len()];
             let error_text = body
                 .as_ref()
-                .and_then(|body| body.get("errors"))
+                .and_then(|body| body.get("errors").or_else(|| body.get("message")))
                 .map(ToString::to_string)
                 .unwrap_or_default();
-            if let Some(limit) = polling::classify(
+            let limit = polling::classify(
                 &format!(
                     "{}\n{}\n{}",
                     String::from_utf8_lossy(headers),
@@ -3031,7 +2822,8 @@ impl<E: ProcessExecutor> GitHubService<E> {
                     String::from_utf8_lossy(&output.stderr)
                 ),
                 polling::now(),
-            ) {
+            );
+            if let Some(limit) = limit.clone() {
                 polling::failed(&repository.authority(), &GitHubError::RateLimited { limit });
             }
             let applied = body
@@ -3049,6 +2841,25 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 .map(|errors| errors.iter().collect())
                 .unwrap_or_default();
             if errors.is_empty() {
+                let refusal = http_status(headers)
+                    .filter(|status| (400..500).contains(status) && *status != 408);
+                if let Some(status) = refusal {
+                    if let Some(limit) = limit {
+                        return Err(GitHubError::RateLimited { limit });
+                    }
+                    let message = body
+                        .as_ref()
+                        .and_then(|body| body.get("message"))
+                        .and_then(serde_json::Value::as_str)
+                        .map_or_else(|| format!("HTTP {status}"), str::to_owned);
+                    return Ok(ReviewMutationOutcome::NotApplied {
+                        failure: parse_warning(
+                            &self.gh,
+                            output,
+                            format!("GitHub refused: {message}"),
+                        ),
+                    });
+                }
                 return Ok(if output.success {
                     ReviewMutationOutcome::OutcomeUnknown {
                         failure: parse_warning(
@@ -3192,11 +3003,17 @@ impl<E: ProcessExecutor + Send + Sync> GitHubReviewApi for GitHubService<E> {
         } else {
             None
         };
-        let pull_requests = connection
+        let mut pull_requests = connection
             .nodes
             .into_iter()
             .map(|value| decode_browser_pull_request(value, repository))
             .collect::<Result<Vec<_>, GitHubError>>()?;
+        self.list_failing_checks(
+            repository,
+            &mut pull_requests,
+            BROWSING_CHECKS_WAIT,
+            cancellation,
+        );
         record_discovered_pull_requests(repository, &pull_requests, cancellation);
         Ok(PullRequestPage {
             pull_requests,
@@ -3887,6 +3704,18 @@ fn graphql_body(mut bytes: &[u8]) -> &[u8] {
         bytes = &bytes[boundary..];
     }
     bytes
+}
+
+/// The status of the last response in what precedes [`graphql_body`].
+fn http_status(headers: &[u8]) -> Option<u16> {
+    String::from_utf8_lossy(headers)
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("HTTP/"))?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
 }
 
 /// Every gh call shares the host budget, so any completed request is evidence

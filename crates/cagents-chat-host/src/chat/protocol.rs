@@ -1006,6 +1006,11 @@ pub trait Adapter: Send {
     fn control_pending(&self) -> bool {
         false
     }
+    /// A permission mode was asked for that the provider hasn't answered, so
+    /// the one shown isn't the last one chosen.
+    fn mode_pending(&self) -> bool {
+        false
+    }
     /// The first pending outcome that can settle without another frame.
     fn outcome_deadline(&self) -> Option<Instant> {
         None
@@ -1033,6 +1038,12 @@ pub trait Adapter: Send {
     /// A Stop requested through the chat surface. Adapters report reader
     /// attribution only for an exact Stop they can confirm.
     fn interrupt_by_reader(&mut self) -> Result<Step, String> {
+        self.command(Command::Interrupt)
+    }
+
+    /// The daemon's own interrupt, for an update. Closing a chat sends
+    /// [`Command::Interrupt`] itself.
+    fn interrupt_for_daemon(&mut self) -> Result<Step, String> {
         self.command(Command::Interrupt)
     }
 
@@ -1082,6 +1093,12 @@ pub trait Adapter: Send {
     /// A compaction request can be in flight before the provider reports
     /// itself busy. The actor must not admit courier work in that gap.
     fn compaction_pending(&self) -> bool {
+        false
+    }
+    /// The provider has yet to answer a stop that can still reach a turn it
+    /// began by itself. What is sent meanwhile could join that turn and end
+    /// with it, so it waits.
+    fn stop_unconfirmed(&self) -> bool {
         false
     }
     /// Whether the provider says it is compacting the conversation now, by

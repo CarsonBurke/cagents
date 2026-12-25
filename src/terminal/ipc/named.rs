@@ -747,6 +747,21 @@ impl Operation for InterruptAgent {
     type Reply = crate::agent_execution::Interrupted;
 }
 
+/// Leaves a message as `Deliver` does, under an ID its sender chose, and only
+/// once: a sender whose answer was lost asks again with the same request, and
+/// is told of the message it left the first time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendOnce {
+    pub authority: crate::agent_execution::Authority,
+    pub id: crate::model::MessageId,
+    pub outgoing: crate::agent_execution::mailbox::Outgoing,
+}
+
+impl Operation for SendOnce {
+    const CAPABILITY: Capability = Capability::SendOnce;
+    type Reply = Recorded<crate::agent_execution::mailbox::Handed, { super::BACKGROUND_WORK }>;
+}
+
 /// Reads what each open agent whose status `authority` may read lost when it
 /// was cut off or crashed, in a line, until it works again or the person
 /// settles it. An agent's last run may have succeeded with a command still
@@ -2230,6 +2245,57 @@ mod tests {
     }
 
     #[test]
+    fn send_once_frames_match_the_recording() {
+        use crate::agent_execution::{
+            Lineage,
+            mailbox::{
+                Delivery, Handed, Handoff, Message, Outgoing, Party, Reach, Sent, State, To,
+            },
+        };
+        let id = crate::model::MessageId::from_uuid(uuid::Uuid::from_u128(1));
+        let body = "Which test fails?";
+        let lineage = Lineage(TerminalId::from_uuid(uuid::Uuid::from_u128(2)));
+        exchange_matches_its_recording(
+            330,
+            &SendOnce {
+                authority: Default::default(),
+                id,
+                outgoing: Outgoing {
+                    to: To::Session("reviewer".into()),
+                    body: body.into(),
+                    wait_ms: Some(90_000),
+                },
+            },
+            &Recorded(Handed {
+                delivery: Delivery {
+                    sent: Sent {
+                        message: Message {
+                            id,
+                            from: Party::user(),
+                            to: Party {
+                                lineage: Some(lineage),
+                                title: Some("Review".into()),
+                                ..Party::user()
+                            },
+                            reply_to: None,
+                            body: body.into(),
+                            wait_until_ms: Some(91_000),
+                            state: State::Pending,
+                            created_ms: 1_000,
+                        },
+                        reach: Reach::Conversation,
+                    },
+                    recipient: None,
+                    taken: None,
+                },
+                agent: Some(Handoff::Behind {
+                    agent: crate::model::AgentId::from_uuid(uuid::Uuid::from_u128(3)),
+                }),
+            }),
+        );
+    }
+
+    #[test]
     fn hosted_chat_frames_match_the_recording() {
         // The session's encoding follows the protocol, which is pinned here.
         let version = 330;
@@ -2297,6 +2363,7 @@ mod tests {
             retry: false,
             known: Some("item".into()),
             words: false,
+            message: None,
         });
         let framed =
             NamedEnvelope::new(319, 46, proof.clone(), ChatFind::CAPABILITY, &newest).unwrap();

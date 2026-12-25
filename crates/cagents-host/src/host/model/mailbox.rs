@@ -328,8 +328,8 @@ impl MailPosted {
 enum Posting<'a> {
     /// Left here, and recorded as a new message.
     New,
-    /// Left by a linked computer's session, which may send it again.
-    Relayed,
+    /// Named by whoever left it, who may leave it again.
+    Once,
     /// Carried from the linked device it names, which may give it again.
     Carried(&'a str),
 }
@@ -547,13 +547,10 @@ impl Registry {
         self.post_routed_message(message, None, Posting::New)
     }
 
-    /// Records a reply a linked computer's session sent here, unless it was
-    /// kept already: that computer sends it again when it did not hear it was.
-    pub(crate) fn keep_relayed_message(
-        &mut self,
-        message: &Message,
-    ) -> Result<(), AcceptanceError> {
-        self.post_routed_message(message, None, Posting::Relayed)
+    /// Records a message whose ID its sender chose, unless it was kept already:
+    /// a sender that did not hear it was leaves it again.
+    pub(crate) fn keep_message_once(&mut self, message: &Message) -> Result<(), AcceptanceError> {
+        self.post_routed_message(message, None, Posting::Once)
     }
 
     /// Records mail `device` carried here for a session of this computer,
@@ -652,7 +649,7 @@ impl Registry {
                 message.from.device,
                 match posting {
                     Posting::Carried(device) => Some(device),
-                    Posting::New | Posting::Relayed => None,
+                    Posting::New | Posting::Once => None,
                 },
             ],
         )
@@ -1220,7 +1217,7 @@ impl Registry {
     ) -> Result<MessageHandoff, String> {
         use super::execution::QUEUE_FULL;
         use crate::agent_execution::AcceptanceError;
-        let limits = self.concurrency();
+        let slots = self.concurrency();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1242,15 +1239,15 @@ impl Registry {
         }
         // Dropping the transaction returns a message that cannot become a run
         // yet to its queue.
-        let accepted =
-            match Self::submit_agent_in(&tx, origin, request, waits_for_slot, now, limits) {
-                Ok(accepted) => accepted,
-                Err(AcceptanceError::LimitReached(_)) => return Ok(MessageHandoff::NoSlot),
-                Err(AcceptanceError::Invalid(error)) if error.starts_with(QUEUE_FULL) => {
-                    return Ok(MessageHandoff::QueueFull);
-                }
-                Err(error) => return Err(error.into()),
-            };
+        let accepted = match Self::submit_agent_in(&tx, origin, request, waits_for_slot, now, slots)
+        {
+            Ok(accepted) => accepted,
+            Err(AcceptanceError::LimitReached(_)) => return Ok(MessageHandoff::NoSlot),
+            Err(AcceptanceError::Invalid(error)) if error.starts_with(QUEUE_FULL) => {
+                return Ok(MessageHandoff::QueueFull);
+            }
+            Err(error) => return Err(error.into()),
+        };
         tx.commit().map_err(|error| error.to_string())?;
         Ok(MessageHandoff::Accepted(Box::new(accepted)))
     }
@@ -1654,7 +1651,7 @@ mod tests {
         let theirs = message(Party::user(), party(recipient), 3);
         let elsewhere = message(Party::cagents(), party(other), 4);
         for message in [&waiting, &given, &theirs, &elsewhere] {
-            store.keep_relayed_message(message).unwrap();
+            store.keep_message_once(message).unwrap();
         }
         assert!(store.deliver_message(given.id, recipient.0, 5).unwrap());
 

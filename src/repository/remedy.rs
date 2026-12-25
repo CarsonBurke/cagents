@@ -2,6 +2,13 @@
 //! it could ask or be tried again by hand.
 
 use crate::process::{ProcessFailure, ProcessFailureKind};
+#[cfg(any(feature = "ui", feature = "host"))]
+use crate::{
+    process::shell_quote,
+    repository::{Oid, PushTarget, ValidatedBranchName, ValidationError},
+};
+
+const NOT_ALLOWED: &str = "The account Git signs in with can’t write to this project. If the project is yours, sign Git in again with an account or token that can write to it. If not, ask its owner for access, or push to a fork.";
 
 /// What to do about `failure`, when Git's own words for it don't say or say
 /// only for a terminal. `None` leaves them to speak.
@@ -17,6 +24,7 @@ pub fn git_remedy(failure: &ProcessFailure) -> Option<String> {
     locked(&lines)
         .or_else(|| verdict().find_map(|line| unidentified(line)))
         .or_else(|| verdict().find_map(|line| unauthorized(line)))
+        .or_else(|| verdict().find_map(|line| refused_access(line, &lines)))
         .or_else(|| unreachable(&lines))
         .or_else(|| {
             verdict()
@@ -91,8 +99,7 @@ fn unauthorized(line: &str) -> Option<String> {
         .strip_prefix("fatal: could not read Username for '")
         .or_else(|| line.strip_prefix("fatal: could not read Password for '"))?;
     let (address, _) = asked.split_once("': ")?;
-    let host = address.rsplit(['/', '@']).next();
-    let how = if host == Some("github.com") {
+    let how = if is_github(address) {
         "In a terminal, run gh auth login and let it sign Git in"
     } else {
         "Save one with a Git credential helper"
@@ -100,6 +107,50 @@ fn unauthorized(line: &str) -> Option<String> {
     Some(format!(
         "Git has no saved sign-in for {address}, and can’t ask for one here. {how}, then try again."
     ))
+}
+
+fn is_github(address: &str) -> bool {
+    let rest = address.split_once("://").map_or(address, |(_, rest)| rest);
+    let host = rest.split('/').next().unwrap_or(rest);
+    host.rsplit('@').next() == Some("github.com")
+}
+
+/// What an HTTPS remote, or the way to it, turned down.
+fn refused_access(line: &str, lines: &[String]) -> Option<String> {
+    if let Some(rest) = line.strip_prefix("fatal: Authentication failed for '") {
+        let address = rest.strip_suffix('\'')?;
+        let how = if is_github(address) {
+            "In a terminal, run gh auth login and let it sign Git in"
+        } else {
+            "Save a new one with your Git credential helper"
+        };
+        return Some(format!(
+            "{address} didn’t accept the sign-in Git has saved. {how}, then try again."
+        ));
+    }
+    let (_, why) = line
+        .strip_prefix("fatal: unable to access '")?
+        .split_once("': ")?;
+    if why == "The requested URL returned error: 403" {
+        // An archived project, single sign-on and others end in a 403 too, and
+        // say so in the remote's own words.
+        return lines
+            .iter()
+            .any(|line| line.strip_prefix("remote: ").is_some_and(denies_permission))
+            .then(|| NOT_ALLOWED.to_owned());
+    }
+    why.strip_prefix("Could not resolve host: ").map(offline)
+}
+
+/// Whether the remote says that the account signed in lacks the right.
+fn denies_permission(said: &str) -> bool {
+    said.starts_with("Permission to ") && said.contains(" denied to ")
+}
+
+fn offline(host: &str) -> String {
+    format!(
+        "Git couldn’t find {host}. Check the internet connection of the computer the project is on, then try again."
+    )
 }
 
 /// What SSH said right before Git gave up on it.
@@ -112,6 +163,15 @@ fn unreachable(lines: &[String]) -> Option<String> {
             "The remote didn’t accept an SSH key from here. If yours has a passphrase, unlock it with ssh-add in a terminal; otherwise add a key to your account there. Then try again."
                 .to_owned(),
         );
+    }
+    if said.strip_prefix("ERROR: ").is_some_and(denies_permission) {
+        return Some(NOT_ALLOWED.to_owned());
+    }
+    if let Some((host, _)) = said
+        .strip_prefix("ssh: Could not resolve hostname ")
+        .and_then(|rest| rest.split_once(": "))
+    {
+        return Some(offline(host));
     }
     if said != "Host key verification failed." {
         return None;
@@ -141,9 +201,152 @@ fn unsigned(lines: &[String]) -> Option<String> {
     ))
 }
 
+/// The command, to paste into a terminal, that replaces `seen`, the commit
+/// `target` was shown to have, with `branch`. Git refuses it where the remote
+/// has another by then, whatever was fetched meanwhile.
+///
+/// It names the remote and both branches: without them `push.default` or
+/// `remote.<name>.push` chooses, which can force every branch there is, and a
+/// branch named alone can still be sent to another name.
+#[cfg(any(feature = "ui", feature = "host"))]
+pub fn force_push_command(
+    branch: &ValidatedBranchName,
+    target: &PushTarget,
+    seen: &Oid,
+) -> Result<String, ValidationError> {
+    let there = target.remote_side_ref()?;
+    let there = there.as_str();
+    let to = there.strip_prefix("refs/heads/").unwrap_or(there);
+    let seen = abbreviated(seen);
+    // Git reads a leading + as an unconditional force, not as part of a name.
+    let from = if branch.as_str().starts_with('+') {
+        branch.full_ref()
+    } else {
+        branch.as_str().to_owned()
+    };
+    Ok(format!(
+        "git push {} {} {}",
+        shell_quote(&format!("--force-with-lease={to}:{seen}")),
+        shell_quote(target.remote()),
+        shell_quote(&format!("{from}:{to}"))
+    ))
+}
+
+/// The command, to paste into a terminal, that brings copies of `commits` to
+/// `branch` and then does [`force_push_command`].
+///
+/// It is one command so that what Git refuses to copy, over a conflict or an
+/// uncommitted change, isn't deleted by the push. `-x` notes in each copy what
+/// it is of, which still tells once a conflict made the two differ. A checkout
+/// that isn't on `branch` goes to it, or stops where another has it.
+#[cfg(any(feature = "ui", feature = "host"))]
+pub fn bring_over_command(
+    branch: &ValidatedBranchName,
+    commits: &[Oid],
+    target: &PushTarget,
+    seen: &Oid,
+) -> Result<String, ValidationError> {
+    let push = force_push_command(branch, target, seen)?;
+    let commits = commits.iter().map(abbreviated).collect::<Vec<_>>();
+    Ok(format!(
+        "git switch {} && git cherry-pick -x {} && {push}",
+        shell_quote(branch.as_str()),
+        commits.join(" ")
+    ))
+}
+
+/// The command, to paste into a terminal, that lists what `seen`, the commit
+/// shown for the upstream, has and `branch` lacks. It ends at that commit
+/// rather than at the upstream, which a fetch moves, and leaves out no
+/// copies: Git takes commits that differ in white space for those.
+#[cfg(any(feature = "ui", feature = "host"))]
+pub fn upstream_log_command(branch: &ValidatedBranchName, seen: &Oid) -> String {
+    let range = format!("{}..{}", branch.as_str(), abbreviated(seen));
+    format!("git log {}", shell_quote(&range))
+}
+
+/// Long enough to name one commit in any repository.
+#[cfg(any(feature = "ui", feature = "host"))]
+fn abbreviated(commit: &Oid) -> &str {
+    &commit.as_str()[..12]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(feature = "ui", feature = "host"))]
+    #[test]
+    fn a_push_waits_for_the_commits_to_bring_over() {
+        let oid = |digit: &str| Oid::parse(digit.repeat(40)).unwrap();
+        let named = |branch: &str| ValidatedBranchName::parse(branch).unwrap();
+        let bring = |branch: &str, commits: &[Oid]| {
+            let target = PushTarget::SetUpstream {
+                remote: "origin".into(),
+                remote_branch: named(branch),
+            };
+            bring_over_command(&named(branch), commits, &target, &oid("a")).unwrap()
+        };
+        assert_eq!(
+            bring("topic", &[oid("1"), oid("2")]),
+            "git switch topic && git cherry-pick -x 111111111111 222222222222 && \
+             git push --force-with-lease=topic:aaaaaaaaaaaa origin topic:topic"
+        );
+        assert_eq!(
+            bring("a;id", &[oid("1")]),
+            "git switch 'a;id' && git cherry-pick -x 111111111111 && \
+             git push '--force-with-lease=a;id:aaaaaaaaaaaa' origin 'a;id:a;id'"
+        );
+        assert_eq!(
+            upstream_log_command(&named("topic"), &oid("a")),
+            "git log topic..aaaaaaaaaaaa"
+        );
+        assert_eq!(
+            upstream_log_command(&named("a;id"), &oid("a")),
+            "git log 'a;id..aaaaaaaaaaaa'"
+        );
+    }
+
+    #[cfg(any(feature = "ui", feature = "host"))]
+    #[test]
+    fn a_force_push_names_the_one_branch_it_replaces() {
+        use crate::repository::ValidatedRefName;
+
+        let command = |remote: &str, branch: &str, there: &str| {
+            let target = PushTarget::Upstream {
+                remote: remote.into(),
+                remote_ref: ValidatedRefName::parse(format!("refs/remotes/{remote}/{there}"))
+                    .unwrap(),
+            };
+            force_push_command(
+                &ValidatedBranchName::parse(branch).unwrap(),
+                &target,
+                &Oid::parse("0123456789abcdef".repeat(4)).unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            command("origin", "topic", "topic"),
+            "git push --force-with-lease=topic:0123456789ab origin topic:topic"
+        );
+        assert_eq!(
+            command("te/am", "mine", "work/topic"),
+            "git push --force-with-lease=work/topic:0123456789ab te/am mine:work/topic"
+        );
+        // Git accepts these names, and this is pasted into a shell.
+        assert_eq!(
+            command("origin", "a;id", "a;id"),
+            "git push '--force-with-lease=a;id:0123456789ab' origin 'a;id:a;id'"
+        );
+        assert_eq!(
+            command("o$r", "it's", "$(id)"),
+            r"git push '--force-with-lease=$(id):0123456789ab' 'o$r' 'it'\''s:$(id)'"
+        );
+        assert_eq!(
+            command("origin", "+p", "+p"),
+            "git push --force-with-lease=+p:0123456789ab origin refs/heads/+p:+p"
+        );
+    }
 
     fn failure(kind: ProcessFailureKind, said: &str) -> ProcessFailure {
         ProcessFailure {
@@ -256,9 +459,50 @@ mod tests {
                  gpg: signing failed: No pinentry\n\nfatal: failed to write commit object",
                 "sign the commit (No pinentry).",
             ),
+            (
+                "remote: Permission to octo/app.git denied to dev.\n\
+                 fatal: unable to access 'https://github.com/octo/app.git/': The requested URL returned error: 403",
+                "push to a fork",
+            ),
+            (
+                "ERROR: Permission to octo/app.git denied to dev.\n\
+                 fatal: Could not read from remote repository.\n\n\
+                 Please make sure you have the correct access rights\nand the repository exists.",
+                "push to a fork",
+            ),
+            (
+                "remote: Invalid username or token.\n\
+                 fatal: Authentication failed for 'https://github.com/octo/app.git/'",
+                "gh auth login",
+            ),
+            (
+                "fatal: Authentication failed for 'https://git.example.com/github.com/app.git/'",
+                "Save a new one",
+            ),
+            (
+                "fatal: unable to access 'https://github.com/octo/app.git/': Could not resolve host: github.com",
+                "couldn’t find github.com. Check the internet",
+            ),
+            (
+                "ssh: Could not resolve hostname github.com: Name or service not known\n\
+                 fatal: Could not read from remote repository.",
+                "couldn’t find github.com. Check the internet",
+            ),
         ] {
             let remedy = remedy(said).expect(said);
             assert!(remedy.contains(expected), "{remedy}");
+        }
+    }
+
+    #[test]
+    fn a_403_for_another_reason_keeps_the_remotes_words() {
+        let refused = "fatal: unable to access 'https://github.com/octo/app.git/': The requested URL returned error: 403";
+        assert_eq!(remedy(refused), None);
+        for said in [
+            "This repository was archived so it is read-only.",
+            "Write access to repository not granted.",
+        ] {
+            assert_eq!(remedy(&format!("remote: {said}\n{refused}")), None);
         }
     }
 
@@ -273,6 +517,8 @@ mod tests {
             "fatal: unable to auto-detect email address (got 'ci@host.(none)')",
             "fatal: could not read Username for 'https://git.example.com': terminal prompts disabled",
             "Host key verification failed.",
+            "remote: Permission to octo/app.git denied to dev.\n\
+             fatal: unable to access 'https://github.com/octo/app.git/': The requested URL returned error: 403",
         ] {
             let said = format!("{quoted}\n2 tests failed");
             assert_eq!(remedy(&said), None, "{said}");

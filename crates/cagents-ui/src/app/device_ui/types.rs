@@ -13,7 +13,7 @@ pub(in crate::app) enum SidebarRoute {
         project_id: ProjectId,
         worktree_id: Option<crate::model::WorktreeId>,
     },
-    /// A checkout's pull request opens on its forge, or one is created by
+    /// A checkout's pull request opens in this window, or one is created by
     /// the device's gh.
     PullRequest {
         project_id: ProjectId,
@@ -143,6 +143,7 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::CancelMutation { .. }
         | SidebarAction::ToggleGitOutput { .. }
         | SidebarAction::CopyGitOutput { .. }
+        | SidebarAction::CopyCommand { .. }
         | SidebarAction::OpenPublish { .. }
         | SidebarAction::PublishRemoteChanged { .. }
         | SidebarAction::PublishBranchChanged { .. }

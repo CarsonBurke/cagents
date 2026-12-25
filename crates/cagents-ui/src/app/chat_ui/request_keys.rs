@@ -159,6 +159,18 @@ impl Cagents {
         self.show_keyboard()
     }
 
+    /// Moves the keyboard to the composer of `card` after a key pressed a
+    /// control in the conversation that goes with the press: its rows keep
+    /// the keyboard to themselves, so nothing would have it. The key pressed
+    /// twice sends nothing there. The pointer leaves the keyboard alone.
+    pub(super) fn key_goes_to_composer(&self, card: CardId) -> Task<Message> {
+        if crate::interaction::pointer_pressed_last() || !self.card_holds_keyboard(card) {
+            return Task::none();
+        }
+        self.rest_composer_of(card);
+        iced::widget::operation::focus(self.card_keyboard_focus(card)).map(cosmic::Action::App)
+    }
+
     /// Closes the box of a refusal's note. What was written stays for when it
     /// is opened again, and isn't sent until then.
     pub(super) fn close_denial_note(&mut self, target: Target, request: &str) -> Task<Message> {
@@ -444,6 +456,53 @@ mod tests {
         }
     }
 
+    /// Gives the keyboard to one of the links in a plan's text, by its place
+    /// among them. A link's identity lasts only as long as the frames that
+    /// follow each other.
+    struct FocusPlanLink {
+        link: usize,
+        text: Option<iced::Rectangle>,
+        seen: usize,
+    }
+
+    impl<T> Operation<T> for FocusPlanLink {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<T>)) {
+            operate(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            bounds: iced::Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            let link = id.is_some() && self.text.is_some_and(|text| text.contains(bounds.center()));
+            if link && self.seen == self.link {
+                state.focus();
+            } else {
+                state.unfocus();
+            }
+            self.seen += usize::from(link);
+        }
+        fn custom(
+            &mut self,
+            _id: Option<&widget::Id>,
+            bounds: iced::Rectangle,
+            state: &mut dyn std::any::Any,
+        ) {
+            if state.is::<crate::text_selection::Selectable>() {
+                self.text = Some(bounds);
+            }
+        }
+    }
+
+    fn focus_plan_link(link: usize) -> Task<Message> {
+        iced::runtime::task::widget(FocusPlanLink {
+            link,
+            text: None,
+            seen: 0,
+        })
+    }
+
     const WINDOW: iced::Size = iced::Size::new(720.0, 800.0);
 
     fn shift_tab() -> keyboard::Event {
@@ -680,6 +739,7 @@ mod tests {
             action,
             Action::RequestKeyboard(..)
                 | Action::RequestEndSeen(..)
+                | Action::ComposerRests
                 | Action::ComposerCursor(..)
                 | Action::Composer(_, text_editor::Action::ClearSelection)
         )
@@ -803,6 +863,42 @@ mod tests {
         question.fields.clear();
         chat.asks(&[question]);
         assert!(chat.runtime().waiting_for_keys().is_none());
+    }
+
+    /// The links of a plan open from the keyboard before it is approved:
+    /// neither key that opens one answers it or sends the draft, and Escape
+    /// refuses from there as from the card's other controls.
+    #[test]
+    fn a_link_in_a_plan_opens_by_key_and_answers_nothing() {
+        let mut plan = approval("plan");
+        plan.kind = chat::RequestKind::Plan;
+        plan.description =
+            "Follow [the notes](https://notes.example), then [the board](https://board.example)."
+                .into();
+        plan.fields.clear();
+        let mut chat = Chat::asked(&[plan]);
+        chat.runtime_mut().request_cards.read_to_end_for_test();
+        chat.types("A draft");
+        for (link, url) in ["https://notes.example", "https://board.example"]
+            .into_iter()
+            .enumerate()
+        {
+            let pressed = chat.presses(focus_plan_link(link), enter(false));
+            assert!(
+                matches!(
+                    pressed.as_slice(),
+                    [Action::OpenSharedUrl(target, opened)]
+                        if *target == chat.target && &**opened == url
+                ),
+                "{:?}",
+                names(&pressed)
+            );
+            assert!(chat.presses(focus_plan_link(link), enter(true)).is_empty());
+            let pressed = chat.presses(focus_plan_link(link), escape(false));
+            assert_eq!(names(&pressed), ["RefuseRequest"]);
+        }
+        assert_eq!(chat.written(), "A draft");
+        assert!(chat.runtime().commands.is_idle());
     }
 
     /// A card that took another's place under its ID has answers of its own:
@@ -964,6 +1060,42 @@ mod tests {
             assert!(!chat.runtime().composer_keys_rest());
             chat.does(pressed(chat.target));
             assert!(chat.runtime().composer_keys_rest());
+        }
+    }
+
+    /// The controls that stand above the message go with their press, and what
+    /// has the keyboard next is the message, whichever of them it was.
+    #[test]
+    fn a_key_pressed_twice_on_a_control_that_goes_sends_no_draft() {
+        let mut plan = approval("plan");
+        plan.kind = chat::RequestKind::Plan;
+        plan.description = "Tidy the build".into();
+        for (requests, pressed) in [
+            (Vec::new(), "DismissComposerNote"),
+            (vec![plan], "AskForChangesWithDraft"),
+        ] {
+            let mut chat = Chat::asked(&[]);
+            chat.types("Half a message");
+            chat.asks(&requests);
+            if requests.is_empty() {
+                let runtime = chat.runtime_mut();
+                runtime.note_attempt("This provider can't take attachments.");
+                runtime.settle_composer_note();
+            }
+            let back = |steps: usize| {
+                (0..steps).fold(focus(chat.composer()), |walk, _| {
+                    walk.chain(iced::widget::operation::focus_previous().map(cosmic::Action::App))
+                })
+            };
+            let steps = (1..=4)
+                .find(|steps| names(&chat.presses(back(*steps), enter(false))) == [pressed])
+                .expect("Shift+Tab reaches the control");
+            let walk = back(steps);
+            let twice = [keys([enter(false)]), drawn(), keys([enter(false)])];
+            let (asked, focused) = chat.plays(walk, twice);
+            assert_eq!(asked, [pressed, "RequestKeyIgnored"]);
+            assert_eq!(focused, Some(Some(chat.composer())));
+            assert_eq!(chat.written(), "Half a message");
         }
     }
 

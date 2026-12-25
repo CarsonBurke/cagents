@@ -114,7 +114,10 @@ pub struct Authority {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Applied,
+    /// The app sent nothing, or can tell that it didn't arrive.
     Refused(String),
+    /// GitHub answered that it won't do it.
+    Declined(String),
     /// GitHub was never asked, because the draft couldn't first be saved as
     /// being sent: another window may have sent it.
     Unsent(String),
@@ -128,6 +131,9 @@ fn outcome<T>(
 ) -> Result<T, Outcome> {
     match result {
         Ok(ReviewMutationOutcome::Applied(value)) => Ok(value),
+        Ok(ReviewMutationOutcome::NotApplied { failure }) if failure.started => {
+            Err(Outcome::Declined(failure.to_string()))
+        }
         Ok(ReviewMutationOutcome::NotApplied { failure }) => {
             Err(Outcome::Refused(failure.to_string()))
         }
@@ -166,7 +172,9 @@ fn mutation_authority(
 ) -> Result<(), Outcome> {
     same_identity(expected, current)?;
     match mutation {
-        Mutation::Submit { .. } => same_authority(expected, current),
+        Mutation::Submit { .. } if expected.head_oid != current.head_oid => Err(Outcome::Refused(
+            "New commits were pushed. Check them, then submit again.".into(),
+        )),
         Mutation::Comment { .. } | Mutation::FileComment { .. } if expected.head_oid != current.head_oid => {
             Err(Outcome::Refused("The pull request changed. Your draft is kept; bring it up to the latest changes before posting.".into()))
         }
@@ -175,7 +183,15 @@ fn mutation_authority(
 }
 
 /// Why a comment cannot join a pending review of an older head.
-pub const OLD_HEAD_REVIEW: &str = "Your pending review is on an older commit, so nothing was added to it. Discard it from Finish review to start one on this head, or comment now.";
+pub const OLD_HEAD_REVIEW: &str = "Your pending review is on an older commit, so nothing was added to it. Submit or discard it from Finish review to start one on this head, or comment now.";
+
+/// The commit a submission is for: the pending review's own, which a push
+/// leaves behind, or else the head.
+pub(super) fn submitted_commit(context: &ReviewContext) -> &str {
+    (context.pending.as_ref())
+        .and_then(|pending| pending.commit_oid.as_deref())
+        .unwrap_or(&context.head_oid)
+}
 
 fn pending_review(
     api: &dyn GitHubReviewApi,
@@ -245,22 +261,37 @@ fn verify_anchor_base(
             },
             ..
         }
-    ) && authority.context.base_oid != current.base_oid
+    ) && !same_merge_base(api, key, authority, current, cancellation)?
     {
-        let merge_base = api
-            .review_merge_base(key, &current.base_oid, &current.head_oid, cancellation)
-            .map_err(|error| Outcome::Refused(error.to_string()))?;
-        if authority
-            .merge_base
-            .as_ref()
-            .is_none_or(|expected| expected.as_str() != merge_base)
-        {
-            return Err(Outcome::Refused("The changes this comment was written on have moved. Your draft is kept; bring it up to the latest changes, then post it.".into()));
-        }
+        return Err(Outcome::Refused("The changes this comment was written on have moved. Your draft is kept; bring it up to the latest changes, then post it.".into()));
     }
     Ok(())
 }
 
+/// Whether the pull request still starts from the commit it did. The base
+/// branch moving on by itself doesn't change that, and so not the diff;
+/// giving the pull request another base usually does.
+fn same_merge_base(
+    api: &dyn GitHubReviewApi,
+    key: &PullRequestKey,
+    authority: &Authority,
+    current: &ReviewContext,
+    cancellation: &CancellationToken,
+) -> Result<bool, Outcome> {
+    if authority.context.base_oid == current.base_oid {
+        return Ok(true);
+    }
+    let merge_base = api
+        .review_merge_base(key, &current.base_oid, &current.head_oid, cancellation)
+        .map_err(|error| Outcome::Refused(error.to_string()))?;
+    Ok(authority
+        .merge_base
+        .as_ref()
+        .is_some_and(|expected| expected.as_str() == merge_base))
+}
+
+/// Checks that the pull request, its diff and the account are the ones the
+/// person saw.
 pub(super) fn verify_authority(
     api: &dyn GitHubReviewApi,
     git: &dyn crate::repository::PullRequestGit,
@@ -268,7 +299,11 @@ pub(super) fn verify_authority(
     cancellation: &CancellationToken,
 ) -> Result<(PullRequestKey, ReviewContext), Outcome> {
     let (key, current) = verify_identity(api, git, authority, cancellation)?;
-    same_authority(&authority.context, &current)?;
+    if authority.context.head_oid != current.head_oid
+        || !same_merge_base(api, &key, authority, &current, cancellation)?
+    {
+        same_authority(&authority.context, &current)?;
+    }
     Ok((key, current))
 }
 
@@ -339,7 +374,7 @@ fn execute_current(
             return Err(Outcome::Refused("Write a review summary or add a pending comment before submitting a Comment review.".into()));
         }
         if request.pull_request_id != current.pull_request_id
-            || request.commit_oid != current.head_oid
+            || request.commit_oid != submitted_commit(current)
             || request.review_id.as_deref()
                 != current.pending.as_ref().map(|review| review.id.as_str())
             || expected.pending != current.pending
@@ -351,13 +386,6 @@ fn execute_current(
         }
         if current.viewer_is_author && request.event != ReviewEvent::Comment {
             return Err(Outcome::Refused("You can comment on your own pull request, but cannot approve it or request changes.".into()));
-        }
-        if current
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.commit_oid.as_deref() != Some(current.head_oid.as_str()))
-        {
-            return Err(Outcome::Refused("The pending review belongs to another commit. Use Discard pending review, then start a review on the current head.".into()));
         }
         if current
             .pending
@@ -428,10 +456,14 @@ fn execute_current(
             body,
             add_to_review,
         } => {
-            if !conversation
-                .threads
-                .iter()
-                .any(|candidate| candidate.id == *thread)
+            // One GitHub left out of a long list may still take an answer, which
+            // GitHub then decides. The draft was begun on it in this pull
+            // request, as this account: both were just checked again.
+            if !conversation.threads_truncated
+                && !conversation
+                    .threads
+                    .iter()
+                    .any(|candidate| candidate.id == *thread)
             {
                 return Err(Outcome::Refused(
                     "That review thread is no longer available.".into(),
@@ -508,7 +540,15 @@ fn own_pending_comment<'a>(
             comment.id.as_deref() == Some(id) && comment.viewer_did_author && comment.is_pending()
         })
         .ok_or_else(|| {
-            Outcome::Refused("Only your own pending comments can be changed here.".into())
+            let known = (conversation.threads.iter().flat_map(|thread| &thread.comments))
+                .any(|comment| comment.id.as_deref() == Some(id));
+            let cut = conversation.threads_truncated
+                || conversation.threads.iter().any(|thread| thread.truncated);
+            Outcome::Refused(if cut && !known {
+                "GitHub didn’t return this comment, so it can’t be checked that it is still yours to change.".into()
+            } else {
+                "Only your own pending comments can be changed here.".into()
+            })
         })
 }
 
@@ -589,6 +629,27 @@ mod tests {
     }
 
     #[test]
+    fn only_github_declines_a_write() {
+        use crate::process::{ProcessFailure, ProcessFailureKind};
+        let not_applied = |started| {
+            outcome::<()>(Ok(ReviewMutationOutcome::NotApplied {
+                failure: ProcessFailure {
+                    kind: ProcessFailureKind::Exit,
+                    program: "gh".into(),
+                    exit_code: Some(1),
+                    signal: None,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    message: "No.".into(),
+                    started,
+                },
+            }))
+        };
+        assert!(matches!(not_applied(true), Err(Outcome::Declined(_))));
+        assert!(matches!(not_applied(false), Err(Outcome::Refused(_))));
+    }
+
+    #[test]
     fn mutation_authority_uses_identity_for_existing_comments_and_head_for_new_anchors() {
         let expected = context();
         let mutations = [
@@ -619,6 +680,16 @@ mod tests {
             body: "comment".into(),
             single: false,
         };
+        let submission = Mutation::Submit {
+            request: SubmitReviewRequest {
+                pull_request_id: expected.pull_request_id.clone(),
+                review_id: Some("REVIEW_1".into()),
+                commit_oid: expected.head_oid.clone(),
+                event: ReviewEvent::Approve,
+                body: String::new(),
+            },
+            comments: Vec::new(),
+        };
         for changed in ["base", "head", "viewer", "pr"] {
             let mut current = expected.clone();
             match changed {
@@ -634,10 +705,13 @@ mod tests {
                     "{changed}: {mutation:?}"
                 );
             }
-            assert_eq!(
-                mutation_authority(&expected, &current, &line).is_ok(),
-                changed == "base"
-            );
+            for mutation in [&line, &submission] {
+                assert_eq!(
+                    mutation_authority(&expected, &current, mutation).is_ok(),
+                    changed == "base",
+                    "{changed}: {mutation:?}"
+                );
+            }
         }
     }
     #[test]
@@ -687,6 +761,64 @@ mod tests {
         assert_eq!(replies.len(), 1);
         assert!(replies[0].review_id.is_none());
     }
+    /// GitHub returns only so many discussions. An answer to another one goes
+    /// out, while an edit needs to know whose comment it changes.
+    #[test]
+    fn a_discussion_github_left_out_can_be_answered_but_not_edited() {
+        let repo = repository();
+        let key = PullRequestKey::new(repo.clone(), 1).unwrap();
+        let current = context();
+        let mut other = current.clone();
+        other.viewer = "another".into();
+        let reply = |add_to_review| Mutation::Reply {
+            thread: "thread".into(),
+            body: "Agreed".into(),
+            add_to_review,
+        };
+        let edit = Mutation::Edit {
+            comment: "comment".into(),
+            body: "Agreed".into(),
+        };
+        let send = |api: &ScriptedApi, expected: &ReviewContext, mutation: &Mutation| {
+            execute_current(
+                api,
+                &repo,
+                &key,
+                &current,
+                expected,
+                mutation,
+                &CancellationToken::new(),
+            )
+        };
+
+        // Every one was returned, so this one is gone.
+        let api = ScriptedApi::new();
+        assert!(matches!(
+            send(&api, &current, &reply(false)),
+            Err(Outcome::Refused(_))
+        ));
+        assert!(api.replies.lock().unwrap().is_empty());
+
+        api.conversation.lock().unwrap().threads_truncated = true;
+        for (add_to_review, review) in [(false, None), (true, Some("REVIEW_1"))] {
+            assert_eq!(send(&api, &current, &reply(add_to_review)), Ok(()));
+            let sent = api.replies.lock().unwrap().pop().unwrap();
+            assert_eq!(sent.thread_id, "thread");
+            assert_eq!(sent.review_id.as_deref(), review);
+        }
+        assert!(matches!(
+            send(&api, &other, &reply(false)),
+            Err(Outcome::Refused(_))
+        ));
+        assert!(api.replies.lock().unwrap().is_empty());
+
+        // The scripted GitHub takes no edit, so none may reach it.
+        let Err(Outcome::Refused(why)) = send(&api, &current, &edit) else {
+            panic!("whose comment it is isn't known");
+        };
+        assert!(why.contains("GitHub didn’t return"), "{why}");
+    }
+
     #[test]
     fn stale_review_can_be_discarded_without_current_head_match() {
         let api = ScriptedApi::new();
@@ -708,6 +840,45 @@ mod tests {
             Ok(())
         );
         assert_eq!(&*api.discarded.lock().unwrap(), &["REVIEW_1"]);
+    }
+
+    /// GitHub submits a pending review on the commit it was written on, so a
+    /// push doesn't stand in its way. Confirmed on one head, it isn't sent
+    /// once there is another.
+    #[test]
+    fn a_pending_review_is_submitted_on_its_own_commit_after_a_push() {
+        let api = ScriptedApi::new();
+        let mut current = context();
+        current.head_oid = "c".repeat(40);
+        current.pending.as_mut().unwrap().comment_count = 0;
+        assert_eq!(submitted_commit(&current), "a".repeat(40));
+        let repo = repository();
+        let submit = |expected: &ReviewContext| {
+            execute_current(
+                &api,
+                &repo,
+                &PullRequestKey::new(repo.clone(), 1).unwrap(),
+                &current,
+                expected,
+                &Mutation::Submit {
+                    request: SubmitReviewRequest {
+                        pull_request_id: expected.pull_request_id.clone(),
+                        review_id: Some("REVIEW_1".into()),
+                        commit_oid: submitted_commit(expected).to_owned(),
+                        event: ReviewEvent::Approve,
+                        body: String::new(),
+                    },
+                    comments: Vec::new(),
+                },
+                &CancellationToken::new(),
+            )
+        };
+        let mut before_the_push = current.clone();
+        before_the_push.head_oid = "a".repeat(40);
+        assert!(matches!(submit(&before_the_push), Err(Outcome::Refused(_))));
+        assert!(api.submitted.lock().unwrap().is_empty());
+        assert_eq!(submit(&current), Ok(()));
+        assert_eq!(api.submitted.lock().unwrap()[0].commit_oid, "a".repeat(40));
     }
 
     #[test]

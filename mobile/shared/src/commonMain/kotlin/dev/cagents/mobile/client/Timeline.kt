@@ -1,5 +1,6 @@
 package dev.cagents.mobile.client
 
+import dev.cagents.mobile.protocol.AgentStanding
 import dev.cagents.mobile.protocol.ChangeKind
 import dev.cagents.mobile.protocol.ConversationState
 import dev.cagents.mobile.protocol.DeliveryKind
@@ -92,19 +93,31 @@ sealed interface TimelineRow {
 fun conversationTimeline(rows: List<TranscriptRow>, state: ConversationState): List<TimelineRow> {
     val out = timeline(rows, planShown = state.plan.isNotEmpty()).toMutableList()
     if (state.busy && state.requests.isEmpty()) {
-        working(out, rows.lastOrNull())?.let { out += TimelineRow.Working(it) }
+        val label = when {
+            state.standing == AgentStanding.Stopping -> "Stopping"
+            // Its own work waits for that: no step of its is at work.
+            inBackground(state.activity, state.standing, state.background) -> standingText(state.standing, state.background)
+            else -> working(out, rows.lastOrNull())
+        }
+        label?.let { out += TimelineRow.Working(it) }
     }
     val finished = state.finished
+    val lastTurn = out.indexOfLast { it is TimelineRow.Prompt } + 1
     // The computer marks a stop where it happened, which other notices can follow; the closing row says it, with its
     // time, instead.
     val stop = if (!state.busy && finished?.at != null && finished.outcome == TurnOutcome.Stopped) {
-        val lastTurn = out.indexOfLast { it is TimelineRow.Prompt } + 1
         (lastTurn..out.lastIndex).lastOrNull { (out[it] as? TimelineRow.Prose)?.item?.stopNotice != null }
             ?.let { (out.removeAt(it) as TimelineRow.Prose).item.stopNotice }
     } else {
         null
     }
-    state.error?.takeIf { it.isNotBlank() }?.let { out += TimelineRow.Failure(it) }
+    state.error?.takeIf { it.isNotBlank() }?.let { error ->
+        // A provider's failure is also an item of the turn it ended, which can arrive before or after the error. The
+        // error says it whole, with what to do about it, so while it stands the item gives way.
+        (lastTurn..out.lastIndex).lastOrNull { at -> (out[at] as? TimelineRow.Prose)?.item?.failure?.let { said -> error.trimStart().startsWith(said) } == true }
+            ?.let { out.removeAt(it) }
+        out += TimelineRow.Failure(error)
+    }
     // The computer has already told a failure from a notice, such as a
     // message that wasn't sent, in the outcome; an error standing beside it
     // doesn't change how the turn ended.
@@ -118,6 +131,12 @@ private val STOP_NOTICES = setOf("You stopped this turn", "cagents stopped this 
 /** What [this] says of a stop, when that is all it is. */
 val Item.stopNotice: String?
     get() = (body as? ItemBody.Delivery)?.takeIf { it.delivery == DeliveryKind.Notice && it.body.isBlank() }?.summary?.takeIf { it in STOP_NOTICES }
+
+/** What [this] says of a request that failed, when the provider itself reported it: `mark_provider_error` in src/chat/failure.rs. */
+private val Item.failure: String?
+    get() = (body as? ItemBody.Delivery)
+        ?.takeIf { role == Role.System && it.delivery == DeliveryKind.Notice && it.from.startsWith("provider-error:") }
+        ?.body?.trim()?.ifEmpty { null }
 
 /**
  * What the closing row says while a turn works, as the desktop's
