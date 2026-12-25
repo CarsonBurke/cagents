@@ -1138,7 +1138,12 @@ impl Cagents {
         &mut self,
         held: Option<keyboard::key::Physical>,
     ) -> Task<Message> {
-        if !crate::dictation::available() {
+        // Dictation under way here still stops where the helper has gone.
+        let under_way = matches!(
+            self.chat_ui.dictation.pull_request.pane,
+            Some(Pane::Session(_))
+        );
+        if !under_way && !crate::dictation::available() {
             return Task::none();
         }
         self.dictation_toggle_target(DictationTarget::PullRequestBody, held)
@@ -3441,6 +3446,19 @@ pub(super) mod tests {
         assert_eq!(description(&app).as_deref(), Some("Summary:"));
         assert!(app.chat_ui.dictation.active.is_none());
         assert!(app.chat_ui.dictation.pull_request.pane.is_none());
+
+        // The shortcut the microphone names answers in the dialog, over a
+        // window with no chat in front.
+        listen_in_dialog(&mut app, SESSION + 2);
+        app.settings.keyboard_shortcuts.dictate = vec!["Ctrl+Shift+Space".into()];
+        let chord = crate::app::tests::KeyPress::character(" ")
+            .code(keyboard::key::Code::Space)
+            .modifiers(keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT);
+        drop(app.update(chord.message(true)));
+        assert!(matches!(
+            &app.chat_ui.dictation.pull_request.pane,
+            Some(Pane::Session(session)) if session.phase == Phase::Finishing
+        ));
 
         // Cancelling the dialog forgets any active PR dictation session, and
         // keeps the words that showed with the rest of the description.

@@ -714,8 +714,13 @@ pub fn select_staged(
             ));
         }
         Err(error) => {
-            return Err(io::Error::other(format!(
-                "cannot inspect retained update recovery ({error}); installation was not changed",
+            return Err(io::Error::other(crate::update::explain_interrupted_update(
+                format!(
+                    "cannot inspect retained update recovery: {error}; installation was not changed"
+                ),
+                crate::upgrade::handoff::Phase::Restoring,
+                &target.join("bin/cagents"),
+                crate::update::Locks::Held,
             )));
         }
     }
@@ -1479,7 +1484,7 @@ fn execute(command: &mut Command) -> io::Result<()> {
     }
 }
 
-#[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
