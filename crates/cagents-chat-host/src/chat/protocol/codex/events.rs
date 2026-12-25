@@ -1648,7 +1648,15 @@ impl Codex {
                 if method == "turn/started" {
                     self.idle_retirement.refresh_goal();
                     let same_model_turn = self.model_turn.as_deref() == Some(turn_id);
-                    if (self.recent_model_turns.iter().any(|id| id == turn_id) && !same_model_turn)
+                    // Its answer named it before it began, as when Codex went
+                    // on with a goal first. While another turn is current it
+                    // can't take over.
+                    let answered_before = !same_model_turn
+                        && self.turn_boundary.current().is_none()
+                        && self.submissions.start_awaited(turn_id);
+                    if (self.recent_model_turns.iter().any(|id| id == turn_id)
+                        && !same_model_turn
+                        && !answered_before)
                         || (same_model_turn
                             && (self.model_turn_settled
                                 || (!self.activity.is_busy()
@@ -1678,13 +1686,13 @@ impl Codex {
                             .then(|| self.effective_reasoning.clone())
                             .flatten();
                         self.bind_model_turn(turn_id);
-                        if awaiting_ack {
+                        if awaiting_ack || answered_before {
                             self.goals.turn_prompted();
                         } else {
                             self.turn_began_by_itself(turn_id);
                         }
                         // Without it, a refusal asks again.
-                        if self.submissions.turn_started()
+                        if self.submissions.turn_started(turn_id)
                             && let Err(error) = self.read_queue(&mut step)
                         {
                             tracing::debug!(%error, "Could not read the queue a turn may have used");
