@@ -414,27 +414,12 @@ fn daemon_hint_start(message: &str) -> Option<usize> {
         return Some(start);
     }
 
-    if let Some((reason, tail)) = message.rsplit_once("`cagents agent close ") {
-        if let Some(agent) = tail.strip_suffix("`, then start another")
-            && agent.parse::<cagents::model::AgentId>().is_ok()
-            && reason.ends_with(". Whoever started this agent can instead run ")
-        {
-            return Some(reason.len());
-        }
-        if let Some(agent) = tail
-            .strip_suffix("`, then try again.")
-            .filter(|_| reason.ends_with(". Close it with "))
-            .or_else(|| {
-                tail.strip_suffix(
-                    "`, and ask the owners of the other running work before trying again.",
-                )
-                .filter(|_| reason.ends_with(". Close your agent with "))
-            })
-            && agent.len() == 8
-            && agent.bytes().all(|byte| byte.is_ascii_hexdigit())
-        {
-            return Some(reason.len());
-        }
+    if let Some((reason, tail)) = message.rsplit_once("`cagents agent close ")
+        && let Some(agent) = tail.strip_suffix("`, then start another")
+        && agent.parse::<cagents::model::AgentId>().is_ok()
+        && reason.ends_with(". Whoever started this agent can instead run ")
+    {
+        return Some(reason.len());
     }
 
     let (reason, tail) = message.rsplit_once("`cagents resume ")?;
@@ -834,20 +819,6 @@ mod tests {
 
     #[test]
     fn hints_are_runnable_commands_in_one_line() {
-        let worktree_refusal = "A chat is running in this worktree (7584e428, metrics). \
-             Close it with `cagents agent close 99998888`, then try again.";
-        assert_eq!(
-            qualify_daemon_hint(worktree_refusal, || device_program("fw16")),
-            "A chat is running in this worktree (7584e428, metrics). \
-             Close it with `cagents --device fw16 agent close 99998888`, then try again."
-        );
-        let mixed_refusal = "A chat is running in this worktree (7584e428, metrics; a1b2c3d4). \
-             Close your agent with `cagents agent close 99998888`, and ask the owners of the other running work before trying again.";
-        assert_eq!(
-            qualify_daemon_hint(mixed_refusal, || device_program("fw16")),
-            "A chat is running in this worktree (7584e428, metrics; a1b2c3d4). \
-             Close your agent with `cagents --device fw16 agent close 99998888`, and ask the owners of the other running work before trying again."
-        );
         assert_eq!(hint::<&str>(&[]), "");
         assert_eq!(
             hint(&[

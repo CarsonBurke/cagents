@@ -132,9 +132,7 @@ impl ControlClient {
         request: crate::work::PlanClearing,
         timeout: Duration,
     ) -> Result<Option<crate::work::ClearingPlan>, ControlError> {
-        Ok(self
-            .request_named_until(request, Instant::now() + timeout)?
-            .map(|crate::terminal_ipc::named::Recorded(plan)| plan))
+        self.request_named_until(request, Instant::now() + timeout)
     }
 
     /// Fetches the remotes of the project `scope` names so work that landed
