@@ -62,6 +62,8 @@ mod tests {
         install.write_starter(&lock).unwrap();
         install.write_starter(&lock).unwrap();
         let starter = install.prefix().join(NAME);
+        let mode = fs::metadata(&starter).unwrap().mode();
+        assert_eq!(mode & 0o777, 0o755);
         let start = || {
             // Another test may be starting a program while this one still
             // has the script open, and then it cannot be run by itself.

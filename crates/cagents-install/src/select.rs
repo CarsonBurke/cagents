@@ -30,7 +30,7 @@ impl Install {
                 && let Ok(Some(before)) = self.link(CURRENT)
                 && let Ok(before) = self.tree(&before)
                 && has_programs(before.root()).is_ok()
-                && !state.refuses(before.name(), before.version())
+                && !state.has_failed(before.name())
             {
                 self.point(PREVIOUS, &before)?;
                 // The way back is on disk before the way forward.
@@ -70,7 +70,7 @@ impl Install {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{cut, layout::tests::Fixture};
+    use crate::{Withdrawn, cut, layout::tests::Fixture};
     use std::fs;
 
     fn versions(install: &Install) -> (String, Option<String>) {
@@ -117,6 +117,29 @@ mod tests {
     }
 
     #[test]
+    fn a_version_that_was_taken_back_is_still_a_way_back() {
+        let (fixture, trees) = Fixture::new(&["0.2.20", "0.2.21", "0.2.22"]);
+        let (install, lock) = (&fixture.install, fixture.lock());
+        install.keep(&lock, &trees[1]).unwrap();
+        install
+            .update_state(&lock, |state| {
+                state.withdrawn = vec![Withdrawn {
+                    version: "0.2.21".into(),
+                    reason: "it is slow".into(),
+                    go_back: false,
+                }];
+            })
+            .unwrap();
+        assert!(install.state().refuses(trees[1].name(), "0.2.21"));
+        for _ in 0..2 {
+            let before = install.before(&trees[2]).unwrap().unwrap();
+            assert_eq!(before.version(), "0.2.21");
+            install.keep(&lock, &trees[2]).unwrap();
+        }
+        assert_eq!(versions(install), are("0.2.22", Some("0.2.21")));
+    }
+
+    #[test]
     fn a_damaged_link_is_replaced() {
         let (fixture, trees) = Fixture::new(&["0.2.20", "0.2.21"]);
         let (install, lock) = (&fixture.install, fixture.lock());
@@ -155,8 +178,8 @@ mod tests {
         assert!(install.state().failed.is_empty());
         // The older one that works stays the way back.
         install.refuse(&lock, &trees[1], "it died", None).unwrap();
-        let before = install.before(&trees[2]).unwrap().unwrap();
-        assert_eq!(before.version(), "0.2.20");
+        // But the new one was not tried out together with it.
+        assert!(install.before(&trees[2]).unwrap().is_none());
         install.keep(&lock, &trees[2]).unwrap();
         assert_eq!(versions(install), are("0.2.22", Some("0.2.20")));
         // One that is gone cannot be kept, nor be a way back.

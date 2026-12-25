@@ -15,6 +15,8 @@ code=127
 if [ -s "$prefix/current/bin/$program" ]; then
     "$prefix/current/bin/$program" "$@"
     code=$?
+else
+    echo "$0: $prefix/current/bin/$program is missing or empty" >&2
 fi
 # It could not be run, says so itself (70), or was ended by a fault of its own.
 # Any other answer is an answer, and one that somebody ended stays ended.

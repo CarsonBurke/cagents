@@ -96,6 +96,12 @@ pub struct Checked {
 }
 
 impl State {
+    /// Whether `tree` did not work here, or somebody went back from it. When
+    /// it may be offered again makes no difference.
+    pub(crate) fn has_failed(&self, tree: &str) -> bool {
+        self.failed.iter().any(|failed| failed.tree == tree)
+    }
+
     /// Whether `tree` was tried here and did not work, or its version was
     /// taken back, so that it is not offered.
     pub fn refuses(&self, tree: &str, version: &str) -> bool {
