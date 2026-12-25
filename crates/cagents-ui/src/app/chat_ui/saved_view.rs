@@ -228,16 +228,6 @@ impl Runtime {
     }
 }
 
-/// Offers `ready` to `target` again soon. By then the files its page waits
-/// for may have come, or the start may no longer be wanted.
-pub(super) fn connect_later(target: Target, ready: Ready) -> Task<Message> {
-    const PAUSE: Duration = Duration::from_millis(100);
-    cosmic::task::future(async move {
-        tokio::time::sleep(PAUSE).await;
-        Message::ChatUi(Action::Ready(target, ready))
-    })
-}
-
 impl Cagents {
     /// Whether `card`'s agent is connecting while its page is there to read
     /// and its message box to write in. The start is still pending for all
@@ -272,6 +262,40 @@ impl Cagents {
             .is_some_and(|(attempt, runtime)| {
                 attempt.target == target && runtime.attachment_inserts.has_jobs()
             })
+    }
+
+    /// Offers each held start again whose page waits for no file any more, or
+    /// is gone.
+    pub(in crate::app) fn offer_held_starts(&mut self) -> Option<Task<Message>> {
+        if self.chat_ui.held_ready.is_empty() {
+            return None;
+        }
+        let (held, free): (Vec<_>, Vec<_>) = std::mem::take(&mut self.chat_ui.held_ready)
+            .into_iter()
+            .partition(|(target, _)| self.page_waits_for_attachments(*target));
+        self.chat_ui.held_ready = held;
+        (!free.is_empty()).then(|| {
+            Task::batch(
+                free.into_iter().map(|(target, ready)| {
+                    Task::done(Message::ChatUi(Action::Ready(target, ready)))
+                }),
+            )
+        })
+    }
+
+    /// Whether `card`'s agent has started and waits for a file to be attached.
+    pub(super) fn holds_start(&self, card: CardId) -> bool {
+        self.chat_ui
+            .held_ready
+            .iter()
+            .any(|(target, _)| self.page_waits_for_attachments(*target) && target.card == card)
+    }
+
+    /// Whether what `card` is in the middle of keeps the rows of its `+` menu
+    /// from being pressed.
+    pub(super) fn chat_menu_waits(&self, card: CardId) -> bool {
+        self.chat_ui.phases.contains_key(&card)
+            && (self.chat_composer_read_only(card) || !self.chat_opens_to_page(card))
     }
 
     /// The start that will take over the page `card` shows of the same chat,
@@ -1099,35 +1123,45 @@ mod tests {
 
         let handle = fixture_handle(&app, card, Some(THREAD));
         let ready = Ready(Arc::new(Mutex::new(Some(Ok(handle)))));
-        let offer = |app: &mut Cagents| {
-            drop(app.update(Message::ChatUi(Action::Ready(attempt, ready.clone()))));
-        };
-        offer(&mut app);
+        drop(app.update(Message::ChatUi(Action::Ready(attempt, ready.clone()))));
         assert_eq!(chat_runtime_attempt(&app, card), attempt);
         assert_eq!(chat_runtime(&app, card).target, target);
 
+        let said = shown(&app, card);
+        assert!(said.contains("Finish choosing a file"), "{said}");
+        assert!(!said.contains("Connecting to"), "{said}");
+
         let staging = app.update(Message::ChatUi(Action::Attached(choice, Ok(Some(files)))));
-        offer(&mut app);
         assert_eq!(chat_runtime(&app, card).target, target, "it still loads");
+        let said = shown(&app, card);
+        assert!(said.contains("once your file has loaded"), "{said}");
 
         let executor = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
             .unwrap();
-        let staged = executor.block_on(async move {
-            let mut output = iced::runtime::task::into_stream(staging).unwrap();
-            while let Some(event) = output.next().await {
-                if let iced::runtime::Action::Output(cosmic::Action::App(
-                    message @ Message::ChatUi(Action::AttachmentsPrepared(..)),
-                )) = event
-                {
-                    return message;
+        let next = |task: Task<Message>, wanted: fn(&Action) -> bool| {
+            executor.block_on(async move {
+                let mut output = iced::runtime::task::into_stream(task).unwrap();
+                while let Some(event) = output.next().await {
+                    if let iced::runtime::Action::Output(cosmic::Action::App(Message::ChatUi(
+                        action,
+                    ))) = event
+                        && wanted(&action)
+                    {
+                        return Message::ChatUi(action);
+                    }
                 }
-            }
-            panic!("the file was not loaded");
+                panic!("nothing followed");
+            })
+        };
+        let staged = next(staging, |action| {
+            matches!(action, Action::AttachmentsPrepared(..))
         });
-        drop(app.update(staged));
-        offer(&mut app);
+        let settled = app.update(staged);
+        // The file being in is what lets the chat connect.
+        let offered = next(settled, |action| matches!(action, Action::Ready(..)));
+        drop(app.update(offered));
         let runtime = chat_runtime(&app, card);
         assert!(runtime.connected());
         assert_eq!(runtime.target, attempt);
@@ -1149,6 +1183,33 @@ mod tests {
             .unwrap();
         answer_start(&mut app, attempt, Err(chat::StartFailure::retry(REASON)));
         assert!(!app.chat_start_pending(card));
+        // The file still goes into the draft, which outlives the start.
+        assert!(chat_runtime(&app, card).accepts_draft_attachments());
+        chat_runtime_mut(&mut app, card).start_blocked =
+            Some(super::super::blocked_recovery::Reopen::Unproven);
+        assert!(chat_runtime(&app, card).accepts_draft_attachments());
+    }
+
+    /// Letting go of a page also lets go of the start that waited for a file
+    /// to be attached there.
+    #[test]
+    fn a_held_start_is_offered_once_its_page_is_gone() {
+        let _admission = attachment_draft::test_admission();
+        let (mut app, card, attempt, target) = resumed_to_page(Provider::Claude);
+        let _choice = app
+            .chat_runtime_mut(target)
+            .unwrap()
+            .begin_attachment_choice()
+            .unwrap();
+        let handle = fixture_handle(&app, card, Some(THREAD));
+        let ready = Ready(Arc::new(Mutex::new(Some(Ok(handle)))));
+        drop(app.update(Message::ChatUi(Action::Ready(attempt, ready))));
+        assert!(app.holds_start(card));
+        assert!(app.offer_held_starts().is_none());
+        app.cards.remove(&card);
+        assert!(!app.holds_start(card));
+        assert!(app.offer_held_starts().is_some());
+        assert!(app.offer_held_starts().is_none(), "offered once");
     }
 
     /// An attempt the window makes by itself changes nothing on the page: it

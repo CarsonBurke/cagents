@@ -2861,11 +2861,11 @@ impl Runtime {
     /// still hold Claude attachments for an explicit, separately admitted
     /// resume. Do not turn this into a provider capability or send permission.
     /// Nor does a chat that isn't connected know what its provider takes, and
-    /// its draft waits for the provider too.
+    /// its draft is kept however its connecting ends.
     pub(in crate::app) fn accepts_draft_attachments(&self) -> bool {
         self.snapshot.capabilities.attachments
             || self.has_connected_saved_history(&self.snapshot)
-            || self.sends_by_reconnecting()
+            || (self.disconnected && !self.is_draft())
     }
 
     /// A failed handoff can prove the provider stopped before its last

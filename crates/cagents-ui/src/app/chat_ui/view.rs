@@ -54,12 +54,22 @@ enum ViewTransition<'a> {
         provider: Provider,
         /// A message waits to go once it has, and is fixed until then.
         sends: bool,
+        /// It has, and takes over once the file being attached is in.
+        attaching: Option<Attaching>,
     },
     /// The conversation is going back to its terminal.
     Returning,
     Closing,
     WaitingForWorkspace,
     SessionChange,
+}
+
+/// What a file on its way into a draft still needs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Attaching {
+    /// The person has the file chooser open.
+    Choice,
+    Loading,
 }
 
 /// A message waiting for its conversation to move to another account.
@@ -152,12 +162,21 @@ fn transition_status(transition: ViewTransition<'_>, card: CardId) -> Element<'s
             },
         ),
         ViewTransition::Connecting => "Connecting to this chat…".into(),
-        ViewTransition::ConnectingToPage { provider, sends } => {
+        ViewTransition::ConnectingToPage {
+            provider,
+            sends,
+            attaching,
+        } => {
             let provider = provider.label();
-            if sends {
-                format!("Your message is sent once {provider} connects.")
-            } else {
-                format!("Connecting to {provider}…")
+            match attaching {
+                _ if sends => format!("Your message is sent once {provider} connects."),
+                Some(Attaching::Choice) => {
+                    format!("Finish choosing a file, or cancel it, to connect to {provider}.")
+                }
+                Some(Attaching::Loading) => {
+                    format!("{provider} connects once your file has loaded.")
+                }
+                None => format!("Connecting to {provider}…"),
             }
         }
         ViewTransition::Resuming => "Resuming chat…".into(),
@@ -3445,6 +3464,13 @@ impl Cagents {
             return ViewTransition::ConnectingToPage {
                 provider: runtime.session.launch.provider,
                 sends: runtime.send_waits_for_provider(),
+                attaching: self.holds_start(card).then(|| {
+                    if runtime.choosing_attachments() {
+                        Attaching::Choice
+                    } else {
+                        Attaching::Loading
+                    }
+                }),
             };
         }
         match ViewTransition::from(phase) {
