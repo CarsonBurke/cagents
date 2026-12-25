@@ -426,10 +426,16 @@ fn results_id() -> widget::Id {
 }
 const REASSIGN_BUTTON: &str = "palette.recording.reassign";
 
+/// Which kind of results `query` asks for, and what it looks for among them.
+/// A palette opened on one kind has its prefix already, so typing that again
+/// changes nothing.
 fn palette_query(query: &str) -> (Option<char>, &str) {
     let query = query.trim();
     match query.chars().next() {
-        Some(prefix @ ('>' | '@' | '#' | '/' | ':')) => (Some(prefix), query[1..].trim_start()),
+        Some(prefix @ ('>' | '@' | '#' | '/' | ':')) => (
+            Some(prefix),
+            query.trim_start_matches(|ch: char| ch == prefix || ch.is_whitespace()),
+        ),
         _ => (None, query),
     }
 }
