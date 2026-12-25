@@ -148,7 +148,9 @@ fn retain_archived_pr(
     }
     // A recent listing can update this PR even when the branch lookup
     // could not prove which PR belongs to the checkout.
-    let (pull_request, read) = latest.unwrap_or((pr, old.read));
+    let (latest, read) = latest.unwrap_or((pr, old.read));
+    let mut pull_request = latest.clone();
+    pull_request.keep_newer_checks(read, pr, old.read);
     if pull_request.head_ref_oid != pr.head_ref_oid
         || pull_request.head_ref_name != lookup.branch
         || !pull_request.belongs_to_head(&lookup.source)
@@ -156,7 +158,7 @@ fn retain_archived_pr(
         return None;
     }
     Some(ArchivedWorktreePr {
-        pull_request: pull_request.clone(),
+        pull_request,
         worktree: old.worktree,
         validated_head: old.validated_head.clone(),
         read,
@@ -244,6 +246,8 @@ impl Entry {
                 }),
         );
         associations.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+        // What they say outlasts the listing, which a failed refresh revokes.
+        show_as_listed(&mut associations, recent.iter().map(|(pr, _)| pr), read);
         self.replace_archived(associations);
     }
 
@@ -2325,8 +2329,13 @@ impl Cagents {
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
                 let github = GitHubService::system("gh");
-                let (availability, binding) =
-                    load_repository_github(&snapshot.repository, &github, true, &cancellation);
+                let (availability, binding) = load_repository_github(
+                    &snapshot.repository,
+                    &snapshot.worktrees,
+                    &github,
+                    true,
+                    &cancellation,
+                );
                 let archived = if let GitHubAvailability::Ready {
                     repository_key,
                     pull_requests,

@@ -135,10 +135,14 @@ pub(crate) fn adopt_shared(host: &str) {
 
 #[cfg(not(test))]
 pub(super) fn shared_root() -> Option<PathBuf> {
+    #[cfg(feature = "test-support")]
+    if let Some(root) = TEST_SHARED.with(|root| root.borrow().clone()) {
+        return Some(root);
+    }
     SHARED.get().cloned()
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     /// A test's own shared budget: tests never touch the account's.
     static TEST_SHARED: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
@@ -149,8 +153,11 @@ pub(super) fn shared_root() -> Option<PathBuf> {
     TEST_SHARED.with(|root| root.borrow().clone())
 }
 
-#[cfg(test)]
-pub(super) fn set_test_shared_root(root: Option<PathBuf>) -> Option<PathBuf> {
+/// Gives this thread's reads a shared directory of their own, for tests here
+/// and in the crates that read through this one. Returns the one before.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn set_test_shared_root(root: Option<PathBuf>) -> Option<PathBuf> {
     TEST_SHARED.with(|slot| slot.replace(root))
 }
 
@@ -379,12 +386,20 @@ pub(super) fn observed(host: &str, head: &[u8]) {
 
 /// Whether less than a fifth of the quota was left when GitHub last said, so
 /// a read nobody would miss should leave it. Unknown, it isn't low.
-pub(super) fn runs_low(host: &str) -> bool {
+pub fn runs_low(host: &str) -> bool {
     QUOTAS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&(budget_key(host), resource()))
         .is_some_and(|quota| quota.reset > now() && quota.remaining < quota.limit / 5)
+}
+
+/// When it was `at`, in Unix seconds, on the clock that says `now` at
+/// `now_unix_ms`. An answer another process shared expires as if this one had
+/// asked then.
+pub fn shared_instant(now: Instant, now_unix_ms: u64, at: u64) -> Instant {
+    let age = Duration::from_millis(now_unix_ms.saturating_sub(at.saturating_mul(1000)));
+    now.checked_sub(age).unwrap_or(now)
 }
 
 #[cfg(test)]

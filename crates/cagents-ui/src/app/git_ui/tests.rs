@@ -2673,6 +2673,41 @@ esac
     assert_eq!(resolve("#!/bin/sh\nexit 1\n"), passing);
 }
 
+/// GitHub confirming its list doesn't make the list's checks newer than those
+/// the branch's own lookup read.
+#[test]
+fn an_unanswered_branch_keeps_checks_read_after_the_listings() {
+    use crate::work::{CheckOutcome, Read};
+    let directory = tempfile::tempdir().unwrap();
+    let (_, key, mut own) = archived_fixture(directory.path());
+    let checks = |state: &str| {
+        serde_json::from_value(serde_json::json!([
+            {"__typename": "StatusContext", "context": "All checks", "state": state},
+        ]))
+        .unwrap()
+    };
+    own.pull_request.state.0 = "OPEN".into();
+    let mut listed = own.pull_request.clone();
+    listed.status_check_rollup = Some(checks("SUCCESS"));
+    own.pull_request.status_check_rollup = Some(checks("FAILURE"));
+    own.read = Some(Read::new("me", 1_000));
+    let lookup = ArchivedPrLookup {
+        source: key.clone(),
+        branch: "feature".into(),
+        head: own.validated_head.clone(),
+    };
+    let shown = |checks_at_unix_ms| {
+        let confirmed = Read {
+            checks_at_unix_ms,
+            ..Read::new("me", 2_000)
+        };
+        retain_archived_pr(&own, &key, &lookup, Some((&listed, Some(confirmed))))
+            .and_then(|kept| kept.pull_request.check_outcome())
+    };
+    assert_eq!(shown(500), Some(CheckOutcome::Failing));
+    assert_eq!(shown(1_500), Some(CheckOutcome::Passing));
+}
+
 #[test]
 fn periodic_archive_refresh_keeps_only_unanswered_proofs() {
     let directory = tempfile::tempdir().unwrap();
@@ -3109,6 +3144,110 @@ fn failed_remote_refresh_keeps_open_archive_until_local_reset() {
         vec![8]
     );
     assert!(!app.sidebar_model.projects[0].github_ready);
+}
+
+/// An app whose checkout has a commit its open pull request doesn't, whose
+/// lookup found checks running before the listing saw them fail. GitHub then
+/// can't be read.
+fn failed_refresh_after_listing(root: &Path) -> (Cagents, ProjectState) {
+    use crate::{sidebar::CheckStatus, work::Read};
+    let (snapshot, key, mut archived) = archived_fixture(root);
+    git(root, &["commit", "--allow-empty", "-m", "not pushed"]);
+    let (snapshot, _) = read_local(
+        ProjectId::new(),
+        snapshot,
+        git_watch::Change {
+            topology: true,
+            ..Default::default()
+        },
+        CancellationToken::default(),
+    )
+    .unwrap();
+    archived.validated_head = snapshot.worktrees[0].0.head_oid.clone().unwrap();
+    assert_ne!(archived.validated_head, archived.pull_request.head_ref_oid);
+    let with_checks = |state: &str| {
+        let mut pr = archived.pull_request.clone();
+        pr.state.0 = "OPEN".into();
+        pr.status_check_rollup = Some(
+            serde_json::from_value(serde_json::json!([
+                {"__typename": "StatusContext", "context": "All checks", "state": state},
+            ]))
+            .unwrap(),
+        );
+        pr
+    };
+    let listed = with_checks("FAILURE");
+    let association = ArchivedWorktreePr {
+        pull_request: with_checks("PENDING"),
+        read: Some(Read::new("me", 1_000)),
+        ..archived.clone()
+    };
+    let (mut app, project) = catalog_app(&snapshot);
+    apply_local(&mut app.sidebar_model.projects[0], &snapshot, None);
+    for result in [
+        Ok(RemoteRead {
+            availability: GitHubAvailability::Ready {
+                repository_key: key,
+                pull_requests: vec![(listed, Vec::new())],
+                read: Some(Read::new("me", 2_000)),
+            },
+            archived: ArchivedPrRefresh {
+                associations: vec![association],
+                ..Default::default()
+            },
+            binding: None,
+        }),
+        Err("fixture remote unavailable".into()),
+    ] {
+        drop(app.update_git(Action::Remote {
+            project: project.id,
+            generation: 1,
+            result,
+        }));
+        assert_eq!(
+            attached_checks(&app),
+            Some((CheckStatus::Failing, Some(2_000)))
+        );
+    }
+    (app, project)
+}
+
+fn attached_checks(app: &Cagents) -> Option<(crate::sidebar::CheckStatus, Option<u64>)> {
+    app.sidebar_model.projects[0].worktrees[0]
+        .pull_request()
+        .map(|pr| (pr.checks, pr.read_at))
+}
+
+#[test]
+fn a_local_read_keeps_the_listings_checks_after_a_failed_refresh() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut app, project) = failed_refresh_after_listing(directory.path());
+    fs::write(directory.path().join("tracked.txt"), "ordinary edit\n").unwrap();
+    let read = read_worktree(&app, project.id);
+    drop(app.update_git(Action::Read {
+        project: project.id,
+        generation: 1,
+        result: Ok(Box::new(read.into())),
+    }));
+    assert!(!app.sidebar_model.projects[0].github_ready);
+    assert_eq!(
+        attached_checks(&app),
+        Some((crate::sidebar::CheckStatus::Failing, Some(2_000)))
+    );
+}
+
+#[test]
+fn a_reset_after_a_failed_refresh_drops_a_listed_pull_request() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut app, project) = failed_refresh_after_listing(directory.path());
+    git(directory.path(), &["reset", "--hard", "main"]);
+    let read = read_worktree(&app, project.id);
+    drop(app.update_git(Action::Read {
+        project: project.id,
+        generation: 1,
+        result: Ok(Box::new(read.into())),
+    }));
+    assert_eq!(attached_checks(&app), None);
 }
 
 fn catalog_plan(project: ProjectId, snapshot: &Snapshot) -> git_watch::Project {
