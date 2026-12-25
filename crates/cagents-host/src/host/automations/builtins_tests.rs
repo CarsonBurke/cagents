@@ -489,6 +489,37 @@ fn a_built_in_added_at_a_git_directory_is_not_enabled_without_its_checkout() {
     assert!(!reviewer(&host).enabled);
 }
 
+#[test]
+fn an_automation_saved_at_a_git_directory_is_enabled_only_once_moved_to_the_checkout() {
+    if crate::host::agent_execution::tests::isolated(
+        "host::automations::builtins::tests::an_automation_saved_at_a_git_directory_is_enabled_only_once_moved_to_the_checkout",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, key, checkout) = seeded_at_a_git_directory();
+    // As a submodule's Git directory names its checkout.
+    git(&checkout, &["config", "core.worktree", "../work"]);
+    let added = reviewer(&host);
+    assert_eq!(added.definition.agent.target.directory, key);
+    let refusal = service::enabled(&host, added.id, added.revision, true, true).unwrap_err();
+    assert!(
+        refusal.contains(&checkout.display().to_string()),
+        "{refusal}"
+    );
+    assert!(!reviewer(&host).enabled);
+
+    let mut definition = added.definition;
+    definition.agent.target.directory = checkout;
+    let moved = service::edit(&host, added.id, added.revision, definition).unwrap();
+    // Only the person's consent is missing now.
+    assert_eq!(
+        service::enabled(&host, moved.id, moved.revision, true, false).unwrap_err(),
+        crate::automations::CONFIRM_ENABLING
+    );
+}
+
 /// An update may have just handed the Permission reviewer's conversation to
 /// this daemon. Closing it records that first, with the lineage the update's
 /// census check needs, in the evidence the update reads; a conversation no

@@ -13,6 +13,34 @@ pub(super) struct ExternalOpensState {
     pub(super) stored_image_opens: HashMap<String, Option<TransientNotice>>,
     /// Pages kept on this computer being checked before they open.
     pub(super) page_opens: Vec<crate::artifact::Shown>,
+    /// The device's versions being read back over edited copies.
+    pub(super) copy_refreshes: FetchHold,
+}
+
+impl ExternalOpensState {
+    /// Ends every read of a device file, since the process waits for them:
+    /// one can last as long as the device needs to read a large file.
+    pub(super) fn end_fetches(&mut self) {
+        self.device_file_opens.clear();
+        self.copy_refreshes.0.cancel();
+    }
+}
+
+/// Holds a read of a device file open: dropped, it closes the read's
+/// connection.
+#[derive(Default)]
+pub(super) struct FetchHold(CancellationToken);
+
+impl FetchHold {
+    pub(super) fn token(&self) -> CancellationToken {
+        self.0.clone()
+    }
+}
+
+impl Drop for FetchHold {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
 }
 
 /// Where a clicked file link opens.
@@ -59,6 +87,11 @@ pub(super) struct DeviceFileOpen {
     tenths: u64,
     /// Set when the device dialog's Files started the copy.
     pub(super) dialog: Option<DialogOpen>,
+    /// The pane it was opened from, which ends the copy when it closes;
+    /// none for a copy asked for elsewhere, or from more than one pane.
+    asker: Option<CardId>,
+    /// Ends the copy when this open is forgotten.
+    pub(super) fetch: FetchHold,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -113,6 +146,16 @@ pub(super) struct DialogOpen {
 pub struct Fetched {
     pub(crate) copy: PathBuf,
     pub(crate) save_back: Option<Result<super::device_copy::Writable, ReadOnly>>,
+}
+
+impl Fetched {
+    /// Removes a copy nobody opens any more, with the folder made for it.
+    fn discard(self) {
+        let folder = super::device_copy::folder(&self.copy);
+        if let Err(error) = std::fs::remove_dir_all(folder) {
+            tracing::warn!(%error, "could not remove an unwanted copy of a device file");
+        }
+    }
 }
 
 pub(crate) use crate::device_service::copy_edits::ReadOnly;
@@ -283,7 +326,7 @@ impl Cagents {
         let remote = crate::device::is_remote();
         match resolved {
             Ok(DocumentLink::Local { path, .. }) if opener == FileOpener::System => {
-                self.open_in_system(path)
+                self.open_in_system(path, source)
             }
             Ok(DocumentLink::Local { path, fragment }) => {
                 // A device's folder opens in Device files; its file opens in
@@ -310,7 +353,11 @@ impl Cagents {
     /// what a command printed, so a page kept here opens only when its record
     /// has them too. A device's copy is brought here first, as its other
     /// files are.
-    pub(super) fn open_artifact(&mut self, shown: &crate::artifact::Shown) -> Task<Message> {
+    pub(super) fn open_artifact(
+        &mut self,
+        shown: &crate::artifact::Shown,
+        asker: CardId,
+    ) -> Task<Message> {
         if self.workspace_inputs_blocked() {
             return Task::none();
         }
@@ -322,8 +369,11 @@ impl Cagents {
                 ));
                 return Task::none();
             }
-            return self
-                .copy_device_item_to_system(DeviceFileSource::ShownPage(shown.path.clone()), None);
+            return self.copy_device_item_to_system(
+                DeviceFileSource::ShownPage(shown.path.clone()),
+                None,
+                Some(asker),
+            );
         }
         let Some(directory) = crate::artifact::store_directory() else {
             self.status = Some(TransientNotice::error(
@@ -411,11 +461,12 @@ impl Cagents {
 
     /// Opens `path` with the application the system opens it with. In a
     /// device window it names the device's file: a file is copied here
-    /// first, and a folder opens in Device files.
-    pub(super) fn open_in_system(&mut self, path: PathBuf) -> Task<Message> {
+    /// first, unless `asker`, the pane it was opened from, closes meanwhile,
+    /// and a folder opens in Device files.
+    pub(super) fn open_in_system(&mut self, path: PathBuf, asker: Option<CardId>) -> Task<Message> {
         match system_open(crate::device::is_remote(), &path) {
             SystemOpen::Here => self.open_file_in_system(path),
-            SystemOpen::DeviceCopy => self.open_device_file_in_system(path),
+            SystemOpen::DeviceCopy => self.open_device_file_in_system(path, asker),
             SystemOpen::DeviceFolder => self.update_device(super::device_ui::Action::OpenAt(path)),
         }
     }
@@ -473,12 +524,17 @@ impl Cagents {
     /// thread, saying how far it has come, then hands the copy to the
     /// system's opener as a local file is. A text copy the device's editor
     /// can save is writable, and its saves go back to the device; any other
-    /// is read-only.
-    pub(super) fn open_device_file_in_system(&mut self, path: PathBuf) -> Task<Message> {
+    /// is read-only. The copy ends when `asker`, the pane it was opened
+    /// from, closes.
+    pub(super) fn open_device_file_in_system(
+        &mut self,
+        path: PathBuf,
+        asker: Option<CardId>,
+    ) -> Task<Message> {
         if self.workspace_inputs_blocked() || self.refuse_in_deleting_worktree(&path) {
             return Task::none();
         }
-        self.copy_device_file_to_system(path, None)
+        self.copy_device_item_to_system(DeviceFileSource::File(path), None, asker)
     }
 
     /// [`Self::open_device_file_in_system`] for a control in the dialog that
@@ -487,25 +543,30 @@ impl Cagents {
     pub(super) fn copy_device_file_to_system(
         &mut self,
         path: PathBuf,
-        dialog: Option<DialogOpen>,
+        dialog: DialogOpen,
     ) -> Task<Message> {
-        self.copy_device_item_to_system(DeviceFileSource::File(path), dialog)
+        self.copy_device_item_to_system(DeviceFileSource::File(path), Some(dialog), None)
     }
 
     fn copy_device_item_to_system(
         &mut self,
         source: DeviceFileSource,
         dialog: Option<DialogOpen>,
+        asker: Option<CardId>,
     ) -> Task<Message> {
         let saved = dialog.as_ref().map(|dialog| dialog.saved);
-        if let Some((id, open)) = self
-            .external_opens
-            .device_file_opens
-            .iter()
-            .find(|(_, open)| {
-                open.source == source && open.dialog.as_ref().map(|dialog| dialog.saved) == saved
-            })
+        if let Some((id, open)) =
+            self.external_opens
+                .device_file_opens
+                .iter_mut()
+                .find(|(_, open)| {
+                    open.source == source
+                        && open.dialog.as_ref().map(|dialog| dialog.saved) == saved
+                })
         {
+            if open.asker != asker {
+                open.asker = None;
+            }
             // Already on its way: say again how far it has come, in case
             // its notice was dismissed.
             let notice = open.notice(*id, (open.tenths > 0).then_some(open.tenths * 10));
@@ -520,8 +581,11 @@ impl Cagents {
             source: source.clone(),
             tenths: 0,
             dialog,
+            asker,
+            fetch: FetchHold::default(),
         };
         let device = open.device.clone();
+        let cancel = open.fetch.token();
         self.report_file_open(open.dialog.is_some(), open.notice(id, None));
         self.external_opens.device_file_opens.insert(id, open);
         use cosmic::iced::futures::SinkExt;
@@ -534,11 +598,21 @@ impl Cagents {
                         let copy = crate::device_service::file_download::fetch(
                             Path::new("/"),
                             source.path(),
+                            &cancel,
                             |received, total| {
                                 let _ = sender.try_send((received, total));
                             },
                         )?;
-                        Ok(source.fetched(copy, &device, crate::device_service::request_observed))
+                        let fetched = source.fetched(copy, &device, |root, path| {
+                            crate::device_service::request_observed_unless(root, path, &cancel)
+                        });
+                        // Whoever asked has gone, and maybe the window too, so
+                        // nothing would take the copy.
+                        if cancel.is_cancelled() {
+                            fetched.discard();
+                            return Err("Nobody waits for the file any more".to_owned());
+                        }
+                        Ok(fetched)
                     })
                     .await
                     .unwrap_or_else(|error| Err(format!("The file copy stopped: {error}")));
@@ -558,6 +632,24 @@ impl Cagents {
                 let _ = output.send(Message::DeviceFileFetched(id, fetched)).await;
             },
         ))
+    }
+
+    /// Ends the copies whose pane has closed.
+    pub(super) fn cancel_stale_device_opens(&mut self) {
+        let stale: Vec<_> = self
+            .external_opens
+            .device_file_opens
+            .iter()
+            .filter(|(_, open)| {
+                open.asker
+                    .is_some_and(|card| self.card_state(card).is_none() || self.is_put_away(card))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in stale {
+            self.external_opens.device_file_opens.remove(&id);
+            self.resolve_notice(NoticeKey::DeviceFileOpen(id));
+        }
     }
 
     /// Says how far a device file's copy has come, in tenths, for one large
@@ -584,7 +676,16 @@ impl Cagents {
         fetched: Result<Box<Fetched>, String>,
     ) -> Task<Message> {
         let Some(open) = self.external_opens.device_file_opens.remove(&id) else {
-            return Task::none();
+            // Its pane closed as the copy arrived.
+            return fetched.map_or_else(
+                |_| Task::none(),
+                |unwanted| {
+                    iced::Task::future(async move {
+                        let _ = tokio::task::spawn_blocking(move || unwanted.discard()).await;
+                    })
+                    .discard()
+                },
+            );
         };
         let in_dialog = open.dialog.is_some();
         match fetched {

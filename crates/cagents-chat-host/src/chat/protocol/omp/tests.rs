@@ -165,6 +165,40 @@ fn any_file_or_an_oversized_image_goes_by_its_path_and_replays_as_the_file() {
     });
 }
 
+/// The images of one message share its frame, which can be no larger than the
+/// runtime writes.
+#[test]
+fn images_past_what_a_frame_holds_go_by_their_paths() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("screenshot.png");
+    let mut png = super::super::file_references::tests::PIXEL.to_vec();
+    png.resize(8 * 1024 * 1024, 0);
+    std::fs::write(&path, png).unwrap();
+    let mut adapter = Omp {
+        ready: true,
+        ..Default::default()
+    };
+    let sent = adapter
+        .command(Command::Prompt {
+            text: "Compare these".into(),
+            attachments: vec![chat::Attachment::file(path.clone()); 4],
+            mode: PromptMode::Send,
+        })
+        .unwrap();
+    let request = &sent.writes[0];
+    assert!(request.to_string().len() < 32 * 1024 * 1024);
+    assert_eq!(request["images"].as_array().unwrap().len(), 2);
+    let caption = super::super::file_references::caption(&path.canonicalize().unwrap()).unwrap();
+    assert_eq!(
+        request["message"]
+            .as_str()
+            .unwrap()
+            .matches(&caption)
+            .count(),
+        2
+    );
+}
+
 /// A prompt takes any number of stored images. Past those the image
 /// list captions, the rest go by their paths, each after the label the
 /// message names it by, and a replay restores each as that image.

@@ -5469,6 +5469,39 @@ fn any_other_file_or_an_oversized_image_goes_by_its_path() {
         && matches!(&item.content, ItemContent::Image { description, .. } if description == "10Gmail121226B (2) (1).xlsx")));
 }
 
+/// What waits goes together in one frame, which can be no larger than the
+/// runtime writes: images past that go by their paths.
+#[test]
+fn queued_images_past_what_a_frame_holds_go_by_their_paths() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("screenshot.png");
+    let mut png = super::super::file_references::tests::PIXEL.to_vec();
+    png.resize(TEST_PROFILE.max_image_bytes as usize, 0);
+    std::fs::write(&path, png).unwrap();
+    let mut acp = adapter(&[], None);
+    ready(&mut acp);
+    acp.images = Some(true);
+    let current = prompt(&mut acp, "hold");
+    for text in ["these", "and these"] {
+        acp.command(Command::Prompt {
+            text: text.into(),
+            attachments: vec![crate::chat::Attachment::file(path.clone()); 15],
+            mode: PromptMode::Queue,
+        })
+        .unwrap();
+    }
+    acp.receive(reply(&current, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    let step = acp.prepare_queued_turn().unwrap();
+    let frame = &step.writes[0];
+    assert!(frame.to_string().len() < 32 * 1024 * 1024);
+    let blocks = frame["params"]["prompt"].as_array().unwrap();
+    let count = |kind: &str| blocks.iter().filter(|block| block["type"] == kind).count();
+    assert_eq!(count("image") + count("resource_link"), 30);
+    assert!(count("image") > 15, "{} images", count("image"));
+    assert!(count("resource_link") > 0);
+}
+
 #[test]
 fn a_non_json_line_is_skipped_unless_it_hides_a_frame() {
     use crate::chat::protocol::EmbeddedFrame;

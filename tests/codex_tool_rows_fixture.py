@@ -9,6 +9,7 @@ import runpy
 import socket
 import threading
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -1343,6 +1344,37 @@ class CodexToolRowsFixture(unittest.TestCase):
                 self.assertTrue(done.wait(HANG_GUARD), "the server outlived its crash")
         self.assertEqual(endings, [asked])
         self.assertFalse(any(frame.get("method") == "turn/completed" for frame in sent))
+
+    def test_a_held_resume_is_reported_and_answers_once_released(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as home:
+            Path(home, ".cagents-fixture-root").touch()
+            held = Path(home, "fixture-hold-thread-resume")
+            held.touch()
+            with self.connected_peer(False, home) as (client, _done):
+                def ask(identifier, method, **params):
+                    client.sendall(PEER["transport"].frame(
+                        {"id": identifier, "method": method, "params": params}))
+
+                def heard():
+                    return PEER["transport"].receive(client, lambda _payload: None)
+
+                ask(1, "thread/start", cwd=home)
+                while (started := heard()).get("id") != 1:
+                    pass
+                thread = started["result"]["thread"]["id"]
+                ask(2, "thread/resume", threadId=thread)
+                deadline = time.monotonic() + HANG_GUARD
+                while held.read_text() != f"{thread}\n":
+                    self.assertLess(time.monotonic(), deadline, "the peer never reported the resume")
+                    time.sleep(0.01)
+                client.settimeout(0.05)
+                with self.assertRaises(TimeoutError):
+                    client.recv(1)
+                client.settimeout(HANG_GUARD)
+                held.unlink()
+                while (resumed := heard()).get("id") != 2:
+                    pass
+                self.assertEqual(resumed["result"]["thread"]["id"], thread)
 
     def test_never_confirm_close_does_not_hold_a_disconnected_peer(self):
         with self.connected_peer(True) as (client, done):

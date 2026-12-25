@@ -221,7 +221,7 @@ impl Submissions {
             .chain([&self.turn])
             .flat_map(|turn| &turn.taken)
             .chain(self.unanswered.iter().map(|left| &left.submission))
-            .any(Submission::from_courier)
+            .any(Submission::is_courier)
     }
 
     fn recorded(&mut self, client: &str) {
@@ -231,7 +231,7 @@ impl Submissions {
         }
         // One from the queue is the first its turn records, so another
         // recorded in its place shows it left the queue some other way.
-        if self.turn.taken.first().is_some_and(Submission::from_queue) {
+        if self.turn.taken.first().is_some_and(Submission::is_queued) {
             self.turn.taken.remove(0);
         }
         self.departed.retain(|sent| sent.client != client);
@@ -262,6 +262,18 @@ impl Submissions {
             taken.remove(index);
             unnamed.push(id.to_owned());
         }
+    }
+
+    /// The message at the head of Codex's queue, as last listed.
+    pub(super) fn next_queued(&self) -> Option<&str> {
+        self.queued.first().map(|queued| queued.id.as_str())
+    }
+
+    /// Whether the queue, as last listed, holds a message of `clients`.
+    pub(super) fn queued_any(&self, clients: &[String]) -> bool {
+        self.queued
+            .iter()
+            .any(|queued| clients.contains(&queued.submission.client))
     }
 
     /// Codex's whole queue, as it stands now.
@@ -390,12 +402,12 @@ impl Submissions {
 }
 
 impl Submission {
-    fn from_courier(&self) -> bool {
+    fn is_courier(&self) -> bool {
         self.input.is_none()
     }
 
     /// Nothing here sent it for a turn.
-    fn from_queue(&self) -> bool {
+    fn is_queued(&self) -> bool {
         self.request.is_none() && self.turn.is_none()
     }
 }

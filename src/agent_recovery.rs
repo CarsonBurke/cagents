@@ -955,8 +955,14 @@ fn antigravity_presence(root: &Path, cli_home: &Path) -> Result<Option<String>, 
             continue;
         };
         // Only a held lock marks the conversation; the file outlives it.
-        let info = bounded_read(root.join("fdinfo").join(entry.file_name()), 4096)
-            .ok_or(PresenceRefusal::Unreadable)?;
+        let Some(info) = bounded_read(root.join("fdinfo").join(entry.file_name()), 4096) else {
+            // Nor did one closed since its link was read: the CLI has just
+            // left that conversation, which says nothing against its argv.
+            if fs::symlink_metadata(entry.path()).is_err() {
+                continue;
+            }
+            return Err(PresenceRefusal::Unreadable);
+        };
         if !std::str::from_utf8(&info)
             .is_ok_and(|info| info.lines().any(|line| line.starts_with("lock:")))
         {

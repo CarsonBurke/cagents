@@ -1260,7 +1260,8 @@ server's elicitation: the file's `"message"` and `"requestedSchema"`. The turn
 stays working until the form is answered, then says what came back. To ask
 whether an MCP tool may run, as Codex does, give an empty object schema, a
 `"serverName"`, and `"_meta"` such as
-`{"codex_approval_kind": "mcp_tool_call", "persist": ["session", "always"]}`.
+`{"codex_approval_kind": "mcp_tool_call", "persist": ["session", "always"],
+"tool_name": "deploy", "tool_params": {"berth": "north quay"}}`.
 
 The `tool-rows` peer also reads an optional `model/list` result from
 `home/.codex/fixture-models.json`. Its nonempty `data` array needs a `model`
@@ -1291,6 +1292,10 @@ capturing anything sent from the composer. With `home/.codex/fixture-unread-stee
 also present, a steer is accepted but not reported, as Codex takes one in only
 after the step under way, so pressing Stop shows what becomes of a message Codex
 never read.
+While `home/.codex/fixture-hold-thread-resume` is present, and for at most 30
+seconds, the peer leaves each `thread/resume` unanswered and appends its thread
+to that file, as when Codex reads a long conversation it reopens. Remove the
+file to let it answer.
 `home/.codex/fixture-turn.json` replaces the peer's tool and subagent rows with
 one ordinary turn: `{"name", "items", "answer"}` name the thread, list completed
 app-server items such as `commandExecution` and `fileChange`, and give the
