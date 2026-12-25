@@ -2663,7 +2663,11 @@ impl Client {
             && let Err(error) = host.flush()
         {
             tracing::warn!(%error, "could not send to the browser host");
-            self.host_gone(HOST_GONE.to_owned());
+            // One that couldn't start says why before it exits.
+            self.read_host();
+            if self.host.is_some() {
+                self.host_gone(HOST_GONE.to_owned());
+            }
         }
     }
 
@@ -3553,6 +3557,44 @@ mod tests {
         assert_eq!(lost.id, fourth);
         assert_eq!(lost.update, DownloadUpdate::RetryUnavailable);
         assert!(client.pending_retries.is_empty());
+    }
+
+    #[test]
+    fn a_host_that_closed_before_a_request_still_says_why_it_did_not_start() {
+        let (mut client, _teardown) = test_client_with_card(PaneId(1), true);
+        let (mut host, peer) = host::Host::fixture();
+        host.ready = false;
+        host.send(Request::Ping { serial: 1 });
+        client.host = Some(host);
+        client.flush();
+        peer.send(
+            &Event::Failed {
+                pane: None,
+                message: "the profile is in use".into(),
+            },
+            &[],
+        )
+        .unwrap();
+        drop(peer);
+
+        client
+            .host
+            .as_mut()
+            .unwrap()
+            .send(Request::Ping { serial: 2 });
+        client.flush();
+        assert!(client.host.is_none());
+        let reason =
+            std::iter::from_fn(|| client.cards[0].events.try_recv().ok()).find_map(|event| {
+                match event {
+                    BrowserEvent::Crashed { reason, .. } => Some(reason),
+                    _ => None,
+                }
+            });
+        assert_eq!(
+            reason.as_deref(),
+            Some("The browser couldn't start: the profile is in use")
+        );
     }
 
     /// A page and the window it opened, both off screen, and what the host is
