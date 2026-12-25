@@ -73,9 +73,9 @@ pub use daemon_admission::inherit_daemon_fence;
 pub(crate) use daemon_admission::{LaunchFence, daemon_launch_is_updating};
 
 pub use crate::instance_identity::{
-    APPLICATION_NAME, DEVELOPMENT_INSTANCE_ENV, IS_DEVELOPMENT, NAME, RUNTIME_SUBDIRECTORY,
-    STORAGE_NAME, daemon_lock_in, development_instance, project_dirs, runtime_subdirectory,
-    settings_path, storage_name,
+    APPLICATION_NAME, COPIED_DATA, DEVELOPMENT_INSTANCE_ENV, IS_DEVELOPMENT, NAME,
+    RUNTIME_SUBDIRECTORY, STORAGE_NAME, daemon_lock_in, development_instance, keep_to,
+    project_dirs, runtime_subdirectory, settings_path, storage_name,
 };
 #[cfg(target_os = "macos")]
 pub(crate) use crate::user_runtime::darwin_runtime_base;
@@ -146,6 +146,14 @@ pub(crate) const UI_LAUNCH_PANE_NOTES_ENV: &str = "CAGENTS_UI_LAUNCH_PANE_NOTES"
 /// Set for the `cagents ui` that the startup error dialog or the tray runs,
 /// which nobody typed in a terminal.
 pub const UI_LAUNCH_FROM_APP_ENV: &str = "CAGENTS_UI_LAUNCH_FROM_APP";
+/// What a launcher tells the window it starts, and no other program behind that window.
+pub const UI_LAUNCH_ENVIRONMENT: [&str; 5] = [
+    UI_LAUNCH_HANDSHAKE_ENV,
+    UI_LAUNCH_RECOVERY_PROGRESS_ENV,
+    UI_LAUNCH_PANE_NOTES_ENV,
+    UI_LAUNCH_FROM_APP_ENV,
+    UI_LAUNCH_DEVICE_FAILURE_ENV,
+];
 pub const UI_LAUNCH_READY: &str = "ready";
 pub(crate) const UI_LAUNCH_PANE_NOTES_PREFIX: &str = "ready-with-pane-notes: ";
 pub const UI_LAUNCH_ERROR_PREFIX: &str = "error: ";

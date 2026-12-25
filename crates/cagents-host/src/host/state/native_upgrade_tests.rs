@@ -563,7 +563,7 @@ fn lost_codex_holder_fixture(provider_alive: bool, durable: bool, observer: Lost
             .launch
             .recipe
             .environment
-            .insert("CAGENTS_UPGRADE_CODEX_VERSION".into(), "0.169.0".into());
+            .insert("CAGENTS_UPGRADE_CODEX_VERSION".into(), "unnamed".into());
     }
     if provider_alive {
         source
@@ -1035,7 +1035,7 @@ fi";
         .launch
         .recipe
         .environment
-        .insert("CAGENTS_UPGRADE_CODEX_VERSION".into(), "0.169.0".into());
+        .insert("CAGENTS_UPGRADE_CODEX_VERSION".into(), "unnamed".into());
     source
         .launch
         .recipe
@@ -2600,7 +2600,7 @@ fn upgrade_restore_stops_only_the_conversations_whose_restart_fails() {
         let environment = &mut source.launch.recipe.environment;
         environment.insert("CAGENTS_UPGRADE_THREAD".into(), thread.into());
         if thread != retained {
-            environment.insert("CAGENTS_UPGRADE_CODEX_VERSION".into(), "0.169.0".into());
+            environment.insert("CAGENTS_UPGRADE_CODEX_VERSION".into(), "unnamed".into());
         }
         let id = source.id;
         super::super::chat::start_execution(
@@ -3647,8 +3647,8 @@ fn provider() {
         eprintln!("app-server control socket is already in use");
         std::process::exit(1);
     }
-    // A newer Codex than cagents has verified keeps its conversation only
-    // while the daemon stays connected.
+    // A Codex that doesn't name its version keeps its conversation only while
+    // the daemon stays connected.
     let version =
         std::env::var("CAGENTS_UPGRADE_CODEX_VERSION").unwrap_or_else(|_| "0.157.1".into());
     let socket = std::env::var_os("CAGENTS_UPGRADE_SOCKET").unwrap();

@@ -75,6 +75,9 @@ pub struct LoadedRepository {
     pub(super) github: GitHubAvailability,
     pub(super) review_binding: Option<review_request_ui::RepositoryBinding>,
     pub(super) head_repositories: HashMap<crate::model::WorktreeId, GitHubRepoKey>,
+    /// The repository's preferred configured remote (`origin` if configured,
+    /// otherwise the first remote), if any.
+    pub(super) default_remote: Option<String>,
 }
 
 impl LoadedRepository {

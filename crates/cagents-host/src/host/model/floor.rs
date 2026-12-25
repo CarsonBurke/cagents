@@ -178,6 +178,7 @@ fn capture_presentations_at(path: &Path, record: &mut Record) -> Result<(), Stri
     let registry = Registry {
         db: super::schema::open_readonly(path)?,
         path: path.to_owned(),
+        validated_schema_cookie: Default::default(),
         reserved_terminal_ids: Default::default(),
         stopping: false,
         provisional_channels: Default::default(),
@@ -247,6 +248,72 @@ fn prune_history(recovering: Option<&HostSessionProof>) {
     }
 }
 
+fn remember_card_sessions(referenced: &mut BTreeSet<TerminalId>, kind: &crate::model::CardKind) {
+    match kind {
+        crate::model::CardKind::Chat(session) => {
+            referenced.insert(session.id);
+            if let Some(terminal) = &session.terminal {
+                referenced.insert(terminal.id);
+            }
+        }
+        crate::model::CardKind::Terminal(session) => {
+            referenced.insert(session.id);
+        }
+        _ => (),
+    }
+}
+
+pub(super) fn session_inventory_from_db(
+    db: &Connection,
+    include_saved_conversations: bool,
+) -> Result<BTreeSet<TerminalId>, String> {
+    let mut referenced = agent_sessions(db, include_saved_conversations)?;
+    for view in super::views::occupied(db)? {
+        for pane in &view.panes {
+            remember_card_sessions(&mut referenced, &pane.kind);
+        }
+    }
+    Ok(referenced)
+}
+
+pub(super) fn append_window_database_sessions(
+    referenced: &mut BTreeSet<TerminalId>,
+    include_saved_conversations: bool,
+) -> Result<(), String> {
+    let mut budget = crate::persistence::MigrationInspectionBudget::new(
+        std::time::Instant::now() + std::time::Duration::from_secs(30),
+    );
+    for path in crate::instance::window_database_paths().map_err(|error| error.to_string())? {
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.to_string()),
+        }
+        for pane in
+            crate::persistence::read_labeled_migration_sessions_with_budget(&path, &mut budget)
+                .map_err(|error| error.to_string())?
+        {
+            remember_card_sessions(referenced, &pane.kind);
+        }
+        if include_saved_conversations {
+            // Closed conversations still claim durable history. The
+            // resident reader and attention collectors use open claims.
+            referenced.extend(
+                crate::persistence::read_saved_chat_ids_with_budget(&path, &mut budget)
+                    .map_err(|error| error.to_string())?,
+            );
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn saved_session_inventory_sequence(db: &Connection) -> Result<u64, String> {
+    db.query_row("SELECT sequence FROM metadata WHERE key=0", [], |row| {
+        row.get(0)
+    })
+    .map_err(|error| error.to_string())
+}
+
 impl Registry {
     pub(in crate::host) fn saved_session_inventory(&self) -> Result<BTreeSet<TerminalId>, String> {
         self.session_inventory(false)
@@ -264,58 +331,13 @@ impl Registry {
         &self,
         include_saved_conversations: bool,
     ) -> Result<BTreeSet<TerminalId>, String> {
-        let mut referenced = agent_sessions(&self.db, include_saved_conversations)?;
-        let remember =
-            |referenced: &mut BTreeSet<TerminalId>, kind: &crate::model::CardKind| match kind {
-                crate::model::CardKind::Chat(session) => {
-                    referenced.insert(session.id);
-                    if let Some(terminal) = &session.terminal {
-                        referenced.insert(terminal.id);
-                    }
-                }
-                crate::model::CardKind::Terminal(session) => {
-                    referenced.insert(session.id);
-                }
-                _ => (),
-            };
-        for view in super::views::occupied(&self.db)? {
-            for pane in &view.panes {
-                remember(&mut referenced, &pane.kind);
-            }
-        }
-        let mut budget = crate::persistence::MigrationInspectionBudget::new(
-            std::time::Instant::now() + std::time::Duration::from_secs(30),
-        );
-        for path in crate::instance::window_database_paths().map_err(|error| error.to_string())? {
-            match std::fs::symlink_metadata(&path) {
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.to_string()),
-            }
-            for pane in
-                crate::persistence::read_labeled_migration_sessions_with_budget(&path, &mut budget)
-                    .map_err(|error| error.to_string())?
-            {
-                remember(&mut referenced, &pane.kind);
-            }
-            if include_saved_conversations {
-                // Closed conversations still claim durable history. The
-                // resident reader and attention collectors use open claims.
-                referenced.extend(
-                    crate::persistence::read_saved_chat_ids_with_budget(&path, &mut budget)
-                        .map_err(|error| error.to_string())?,
-                );
-            }
-        }
+        let mut referenced = session_inventory_from_db(&self.db, include_saved_conversations)?;
+        append_window_database_sessions(&mut referenced, include_saved_conversations)?;
         Ok(referenced)
     }
 
     pub(in crate::host) fn saved_session_inventory_sequence(&self) -> Result<u64, String> {
-        self.db
-            .query_row("SELECT sequence FROM metadata WHERE key=0", [], |row| {
-                row.get(0)
-            })
-            .map_err(|error| error.to_string())
+        saved_session_inventory_sequence(&self.db)
     }
 
     pub(in crate::host) fn has_closed_session_for_attention(
@@ -497,6 +519,7 @@ mod tests {
             Registry {
                 db,
                 path: PathBuf::new(),
+                validated_schema_cookie: Default::default(),
                 reserved_terminal_ids: Default::default(),
                 stopping: false,
                 provisional_channels: Default::default(),

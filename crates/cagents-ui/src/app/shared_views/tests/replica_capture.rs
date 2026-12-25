@@ -760,6 +760,7 @@ fn presentation_replica_capture_repository_reconciliation_is_a_structural_barrie
         github: GitHubAvailability::NotAssociated,
         review_binding: None,
         head_repositories: HashMap::new(),
+        default_remote: None,
     };
     drop(app.update(Message::RepositoryLoaded {
         open_cards: false,
