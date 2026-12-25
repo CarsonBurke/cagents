@@ -1511,14 +1511,18 @@ fn accepts_prompt(state: &Snapshot) -> bool {
 /// The person's `command` as it goes now. A message written for an idle
 /// conversation asks for a turn of its own. When another turn began before it
 /// arrived, by itself or for another window, it waits for the next one. A
-/// slash command may only mean something between turns, so it is refused.
+/// command the conversation has may only mean something between turns, so it
+/// is refused. Other words that begin with `/`, such as a path, are a message.
 fn meets_turn(state: &Snapshot, command: Command) -> Command {
     match command {
         Command::Prompt {
             text,
             attachments,
             mode: super::PromptMode::Send,
-        } if state.busy && state.capabilities.queue && !text.trim_start().starts_with('/') => {
+        } if state.busy
+            && state.capabilities.queue
+            && crate::chat::compose::slash_invocation(&text, state).is_none() =>
+        {
             Command::Prompt {
                 text,
                 attachments,

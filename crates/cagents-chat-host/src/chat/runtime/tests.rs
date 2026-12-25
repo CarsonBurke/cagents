@@ -11900,7 +11900,15 @@ fn a_message_that_meets_a_turn_just_begun_waits_for_the_next_one() {
     assert_eq!(goes(&state, "next", PromptMode::Send), PromptMode::Queue);
     assert_eq!(goes(&state, "next", PromptMode::Steer), PromptMode::Steer);
     // Only between turns does a command mean what it was sent for.
+    state.commands = vec![crate::chat::SlashCommand {
+        name: "clear".into(),
+        description: String::new(),
+    }];
     assert_eq!(goes(&state, " /clear", PromptMode::Send), PromptMode::Send);
+    // A path only looks like one.
+    for path in ["/srv/logs is full", "/clearance is missing", "// a comment"] {
+        assert_eq!(goes(&state, path, PromptMode::Send), PromptMode::Queue);
+    }
     // Nothing would hold it, so the provider says why it can't go.
     state.capabilities.queue = false;
     assert_eq!(goes(&state, "next", PromptMode::Send), PromptMode::Send);
