@@ -41,6 +41,7 @@ mod start_in_contract;
 mod startup_environment_contract;
 mod state_exclusion_contract;
 mod store_maintenance_contract;
+mod switch_contract;
 mod terminal_load_contract;
 mod terminal_metadata_contract;
 mod upgrade_inspection_contract;

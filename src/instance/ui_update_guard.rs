@@ -74,8 +74,13 @@ impl UpdateFenceRelease {
     pub fn observe(runtime: &Path) -> io::Result<Option<Self>> {
         match Self::observe_at(&daemon_admission::fence_path_in(runtime))? {
             Some(fence) => Ok(Some(fence)),
-            None => Self::observe_at(&drain_path_in(runtime)),
+            None => Self::observe_drain(runtime),
         }
+    }
+
+    /// The drain lock alone, if held, for whoever holds the fence itself.
+    pub fn observe_drain(runtime: &Path) -> io::Result<Option<Self>> {
+        Self::observe_at(&drain_path_in(runtime))
     }
 
     fn observe_at(path: &Path) -> io::Result<Option<Self>> {

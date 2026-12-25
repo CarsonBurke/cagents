@@ -58,6 +58,7 @@ pub(super) fn status(
     ensure_open(host, None)?;
     let UpdateStatus(question) = payload::<UpdateStatus>(frame)?;
     admit_person_or_full(host, client_id)?;
+    crate::host::parting::owes_nothing();
     let board = host.services().update_board();
     let status = abandonment::while_connected(stream, |cancel| board.answer(&question, cancel));
     reply::<UpdateStatus>(frame, proof, UpdateStatusReply(status), Vec::new())

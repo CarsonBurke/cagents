@@ -1784,6 +1784,8 @@ pub(in crate::host) struct ClientPeer {
     unconfined: bool,
     /// What the daemon saw of the peer's process inside a terminal.
     presenter: Option<std::sync::Arc<crate::agent_execution::Presenter>>,
+    /// Its greeting was answered with a connection, not refused.
+    admitted: bool,
 }
 
 #[derive(Default)]
@@ -1845,8 +1847,16 @@ impl SharedClientStanding {
                 requires_session_authority,
                 unconfined,
                 presenter,
+                admitted: false,
             },
         );
+    }
+
+    /// The client's greeting is answered with a connection.
+    pub(in crate::host) fn admit(&self, client: ClientId) {
+        if let Some(peer) = self.lock().peers.get_mut(&client) {
+            peer.admitted = true;
+        }
     }
 
     pub(in crate::host) fn disconnect(&self, client: ClientId) {
@@ -1888,6 +1898,16 @@ impl SharedClientStanding {
         self.lock().peers.get(&client).and_then(|peer| peer.pid)
     }
 
+    /// The processes that are connected. One that is refused at each try isn't.
+    pub(in crate::host) fn connected_pids(&self) -> BTreeSet<u32> {
+        self.lock()
+            .peers
+            .values()
+            .filter(|peer| peer.admitted)
+            .filter_map(|peer| peer.pid)
+            .collect()
+    }
+
     pub(in crate::host) fn peer_process(
         &self,
         client: ClientId,
@@ -1926,6 +1946,7 @@ impl SharedClientStanding {
                     requires_session_authority: false,
                     unconfined,
                     presenter: None,
+                    admitted: false,
                 },
             );
         }
@@ -2580,6 +2601,11 @@ impl HostState {
             // The existing writer closes both stream directions when this
             // already-closed queue drains; its reader cannot hang final join.
             delivery.close_after_drain();
+            return delivery;
+        }
+        // Whoever comes too late for this daemon asks the next one.
+        if self.control_gate.is_closed() {
+            delivery.part(self.proof());
             return delivery;
         }
         self.clients.insert(client_id, Arc::clone(&delivery));
