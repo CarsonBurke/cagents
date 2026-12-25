@@ -976,6 +976,40 @@ fn worktree_creation_uses_the_exact_device_branch_tip() {
     assert_eq!(git(&["branch", "--show-current"]), "main\n");
 }
 
+/// A hook can start a watcher or a server that holds Git's output open.
+#[cfg(feature = "host")]
+#[test]
+fn a_worktree_is_made_when_git_is_done_not_what_its_hook_left_running() {
+    let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+        module_path!(),
+        "::a_worktree_is_made_when_git_is_done_not_what_its_hook_left_running"
+    )) else {
+        return;
+    };
+    let directory = crate::repository::retained_managed_fixture_directory();
+    let root = directory.path().canonicalize().unwrap();
+    git_output(&root, &["init", "-q", "-b", "main"]);
+    git_output(&root, &["config", "user.name", "Test"]);
+    git_output(&root, &["config", "user.email", "test@example.invalid"]);
+    git_output(&root, &["commit", "--allow-empty", "-m", "initial"]);
+    let hook = root.join(".git/hooks/post-checkout");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\nsleep 60 &\n").unwrap();
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+
+    let started = std::time::Instant::now();
+    execute(Operation::Git {
+        root: root.clone(),
+        operation: GitOperation::CreateWorktree {
+            name: "topic".into(),
+            branch: "topic".into(),
+        },
+    })
+    .unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(30));
+    assert!(root.join(".worktrees/topic/.git").is_file());
+}
+
 /// A checkout writes the repository's files, which can take longer than any
 /// other Git command here, but not longer than whoever asked waits.
 #[cfg(feature = "host")]

@@ -1300,12 +1300,20 @@ fn recreate_worktree_command(
             return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
         }
     }
-    Ok(add.args(["worktree", "add", "--"]).arg(path).arg(branch))
+    // What the record's removal took is no longer there for the checkout.
+    let time_left = deadline.saturating_duration_since(std::time::Instant::now());
+    Ok(add
+        .timeout(time_left)
+        .args(["worktree", "add", "--"])
+        .arg(path)
+        .arg(branch))
 }
 
 /// `command`, a checkout, which takes as long as its files, filters and hooks
 /// do, with what is left until `deadline`. Nobody can cancel it here, and
-/// nobody hears of one that ends after whoever asked has stopped waiting.
+/// nobody hears of one that ends after whoever asked has stopped waiting. It
+/// is over when Git is, not when what a hook left running in the background
+/// is.
 #[cfg(feature = "host")]
 fn checking_out(
     command: crate::process::CommandSpec,
@@ -1321,7 +1329,8 @@ fn checking_out(
     }
     Ok(command
         .timeout(time_left)
-        .termination_grace(CHECKOUT_CLEANUP))
+        .termination_grace(CHECKOUT_CLEANUP)
+        .keep_output_ends())
 }
 
 /// Whether `branch` is a branch name Git accepts and no checkout shorthand
