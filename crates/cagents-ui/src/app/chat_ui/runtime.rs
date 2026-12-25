@@ -2884,6 +2884,12 @@ impl Runtime {
                 ComposerRow::Compact,
                 commands,
             ),
+            // It takes nothing of the chat's but a copy of the words.
+            (
+                self.drafts_instructions(),
+                ComposerRow::SaveCommand,
+                !transitioning,
+            ),
         ]
         .into_iter()
         .filter_map(|(listed, row, enabled)| listed.then_some((row, enabled)))
@@ -2933,7 +2939,24 @@ impl Runtime {
             }
             ComposerRow::Fork => Action::BranchPicker(target, true),
             ComposerRow::Compact => Action::Command(target, Command::Compact),
+            ComposerRow::SaveCommand => Action::SaveCommand(target),
         }
+    }
+
+    /// Whether the draft has words an agent could be given again: some, that
+    /// aren't a command of the provider's or the composer's own. A path has
+    /// another slash in it.
+    pub(in crate::app) fn drafts_instructions(&self) -> bool {
+        self.composer
+            .lines()
+            .find_map(|line| {
+                let first = line.text.split_whitespace().next()?;
+                let command = first
+                    .strip_prefix(completion::COMMAND_SIGIL)
+                    .is_some_and(|name| !name.contains('/'));
+                Some(!command)
+            })
+            .unwrap_or(false)
     }
 
     /// The commands and skills the `+` menu names into the draft: the ones

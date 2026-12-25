@@ -919,6 +919,12 @@ impl Runtime {
                                     "Compact the chat: summarize earlier turns to free context",
                                 ),
                             ),
+                            ComposerRow::SaveCommand => (
+                                Icon::Save,
+                                "Save as command…".into(),
+                                "Run this message again anywhere".into(),
+                                None,
+                            ),
                         };
                     let current = RowCurrent::Menu {
                         enter: chosen == Some(index),

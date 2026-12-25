@@ -2066,6 +2066,9 @@ write a name such as `{{pr.url}}` or `{{input}}`; the editor lists the ones a
 command can use. **Automatic**
 accounts lets the daemon pick the account with the most usage to spare for
 the time left in its window; you can pin it to chosen accounts instead.
+You can also start from a message: write it in a chat, then choose **Save as
+command…** in the composer's **+** menu. The message stays in the chat, and files
+or quotes with it aren't part of the command.
 A command's page lists its recent runs; press one to open its agent. It also
 names the [automations](#scheduled-automations) that run it, as does the
 question before it is removed.

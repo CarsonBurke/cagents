@@ -363,6 +363,14 @@ impl Cagents {
         Task::batch([show, self.command_pane_effect(effect)])
     }
 
+    /// Opens the Commands view on a new command with what was written in a
+    /// chat as its instructions.
+    pub(super) fn save_as_command(&mut self, written: crate::command_ui::Written) -> Task<Message> {
+        let show = self.show_commands();
+        let effect = self.commands.pane.start_from(written);
+        Task::batch([show, self.command_pane_effect(effect)])
+    }
+
     /// Opens the Commands view on one command's editor.
     pub(super) fn edit_command(&mut self, id: uuid::Uuid) -> Task<Message> {
         let show = self.show_commands();

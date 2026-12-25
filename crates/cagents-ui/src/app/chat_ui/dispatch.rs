@@ -2801,6 +2801,22 @@ impl Cagents {
                 ))
                 .map(cosmic::Action::App);
             }
+            Action::SaveCommand(target) => {
+                let Some(runtime) = self.chat_runtime_mut(target) else {
+                    return Task::none();
+                };
+                if !runtime.drafts_instructions() {
+                    return Task::none();
+                }
+                runtime.close_footer_menus();
+                let written = crate::command_ui::Written {
+                    prompt: runtime.composer.words().trim().to_owned(),
+                    provider: runtime.session.launch.provider,
+                    leaves_attachments: !runtime.attachments.is_empty()
+                        || !runtime.composer.quotes().is_empty(),
+                };
+                return self.save_as_command(written);
+            }
             Action::BranchPicker(target, open) => {
                 if open && self.chat_fork_target(target.card) != Some(target) {
                     return Task::none();

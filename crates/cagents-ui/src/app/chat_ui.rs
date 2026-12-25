@@ -3383,6 +3383,7 @@ pub(super) enum ComposerRow {
     Steering,
     Fork,
     Compact,
+    SaveCommand,
 }
 
 impl ComposerRow {
@@ -3394,6 +3395,7 @@ impl ComposerRow {
             Self::Steering => "chat-actions-steering",
             Self::Fork => "chat-actions-fork",
             Self::Compact => "chat-actions-compact",
+            Self::SaveCommand => "chat-actions-save-command",
         }
     }
 
@@ -3406,6 +3408,7 @@ impl ComposerRow {
             Self::Steering => "steering steer after turn tools interrupt",
             Self::Fork => "fork conversation branch",
             Self::Compact => "compact conversation summarize context",
+            Self::SaveCommand => "save as command reuse message instructions",
         }
     }
 }

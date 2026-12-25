@@ -63,6 +63,15 @@ pub enum Field {
     InputLabel,
 }
 
+/// Words written elsewhere that a new command starts from.
+#[derive(Debug, Clone)]
+pub struct Written {
+    pub prompt: String,
+    pub provider: Provider,
+    /// Whether files or quotes stood beside them, which a command can't hold.
+    pub leaves_attachments: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum Action {
     /// Shows another of the pane's views, which the application draws.
@@ -73,6 +82,8 @@ pub enum Action {
     Select(Uuid),
     SelectProposal(Uuid),
     New,
+    /// A new command's editor, on instructions written elsewhere.
+    NewFrom(Written),
     Edit,
     /// Opens a command's editor, reading the command first.
     EditSaved(Uuid),
@@ -237,6 +248,8 @@ pub struct Draft {
     automatic: bool,
     pinned: Vec<AccountId>,
     background: bool,
+    /// See [`Written::leaves_attachments`].
+    leaves_attachments: bool,
     baseline: Values,
 }
 
@@ -260,6 +273,7 @@ impl Draft {
             automatic: true,
             pinned: Vec::new(),
             background: false,
+            leaves_attachments: false,
             baseline: Values {
                 name: String::new(),
                 description: String::new(),
@@ -305,6 +319,23 @@ impl Draft {
                 Accounts::Pinned(accounts) => (false, accounts.clone()),
             };
             draft.background = definition.session == Session::Background;
+        }
+        draft.baseline = draft.values();
+        draft
+    }
+
+    /// A new command on what was `written` elsewhere, for the provider it was
+    /// written to. It is unchanged until something is typed here: the words
+    /// are still where they came from.
+    fn from_written(written: Written, turned_off: &BTreeSet<Provider>) -> Self {
+        let mut draft = Self::new(None, turned_off);
+        draft.prompt = text_editor::Content::with_text(&written.prompt);
+        draft.leaves_attachments = written.leaves_attachments;
+        let provider = PROVIDERS.iter().position(|p| *p == written.provider);
+        if let Some(provider) = provider
+            && !turned_off.contains(&written.provider)
+        {
+            draft.variants = vec![VariantDraft::new(provider)];
         }
         draft.baseline = draft.values();
         draft
@@ -554,6 +585,11 @@ impl State {
         }
     }
 
+    /// Whether a command's editor is open, changed or not.
+    pub fn is_writing(&self) -> bool {
+        self.draft.is_some()
+    }
+
     pub fn has_draft(&self) -> bool {
         self.draft.as_ref().is_some_and(Draft::dirty)
     }
@@ -675,6 +711,11 @@ impl State {
         self.update(Action::New)
     }
 
+    /// Opens a new command's editor on instructions written elsewhere.
+    pub fn start_from(&mut self, written: Written) -> Option<Effect> {
+        self.update(Action::NewFrom(written))
+    }
+
     pub fn update(&mut self, action: Action) -> Option<Effect> {
         if !action.background() {
             self.notice = None;
@@ -726,6 +767,14 @@ impl State {
                     return ask;
                 }
                 self.draft = Some(Draft::new(None, &self.turned_off));
+                self.removing = false;
+                Some(Effect::Focus(name_id()))
+            }
+            Action::NewFrom(ref written) => {
+                if let Some(ask) = self.ask_before_leaving(&action) {
+                    return ask;
+                }
+                self.draft = Some(Draft::from_written(written.clone(), &self.turned_off));
                 self.removing = false;
                 Some(Effect::Focus(name_id()))
             }
@@ -1730,6 +1779,11 @@ impl State {
                     .height(200),
             )
             .push(crate::design::caption(draft.placeholders()))
+            .push_maybe(draft.leaves_attachments.then(|| {
+                crate::design::caption(
+                    "Files and quotes in the message aren't part of the command.",
+                )
+            }))
             .push_maybe(hidden.then(|| {
                 crate::design::caption(
                     "These instructions contain characters that don't show. The command's page writes them out once it is saved.",
