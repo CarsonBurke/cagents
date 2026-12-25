@@ -671,10 +671,14 @@ private fun DecisionPanel(
         Header(decision, position, requests.size, enabled, onClose = onClose, onExpand = onExpand.takeIf { clipped }, onStep = step)
     }
     val noting = state.notingFor(request.id) != null
+    val answersScroll = remember(request) { ScrollState(0) }
     val actions: @Composable (Modifier) -> Unit = { modifier ->
         // Scrolling only in what's left when even the answers don't fit.
-        Column(modifier.verticalScroll(rememberScrollState())) {
-            Actions(decision, answers, features, live, sending, state, request, send, onReply, onStop, read = !decision.readFirst || state.readToEnd(request), compact = fit == Fit.Beside, short = fit != null && fit != Fit.Stacked)
+        Column(modifier) {
+            Column(Modifier.weight(1f, fill = false).verticalScroll(answersScroll)) {
+                Actions(decision, answers, features, live, sending, state, request, send, onReply, onStop, read = !decision.readFirst || state.readToEnd(request), compact = fit == Fit.Beside, short = fit != null && fit != Fit.Stacked)
+            }
+            if (!noting) MoreAnswers(answersScroll)
         }
     }
 
@@ -878,6 +882,17 @@ private fun MoreBelow(scroll: ScrollState, held: Int, files: Int, style: TextSty
         }
     }
     if (overflows || held > 0) BelowLine(says)
+}
+
+/**
+ * The line beneath answers that don't all fit, so that the first of them is
+ * never taken for the only one. It keeps its place, as [MoreBelow] does.
+ */
+@Composable
+private fun MoreAnswers(scroll: ScrollState) {
+    val overflows by remember(scroll) { derivedStateOf { scroll.maxValue in 1 until Int.MAX_VALUE } }
+    val more by remember(scroll) { derivedStateOf { !atEnd(scroll.value, scroll.maxValue) } }
+    if (overflows) Box(Modifier.padding(bottom = 8.dp)) { BelowLine(if (more) "More answers below." else "") }
 }
 
 @Composable
