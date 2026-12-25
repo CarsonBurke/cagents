@@ -1067,13 +1067,19 @@ impl Cagents {
         } else {
             format!("{head} → {base}{draft}")
         };
-        let context = match dialog.worktree.as_deref() {
-            Some(path) => format!("{} · {route}", checkout_name(path)),
-            None => route,
+        let repository = dialog.repository.gh_selector();
+        let context: Element<'_, Message> = match dialog.worktree.as_deref() {
+            // Checkouts in different folders can share a name; the whole path
+            // tells them apart.
+            Some(path) => crate::interaction::tooltip(
+                design::caption(format!("{repository} · {} · {route}", checkout_name(path))),
+                crate::ui_controls::display_path(path),
+            ),
+            None => design::caption(format!("{repository} · {route}")).into(),
         };
         let mut rows: Vec<Element<'_, Message>> = vec![
             design::title("Create pull request").into(),
-            design::caption(format!("{} · {context}", dialog.repository.gh_selector())).into(),
+            context,
             widget::column::with_children(vec![
                 design::caption("Title").into(),
                 crate::ui_controls::field::text("Title", &dialog.title)
@@ -1473,6 +1479,40 @@ mod tests {
             candidate: None,
             edited: false,
         }
+    }
+
+    /// Two checkouts can end in the same folder name, which is all the line
+    /// has room for.
+    #[test]
+    fn create_pull_request_tells_which_folder_the_checkout_is_in() {
+        let context = |worktree: Option<&str>| {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            app.dialogs.pull_request = Some(PullRequestDialog {
+                worktree: worktree.map(PathBuf::from),
+                ..pull_request_dialog()
+            });
+            let nodes = crate::app::tests::accessible_nodes(
+                &mut app.pull_request_dialog_view().unwrap(),
+                &crate::app::tests::headless_renderer(),
+                iced::Size::new(1280.0, 900.0),
+            );
+            nodes
+                .iter()
+                .map(|node| node.node())
+                .find_map(|node| {
+                    let line = node
+                        .label()
+                        .filter(|label| label.contains("topic → main"))?;
+                    Some((line.to_owned(), node.description().map(str::to_owned)))
+                })
+                .expect("the dialog says where the pull request goes")
+        };
+        for path in ["/first/checkout", "/second/checkout"] {
+            let (line, described) = context(Some(path));
+            assert!(line.contains(" · checkout · "), "{line}");
+            assert_eq!(described.as_deref(), Some(path));
+        }
+        assert_eq!(context(None).1, None);
     }
 
     #[test]

@@ -424,7 +424,7 @@ impl Cagents {
             neighbours: found.neighbours,
         });
         let mut path = found.path;
-        let editing = self.repository_editing(&key.canonical_path, &path);
+        let editing = self.repository_editing(&key.canonical_path, &path, Some(from));
         let editing_path = editing.and_then(|card| match self.cards.get(&card) {
             // Its own name for the file, which may be through a link.
             Some(CardRuntime::Repository(runtime)) => runtime.selected_path().map(Path::to_owned),
@@ -433,9 +433,28 @@ impl Cagents {
         if let Some(open) = editing_path {
             path = open;
         }
-        let destination = editing
-            .or_else(|| self.repository_panel_destination(&key.canonical_path, &path, Some(from)));
+        // In Workspace/Slots mode, a non-focusing preview (`!focus`) keeps
+        // `from` and its search field in place: never replace `from`'s slot,
+        // never send `OpenMatch` to an offscreen/released pane, and never
+        // spawn a card that `reconcile_slots` would immediately evict.
+        if self.slots_shown()
+            && !focus
+            && let Some(card) = editing
+            && self.workspace.card(card).is_none()
+        {
+            return Task::none();
+        }
+        let destination = editing.or_else(|| {
+            if self.slots_shown() && !focus {
+                self.repository_strip_destination(&key.canonical_path, &path, Some(from))
+            } else {
+                self.repository_panel_destination(&key.canonical_path, &path, Some(from))
+            }
+        });
         let Some(card) = destination else {
+            if self.slots_shown() && !focus {
+                return Task::none();
+            }
             // A new chat nothing was written in would give way to the editor,
             // and take the search with it.
             self.keep_default_chat(from);
@@ -467,10 +486,24 @@ impl Cagents {
                 cosmic::task::message(Message::FileSearch(from, Action::Field { select: false })),
             ]);
         };
-        let waiting = self
-            .pending_panel_open
-            .as_ref()
-            .is_some_and(|open| open.card == card);
+        let was_attached = matches!(self.cards.get(&card), Some(CardRuntime::Repository(_)));
+        let reveal = if focus {
+            self.reveal_repository_pane(card, Some(from))
+        } else if !was_attached
+            && let Some(CardKind::Repository(view)) =
+                self.card_state(card).map(|state| state.kind.clone())
+        {
+            self.attach_repository_pane(card, view)
+        } else {
+            Task::none()
+        };
+        let attached_now =
+            !was_attached && matches!(self.cards.get(&card), Some(CardRuntime::Repository(_)));
+        let waiting = attached_now
+            || self
+                .pending_panel_open
+                .as_ref()
+                .is_some_and(|open| open.card == card);
         let open = if waiting {
             self.pending_panel_open = Some(PendingPanelOpen {
                 card,
@@ -488,10 +521,9 @@ impl Cagents {
             }))
         };
         if !focus {
-            return open;
+            return Task::batch([reveal, open]);
         }
         self.file_searches.went.insert(card, from);
-        let reveal = self.reveal_repository_pane(card);
         Task::batch([reveal, open])
     }
 
@@ -771,5 +803,238 @@ mod tests {
         app.teardown_removed_card(card);
         assert!(running.is_cancelled());
         assert!(app.file_searches.panes.is_empty() && app.file_searches.went.is_empty());
+    }
+
+    /// In Workspace/Slots mode, a non-focusing preview (`focus == false`) never
+    /// dismisses the search slot, never drops `OpenMatch` onto an offscreen
+    /// released editor, and never leaks an unslotted duplicate card; jumping
+    /// (`focus == true`) reuses and attaches the channel's offscreen editor in
+    /// the search pane's slot, while a visible slotted browser in the same
+    /// channel still previews matches live.
+    #[test]
+    fn slots_preview_keeps_search_and_reuses_channel_editors() {
+        use crate::model::{ChannelId, ProjectChannel, RepositoryNavigation, WorktreeId};
+        use crate::settings::Experiment;
+        use crate::sidebar::SelectionRow;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        std::fs::write(root.join("one.txt"), "tide one\n").unwrap();
+        std::fs::write(root.join("two.txt"), "first\ntide two\n").unwrap();
+
+        let mut app = context_inspector_test_app(false);
+        let project = ProjectId::new();
+        let worktree_id = WorktreeId::new();
+        *app.sidebar_model.projects = vec![SidebarProject::new(
+            project,
+            RepositoryId::new(),
+            "alpha".into(),
+            root.join(".git"),
+            vec![SidebarWorktree::new(
+                worktree_id,
+                root.clone(),
+                Some("main".into()),
+                false,
+                false,
+                None,
+                None,
+                None,
+            )],
+            Vec::new(),
+        )];
+        app.settings.set_experiment(Experiment::WorkspaceView, true);
+        app.settings.panes_side_by_side = 3;
+
+        let make_terminal = |dir: &Path| {
+            let launch = LaunchRecipe {
+                program: "/fixture-terminal-never-executed".into(),
+                arguments: Vec::new(),
+                working_directory: dir.into(),
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            };
+            CardState {
+                id: CardId::new(),
+                generation: 0,
+                title: "Fixture terminal".into(),
+                width_fraction: 0.5,
+                existence: Existence::Open,
+                kind: CardKind::Terminal(TerminalSession {
+                    id: TerminalId::new(),
+                    launch: launch.clone(),
+                    transcript_path: None,
+                    resume_hint: None,
+                    continuity: TerminalContinuity::RelaunchAvailable {
+                        recipe: launch,
+                        last_exit: None,
+                    },
+                    owned_codex_listener: None,
+                    recovery_origin: None,
+                    predecessor: None,
+                }),
+            }
+        };
+        let a_card = make_terminal(&root);
+        let b_card = make_terminal(&root);
+        let b_off_view = RepositoryView {
+            selected_file: None,
+            project,
+            repository: root.clone(),
+            worktree: root.clone(),
+            reveal: None,
+        };
+        let b_off_card = CardState {
+            id: CardId::new(),
+            generation: 0,
+            title: "Repository".into(),
+            width_fraction: 0.5,
+            existence: Existence::Open,
+            kind: CardKind::Repository(b_off_view.clone()),
+        };
+        let [a1, b1, b_off] = [a_card.id, b_card.id, b_off_card.id];
+        let [ch_a, ch_b] = [ChannelId::new(), ChannelId::new()];
+        {
+            let durable = Arc::make_mut(&mut app.durable);
+            durable.channels = vec![
+                ProjectChannel {
+                    id: ch_a,
+                    project_id: project,
+                    title: "A".into(),
+                    title_source: Default::default(),
+                    ordinal: 0,
+                    shared: false,
+                    focused: Some(a1),
+                    cards: vec![a1],
+                    checkout: None,
+                },
+                ProjectChannel {
+                    id: ch_b,
+                    project_id: project,
+                    title: "B".into(),
+                    title_source: Default::default(),
+                    ordinal: 1,
+                    shared: false,
+                    focused: Some(b1),
+                    cards: vec![b1, b_off],
+                    checkout: None,
+                },
+            ];
+            durable.active_channel = Some(ch_a);
+            durable.active_worktree = Some(root.clone());
+            durable.focused = Some(a1);
+            durable.cards = vec![a_card, b_card, b_off_card].into();
+            durable.repository_navigation.insert(
+                b_off,
+                RepositoryNavigation {
+                    project,
+                    worktree: root.clone(),
+                    selected_file: Some(PathBuf::from("one.txt")),
+                    editor: None,
+                },
+            );
+        }
+        app.workspace = Cagents::rebuild_workspace(&app.durable);
+        app.workspace.resize_viewport(1400.0);
+        app.index_cards();
+        drop(app.restore_window_view(None, None));
+        drop(app.update(Message::Slots(slots::Action::Toggle)));
+        drop(app.update(Message::Sidebar(SidebarAction::OpenInNewSlot(
+            SelectionRow::Channel(ch_b),
+        ))));
+        drop(app.update(Message::Sidebar(SidebarAction::OpenChannel {
+            channel_id: ch_a,
+        })));
+        assert_eq!(app.slots_ui.slots.cards(), [a1, b1]);
+        assert!(!app.cards.contains_key(&b_off));
+
+        let mut state = State::default();
+        let [Effect::Search(ticket)] = state.search_for("tide".into())[..] else {
+            panic!("new words are searched for");
+        };
+        state.update(Action::Found(
+            ticket,
+            vec![
+                found("one.txt", 0, "", "tide one"),
+                found("two.txt", 1, "first", "tide two"),
+            ],
+        ));
+        app.file_searches.panes.insert(
+            b1,
+            Search {
+                key: ActiveWorktreeKey {
+                    project_id: project,
+                    worktree_id,
+                    canonical_path: root,
+                },
+                state,
+                running: None,
+            },
+        );
+
+        let cards_in = |app: &Cagents, id: ChannelId| {
+            app.durable
+                .channels
+                .iter()
+                .find(|channel| channel.id == id)
+                .unwrap()
+                .cards
+                .clone()
+        };
+
+        // Preview (`focus == false`) when only an offscreen released browser
+        // exists keeps `b1`'s search slot, leaves `b_off` unattached, and
+        // spawns no leaked card.
+        drop(app.show_file_match(b1, 0, false));
+        assert_eq!(app.slots_ui.slots.cards(), [a1, b1]);
+        assert!(!app.cards.contains_key(&b_off));
+        assert!(app.pending_panel_open.is_none());
+        assert_eq!(cards_in(&app, ch_a), [a1]);
+        assert_eq!(cards_in(&app, ch_b), [b1, b_off]);
+
+        // Jumping (`focus == true`) reuses `b_off` in `b1`'s slot, attaches it
+        // immediately, and parks `OpenMatch` for its initial load.
+        drop(app.show_file_match(b1, 0, true));
+        assert_eq!(app.slots_ui.slots.cards(), [a1, b_off]);
+        assert_eq!(app.workspace.focused(), Some(b_off));
+        assert!(matches!(
+            app.cards.get(&b_off),
+            Some(CardRuntime::Repository(_))
+        ));
+        assert_eq!(
+            app.pending_panel_open.as_ref().map(|open| open.card),
+            Some(b_off)
+        );
+        assert!(
+            app.pending_panel_open
+                .as_ref()
+                .is_some_and(|open| open.found.is_some())
+        );
+        assert_eq!(cards_in(&app, ch_a), [a1]);
+        assert_eq!(cards_in(&app, ch_b), [b1, b_off]);
+
+        // When `b_off` is visible beside `b1` in another slot and attached,
+        // preview (`focus == false`) dispatches directly to `b_off` without
+        // dismissing `b1` or duplicating panes.
+        app.pending_panel_open = None;
+        app.cards.insert(
+            b_off,
+            CardRuntime::Repository(Box::new(RepositoryRuntime::file_list_fixture(
+                b_off_view,
+                &["one.txt", "two.txt"],
+            ))),
+        );
+        drop(app.update(Message::Sidebar(SidebarAction::OpenCard { card: b1 })));
+        drop(app.update(Message::Sidebar(SidebarAction::OpenInNewSlot(
+            SelectionRow::Card(b_off),
+        ))));
+        drop(app.update(Message::FocusCard(b1)));
+        assert_eq!(app.slots_ui.slots.cards(), [a1, b1, b_off]);
+
+        drop(app.show_file_match(b1, 1, false));
+        assert_eq!(app.slots_ui.slots.cards(), [a1, b1, b_off]);
+        assert_eq!(app.workspace.focused(), Some(b1));
+        assert!(app.pending_panel_open.is_none());
+        assert_eq!(cards_in(&app, ch_a), [a1]);
+        assert_eq!(cards_in(&app, ch_b), [b1, b_off]);
     }
 }

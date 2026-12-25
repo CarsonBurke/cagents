@@ -469,6 +469,17 @@ pub enum TopCommand {
         #[command(subcommand)]
         command: ChatCommand,
     },
+    /// Update cagents to its newest release.
+    #[command(
+        after_help = "Your chats, agents and terminals carry on. Windows close and open again. If the new version doesn't start, the one you have comes back."
+    )]
+    Update {
+        /// Update to this release instead of the newest.
+        version: Option<String>,
+        /// Go back to the version you had before.
+        #[arg(long, conflicts_with = "version")]
+        back: bool,
+    },
     /// Manage the background service, which keeps chats and terminals running.
     Daemon {
         #[command(subcommand)]
@@ -1794,5 +1805,23 @@ mod tests {
                 command: CandidateCommand::Create { description, .. }
             } if description.description.as_deref() == Some("- item")
         ));
+    }
+
+    #[test]
+    fn agent_spawn_help_describes_directory_and_channel_defaults() {
+        let error = Cli::parse_arguments(["cagents", "agent", "spawn", "--help"]).unwrap_err();
+        assert_eq!(error.kind(), ClapErrorKind::DisplayHelp);
+        let help = error
+            .to_string()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        for expected in [
+            "defaults to the one containing the agent's directory, or --channel's project when --directory is omitted outside any open project",
+            "defaults to --worktree or --channel's bound worktree (unless --project names another project), else the current directory when inside the chosen project, else the --project path or the chosen project's main checkout",
+            "Without --directory, a channel bound to a worktree starts there unless --project names another project; without --project either, an unbound channel starts in its project's main checkout from outside any open project",
+        ] {
+            assert!(help.contains(expected), "missing {expected:?} in: {help}");
+        }
     }
 }

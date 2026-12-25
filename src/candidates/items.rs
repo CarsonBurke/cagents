@@ -152,6 +152,13 @@ pub enum ItemRequest {
     },
 }
 
+impl ItemRequest {
+    /// Whether asking twice does no more than asking once.
+    pub fn only_reads(&self) -> bool {
+        matches!(self, Self::Read { .. } | Self::Waiting { .. })
+    }
+}
+
 /// What the person did with one item.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemRecord {

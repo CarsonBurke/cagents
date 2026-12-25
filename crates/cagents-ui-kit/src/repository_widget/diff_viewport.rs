@@ -114,10 +114,20 @@ impl RepositoryRuntime {
             anchor.change = anchor.change.min(self.change_count().saturating_sub(1));
             self.move_diff_viewport(anchor, rests);
         } else if restores_current && let Some(mut anchor) = self.pending_diff_anchor {
-            anchor.change = anchor.change.min(self.change_count().saturating_sub(1));
             if !anchor.first_change {
                 self.find_left_line(&mut anchor);
             }
+            // A retained anchor whose row no longer exists (for example after a
+            // push shrank the file) cannot name a place in the new diff.
+            if let Some(diff_layout::Anchor::Row { row, .. }) = anchor.row
+                && self
+                    .diff_model()
+                    .is_some_and(|model| row >= model.row_count(self.diff_mode))
+            {
+                self.viewports.clear_diff();
+                anchor = DiffViewportAnchor::FIRST_CHANGE;
+            }
+            anchor.change = anchor.change.min(self.change_count().saturating_sub(1));
             self.apply_diff_viewport(anchor);
             // Leading threads may not be measured yet; retain their logical
             // anchor until the first annotation projection or actual scroll.
@@ -488,7 +498,7 @@ impl RepositoryRuntime {
             .position(|(candidate, _)| *candidate == path)
             .and_then(|index| self.retained_viewports.remove(index))
             .map(|(_, mut anchors)| {
-                anchors.carry_diff_to(&basis);
+                anchors.retain_diff_for_basis(&basis);
                 anchors
             });
         self.retain_viewports();
@@ -1956,21 +1966,6 @@ fn moved_line(from: &str, to: &str, line: u32) -> u32 {
     } else {
         line
     }
-}
-
-/// Whether `next` is the comparison `left` with newer commits, so that a file
-/// left in one is where it was left in the other. Unlike what
-/// [`follows_same_subject`] allows, a pull request's whole diff and its changes
-/// since they were viewed each keep their own place.
-pub(super) fn is_new_version(left: &DiffBasis, next: &DiffBasis) -> bool {
-    follows_same_subject(left, next)
-        && match (left, next) {
-            (
-                DiffBasis::PullRequestSince { viewed: a, .. },
-                DiffBasis::PullRequestSince { viewed: b, .. },
-            ) => a == b,
-            _ => std::mem::discriminant(left) == std::mem::discriminant(next),
-        }
 }
 
 /// Whether `next` is a new version of the same subject currently on screen

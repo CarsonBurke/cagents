@@ -3112,7 +3112,7 @@ impl Cagents {
         // An opening pane may not be in the writable workspace yet.
         if (self.chat_closed_elsewhere(target.card)
             || self.chat_awaiting_admission(target.card)
-            || self.chat_start_pending(target.card))
+            || self.chat_start_refuses_sending(target.card))
             && self.refuse_send(target)
         {
             return true;

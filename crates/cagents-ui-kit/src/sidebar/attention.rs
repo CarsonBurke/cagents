@@ -253,6 +253,8 @@ pub struct Summary {
     pub approval: usize,
     pub plan: usize,
     pub question: usize,
+    /// Those of `question` that a web page asks rather than an agent.
+    pub pages: usize,
     pub limited: usize,
     /// Agents that do nothing themselves while something they left running
     /// goes on; see [`State::Background`].
@@ -280,6 +282,7 @@ impl Summary {
             approval: usize::from(activity == Some(ActivityState::Approval)),
             plan: usize::from(activity == Some(ActivityState::Plan)),
             question: usize::from(activity == Some(ActivityState::Question)),
+            pages: 0,
             limited: 0,
             background: usize::from(activity.is_some_and(ActivityState::runs_in_background)),
             left_running: usize::from(activity == Some(ActivityState::LeftRunning)),
@@ -356,6 +359,16 @@ impl Summary {
         if requesting {
             self.waiting = 1;
             self.approval = 1;
+        }
+        self
+    }
+
+    /// A browser pane whose page waits for the user to answer it.
+    pub fn page_asking(mut self, asking: bool) -> Self {
+        if asking {
+            self.waiting = 1;
+            self.question = 1;
+            self.pages = 1;
         }
         self
     }
@@ -480,6 +493,7 @@ impl Summary {
             .question
             .max(other.question)
             .min(self.waiting - self.approval - self.plan);
+        self.pages = self.pages.max(other.pages).min(self.question);
         self.limited = self.limited.max(other.limited);
         self.background = self.background.max(other.background);
         self.left_running = self
@@ -500,6 +514,7 @@ impl Summary {
         self.approval += other.approval;
         self.plan += other.plan;
         self.question += other.question;
+        self.pages += other.pages;
         self.limited += other.limited;
         self.background += other.background;
         self.left_running += other.left_running;
@@ -514,6 +529,10 @@ impl Summary {
         let waiting = self.waiting.saturating_sub(other.waiting);
         let approval = self.approval.saturating_sub(other.approval).min(waiting);
         let plan = self.plan.saturating_sub(other.plan).min(waiting - approval);
+        let question = self
+            .question
+            .saturating_sub(other.question)
+            .min(waiting - approval - plan);
         let failed = self.failed.saturating_sub(other.failed);
         let crashed = self.crashed.saturating_sub(other.crashed).min(failed);
         let background = self.background.saturating_sub(other.background);
@@ -531,10 +550,8 @@ impl Summary {
             waiting,
             approval,
             plan,
-            question: self
-                .question
-                .saturating_sub(other.question)
-                .min(waiting - approval - plan),
+            question,
+            pages: self.pages.saturating_sub(other.pages).min(question),
             limited: self.limited.saturating_sub(other.limited),
             background,
             left_running: self
@@ -556,6 +573,7 @@ impl Summary {
         self.approval -= other.approval;
         self.plan -= other.plan;
         self.question -= other.question;
+        self.pages -= other.pages;
         self.limited -= other.limited;
         self.background -= other.background;
         self.left_running -= other.left_running;
@@ -593,8 +611,16 @@ impl Summary {
             }
             parts.push(plan);
         }
-        if self.question != 0 {
-            parts.push(agents(self.question, State::Question));
+        let asking = self.question.saturating_sub(self.pages);
+        if asking != 0 {
+            parts.push(agents(asking, State::Question));
+        }
+        if self.pages != 0 {
+            parts.push(counted(
+                self.pages,
+                "web page",
+                &State::Question.in_sentence(),
+            ));
         }
         let unnamed = self
             .waiting
@@ -1088,6 +1114,28 @@ mod tests {
             },
             State::Background,
         );
+    }
+
+    /// A page that waits on its dialog has the mark of a question, and no
+    /// total calls it an agent.
+    #[test]
+    fn a_page_waiting_for_an_answer_is_marked_as_a_question_but_is_no_agent() {
+        let page = Summary::default().page_asking(true);
+        assert_eq!(page.state(), Some(State::Question));
+        assert!(page.waits_on_user() && page.needs_attention());
+        assert_eq!(page.description(), "1 web page waiting for your answer");
+        let agent = Summary::card(Some(ActivityState::Question), false, None);
+        let mut channel = agent;
+        channel.add(page);
+        assert_eq!(
+            channel.description(),
+            "1 agent waiting for your answer, 1 web page waiting for your answer"
+        );
+        assert_eq!(channel.without(agent), page);
+        assert_eq!(channel.without(page), agent);
+        channel.remove(page);
+        assert_eq!(channel, agent);
+        assert_eq!(Summary::default().page_asking(false), Summary::default());
     }
 
     /// An agent that left something running is not one the user has to look
