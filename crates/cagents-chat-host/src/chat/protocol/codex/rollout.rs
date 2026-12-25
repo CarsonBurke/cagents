@@ -2,15 +2,16 @@
 //!
 //! The rollout's `response_item` messages are the conversation as the model
 //! saw it, including history a forked or resumed thread replays before its
-//! first turn. Codex's own harness context travels among the user messages
-//! and is left out. Tool calls come from the richer `item_completed` turn
-//! items, which carry exit codes and each edit's patch; a rollout written
-//! before Codex recorded those items gives an edit's patch in its
-//! `patch_apply_end` event instead. A raw call is kept unless
-//! an item in the same turn records that invocation's work, so calls no item
+//! first turn. Codex's own harness context travels among the user messages and
+//! is left out; a newer Codex also records what was said as turn items, which
+//! hold none of it, and those are read instead. Tool calls come from the
+//! richer `item_completed` turn items, which carry exit codes and each edit's
+//! patch; a rollout written before Codex recorded those items gives an edit's
+//! patch in its `patch_apply_end` event instead. A raw call is kept unless an
+//! item in the same turn records that invocation's work, so calls no item
 //! describes stay visible beside the richer items. Turns written before Codex
-//! recorded turn items keep all their raw calls. One rollout can hold both:
-//! a newer Codex appends to a conversation an older one began, and a forked
+//! recorded turn items keep all their raw calls. One rollout can hold both: a
+//! newer Codex appends to a conversation an older one began, and a forked
 //! thread replays its parent's turns with their raw calls alone.
 //!
 //! A newer Codex copies nothing into a fork, nor into the rollout it begins
@@ -63,7 +64,7 @@ const TOOL_OUTPUT: usize = 64 * 1024;
 /// The patches kept for one edit's files, as much as a live item may hold.
 const EDIT_PATCHES: usize = 512 * 1024;
 /// Openings of the user-role messages Codex itself injects: project
-/// instructions, environment, skill bodies and app-page context.
+/// instructions, environment, skill bodies, goals, hooks and app-page context.
 const HARNESS_CONTEXT: &[&str] = &[
     "# AGENTS.md instructions",
     "<environment_context>",
@@ -72,6 +73,10 @@ const HARNESS_CONTEXT: &[&str] = &[
     "<turn_aborted>",
     "<subagent_notification>",
     "<external_codex_apps_open_page>",
+    "<codex_internal_context",
+    "<goal_context>",
+    "<hook_prompt",
+    "<recommended_plugins>",
 ];
 
 /// Every item in the rollout at `path`, oldest first.
@@ -140,6 +145,8 @@ pub struct Rollout {
     incomplete: bool,
     /// The thread it says it is of.
     thread: Option<String>,
+    /// See [`CodexRolloutHead::paginated`]. What it continues is alike.
+    paginated: bool,
     file: File,
     metadata: Metadata,
     stopped_by_updates: HashSet<String>,
@@ -212,11 +219,13 @@ impl Rollout {
         let (file, metadata) = open(path)?;
         let mut head = CodexRolloutHead::read(&file);
         let thread = head.id.take();
+        let paginated = head.paginated();
         let (earlier, incomplete) = Earlier::all(path, head);
         Ok(Self {
             earlier,
             incomplete,
             thread,
+            paginated,
             file,
             metadata,
             stopped_by_updates: HashSet::new(),
@@ -259,7 +268,7 @@ impl Rollout {
     /// whole span was read, so a partial read cannot seed a reusable snapshot.
     pub fn read(self) -> (Vec<Item>, Option<Metadata>) {
         let mut reader = self.span(0, self.bytes());
-        let mut items = parse_from(&mut reader, 0, &self.stopped_by_updates);
+        let mut items = self.parse(&mut reader, 0);
         items.splice(0..0, self.missing_start());
         let finished = (reader.limit() == 0)
             .then(|| self.file.metadata().ok())
@@ -290,7 +299,7 @@ impl Rollout {
             {
                 let turn = rest_of_turn(&mut reader)?;
                 return Ok(Some(After {
-                    items: parse_from(self.span(end, turn.bytes), line, &self.stopped_by_updates),
+                    items: self.parse(self.span(end, turn.bytes), line),
                     usage: turn.usage,
                     answered: turn.answered,
                 }));
@@ -427,7 +436,7 @@ impl Rollout {
     /// The descriptor and the batch table must have the same revision.
     pub fn replay(&self, batch: &Batch) -> std::io::Result<Vec<Item>> {
         let mut reader = self.span(batch.start.byte, batch.bytes());
-        let mut items = parse_from(&mut reader, batch.start.line, &self.stopped_by_updates);
+        let mut items = self.parse(&mut reader, batch.start.line);
         if reader.limit() != 0 {
             return Err(short_read());
         }
@@ -461,6 +470,15 @@ impl Rollout {
             .read_exact(&mut bytes)
             .is_ok()
             && bytes == ending.bytes
+    }
+
+    fn parse(&self, records: impl Read, first_line: usize) -> Vec<Item> {
+        parse_from(
+            records,
+            first_line,
+            self.paginated,
+            &self.stopped_by_updates,
+        )
     }
 
     fn span(&self, offset: u64, bytes: u64) -> std::io::Take<Positioned<'_>> {
@@ -1105,10 +1123,12 @@ pub(super) fn opening_title_at(path: &Path, id: &str) -> Option<crate::chat::Ope
         };
         let payload = &record["payload"];
         let text = match (record["type"].as_str(), payload["type"].as_str()) {
-            (Some("response_item"), Some("message")) => match message(payload) {
-                Some((Role::User, ItemContent::Text { text, .. })) => text,
-                _ => continue,
-            },
+            (Some("response_item"), Some("message")) if !rollout.paginated => {
+                match message(payload) {
+                    Some((Role::User, ItemContent::Text { text, .. })) => text,
+                    _ => continue,
+                }
+            }
             (Some("event_msg"), Some("user_message")) => {
                 payload["message"].as_str().unwrap_or_default().to_owned()
             }
@@ -1230,15 +1250,17 @@ fn extract_explicit_plan(value: &Value) -> Option<Vec<crate::chat::PlanStep>> {
 
 #[cfg(test)]
 fn parse(reader: impl Read) -> Vec<Item> {
-    parse_from(reader, 0, &HashSet::new())
+    parse_from(reader, 0, false, &HashSet::new())
 }
 
-/// Parses rollout lines in one pass, the first of them line `first_line`. A
-/// line Codex is still writing, or one this version does not understand, is
-/// skipped rather than failing the conversation.
+/// Parses rollout lines in one pass, the first of them line `first_line`. What
+/// was said is read from the items of a `paginated` rollout. A line Codex is
+/// still writing, or one this version does not understand, is skipped rather
+/// than failing the conversation.
 fn parse_from(
     reader: impl Read,
     first_line: usize,
+    paginated: bool,
     stopped_by_updates: &HashSet<String>,
 ) -> Vec<Item> {
     let mut items = Vec::new();
@@ -1290,7 +1312,7 @@ fn parse_from(
         };
         match RecordKind::of(record["type"].as_str(), payload["type"].as_str()) {
             RecordKind::Message => {
-                if let Some(entry) = message(payload) {
+                if !paginated && let Some(entry) = message(payload) {
                     let id = payload["id"]
                         .as_str()
                         .filter(|id| !id.is_empty())
@@ -1362,7 +1384,12 @@ fn parse_from(
                 if payload["item"]["type"] == "FileChange" && !turn.edited(explicit) {
                     continue;
                 }
-                if let Some(entry) = turn_item(&payload["item"]) {
+                let entry = match payload["item"]["type"].as_str() {
+                    Some("UserMessage") if paginated => said(Role::User, &payload["item"]),
+                    Some("AgentMessage") if paginated => said(Role::Assistant, &payload["item"]),
+                    _ => turn_item(&payload["item"]),
+                };
+                if let Some(entry) = entry {
                     let id = explicit.map_or_else(line_id, str::to_owned);
                     let mut entry = item(id, entry);
                     placing.place_item(&mut entry, false);
@@ -1654,6 +1681,12 @@ fn message(payload: &Value) -> Option<(Role, ItemContent)> {
     {
         return None;
     }
+    said(role, payload)
+}
+
+/// The words of a message that a person or the agent is known to have said.
+fn said(role: Role, message: &Value) -> Option<(Role, ItemContent)> {
+    let text = content_text(&message["content"]);
     if text.trim().is_empty() {
         return None;
     }
@@ -1662,7 +1695,7 @@ fn message(payload: &Value) -> Option<(Role, ItemContent)> {
         ItemContent::Text {
             text,
             thinking: false,
-            phase: if payload["phase"] == "commentary" {
+            phase: if message["phase"] == "commentary" {
                 Phase::Commentary
             } else {
                 Phase::Final
@@ -1854,8 +1887,8 @@ fn recorded_changes(changes: &Value) -> Vec<FileChange> {
 fn turn_item(item: &Value) -> Option<(Role, ItemContent)> {
     let status = || item_status(item);
     let content = match item["type"].as_str()? {
-        // Messages are read from the response items, which also hold the
-        // history a forked thread replays.
+        // In a rollout that isn't paginated, messages are read from the
+        // response items, which also hold the history a fork replays.
         "UserMessage" | "AgentMessage" => return None,
         "Reasoning" => return None,
         "CommandExecution" => ItemContent::Command {
@@ -1940,7 +1973,9 @@ fn content_text(content: &Value) -> String {
                 labelled = is_image_label(text);
                 texts.push(text.to_owned());
             }
-            Some("Image" | "image" | "LocalImage" | "localImage" | "input_image") => {
+            Some(
+                "Image" | "image" | "LocalImage" | "localImage" | "local_image" | "input_image",
+            ) => {
                 if !std::mem::take(&mut labelled) {
                     texts.push("[image]".into());
                 }
@@ -2525,6 +2560,71 @@ mod tests {
         }
     }
 
+    /// What Codex tells its model in the person's or the agent's name is not
+    /// part of what they said, whatever it opens with.
+    #[test]
+    fn what_codex_told_its_model_is_nobodys_message() {
+        let turn = json!({"type":"event_msg","payload":{"type":"task_started"}});
+        let goal = "<codex_internal_context source=\"goal\">\nContinue working toward the goal.";
+        let records = [
+            turn.clone(),
+            message("user", "<some_later_context>\nCodex's own words"),
+            message("user", "Fix this login test"),
+            completed(json!({"type":"UserMessage","id":"u1","content":[
+                {"type":"text","text":"Fix this login test"},
+                {"type":"local_image","path":"/work/login.png"}]})),
+            message(
+                "assistant",
+                "<proposed_plan>\nRead the test\n</proposed_plan>On it.",
+            ),
+            completed(json!({"type":"AgentMessage","id":"a1","phase":"commentary",
+                "content":[{"type":"Text","text":"On it."}]})),
+            turn,
+            message("user", goal),
+            message("assistant", "<agent_message_board_notification>\nA note"),
+        ];
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("rollout.jsonl");
+        let write = |mode: &str| {
+            let meta = json!({"id":"thread","history_mode":mode});
+            let mut saved = vec![json!({"type":"session_meta","payload":meta})];
+            saved.extend_from_slice(&records);
+            std::fs::write(&path, lines(&saved) + "\n").unwrap();
+        };
+        write("paginated");
+        let items = read(&path).unwrap();
+        let said: Vec<_> = items
+            .iter()
+            .map(|item| match &item.content {
+                ItemContent::Text { text, phase, .. } => {
+                    (item.id.as_str(), item.role, text.as_str(), *phase)
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            said,
+            [
+                (
+                    "u1",
+                    Role::User,
+                    "Fix this login test\n[image]",
+                    Phase::Final
+                ),
+                ("a1", Role::Assistant, "On it.", Phase::Commentary),
+            ]
+        );
+        assert_eq!(
+            opening_title_at(&path, "thread"),
+            crate::chat::OpeningTitle::from_text("Fix this login test\n[image]")
+        );
+        // An older rollout has only those messages, and the known openings.
+        write("legacy");
+        let shown = serde_json::to_string(&read(&path).unwrap()).unwrap();
+        assert!(shown.contains("Fix this login test"));
+        assert!(!shown.contains("Continue working toward"), "{shown}");
+    }
+
     #[test]
     fn reopened_edits_carry_their_patches() {
         let started = json!({"type":"event_msg","payload":{"type":"task_started"}});
@@ -2707,7 +2807,7 @@ mod tests {
         let stopped = |turn: &str| json!({"type":"event_msg","payload":{"type":"turn_aborted","reason":"interrupted","turn_id":turn}});
         let rollout = lines(&[stopped("theirs"), stopped("updated"), stopped("later")]);
         let updated = HashSet::from(["updated".to_owned()]);
-        let items = parse_from(rollout.as_bytes(), 0, &updated);
+        let items = parse_from(rollout.as_bytes(), 0, false, &updated);
         let mut expected = parse(rollout.as_bytes());
         assert!(crate::chat::explain_stop(
             &mut expected[1],

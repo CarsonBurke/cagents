@@ -315,6 +315,7 @@ pub fn archived_rollout(home: &std::path::Path, id: &str) -> Result<PathBuf, Str
 pub struct RolloutHead {
     /// The thread, which stays the same in every rollout of it.
     pub id: Option<String>,
+    history_mode: Option<String>,
     pub(crate) history_base: Option<HistoryBase>,
     subagent_history_start_ordinal: Option<u64>,
 }
@@ -350,6 +351,12 @@ impl RolloutHead {
             .and_then(|_| serde_json::from_slice::<Record>(&line).ok())
             .map(|Record::SessionMeta(head)| head)
             .unwrap_or_default()
+    }
+
+    /// Whether Codex records everything said in it as items, whose messages
+    /// are only what was said, beside the messages its model is given.
+    pub fn paginated(&self) -> bool {
+        self.history_mode.as_deref() == Some("paginated")
     }
 
     /// Where the conversation before this rollout is. What a subagent only
