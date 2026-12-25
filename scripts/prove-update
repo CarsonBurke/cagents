@@ -679,6 +679,14 @@ class Windows(threading.Thread):
         return round(longest * 1000.0)
 
 
+def comes_true(condition, seconds):
+    """Whether it does within this time."""
+    deadline = time.monotonic() + seconds
+    while not (true := condition()) and time.monotonic() < deadline:
+        time.sleep(0.25)
+    return true
+
+
 def given_up(text):
     """What a window says of a chat it no longer tries to reconnect, read from its picture."""
     found = re.search(r"Could not reconnect[^\n\"]*", text)
@@ -1335,12 +1343,15 @@ class Proof(torture.TortureRun):
             return pid
         raise RuntimeError("the service didn't settle within 30 s of a strike")
 
-    def version_of(self, pid, expected, name="cagentsd"):
-        """The version whose program `name` this process runs: `expected`, if that is one of them."""
-        program = Path(os.readlink(f"/proc/{pid}/exe")).resolve()
+    def version_of(self, pid, expected):
+        """The version whose service this process is: `expected`, if that is one of them."""
+        return self.version_at(os.readlink(f"/proc/{pid}/exe"), expected, "cagentsd")
+
+    def version_at(self, program, expected, name):
+        program = Path(program).resolve()
         names = [version for version, path in self.versions.items() if (path / name).resolve() == program]
         if not names:
-            raise RuntimeError(f"process {pid} runs {program}, which is no version of this route")
+            raise RuntimeError(f"{program} is no version of this route")
         return expected if expected in names else names[0]
 
     def verify_post_restart(self, kill_index, old_pid, new_pid):
@@ -1594,20 +1605,27 @@ class InstalledProof(Proof):
         leg["without_its_pane_ms"] = self.windows.longest_without_ms(shown)
         if (shows := self.windows.now()) != [shown]:
             self.record_failure("window_differs", "windows", f"showed {shown!r}, now {shows}", kill_index=kill_index)
-        if (runs := self.window_versions()) != [self.version]:
-            self.record_failure("window_stayed", "windows", f"the service is {self.version}, the window runs {runs}",
-                                kill_index=kill_index)
+        # A window that is busy looks again after up to 15 s, and what it replaces may end 10 s later.
+        if not comes_true(lambda: self.window_versions() == [self.version], 30.0):
+            self.record_failure("window_stayed", "windows", f"the service is {self.version}, the window runs "
+                                f"{self.window_versions()}", kill_index=kill_index)
         if given_up(text := self.rehearse("drive", "observe")):
             self.record_failure("chat_not_reconnected", "windows", f"the window says {given_up(text)!r}",
                                 kill_index=kill_index)
         leg["looked_at_windows_ms"] = (time.monotonic() - began) * 1000.0
 
-    def window_versions(self):
-        """Leaves out what the version before runs for 10 s, to come back if the new window crashes."""
-        return [self.version_of(process["pid"], self.version, "cagents-ui")
+    def window_versions(self, watchers=False):
+        """What the windows run, or the watchers: the version before stays for 10 s, in case the new window crashes."""
+        return [self.version_at(process["exe"], self.version, "cagents-ui")
                 for process in torture.discover_root_processes(self.root)
-                if process["argv"] and Path(process["argv"][0]).name == "cagents-ui"
-                and process["argv"][1:2] != ["--watch-window"]]
+                if process["exe"] and Path(process["argv"][0]).name == "cagents-ui"
+                and (process["argv"][1:2] == ["--watch-window"]) == watchers]
+
+    def settle_and_verify_end(self):
+        super().settle_and_verify_end()
+        if self.has_desktop and not comes_true(lambda: not self.window_versions(watchers=True), 15.0):
+            self.record_failure("watcher_stayed", "windows", "what watches a new window for its first 10 s goes on: "
+                                f"{self.window_versions(watchers=True)}")
 
     def get_ready(self, kill_index):
         """The next version is there before the turns begin, which are over sooner than a download."""

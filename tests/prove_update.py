@@ -182,19 +182,40 @@ class Ending(unittest.TestCase):
 
     def test_a_window_that_stayed_on_the_old_version_is_known_by_its_program(self):
         run = object.__new__(proof.InstalledProof)
-        here = Path(proof.os.readlink("/proc/self/exe")).resolve()
-        me = proof.os.getpid()
         run.root, run.version = Path("/var/tmp/tr12345678"), "new"
-        running = [{"pid": me, "argv": ["/versions/old/bin/cagents-ui", "--window", "primary"]},
-                   {"pid": me, "argv": ["/versions/old/bin/cagents-ui", "--watch-window", "7"]},
-                   {"pid": 1, "argv": ["/versions/new/bin/cagentsd"]}, {"pid": 2, "argv": []}]
         with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
-            for name in ("old", "new"):
-                Path(folder, name).mkdir()
-                Path(folder, name, "cagents-ui").symlink_to(here if name == "old" else "/bin/sh")
             run.versions = {name: Path(folder, name) for name in ("old", "new")}
+            old, new = (str(path.resolve() / "cagents-ui") for path in run.versions.values())
+            running = [{"exe": old, "argv": [old, "--window", "primary"]}, {"exe": new, "argv": [new, "--watch-window", "7"]},
+                       {"exe": "/bin/sh", "argv": ["sh"]}, {"exe": "", "argv": [old]}, {"exe": "", "argv": []}]
             with patch.object(proof.torture, "discover_root_processes", return_value=running):
-                self.assertEqual(run.window_versions(), ["old"])
+                self.assertEqual((run.window_versions(), run.window_versions(watchers=True)), (["old"], ["new"]))
+
+    def after_a_switch(self, runs, watchers=(), says=""):
+        """What is found wrong when the window runs each of `runs` in turn, and `watchers` in the end."""
+        run, failures = object.__new__(proof.InstalledProof), []
+        run.shown, run.version, run.legs, run.has_desktop = "a chat", "new", [{"leg": 1}], True
+        run.rehearse = lambda *arguments: says if arguments == ("drive", "observe") else ""
+        run.windows = SimpleNamespace(stopped=threading.Event(), join=lambda timeout: None, error=None,
+                                      is_alive=lambda: False, now=lambda: ["a chat"],
+                                      longest_without_ms=lambda title=None: 90)
+        runs = list(runs)
+        run.window_versions = lambda watchers=False: found if watchers else runs.pop(0) if runs[1:] else runs[0]
+        found = list(watchers)
+        run.record_failure = lambda kind, area, detail, kill_index=None: failures.append(kind)
+        steps = iter(range(10_000))
+        with patch.object(proof.Proof, "verify_post_restart"), patch.object(proof.Proof, "settle_and_verify_end"), \
+                patch.object(proof.time, "sleep"), patch.object(proof.time, "monotonic", lambda: next(steps) * 0.5):
+            run.verify_post_restart(1, 10, 20)
+            run.settle_and_verify_end()
+        return failures
+
+    def test_a_window_has_a_moment_to_follow_and_its_watcher_to_end(self):
+        self.assertEqual(self.after_a_switch([["old"], ["new", "old"], ["new"]]), [])
+        self.assertEqual(self.after_a_switch([["old"]]), ["window_stayed"])
+        self.assertEqual(self.after_a_switch([["new"]], watchers=["old"]), ["watcher_stayed"])
+        self.assertEqual(self.after_a_switch([["new"]], says='"Could not reconnect this chat. Retry to"'),
+                         ["chat_not_reconnected"])
 
 
 class Environment(unittest.TestCase):
