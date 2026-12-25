@@ -67,12 +67,12 @@ impl Process {
     /// a later process does. [`Self::is_current`] also denies a process it
     /// failed to read, as when this one is out of descriptors, so nothing may
     /// discard a process's evidence on that answer.
-    #[cfg(feature = "host")]
+    #[cfg(any(feature = "host", feature = "ui"))]
     pub fn is_gone(&self) -> bool {
         self.absent_from(Self::read(self.pid))
     }
 
-    #[cfg(feature = "host")]
+    #[cfg(any(feature = "host", feature = "ui"))]
     fn absent_from(&self, read: io::Result<Self>) -> bool {
         match read {
             Ok(actual) => actual != *self,
@@ -1064,9 +1064,10 @@ pub(super) fn holders(runtime: &Path) -> io::Result<Registered> {
 /// The running process that holds a record for this terminal, for a caller
 /// that holds no authority over the registry. Unlike discovery this creates and
 /// removes nothing. Holders don't carry the terminal's environment markers, so
-/// this record is the only evidence of one. Any live record counts: a holder of
-/// another version, application or kind can't be adopted, but it is still alive.
-/// A record that can't be read is an error, not an absence.
+/// this record is the only evidence of one. Any same-boot live record counts: a
+/// holder of another version, application or kind can't be adopted, but it is
+/// still alive. Records from another boot cannot name a live process in this
+/// boot. A record that can't be read is an error, not an absence.
 #[cfg(any(feature = "ui", feature = "host"))]
 pub fn holding_process(terminal: TerminalId, kind: Kind) -> io::Result<Option<i32>> {
     let directory = directory(kind).map_err(io::Error::other)?;
@@ -1076,11 +1077,25 @@ pub fn holding_process(terminal: TerminalId, kind: Kind) -> io::Result<Option<i3
 
 #[cfg(any(feature = "ui", feature = "host"))]
 fn holding_process_in(directory: &Path, terminal: TerminalId) -> io::Result<Option<i32>> {
+    holding_process_in_boot(directory, terminal, crate::daemon::read_boot_id)
+}
+
+#[cfg(any(feature = "ui", feature = "host"))]
+fn holding_process_in_boot(
+    directory: &Path,
+    terminal: TerminalId,
+    read_boot_id: impl FnOnce() -> io::Result<BootId>,
+) -> io::Result<Option<i32>> {
     match read(&socket(directory, terminal).with_extension("json")) {
-        Ok(record) => Ok([record.holder, record.root]
-            .into_iter()
-            .find(Process::is_current)
-            .map(|process| process.pid)),
+        Ok(record) => {
+            if record.boot != read_boot_id()? {
+                return Ok(None);
+            }
+            Ok([record.holder, record.root]
+                .into_iter()
+                .find(Process::is_current)
+                .map(|process| process.pid))
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
@@ -1847,18 +1862,19 @@ mod tests {
         assert!(holding_process_in(&directory, unreadable).is_err());
     }
 
-    /// Adoption can turn these down; none of them makes the holder less alive.
-    #[cfg(feature = "ui")]
+    /// Adoption can turn these down; none of them makes a same-boot holder less
+    /// alive. A record from a previous boot cannot match a process in this boot
+    /// even if its `(pid, start)` collides after reboot.
+    #[cfg(any(feature = "ui", feature = "host"))]
     #[test]
     fn a_live_holder_counts_whatever_its_record_says_about_itself() {
         let root = tempfile::tempdir().unwrap();
         let directory = root.path().join("holders");
         crate::secure_file::prepare_private_directory(&directory).unwrap();
-        let foreign: [fn(&mut Record); 4] = [
+        let foreign: [fn(&mut Record); 3] = [
             |record| record.version = u32::MAX,
             |record| record.application = "another.application".into(),
             |record| record.kind = Kind::Native,
-            |record| record.boot = BootId::new("another-boot"),
         ];
         for change in foreign {
             let mut record = record();
@@ -1882,6 +1898,35 @@ mod tests {
                     .is_none()
             );
         }
+
+        // A pre-reboot record whose `(pid, start)` collides with a live process
+        // in the current boot is ignored as dead.
+        let mut prior_boot = record();
+        prior_boot.boot = BootId::new("another-boot");
+        prior_boot.create(&directory).unwrap();
+        assert!(
+            holding_process_in(&directory, prior_boot.terminal)
+                .unwrap()
+                .is_none()
+        );
+
+        // Failing to read the current boot ID fails closed on an existing
+        // record, while a missing record takes the fast path without reading it.
+        let existing = record();
+        existing.create(&directory).unwrap();
+        assert!(
+            holding_process_in_boot(&directory, existing.terminal, || {
+                Err(io::Error::other("boot id unavailable"))
+            })
+            .is_err()
+        );
+        assert!(
+            holding_process_in_boot(&directory, TerminalId::new(), || {
+                panic!("missing record should not query boot id")
+            })
+            .unwrap()
+            .is_none()
+        );
 
         // Its terminal's root process outlived the holder.
         let mut orphaned = record();

@@ -3189,6 +3189,9 @@ impl Worker {
 
     pub(super) fn refuse_natural_close(&mut self) {
         if let Some(close) = self.natural_close.take() {
+            if self.child.exited_within(Duration::ZERO).unwrap_or(false) {
+                self.published.root_exited.store(true, Ordering::Release);
+            }
             self.published
                 .input_order
                 .lock()
@@ -3274,6 +3277,9 @@ impl Worker {
         // it would were the root still running, and stops them once allowed.
         // Without them, the terminal ends by itself.
         let root_exited = self.child.exited_within(Duration::ZERO).unwrap_or(false);
+        if root_exited {
+            self.published.root_exited.store(true, Ordering::Release);
+        }
         let inspection = match root_exited.then(|| self.capture_after_root_exit(deadline)) {
             Some(Some(family)) if family.has_jobs() => Ok((true, family)),
             _ if natural_exit && root_exited => return CheckedClose::AwaitNaturalExit,
@@ -3293,6 +3299,7 @@ impl Worker {
                 TerminalCloseResult::Active
             }
             Err(_) if natural_exit && self.child.exited_within(Duration::ZERO).unwrap_or(false) => {
+                self.published.root_exited.store(true, Ordering::Release);
                 return CheckedClose::AwaitNaturalExit;
             }
             Err(detail) => TerminalCloseResult::Unknown(detail),
@@ -3319,6 +3326,17 @@ impl Worker {
                         // The root is gone and all else was killed, so this is
                         // now a terminal whose root exited and left jobs. Its
                         // cleanup waits for their pins.
+                        if self
+                            .child
+                            .exited_within(
+                                deadline
+                                    .saturating_duration_since(Instant::now())
+                                    .min(Duration::from_millis(50)),
+                            )
+                            .unwrap_or(false)
+                        {
+                            self.published.root_exited.store(true, Ordering::Release);
+                        }
                         self.child.record_pinned_family(family.pinned_jobs());
                         self.checked_close_started = false;
                         let mut order = self
