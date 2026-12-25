@@ -1078,16 +1078,19 @@ impl Runtime {
                 .any(|outgoing| !outgoing.in_transcript())
     }
 
+    fn followups_send_now(&self) -> bool {
+        self.followups_wait_for_reader()
+            || (!self.update_holds && self.followups_wait_for_access(&self.snapshot).is_some())
+            || self.send_now_skips_usage()
+    }
+
     /// How many waiting messages Send now would hand to the running turn:
     /// those the provider holds, where it can take them early, and not on
     /// their way back to the composer. Messages this app still holds, such
     /// as follow-ups for a provider without a queue, cannot go early, unless
     /// no turn runs and they wait for the reader, or for usage.
     pub(in crate::app::chat_ui) fn send_now_count(&self) -> usize {
-        let held = if self.followups_wait_for_reader()
-            || (!self.update_holds && self.followups_wait_for_access(&self.snapshot).is_some())
-            || self.send_now_skips_usage()
-        {
+        let held = if self.followups_send_now() {
             self.followups
                 .iter()
                 .filter(|followup| !self.followup_sending(followup.id))
@@ -1161,11 +1164,7 @@ impl Runtime {
     /// the queue changes, and a turn being stopped takes nothing until it
     /// has.
     pub(in crate::app::chat_ui) fn can_send_now(&self) -> bool {
-        self.send_now_offered()
-            && (self.snapshot.send_now_askable()
-                || self.followups_wait_for_reader()
-                || (!self.update_holds && self.followups_wait_for_access(&self.snapshot).is_some())
-                || self.send_now_skips_usage())
+        self.send_now_offered() && (self.snapshot.send_now_askable() || self.followups_send_now())
     }
 
     /// Whether the conversation can take what is queued at all: it is
@@ -1365,6 +1364,87 @@ impl Runtime {
         })
     }
 
+    /// Why `Send {count} now` names fewer messages than the `listed` rows in
+    /// the queue heading, when it does.
+    fn send_now_excluded_note(&self, count: usize, listed: usize) -> Option<String> {
+        let rest = listed.checked_sub(count).filter(|&rest| rest > 0)?;
+        let provider = self.session.launch.provider.label();
+        let held_followups = if self.followups_send_now() {
+            0
+        } else {
+            self.followups
+                .iter()
+                .filter(|followup| !self.followup_sending(followup.id))
+                .count()
+        };
+        let others = self.waiting_work.rows().len();
+        let with_agent = self
+            .snapshot
+            .queued_messages
+            .iter()
+            .filter(|queued| {
+                !self.queue_taken_back(&queued.id)
+                    && !self.is_recalling(&queued.id)
+                    && queued.delivery == chat::QueueDelivery::WithAgent
+            })
+            .count();
+        let recalling = self
+            .snapshot
+            .queued_messages
+            .iter()
+            .filter(|queued| !self.queue_taken_back(&queued.id) && self.is_recalling(&queued.id))
+            .count();
+        let leaving = self
+            .commands
+            .unsent()
+            .filter(|outgoing| !outgoing.in_transcript())
+            .count()
+            + self
+                .followups
+                .iter()
+                .filter(|followup| self.followup_sending(followup.id))
+                .count();
+        Some(if held_followups == rest {
+            if self.snapshot.busy && !self.update_holds {
+                if rest == 1 {
+                    "The other message is held here until this turn ends, so it can't go early."
+                        .into()
+                } else {
+                    format!(
+                        "The other {rest} are held here until this turn ends, so they can't go \
+                         early."
+                    )
+                }
+            } else if rest == 1 {
+                "The other message is held here and can't go early.".into()
+            } else {
+                format!("The other {rest} are held here and can't go early.")
+            }
+        } else if others == rest {
+            "What others sent stays queued.".into()
+        } else if with_agent == rest {
+            if rest == 1 {
+                format!("The other message is already with {provider}.")
+            } else {
+                format!("The other {rest} are already with {provider}.")
+            }
+        } else if recalling == rest {
+            if rest == 1 {
+                "The other message is on its way back to the composer.".into()
+            } else {
+                format!("The other {rest} are on its way back to the composer.")
+            }
+        } else if leaving == rest {
+            if rest == 1 {
+                format!("The other message isn't with {provider} yet.")
+            } else {
+                format!("The other {rest} aren't with {provider} yet.")
+            }
+        } else {
+            format!("Only {count} of the {listed} queued messages can be sent now.")
+        })
+    }
+
     /// Send now, at the end of a single message's row or of the heading over
     /// several, while the conversation can take what the provider holds of
     /// the `listed` messages. It names how many go where that is not all of
@@ -1431,6 +1511,14 @@ impl Runtime {
                  reply being written may be cut short.{stop}"
             )
             .into()
+        };
+        let tooltip: Cow<'_, str> = if !transitioning {
+            match self.send_now_excluded_note(count, listed) {
+                Some(excluded) => format!("{tooltip} {excluded}").into(),
+                None => tooltip,
+            }
+        } else {
+            tooltip
         };
         let tooltip: Cow<'_, str> = if !transitioning && self.send_key_sends_queue() {
             let key = send_chord(enter_sends);
