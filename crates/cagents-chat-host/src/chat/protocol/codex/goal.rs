@@ -690,6 +690,10 @@ impl Codex {
         self.goals.stopped_at = None;
         if stopped && !self.compacts(turn) {
             self.goals.unwanted = Some(turn.to_owned());
+        } else if !self.stop_unconfirmed() {
+            // No stop is meant for this turn, so none says anything of what is
+            // queued during it.
+            self.stopped = None;
         }
     }
 
@@ -707,8 +711,9 @@ impl Codex {
         if self.goals.latest_turn == Began::Itself {
             let params = json!({"threadId":self.thread,"turnId":turn});
             self.call(step, "turn/interrupt", params, Pending::Other)?;
-        } else {
-            // A message began it, and Codex goes on to its queue after it.
+        } else if !self.stop_unconfirmed() {
+            // A message began it, and Codex goes on to its queue after it,
+            // unless it has been stopped too.
             self.stopped = None;
         }
         Ok(())
