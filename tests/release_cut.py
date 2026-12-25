@@ -1322,6 +1322,15 @@ exec /usr/bin/git "$@"
         self.assertFalse(any(line.startswith("pr ") for line in self.log("gh.log")))
         self.assertEqual(sum("--offer" in line for line in self.log("calls.log")), 1)
 
+    def test_an_offer_whose_records_are_lost_names_the_way_that_needs_none(self):
+        self.prereleased()
+        shutil.rmtree(self.root / "bundles/0.2.4")
+        lost = self.release("offer", "0.2.4", "--canaries", "passed.json", "--yes")
+        self.assertEqual(lost.returncode, 1)
+        self.assertIn("If the record was lost, and FILE has the metadata_sha256 that publish printed: "
+                      "scripts/publish-release --version 0.2.4 --offer METADATA_SHA256 --canaries FILE, "
+                      "then scripts/release offer 0.2.4\n", lost.stderr)
+
     def test_offer_makes_it_the_latest_then_lands_the_next_versions_bump(self):
         digest = self.prereleased()
         result = self.release("offer", "0.2.4", "--canaries", "passed.json", stdin="0.2.4\n")
@@ -2268,6 +2277,14 @@ exec /usr/bin/git "$@"
         self.assertEqual(self.git("rev-parse", "v0.2.4^{commit}"), self.fix)
         self.assertNotIn("Selected GitHub Actions qualified commit", waited.stdout)
         self.assertFalse(any("release.yml/runs" in line for line in self.log("gh.log")))
+
+    def test_a_cut_that_cannot_ask_github_what_is_qualified_says_so(self):
+        self.bundle(self.fix)
+        result = self.release("cut", "--actions")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("release-actions: cannot list qualified release runs\n", result.stderr)
+        self.assertIn("cannot tell what GitHub Actions has qualified; going on with the bundles on ", result.stderr)
+        self.assertEqual(self.git("rev-parse", "v0.2.4^{commit}"), self.fix)
 
     def test_a_run_that_got_no_mac_runner_is_named_until_the_fallback_left_a_draft(self):
         """GitHub ends the job as cancelled and the run as failed, with or without a fallback that worked."""

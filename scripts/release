@@ -875,7 +875,10 @@ cut_release() {
     tip=$MAIN
     if [[ $ACTIONS == true && -z $COMMIT && $WAIT == false ]]; then
         qualified_rows=$(CAGENTS_RELEASE_GITHUB_REPOSITORY=$GITHUB_REPOSITORY \
-            "$ROOT_DIR/scripts/release-actions" qualified-commits 2>/dev/null || :)
+            "$ROOT_DIR/scripts/release-actions" qualified-commits) || {
+            printf 'release: cannot tell what GitHub Actions has qualified; going on with the bundles on %s.\n' "$BUILD_HOST" >&2
+            qualified_rows=
+        }
         while IFS=$'\t' read -r sha _; do
             [[ $sha =~ ^[0-9a-f]{40}$ ]] || continue
             qualified_shas+=("$sha")
@@ -1085,7 +1088,7 @@ cut_release() {
 }
 
 # The pull request that starts the next patch version on main, as `release
-# publish` opens and lands it after each release. Running it again resumes:
+# offer` opens and lands it after each release. Running it again resumes:
 # it lands the pull request already open, or opens it afresh.
 # Rebuilds BRANCH in WORKTREE as main plus the bump to NEXT, and pushes it,
 # which also updates its open pull request. The bump is mechanical, so
@@ -1650,7 +1653,7 @@ offered_metadata() {
     if [[ -z $digest && -f $bundle/release-metadata.json.sig ]]; then
         digest=$(sha256sum < "$bundle/release-metadata.json") && digest=${digest%% *}
     fi
-    [[ -n $digest ]] || fail "neither a rehearsal of $TAG's draft on $BUILD_HOST nor a signed bundle in $bundle says which build was published"
+    [[ -n $digest ]] || fail "neither a rehearsal of $TAG's draft on $BUILD_HOST nor a signed bundle in $bundle says which build was published. If the record was lost, and FILE has the metadata_sha256 that publish printed: scripts/publish-release --version $VERSION --offer METADATA_SHA256 --canaries FILE, then scripts/release offer $VERSION"
     printf '%s' "$digest"
 }
 

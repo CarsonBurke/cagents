@@ -1326,7 +1326,8 @@ class ReleaseActions(unittest.TestCase):
 
     def test_from_0_2_20_on_a_commit_is_qualified_only_with_its_files_checked(self):
         page = "https://github.com/CarsonBurke/cagents/actions/runs/27"
-        started = "gh workflow run release.yml -R CarsonBurke/cagents --ref main -f commit={0} -f verify_macos=true"
+        started = ("gh workflow run release.yml -R CarsonBurke/cagents --ref main -f commit={0} -f verify_macos=true. "
+                   "It refuses a commit whose release.yml is not main's any more; cut a newer one then")
         ready = ("linux", "macos")
 
         def qualified(sha, *files, status="completed", conclusion="success"):

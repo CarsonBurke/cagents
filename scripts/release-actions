@@ -626,7 +626,7 @@ require_checked_files() {
         unchecked) ;;
         *) reason='no recent qualification run on GitHub has finished its Linux bundle' ;;
     esac
-    fail "$commit is not qualified: $reason; unless a run of it is still going, start one: gh workflow run release.yml -R $REPOSITORY --ref main -f commit=$commit -f verify_macos=true"
+    fail "$commit is not qualified: $reason; unless a run of it is still going, start one: gh workflow run release.yml -R $REPOSITORY --ref main -f commit=$commit -f verify_macos=true. It refuses a commit whose release.yml is not main's any more; cut a newer one then"
 }
 
 sign() {

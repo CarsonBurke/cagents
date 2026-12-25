@@ -900,7 +900,9 @@ because the workflow only admits commits in main's history.
    workflow's admission will. From 0.2.20 it also refuses a commit without a
    qualification run whose **files** job passed, however the commit was chosen:
    the tag's own run would fail at the same fault, with the tag already pushed.
-   The message names the job's page and the command that starts such a run;
+   The message names the job's page and the command that starts such a run,
+   which refuses the commit if `release.yml` on `main` has changed since: cut a
+   newer one then;
    bundles of a run older than three days no longer count. If eligible, it
    requires the tagged commit's passing test verdict on fw16 and records it as
    the `cagents/fw16-tests` commit status before pushing the tag. The
