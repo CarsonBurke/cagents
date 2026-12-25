@@ -1092,8 +1092,9 @@ impl Registry {
     }
 
     /// Sessions whose accepted prompts can wait for the successor. A matching
-    /// older run with an unproved outcome disables automatic dispatch even
-    /// when its accepted successor is now the latest directory row.
+    /// older run with an unproved outcome that nobody acknowledged disables
+    /// automatic dispatch even when its accepted successor is now the latest
+    /// directory row.
     pub(in crate::host) fn agent_queues_ready_for_update(
         &self,
     ) -> Result<BTreeSet<TerminalId>, String> {
@@ -1104,7 +1105,7 @@ impl Registry {
                  WHERE a.session_id IS NOT NULL
                    AND EXISTS(SELECT 1 FROM agent_runs r WHERE r.agent = a.id AND {UNSENT})
                    AND NOT EXISTS(SELECT 1 FROM agent_runs r WHERE r.agent = a.id AND
-                       (r.state IN ('running', 'waiting', 'interrupted')
+                       (r.state IN ('running', 'waiting') OR ({UNACKNOWLEDGED_INTERRUPTION})
                         OR (r.state = 'accepted' AND NOT ({UNSENT}))))"
             ))
             .map_err(|error| error.to_string())?;

@@ -3661,6 +3661,24 @@ fn an_unsent_queue_proves_update_readiness_only_after_a_confirmed_outcome() {
             assert!(registry.agent_queues_ready_for_update().unwrap().is_empty());
         } else {
             assert!(ready.is_empty());
+            // Its owner has looked at what it did and sent more work.
+            let continued = registry
+                .submit_agent_with_spec(
+                    &Origin::User,
+                    &Submit {
+                        idempotency_key: "after-looking".into(),
+                        ..followup
+                    },
+                    Selection::default(),
+                    Some(first.run.id),
+                    5,
+                )
+                .unwrap();
+            assert_eq!(continued.run.state, State::Accepted);
+            assert_eq!(
+                registry.agent_queues_ready_for_update().unwrap(),
+                BTreeSet::from([session.id()])
+            );
         }
     }
 }
