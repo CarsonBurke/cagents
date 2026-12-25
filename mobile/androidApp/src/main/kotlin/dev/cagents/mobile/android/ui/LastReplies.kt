@@ -56,7 +56,7 @@ internal fun repliesIn(chats: List<SavedConversation>, silent: Map<List<String>,
     val bySession = chats.filter { it.session != null }.distinctBy { it.session }.associateBy { it.session }
     return silent.mapNotNull { (card, session) ->
         val chat = bySession[session] ?: return@mapNotNull null
-        val reply = chat.lastReply?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        val reply = chat.lastReply?.let(::runningWords)?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
         val ofThisTurn = began == null || chat.updatedAt >= began - AS_IT_CAME || chat.updatedAt <= began - LONG_BEFORE
         if (ofThisTurn) card to Said(reply, chat.updatedAt) else null
     }.toMap()

@@ -29,6 +29,11 @@ class LastRepliesTest {
     }
 
     @Test
+    fun aReplySetInParagraphsAndListsRunsOn() {
+        assertEquals("Done Cut to 180 words. Free says what it holds.", said(chat(now, reply = "## Done\n\nCut to 180 words.\n\n- **Free** says what\n  it holds.")))
+    }
+
+    @Test
     fun onlyItsOwnNewestChatSpeaksForASession() {
         assertEquals(null, said(chat(now, session = "t")))
         assertEquals(null, said(chat(now, session = null)))

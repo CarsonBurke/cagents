@@ -143,6 +143,12 @@ private fun plain(runs: List<InlineRun>): String = runs.joinToString("") { it.te
 private val whitespace = Regex("""\s+""")
 private fun onOneLine(text: String): String = text.trim().replace(whitespace, " ")
 
+/** [text] in plain words that run on, for a few lines of it where there is no room to set it. */
+internal fun runningWords(text: String): String = plain(onOneLine(text.replace(lineMark, "")))
+
+/** What sets a line as a heading, a quote or an item without a number. */
+private val lineMark = Regex("""^[ \t]*(?:#{1,6}|[-*+>])[ \t]+""", RegexOption.MULTILINE)
+
 /**
  * GitHub's Markdown as the app's reads it: without comments and HTML's tags,
  * whose words stay, and with task boxes drawn and pictures as links to them,
