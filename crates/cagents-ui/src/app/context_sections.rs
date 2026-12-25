@@ -1557,7 +1557,7 @@ impl Cagents {
             description: count.map(|(_, _, description)| description),
             controls: Vec::new(),
             revealed: None,
-            body: open.then(|| runtime.agents_view()),
+            body: open.then(|| runtime.agents_view(&|agent| self.closed_agent_reopens(agent))),
         })
     }
 

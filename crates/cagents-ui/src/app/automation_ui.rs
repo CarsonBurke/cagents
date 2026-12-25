@@ -7,6 +7,13 @@ pub(super) mod transport;
 #[cfg(test)]
 mod tests;
 
+/// Why an agent's pane can't be brought forward here.
+pub(super) const PLACE_UNKNOWN: &str =
+    "cagents can't tell which channel or worktree this agent's pane is in.";
+pub(super) const PROJECT_NOT_LOADED: &str = "The agent's project and channel are not loaded in this window. Open the project, then try again.";
+pub(super) const WORKTREE_NOT_LOADED: &str =
+    "The agent's worktree view is not loaded in this window. Open its project, then try again.";
+
 #[derive(Clone, Copy)]
 struct HistoryOpen {
     firing: uuid::Uuid,
@@ -679,9 +686,7 @@ impl Cagents {
         let Some(placement) = self.workspace_model.agent_view_scope(agent).cloned() else {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
-                format!(
-                    "cagents can't tell which channel or worktree this agent's pane is in.{remains}"
-                ),
+                format!("{PLACE_UNKNOWN}{remains}"),
             ));
             return None;
         };
@@ -696,10 +701,7 @@ impl Cagents {
                     .iter()
                     .find(|channel| channel.id == *id)
                 else {
-                    self.status = Some(TransientNotice::error(
-                        Raised::Asked,
-                        "The agent's project and channel are not loaded in this window. Open the project, then try again.",
-                    ));
+                    self.status = Some(TransientNotice::error(Raised::Asked, PROJECT_NOT_LOADED));
                     return None;
                 };
                 self.sidebar_model.project(channel.project_id)?;
@@ -709,10 +711,7 @@ impl Cagents {
                 if self.project_ui.deleting_directory(path)
                     || self.worktree_view_scope(path).as_ref() != Some(&placement)
                 {
-                    self.status = Some(TransientNotice::error(
-                        Raised::Asked,
-                        "The agent's worktree view is not loaded in this window. Open its project, then try again.",
-                    ));
+                    self.status = Some(TransientNotice::error(Raised::Asked, WORKTREE_NOT_LOADED));
                     return None;
                 }
                 self.navigate_to_worktree(path.clone(), false)

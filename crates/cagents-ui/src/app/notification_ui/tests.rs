@@ -2524,19 +2524,33 @@ fn an_alert_for_a_closed_chat_goes_to_the_open_pane_that_has_it() {
 
 /// An alert, the agent's row in a chat, a link to it and a command's history
 /// answer alike, whether or not the agent still runs. An automation's run
-/// could still be writing its conversation, so its pane stays closed.
+/// could still be writing its conversation, so its pane stays closed. Where
+/// another pane has the conversation since, all of them go there.
 #[test]
 fn every_way_to_a_closed_agent_gives_the_same_answer() {
     use crate::agent_execution::{Agent, HostedSession, Origin};
     type Way = fn(&mut Cagents, &Agent);
-    let ways: [(&str, Way); 4] = [
+    let ways: [(&str, Way); 5] = [
         ("alert", |app, agent| {
             let session = agent.session.as_ref().unwrap().id();
             drop(app.update_notifications(Action::Activated(Target::Session(session))));
         }),
-        ("row", |app, agent| drop(app.open_agent_pane(agent, ""))),
+        ("row", |app, agent| {
+            let target = chat_ui::Target {
+                card: CardId::new(),
+                generation: 0,
+            };
+            let open = chat_ui::Action::OpenStartedAgent(target, agent.id);
+            drop(app.handle_chat_ui(open));
+        }),
         ("link", |app, agent| {
-            drop(app.open_agent_tab(&agent.id.to_string()));
+            let open = chat_ui::Action::OpenAgent(agent.id.to_string());
+            drop(app.handle_chat_ui(open));
+        }),
+        // What Open agent in a chat carries: the ID the command printed.
+        ("short link", |app, agent| {
+            let open = chat_ui::Action::OpenAgent(agent.id.to_string()[..8].to_owned());
+            drop(app.handle_chat_ui(open));
         }),
         ("command history", |app, agent| {
             let open = crate::command_ui::Effect::OpenAgent(agent.id);
@@ -2549,7 +2563,7 @@ fn every_way_to_a_closed_agent_gives_the_same_answer() {
         id: uuid::Uuid::new_v4(),
     };
     for (origin, reopens) in [(Origin::User, true), (automation, false)] {
-        for ended in [false, true] {
+        for (ended, reopened) in [(false, false), (false, true), (true, false), (true, true)] {
             for (way, open) in &ways {
                 let mut app = super::super::tests::context_inspector_test_app(false);
                 app.workspace_model.identity = uuid::Uuid::new_v4();
@@ -2563,19 +2577,118 @@ fn every_way_to_a_closed_agent_gives_the_same_answer() {
                 };
                 agent.session = Some(HostedSession::Chat(session.clone()));
                 app.workspace_model.agents.push(agent.clone());
-                Arc::make_mut(&mut app.durable).cards.push(closed.clone());
+                let durable = Arc::make_mut(&mut app.durable);
+                durable.cards.push(closed.clone());
+                let twin = reopened.then(|| {
+                    let mut twin = closed.clone();
+                    twin.id = CardId::new();
+                    twin.existence = Existence::Open;
+                    if let CardKind::Chat(session) = &mut twin.kind {
+                        session.id = TerminalId::new();
+                    }
+                    durable.cards.push(twin.clone());
+                    twin.id
+                });
 
                 open(&mut app, &agent);
-                let case = format!("{way}, reopens: {reopens}, ended: {ended}");
-                assert_eq!(open_panes_of(&app, &closed), usize::from(reopens), "{case}");
+                let case = format!(
+                    "{way}, reopens: {reopens}, ended: {ended}, open elsewhere: {reopened}"
+                );
+                let shown = reopens || reopened;
+                assert_eq!(open_panes_of(&app, &closed), usize::from(shown), "{case}");
                 assert_eq!(
                     said(&app).is_some_and(|said| said.starts_with(CLOSED_HERE)),
-                    !reopens,
+                    !shown,
                     "{case}"
                 );
+                if let Some(twin) = twin {
+                    assert!(app.workspace.order().any(|card| card == twin), "{case}");
+                }
                 assert!(!app.notification_ui.awaits_session(), "{case}");
             }
         }
+    }
+}
+
+/// A shortened ID opens a closed agent only while nothing else goes by it.
+#[test]
+fn a_shortened_link_two_closed_agents_share_opens_neither() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    app.workspace_model.identity = uuid::Uuid::new_v4();
+    let closed = [1, 2].map(|last| {
+        let mut closed = closed_chat(&root);
+        closed.id = CardId::from_uuid(uuid::Uuid::from_u128((0xabcd_ef01 << 96) | last));
+        closed
+    });
+    Arc::make_mut(&mut app.durable).cards.extend(closed.clone());
+    let link = |app: &mut Cagents, id: &str| {
+        app.status = None;
+        drop(app.handle_chat_ui(chat_ui::Action::OpenAgent(id.to_owned())));
+    };
+    link(&mut app, "abcdef01");
+    assert_eq!(open_panes_of(&app, &closed[0]), 0);
+    assert_eq!(said(&app), Some("More than one agent matches this link."));
+
+    link(&mut app, &closed[1].id.to_string());
+    assert_eq!(open_panes_of(&app, &closed[1]), 1);
+}
+
+/// "Not open in this window" is said only of a pane that isn't. One still
+/// opening, one whose process its agent has left and one two agents claim
+/// are each told apart.
+#[test]
+fn an_alert_whose_pane_cannot_be_shown_says_what_is_true_of_it() {
+    use super::super::{automation_ui::PLACE_UNKNOWN, shared_views::FENCED_PANE_EXPLANATION};
+    let expire = |app: &mut Cagents, session| {
+        drop(app.update_notifications(Action::Activated(Target::Session(session))));
+        assert!(app.notification_ui.awaits_session());
+        let generation = app.notification_ui.activation_generation;
+        drop(app.update_notifications(Action::SessionActivationExpired {
+            session,
+            generation,
+        }));
+        assert!(!app.notification_ui.awaits_session());
+    };
+
+    let (mut app, agent) = scheduled_attention_fixture();
+    let session = agent.console.as_ref().unwrap().id;
+    app.workspace_model.agents.push(agent);
+    expire(&mut app, session);
+    assert_eq!(
+        said(&app),
+        Some("It's still opening. Its tab will open when it's ready.")
+    );
+
+    for claimed_twice in [false, true] {
+        let (mut app, mut agent) = scheduled_attention_fixture();
+        agent.origin = crate::agent_execution::Origin::User;
+        let mut shown = agent.console.clone().unwrap();
+        let session = shown.id;
+        shown.continuity = TerminalContinuity::Live {
+            host_session_id: crate::model::HostSessionId::new("earlier-host"),
+            boot_id: crate::model::BootId::new("earlier-boot"),
+            host_incarnation: crate::model::HostIncarnation::new("earlier-incarnation"),
+        };
+        Arc::make_mut(&mut app.durable).cards.push(CardState {
+            id: CardId::from_uuid(agent.id.as_uuid()),
+            kind: CardKind::Terminal(shown),
+            ..super::super::tests::terminal_card_state()
+        });
+        if claimed_twice {
+            let mut other = agent.clone();
+            other.id = crate::model::AgentId::new();
+            app.workspace_model.agents.push(other);
+        }
+        app.workspace_model.agents.push(agent);
+        expire(&mut app, session);
+        let expected = if claimed_twice {
+            PLACE_UNKNOWN
+        } else {
+            FENCED_PANE_EXPLANATION
+        };
+        assert_eq!(said(&app), Some(expected));
     }
 }
 

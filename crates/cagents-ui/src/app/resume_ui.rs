@@ -758,6 +758,14 @@ pub(super) fn same_conversation(a: &chat::Session, b: &chat::Session) -> bool {
             == conversation_home(b.launch.provider, &b.launch.recipe)
 }
 
+/// The conversation a closed chat pane can resume, if it had one.
+fn conversation_to_resume(closed: &CardState) -> Option<&chat::Session> {
+    match &closed.kind {
+        CardKind::Chat(session) if session.launch.session_id.is_some() => Some(session),
+        _ => None,
+    }
+}
+
 /// What makes two listings the same conversation: its provider, its ID, and
 /// the account home its history is kept in.
 type Identity = (Provider, Option<String>, Option<PathBuf>);
@@ -3024,28 +3032,36 @@ impl Cagents {
             Some(state) => {
                 (!state.existence.is_open() || self.returned_close_is_hidden(card)).then_some(state)
             }
-            // An automation's run is taken out of the window and shown anew.
-            None if self.automation_for_card(card).is_some() => None,
             None => self
                 .recently_closed
                 .iter()
                 .rev()
                 .map(|(state, _)| state)
-                .find(|state| state.id == card),
+                .find(|state| state.id == card)
+                // An automation's run is taken out of the window and shown anew.
+                .filter(|_| self.automation_for_card(card).is_none()),
         }
+    }
+
+    /// Whether this window closed `agent`'s chat and can reopen it. Cheap
+    /// enough to ask of each row drawn. It is asked of agents a conversation
+    /// started, so never of an automation's.
+    pub(super) fn closed_agent_reopens(&self, agent: crate::model::AgentId) -> bool {
+        self.closed_pane(CardId::from_uuid(agent.as_uuid()))
+            .is_some_and(|closed| conversation_to_resume(closed).is_some())
     }
 
     /// Reopens the chat of `closed`, a pane this window closed, or goes to the
     /// open pane that has it since. `None` for a pane that stays closed, with a
     /// notice saying so that ends in `remains`: one without a conversation to
-    /// resume, and an automation's, whose run could still be writing its own.
+    /// resume, and an automation's, whose run could still be writing its own,
+    /// unless it is open in another pane already.
     pub(super) fn reopen_closed_chat(
         &mut self,
         closed: &CardState,
         remains: &str,
     ) -> Option<Task<Message>> {
-        if let CardKind::Chat(session) = &closed.kind
-            && session.launch.session_id.is_some()
+        if let Some(session) = conversation_to_resume(closed)
             && self.automation_for_card(closed.id).is_none()
         {
             return Some(self.resume_saved_conversation(SavedConversation {
@@ -3055,6 +3071,9 @@ impl Cagents {
                 open: false,
                 updated_at_unix_ms: 0,
             }));
+        }
+        if let Some((open, session)) = self.conversation_open_elsewhere(closed) {
+            return Some(self.reveal_resume_card(open, &session));
         }
         self.status = Some(TransientNotice::warning(
             Raised::Asked,

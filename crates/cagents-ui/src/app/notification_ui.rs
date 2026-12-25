@@ -155,6 +155,17 @@ impl ManagedActivation {
             _ => &self.session,
         }
     }
+
+    /// Whether `card` shows the very process this agent runs.
+    fn runs_in(&self, card: &CardState) -> bool {
+        use crate::agent_execution::HostedSession;
+        let shown = match &card.kind {
+            CardKind::Chat(session) => HostedSession::Chat(session.clone()),
+            CardKind::Terminal(session) => HostedSession::Terminal(session.clone()),
+            _ => return false,
+        };
+        self.session.same_process(&shown)
+    }
 }
 
 #[derive(Default)]
@@ -1607,18 +1618,9 @@ impl Cagents {
                 // take the window from what they went on to.
                 self.notification_ui.session_activation = None;
                 self.notification_ui.activation_attempt = None;
-                let unloaded = self.durable.cards.iter().any(|card| {
-                    card.existence.is_open()
-                        && card_session(card) == Some(session)
-                        && self.awaits_project(card.id)
-                });
                 self.status = Some(TransientNotice::warning(
                     Raised::Asked,
-                    if unloaded {
-                        "The agent's project and channel are not loaded in this window. Open the project, then try again."
-                    } else {
-                        "This agent's pane is not open in this window."
-                    },
+                    self.why_not_shown(session),
                 ));
                 Task::none()
             }
@@ -1739,6 +1741,51 @@ impl Cagents {
             .is_some_and(|channel| self.sidebar_model.project(channel.project_id).is_none())
     }
 
+    /// Why the pane that shows `session` hasn't come forward.
+    fn why_not_shown(&self, session: TerminalId) -> &'static str {
+        use super::automation_ui::{PLACE_UNKNOWN, PROJECT_NOT_LOADED, WORKTREE_NOT_LOADED};
+        use crate::agent_execution::Placement;
+        let owners: Vec<_> = self.session_owners(session).collect();
+        if owners.iter().any(|agent| {
+            let card = CardId::from_uuid(agent.id.as_uuid());
+            self.shared_views.automation_interaction.opening(card)
+        }) {
+            return "It's still opening. Its tab will open when it's ready.";
+        }
+        let shows = |card: &&CardState| {
+            card.existence.is_open()
+                && !self.closes_out_of_sight(card.id)
+                && (card_session(card) == Some(session)
+                    || owners
+                        .iter()
+                        .any(|agent| agent.id.as_uuid() == card.id.as_uuid()))
+        };
+        let panes: Vec<_> = self.durable.cards.iter().filter(shows).collect();
+        if panes.is_empty() {
+            return "This agent's pane is not open in this window.";
+        }
+        if panes.iter().any(|card| self.awaits_project(card.id)) {
+            return PROJECT_NOT_LOADED;
+        }
+        let managed = self.resolved_activation_agent(session);
+        if panes.iter().any(|card| {
+            self.shared_views.quarantined.contains(&card.id)
+                || managed.as_ref().is_some_and(|activation| {
+                    activation.agent.id.as_uuid() == card.id.as_uuid() && !activation.runs_in(card)
+                })
+        }) {
+            return super::shared_views::FENCED_PANE_EXPLANATION;
+        }
+        if let [agent] = owners[..]
+            && let Some(scope) = self.workspace_model.agent_view_scope(agent)
+            && let Placement::Worktree { path, .. } = scope
+            && self.worktree_view_scope(path).as_ref() != Some(scope)
+        {
+            return WORKTREE_NOT_LOADED;
+        }
+        PLACE_UNKNOWN
+    }
+
     /// The agents not closed that run `session`, more than one where the
     /// registry is in doubt.
     fn session_owners(
@@ -1856,16 +1903,7 @@ impl Cagents {
                 .find(|card| card.existence.is_open() && card_session(card) == Some(session))
         };
         if let (Some(activation), Some(card)) = (&managed, existing) {
-            let current = match &card.kind {
-                CardKind::Chat(session) => {
-                    crate::agent_execution::HostedSession::Chat(session.clone())
-                }
-                CardKind::Terminal(session) => {
-                    crate::agent_execution::HostedSession::Terminal(session.clone())
-                }
-                _ => return Task::none(),
-            };
-            if !activation.session.same_process(&current) {
+            if !activation.runs_in(card) {
                 return Task::none();
             }
         }
