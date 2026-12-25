@@ -59,6 +59,26 @@ impl Operation for WorkspaceSequence {
     }
 }
 
+/// Asks what an in-progress daemon shutdown is currently waiting on, if
+/// anything. Answered without taking the host lock so `daemon stop` and
+/// `daemon status` can report stalls while the daemon drains.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonShutdownWaiting;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonShutdownWaitingReply {
+    pub waiting: Option<String>,
+}
+
+impl Operation for DaemonShutdownWaiting {
+    const CAPABILITY: Capability = Capability::DaemonShutdownWaiting;
+    type Reply = DaemonShutdownWaitingReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Here
+    }
+}
+
 /// Refreshes the selected device's stale usage for one registered account.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoutingUsage {

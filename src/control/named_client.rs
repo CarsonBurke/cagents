@@ -278,6 +278,24 @@ impl ControlClient {
         }
     }
 
+    /// What an in-progress daemon shutdown is currently waiting on, if
+    /// anything. `Ok(None)` from a daemon that predates it.
+    pub fn daemon_shutdown_waiting(&mut self) -> Result<Option<Option<String>>, ControlError> {
+        Ok(self
+            .request_named(crate::terminal_ipc::named::DaemonShutdownWaiting)?
+            .map(|reply| reply.waiting))
+    }
+
+    /// Like [`Self::daemon_shutdown_waiting`], bounded by `deadline`.
+    pub fn daemon_shutdown_waiting_before(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<Option<Option<String>>, ControlError> {
+        Ok(self
+            .request_named_until(crate::terminal_ipc::named::DaemonShutdownWaiting, deadline)?
+            .map(|reply| reply.waiting))
+    }
+
     /// The commands agents run in the background, which stopping the daemon
     /// would end; see [`crate::chat::running_commands`]. Empty from a daemon
     /// that predates it.
