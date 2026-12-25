@@ -305,7 +305,7 @@ fn the_figure_and_the_reset_are_of_the_same_limit() {
     // Both are in what the pointer shows.
     let tip = app.account_tip(account, NOW).plain();
     assert!(tip.contains("Weekly: 40% left"), "{tip}");
-    assert!(tip.contains("Session: 90% left"), "{tip}");
+    assert!(tip.contains("5-hour: 90% left"), "{tip}");
 }
 
 #[test]
@@ -429,7 +429,7 @@ fn a_choice_of_rows_never_hides_that_the_account_is_nearly_out() {
     };
     assert!(figures(&app).is_empty(), "they chose none");
     app.account_ui.set_session_usage_fixture(&id, Some(0.9));
-    assert_eq!(figures(&app), ["Session: 10% left · resets in 1h 00m"]);
+    assert_eq!(figures(&app), ["5-hour: 10% left · resets in 1h 00m"]);
     app.account_ui.set_session_usage_fixture(&id, Some(1.0));
     let out = figures(&app);
     assert_eq!(out.len(), 1);
@@ -721,4 +721,180 @@ fn the_devices_figures_stay_in_the_bar_from_1200_pixels_up() {
         assert!((wide(1_200.0) - wide(2_560.0)).abs() < 1.0);
         assert!(wide(1_199.0) < wide(1_200.0) / 2.0);
     }
+}
+
+/// Accounts popup & details clarity:
+/// - "5-hour" is used everywhere people read it (never "Session").
+/// - Provider names are not repeated under a provider heading or in details.
+/// - The list never shows "Linked account" or competing "Default" / "Used for
+///   new chats" tags; details explain linked folders and bar pinning.
+#[test]
+fn popup_and_details_stay_clear_about_names_5h_labels_tags_and_bar_pinning() {
+    let mut app = app();
+    let now = unix_seconds(NOW);
+    let dir = tempfile::tempdir().unwrap();
+    let agy_home = dir.path().join("agy-account-1");
+    std::fs::create_dir_all(&agy_home).unwrap();
+    let mut registry = app.account_ui.registry.clone();
+    let linked_key = registry
+        .link(
+            Provider::Antigravity,
+            uuid::Uuid::new_v4(),
+            agy_home.clone(),
+            None,
+            None,
+            0,
+        )
+        .unwrap();
+    app.account_ui.set_registry(registry);
+    let agy_system = Account::system(Provider::Antigravity).id();
+    let agy_linked = Account::linked(Provider::Antigravity, linked_key, agy_home).id();
+    for id in [&agy_system, &agy_linked] {
+        let state = app.account_ui.account_mut(id).unwrap();
+        state.usage_for_test().present = true;
+        let mut snap = UsageSnapshot::state(UsageStatus::Ok, "", NOW);
+        snap.windows = vec![
+            UsageWindow {
+                key: "agy:Gemini Models:gemini-weekly".into(),
+                kind: account::WindowKind::Scoped,
+                label: "Gemini Models · Weekly".into(),
+                used: 0.69,
+                resets_at: Some(now + 6 * 86_400),
+                span_secs: Some(7 * 86_400),
+                binding: false,
+            },
+            UsageWindow {
+                key: "agy:Gemini Models:gemini-5h".into(),
+                kind: account::WindowKind::Scoped,
+                label: "Gemini Models · 5-hour".into(),
+                used: 0.25,
+                resets_at: Some(now + 3 * 3_600),
+                span_secs: Some(5 * 3_600),
+                binding: false,
+            },
+        ];
+        state.usage_for_test().snapshot = Some(snap);
+    }
+
+    // Two Claude accounts: default is out on its 5-hour limit, fallback takes
+    // new chats.
+    let claude_default = account(&mut app, Provider::Claude, 21, 1.0);
+    let claude_other = account(&mut app, Provider::Claude, 22, 0.2);
+    for (id, week_used, sess_used, status) in [
+        (&claude_default, 0.38, 1.0, UsageStatus::Limited),
+        (&claude_other, 0.52, 0.2, UsageStatus::Ok),
+    ] {
+        let snap = app
+            .account_ui
+            .account_mut(id)
+            .unwrap()
+            .usage_for_test()
+            .snapshot
+            .as_mut()
+            .unwrap();
+        snap.status = status;
+        snap.windows[0].used = sess_used;
+        snap.windows.push(UsageWindow {
+            key: "weekly".into(),
+            kind: account::WindowKind::Weekly,
+            label: "Weekly".into(),
+            used: week_used,
+            resets_at: Some(now + 5 * 86_400),
+            span_secs: Some(7 * 86_400),
+            binding: false,
+        });
+    }
+    let default_acc = app
+        .account_ui
+        .account(&claude_default)
+        .unwrap()
+        .account
+        .clone();
+    app.choose_accounts_for_test(|registry| registry.set_default(&default_acc));
+
+    // Short names drop the repeated provider prefix under provider headings.
+    assert_eq!(
+        app.account_ui
+            .short_name(app.account_ui.account(&agy_system).unwrap()),
+        "Own login"
+    );
+    assert_eq!(
+        app.account_ui
+            .short_name(app.account_ui.account(&agy_linked).unwrap()),
+        "agy-account-1"
+    );
+
+    // Popup list: unified "5-hour" (never "Session"), no repeated provider
+    // name, no "Linked account", no competing "Default" / "Used for new chats".
+    let list_labels = controls(app.account_popover_content(), 360.0);
+    assert!(
+        list_labels.iter().any(|l| l.starts_with("agy-account-1, ")),
+        "{list_labels:?}"
+    );
+    assert!(
+        list_labels.iter().any(|l| l.starts_with("Own login, ")),
+        "{list_labels:?}"
+    );
+    assert!(
+        list_labels.iter().any(|l| l.contains("5-hour: out until ")),
+        "{list_labels:?}"
+    );
+    assert!(
+        list_labels.iter().all(|l| !l.contains("Session:")
+            && !l.contains("Linked account")
+            && !l.contains("Antigravity · agy-account-1")
+            && !l.contains("Antigravity's own login")
+            && !l.contains("Default")
+            && !l.contains("Used for new chats")),
+        "{list_labels:?}"
+    );
+    assert_eq!(
+        list_labels
+            .iter()
+            .filter(|l| l.contains("New chats"))
+            .count(),
+        1,
+        "only the single account next chats use carries New chats: {list_labels:?}"
+    );
+
+    // Account details: collapsed by default (no per-meter checkboxes), reveals
+    // status-bar checkboxes on ToggleBarChoices, and names the linked folder.
+    let agy_acc = app.account_ui.account(&agy_linked).unwrap();
+    assert!(app.account_details_origin(agy_acc).is_some_and(|origin| {
+        origin.starts_with("Linked folder: ") && origin.contains("agy-account-1")
+    }));
+    let collapsed = controls(
+        app.account_popover_body(app.account_popover_details(agy_acc)),
+        360.0,
+    );
+    assert!(
+        collapsed
+            .iter()
+            .any(|l| l == "Choose which limits show in the status bar"),
+        "{collapsed:?}"
+    );
+    assert!(
+        collapsed
+            .iter()
+            .all(|l| !l.contains("Gemini Models · Weekly")),
+        "checkboxes stay tucked inside Status bar until expanded: {collapsed:?}"
+    );
+    let _ = app.update_account_ui(Action::ToggleBarChoices);
+    let agy_acc = app.account_ui.account(&agy_linked).unwrap();
+    let expanded = controls(
+        app.account_popover_body(app.account_popover_details(agy_acc)),
+        360.0,
+    );
+    assert!(
+        expanded
+            .iter()
+            .any(|l| l.contains("Gemini Models · Weekly")),
+        "{expanded:?}"
+    );
+    assert!(
+        expanded
+            .iter()
+            .any(|l| l.contains("Gemini Models · 5-hour")),
+        "{expanded:?}"
+    );
 }

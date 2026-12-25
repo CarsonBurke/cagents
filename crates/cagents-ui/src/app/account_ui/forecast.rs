@@ -92,7 +92,7 @@ impl NextUp {
     pub(super) fn caption(&self, forecast: Option<&AccountForecast>) -> String {
         let percent = |basis_points: u16| format!("{:.0}%", f64::from(basis_points) / 100.0);
         let (period, window) = match self.window {
-            ScoredWindow::Session => ("session", forecast.and_then(|f| f.session.as_ref())),
+            ScoredWindow::Session => ("5-hour window", forecast.and_then(|f| f.session.as_ref())),
             ScoredWindow::Weekly | ScoredWindow::Other => {
                 ("week", forecast.and_then(|f| f.weekly.as_ref()))
             }
