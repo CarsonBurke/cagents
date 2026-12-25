@@ -544,7 +544,7 @@ pub(super) fn view(
             } else if needs_update {
                 "Run agy update in a terminal, then sign in and start a new chat. This version keeps its sign-in in the desktop keyring, which agents can't read while it's locked."
             } else if draft && runtime.has_unsent_draft() {
-                "Sign in, then send your message again. It is still in the composer."
+                "Sign in, then send your message again. It is still in the message box."
             } else if draft {
                 "Sign in, then send a message to start this chat."
             } else if !resumes {
@@ -562,7 +562,14 @@ pub(super) fn view(
         }
     } else {
         captions.extend(verification.map(str::to_owned));
-        captions.push("Open Accounts to add or link this chat’s account, then return here to sign in and resume. Your draft is kept.".to_owned());
+        let draft_note = if runtime.composer_has_draft() {
+            " Your draft is kept."
+        } else {
+            ""
+        };
+        captions.push(format!(
+            "Open Accounts to add or link this chat’s account, then return here to sign in and resume.{draft_note}"
+        ));
         controls.push(open_accounts());
     }
     let incident = runtime

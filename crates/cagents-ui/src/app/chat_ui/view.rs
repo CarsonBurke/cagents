@@ -210,12 +210,17 @@ fn transition_status(transition: ViewTransition<'_>, card: CardId) -> Element<'s
     let send = match transition {
         ViewTransition::CheckingAccountUsage
         | ViewTransition::ChoosingAccount
-        | ViewTransition::PreparingAutomaticDraft => PendingSend::Waiting,
+        | ViewTransition::PreparingAutomaticDraft => Some(PendingSend::Waiting),
         ViewTransition::MovingAccount {
             send: Some(send), ..
-        } => send,
-        ViewTransition::ConnectingToPage { sends: true, .. } => PendingSend::Waiting,
-        _ => return body(text),
+        } => Some(send),
+        ViewTransition::ConnectingToPage { sends: true, .. } => Some(PendingSend::Waiting),
+        ViewTransition::WaitingForWorkspace
+        | ViewTransition::ConnectingToPage {
+            attaching: Some(Attaching::Choice),
+            ..
+        } => return body(text),
+        _ => None,
     };
     let mut row = widget::row::with_capacity(3)
         .push(crate::ui_controls::activity_spinner(
@@ -228,7 +233,7 @@ fn transition_status(transition: ViewTransition<'_>, card: CardId) -> Element<'s
                 .width(Length::Fill),
         );
     // Once cancelled, the move's answer is all that is left to wait for.
-    if send == PendingSend::Waiting {
+    if send == Some(PendingSend::Waiting) {
         row = row.push(
             crate::ui_controls::button::secondary("Cancel")
                 .on_press(action(Action::CancelAutomaticSend(card))),
