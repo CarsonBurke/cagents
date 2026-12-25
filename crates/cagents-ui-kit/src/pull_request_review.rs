@@ -1661,6 +1661,9 @@ pub struct AppliedRepositoryEffects {
     pub ask_agent: Option<AgentAsk>,
     /// What was refused that the review may not show, if anything (last wins).
     pub refused: Option<String>,
+    /// Gives the keyboard to a comment that waited for its changes, for the
+    /// shell to run unless the person is in another pane by now.
+    pub focus: ActionTask,
 }
 
 impl State {
@@ -1689,6 +1692,7 @@ impl State {
             steward: None,
             ask_agent: None,
             refused: None,
+            focus: ActionTask::none(),
         };
         // Before the file an effect opens is shown, or not, for them.
         runtime.set_discussed_files(self.discussed_files());
@@ -1773,9 +1777,9 @@ impl State {
             let action = self.step_past_changes(action, runtime);
             self.update(action)
         };
-        let applied = self.apply_repository_effects(card, runtime);
-        let settled = self.changes_read(runtime);
-        (ActionTask::batch([task, settled]), applied)
+        let mut applied = self.apply_repository_effects(card, runtime);
+        applied.focus = self.changes_read(runtime);
+        (task, applied)
     }
 
     /// Turns a step past the changes of the file `runtime` shows into opening
@@ -3925,11 +3929,13 @@ impl State {
     /// directory. Folders start open and may be folded independently. Beneath
     /// it, where it moves no row, is the way to a comment left half written.
     ///
+    /// `room` is what the file shown beside it leaves for that comment, and
     /// `chords` are the shell's bindings for the review's commands, which the
     /// controls that run them show in their tooltips.
     pub fn file_list(
         &self,
         modal_open: bool,
+        room: crate::repository_widget::CommentRoom,
         chords: &crate::shortcut_hints::EditorChords,
     ) -> Element<'_, Action> {
         let toggle_viewed = chords.toggle_viewed.clone();
@@ -4019,7 +4025,7 @@ impl State {
             .push(toolbar)
             .push(widget::container(widget::column::with_children(status)).padding([0.0, space::M]))
             .push(list)
-            .push_maybe(self.left_draft_notice(modal_open))
+            .push_maybe(self.left_draft_notice(modal_open, room))
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
