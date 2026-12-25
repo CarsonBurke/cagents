@@ -3823,6 +3823,40 @@ impl Highlight {
 }
 pub(super) type HighlightResult = Ready<Result<Highlight, RawFailure>>;
 impl Cagents {
+    /// Escape on a chat pane with Find open closes Find once nothing drawn
+    /// over the transcript, such as a menu or an open image, answers it first.
+    /// A control that took the key, such as the Find field or the composer,
+    /// answers it itself.
+    pub(in crate::app) fn pane_find_key(
+        &mut self,
+        event: &iced::keyboard::Event,
+        captured: bool,
+    ) -> Option<(Task<Message>, Projection)> {
+        if captured
+            || !is_escape_press(event)
+            || self.input_focus.input_trace.escaped_outside_panes()
+        {
+            return None;
+        }
+        let card = self.workspace.focused()?;
+        if !self.card_holds_keyboard(card) {
+            return None;
+        }
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
+            return None;
+        };
+        runtime.find.as_ref()?;
+        if runtime.pressed_again() {
+            crate::interaction::spend_answer_key();
+            return Some((Task::none(), Projection::Unchanged));
+        }
+        let target = runtime.target;
+        Some((
+            self.handle_chat_ui(Action::CloseFind(target)),
+            Projection::Full,
+        ))
+    }
+
     pub(super) fn find_highlight(&mut self, target: Target, id: u64) -> Task<Message> {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();

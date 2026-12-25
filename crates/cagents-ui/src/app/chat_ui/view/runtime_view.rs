@@ -3931,6 +3931,7 @@ impl Runtime {
                 !recall_newer && (self.newest_take_back().is_some() || self.awaits_recall());
             let take_back_all = self.take_back_all_answers();
             let side_question = self.side_question.is_some();
+            let finding = self.find.is_some();
             let answers_requests = available && self.control_for_keys().is_some();
             let subagent_shown = self.selected_subagent.is_some();
             // Finishing counts too: an Escape pressed again while the last
@@ -4098,6 +4099,16 @@ impl Runtime {
                         return Some(text_editor::Binding::Custom(action(
                             Action::DismissSideQuestion(target),
                         )));
+                    }
+                    // An open Find bar sits over the conversation too, and
+                    // closes before a running turn is interrupted.
+                    if finding
+                        && !picking
+                        && matches!(completion_key(&press), Some(CompletionKey::Dismiss))
+                    {
+                        return Some(text_editor::Binding::Custom(action(Action::CloseFind(
+                            target,
+                        ))));
                     }
                     // A subagent's transcript is shown in the conversation's
                     // place, and goes back to it before the turn is
