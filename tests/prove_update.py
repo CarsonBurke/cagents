@@ -387,6 +387,26 @@ class Strikes(unittest.TestCase):
         self.assertEqual(first, second)
 
 
+class SavedText(unittest.TestCase):
+    def lost(self, **options):
+        run = proof.Proof.__new__(proof.Proof)
+        run.options = SimpleNamespace(**{"way": "update", "strikes": None, "install": None, **options})
+        run.transcript_metrics = {"term-1": {"gaps": []}, "term-2": {"gaps": [(179, 181)]}}
+        failures = []
+        run.record_failure = lambda kind, area, detail, **_: failures.append((kind, detail))
+        run.verify_saved_text()
+        return failures
+
+    def test_a_line_that_was_not_written_out_is_a_failure(self):
+        lost = [("terminal_text_lost", "term-2: line 179 is followed by 181 in what is saved of it")]
+        self.assertEqual(self.lost(), lost)
+        self.assertEqual(self.lost(way="kill", install="release"), lost)
+
+    def test_a_killed_service_may_leave_some_out(self):
+        self.assertEqual(self.lost(strikes=1), [])
+        self.assertEqual(self.lost(way="kill"), [])
+
+
 class Steps(unittest.TestCase):
     def test_the_last_start_that_is_over_names_its_parts(self):
         said = "".join(

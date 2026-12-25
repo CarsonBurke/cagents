@@ -1296,6 +1296,7 @@ class Proof(torture.TortureRun):
     def settle_and_verify_end(self):
         self.verify_others()
         super().settle_and_verify_end()
+        self.verify_saved_text()
         typed = self.typist["received"].read_text(encoding="utf-8").splitlines()
         for issue in typing_issues(typed, self.typist["answered"], self.typist["unanswered"]):
             self.record_failure("typing_differs", "terminals", issue)
@@ -1311,6 +1312,15 @@ class Proof(torture.TortureRun):
         if self.past and (left := count_past(self.workspace_db_path)) != self.past:
             self.record_failure("past_differs", "chats", f"{self.past} old agents and runs were there, now {left}")
         self.verify_version()
+
+    def verify_saved_text(self):
+        """A service that is asked to make way writes out what its terminals showed. Only a killed one can't."""
+        if self.options.strikes or self.options.way == "kill" and not self.options.install:
+            return
+        for name, saved in self.transcript_metrics.items():
+            for before, after in saved["gaps"]:
+                self.record_failure("terminal_text_lost", "terminals",
+                                    f"{name}: line {before} is followed by {after} in what is saved of it")
 
     def verify_version(self):
         """The last switch still holds, also once the version's trial is over, in which it can be given up."""
