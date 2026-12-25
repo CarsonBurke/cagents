@@ -653,7 +653,13 @@ impl Cagents {
     /// The preview's account of the chosen conversation, a line each, for a
     /// panel too narrow to show it beside the list.
     fn resume_details<'a>(&'a self, row: &'a Row, now: i64) -> Element<'a, Message> {
-        let mut about = resume_identity(row);
+        // First, as the end of a long line fades out.
+        let ends = row.unsent.as_ref().and_then(|unsent| unsent.ends(now));
+        let mut about: Vec<_> = ends
+            .map(|day| format!("Kept until {day}"))
+            .into_iter()
+            .collect();
+        about.extend(resume_identity(row));
         about.extend(resume_facts(row, now));
         let mut lines: Vec<Element<'a, Message>> = vec![
             FadeText::caption(about.join(" · "))
