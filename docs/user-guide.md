@@ -2509,6 +2509,8 @@ and `/goal pause`, `/goal resume` and `/goal clear` pause it, carry on and drop
 it; each also works while Codex is busy. A new goal replaces the old one.
 Stopping Codex pauses its goal too, as does an update that interrupts it or a
 message that does, until you send `/goal resume`. Closing the chat doesn't.
+A chat joined to a shared Codex daemon can leave its goal working there after it
+is closed.
 A goal stopped by a usage limit goes on when its chat carries on by itself on
 the same account.
 A goal belongs to the account it was set on: after moving the chat to another
