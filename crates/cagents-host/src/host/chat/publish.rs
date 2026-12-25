@@ -435,7 +435,7 @@ fn start_publishing_inner(
         codex_reconnect::require_current_binding(host, client, &session)?;
     }
     let mut source_process = None;
-    let mut resolved_restart_recipe = None;
+    let mut source_recipe = None;
     let mut source_fresh = None;
     let mut source_environment = BTreeMap::new();
     let mut source_transient = None;
@@ -495,7 +495,6 @@ fn start_publishing_inner(
                 ));
             }
         }
-        source_process = Some(process);
         if let Some(restart) = restart_launch {
             if fresh.is_some()
                 || restart.provider != session.launch.provider
@@ -509,11 +508,23 @@ fn start_publishing_inner(
                     "Restored source differs from its exact confirmed restart recipe",
                 ));
             }
-            resolved_restart_recipe = Some(recipe);
         } else {
-            session.launch.recipe = recipe;
+            session.launch.recipe = recipe.clone();
             session.launch.session_id = fresh.is_none().then_some(id);
+            // What somebody chose in the terminal since it started counts here
+            // too.
+            if let Some(mode) = super::super::agent_execution::continuation::narrowed_in_terminal(
+                &process,
+                &session.launch,
+            ) && !chat::apply_claude_permission_mode(&mut session.launch.recipe, &mode)
+            {
+                return Err(unavailable(
+                    "The terminal's permission mode can't be kept in chat.",
+                ));
+            }
         }
+        source_process = Some(process);
+        source_recipe = Some(recipe);
         source_fresh = fresh;
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         validate_proof(Some(proof), state.proof())?;
@@ -1322,10 +1333,7 @@ fn start_publishing_inner(
                     source_transient.as_ref().map(|environment| &environment.0),
                 )?;
             if source_process.as_ref() != Some(&current_process)
-                || &current_recipe
-                    != resolved_restart_recipe
-                        .as_ref()
-                        .unwrap_or(&session.launch.recipe)
+                || source_recipe.as_ref() != Some(&current_recipe)
                 || current_fresh != source_fresh
                 || current_execution != source_execution
             {

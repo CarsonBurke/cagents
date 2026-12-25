@@ -45,7 +45,9 @@ use crate::{
     agent_execution::{
         Agent, Authority, HostedSession, Lineage, State as RunState, Update,
         directory::UsageLimit,
-        permission::{acts_unasked, allows_no_more, goes_on_without},
+        permission::{
+            LiveModeOutcome, acts_unasked, allows_no_more, claude_terminal_mode, goes_on_without,
+        },
     },
     chat::{
         self, Command,
@@ -63,7 +65,7 @@ use crate::{
         state::LinedUp,
         unfinished::{self, Who},
     },
-    model::{AgentId, LaunchRecipe, RunId, TerminalId},
+    model::{AgentId, LaunchRecipe, RunId, TerminalId, agent_recovery::AgentProcess},
     moment::{Calendar, timestamp_ms},
     terminal_ipc::{
         ProtocolError, ProtocolErrorCode, ServerResponse,
@@ -5511,6 +5513,26 @@ pub(in crate::host) fn taken_over(host: &SharedHost, session: &chat::Session) {
     {
         tracing::warn!(chat = %session.id, %error, "cannot save that a terminal has a conversation's permission mode");
     }
+}
+
+/// The permission mode the conversation of `launch` goes on with in a chat,
+/// where somebody chose one in its terminal since the agent `process` started
+/// there, and that allows less than the launch. Claude Code's own record names
+/// it. One that can't be told from there counts as asking.
+pub(in crate::host) fn narrowed_in_terminal(
+    process: &AgentProcess,
+    launch: &chat::Launch,
+) -> Option<String> {
+    let provider = launch.provider;
+    let since_it_started = || {
+        claude_terminal_mode(&process.recovery, (process.pid, process.start))
+            != LiveModeOutcome::NoFreshMode
+    };
+    if provider != Provider::Claude || !since_it_started() {
+        return None;
+    }
+    let mode = super::transcript::last_mode(launch).unwrap_or_else(|| "manual".to_owned());
+    allows_less(provider, &mode, &starts_in(&launch.recipe, provider)).then_some(mode)
 }
 
 /// The permission mode the conversation of `session` goes on with in a
