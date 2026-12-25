@@ -604,7 +604,7 @@ impl Continuations {
             && live.as_ref().is_some_and(|(_, _, _, handle)| {
                 still_says_limit(wait.session.launch.provider, handle)
             });
-        let reread = match self.due(host, &wait, &followed, lifted, now)? {
+        let reread = match self.due(host, &wait, &followed, original, lifted, now)? {
             Ok(reread) => reread,
             Err(at) => return Ok(Look::At(Some(at))),
         };
@@ -647,6 +647,7 @@ impl Continuations {
         host: &SharedHost,
         wait: &LimitWait,
         followed: &Followed,
+        original: bool,
         lifted: bool,
         now: u64,
     ) -> Result<Result<bool, u64>, String> {
