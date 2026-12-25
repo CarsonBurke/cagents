@@ -2847,3 +2847,36 @@ fn a_channel_verb_resolves_every_channel_it_names() {
         } if channel == two
     ));
 }
+
+#[test]
+fn terminal_write_types_its_text_and_presses_enter_where_asked() {
+    use clap::Parser as _;
+    let typed = |argv: &[&str]| {
+        let id = cagents::model::TerminalId::new().to_string();
+        let argv = ["cagents", "terminal", "write", &id]
+            .into_iter()
+            .chain(argv.iter().copied());
+        let super::TopCommand::Terminal {
+            command:
+                super::TerminalCommand::Write {
+                    text, file, enter, ..
+                },
+        } = super::Cli::try_parse_from(argv).unwrap().command
+        else {
+            panic!("terminal write");
+        };
+        String::from_utf8(super::terminal_input(text, file, enter).unwrap()).unwrap()
+    };
+    assert_eq!(typed(&["npm test"]), "npm test");
+    assert_eq!(typed(&["npm test", "--enter"]), "npm test\r");
+    assert_eq!(typed(&["--enter", "-y"]), "-y\r");
+    assert_eq!(typed(&["--enter"]), "\r");
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), "one\ntwo\n").unwrap();
+    let path = file.path().to_str().unwrap();
+    assert_eq!(typed(&["--file", path]), "one\ntwo\n");
+    assert_eq!(typed(&["--file", path, "--enter"]), "one\ntwo\r");
+
+    let id = cagents::model::TerminalId::new().to_string();
+    assert!(super::Cli::try_parse_from(["cagents", "terminal", "write", &id]).is_err());
+}

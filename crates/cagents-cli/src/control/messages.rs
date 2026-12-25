@@ -117,6 +117,7 @@ pub(super) fn inbox(arguments: InboxArgs) -> Result<CommandOutput, AppError> {
     } else {
         client.read(query)?
     };
+    let timed_out = arguments.wait && messages.is_empty();
     let human = if messages.is_empty() {
         "No new messages".to_owned()
     } else {
@@ -124,10 +125,14 @@ pub(super) fn inbox(arguments: InboxArgs) -> Result<CommandOutput, AppError> {
         lines.push(reply_hint(&super::format::program(), &messages));
         lines.join("\n\n")
     };
+    let mut data = json!({ "messages": messages });
+    if timed_out {
+        data["outcome"] = json!("timed_out");
+    }
     Ok(CommandOutput {
         command: "inbox",
         human,
-        data: json!({ "messages": messages }),
+        data,
     })
 }
 
@@ -266,6 +271,7 @@ fn converse(
     // The daemon holds no reply for an asker no one can answer yet.
     if sent.message.wait_until_ms.is_none() {
         data["replies"] = json!([]);
+        data["outcome"] = json!("pending");
         return Ok(CommandOutput {
             command,
             human: format!(
@@ -306,16 +312,17 @@ fn converse(
                 data,
             })
         }
-        None => Err(AppError::new(
-            "timeout",
-            format!(
+        None => Err(AppError {
+            kind: "timeout",
+            message: format!(
                 "{}\nNo reply within {timeout} s; a later reply arrives as a message.\n{}",
                 delivery_lines(&handed),
                 super::format::hint(&[
                     (format!("{} inbox", super::format::program()), "reads it",)
                 ])
             ),
-        )),
+            details: Some(json!({ "sent": data })),
+        }),
     }
 }
 

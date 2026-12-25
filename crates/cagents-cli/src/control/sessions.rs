@@ -420,8 +420,8 @@ fn format_member_line(member: &Member) -> String {
         }
         extras.push(label);
     }
-    if let Some(request) = &member.request {
-        extras.push(format!("needs: {}", request.summary));
+    if let Some(needs) = needs(member) {
+        extras.push(format!("needs: {needs}"));
     }
     extras.extend(left_going(member, now_ms()));
     if extras.is_empty() {
@@ -942,6 +942,7 @@ pub(super) fn session_row(
             "state",
             member.state_label().map(|state| state.replace(' ', "_")),
         )
+        .put("needs", needs(member))
         .put("background", left_going(member, now))
         .put("title", &entry.title)
         .put("project", &entry.project_name)
@@ -1354,6 +1355,12 @@ impl<'a> From<&'a Member> for Row<'a> {
     }
 }
 
+/// What a session waits for the person, or its owner, to answer.
+fn needs(member: &Member) -> Option<&str> {
+    let request = member.request.as_ref().filter(|_| !member.exited)?;
+    Some(&request.summary)
+}
+
 /// What an agent that does nothing itself left running, or when it runs
 /// again, in the words every view says it.
 pub(super) fn left_going(member: &Member, now: u64) -> Option<String> {
@@ -1699,6 +1706,12 @@ fn context_parts(
     let mut context = Vec::new();
     if let Some(limit) = row.limit {
         context.push(Part::Kept(stopped_phrase(limit, now)));
+    }
+    if let Some(needs) = needs(row.member) {
+        context.push(Part::Kept(format!(
+            "needs: {}",
+            super::format::plain(needs)
+        )));
     }
     if row.limit.is_none()
         && let Some(going) = left_going(row.member, now)
