@@ -15,9 +15,11 @@ use std::{
 };
 
 mod abandoned;
+mod hidden;
 mod record;
 
 pub use abandoned::{abandoned, forget};
+pub use hidden::hidden_edit;
 pub use record::{MissingWorktree, record_loss, unfinished_operation};
 
 #[derive(Debug, thiserror::Error)]

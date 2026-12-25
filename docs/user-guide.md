@@ -187,7 +187,9 @@ To be asked instead, turn off **Trust your projects in chats** under **Settings 
   the branch's work is also somewhere else, and ticks it when its pull request
   has merged. The primary worktree cannot be deleted, nor one locked with
   `git worktree lock`; a lock that an interrupted creation left behind is
-  cleared for you. Pending editor saves must finish first.
+  cleared for you. Pending editor saves must finish first. **Delete worktree** in
+  a device's own worktree tools asks in the same dialog, so its repository has to
+  be open as a project.
 - Contextual external-editor icons open the current project, worktree, or file
   in your external editor.
 

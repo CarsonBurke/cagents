@@ -1200,6 +1200,52 @@ fn worktree_that_left_a_commit(root: &std::path::Path) -> (PathBuf, String) {
     (checkout, left.trim_end().to_owned())
 }
 
+/// Git takes an edit it was told not to look for as no change, and would
+/// delete it.
+#[test]
+fn a_removal_refuses_edits_git_was_told_to_ignore() {
+    let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+        module_path!(),
+        "::a_removal_refuses_edits_git_was_told_to_ignore"
+    )) else {
+        return;
+    };
+    let directory = crate::repository::retained_managed_fixture_directory();
+    let root = &directory.path().canonicalize().unwrap();
+    git_output(root, &["init", "-q", "-b", "main"]);
+    git_output(root, &["config", "user.name", "Test"]);
+    git_output(root, &["config", "user.email", "test@example.invalid"]);
+    for file in ["assumed", "skipped", "plain"] {
+        std::fs::write(root.join(file), "committed\n").unwrap();
+    }
+    git_output(root, &["add", "."]);
+    git_output(root, &["commit", "-m", "initial"]);
+    let add = ["worktree", "add", "-b", "feature", ".worktrees/feature"];
+    git_output(root, &add);
+    let checkout = root.join(".worktrees/feature");
+    git_output(
+        &checkout,
+        &["update-index", "--assume-unchanged", "assumed"],
+    );
+    git_output(&checkout, &["update-index", "--skip-worktree", "skipped"]);
+
+    // The flags alone lose nothing.
+    check_removable_worktree(root, &checkout).unwrap();
+    for file in ["assumed", "skipped"] {
+        std::fs::write(checkout.join(file), "edited here\n").unwrap();
+        assert_eq!(git_output(&checkout, &["status", "--porcelain"]), b"");
+        let error = PreparedWorktreeRemoval::prepare(root.clone(), "feature")
+            .unwrap()
+            .ensure_removable()
+            .unwrap_err();
+        assert!(error.starts_with(file), "{error}");
+        std::fs::write(checkout.join(file), "committed\n").unwrap();
+    }
+    // Neither does a file that isn't there, as in a sparse checkout.
+    std::fs::remove_file(checkout.join("skipped")).unwrap();
+    check_removable_worktree(root, &checkout).unwrap();
+}
+
 /// The snapshots there are, once everything that no ref holds is dropped.
 fn snapshots_after_expiry(root: &std::path::Path) -> Vec<String> {
     git_output(root, &["reflog", "expire", "--expire=now", "--all"]);

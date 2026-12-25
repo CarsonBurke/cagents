@@ -1539,6 +1539,15 @@ fn check_removable_worktree(
                 .into(),
         );
     }
+    if let Some(file) = worktree_snapshot::hidden_edit(destination, &cancellation)
+        .map_err(|error| error.to_string())?
+    {
+        return Err(format!(
+            "{file} was edited, though Git is told to ignore changes to it. Copy what you need \
+             from it, then put the file back as it was, or use git worktree remove in a terminal \
+             on the device."
+        ));
+    }
     let git = crate::project_location::git_directories(destination).ok_or(WORKTREE_CHANGED)?;
     // No removal here takes the branch along.
     let abandoned =

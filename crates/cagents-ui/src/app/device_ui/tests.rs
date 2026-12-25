@@ -5633,6 +5633,75 @@ fn a_created_device_worktree_waits_for_its_own_listing() {
     assert_eq!(app.active_workspace.as_deref(), Some(linked.as_path()));
 }
 
+/// Device tools delete a worktree the sidebar doesn't list yet in the same
+/// dialog as its row would, once the device has listed it. No name reaches
+/// Git unasked.
+#[test]
+fn a_device_worktree_named_before_its_listing_is_asked_about() {
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let project = ListedProject::install(&mut app);
+    let linked = project.main.join(".worktrees/topic");
+    let remove = |app: &mut Cagents, directory: &Path, name: &str| {
+        app.device_ui.open = true;
+        app.device_ui.busy = false;
+        app.device_ui.directory = directory.to_path_buf();
+        drop(app.update_device(Action::Git(GitOperation::RemoveWorktree {
+            name: name.into(),
+        })));
+        assert!(app.device_ui.pending.is_none(), "{name}");
+    };
+    let row = |path: &Path, branch: &str| crate::device_service::NavigationWorktree {
+        path: path.to_path_buf(),
+        branch: Some(format!("refs/heads/{branch}")),
+        ..Default::default()
+    };
+    let list = |app: &mut Cagents, worktrees| {
+        let generation = app.repository_load.generations[&project.id];
+        drop(app.device_project_loaded(
+            project.id,
+            generation,
+            Ok(crate::device_service::Navigation {
+                repository: project.key.clone(),
+                worktrees,
+            }),
+        ));
+        assert!(app.device_ui.entering.is_none());
+    };
+
+    // Neither a name that can't be one nor a folder that is no open project
+    // reads anything; the tools stay and say why.
+    for (directory, name) in [
+        (project.main.as_path(), "../topic"),
+        (Path::new("/srv/device-only/elsewhere"), "topic"),
+    ] {
+        remove(&mut app, directory, name);
+        assert!(app.device_ui.open, "{name}");
+        assert!(app.device_ui.notice.take().is_some(), "{name}");
+        assert!(app.device_ui.entering.is_none(), "{name}");
+    }
+
+    // A name the device doesn't list either is only said to be missing.
+    let workspace_before = app.active_workspace.clone();
+    remove(&mut app, &project.main, "topic");
+    assert!(!app.device_ui.open);
+    assert!(app.sidebar_model.project(project.id).unwrap().reloading);
+    list(&mut app, vec![row(&project.main, "main")]);
+    assert!(!app.project_ui.modal_open());
+    assert!(noticed(
+        &app,
+        "The device lists no worktree with this name in the project."
+    ));
+
+    remove(&mut app, &project.main, " topic ");
+    assert!(!app.project_ui.modal_open());
+    list(
+        &mut app,
+        vec![row(&project.main, "main"), row(&linked, "topic")],
+    );
+    assert!(app.project_ui.modal_open());
+    assert_eq!(app.active_workspace, workspace_before);
+}
+
 #[test]
 fn choosing_a_project_on_a_device_closes_once_the_project_opens() {
     const CHILD: &str = "CAGENTS_TEST_REMOTE_CHOOSE_PROJECT";
