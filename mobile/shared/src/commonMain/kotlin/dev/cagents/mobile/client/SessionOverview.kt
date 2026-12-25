@@ -68,7 +68,7 @@ data class SessionOverview(
                 .values
             // A session that is working again has moved past its last outcome.
             val outcomes = outcomeNotices
-                .filter { notice -> bySession[notice.session]?.let { it.activity != Activity.Working || it.exited } == true }
+                .filter { notice -> bySession[notice.session]?.let { !it.atWork } == true }
                 .distinctBy { it.session }
                 .associateBy { it.session!! }
 
@@ -83,9 +83,7 @@ data class SessionOverview(
             } + waiting.map { AttentionItem.Waiting(it) }
 
             val listed = entries.filterNot { it.session.activity == Activity.Waiting && !it.session.exited }
-            val (working, rest) = listed.partition {
-                it.session.activity == Activity.Working && !it.session.exited
-            }
+            val (working, rest) = listed.partition { it.session.atWork }
             return SessionOverview(
                 attention = attention,
                 working = working.sortedWith(compareBy(newestFirst) { it.session }),

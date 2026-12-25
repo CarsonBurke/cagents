@@ -4,18 +4,20 @@ use super::*;
 
 impl Runtime {
     pub(in crate::app) fn refresh(&mut self) {
+        self.refresh_transcript();
+    }
+
+    /// [`Self::refresh`], saying whether it passed over the transcript.
+    pub(super) fn refresh_transcript(&mut self) -> TranscriptPass {
         self.prepare_local_prompt();
         self.refresh_session();
-        self.refresh_snapshot();
-        // They see all of it now, so what comes next comes in sight.
-        if self.is_visible()
-            && self.reader().is_some_and(|handle| !handle.is_behind())
-            && self.shows_publication()
-        {
-            self.scroll_memory.look_away(None);
-        }
+        let pass = self.refresh_snapshot();
+        self.look_back();
         self.release_refused_send();
         self.settle_draft_echo();
+        // The draft they join may have waited for that.
+        self.put_answers_back();
+        pass
     }
 
     /// [`Self::refresh`] unless the client's publication is the one already
@@ -38,15 +40,15 @@ impl Runtime {
                 .is_some_and(|(snapshot, _)| self.logical_prose.has_projected(&snapshot))
     }
 
-    pub(in crate::app) fn refresh_snapshot(&mut self) {
+    pub(in crate::app) fn refresh_snapshot(&mut self) -> TranscriptPass {
         if self.retains_source_body() {
             // Warmth only owns disposable rendering. The retired source can
             // no longer hydrate this window, so neither eviction nor later
             // metadata from its connected client may replace it or its clock.
             if self.visible.load(Ordering::Relaxed) && self.presentation_evicted {
-                self.install_presented_snapshot(self.snapshot.clone(), self.source_clock);
+                return self.install_presented_snapshot(self.snapshot.clone(), self.source_clock);
             }
-            return;
+            return TranscriptPass::Skipped;
         }
         if self.warm.is_some()
             && self
@@ -68,7 +70,7 @@ impl Runtime {
             // Nothing it reads is prepared where nobody sees it. A chat only
             // waiting for an answer shows what it read once it is shown.
             if !self.sends_while_hidden() {
-                return;
+                return TranscriptPass::Skipped;
             }
             // One with queued work acts on its metadata meanwhile, so it goes
             // cold and follows that as any other hidden chat does.
@@ -79,19 +81,21 @@ impl Runtime {
                 .reader()
                 .and_then(|handle| handle.hidden_snapshot_with_clock())
             {
-                self.install_snapshot(snapshot, clock);
+                return self.install_snapshot(snapshot, clock);
             }
-            return;
+            return TranscriptPass::Skipped;
         }
         let Some(handle) = self.reader() else {
-            return;
+            return TranscriptPass::Skipped;
         };
         if let Some((snapshot, source_clock)) = handle.resident_snapshot_with_clock() {
-            self.install_snapshot(snapshot, source_clock);
+            self.install_snapshot(snapshot, source_clock)
         } else if !handle.is_connected() && self.presentation_evicted {
             // A failed hide can leave the client with metadata while this
             // runtime still owns its last already-presented publication.
-            self.install_presented_snapshot(self.snapshot.clone(), self.source_clock);
+            self.install_presented_snapshot(self.snapshot.clone(), self.source_clock)
+        } else {
+            TranscriptPass::Skipped
         }
     }
 
@@ -101,8 +105,11 @@ impl Runtime {
         &mut self,
         mut snapshot: Arc<Snapshot>,
         source_clock: Option<chat::client::SourceClock>,
-    ) {
+    ) -> TranscriptPass {
         snapshot = self.over_saved_view(snapshot);
+        if self.outlived_error(&snapshot) {
+            self.error = None;
+        }
         // Hidden publications number new children too, so a child keeps the
         // number it first appeared with for as long as it stays listed.
         self.child_ordinals.observe(&snapshot.subagents);
@@ -140,16 +147,19 @@ impl Runtime {
                 .retain(|stop| stop.scheduled(&snapshot.schedule, now));
         }
         if !self.presents() {
+            self.settle_recalls(&snapshot);
             self.observe_plan(&snapshot);
+            self.keep_answers_of_gone_questions(&snapshot);
             self.release_transcript_presentation();
             self.settle_commands(&snapshot, false);
-            Arc::make_mut(&mut snapshot).evict_transcript();
+            self.observe_turn_start(&snapshot);
+            Snapshot::evict_shared_transcript(&mut snapshot);
             // Evicted, its agents have no transcripts to scan.
             self.agent_work.observe(&snapshot.subagents);
             self.snapshot = snapshot;
             self.set_source_clock(source_clock);
             self.follow_agents_hold();
-            return;
+            return TranscriptPass::Skipped;
         }
         let snapshot = self.logical_prose.project(snapshot);
         self.prose_layout = self.logical_prose.layout();
@@ -159,11 +169,29 @@ impl Runtime {
             self.agent_work.observe(&snapshot.subagents);
             self.pull_request_tooled
                 .observe(self.session.id, &self.snapshot, &snapshot);
+            self.observe_turn_start(&snapshot);
         }
-        self.install_presented_snapshot(snapshot, source_clock);
+        let pass = self.install_presented_snapshot(snapshot, source_clock);
         // A subagent that appeared under a resting pointer keeps the row it
         // appeared in until the pointer leaves.
         self.follow_agents_hold();
+        pass
+    }
+
+    /// Whether this window's own error is about an earlier turn than the one
+    /// `snapshot` has begun. The daemon drops its copy then, and this one
+    /// would have every later turn end with an error. One that the daemon
+    /// still reports stays, as does one that keeps the chat from going on.
+    fn outlived_error(&self, snapshot: &Snapshot) -> bool {
+        self.error.is_some()
+            && self.error != snapshot.error
+            && snapshot.turn_generation > self.snapshot.turn_generation
+            && snapshot.session_id.is_some()
+            && snapshot.session_id == self.snapshot.session_id
+            && self.connected()
+            && self.start_blocked.is_none()
+            && !self.capacity_refused()
+            && !self.identity_refused()
     }
 
     /// Note the turn in which `snapshot`'s plan changed, returning whether the
@@ -179,14 +207,52 @@ impl Runtime {
         pinned
     }
 
+    /// Note when the turn `snapshot` is in was asked for. An agent can also
+    /// begin one by itself, long after the newest message, and that message
+    /// may have been stopped before it had any answer. So only one that is
+    /// seen to arrive counts, and no longer than the turn it arrived for.
+    fn observe_turn_start(&mut self, snapshot: &Snapshot) {
+        let before = &self.snapshot;
+        if !snapshot.busy || snapshot.turn_generation != before.turn_generation {
+            self.turn_began = None;
+        }
+        if !snapshot.busy || snapshot.has_later || before.has_later {
+            return;
+        }
+        // Work done in the background is reported as the person's too, but
+        // begins nothing they asked for.
+        let items = &snapshot.items;
+        let newest = items
+            .iter()
+            .rposition(|item| item.reader_message() && !item.steered());
+        let Some(at) = newest else { return };
+        let asked = &items[at];
+        let arrived = match before.items.last() {
+            // An older page brings messages too, but above what was shown.
+            Some(last) => {
+                snapshot.turn_generation <= before.turn_generation.saturating_add(1)
+                    && before.items.iter().rev().all(|item| item.id != asked.id)
+                    && items[..at].iter().rev().any(|item| item.id == last.id)
+            }
+            // Nothing was here to compare with, unless the chat only begins.
+            None => items.len() == 1 && !snapshot.has_earlier && snapshot.turn_generation <= 1,
+        };
+        if arrived {
+            self.turn_began = asked.started_at.or(asked.at);
+        }
+    }
+
     /// Rebuild disposable presentation from a publication that is already
     /// projected. In particular a frozen Resume source has no raw-part owner
     /// or cache-only read subscription left to recreate.
+    ///
+    /// A publication already shown, with every message prepared or on its way,
+    /// skips the pass over the transcript.
     pub(in crate::app) fn install_presented_snapshot(
         &mut self,
         mut snapshot: Arc<Snapshot>,
         source_clock: Option<chat::client::SourceClock>,
-    ) {
+    ) -> TranscriptPass {
         let plan_was_pinned = self.observe_plan(&snapshot);
         let page_requested = self.page_request.is_some();
         if snapshot.history.unfetched != self.snapshot.history.unfetched {
@@ -220,7 +286,7 @@ impl Runtime {
                 .iter()
                 .all(|item| self.presentation_cache().contains_key(self.cache_key(item)))
         {
-            return;
+            return TranscriptPass::Skipped;
         }
         self.hold_results_in_view();
         if self.finished_stamp.as_ref().map(|stamp| stamp.at) != snapshot.finished_at {
@@ -574,15 +640,14 @@ impl Runtime {
                 }
             }
         }
-        self.answers
-            .retain(|(id, _), _| snapshot.requests.iter().any(|request| &request.id == id));
+        self.keep_answers_of_gone_questions(&snapshot);
         self.denial_notes
             .retain(|id| snapshot.requests.iter().any(|request| &request.id == id));
         for request in &snapshot.requests {
             for field in &request.fields {
                 self.answers
                     .entry((request.id.clone(), field.id.clone()))
-                    .or_insert_with(|| unsent_answers::initial(field));
+                    .or_insert_with(|| FieldValue::initial(field));
             }
         }
         self.request_cards
@@ -593,7 +658,12 @@ impl Runtime {
             && self.composer.text().trim().is_empty()
             && let Some(text) = &snapshot.composer
         {
-            self.replace_draft(text_editor::Content::with_text(text));
+            // A picture may still be loading into the empty draft.
+            self.insert_in_draft(
+                text_editor::Content::with_text(text),
+                0,
+                attachment_draft::Side::Before,
+            );
         }
         if snapshot.session_id.is_some() || self.snapshot.session_id.is_some() {
             self.session.launch.session_id = snapshot.session_id.clone();
@@ -771,5 +841,6 @@ impl Runtime {
         self.refresh_failure_ui();
         images::sync(self);
         self.refresh_find();
+        TranscriptPass::Made
     }
 }

@@ -19,6 +19,9 @@ names them the same way but keeps Cargo's status: those builds must still
 run. A --message-format other than `human` or `short`, such as JSON, is
 passed through untouched, with nothing filtered.
 
+A `test` command ends by saying how many tests ran. It exits 1 when none did, or
+when a test name it was given matches none, though Cargo succeeds then.
+
 The workspace is the one Cargo uses from the current directory, so a
 checkout other than this script's is judged by its own members. --gate runs
 that checkout's scripts/cargo-gate in place of this one's, as
@@ -45,6 +48,7 @@ sys.path.insert(0, str(HERE))
 # change the checkout: the runner's freshness check would then see an edit and
 # rebuild on the next launch.
 sys.dont_write_bytecode = True
+import cargo_tests
 import cargo_warnings
 
 PROGRAM = "cargo-lane"
@@ -82,8 +86,8 @@ def plural(count, noun):
     return f"{count} {noun}{'s' * (count != 1)}"
 
 
-def run(command, warnings, show_vendored):
-    """Runs the gate, relaying its output; returns its exit status. Without
+def run(command, warnings, show_vendored, tests=None):
+    """Runs the gate, relaying its output and counting TESTS in it; returns its exit status. Without
     WARNINGS to read from it, the output goes straight out."""
     started = []
 
@@ -115,6 +119,8 @@ def run(command, warnings, show_vendored):
             if kind == cargo_warnings.OUTPUT:
                 sys.stdout.buffer.write(text)
                 sys.stdout.buffer.flush()
+                if tests:
+                    tests.read(text)
             elif kind in (cargo_warnings.DIAGNOSTIC, cargo_warnings.OWN) or (
                     kind == cargo_warnings.VENDORED and show_vendored):
                 sys.stderr.write(text)
@@ -148,7 +154,8 @@ def lane(gate, arguments, allow_warnings):
         packages = None
     warnings = cargo_warnings.Warnings(packages)
     show_vendored = os.environ.get("CAGENTS_VENDORED_WARNINGS") == "1"
-    status = run(command, warnings, show_vendored)
+    tests = cargo_tests.Count() if arguments[0] in ("test", "t") else None
+    status = run(command, warnings, show_vendored, tests)
     if warnings.vendored and not show_vendored:
         print(f"{PROGRAM}: {plural(len(warnings.vendored), 'warning')} from vendored crates not shown "
               "(CAGENTS_VENDORED_WARNINGS=1 shows them)", file=sys.stderr)
@@ -160,6 +167,10 @@ def lane(gate, arguments, allow_warnings):
               f"{f' ({where})' if where else ''}; main's build check fails on them", file=sys.stderr)
         if status == 0 and not allow_warnings:
             status = 1
+    if tests and tests.programs:
+        missing = tests.missing(*cargo_tests.names_in(rest)) if status == 0 else None
+        print(f"{PROGRAM}: {f'FAILED, {missing}; ' if missing else ''}{tests.summary()}", file=sys.stderr)
+        status = 1 if missing else status
     return status
 
 

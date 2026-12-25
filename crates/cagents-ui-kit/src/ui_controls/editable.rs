@@ -29,6 +29,7 @@ pub struct TextInput<'a, Message> {
     on_input: Option<Rc<dyn Fn(String) -> Message + 'a>>,
     on_focus: Option<Message>,
     combobox: Option<Combobox>,
+    fresh_enter: bool,
 }
 
 /// What a field that keeps focus while its keys move a highlight says of
@@ -90,6 +91,7 @@ impl<'a, Message: Clone + 'static> TextInput<'a, Message> {
             on_input: None,
             on_focus: None,
             combobox: None,
+            fresh_enter: false,
         }
     }
     /// The search field of a picker that keeps keyboard focus while its
@@ -146,6 +148,13 @@ impl<'a, Message: Clone + 'static> TextInput<'a, Message> {
         } else {
             self
         }
+    }
+    /// Submits on an Enter pressed for it and not on the repeats of one held
+    /// down, which may have been pressed for something else: for a form whose
+    /// submission can't be taken back.
+    pub fn submit_on_fresh_enter(mut self) -> Self {
+        self.fresh_enter = true;
+        self
     }
     pub fn on_focus(mut self, message: Message) -> Self {
         self.inner = self.inner.on_focus(message.clone());
@@ -225,6 +234,18 @@ fn character_to_grapheme(text: &str, index: usize) -> Option<usize> {
     }
     text.grapheme_indices(true)
         .position(|(byte, _)| byte == offset)
+}
+/// Whether `event` is a repeat of an Enter that is held down.
+fn is_repeated_enter(event: &Event) -> bool {
+    use cosmic::iced::keyboard::{self, Key, key::Named};
+    matches!(
+        event,
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(Named::Enter),
+            repeat: true,
+            ..
+        })
+    )
 }
 fn bounds(rect: Rectangle) -> Rect {
     Rect::new(
@@ -374,6 +395,9 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextInput<'_
     }
     fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, _cursor: mouse::Cursor) -> A11yTree {
         use widget::text_input::cursor;
+        let menu = self
+            .inner
+            .open_menu_nodes(&tree.children[0], Vector::ZERO - layout.virtual_offset());
         let own = tree.state.downcast_ref::<State>();
         let state = tree.children[0]
             .state
@@ -406,7 +430,8 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextInput<'_
             }
         }
         if self.private {
-            return A11yTree::leaf(node, own.id.clone());
+            let field = A11yTree::leaf(node, own.id.clone());
+            return A11yTree::join([field, menu].into_iter());
         }
         let text = state.tracked_value.to_string();
         let (anchor, focus) = match state.cursor().state(&state.tracked_value) {
@@ -445,10 +470,11 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextInput<'_
         run.set_value(exposed.clone());
         run.set_character_lengths(character_lengths(&exposed));
         run.set_bounds(bounds(layout.bounds() - layout.virtual_offset()));
-        A11yTree::node_with_child_tree(
+        let field = A11yTree::node_with_child_tree(
             A11yNode::new(node, own.id.clone()),
             A11yTree::leaf(run, own.run_id.clone()),
-        )
+        );
+        A11yTree::join([field, menu].into_iter())
     }
     fn update(
         &mut self,
@@ -519,6 +545,20 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextInput<'_
                 shell.request_redraw();
                 return;
             }
+        }
+        if self.fresh_enter
+            && !shell.is_event_captured()
+            && is_repeated_enter(event)
+            && tree.children[0]
+                .state
+                .downcast_ref::<widget::text_input::State>()
+                .is_focused()
+        {
+            shell.capture_event();
+            return;
+        }
+        if crate::input_trace::resizes_beside(event, layout.bounds(), cursor) {
+            return;
         }
         self.inner.update(
             &mut tree.children[0],
@@ -704,7 +744,7 @@ mod tests {
     fn point<Message: Clone + 'static>(
         field: &mut dyn Widget<Message, Theme, Renderer>,
         tree: &mut Tree,
-        clipboard: &mut PrimarySelection,
+        clipboard: &mut dyn Clipboard,
         x: f32,
         event: Event,
     ) -> Vec<Message> {
@@ -776,6 +816,266 @@ mod tests {
         }
     }
 
+    /// What a field answers to `event` with the pointer at `x`, in an
+    /// application that shows the field again with the `value` it was sent.
+    fn typed(
+        value: &mut String,
+        secret: bool,
+        tree: &mut Tree,
+        clipboard: &mut dyn Clipboard,
+        x: f32,
+        event: Event,
+    ) -> Vec<String> {
+        let mut field = TextInput::new("Name", value.clone())
+            .secure(secret)
+            .on_input(|value| value);
+        tree.diff(&mut field as &mut dyn Widget<String, Theme, Renderer>);
+        let messages = point(&mut field, tree, clipboard, x, event);
+        if let Some(last) = messages.last() {
+            value.clone_from(last);
+        }
+        messages
+    }
+
+    fn typed_tree(value: &str) -> Tree {
+        let field = TextInput::new("Name", value.to_owned()).on_input(|value: String| value);
+        Tree::new(&field as &dyn Widget<String, Theme, Renderer>)
+    }
+
+    fn released() -> Event {
+        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+    }
+
+    /// A long first word, so that `WORD_X` lies well inside it.
+    const NAME: &str = "international shipping";
+    const WORD_X: f32 = 40.0;
+
+    #[test]
+    fn a_drag_inside_selected_text_selects_part_of_it_and_removes_nothing() {
+        let mut value = NAME.to_owned();
+        let mut tree = typed_tree(&value);
+        let mut primary = PrimarySelection(String::new());
+        // Past the end, off the field's start, and back where it began.
+        let selected = [390.0, -50.0, WORD_X].map(|end| {
+            for (x, event) in [
+                (1.0, pressed(mouse::Button::Left)),
+                (390.0, moved(390.0)),
+                (390.0, released()),
+            ] {
+                typed(&mut value, false, &mut tree, &mut primary, x, event);
+            }
+            assert_eq!(primary.0, NAME, "all of it is selected");
+            primary.0.clear();
+            for (x, event) in [
+                (WORD_X, pressed(mouse::Button::Left)),
+                (WORD_X + 60.0, moved(WORD_X + 60.0)),
+                (end, moved(end)),
+                (end, released()),
+            ] {
+                let sent = typed(&mut value, false, &mut tree, &mut primary, x, event);
+                assert!(sent.is_empty(), "dragging to {end} sent {sent:?}");
+            }
+            std::mem::take(&mut primary.0)
+        });
+        let [after, before, none] = selected;
+        assert!(
+            !after.is_empty() && !before.is_empty(),
+            "{before:?} {after:?}"
+        );
+        assert_eq!(before + &after, NAME, "each from the press to the end");
+        assert_eq!(none, "");
+    }
+
+    #[test]
+    fn a_double_click_in_selected_text_takes_the_word_under_it() {
+        let mut value = NAME.to_owned();
+        let mut tree = typed_tree(&value);
+        let mut primary = PrimarySelection(String::new());
+        // A press too late to be the second of a double click is a first, so
+        // each try starts again from everything selected.
+        let doubled = (0..20).any(|_| {
+            for (x, event) in [
+                (1.0, pressed(mouse::Button::Left)),
+                (390.0, moved(390.0)),
+                (390.0, released()),
+                (WORD_X, pressed(mouse::Button::Left)),
+                (WORD_X, released()),
+                (WORD_X, pressed(mouse::Button::Left)),
+                (WORD_X, released()),
+            ] {
+                typed(&mut value, false, &mut tree, &mut primary, x, event);
+            }
+            primary.0 == "international"
+        });
+        assert!(doubled, "{:?} is selected", primary.0);
+        assert_eq!(value, NAME);
+    }
+
+    #[test]
+    fn a_press_on_a_divider_leaves_a_field_its_keyboard_caret_and_selection() {
+        use crate::input_trace::{mark_on_resize_handle, unmark_on_resize_handle};
+
+        let blurred = "blurred";
+        let mut field = TextInput::new("Find", "find")
+            .on_input(|value| value)
+            .on_unfocus(blurred.to_owned());
+        let mut tree = Tree::new(&field as &dyn Widget<String, Theme, Renderer>);
+        let mut primary = PrimarySelection(String::new());
+        for (x, event) in [
+            (1.0, pressed(mouse::Button::Left)),
+            (390.0, moved(390.0)),
+            (390.0, released()),
+        ] {
+            point(&mut field, &mut tree, &mut primary, x, event);
+        }
+        let selection = |tree: &Tree| {
+            let state = tree.children[0]
+                .state
+                .downcast_ref::<widget::text_input::State>();
+            (state.is_focused(), format!("{:?}", state.cursor()))
+        };
+        let before = selection(&tree);
+        assert!(before.0);
+        let press = || pressed(mouse::Button::Left);
+
+        mark_on_resize_handle();
+        assert!(point(&mut field, &mut tree, &mut primary, 450.0, press()).is_empty());
+        assert_eq!(selection(&tree), before);
+
+        unmark_on_resize_handle();
+        assert_eq!(
+            point(&mut field, &mut tree, &mut primary, 450.0, press()),
+            [blurred]
+        );
+        assert!(!selection(&tree).0);
+    }
+
+    /// The desktop's clipboard, holding what was copied to it.
+    #[derive(Default)]
+    struct Copied(Vec<String>);
+
+    impl Clipboard for Copied {
+        fn read_text(&self, _kind: clipboard::Kind, reply: PasteReply) {
+            reply(None);
+        }
+
+        fn write(&mut self, kind: clipboard::Kind, contents: String) {
+            if kind == clipboard::Kind::Standard {
+                self.0.push(contents);
+            }
+        }
+    }
+
+    #[test]
+    fn shift_delete_and_ctrl_x_cut_the_selection_once_and_nothing_without_one() {
+        use cosmic::iced::keyboard::{self, Key, Modifiers, key::Named};
+
+        let press = |key: Key, modifiers| {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                modified_key: key.clone(),
+                key,
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                location: keyboard::Location::Standard,
+                modifiers,
+                text: None,
+                repeat: false,
+            })
+        };
+        let shift_delete = || press(Key::Named(Named::Delete), Modifiers::SHIFT);
+        let ctrl_x = || press(Key::Character("x".into()), Modifiers::COMMAND);
+        // `selected` characters from the start, then `cut`: what the field
+        // sends and what the clipboard gets.
+        let answer = |secret, selected, cut| {
+            let mut value = "hello world".to_owned();
+            let mut tree = typed_tree(&value);
+            let mut copied = Copied::default();
+            let select = press(Key::Named(Named::ArrowRight), Modifiers::SHIFT);
+            let events = [pressed(mouse::Button::Left), released()]
+                .into_iter()
+                .chain(std::iter::repeat_n(select, selected));
+            for event in events {
+                let sent = typed(&mut value, secret, &mut tree, &mut copied, 1.0, event);
+                assert!(sent.is_empty(), "{sent:?}");
+            }
+            let sent = typed(&mut value, secret, &mut tree, &mut copied, 1.0, cut);
+            (sent, copied.0)
+        };
+        let nothing = || (Vec::<String>::new(), Vec::<String>::new());
+
+        for cut in [shift_delete(), ctrl_x()] {
+            let (sent, copied) = answer(false, 5, cut.clone());
+            assert_eq!(sent, [" world"], "{cut:?}");
+            assert_eq!(copied, ["hello"], "{cut:?}");
+            assert_eq!(answer(false, 0, cut.clone()), nothing(), "{cut:?}");
+        }
+        // A hidden value is neither copied nor cut; Shift+Delete deletes.
+        assert_eq!(answer(true, 5, ctrl_x()), nothing());
+        let (sent, copied) = answer(true, 5, shift_delete());
+        assert_eq!(sent, [" world"]);
+        assert!(copied.is_empty(), "{copied:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn text_dropped_on_a_field_reaches_the_application_as_a_copy() {
+        use cosmic::iced::advanced::clipboard::DndDestinationRectangles;
+        use cosmic::iced::clipboard::dnd::{DndAction, DndEvent, DndSurface, OfferEvent};
+        use cosmic::iced::runtime::window::raw_window_handle::{
+            HandleError, HasWindowHandle, WindowHandle,
+        };
+
+        struct NoWindow;
+        impl HasWindowHandle for NoWindow {
+            fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+                Err(HandleError::Unavailable)
+            }
+        }
+        let destinations = |field: &mut TextInput<'_, String>, tree: &mut Tree| {
+            let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+            let node = field.layout(tree, &renderer, &layout::Limits::new(Size::ZERO, FIELD));
+            let mut rectangles = DndDestinationRectangles::new();
+            field.drag_destinations(tree, Layout::new(&node), &renderer, &mut rectangles);
+            rectangles.into_rectangles()
+        };
+
+        let mut field = TextInput::new("Name", "find").on_input(|value| value);
+        let mut tree = Tree::new(&field as &dyn Widget<String, Theme, Renderer>);
+        let rectangles = destinations(&mut field, &mut tree);
+        let [destination] = &rectangles[..] else {
+            panic!("one field is one destination");
+        };
+        // The other application deletes what it drags once it is moved.
+        assert_eq!(destination.actions, DndAction::Copy);
+        assert_eq!(destination.preferred, DndAction::Copy);
+        let mime_type = "text/plain;charset=utf-8".to_owned();
+        let sent: Vec<_> = [
+            OfferEvent::Enter {
+                x: destination.rectangle.x + 1.0,
+                y: destination.rectangle.y + 1.0,
+                mime_types: vec![mime_type.clone()],
+                surface: DndSurface(std::sync::Arc::new(NoWindow)),
+            },
+            OfferEvent::Drop,
+            OfferEvent::Data {
+                data: b"re\nsult ".to_vec(),
+                mime_type,
+            },
+        ]
+        .into_iter()
+        .flat_map(|event| {
+            let event = Event::Dnd(DndEvent::Offer(Some(destination.id), event));
+            point(&mut field, &mut tree, &mut clipboard::Null, 1.0, event)
+        })
+        .collect();
+        assert_eq!(sent, ["result find"]);
+
+        let mut disabled: TextInput<'_, String> = TextInput::new("Name", "find");
+        let mut tree = Tree::new(&disabled as &dyn Widget<String, Theme, Renderer>);
+        assert!(destinations(&mut disabled, &mut tree).is_empty());
+    }
+
     /// The menu copies and cuts what this answers, so a hidden value would
     /// reach the clipboard as it is.
     #[test]
@@ -793,6 +1093,199 @@ mod tests {
                 offered
             );
         }
+    }
+
+    /// The field's menu is drawn over the window, where a screen reader
+    /// doesn't look, so the field says what is in it, which item the keys are
+    /// on, and does what is chosen there.
+    #[test]
+    fn a_reader_reads_a_fields_open_menu_and_chooses_from_it() {
+        use cosmic::iced::keyboard::{self, Key, key::Named};
+        use cosmic::widget::HasSelectableText;
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let window = Size::new(900.0, 600.0);
+        let down = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(Named::ArrowDown),
+            modified_key: Key::Named(Named::ArrowDown),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::ArrowDown),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        });
+        let sent_and_copied = [("Cut", 1, 1), ("Copy", 0, 1), ("Select All", 0, 0)];
+        for (chosen, sent, copied) in sent_and_copied {
+            let mut field = TextInput::new("Search settings", "find").on_input(|value| value);
+            let mut tree = Tree::new(&field as &dyn Widget<String, Theme, Renderer>);
+            let mut clipboard = Copied::default();
+            let node = field.layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, FIELD),
+            );
+            let layout = Layout::new(&node);
+            dispatch(
+                &mut field,
+                &mut tree,
+                &renderer,
+                layout,
+                Action::Focus,
+                None,
+            );
+            field.inner.select_all(&mut tree.children[0]);
+            let read = |field: &TextInput<'_, String>, tree: &Tree| -> Vec<(NodeId, Node)> {
+                field
+                    .a11y_nodes(layout, tree, mouse::Cursor::Unavailable)
+                    .into()
+            };
+            let menu = |nodes: &[(NodeId, Node)]| {
+                nodes
+                    .iter()
+                    .find(|(_, node)| node.role() == Role::Menu)
+                    .map(|(_, node)| node.clone())
+            };
+            assert!(menu(&read(&field, &tree)).is_none());
+
+            let right = pressed(mouse::Button::Right);
+            point(&mut field, &mut tree, &mut clipboard, 10.0, right);
+            let mut over = |field: &mut TextInput<'_, String>, tree: &mut Tree, event: &Event| {
+                let mut messages = Vec::new();
+                let viewport = Rectangle::with_size(window);
+                let mut menu = field
+                    .overlay(tree, layout, &renderer, &viewport, Vector::ZERO)
+                    .expect("the menu is open");
+                let measured = menu.as_overlay_mut().layout(&renderer, window);
+                menu.as_overlay_mut().update(
+                    event,
+                    Layout::new(&measured),
+                    mouse::Cursor::Unavailable,
+                    &renderer,
+                    &mut clipboard,
+                    &mut Shell::new(&mut messages),
+                );
+                messages
+            };
+            assert!(over(&mut field, &mut tree, &down).is_empty());
+
+            let nodes = read(&field, &tree);
+            let shown = menu(&nodes).expect("the open menu is in the tree");
+            assert!(shown.is_modal(), "it holds the reader's focus");
+            let items: Vec<_> = nodes
+                .iter()
+                .filter(|(_, node)| node.role() == Role::MenuItem)
+                .collect();
+            assert_eq!(
+                items
+                    .iter()
+                    .map(|(_, node)| node.label().unwrap())
+                    .collect::<Vec<_>>(),
+                ["Cut", "Copy", "Paste", "Select All"]
+            );
+            assert!(items.iter().all(|(id, node)| {
+                shown.children().contains(id) && node.supports_action(Action::Click)
+            }));
+            assert_eq!(shown.active_descendant(), Some(items[0].0));
+
+            let target = items
+                .iter()
+                .find(|(_, node)| node.label() == Some(chosen))
+                .unwrap()
+                .0;
+            let click = Event::A11y(
+                Id::from(target.0),
+                ActionRequest {
+                    action: Action::Click,
+                    target_tree: TreeId::ROOT,
+                    target_node: target,
+                    data: None,
+                },
+            );
+            let messages = over(&mut field, &mut tree, &click);
+            assert_eq!(messages, vec![String::new(); sent], "{chosen}");
+            assert_eq!(clipboard.0, vec!["find".to_owned(); copied], "{chosen}");
+            assert!(menu(&read(&field, &tree)).is_none(), "{chosen} closes it");
+        }
+    }
+
+    /// Text that can be selected opens the same menu, and has to say so itself.
+    #[test]
+    fn a_reader_reads_the_open_menu_of_selectable_text_and_copies_from_it() {
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let window = Size::new(900.0, 600.0);
+        // Text can only be selected once it is an element.
+        let mut text: Element<'_, String> = widget::selectable_text("cargo test").into();
+        let mut tree = Tree::new(text.as_widget());
+        let mut clipboard = Copied::default();
+        let opened = [
+            (vec!["Select All"], "Select All"),
+            (vec!["Copy", "Select All"], "Copy"),
+        ];
+        for (offered, chosen) in opened {
+            let right = pressed(mouse::Button::Right);
+            point(text.as_widget_mut(), &mut tree, &mut clipboard, 2.0, right);
+
+            let text = text.as_widget_mut();
+            let node = text.layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, FIELD),
+            );
+            let layout = Layout::new(&node);
+            let viewport = Rectangle::with_size(window);
+            let measured = text
+                .overlay(&mut tree, layout, &renderer, &viewport, Vector::ZERO)
+                .expect("the menu is open")
+                .as_overlay_mut()
+                .layout(&renderer, window);
+            let read = |text: &dyn Widget<String, Theme, Renderer>, tree: &Tree| {
+                let nodes: Vec<(NodeId, Node)> = text
+                    .a11y_nodes(layout, tree, mouse::Cursor::Unavailable)
+                    .into();
+                nodes
+                    .into_iter()
+                    .filter(|(_, node)| node.role() == Role::MenuItem)
+                    .collect::<Vec<_>>()
+            };
+            let items = read(&*text, &tree);
+            assert_eq!(
+                items
+                    .iter()
+                    .map(|(_, node)| node.label().unwrap())
+                    .collect::<Vec<_>>(),
+                offered
+            );
+
+            let target = items
+                .iter()
+                .find(|(_, node)| node.label() == Some(chosen))
+                .unwrap()
+                .0;
+            let click = Event::A11y(
+                Id::from(target.0),
+                ActionRequest {
+                    action: Action::Click,
+                    target_tree: TreeId::ROOT,
+                    target_node: target,
+                    data: None,
+                },
+            );
+            let mut messages = Vec::new();
+            text.overlay(&mut tree, layout, &renderer, &viewport, Vector::ZERO)
+                .expect("the menu is open")
+                .as_overlay_mut()
+                .update(
+                    &click,
+                    Layout::new(&measured),
+                    mouse::Cursor::Unavailable,
+                    &renderer,
+                    &mut clipboard,
+                    &mut Shell::new(&mut messages),
+                );
+            assert!(messages.is_empty());
+            assert!(read(&*text, &tree).is_empty(), "{chosen} closes it");
+        }
+        assert_eq!(clipboard.0, ["cargo test"]);
     }
 
     #[test]

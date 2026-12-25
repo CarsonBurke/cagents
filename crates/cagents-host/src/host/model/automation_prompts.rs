@@ -7,8 +7,9 @@ use uuid::Uuid;
 
 use super::Registry;
 use crate::{
+    agent_execution::{Agent, Origin},
     automations::{Automation, PromptScope, When, builtin, prompts::Decision},
-    chat,
+    chat::{self, asked::Asked},
     model::TerminalId,
 };
 
@@ -448,6 +449,156 @@ impl Registry {
             .transpose()
     }
 
+    /// When the messages in `session` start being the person's own, in Unix
+    /// milliseconds: 0 where all of them are, and `None` where none is known
+    /// to be. `conversation` is its provider's ID for the conversation.
+    ///
+    /// An agent that a session or an automation started is told what to do by
+    /// it, in the same place the person writes, and a window that goes on
+    /// with that conversation still shows it. The person's are only those
+    /// after its last run, once it is closed or they took it over: neither
+    /// starts further runs, and what other sessions send later says so.
+    pub(crate) fn person_writes_after(
+        &self,
+        session: TerminalId,
+        conversation: Option<&str>,
+    ) -> Result<Option<u64>, String> {
+        let lineage = self
+            .session_lineage(session)?
+            .map_or(session, |lineage| lineage.0);
+        let mut statement = self
+            .db
+            .prepare_cached(
+                "SELECT a.record,
+                     EXISTS(SELECT 1 FROM agent_policies p WHERE p.agent=a.id AND p.interactive=1),
+                     (SELECT COUNT(*)=COUNT(json_extract(r.record,'$.finished_ms'))
+                      FROM agent_runs r WHERE r.agent=a.id),
+                     (SELECT MAX(json_extract(r.record,'$.finished_ms'))
+                      FROM agent_runs r WHERE r.agent=a.id)
+                 FROM agents a
+                 WHERE a.session_id IN (?1, ?2)
+                     OR a.session_id IN (SELECT session_id FROM session_lineages WHERE lineage=?2)
+                     OR (?3 <> '' AND instr(a.record, ?3) > 0)",
+            )
+            .map_err(|error| error.to_string())?;
+        let agents = statement
+            .query_map(
+                params![
+                    session.to_string(),
+                    lineage.to_string(),
+                    conversation.unwrap_or_default()
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, bool>(1)?,
+                        row.get::<_, bool>(2)?,
+                        row.get::<_, Option<u64>>(3)?,
+                    ))
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        let mut since = 0;
+        for agent in agents {
+            let (record, taken_over, runs_over, last_run) =
+                agent.map_err(|error| error.to_string())?;
+            let agent: Agent = super::execution::decode(&record)?;
+            if matches!(agent.origin, Origin::User | Origin::Browser) {
+                continue;
+            }
+            if !runs_over || !(agent.closed || taken_over) {
+                return Ok(None);
+            }
+            since = since.max(last_run.unwrap_or(agent.created_ms)).max(1);
+        }
+        Ok(Some(since))
+    }
+
+    /// Leaves out of `asked`, read from a conversation nothing here ties to an
+    /// agent, what another session or an automation is known to have told an
+    /// agent, or may have. A fork repeats what the conversation it came from
+    /// was told, and isn't recorded as one; when it opens with that, none of it
+    /// is known to be the person's. Also returns whether words of the person's
+    /// may be among what is left out.
+    pub(crate) fn without_agents_prompts(&self, mut asked: Asked) -> Result<(Asked, bool), String> {
+        if asked.opening {
+            // Nobody else writes unnamed in a conversation the person opened.
+            let whose = match asked.messages.first() {
+                Some(first) => self.whose(first)?,
+                None => Whose::Persons,
+            };
+            if whose == Whose::Persons {
+                return Ok((asked, false));
+            }
+            let unclear = whose == Whose::Unclear
+                || asked
+                    .messages
+                    .iter()
+                    .any(|message| message.may_lack_words());
+            return Ok((Asked::default(), unclear));
+        }
+        let mut unclear = false;
+        let mut messages = Vec::with_capacity(asked.messages.len());
+        for message in asked.messages {
+            match self.whose(&message)? {
+                Whose::Persons => messages.push(message),
+                Whose::Agents => {}
+                Whose::Unclear => unclear = true,
+            }
+        }
+        asked.messages = messages;
+        Ok((asked, unclear))
+    }
+
+    /// Who wrote `message`, which names no sender, by what sessions and
+    /// automations gave agents.
+    pub(crate) fn whose(&self, message: &chat::asked::Message) -> Result<Whose, String> {
+        let passed_over = if message.may_lack_words() {
+            Whose::Unclear
+        } else {
+            Whose::Agents
+        };
+        let start = message.sent.as_deref().unwrap_or(&message.start).trim();
+        // One with nothing before what others wrote can't be told from theirs.
+        let Some(line) = start.lines().next() else {
+            return Ok(passed_over);
+        };
+        let mut statement = self
+            .db
+            .prepare_cached(
+                "SELECT json_extract(r.request,'$.prompt')
+                 FROM agent_runs r JOIN agents a ON a.id=r.agent
+                 WHERE json_type(a.origin)='object'
+                     AND instr(json_extract(r.request,'$.prompt'), ?1) > 0",
+            )
+            .map_err(|error| error.to_string())?;
+        // Pictures sent with it are named after its words.
+        let line = chat::captions::without_labels(line);
+        let mut prompts = statement.query([line]).map_err(|error| error.to_string())?;
+        let mut whose = Whose::Persons;
+        while let Some(row) = prompts.next().map_err(|error| error.to_string())? {
+            let prompt: String = row.get(0).map_err(|error| error.to_string())?;
+            let prompt = prompt.trim();
+            // Of a message that isn't given as it was sent, only the opening is
+            // known, which the prompt may go on from.
+            let only_opens =
+                message.left_out > 0 || message.without_context || message.sent.is_some();
+            let holds = || {
+                start
+                    .strip_prefix(prompt)
+                    .is_some_and(chat::captions::names_files)
+            };
+            if (only_opens && prompt.starts_with(start)) || holds() {
+                if ends_alike(message, prompt) {
+                    return Ok(passed_over);
+                }
+                // The person may have added to it, or its provider changed it.
+                whose = Whose::Unclear;
+            }
+        }
+        Ok(whose)
+    }
+
     /// What `agent` was first asked to do: the task a session it runs was
     /// started with.
     pub(crate) fn first_agent_prompt(
@@ -465,6 +616,36 @@ impl Registry {
             .map(Option::flatten)
             .map_err(|error| error.to_string())
     }
+}
+
+/// Who wrote a message that names no sender.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Whose {
+    Persons,
+    /// Another session or an automation, which gave it to an agent.
+    Agents,
+    /// It may be either's, or hold words of both.
+    Unclear,
+}
+
+/// Whether `message` ends as `prompt` does, but for the names of files after
+/// it, as far as its end is known.
+fn ends_alike(message: &chat::asked::Message, prompt: &str) -> bool {
+    let end = message.end.trim_end();
+    if end.is_empty() {
+        return true;
+    }
+    // With quotations taken out as they are of the message.
+    let whole = chat::asked::Message::within(usize::MAX, prompt).start;
+    let begins = message.start.trim_start().len() + message.left_out;
+    let names = whole
+        .trim()
+        .get(begins..)
+        .and_then(|rest| end.strip_prefix(rest));
+    // Some of the lines that name files count as quotations.
+    names.is_some_and(|names| {
+        chat::captions::names_files(&names.replace(chat::asked::QUOTATION, ""))
+    })
 }
 
 fn record_decision(db: &rusqlite::Connection, decision: &Decision) -> Result<(), String> {

@@ -1219,6 +1219,10 @@ fn a_refused_retry_says_why_on_the_pane_and_a_raw_error_does_not() {
         ("secret failed start", false),
     ] {
         let (mut app, card, _) = app_and_session();
+        // The window's own start, as after an update, says the same.
+        app.fail_runtime(card, error.into());
+        let copied = app.terminal_details(card).unwrap().copy_text();
+        assert_eq!(copied.contains(error), shown, "{copied}");
         drop(app.retry_card(card));
         let attempt = app.terminal_failure.attempts[&card].clone();
         let CardKind::Terminal(session) = &app.card_state(card).unwrap().kind else {
@@ -1336,6 +1340,7 @@ fn terminal_diagnostic_actions_reject_another_incident_or_launch() {
             saved_context: None,
             available: true,
             unreachable: false,
+            unanswered: false,
             pending: false,
             retry_at: Instant::now(),
             failures: 0,
@@ -1386,6 +1391,7 @@ fn old_reveal_reply_cannot_release_a_new_activation() {
             saved_context: None,
             available: true,
             unreachable: false,
+            unanswered: false,
             pending: false,
             retry_at: Instant::now(),
             failures: 0,
@@ -1417,6 +1423,7 @@ fn transcript_probe_is_fenced_by_operation_and_exact_current_launch() {
             saved_context: None,
             available: false,
             unreachable: false,
+            unanswered: false,
             pending: true,
             retry_at: Instant::now(),
             failures: 0,
@@ -1464,6 +1471,7 @@ fn probing(app: &mut Cagents, card: CardId, session: &TerminalSession) -> uuid::
             saved_context: None,
             available: false,
             unreachable: false,
+            unanswered: false,
             pending: true,
             retry_at: Instant::now(),
             failures,
@@ -1566,6 +1574,7 @@ fn retries_back_off_then_wait_for_other_updates_and_never_arm_remotely() {
         saved_context: None,
         available: false,
         unreachable: false,
+        unanswered: false,
         pending: true,
         retry_at: now,
         failures: 0,
@@ -1649,6 +1658,105 @@ fn a_device_transcript_is_found_where_its_saved_path_names_it() {
         Err(crate::control::ControlError::ConnectionClosed),
         &name
     ));
+}
+
+/// A device that takes the request and never answers, as over a link that
+/// hangs, is given up on once the check's time is up, and may be tried again.
+#[test]
+fn a_transcript_check_gives_up_on_a_device_that_never_answers() {
+    use crate::{
+        model::{BootId, HostIncarnation, HostSessionId, HostSessionProof},
+        terminal_ipc::{
+            ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ServerEnvelope, ServerMessage,
+            ServerResponse, read_frame, write_frame,
+        },
+    };
+    let (mut app, card, mut session) = app_and_session();
+    session.transcript_path =
+        Some(PathBuf::from("/device/data/cagents/transcripts").join(format!("{}.log", session.id)));
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("daemon.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let device = std::thread::spawn(move || {
+        let (mut peer, _) = listener.accept().unwrap();
+        let hello: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+        let proof = HostSessionProof {
+            host_session_id: HostSessionId::new("silent-device"),
+            boot_id: BootId::new("fixture-boot"),
+            host_incarnation: HostIncarnation::new("fixture-incarnation"),
+        };
+        write_frame(
+            &mut peer,
+            &ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(hello.request_id),
+                proof: proof.clone(),
+                message: ServerMessage::Response {
+                    response: ServerResponse::Connected {
+                        proof,
+                        resumed: Vec::new(),
+                    },
+                },
+            },
+        )
+        .unwrap();
+        let asked: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+        // Holds the connection without a word until the check hangs up.
+        let _ = read_frame::<ClientEnvelope>(&mut peer);
+        asked.request
+    });
+
+    let started = Instant::now();
+    let result = device_transcript_folder(
+        crate::device::DeviceEndpoint::LOCAL,
+        &session,
+        Some(&socket),
+        started + Duration::from_secs(1),
+    );
+    assert!(started.elapsed() < Duration::from_secs(30));
+    assert!(matches!(
+        device.join().unwrap(),
+        ClientRequest::DeviceOperation { .. }
+    ));
+    let silent = transcript_location::Unavailable::DeviceSilent;
+    assert_eq!(result, Err(silent));
+
+    // The pane stops saying that it's checking, and says why.
+    app.fail_runtime(card, TERMINAL_NOT_HOSTED.into());
+    let _ = app.workspace.resize_viewport(1200.0);
+    let operation = probing(&mut app, card, &session);
+    drop(app.update_terminal_failure(Action::Probed {
+        card,
+        operation,
+        result: Err(silent),
+    }));
+    let props = app.terminal_diagnostics_props(card);
+    assert!(props.unanswered && !props.unreachable && !props.probe_pending);
+    assert!(props.transcript.is_some(), "the folder can still be opened");
+
+    // Asking again on its own doesn't take the button away.
+    app.terminal_failure.probes.get_mut(&card).unwrap().retry_at = Instant::now();
+    drop(app.terminal_transcript_probes());
+    assert!(app.terminal_failure.probes[&card].pending);
+    let props = app.terminal_diagnostics_props(card);
+    assert!(props.unanswered && !props.probe_pending);
+    let try_again = props.transcript.expect("the folder can still be opened");
+
+    // Pressed, it asks again, and says the same where the person looks.
+    drop(app.update_terminal_failure(Action::Reveal(Box::new(try_again))));
+    assert!(app.terminal_diagnostics_props(card).probe_pending);
+    let operation = app.terminal_failure.probes[&card].operation;
+    drop(app.update_terminal_failure(Action::Prepared {
+        card,
+        operation,
+        result: Err(silent),
+    }));
+    assert_eq!(
+        app.status.as_ref().map(|notice| notice.message.as_str()),
+        Some("The device didn't answer in time, so its transcript folder didn't open. Try again")
+    );
+    let props = app.terminal_diagnostics_props(card);
+    assert!(props.unanswered && props.transcript.is_some());
 }
 
 /// A transcript among more than one listing holds is asked for by its own

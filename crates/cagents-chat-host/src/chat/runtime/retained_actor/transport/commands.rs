@@ -1,5 +1,55 @@
 use super::*;
 
+/// Why an idle provider isn't known to have retired.
+pub struct RetirementUnconfirmed {
+    pub(super) error: String,
+    /// The proxy whose helper didn't answer, and until when that helper may
+    /// still act on the request.
+    pub(super) pending: Option<(RemoteActor, Instant)>,
+}
+
+impl RetirementUnconfirmed {
+    /// Waits until the helper can't act on the request any more, which the
+    /// caller's reservation of the chat has to outlast. The observer then
+    /// learns the result of any close already admitted.
+    pub fn wait(self) -> String {
+        if let Some((actor, deadline)) = self.pending {
+            thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            actor
+                .0
+                .retirement_unconfirmed
+                .store(true, Ordering::Release);
+            actor.0.wake.notify();
+        }
+        self.error
+    }
+
+    /// [`Self::wait`] on a thread of its own, if there is anything to wait
+    /// for, and then `done`.
+    pub fn wait_aside(self, done: impl FnOnce(String) + Send + 'static) {
+        if self.pending.is_some() {
+            thread::spawn(move || done(self.wait()));
+        } else {
+            done(self.error);
+        }
+    }
+}
+
+impl From<String> for RetirementUnconfirmed {
+    fn from(error: String) -> Self {
+        Self {
+            error,
+            pending: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for RetirementUnconfirmed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(formatter)
+    }
+}
+
 impl RemoteActor {
     pub fn call<T: DeserializeOwned>(&self, method: &str, args: Value) -> Result<T, String> {
         self.call_until(method, args, Instant::now() + TIMEOUT)
@@ -54,22 +104,119 @@ impl RemoteActor {
         run: Option<crate::model::RunId>,
         command: Command,
     ) -> Result<crossbeam_channel::Receiver<Result<(), Rejection>>, String> {
-        self.enqueue_payload(InputPayload::Command {
+        let payload = self.input(run, command, false, false)?;
+        self.enqueue_payload(payload)
+    }
+    /// `command` as its helper takes it. One that doesn't bind its requests
+    /// is told its provider's id, for a prompt that still waits as it was
+    /// read. An answer to the prompt alone is sent with the whole prompt,
+    /// which the helper compares.
+    pub(super) fn input(
+        &self,
+        run: Option<crate::model::RunId>,
+        mut command: Command,
+        decline_only: bool,
+        by_agent: bool,
+    ) -> Result<InputPayload, String> {
+        let shown = match &command {
+            Command::Answer { request_id, .. } | Command::RevisePlan { request_id, .. }
+                if !self.state().binds_requests =>
+            {
+                request_id.clone()
+            }
+            _ => {
+                return Ok(InputPayload::Command {
+                    run,
+                    command,
+                    decline_only,
+                    by_agent,
+                });
+            }
+        };
+        // The answer would wait for an earlier input, so what the prompt says
+        // is read once that is settled.
+        self.await_settled_input(Instant::now() + ACKNOWLEDGEMENT_WAIT)?;
+        self.refresh_state()?;
+        let state = self.state();
+        let raw = state
+            .helper_request(&shown)
+            .ok_or_else(|| chat::PROMPT_GONE.to_owned())?;
+        if let Command::Answer { request_id, .. } | Command::RevisePlan { request_id, .. } =
+            &mut command
+        {
+            request_id.clone_from(&raw);
+        }
+        let request = state.requests.iter().find(|request| request.id == shown);
+        // An answer sent with its prompt doesn't say that an agent gave it,
+        // and a helper that shows its provider's ids may not read that it did.
+        if by_agent {
+            let request = request
+                .filter(|request| !request.only_a_person_answers())
+                .ok_or(chat::PERSON_ONLY)?;
+            // Which mode an agent may approve a plan into is its caller's to
+            // check.
+            if let Command::Answer { action, .. } = &command
+                && request.kind != chat::RequestKind::Plan
+                && !request.answers_alone(action)
+            {
+                return Err(chat::REVIEW_LASTING.into());
+            }
+        }
+        if run.is_none()
+            && let Command::Answer { action, .. } = &command
+            && let Some(request) = request
+            && request.answers_alone(action)
+            && let Some(reading) = state
+                .request_readings
+                .get(&shown)
+                .and_then(|reading| reading.answers.get(action))
+            && (!decline_only || *reading == chat::PlainAnswer::Refuse)
+        {
+            // Outlasts an earlier input that is still being settled.
+            let wait = u64::try_from(2 * ACKNOWLEDGEMENT_WAIT.as_millis()).unwrap_or(u64::MAX);
+            return Ok(InputPayload::Pending(Box::new(chat::PendingAnswer {
+                expected: chat::Request {
+                    id: raw,
+                    ..request.clone()
+                },
+                answer: command,
+                expires_at_ms: chat::now_ms().unwrap_or_default().saturating_add(wait),
+            })));
+        }
+        Ok(InputPayload::Command {
             run,
             command,
-            decline_only: false,
+            decline_only,
+            by_agent,
         })
+    }
+    /// Names `expected`, and the prompt `answer` answers, as the helper does.
+    fn address_to_helper(
+        &self,
+        expected: &mut chat::Request,
+        answer: Option<&mut Command>,
+    ) -> Result<(), Rejection> {
+        let known = self
+            .state()
+            .helper_request(&expected.id)
+            .ok_or_else(|| Rejection::Refused(chat::REVIEW_SUPERSEDED.into()))?;
+        if let Some(Command::Answer { request_id, .. }) = answer {
+            request_id.clone_from(&known);
+        }
+        expected.id = known;
+        Ok(())
     }
     /// Reserve this answer's place without waiting for an unconfirmed input.
     pub(in crate::chat::runtime) fn reserve_reviewed(
         &self,
-        review: chat::ReviewedAnswer,
+        mut review: chat::ReviewedAnswer,
     ) -> Result<impl FnOnce() -> Result<(), Rejection> + use<>, Rejection> {
         if !review.is_consistent() {
             return Err(Rejection::Refused(
                 "A reviewed answer must answer its own request".into(),
             ));
         }
+        self.address_to_helper(&mut review.expected, review.answer.as_mut())?;
         let reserved = self
             .reserve_input(InputPayload::Reviewed(Box::new(review)), Duration::ZERO)
             .map_err(Rejection::Refused)?;
@@ -82,12 +229,13 @@ impl RemoteActor {
         })
     }
     /// The actor in the helper checks that the request is still pending.
-    pub fn answer_pending(&self, answer: chat::PendingAnswer) -> Result<(), Rejection> {
+    pub fn answer_pending(&self, mut answer: chat::PendingAnswer) -> Result<(), Rejection> {
         if !answer.is_consistent() {
             return Err(Rejection::Refused(
                 "An answer must answer its own request".into(),
             ));
         }
+        self.address_to_helper(&mut answer.expected, Some(&mut answer.answer))?;
         self.enqueue_payload(InputPayload::Pending(Box::new(answer)))
             .map_err(Rejection::Refused)?
             .recv_timeout(ACKNOWLEDGEMENT_WAIT)
@@ -95,14 +243,19 @@ impl RemoteActor {
     }
     /// Preserve the actor's refusal-only check across the process boundary.
     pub fn decline_answer(&self, command: Command) -> Result<(), String> {
-        self.enqueue_payload(InputPayload::Command {
-            run: None,
-            command,
-            decline_only: true,
-        })?
-        .recv_timeout(ACKNOWLEDGEMENT_WAIT)
-        .map_err(|_| UNACKNOWLEDGED_ANSWER.to_owned())?
-        .map_err(String::from)
+        let payload = self.input(None, command, true, true)?;
+        self.enqueue_payload(payload)?
+            .recv_timeout(ACKNOWLEDGEMENT_WAIT)
+            .map_err(|_| UNACKNOWLEDGED_ANSWER.to_owned())?
+            .map_err(String::from)
+    }
+    /// See [`super::super::super::Handle::answer_by_agent`].
+    pub fn answer_by_agent(&self, command: Command) -> Result<(), Rejection> {
+        self.input(None, command, false, true)
+            .and_then(|payload| self.enqueue_payload(payload))
+            .map_err(Rejection::Refused)?
+            .recv_timeout(ACKNOWLEDGEMENT_WAIT)
+            .map_err(|_| Rejection::Unacknowledged(UNACKNOWLEDGED_INPUT.into()))?
     }
     /// Admit one command input without waiting behind an unconfirmed one.
     #[cfg(test)]
@@ -115,6 +268,7 @@ impl RemoteActor {
                 run: None,
                 command,
                 decline_only: false,
+                by_agent: false,
             },
             Duration::ZERO,
         )
@@ -963,24 +1117,37 @@ impl RemoteActor {
             Some(snapshot) => {
                 (after != Some(snapshot.generation)).then(|| snapshot.as_ref().clone())
             }
-            None => self.call("snapshot", json!([after])).ok().flatten(),
+            None => {
+                let mut snapshot: Option<Snapshot> =
+                    self.call("snapshot", json!([after])).ok().flatten();
+                if let Some(snapshot) = &mut snapshot {
+                    self.state()
+                        .bind_snapshot(self.0.identity.instance, snapshot);
+                }
+                snapshot
+            }
         };
         if let Some(snapshot) = snapshot.as_mut() {
-            self.0
-                .presented_generation
-                .fetch_max(snapshot.generation, Ordering::AcqRel);
-            if snapshot.exited && !snapshot.provider_parked {
-                let state = self.state();
-                snapshot.provider_parked = state.completed && state.provider_parked;
-            }
-            if let Some(frames) = self.0.frames.get() {
-                frames.recognize_snapshot(snapshot);
-            }
-            if self.shows_internal_prompts_as_users() {
-                crate::agent_execution::mailbox::recognize_internal_prompts(snapshot);
-            }
+            self.received(snapshot);
         }
         snapshot
+    }
+    /// Notes a snapshot the helper gave, and shows the prompts in it that
+    /// cagents or another agent sent as what they are.
+    pub(super) fn received(&self, snapshot: &mut Snapshot) {
+        self.0
+            .presented_generation
+            .fetch_max(snapshot.generation, Ordering::AcqRel);
+        if snapshot.exited && !snapshot.provider_parked {
+            let state = self.state();
+            snapshot.provider_parked = state.completed && state.provider_parked;
+        }
+        if let Some(frames) = self.0.frames.get() {
+            frames.recognize_snapshot(snapshot);
+        }
+        if self.shows_internal_prompts_as_users() {
+            crate::agent_execution::mailbox::recognize_internal_prompts(snapshot);
+        }
     }
     /// The newest generation this daemon has seen, in the published state or
     /// in a snapshot. Text streamed to a chat nobody watches moves the
@@ -1186,24 +1353,23 @@ impl RemoteActor {
         &self,
         generation: u64,
         detached: DetachedWork,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, RetirementUnconfirmed> {
         let expires_at =
             crate::process::clock::since_boot().map_err(|error| error.to_string())? + TIMEOUT;
         let deadline = Instant::now() + TIMEOUT;
-        let response = self.call_until(
-            "try_retire_idle_provider",
-            json!([generation, detached == DetachedWork::Spare, expires_at]),
-            deadline,
-        );
-        if response.is_err() {
-            // The exchange can disconnect early after the helper accepted
-            // the request. Keep the daemon reservation until it expires.
-            // The observer learns the result of any close already admitted.
-            thread::sleep(deadline.saturating_duration_since(Instant::now()));
-            self.0.retirement_unconfirmed.store(true, Ordering::Release);
-            self.0.wake.notify();
-        }
-        match response? {
+        let response = self
+            .call_until(
+                "try_retire_idle_provider",
+                json!([generation, detached == DetachedWork::Spare, expires_at]),
+                deadline,
+            )
+            // The exchange can disconnect early after the helper accepted the
+            // request.
+            .map_err(|error| RetirementUnconfirmed {
+                error,
+                pending: Some((self.clone(), deadline)),
+            })?;
+        match response {
             ConditionalClosePublication::Changed => {
                 self.refresh_after_refused_close();
                 Ok(false)
@@ -1294,6 +1460,16 @@ impl RemoteActor {
             }
             thread::sleep(Duration::from_millis(10));
         }
+    }
+    pub(in crate::chat::runtime) fn awaits_close(&self) -> bool {
+        self.state().completed
+            && self
+                .0
+                .final_snapshot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_none()
+            && self.0.identity.record.holder.is_current()
     }
     pub(crate) fn decide_detached_work(&self, detached: DetachedWork) {
         self.0

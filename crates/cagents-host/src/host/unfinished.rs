@@ -561,6 +561,26 @@ impl Record {
         self.settle(&ids)
     }
 
+    /// The provider had completed the turn the conversation of `session` was
+    /// cut off in, perhaps in an earlier session, as [`Self::lost`] finds it.
+    /// A command it left running is still lost, and still said.
+    fn completed(&mut self, session: &Session) -> bool {
+        let conversation = session.launch.session_id.as_ref();
+        let ids: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(id, entry)| {
+                let same = **id == session.id
+                    || conversation.is_some()
+                        && entry.provider == session.launch.provider
+                        && entry.conversation.as_ref() == conversation;
+                same && matches!(entry.state, State::Left(_)) && entry.commands.is_empty()
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        self.settle(&ids)
+    }
+
     fn settle(&mut self, ids: &[TerminalId]) -> bool {
         let mut shown = false;
         for id in ids {
@@ -618,6 +638,15 @@ pub(super) struct Known {
 #[derive(Clone)]
 pub(super) struct Handle(Arc<Shared>);
 
+/// How long after a write that failed, such as on a full disk, the record is
+/// written again when nothing changes: chats at rest may change nothing for
+/// hours, and what they were doing would be lost with the daemon.
+const WRITE_AGAIN: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(20)
+} else {
+    std::time::Duration::from_secs(10)
+};
+
 /// Writes the record until dropped, which waits for the last change.
 pub(super) struct Writer {
     handle: Handle,
@@ -643,24 +672,34 @@ fn booted_at() -> Option<u64> {
     crate::chat::now_ms()?.checked_sub(u64::try_from(up.as_millis()).ok()?)
 }
 
+pub(super) const FILE_NAME: &str = "chats.sqlite3";
+
 impl Handle {
     pub(super) fn open() -> Result<(Self, Writer), String> {
         let dirs = crate::instance::project_dirs().ok_or("The data directory is unavailable")?;
-        Self::at(&dirs.data_dir().join("chats.sqlite3"))
+        Self::at(&dirs.data_dir().join(FILE_NAME))
     }
 
     pub(super) fn at(path: &Path) -> Result<(Self, Writer), String> {
-        let mut store = store::Store::open(path)?;
-        let entries = store.load(now())?;
-        let halted = store
-            .load_halted()?
+        let (store, entries, halted, latest) = super::damaged::open_or_repair(
+            path,
+            |_, _| Ok(()),
+            |path| {
+                let mut store = store::Store::open(path)?;
+                let entries = store.load(now())?;
+                let halted = store.load_halted()?;
+                let latest = store.load_latest(now())?;
+                Ok::<_, String>((store, entries, halted, latest))
+            },
+        )?;
+        let halted = halted
             .into_iter()
             .map(|(id, who)| {
                 let stop = Stops::default();
                 (id, Halt { who, stop })
             })
             .collect();
-        let latest = latest::Exchanges::restored(store.load_latest(now())?);
+        let latest = latest::Exchanges::restored(latest);
         let handle = Self(Arc::new(Shared {
             inner: Mutex::new(Inner {
                 record: Record {
@@ -713,13 +752,22 @@ impl Handle {
     }
 
     fn write_loop(&self, mut store: store::Store) {
+        // The last write failed, and what it held is still to be written.
+        let mut failing = false;
         loop {
             let (changes, halts, latest, closed) = {
-                let mut inner = self
-                    .0
-                    .changed
-                    .wait_while(self.lock(), |inner| !inner.pending && !inner.closed)
-                    .unwrap_or_else(PoisonError::into_inner);
+                let idle = |inner: &mut Inner| !inner.pending && !inner.closed;
+                let changed = &self.0.changed;
+                let mut inner = if failing {
+                    changed
+                        .wait_timeout_while(self.lock(), WRITE_AGAIN, idle)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                } else {
+                    changed
+                        .wait_while(self.lock(), idle)
+                        .unwrap_or_else(PoisonError::into_inner)
+                };
                 inner.pending = false;
                 let record = &mut inner.record;
                 let changes: Vec<_> = std::mem::take(&mut record.unwritten)
@@ -736,11 +784,17 @@ impl Handle {
                 let latest = inner.latest.take_unwritten();
                 (changes, halts, latest, inner.closed)
             };
-            if !(changes.is_empty() && halts.is_empty() && latest.is_empty())
-                && let Err(error) = store.write(&changes, &halts, &latest, now())
-            {
-                tracing::warn!(%error, "could not remember what chats are doing");
-                // Tried again with the next change.
+            let written = if changes.is_empty() && halts.is_empty() && latest.is_empty() {
+                Ok(())
+            } else {
+                store.write(&changes, &halts, &latest, now())
+            };
+            let failed_before = std::mem::replace(&mut failing, written.is_err());
+            if let Err(error) = written {
+                if !failed_before {
+                    tracing::warn!(%error, "could not remember what chats are doing");
+                }
+                // Tried again with the next change, or after WRITE_AGAIN.
                 let mut inner = self.lock();
                 inner
                     .record
@@ -1009,6 +1063,7 @@ impl Handle {
         };
         if changed {
             host.watchers().notifications_changed();
+            host.watchers().mobile_sessions_changed();
         }
         going_on
     }
@@ -1018,14 +1073,25 @@ impl Handle {
             && self.change(|record| record.settle(&sessions))
         {
             host.watchers().notifications_changed();
+            host.watchers().mobile_sessions_changed();
         }
         self.reply(host)
+    }
+
+    /// The turn the conversation of `session` was cut off in turned out to be
+    /// complete.
+    pub(super) fn completed(&self, host: &SharedHost, session: &Session) {
+        if self.change(|record| record.completed(session)) {
+            host.watchers().notifications_changed();
+            host.watchers().mobile_sessions_changed();
+        }
     }
 
     /// The person says the chats they saw stop left nothing to do.
     pub(super) fn settle(&self, host: &SharedHost, seen: &[Seen]) -> Reply {
         if self.change(|record| record.settle_seen(seen)) {
             host.watchers().notifications_changed();
+            host.watchers().mobile_sessions_changed();
         }
         self.reply(host)
     }
@@ -1124,6 +1190,7 @@ pub(super) fn failed(host: &HostLock, session: &Session) {
         && unfinished.failed(session)
     {
         host.watchers().notifications_changed();
+        host.watchers().mobile_sessions_changed();
     }
 }
 
@@ -1135,6 +1202,8 @@ pub(super) fn turn_started(host: &HostLock, id: TerminalId, turn: u64) {
     {
         host.watchers().notifications_changed();
     }
+    // It also ends a stop asked of the turn before, which the record doesn't say.
+    host.watchers().mobile_sessions_changed();
 }
 
 /// Chat `id` was closed for good, rather than parked, replaced or ended with
@@ -1260,6 +1329,9 @@ pub(super) fn stopping(
     let stopping = chat
         .zip(unfinished.as_ref())
         .filter(|(chat, unfinished)| unfinished.stop(*chat, handle.turn_generation()));
+    if stopping.is_some() {
+        host.watchers().mobile_sessions_changed();
+    }
     if let Some(chat) = chat {
         ask_agent_to_stop(host, chat, true);
     }
@@ -1267,6 +1339,7 @@ pub(super) fn stopping(
     if matches!(interrupted, Err(Rejection::Refused(_))) {
         if let Some((chat, unfinished)) = stopping {
             unfinished.not_stopping(chat);
+            host.watchers().mobile_sessions_changed();
         }
         if let Some(chat) = chat {
             ask_agent_to_stop(host, chat, false);

@@ -418,6 +418,7 @@ fn create_inner(
     let launch_option = |flag| {
         cagents::chat::fresh::claude_option(&launch.recipe.arguments, flag).map(str::to_owned)
     };
+    let config = config_dir(launch, &launch.recipe.working_directory);
     Ok((
         spec,
         Box::new(Claude {
@@ -441,8 +442,8 @@ fn create_inner(
             titles: super::claude_titles::ClaudeTitles::new(launch),
             selected: launch_option("--model"),
             reasoning: launch_option("--effort"),
-            plans: config_dir(launch, &launch.recipe.working_directory)
-                .map(|config| plan::directory(&config)),
+            plans: config.as_deref().map(plan::directory),
+            saved_outputs: saved_output::SavedOutputs::new(config),
             ..Claude::default()
         }),
     ))
@@ -1505,6 +1506,8 @@ struct Claude {
     /// The account's plans directory, the only place a proposed plan's file
     /// is read from; unknown when the launch names no configuration.
     plans: Option<PathBuf>,
+    /// The outputs Claude Code saved to a file rather than give whole.
+    saved_outputs: saved_output::SavedOutputs,
     /// The last permission mode other than plan the session reported, which
     /// a plan may be approved back into.
     mode_before_plan: Option<String>,
@@ -1574,6 +1577,9 @@ struct Claude {
     /// The Agent tool calls whose agent ID this conversation has reported,
     /// so a replayed page does not report again what its history did.
     addressed_agents: HashSet<String>,
+    /// Agent tool calls Claude Code refused, so that no agent of theirs ever
+    /// ran and none is listed. Those the transcript records are kept whole.
+    refused_agents: HashSet<String>,
     /// The Agent tool call each agent task Claude reported was started by,
     /// with the task, oldest first: what stopping one subagent addresses,
     /// whether it runs in the foreground or the background.
@@ -2878,9 +2884,15 @@ fn injected(content: &Value) -> Injected<'_> {
 }
 
 /// What a reader is told when the model refused and Claude Code withdrew its
-/// reply to answer with another model. The frame is the harness's record of
-/// the switch, not words for a reader.
-const MODEL_REFUSAL_FALLBACK: &str = "The model declined this request, so Claude Code withdrew its reply and is answering with a fallback model.";
+/// reply to answer with another model, `used` where the frame names it. The
+/// frame is the harness's record of the switch, not words for a reader.
+fn model_refusal_fallback(used: Option<&str>) -> String {
+    format!(
+        "The model declined this request, so Claude Code withdrew its reply and is answering with {}.",
+        used.filter(|used| !used.is_empty())
+            .unwrap_or("a fallback model")
+    )
+}
 
 /// What a local slash command such as `/model` printed, which Claude Code
 /// records as a user message wrapped in `<local-command-stdout>` or
@@ -3274,7 +3286,7 @@ impl Claude {
                 step.events.push(Event::Item(text_item(
                     required(frame, "uuid")?.into(),
                     Role::System,
-                    MODEL_REFUSAL_FALLBACK.to_owned(),
+                    model_refusal_fallback(frame["fallback_model"].as_str()),
                     false,
                 )));
             }
@@ -3852,6 +3864,7 @@ mod login;
 mod narration;
 mod oversized_result;
 mod plan;
+mod saved_output;
 mod session;
 mod session_messages;
 mod session_prompts;

@@ -618,6 +618,28 @@ fn a_session_says_which_command_goes_on() {
     }
 }
 
+/// What a waiting session asks is said in every form of a listing, until it
+/// exits.
+#[test]
+fn a_session_says_what_it_asks() {
+    let mut member = live(entry());
+    member.session.state = ActivityState::Approval;
+    member.request = Some(
+        serde_json::from_value(json!({"kind": "Approval", "summary": "Run cargo test?"})).unwrap(),
+    );
+    assert_eq!(
+        session_row(&member, None, Detail::Sparse, 0)["needs"],
+        "Run cargo test?"
+    );
+    assert!(context(&Row::from(&member), 8, false, None, 0).contains("needs: Run cargo test?"));
+    member.exited = true;
+    assert!(
+        session_row(&member, None, Detail::Sparse, 0)
+            .get("needs")
+            .is_none()
+    );
+}
+
 /// The state a listing names is what the daemon knows, not only what the
 /// provider last said; an older daemon can't say, and then it is that.
 #[test]
@@ -1367,7 +1389,7 @@ fn readable_session_rows_keep_identity_and_delegation_context_without_repeating_
         lines[1],
         "00000000-0000-4000-8000-000000000001  claude    waiting  \
              linked; \"review  title\"; \
-             user agent 00000000-0000-4000-8000-000000000002, run outcome uncertain"
+             user agent 00000000-0000-4000-8000-000000000002, run outcome unknown"
     );
     // The project is named once, with the checkout its directories are
     // relative to; the view is the session's own directory.
@@ -1736,6 +1758,28 @@ fn ls_grammar_accepts_provider_and_attention_filters_across_views() {
     assert_eq!(args.provider, Some(cagents::agent::Provider::Codex));
     assert!(!args.attention);
     assert!(args.rollup);
+}
+
+/// Each was taken and then ignored, so a flat or whole list came back.
+#[test]
+fn ls_refuses_a_channel_or_limit_its_view_cannot_follow() {
+    use clap::Parser;
+    for ignored in [
+        ["--channel", "--tree"].as_slice(),
+        &["--channel", "--rollup"],
+        &["--tree", "--limit", "5"],
+        &["--rollup", "--limit", "5"],
+    ] {
+        let words = ["cagents", "ls"].iter().chain(ignored);
+        let Err(error) = cagents::control::grammar::Cli::try_parse_from(words) else {
+            panic!("{ignored:?} was taken");
+        };
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::ArgumentConflict,
+            "{ignored:?}"
+        );
+    }
 }
 
 #[test]

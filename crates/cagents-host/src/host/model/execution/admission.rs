@@ -14,10 +14,9 @@ use super::{
 };
 use crate::{
     agent_execution::{
-        AcceptanceError, Accepted, Agent, Destination, DirectoryIdentity, MAX_CHILDREN,
-        MAX_PARENT_DEPTH, Origin, Placement, ResultSummary, Run, Spec, State, Submit, Submitted,
-        Update, WAITS_FOR_SLOT,
-        concurrency::{self, Holder, LimitReached, Limits},
+        AcceptanceError, Accepted, Agent, Destination, DirectoryIdentity, MAX_PARENT_DEPTH, Origin,
+        Placement, ResultSummary, Run, Spec, State, Submit, Submitted, Update, WAITS_FOR_SLOT,
+        concurrency::{self, Holder, LimitReached},
     },
     chat,
     commands::RunError,
@@ -36,16 +35,14 @@ pub(in crate::host) struct Selection<'a> {
     pub(in crate::host) directory: Option<DirectoryIdentity>,
     /// What the prompt carries; see [`Registry::agent_request_attachments`].
     pub(in crate::host) attachments: &'a [chat::Attachment],
-    /// Whether a follow-up for an existing agent waits for a slot when a
-    /// concurrency limit is reached, rather than being refused. A new agent
-    /// is refused either way, and so is an automation's run, which its
-    /// schedule starts.
+    /// Whether the run waits for a slot when every one is taken, rather than
+    /// being refused. An automation's is refused either way: its schedule
+    /// starts it.
     pub(in crate::host) waits_for_slot: bool,
 }
 
 impl Registry {
-    /// Durable acceptance precedes any process creation or prompt delivery.
-    /// The caller authenticates `origin` and canonicalizes the target first.
+    #[cfg(test)]
     pub(crate) fn submit_agent(
         &mut self,
         origin: &Origin,
@@ -55,6 +52,8 @@ impl Registry {
         self.submit_agent_with_spec(origin, request, Selection::default(), None, now_ms)
     }
 
+    /// Durable acceptance precedes any process creation or prompt delivery.
+    /// The caller authenticates `origin` and canonicalizes the target first.
     pub(in crate::host) fn submit_agent_with_spec(
         &mut self,
         origin: &Origin,
@@ -63,7 +62,7 @@ impl Registry {
         acknowledge_interrupted: Option<RunId>,
         now_ms: u64,
     ) -> Result<Accepted, AcceptanceError> {
-        let limits = self.concurrency();
+        let slots = self.concurrency();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -75,7 +74,7 @@ impl Registry {
             selection,
             acknowledge_interrupted,
             now_ms,
-            limits,
+            slots,
         )?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(accepted)
@@ -90,7 +89,7 @@ impl Registry {
         request: &Submit,
         now_ms: u64,
     ) -> Result<Accepted, AcceptanceError> {
-        let limits = self.concurrency();
+        let slots = self.concurrency();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -100,7 +99,7 @@ impl Registry {
             ..Default::default()
         };
         let accepted =
-            Self::submit_agent_selected_in(&tx, origin, request, selection, None, now_ms, limits)?;
+            Self::submit_agent_selected_in(&tx, origin, request, selection, None, now_ms, slots)?;
         if accepted.created {
             requeue_behind(&tx, accepted.agent.id, accepted.run.id)?;
         }
@@ -120,7 +119,7 @@ impl Registry {
         prepared: &Prepared<'_>,
         now_ms: u64,
     ) -> Result<AcceptedCommand, SubmissionError> {
-        let limits = self.concurrency();
+        let slots = self.concurrency();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -165,7 +164,7 @@ impl Registry {
         execution.idempotency_key =
             format!("{}{}", command_runs::COMMAND_RUN_KEY, uuid::Uuid::new_v4());
         let accepted = Self::submit_agent_selected_in(
-            &tx, origin, &execution, selection, None, now_ms, limits,
+            &tx, origin, &execution, selection, None, now_ms, slots,
         )?;
         if accepted.agent.spec.target.repository != prepared.project {
             return Err(
@@ -193,7 +192,7 @@ impl Registry {
         request: &Submit,
         waits_for_slot: bool,
         now_ms: u64,
-        limits: Limits,
+        slots: usize,
     ) -> Result<Accepted, AcceptanceError> {
         Self::submit_agent_selected_in(
             tx,
@@ -205,7 +204,7 @@ impl Registry {
             },
             None,
             now_ms,
-            limits,
+            slots,
         )
     }
 
@@ -216,7 +215,7 @@ impl Registry {
         selection: Selection<'_>,
         acknowledge_interrupted: Option<RunId>,
         now_ms: u64,
-        limits: Limits,
+        slots: usize,
     ) -> Result<Accepted, AcceptanceError> {
         request.validate()?;
         if let Some(previous) = previous_acceptance(tx, origin, request, acknowledge_interrupted)? {
@@ -253,7 +252,7 @@ impl Registry {
                     .map_err(|error| error.to_string())?;
                 if queued >= MAX_QUEUED {
                     return Err(format!(
-                        "{QUEUE_FULL}{MAX_QUEUED} prompts waiting for its current run; wait for them or close the agent"
+                        "{QUEUE_FULL}{MAX_QUEUED} prompts waiting for its current run. Wait for them, or withdraw yours with `cagents agent interrupt {id}`, which also stops that run"
                     )
                     .into());
                 }
@@ -318,27 +317,13 @@ impl Registry {
                 // Persist the resolved account for this accepted launch while
                 // keeping the caller's original request as its retry key.
                 let spec = selection.spec.unwrap_or(spec);
-                // Child and browser callers own a bounded pool of open
-                // agents. Automations retain completed panes independently
-                // of the live run budget shared with other callers.
-                if matches!(origin, Origin::Child { .. } | Origin::Browser) {
-                    let children: usize = tx
-                        .query_row(
-                            "SELECT count(*) FROM live_agents WHERE origin = ?1",
-                            [&origin_json],
-                            |row| row.get(0),
-                        )
-                        .map_err(|error| error.to_string())?;
-                    if children >= MAX_CHILDREN {
-                        return Err(
-                            "Agent child limit reached; close an existing child first".into()
-                        );
-                    }
-                }
                 if let Some(name) = &request.name
                     && name_in_use(tx, &origin_json, name)?
                 {
-                    return Err(format!("You already have an open agent named {name}").into());
+                    return Err(format!(
+                        "You already have an open agent named {name}. `cagents agent send {name}` gives it more work; `cagents agent close {name}` frees the name"
+                    )
+                    .into());
                 }
                 let repository = repository_key(&spec.target.repository)?;
                 let exists: bool = tx
@@ -349,7 +334,14 @@ impl Registry {
                     )
                     .map_err(|error| error.to_string())?;
                 if !exists {
-                    return Err("The target project is not open".into());
+                    return Err(format!(
+                        "The target project is not open. `cagents project open {}` opens it",
+                        crate::process::shell_quote(
+                            &crate::workspace_model::primary_checkout(&spec.target.repository)
+                                .to_string_lossy()
+                        )
+                    )
+                    .into());
                 }
                 let mut left = None;
                 if let Destination::Saved(_, saved) = &request.destination {
@@ -401,7 +393,7 @@ impl Registry {
                 agent
             }
         };
-        // Last, so that a limit is reported only for a request that would be
+        // Last, so that the limit is reported only for a request that would be
         // accepted once a slot frees; the transaction's owner drops what the
         // request created so far. A continuation takes the slot already held
         // by the interrupted run, and a queued run adds no slot. One queued
@@ -409,20 +401,15 @@ impl Registry {
         let waits_for_slot = match ahead {
             Some(head) => run_waits_for_slot(tx, head)?,
             None if acknowledge_interrupted.is_some() => false,
-            None => {
-                match concurrency_refusal(tx, &origin_json, caller_run_limits(tx, origin, limits)?)?
+            None => match concurrency_refusal(tx, origin, slots)? {
+                None => false,
+                Some(_)
+                    if selection.waits_for_slot && !matches!(origin, Origin::Automation { .. }) =>
                 {
-                    None => false,
-                    Some(_)
-                        if selection.waits_for_slot
-                            && request.destination.launch().is_none()
-                            && !matches!(origin, Origin::Automation { .. }) =>
-                    {
-                        true
-                    }
-                    Some(refusal) => return Err(AcceptanceError::LimitReached(refusal)),
+                    true
                 }
-            }
+                Some(refusal) => return Err(AcceptanceError::LimitReached(refusal)),
+            },
         };
         let run = Run {
             id: RunId::new(),
@@ -494,7 +481,7 @@ impl Registry {
     /// slot. One that waits for a slot takes a free one, for itself and what
     /// waits behind it.
     pub(crate) fn take_agent_slot(&mut self, run: RunId) -> Result<bool, String> {
-        let limits = self.concurrency();
+        let slots = self.concurrency();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -509,8 +496,7 @@ impl Registry {
                 |row| row.get(0),
             )
             .map_err(|error| error.to_string())?;
-        let limits = caller_run_limits(&tx, &decode(&origin_json)?, limits)?;
-        if concurrency_refusal(&tx, &origin_json, limits)?.is_some() {
+        if concurrency_refusal(&tx, &decode(&origin_json)?, slots)?.is_some() {
             return Ok(false);
         }
         tx.execute(
@@ -641,7 +627,9 @@ fn check_parent_depth(db: &Connection, origin: &Origin) -> Result<(), String> {
     let mut seen = std::collections::BTreeSet::new();
     while let Origin::Child { parent } = current {
         if !seen.insert(parent) || seen.len() > MAX_PARENT_DEPTH {
-            return Err("Agent parent depth limit reached".into());
+            return Err(format!(
+                "Agents that start agents are {MAX_PARENT_DEPTH} deep here already; do this work yourself, or have the agent that started you start it"
+            ));
         }
         // The parent is an agent if any session of its lineage hosts one.
         let previous: Option<String> = db
@@ -663,7 +651,7 @@ fn check_parent_depth(db: &Connection, origin: &Origin) -> Result<(), String> {
 /// own record says so, in the words its owner reads, so a daemon that words
 /// it otherwise starts it as any queued run. Expects the run's table alias
 /// `r`.
-fn awaits_slot() -> String {
+pub(super) fn awaits_slot() -> String {
     format!(
         "r.state = 'accepted'
          AND json_extract(r.record, '$.result.diagnostic') IS '{WAITS_FOR_SLOT}'"
@@ -679,19 +667,26 @@ pub(super) fn run_waits_for_slot(db: &Connection, run: RunId) -> Result<bool, St
     .map_err(|error| error.to_string())
 }
 
-/// The refusal of a submission by `origin_json` that would exceed `limits`,
-/// naming the caller's own runs among those that hold the slots of the limit
-/// it reached and counting the rest: another caller's agents are not this
-/// caller's to wait on or close. A run holds
-/// one while it is its agent's head and unfinished, or while its interruption
-/// is unacknowledged and its agent is open. Runs queued behind a head wait
-/// for it and hold nothing. Neither does a head that waits for a slot, nor an
-/// automation's run that waits for its account, which may take days.
+/// The refusal of a submission by `origin` that would exceed `slots`, naming
+/// the caller's own runs among those that hold them and counting the rest:
+/// another caller's agents are not this caller's to wait on or close. A run
+/// holds one while it is its agent's head and unfinished, or while its
+/// interruption is unacknowledged and its agent is open. Runs queued behind a
+/// head wait for it and hold nothing. Neither does a head that waits for a
+/// slot, nor an automation's run that waits for its account, which may take
+/// days.
 fn concurrency_refusal(
     db: &Connection,
-    origin_json: &str,
-    limits: Limits,
+    origin: &Origin,
+    slots: usize,
 ) -> Result<Option<LimitReached>, String> {
+    // The runs that hold every slot may themselves wait on the prompts such
+    // an automation answers, and would then keep it waiting for good.
+    if let Origin::Automation { id } = origin
+        && super::super::automation_prompts::answers_prompts(db, *id)?
+    {
+        return Ok(None);
+    }
     let mut query = db
         .prepare_cached(&format!(
             "SELECT r.agent, r.id, r.state, r.origin = ?1
@@ -711,7 +706,7 @@ fn concurrency_refusal(
         ))
         .map_err(|error| error.to_string())?;
     let rows = query
-        .query_map([origin_json], |row| {
+        .query_map([encode(origin)?], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -722,7 +717,10 @@ fn concurrency_refusal(
         .map_err(|error| error.to_string())?
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(|error| error.to_string())?;
-    let all = rows.len();
+    let running = rows.len();
+    if running < slots {
+        return Ok(None);
+    }
     let mut holders = Vec::new();
     for (agent, run, state, _) in rows.into_iter().filter(|(.., mine)| *mine) {
         holders.push(Holder {
@@ -731,56 +729,24 @@ fn concurrency_refusal(
             state: State::from_key(&state).ok_or_else(|| format!("corrupt run state {state}"))?,
         });
     }
-    // The caller's own limit first: closing one of its own runs frees both.
-    let (scope, limit, running) = if holders.len() >= limits.per_caller {
-        (concurrency::Scope::Caller, limits.per_caller, holders.len())
-    } else if all >= limits.total {
-        (concurrency::Scope::Global, limits.total, all)
-    } else {
-        return Ok(None);
-    };
     let yours = holders.len();
     holders.truncate(concurrency::MAX_NAMED_HOLDERS);
     Ok(Some(LimitReached {
-        scope,
         running,
-        limit,
+        limit: slots,
         yours,
         holders,
     }))
 }
 
-/// Whether a new agent's run submitted by `origin` would be refused for a
-/// limit now. Reads only, for a caller deciding whether to submit again.
+/// Whether a new agent's run submitted by `origin` would find every slot taken
+/// now. Reads only, for a caller deciding whether to submit again.
 pub(in crate::host::model) fn limit_reached(
     db: &Connection,
     origin: &Origin,
-    limits: Limits,
+    slots: usize,
 ) -> Result<bool, String> {
-    let limits = caller_run_limits(db, origin, limits)?;
-    Ok(concurrency_refusal(db, &encode(origin)?, limits)?.is_some())
-}
-
-fn caller_run_limits(
-    db: &Connection,
-    origin: &Origin,
-    mut limits: Limits,
-) -> Result<Limits, String> {
-    match origin {
-        // A caller's own limit is there for what starts agents by itself. A
-        // person who hands over ten things means all ten.
-        Origin::User => limits.per_caller = usize::MAX,
-        Origin::Child { .. } | Origin::Browser => {}
-        Origin::Automation { id } => {
-            limits.per_caller = limits.per_caller.min(MAX_CHILDREN);
-            // The runs that fill the total may themselves wait on the prompts
-            // it answers, and would then keep it waiting for good.
-            if super::super::automation_prompts::answers_prompts(db, *id)? {
-                limits.total = usize::MAX;
-            }
-        }
-    }
-    Ok(limits)
+    Ok(concurrency_refusal(db, origin, slots)?.is_some())
 }
 
 /// How a follow-up is refused when its agent's queue is full.
@@ -790,7 +756,7 @@ pub(crate) const EARLIER_MESSAGES: &str =
     "Messages sent to this agent earlier have not reached it yet";
 
 /// The most prompts an agent holds while its current run continues.
-pub(super) const MAX_QUEUED: usize = 8;
+pub(super) const MAX_QUEUED: usize = 64;
 
 fn unacknowledged_interruption(db: &Connection, agent: AgentId) -> Result<Option<RunId>, String> {
     db.query_row(
@@ -815,10 +781,14 @@ fn validate_follow_up(
 ) -> Result<Agent, String> {
     let agent = read_agent(db, id)?;
     if &agent.origin != origin {
-        return Err("This caller does not own the agent".into());
+        return Err(format!(
+            "This caller does not own the agent, so it can't prompt it. `cagents send {id} MESSAGE` reaches it while it is open"
+        ));
     }
     if !is_live_agent(db, id)? {
-        return Err("The agent is closed".into());
+        return Err(format!(
+            "The agent is closed, so it takes no more prompts. `cagents agent status {id} --full` reads its last result; `cagents agent spawn` starts another"
+        ));
     }
     let Some(run) = unacknowledged_interruption(db, id)? else {
         if acknowledge_interrupted.is_some() {
@@ -836,7 +806,7 @@ fn validate_follow_up(
         .map_err(|error| error.to_string())?;
     if pending_launch {
         return Err(format!(
-            "Run {run} was interrupted without proof of its outcome and left an unresolved provider launch. Close the agent to reconcile the launch"
+            "Run {run} was interrupted without proof of its outcome and left an unresolved provider launch. `cagents agent close {id}` settles that and closes the agent"
         ));
     }
     if acknowledge_interrupted != Some(run) {

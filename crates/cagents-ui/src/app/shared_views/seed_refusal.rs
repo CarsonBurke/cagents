@@ -36,6 +36,15 @@ impl Cagents {
         self.shared_views.seeded_alias_layouts.remove(scope);
     }
 
+    /// Forgets the view of channel `id`, which is retiring. Still listed as
+    /// that view's, a pane shown somewhere else would be published as this
+    /// window's own move out of it, which the registry refuses.
+    pub(in crate::app) fn forget_channel_view(&mut self, id: ChannelId) {
+        let scope = Scope::Channel(id);
+        self.forget_view_seed(&scope);
+        self.shared_views.baseline.remove(&scope);
+    }
+
     pub(in crate::app) fn forget_project_view_seeds(&mut self, repository: &Path) {
         let belongs = |scope: &Scope| matches!(scope, Scope::Worktree { repository: owner, .. } if owner == repository);
         self.shared_views
@@ -133,7 +142,18 @@ impl Cagents {
                 && !self.shared_views.seed_failures.contains_key(scope))
     }
 
-    fn seed_scope_name(&self, scope: &Scope) -> String {
+    pub(in crate::app) fn seed_scope_name(&self, scope: &Scope) -> String {
+        self.view_scope_name(scope).unwrap_or_else(|| {
+            match scope {
+                Scope::Channel(_) => "this channel",
+                Scope::Worktree { .. } => "this project",
+            }
+            .into()
+        })
+    }
+
+    /// What this window calls `scope`'s channel or project, if it has it.
+    pub(in crate::app) fn view_scope_name(&self, scope: &Scope) -> Option<String> {
         match scope {
             Scope::Channel(id) => self
                 .durable
@@ -146,15 +166,13 @@ impl Cagents {
                         self.sidebar_model.project(channel.project_id),
                     )
                     .into_owned()
-                })
-                .unwrap_or_else(|| "this channel".into()),
+                }),
             Scope::Worktree { repository, .. } => self
                 .sidebar_model
                 .projects
                 .iter()
                 .find(|project| project.repository == *repository)
-                .map(|project| project.name.clone())
-                .unwrap_or_else(|| "this project".into()),
+                .map(|project| project.name.clone()),
         }
     }
 
@@ -198,7 +216,6 @@ impl Cagents {
                 .width(Length::Fill)
                 .into(),
             None,
-            false,
         ))
     }
 }

@@ -240,16 +240,8 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
         attention: arguments.attention,
     };
     if let Some(channel) = arguments.channel {
-        let channel =
-            if channel.is_empty() {
-                None
-            } else {
-                Some(channel.parse().map_err(|_| {
-                    AppError::new("target", format!("{channel} is not a channel UUID"))
-                })?)
-            };
         return members(
-            channel,
+            super::channels::named_scope(&channel)?,
             arguments.all,
             limit,
             filter,
@@ -428,8 +420,8 @@ fn format_member_line(member: &Member) -> String {
         }
         extras.push(label);
     }
-    if let Some(request) = &member.request {
-        extras.push(format!("needs: {}", request.summary));
+    if let Some(needs) = needs(member) {
+        extras.push(format!("needs: {needs}"));
     }
     extras.extend(left_going(member, now_ms()));
     if extras.is_empty() {
@@ -903,7 +895,8 @@ pub(super) fn listing_json<'a>(
 /// `relation` is `me`, `parent` or `child`, and left out for a peer.
 /// `surface` is left out for a chat. `state` is the one a listing shows:
 /// `exited` or `limited` outrank the provider's last activity, and a live
-/// terminal with no observed agent has none. `background` says, for a person,
+/// terminal with no observed agent has none. `needs` is what it waits for an
+/// answer to. `background` says, for a person,
 /// what an agent at rest left running or when it runs again. `project`
 /// is the open project's name, `worktree` the checkout containing
 /// `directory` where that is not `directory` itself, and `account` the ID
@@ -950,6 +943,7 @@ pub(super) fn session_row(
             "state",
             member.state_label().map(|state| state.replace(' ', "_")),
         )
+        .put("needs", needs(member))
         .put("background", left_going(member, now))
         .put("title", &entry.title)
         .put("project", &entry.project_name)
@@ -1044,7 +1038,10 @@ pub(super) fn accounts_json(members: Vec<&Member>) -> serde_json::Map<String, Va
             .map(|window| {
                 Fields::new(Detail::Sparse)
                     .put("window", &window.window.label)
-                    .put("left_percent", fields::percent(window.remaining_fraction))
+                    .put(
+                        "left_percent",
+                        cagents::account::percent_left(window.window.used),
+                    )
                     .put("resets_at", window.window.resets_at)
                     .put("binding", window.window.binding)
                     .put("reset", window.reset_elapsed)
@@ -1132,9 +1129,10 @@ pub(super) fn account_phrase(account: &SessionAccount, now: u64) -> String {
 
 /// What is left of an account: "17% of Weekly left, resets in 3 days".
 fn allowance_phrase(account: &SessionAccount, now: u64) -> String {
+    let tightest = account.tightest();
     match (
-        account.tightest(),
-        allowance(&account.remaining, account.status, now),
+        tightest,
+        allowance(tightest, &account.remaining, account.standing(), now),
     ) {
         (None, (unknown, _)) => unknown,
         (Some(_), (left, resets)) => {
@@ -1150,25 +1148,26 @@ fn allowance_phrase(account: &SessionAccount, now: u64) -> String {
     }
 }
 
-/// What is left of the tightest of an account's `remaining` windows, as a
-/// whole percentage rounded down, such as "17% of Weekly", or why that is
-/// not known; and when the window resets, such as "in 3 days". A listing
-/// marks a stale reading after the percentage. `status` is how the account
-/// stands, where known.
+/// What is left of `tightest`, the window that limits an account most, as a
+/// whole percentage, such as "17% of Weekly", or why none of its `remaining`
+/// windows says; and when the window resets, such as "in 3 days". A listing
+/// marks a stale reading after the percentage. `standing` is how the account
+/// stands now, where known.
 pub(super) fn allowance(
+    tightest: Option<&cagents::account::info::RemainingWindow>,
     remaining: &[cagents::account::info::RemainingWindow],
-    status: Option<cagents::account::UsageStatus>,
+    standing: Option<cagents::account::UsageStatus>,
     now: u64,
 ) -> (String, Option<String>) {
-    use cagents::account::UsageStatus;
-    let Some(window) = cagents::account::info::RemainingWindow::tightest(remaining) else {
+    use cagents::account::{UsageStatus, info::RemainingWindow};
+    let Some(window) = tightest else {
         return (
-            match status {
+            match standing {
                 Some(UsageStatus::NeedsLogin) => "needs sign-in",
+                Some(UsageStatus::Limited) => "limited",
                 // Every window it read has reset since, so what is left now
                 // is not known until it is read again.
-                _ if !remaining.is_empty() => "reset since last read",
-                Some(UsageStatus::Limited) => "limited",
+                _ if RemainingWindow::refilled(remaining) => "reset since last read",
                 _ => "allowance unknown",
             }
             .into(),
@@ -1177,14 +1176,14 @@ pub(super) fn allowance(
     };
     let left = format!(
         "{}% of {}",
-        fields::percent(window.remaining_fraction),
+        cagents::account::percent_left(window.window.used),
         window.window.label
     );
     let resets = window
         .window
-        .resets_at
-        .filter(|at| *at >= 0)
-        .map(|at| super::format::relative_time((at as u64).saturating_mul(1000), now));
+        .reset_ms()
+        .filter(|at| *at > now)
+        .map(|at| super::format::relative_time(at, now));
     (left, resets)
 }
 
@@ -1357,9 +1356,15 @@ impl<'a> From<&'a Member> for Row<'a> {
     }
 }
 
+/// What a session waits for the person, or its owner, to answer.
+fn needs(member: &Member) -> Option<&str> {
+    let request = member.request.as_ref().filter(|_| !member.exited)?;
+    Some(&request.summary)
+}
+
 /// What an agent that does nothing itself left running, or when it runs
 /// again, in the words every view says it.
-fn left_going(member: &Member, now: u64) -> Option<String> {
+pub(super) fn left_going(member: &Member, now: u64) -> Option<String> {
     member
         .background
         .as_ref()
@@ -1529,7 +1534,12 @@ pub(super) fn list_human<'a>(
             pressing
                 .iter()
                 .map(|account| {
-                    let (mut left, resets) = allowance(&account.remaining, account.status, now);
+                    let (mut left, resets) = allowance(
+                        account.tightest(),
+                        &account.remaining,
+                        account.standing(),
+                        now,
+                    );
                     if account.stale {
                         left.push_str(" (stale)");
                     }
@@ -1698,6 +1708,12 @@ fn context_parts(
     if let Some(limit) = row.limit {
         context.push(Part::Kept(stopped_phrase(limit, now)));
     }
+    if let Some(needs) = needs(row.member) {
+        context.push(Part::Kept(format!(
+            "needs: {}",
+            super::format::clip(&super::format::plain(needs), TITLE_WIDTH)
+        )));
+    }
     if row.limit.is_none()
         && let Some(going) = left_going(row.member, now)
     {
@@ -1787,7 +1803,8 @@ fn context_parts(
     context
 }
 
-/// How many columns of a title a row shows; the whole title is in `--json`.
+/// How many columns of a title, or of what a session asks, a row shows; the
+/// whole of it is in `--json`.
 const TITLE_WIDTH: usize = 60;
 
 /// How many columns of an account's label a listing or an account phrase

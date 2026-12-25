@@ -1,0 +1,525 @@
+//! What of the person's changes to the shared sidebar is still on its way to
+//! the background service. The publisher keeps them in memory until they are
+//! answered, so a window that closes first loses them, and says so.
+
+use super::*;
+use std::sync::Weak;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+/// How long a change may take to be answered before it counts as held up. A
+/// window closed right after a change that is going through asks nothing.
+const ANSWERED_WITHIN: Duration = Duration::from_secs(2);
+
+/// How many changes the question names before it only counts them.
+const NAMED: usize = 5;
+
+/// What ends the window, and with it what only its publisher holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::app) enum LeavingBy {
+    Close,
+    Update,
+    SwitchDevice,
+}
+
+impl LeavingBy {
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Close => "close",
+            Self::Update => "update",
+            Self::SwitchDevice => "switch",
+        }
+    }
+
+    fn mark(self) -> u8 {
+        1 << self as u8
+    }
+}
+
+/// A change the person made that only its request holds: the request carries
+/// this wherever it waits, and drops it once the registry took or refused it.
+#[derive(Debug)]
+pub(super) struct UnsentChange {
+    change: Change,
+    queued: Instant,
+    /// The [ways](LeavingBy::mark) of leaving the person chose knowing it goes.
+    /// An update or a switch may not happen after all, so a close still asks.
+    given_up: AtomicU8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Change {
+    ChannelNamed {
+        id: ChannelId,
+        name: String,
+    },
+    ChannelNameRemoved {
+        id: ChannelId,
+        name: String,
+    },
+    ChannelDeleted {
+        id: ChannelId,
+        name: String,
+    },
+    ProjectsReordered,
+    SidebarReordered {
+        repository: PathBuf,
+        project: String,
+    },
+}
+
+impl Change {
+    /// Whether this leaves nothing of `earlier` to lose.
+    fn replaces(&self, earlier: &Self) -> bool {
+        match (self, earlier) {
+            (
+                Self::SidebarReordered { repository, .. },
+                Self::SidebarReordered {
+                    repository: other, ..
+                },
+            ) => repository == other,
+            (Self::ProjectsReordered, Self::ProjectsReordered) => true,
+            _ => self
+                .channel()
+                .is_some_and(|id| earlier.channel() == Some(id)),
+        }
+    }
+
+    fn channel(&self) -> Option<ChannelId> {
+        match self {
+            Self::ChannelNamed { id, .. }
+            | Self::ChannelNameRemoved { id, .. }
+            | Self::ChannelDeleted { id, .. } => Some(*id),
+            Self::ProjectsReordered | Self::SidebarReordered { .. } => None,
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Self::ChannelNamed { name, .. } => format!("naming a channel “{name}”"),
+            Self::ChannelNameRemoved { name, .. } if name.is_empty() => {
+                "removing a channel's name".into()
+            }
+            Self::ChannelNameRemoved { name, .. } => {
+                format!("removing the channel name “{name}”")
+            }
+            Self::ChannelDeleted { name, .. } if name.is_empty() => {
+                "deleting an unnamed channel".into()
+            }
+            Self::ChannelDeleted { name, .. } => format!("deleting the channel “{name}”"),
+            Self::ProjectsReordered => "reordering the projects".into(),
+            Self::SidebarReordered { project, .. } => {
+                format!("reordering the contents of “{project}”")
+            }
+        }
+    }
+}
+
+/// The window's side of the changes its publisher still holds.
+#[derive(Default)]
+pub(super) struct UnsentChanges(Vec<Weak<UnsentChange>>);
+
+impl UnsentChanges {
+    pub(super) fn queued(&mut self, change: Weak<UnsentChange>) {
+        self.0.retain(|change| change.strong_count() > 0);
+        self.0.push(change);
+    }
+
+    /// Those the person hasn't given up by `leaving`, oldest first.
+    fn lost_by(&self, leaving: LeavingBy) -> impl Iterator<Item = Arc<UnsentChange>> + '_ {
+        self.0
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(move |change| change.given_up.load(Ordering::Relaxed) & leaving.mark() == 0)
+    }
+}
+
+impl Cagents {
+    /// What the person loses if `edit`, about to be queued, is never answered.
+    /// `None` for what the window sends by itself.
+    pub(super) fn unsent_change(&self, edit: &ModelEdit) -> Option<Arc<UnsentChange>> {
+        let shared_name = |id| {
+            self.workspace_model
+                .channel(id)
+                .map(|channel| channel.title.clone())
+        };
+        let change = match edit {
+            ModelEdit::RetitleChannel { id, title } if title.is_empty() => {
+                Change::ChannelNameRemoved {
+                    id: *id,
+                    name: shared_name(*id).unwrap_or_default(),
+                }
+            }
+            ModelEdit::RetitleChannel { id, title } => Change::ChannelNamed {
+                id: *id,
+                name: title.clone(),
+            },
+            ModelEdit::DeleteChannel { id } if self.channel_ui.deletion_requested_here(*id) => {
+                Change::ChannelDeleted {
+                    id: *id,
+                    // One the registry doesn't list doesn't come back.
+                    name: shared_name(*id)?,
+                }
+            }
+            ModelEdit::ReorderProjects { .. } => Change::ProjectsReordered,
+            ModelEdit::ReorderNavigation { repository, .. }
+            | ModelEdit::ResetNavigation { repository } => Change::SidebarReordered {
+                repository: repository.clone(),
+                project: self.workspace_model.project(repository).map_or_else(
+                    || super::super::file_ui::file_name(repository),
+                    |project| project.name.clone(),
+                ),
+            },
+            _ => return None,
+        };
+        Some(Arc::new(UnsentChange {
+            change,
+            queued: Instant::now(),
+            given_up: AtomicU8::new(0),
+        }))
+    }
+
+    /// Names the changes that closing the window loses, while there are any:
+    /// the background service can't take them, or is taking too long to.
+    pub(in crate::app) fn unsent_changes_at_close(&self) -> Option<String> {
+        self.unsent_changes_lost_by(LeavingBy::Close)
+    }
+
+    /// The same for any way of `leaving`.
+    pub(in crate::app) fn unsent_changes_lost_by(&self, leaving: LeavingBy) -> Option<String> {
+        self.unsent_changes_at(Instant::now(), leaving)
+    }
+
+    fn unsent_changes_at(&self, now: Instant, leaving: LeavingBy) -> Option<String> {
+        let unsent: Vec<_> = self.workspace_model_tx.unsent.lost_by(leaving).collect();
+        // They go in order, so one held up holds up those behind it.
+        let held_up = self.daemon_health_ui.health.unavailable()
+            || unsent
+                .iter()
+                .any(|change| now.saturating_duration_since(change.queued) >= ANSWERED_WITHIN);
+        if !held_up {
+            return None;
+        }
+        let mut lost: Vec<&Change> = Vec::new();
+        for UnsentChange { change, .. } in unsent.iter().map(|unsent| &**unsent) {
+            lost.retain(|earlier| !change.replaces(earlier));
+            lost.push(change);
+        }
+        let mut named: Vec<_> = lost
+            .iter()
+            .take(NAMED)
+            .map(|change| change.describe())
+            .collect();
+        if lost.len() > NAMED {
+            named.push(format!("{} more", lost.len() - NAMED));
+        }
+        let last = named.pop()?;
+        let (these, have, named) = if named.is_empty() {
+            ("This change", "hasn't", last)
+        } else {
+            (
+                "These changes",
+                "haven't",
+                format!("{} and {last}", named.join(", ")),
+            )
+        };
+        let place = crate::device::selected()
+            .map_or("the background service", |device| device.name.as_str());
+        Some(format!(
+            "{these} {have} reached {place} and will be lost if you {} now: {named}.",
+            leaving.verb()
+        ))
+    }
+
+    /// The person goes on `leaving` although it loses these. A change made
+    /// after this asks again.
+    pub(in crate::app) fn give_up_unsent_changes(&self, leaving: LeavingBy) {
+        for change in self.workspace_model_tx.unsent.lost_by(leaving) {
+            change.given_up.fetch_or(leaving.mark(), Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::tests::DAEMON_OUTAGE;
+    use crate::app::tests::window_close::{chat_window, close_save_reply};
+
+    /// A window whose registry lists `Parser` in `project`, and whose
+    /// publisher holds what is taken from the returned queue.
+    fn fixture() -> (
+        Cagents,
+        window::Id,
+        ChannelId,
+        TestModelRequests,
+        tempfile::TempDir,
+    ) {
+        let (mut app, window, _card, directory) = chat_window();
+        let (publisher, requests) = test_model_channel();
+        app.workspace_model_tx = publisher;
+        let channel = ChannelId::new();
+        app.workspace_model.channels.push(ModelChannel {
+            id: channel,
+            repository: "/repo/project".into(),
+            title: "Parser".into(),
+            title_source: Default::default(),
+            ordinal: 1,
+            checkout: None,
+            internal: false,
+            agent_title: None,
+        });
+        (app, window, channel, requests, directory)
+    }
+
+    fn rename(app: &mut Cagents, id: ChannelId, title: &str) {
+        assert!(app.publish_model_edit(ModelEdit::RetitleChannel {
+            id,
+            title: title.into(),
+        }));
+    }
+
+    #[tokio::test]
+    async fn closing_names_a_rename_the_unreachable_service_never_took() {
+        let (mut app, window, channel, requests, _directory) = fixture();
+        app.daemon_health_ui.health = DAEMON_OUTAGE;
+        rename(&mut app, channel, "Lexer");
+
+        drop(app.update(Message::WindowCloseRequested(window)));
+        assert_eq!(app.dialogs.transient_work_close, Some(window));
+        assert!(app.window_exit.window_close_save.is_none());
+        assert_eq!(
+            app.unsent_changes_at_close().as_deref(),
+            Some(
+                "This change hasn't reached the background service and will be lost if you \
+                 close now: naming a channel “Lexer”."
+            )
+        );
+        drop(app.update(Message::CancelTransientWorkClose));
+        assert!(app.dialogs.transient_work_close.is_none());
+
+        // The publisher took it and is still trying.
+        let trying = requests.try_recv_request().unwrap();
+        drop(app.update(Message::WindowCloseRequested(window)));
+        assert_eq!(app.dialogs.transient_work_close, Some(window));
+        let asked = app.dialogs.automation_close_generation;
+        drop(app.update(Message::DiscardUnsentChangesAndClose(asked - 1)));
+        assert_eq!(
+            app.dialogs.transient_work_close,
+            Some(window),
+            "an answer to an earlier question gives nothing up"
+        );
+        drop(app.update(Message::DiscardUnsentChangesAndClose(asked)));
+        assert!(app.dialogs.transient_work_close.is_none());
+
+        let saving = app.update(Message::WindowCloseRequested(window));
+        assert!(app.dialogs.transient_work_close.is_none(), "asked once");
+        drop(app.update(close_save_reply(saving).await));
+        assert_eq!(app.window_exit.exit.unwrap().closing, Some(window));
+        drop(trying);
+    }
+
+    #[tokio::test]
+    async fn closing_asks_nothing_when_no_change_is_lost() {
+        let (mut app, window, channel, requests, _directory) = fixture();
+        app.daemon_health_ui.health = DAEMON_OUTAGE;
+        // Sent by the window itself, not a change the person would miss.
+        assert!(app.publish_model_edit(ModelEdit::SuggestChannelTitle {
+            id: channel,
+            title: "Suggested".into(),
+            source: Default::default(),
+        }));
+        assert!(app.publish_model_edit(ModelEdit::DeleteChannel { id: channel }));
+        assert_eq!(app.unsent_changes_at_close(), None);
+
+        // Answered, whether taken or refused.
+        rename(&mut app, channel, "Lexer");
+        assert!(app.unsent_changes_at_close().is_some());
+        while requests.try_recv_request().is_ok() {}
+        assert_eq!(app.unsent_changes_at_close(), None);
+
+        let saving = app.update(Message::WindowCloseRequested(window));
+        assert!(app.dialogs.transient_work_close.is_none());
+        drop(app.update(close_save_reply(saving).await));
+        assert_eq!(app.window_exit.exit.unwrap().closing, Some(window));
+    }
+
+    /// A change on its way to a service that answers isn't lost by closing
+    /// right after it, but one that waits is, whatever the health says.
+    #[test]
+    fn a_change_counts_once_its_answer_is_overdue() {
+        let (mut app, _window, channel, _requests, _directory) = fixture();
+        rename(&mut app, channel, "Lexer");
+        let made = Instant::now();
+        assert_eq!(app.unsent_changes_at(made, LeavingBy::Close), None);
+        assert!(
+            app.unsent_changes_at(made + ANSWERED_WITHIN, LeavingBy::Close)
+                .is_some()
+        );
+    }
+
+    /// Switching devices closes this window too.
+    #[test]
+    fn a_device_switch_waits_for_a_rename_or_the_persons_word() {
+        use crate::app::device_ui::{Action, OpenedSwitch};
+
+        let (mut app, window, channel, _requests, _directory) = fixture();
+        app.daemon_health_ui.health = DAEMON_OUTAGE;
+        rename(&mut app, channel, "Lexer");
+        let (opened, slot) = OpenedSwitch::fixture("fixture-device");
+
+        drop(app.update(Message::Device(Action::DeviceOpened {
+            device: "fixture-device".into(),
+            result: Ok(Some(opened)),
+            replace: true,
+            source_token: None,
+        })));
+        assert!(app.window_exit.exit.is_none());
+        drop(app.update(Message::Device(Action::FinishSwitch)));
+        assert!(!app.device_ui.busy(), "the banner asks first");
+
+        drop(app.update(Message::Device(Action::SwitchAnyway)));
+        assert!(app.device_ui.busy());
+        assert_eq!(app.core.main_window_id(), Some(window));
+        drop(
+            app.update(Message::Device(Action::SwitchDestinationChecked {
+                slot,
+                result: Ok(true),
+                source_token: None,
+            })),
+        );
+        assert!(app.window_exit.exit.is_some());
+    }
+
+    /// Restarting into an installed version is what brings back a service of
+    /// another version, so the rename must not stand in its way for good.
+    #[test]
+    fn an_update_asks_before_it_loses_a_rename() {
+        use crate::app::update_ui::Action;
+
+        let (mut app, window, channel, _requests, _directory) = fixture();
+        app.daemon_health_ui.health = DAEMON_OUTAGE;
+        rename(&mut app, channel, "Lexer");
+        app.update_ui.superseded = Some("/nonexistent/current/bin/cagents-ui".into());
+
+        drop(app.update(Message::UpdateUi(Action::Restart)));
+        assert!(!app.update_ui.restarting);
+        assert_eq!(app.dialogs.transient_work_close, Some(window));
+        drop(app.update(Message::CancelTransientWorkClose));
+
+        // What began meanwhile holds the update up, and says so.
+        drop(app.update(Message::UpdateUi(Action::Restart)));
+        app.settings_ui.reset_confirm = true;
+        let asked = app.dialogs.automation_close_generation;
+        drop(app.update(Message::DiscardUnsentChangesAndClose(asked)));
+        assert!(!app.update_ui.restarting);
+        assert!(app.status.is_some() || app.notices.recent().count() > 0);
+        assert!(app.unsent_changes_lost_by(LeavingBy::Update).is_some());
+        app.settings_ui.reset_confirm = false;
+
+        // The question of a close that follows is the close's own.
+        drop(app.update(Message::WindowCloseRequested(window)));
+        assert!(app.dialogs.update_losing_changes.is_none());
+        drop(app.update(Message::CancelTransientWorkClose));
+
+        drop(app.update(Message::UpdateUi(Action::Restart)));
+        let asked = app.dialogs.automation_close_generation;
+        drop(app.update(Message::DiscardUnsentChangesAndClose(asked)));
+        assert!(app.dialogs.transient_work_close.is_none());
+        assert_eq!(app.unsent_changes_lost_by(LeavingBy::Update), None);
+        assert!(
+            app.unsent_changes_at_close().is_some(),
+            "an update that fails leaves the window open, and the change in it"
+        );
+        assert!(app.update_ui.restarting);
+        assert!(
+            app.window_exit.window_close_save.is_none(),
+            "the update closes the window, not the answer"
+        );
+    }
+
+    /// The window stays open when the update is held up, and while one that
+    /// goes ahead is fetched. The control it was asked for from may be gone,
+    /// as one in a popover is, so the answer gives the pane the keyboard.
+    #[test]
+    fn answering_before_an_update_gives_the_keyboard_back() {
+        use crate::app::tests::{Keyboard, context_inspector_test_app};
+        use crate::app::update_ui::Action;
+
+        for held_up in [false, true] {
+            let mut app = context_inspector_test_app(false);
+            app.core.set_main_window_id(Some(window::Id::unique()));
+            let (publisher, _requests) = test_model_channel();
+            app.workspace_model_tx = publisher;
+            drop(app.update(Message::Sidebar(SidebarAction::OpenSettings)));
+            drop(app.workspace.resize_viewport(1600.0));
+            app.daemon_health_ui.health = DAEMON_OUTAGE;
+            rename(&mut app, ChannelId::new(), "Lexer");
+            app.update_ui.superseded = Some("/nonexistent/current/bin/cagents-ui".into());
+
+            let mut window = Keyboard::new(&mut app);
+            window.update(Message::UpdateUi(Action::Restart));
+            let question = window
+                .app
+                .modal_focus_target(ModalLayer::TransientWorkClose)
+                .unwrap();
+            assert_eq!(window.focused(), Some(question));
+
+            // Nothing to install any more, so the test starts no update.
+            window.app.update_ui.superseded = None;
+            if held_up {
+                let typed = (1, "1.25".to_owned());
+                let pending = &mut window.app.settings_ui.pending;
+                pending.insert(SettingsField::UiScale, typed);
+            }
+            let asked = window.app.dialogs.automation_close_generation;
+            window.update(Message::DiscardUnsentChangesAndClose(asked));
+            assert!(window.app.dialogs.transient_work_close.is_none());
+            let kept = window.app.unsent_changes_lost_by(LeavingBy::Update);
+            assert_eq!(kept.is_some(), held_up);
+            assert_eq!(
+                window.focused(),
+                Some(crate::settings_widgets::search_id()),
+                "held up: {held_up}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_question_names_each_lost_change_once_as_it_was_left() {
+        let (mut app, _window, channel, _requests, _directory) = fixture();
+        app.daemon_health_ui.health = DAEMON_OUTAGE;
+        rename(&mut app, channel, "Lexer");
+        rename(&mut app, channel, "");
+        for _ in 0..2 {
+            assert!(app.publish_model_edit(ModelEdit::ReorderProjects {
+                source: "/repo/project".into(),
+                before: None,
+                fallback: Vec::new(),
+            }));
+        }
+        assert!(app.publish_model_edit(ModelEdit::ResetNavigation {
+            repository: "/repo/project".into(),
+        }));
+        assert_eq!(
+            app.unsent_changes_at_close().as_deref(),
+            Some(
+                "These changes haven't reached the background service and will be lost if you \
+                 close now: removing the channel name “Parser”, reordering the projects and \
+                 reordering the contents of “project”."
+            )
+        );
+
+        // A change made after the others were given up asks again, alone.
+        app.give_up_unsent_changes(LeavingBy::Close);
+        assert_eq!(app.unsent_changes_at_close(), None);
+        for name in 0..NAMED + 2 {
+            rename(&mut app, ChannelId::new(), &format!("Channel {name}"));
+        }
+        let lost = app.unsent_changes_at_close().unwrap();
+        assert!(!lost.contains("reordering"), "{lost}");
+        assert!(
+            lost.ends_with("naming a channel “Channel 4” and 2 more."),
+            "{lost}"
+        );
+    }
+}

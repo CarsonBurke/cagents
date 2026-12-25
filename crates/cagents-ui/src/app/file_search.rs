@@ -131,6 +131,16 @@ impl Cagents {
     /// Opens the search of files with the keyboard in its field, looking for
     /// what is selected in the editor in front.
     pub(super) fn search_files(&mut self) -> Task<Message> {
+        if let Some(device) = crate::device::selected() {
+            self.status = Some(TransientNotice::warning(
+                Raised::Asked,
+                format!(
+                    "The text of files on {} can't be searched from here yet.",
+                    device.name
+                ),
+            ));
+            return Task::none();
+        }
         let Some(card) = self.file_search_pane() else {
             return Task::none();
         };

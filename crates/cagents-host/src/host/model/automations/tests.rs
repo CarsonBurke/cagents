@@ -885,8 +885,9 @@ fn disabling_before_dispatch_atomically_cancels_and_releases_unused_agent() {
             params![current.id.to_string(), encode(&current).unwrap()],
         )
         .unwrap();
+    let enabled = enable_fixture(&mut registry, &automation);
     registry
-        .set_automation_enabled(automation.id, 1, None, false, 201)
+        .set_automation_enabled(automation.id, enabled.revision, None, false, 201)
         .unwrap();
     assert!(!registry.claim_agent_dispatch(&accepted, 202).unwrap());
     let pending = registry.pending_automation_attention(100).unwrap();
@@ -1135,8 +1136,9 @@ fn attention_staging_failure_rolls_back_direct_start_failure_and_dispatch_cancel
             .unwrap();
         let accepted = claim.accepted.unwrap();
         if dispatch_cancellation {
+            let enabled = enable_fixture(&mut registry, &automation);
             registry
-                .set_automation_enabled(automation.id, 1, None, false, 201)
+                .set_automation_enabled(automation.id, enabled.revision, None, false, 201)
                 .unwrap();
         }
         let before_model = registry.model().unwrap();
@@ -1530,8 +1532,9 @@ fn disabling_after_dispatch_claim_cannot_cancel_committed_work() {
     let accepted = claim.accepted.unwrap();
     // Manual confirmation authorizes this single run while disabled.
     assert!(registry.claim_agent_dispatch(&accepted, 201).unwrap());
+    let enabled = enable_fixture(&mut registry, &automation);
     registry
-        .set_automation_enabled(automation.id, 1, None, false, 202)
+        .set_automation_enabled(automation.id, enabled.revision, None, false, 202)
         .unwrap();
     assert!(!registry.claim_agent_dispatch(&accepted, 203).unwrap());
     assert_eq!(
@@ -1788,6 +1791,9 @@ fn bind_fixture_agent(
         boot_id: crate::model::BootId::new("boot"),
         host_incarnation: crate::model::HostIncarnation::new("host"),
     });
+    session.native_continuity = crate::chat::NativeContinuity::RetainedClaudeActor {
+        protocol: crate::chat::NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+    };
     registry
         .bind_agent(agent.id, None, HostedSession::Chat(session))
         .unwrap()
@@ -2020,9 +2026,9 @@ fn a_saved_workspace_transcript_survives_firing_release() {
 }
 
 #[test]
-fn a_fresh_automation_replaces_its_previous_pane_through_run_65() {
+fn a_fresh_automation_replaces_its_previous_pane_every_run() {
     use crate::{
-        agent_execution::{HostedSession, MAX_CHILDREN},
+        agent_execution::HostedSession,
         model::{CardId, CardKind},
         workspace_model::views::{Change, Pane},
     };
@@ -2036,7 +2042,7 @@ fn a_fresh_automation_replaces_its_previous_pane_through_run_65() {
     let mut previous = None;
     let mut first = None;
     let mut first_channel = None;
-    for index in 0..=MAX_CHILDREN {
+    for index in 0..=8 {
         let now = 200 + (index as u64) * 50;
         let claim = registry
             .claim_automation(
@@ -2565,11 +2571,40 @@ fn explicitly_opening_a_reused_automation_chat_detaches_it() {
     }
 }
 
+/// Saves the read-only attachment a window opened under a later daemon, while
+/// the agent still names the process that ran.
+fn save_reader(registry: &mut Registry, card: crate::model::CardId) {
+    use crate::{
+        model::{CardKind, HostSessionProof},
+        workspace_model::views::Change,
+    };
+    let view = registry.pane_view(card).unwrap().unwrap();
+    let before = view.panes.into_iter().find(|pane| pane.id == card).unwrap();
+    let mut pane = before.clone();
+    let CardKind::Chat(reader) = &mut pane.kind else {
+        unreachable!("the run pane holds a chat");
+    };
+    reader.proof = Some(HostSessionProof {
+        host_session_id: "restarted-daemon".into(),
+        boot_id: "new-boot".into(),
+        host_incarnation: "new-incarnation".into(),
+    });
+    reader.native_continuity = crate::chat::NativeContinuity::ReconnectOnly;
+    registry
+        .apply(&ModelEdit::ChangeView {
+            scope: view.scope,
+            expected_revision: view.revision,
+            operation: Uuid::new_v4(),
+            change: Change::Update { before, pane },
+        })
+        .unwrap();
+}
+
 #[test]
 fn reordering_takes_over_only_the_explicitly_opened_run_pane() {
     use crate::{
         agent_execution::HostedSession,
-        model::{CardId, CardKind, HostSessionProof, TerminalId},
+        model::{CardId, CardKind, TerminalId},
         workspace_model::views::{self, Change, Pane},
     };
 
@@ -2617,32 +2652,7 @@ fn reordering_takes_over_only_the_explicitly_opened_run_pane() {
             .unwrap();
 
         if saved_reader {
-            // An earlier window may have saved its read-only attachment
-            // under a new daemon proof while the agent still names the writer.
-            let view = registry.pane_view(run_pane).unwrap().unwrap();
-            let before = view
-                .panes
-                .into_iter()
-                .find(|pane| pane.id == run_pane)
-                .unwrap();
-            let mut pane = before.clone();
-            let CardKind::Chat(reader) = &mut pane.kind else {
-                unreachable!("the run pane holds a chat");
-            };
-            reader.proof = Some(HostSessionProof {
-                host_session_id: "restarted-daemon".into(),
-                boot_id: "new-boot".into(),
-                host_incarnation: "new-incarnation".into(),
-            });
-            reader.native_continuity = crate::chat::NativeContinuity::ReconnectOnly;
-            registry
-                .apply(&ModelEdit::ChangeView {
-                    scope: scope.clone(),
-                    expected_revision: view.revision,
-                    operation: Uuid::new_v4(),
-                    change: Change::Update { before, pane },
-                })
-                .unwrap();
+            save_reader(&mut registry, run_pane);
         }
 
         // The UI claims the actual dragged run before sending its layout.
@@ -2713,6 +2723,74 @@ fn reordering_takes_over_only_the_explicitly_opened_run_pane() {
                 .any(|pane| pane.id.as_uuid() == next_agent.id.as_uuid())
         );
     }
+}
+
+/// A daemon restart leaves the run's pane with the transcript a window read
+/// from it. The computer restarting after that must not take the reader for a
+/// conversation that went on, or opening the run would start its provider.
+#[test]
+fn a_finished_run_read_after_a_restart_stays_finished_over_a_reboot() {
+    use crate::{
+        agent_execution::HostedSession,
+        chat::NativeContinuity,
+        model::{BootId, CardId, CardKind, HostSessionProof},
+        workspace_model::views::{Change, ManagedDisplayIndex},
+    };
+
+    let (mut registry, _directory, mut definition) = fixture();
+    definition.session_mode = SessionMode::Fresh;
+    definition.visibility = Some(Visibility::Headfull);
+    let (_, firing, agent) = completed_run(&mut registry, definition);
+    let source = agent.session.clone().unwrap();
+    registry
+        .publish_automation_dispatch(agent.id, firing.run.unwrap())
+        .unwrap();
+    registry.stop_agent_process(&source, 225).unwrap();
+    registry
+        .finish_automation_release(firing.id, &agent, 230)
+        .unwrap();
+    let HostedSession::Chat(ran) = &source else {
+        panic!("expected the run's chat");
+    };
+    let mut reader = ran.clone();
+    reader.proof = Some(HostSessionProof {
+        host_session_id: "restarted-daemon".into(),
+        boot_id: ran.proof.as_ref().unwrap().boot_id.clone(),
+        host_incarnation: "restarted-incarnation".into(),
+    });
+    reader.native_continuity = NativeContinuity::ReconnectOnly;
+    let card = CardId::from_uuid(agent.id.as_uuid());
+    let view = registry.pane_view(card).unwrap().unwrap();
+    let before = view.panes.into_iter().find(|pane| pane.id == card).unwrap();
+    let mut pane = before.clone();
+    pane.kind = CardKind::Chat(reader);
+    registry
+        .apply(&ModelEdit::ChangeView {
+            scope: agent.placement.clone(),
+            expected_revision: view.revision,
+            operation: Uuid::new_v4(),
+            change: Change::Update { before, pane },
+        })
+        .unwrap();
+
+    let after_reboot = BootId::new("after-the-reboot");
+    assert_eq!(registry.adopt_reopened_panes(&after_reboot).unwrap(), 0);
+    assert!(registry.agent_process_ended(agent.id).unwrap());
+    let agent = registry.agent(agent.id).unwrap();
+    assert_eq!(agent.session, Some(source));
+    let pane = registry
+        .pane_view(card)
+        .unwrap()
+        .unwrap()
+        .panes
+        .into_iter()
+        .find(|pane| pane.id == card)
+        .unwrap();
+    let model = registry.model().unwrap();
+    assert!(
+        ManagedDisplayIndex::new(&model).permits_projection(&agent, &pane),
+        "the run can still be read"
+    );
 }
 
 #[test]
@@ -2819,6 +2897,12 @@ fn taking_control_before_a_fresh_run_finishes_preserves_the_next_deadline() {
 
 #[test]
 fn moving_a_fresh_automation_chat_keeps_it_in_its_destination_across_firings() {
+    for saved_reader in [false, true] {
+        moves_across_firings(saved_reader);
+    }
+}
+
+fn moves_across_firings(saved_reader: bool) {
     use crate::{
         agent_execution::Origin,
         model::{CardId, ChannelId},
@@ -2848,6 +2932,9 @@ fn moving_a_fresh_automation_chat_keeps_it_in_its_destination_across_firings() {
             checkout: None,
         })
         .unwrap();
+    if saved_reader {
+        save_reader(&mut registry, card);
+    }
     let source = registry.pane_view(card).unwrap().unwrap();
     let applied = registry
         .apply(&ModelEdit::ChangeView {
@@ -2868,6 +2955,7 @@ fn moving_a_fresh_automation_chat_keeps_it_in_its_destination_across_firings() {
             .iter()
             .any(|item| item.id == agent.id && item.origin == Origin::User)
     );
+    assert!(registry.agent_process_ended(agent.id).unwrap());
     let next = registry
         .claim_automation(
             automation.id,
@@ -2898,6 +2986,54 @@ fn moving_a_fresh_automation_chat_keeps_it_in_its_destination_across_firings() {
     assert_eq!(
         registry.automation(automation.id).unwrap().channel,
         agent.channel()
+    );
+}
+
+#[test]
+fn a_reader_of_a_run_whose_end_is_not_recorded_does_not_move() {
+    use crate::{
+        model::{CardId, ChannelId},
+        workspace_model::views::{Change, Scope},
+    };
+    let (mut registry, directory, mut definition) = fixture();
+    definition.session_mode = SessionMode::Fresh;
+    definition.visibility = Some(Visibility::Headfull);
+    let (_, firing, agent) = completed_run(&mut registry, definition);
+    let card = CardId::from_uuid(agent.id.as_uuid());
+    registry
+        .publish_automation_dispatch(agent.id, firing.run.unwrap())
+        .unwrap();
+    save_reader(&mut registry, card);
+    let destination = ChannelId::new();
+    registry
+        .apply(&ModelEdit::CreateChannel {
+            id: destination,
+            repository: directory.path().into(),
+            title: "Elsewhere".into(),
+            title_source: Default::default(),
+            checkout: None,
+        })
+        .unwrap();
+    let source = registry.pane_view(card).unwrap().unwrap();
+    let refused = registry
+        .apply(&ModelEdit::ChangeView {
+            scope: source.scope.clone(),
+            expected_revision: source.revision,
+            operation: Uuid::new_v4(),
+            change: Change::Transfer {
+                id: card,
+                destination: Scope::Channel(destination),
+                before: None,
+            },
+        })
+        .unwrap_err();
+    assert!(
+        refused.contains("The agent pane changed process"),
+        "{refused}"
+    );
+    assert_eq!(
+        registry.pane_view(card).unwrap().unwrap().scope,
+        source.scope
     );
 }
 
@@ -4930,6 +5066,22 @@ fn prelaunch_failure_and_unavailable_project_queue_only_actual_no_run_pause_rece
                 why_paused(&registry, created.id).as_deref(),
                 LifecycleCause::StartPaused.why_paused(None)
             );
+            // Unless it was over its folder, which its diagnostic still says.
+            registry
+                .db
+                .execute(
+                    "UPDATE automation_firings SET record=json_set(record,'$.diagnostic',?2)
+                     WHERE id=?1",
+                    [
+                        firing.id.to_string(),
+                        "Automation target was replaced; review and save its target again before running".into(),
+                    ],
+                )
+                .unwrap();
+            assert_eq!(
+                why_paused(&registry, created.id).as_deref(),
+                Some(StartProblem::FolderUnconfirmed.why_paused())
+            );
             // What it runs now isn't what couldn't start.
             let current = registry.automation(created.id).unwrap();
             let mut changed = current.definition.clone();
@@ -5070,6 +5222,142 @@ include!("history_tests.rs");
 include!("slot_wait_tests.rs");
 include!("placement_tests.rs");
 include!("steward_tests.rs");
+include!("stopped_tests.rs");
+
+/// While subagents of a finished run are at work, it says so, and what its
+/// agent said once they were done then stands as its result.
+#[test]
+fn a_run_shows_what_its_agent_said_once_its_subagents_were_done() {
+    use crate::agent_execution::MAX_RESULT_BYTES;
+    use crate::automations::STOPPED_WITH_IT;
+    let (mut registry, _directory, definition) = fixture();
+    let (_, firing, agent) = completed_run(&mut registry, definition);
+    let run = registry.agent_run(firing.run.unwrap()).unwrap();
+    registry
+        .automation_said_last(firing.id, "Too early".into(), 300)
+        .unwrap();
+    assert_eq!(registry.agent_run(run.id).unwrap(), run);
+
+    assert!(
+        registry
+            .automation_awaits_subagents(firing.id, 301)
+            .unwrap()
+    );
+    assert!(
+        !registry
+            .automation_awaits_subagents(firing.id, 302)
+            .unwrap(),
+        "it says so already"
+    );
+    assert!(
+        registry
+            .automation_firing(firing.id)
+            .unwrap()
+            .awaits_subagents()
+    );
+    let mut expected = run.clone();
+    expected.result.text = "é".repeat(MAX_RESULT_BYTES / 2);
+    expected.result.truncated = true;
+    registry
+        .automation_said_last(firing.id, "é".repeat(MAX_RESULT_BYTES), 303)
+        .unwrap();
+    assert_eq!(registry.agent_run(run.id).unwrap(), expected);
+    assert_eq!(
+        registry.automation_firing(firing.id).unwrap().diagnostic,
+        None
+    );
+    registry
+        .automation_said_last(firing.id, "Once more".into(), 304)
+        .unwrap();
+    assert_eq!(
+        registry.agent_run(run.id).unwrap(),
+        expected,
+        "a release tried again adds nothing"
+    );
+
+    registry
+        .automation_left_running(firing.id, &["npm test".into()], 305)
+        .unwrap();
+    registry
+        .finish_automation_release(firing.id, &agent, 306)
+        .unwrap();
+    assert_eq!(
+        registry.automation_firing(firing.id).unwrap().diagnostic,
+        Some(format!("{STOPPED_WITH_IT}npm test"))
+    );
+}
+
+/// A person who took the chat over has what follows to themselves, and a run
+/// whose chat can't be closed no longer says that it waits.
+#[test]
+fn a_run_whose_chat_was_taken_over_keeps_what_it_said() {
+    let (mut registry, _directory, definition) = fixture();
+    let (_, firing, agent) = completed_run(&mut registry, definition);
+    let run = registry.agent_run(firing.run.unwrap()).unwrap();
+    let own = |registry: &Registry| registry.automation_firing(firing.id).unwrap().diagnostic;
+    let mut waited = firing.clone();
+    waited.diagnostic = Some(SLOT_WAITED.into());
+    registry
+        .db
+        .execute(
+            "UPDATE automation_firings SET record=?2 WHERE id=?1",
+            params![firing.id.to_string(), encode(&waited).unwrap()],
+        )
+        .unwrap();
+    for now in [300, 310] {
+        assert!(
+            registry
+                .automation_awaits_subagents(firing.id, now)
+                .unwrap()
+        );
+        registry
+            .block_automation_release(firing.id, "Still there".into(), now + 1)
+            .unwrap();
+        assert_eq!(own(&registry).as_deref(), Some(SLOT_WAITED));
+    }
+
+    registry
+        .automation_awaits_subagents(firing.id, 320)
+        .unwrap();
+    registry
+        .db
+        .execute(
+            "INSERT INTO automation_detached_agents(agent) VALUES(?1)",
+            [agent.id.to_string()],
+        )
+        .unwrap();
+    registry
+        .automation_said_last(firing.id, "Theirs".into(), 321)
+        .unwrap();
+    assert_eq!(registry.agent_run(run.id).unwrap(), run);
+    registry
+        .finish_automation_release(firing.id, &agent, 322)
+        .unwrap();
+    assert_eq!(own(&registry).as_deref(), Some(SLOT_WAITED));
+}
+
+#[test]
+fn going_back_a_release_takes_back_that_subagents_are_at_work() {
+    let (mut registry, directory, definition) = fixture();
+    let (_, firing, _) = completed_run(&mut registry, definition);
+    assert!(
+        registry
+            .automation_awaits_subagents(firing.id, 300)
+            .unwrap()
+    );
+    drop(registry);
+    let path = directory.path().join("model.sqlite3");
+    assert!(Registry::downgrade_at(&path, 70).unwrap().is_some());
+    let left: Option<String> = Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT json_extract(record,'$.diagnostic') FROM automation_firings WHERE id=?1",
+            [firing.id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(left, None);
+}
 
 /// A page of runs carries a line of what each finished one said, which is
 /// read for the page and not saved with the run.

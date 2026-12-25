@@ -5,11 +5,14 @@ use std::{fs::File, io, path::Path, sync::Arc};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    automations::DirectoryIdentity, host::agent_execution::working_directory, model::BootId,
+    automations::{DirectoryIdentity, StartProblem},
+    host::agent_execution::working_directory,
+    model::BootId,
 };
 
-const REPLACED: &str =
-    "Automation target was replaced; review and save its target again before running";
+/// Why a target can't be used, in words for the person, and which problem that
+/// is.
+pub(super) type Refusal = (String, StartProblem);
 
 /// Private evidence in the automation revision and agent policy records.
 /// Legacy records have just device and inode and still require an exact match.
@@ -52,18 +55,34 @@ impl Identity {
     }
 
     pub(in crate::host) fn matches(&self, found: &Self) -> bool {
-        if self.raw.inode != found.raw.inode {
-            return false;
-        }
+        self.doubt(found).is_none()
+    }
+
+    /// Why `found` isn't taken for the directory saved here. A directory is
+    /// only called another one on evidence that a restart keeps.
+    fn doubt(&self, found: &Self) -> Option<StartProblem> {
+        use StartProblem::{FolderDifferent as Different, FolderUnconfirmed as Unconfirmed};
+        let device_changed = self.raw.device != found.raw.device;
+        let inode_changed = self.raw.inode != found.raw.inode;
         match (&self.fingerprint, &found.fingerprint) {
-            (None, _) => self.raw.device == found.raw.device,
-            (Some(_), None) => false,
             (Some(saved), Some(current)) => {
-                saved.filesystem == current.filesystem
-                    && saved.filesystem_type == current.filesystem_type
-                    && saved.created == current.created
-                    && (saved.boot != current.boot || self.raw.device == found.raw.device)
+                if inode_changed
+                    || saved.filesystem != current.filesystem
+                    || saved.filesystem_type != current.filesystem_type
+                    || saved.created != current.created
+                {
+                    Some(Different)
+                } else {
+                    // The device keeps its number while this boot lasts.
+                    (saved.boot == current.boot && device_changed).then_some(Unconfirmed)
+                }
             }
+            // A filesystem without lasting evidence may number its
+            // directories anew too when it is mounted again.
+            (_, None) if device_changed => Some(Unconfirmed),
+            _ if inode_changed => Some(Different),
+            (None, _) => device_changed.then_some(Unconfirmed),
+            (Some(_), None) => Some(Unconfirmed),
         }
     }
 
@@ -193,22 +212,44 @@ pub(super) fn open(path: &Path) -> io::Result<Arc<File>> {
         .map_err(|error| io::Error::other(format!("Automation target cannot be used: {error}")))
 }
 
-pub(super) fn verify(path: &Path, expected: &Identity) -> io::Result<(Arc<File>, Identity)> {
-    let directory = open(path)?;
-    let actual = Identity::capture(&directory)?;
-    if !expected.matches(&actual) {
-        return Err(io::Error::other(REPLACED));
+/// A directory that can't be opened or read.
+fn unusable(error: impl std::fmt::Display) -> Refusal {
+    (error.to_string(), StartProblem::Folder)
+}
+
+fn doubted(doubt: StartProblem) -> Refusal {
+    (doubt.why_paused().to_owned(), doubt)
+}
+
+/// Opens an automation's folder to start it there. One that is gone is told in
+/// the words its page has for that; anything else keeps its own reason, since
+/// the folder may still be there.
+fn open_to_start(path: &Path) -> Result<Arc<File>, Refusal> {
+    open(path).map_err(|error| {
+        if working_directory::is_gone(path) {
+            doubted(StartProblem::Folder)
+        } else {
+            unusable(error)
+        }
+    })
+}
+
+pub(super) fn verify(path: &Path, expected: &Identity) -> Result<(Arc<File>, Identity), Refusal> {
+    let directory = open_to_start(path)?;
+    let actual = Identity::capture(&directory).map_err(unusable)?;
+    match expected.doubt(&actual) {
+        Some(doubt) => Err(doubted(doubt)),
+        None => Ok((directory, actual)),
     }
-    Ok((directory, actual))
 }
 
 /// A precheck request is issued on this boot with the verified descriptor's
 /// exact identity. The helper must open that same directory before starting.
-pub(super) fn reopen(path: &Path, expected: &DirectoryIdentity) -> io::Result<Arc<File>> {
-    let directory = open(path)?;
-    let found = working_directory::identity(&directory).map_err(io::Error::other)?;
+pub(super) fn reopen(path: &Path, expected: &DirectoryIdentity) -> Result<Arc<File>, Refusal> {
+    let directory = open_to_start(path)?;
+    let found = working_directory::identity(&directory).map_err(unusable)?;
     if found.device != expected.device || found.inode != expected.inode {
-        return Err(io::Error::other(REPLACED));
+        return Err(doubted(StartProblem::FolderDifferent));
     }
     Ok(directory)
 }
@@ -228,11 +269,61 @@ mod tests {
         let (held, _) = verify(&path, &identity).unwrap();
         std::fs::rename(&path, root.join("old")).unwrap();
         std::fs::create_dir(&path).unwrap();
-        assert!(verify(&path, &identity).is_err());
+        assert_eq!(
+            verify(&path, &identity).unwrap_err(),
+            doubted(StartProblem::FolderDifferent)
+        );
         assert_eq!(held.metadata().unwrap().ino(), identity.raw.inode);
         std::fs::remove_dir(&path).unwrap();
         std::os::unix::fs::symlink(root.join("old"), &path).unwrap();
-        assert!(verify(&path, &identity).is_err());
+        let (_, problem) = verify(&path, &identity).unwrap_err();
+        assert_eq!(problem, StartProblem::Folder, "nothing to confirm there");
+    }
+
+    #[test]
+    fn only_a_folder_that_is_not_there_is_told_as_gone() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let parent = root.join("worktrees");
+        let path = parent.join("worktree");
+        std::fs::create_dir_all(&path).unwrap();
+        let identity = Identity::capture(&open(&path).unwrap()).unwrap();
+        let gone = doubted(StartProblem::Folder);
+        let refusals = || {
+            [
+                verify(&path, &identity).unwrap_err(),
+                reopen(&path, identity.raw()).unwrap_err(),
+            ]
+        };
+
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root looks past the permissions.
+        let refused = path.symlink_metadata().is_err().then(refusals);
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for (why, problem) in refused.into_iter().flatten() {
+            assert_eq!(problem, StartProblem::Folder);
+            assert_ne!(why, gone.0);
+            assert!(why.contains("Permission denied"), "{why}");
+        }
+
+        std::fs::remove_dir(&path).unwrap();
+        assert_eq!(refusals(), [gone.clone(), gone.clone()]);
+        std::fs::remove_dir(&parent).unwrap();
+        assert_eq!(refusals(), [gone.clone(), gone.clone()]);
+
+        // Neither a file in its way nor a link that leads nowhere says so.
+        std::fs::write(&parent, "").unwrap();
+        for (why, problem) in refusals() {
+            assert_eq!(problem, StartProblem::Folder);
+            assert_ne!(why, gone.0);
+        }
+        std::fs::remove_file(&parent).unwrap();
+        std::os::unix::fs::symlink(root.join("nowhere"), &parent).unwrap();
+        for (why, problem) in refusals() {
+            assert_eq!(problem, StartProblem::Folder);
+            assert!(why.contains("symbolic link"), "{why}");
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -384,5 +475,50 @@ mod tests {
             "legacy identity cannot prove a match"
         );
         assert!(Identity::from(actual.raw.clone()).matches(&actual));
+    }
+
+    #[test]
+    fn a_directory_is_only_called_another_on_evidence_a_restart_keeps() {
+        use StartProblem::{FolderDifferent as Different, FolderUnconfirmed as Unconfirmed};
+        let raw = |device, inode| Identity::from(DirectoryIdentity { device, inode });
+        let proved = |device, inode, boot: &str, created| Identity {
+            fingerprint: Some(Fingerprint {
+                boot: BootId::new(boot),
+                filesystem: [123, 456],
+                filesystem_type: 1,
+                created: std::time::Duration::from_secs(created),
+            }),
+            ..raw(device, inode)
+        };
+        let now = proved(8, 256, "now", 1);
+        for (saved, found, doubt, why) in [
+            (raw(8, 256), &now, None, "saved before, not renumbered"),
+            (raw(7, 256), &now, Some(Unconfirmed), "only renumbered"),
+            (raw(8, 257), &now, Some(Different), "replaced"),
+            (raw(7, 257), &now, Some(Different), "replaced, renumbered"),
+            (proved(7, 256, "before", 1), &now, None, "proved the same"),
+            (
+                proved(8, 256, "before", 2),
+                &now,
+                Some(Different),
+                "made anew under the old number",
+            ),
+            (
+                proved(7, 256, "now", 1),
+                &now,
+                Some(Unconfirmed),
+                "renumbered without a restart",
+            ),
+            (
+                proved(8, 256, "before", 1),
+                &raw(8, 256),
+                Some(Unconfirmed),
+                "the evidence is gone",
+            ),
+            (raw(7, 257), &raw(8, 256), Some(Unconfirmed), "all volatile"),
+            (raw(8, 257), &raw(8, 256), Some(Different), "same mount"),
+        ] {
+            assert_eq!(saved.doubt(found), doubt, "{why}");
+        }
     }
 }

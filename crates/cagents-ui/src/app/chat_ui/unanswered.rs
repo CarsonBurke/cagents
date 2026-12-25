@@ -229,6 +229,7 @@ impl Cagents {
         runtime.replace_edited_draft(text_editor::Content::with_text(&prompt.text));
         // On its way again, so not to be given back as well.
         self.chat_ui.kept_messages.remove(&target.card);
-        self.handle_chat_ui_inner(Action::Submit(target, PromptMode::Send))
+        let sent = self.handle_chat_ui_inner(Action::Submit(target, PromptMode::Send));
+        Task::batch([sent, self.key_goes_to_composer(target.card)])
     }
 }

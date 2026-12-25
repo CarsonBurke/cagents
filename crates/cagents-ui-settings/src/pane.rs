@@ -102,7 +102,7 @@ pub struct UpdateSummary {
     /// its release notes and the command to copy.
     pub installer: Option<(String, String)>,
     /// Why this window would refuse to apply `available` right now.
-    pub apply_blocker: Option<&'static str>,
+    pub apply_blocker: Option<Cow<'static, str>>,
     pub detail: String,
 }
 
@@ -463,6 +463,20 @@ fn trust_settings<'a>(
     settings
 }
 
+/// `setting`, which the daemon reads from the settings of the computer it runs
+/// on. A window that works with `device` can't change it there, so it says
+/// where to.
+fn daemon_setting<'a>(setting: Setting<'a, Action>, device: Option<&str>) -> Setting<'a, Action> {
+    match device {
+        Some(device) => setting.set_elsewhere(chosen_on(device)),
+        None => setting,
+    }
+}
+
+fn chosen_on(device: &str) -> String {
+    format!("Chosen on {device}")
+}
+
 /// The switch for one experiment, saying when it waits for a restart.
 fn experiment_setting<'a>(
     experiment: settings::Experiment,
@@ -537,7 +551,7 @@ fn default_account_choice<'a>(
 ) -> Setting<'a, Action> {
     use agent::Provider;
 
-    // The group says how the choice works; only an exception is said here.
+    // Only what differs from the other agents is said here.
     let detail = if provider == Provider::Antigravity {
         "Open chats keep their account when it runs out."
     } else {
@@ -585,6 +599,8 @@ pub struct SettingsContext<'a> {
     pub active_layout: Option<&'a [LayoutKey]>,
     pub conflict_layout: ConflictLayout,
     pub device: Option<&'a str>,
+    /// After how many days `device` calls work stale, once it has said.
+    pub device_stale_after_days: Option<u16>,
     pub accounts: Vec<(agent::Provider, Vec<DefaultChoice>)>,
     /// Every provider, in the order the app lists them, and how it stands.
     pub providers: Vec<(agent::Provider, Cow<'a, str>)>,
@@ -693,12 +709,15 @@ fn settings_category_controls<'a>(
                             draft.notifications.get(Field::MessagePreviews),
                         )
                         .keywords("show message previews message_previews"),
-                        toggle(
-                            SettingsField::NotifyMergedWorktrees,
-                            "Such as uncommitted changes or an ignored .env file. Nothing is deleted.",
-                            draft.notify_merged_worktrees,
-                        )
-                        .keywords("notify about merged worktrees merged_worktrees notify_merged_worktrees delete"),
+                        daemon_setting(
+                            toggle(
+                                SettingsField::NotifyMergedWorktrees,
+                                "Such as uncommitted changes or an ignored .env file. Nothing is deleted.",
+                                draft.notify_merged_worktrees,
+                            )
+                            .keywords("notify about merged worktrees merged_worktrees notify_merged_worktrees delete"),
+                            context.device,
+                        ),
                     ],
                 ),
                 settings_group(
@@ -802,7 +821,7 @@ fn settings_category_controls<'a>(
             }
             fields.push(setting_field(
                 "Updates",
-                match updates.apply_blocker {
+                match &updates.apply_blocker {
                     Some(reason) => format!("{} {reason}", updates.detail),
                     None => updates.detail.clone(),
                 },
@@ -863,27 +882,20 @@ vec![settings_group("", "", fields),            settings_group(
             )]
         }
         SettingsCategory::Accounts => {
-            let mut settings: Vec<Setting<'a, Action>> = context
+            let defaults: Vec<Setting<'a, Action>> = context
                 .accounts
                 .iter()
                 .filter(|(_, choices)| !choices.is_empty())
                 .map(|(provider, choices)| default_account_choice(*provider, choices))
                 .collect();
-            let explanation = if settings.is_empty() {
-                ""
+            // The choices say the rest. That a chosen account is not used
+            // strictly, and where one is, shows nowhere else, and matters
+            // once there are others to stand in for it.
+            let explanation = if context.accounts.iter().any(|(_, choices)| choices.len() > 1) {
+                "When the account you choose runs out, work moves to another. To keep a project on one account, open the project, then Accounts, and choose “Use for … only” in the account’s menu."
             } else {
-                "Automatic picks by what each account has left, and moves to another when one runs out. An account you choose comes first, and others stand in only while it is out. A project can choose its own, and keeps to it."
+                ""
             };
-            settings.push(
-                setting_field(
-                    "All accounts",
-                    "Sign in, rename or remove accounts, and compare what each has left.",
-                    ui_controls::button::secondary("Open Accounts")
-                        .on_press(Action::OpenAccounts)
-                        .into(),
-                )
-                .keywords("manage accounts add login"),
-            );
             let providers = context
                 .providers
                 .iter()
@@ -906,9 +918,23 @@ vec![settings_group("", "", fields),            settings_group(
                 settings_group(
                     "New chats use",
                     explanation,
-                    settings,
+                    defaults,
                 )
-                .keywords("default accounts"),
+                .keywords("default accounts automatic picks what is left runs out project"),
+                settings_group(
+                    "",
+                    "",
+                    vec![
+                        setting_field(
+                            "Add, rename or remove accounts",
+                            "",
+                            ui_controls::button::secondary("Open Accounts")
+                                .on_press(Action::OpenAccounts)
+                                .into(),
+                        )
+                        .keywords("all default manage sign in login compare what is left"),
+                    ],
+                ),
                 settings_group(
                     "Usage limits",
                     "",
@@ -923,10 +949,10 @@ vec![settings_group("", "", fields),            settings_group(
                 ),
                 settings_group(
                     "Agents",
-                    "One you turn off is no longer offered or checked. Its open chats keep running.",
+                    "Open chats keep running when you turn one off.",
                     providers,
                 )
-                .keywords("providers"),
+                .keywords("providers offered checked"),
             ]
         }
         SettingsCategory::Projects => {
@@ -945,6 +971,14 @@ vec![settings_group("", "", fields),            settings_group(
                     .map(|mode| (mode.label(), mode.key(), draft.sidebar_worktrees == mode)),
             )
             .keywords("checkouts in sidebar sidebar_worktrees");
+            let stale_after = setting_amount(
+                "Without a commit, a changed file or an agent working on it.",
+                &draft.work_stale_after_days,
+                "days",
+                SettingsField::WorkStaleAfterDays,
+                invalid,
+            )
+            .keywords("stale after (days) work_stale_after_days");
             vec![
                 settings_group(
                     "New channels and worktrees",
@@ -957,13 +991,16 @@ vec![settings_group("", "", fields),            settings_group(
                             draft.default_worktree_pane,
                         )
                         .keywords("default worktree pane native chat default_worktree_pane"),
-                        setting_input(
-                            "A folder inside the project, or a full path. Each worktree gets its own folder there.",
-                            &draft.managed_worktree_directory,
-                            SettingsField::ManagedWorktreeDirectory,
-                            invalid,
-                        )
-                        .keywords("managed worktree directory location managed_worktree_directory"),
+                        daemon_setting(
+                            setting_input(
+                                "A folder inside the project, or a full path. Each worktree gets its own folder there.",
+                                &draft.managed_worktree_directory,
+                                SettingsField::ManagedWorktreeDirectory,
+                                invalid,
+                            )
+                            .keywords("managed worktree directory location managed_worktree_directory"),
+                            context.device,
+                        ),
                         settings_choice(
                             "",
                             SettingsField::WorktreeSort,
@@ -989,19 +1026,33 @@ vec![settings_group("", "", fields),            settings_group(
                     )
                     .collect(),
                 ),
-                settings_group("Trust", "", trust_settings(draft, &context.project_trust)),
+                settings_group(
+                    "Trust",
+                    "",
+                    match context.device {
+                        // One line for the switch and the projects under it.
+                        Some(_) => trust_settings(draft, &[])
+                            .into_iter()
+                            .map(|setting| {
+                                daemon_setting(setting, context.device)
+                                    .keywords("trusted projects project_trust")
+                            })
+                            .collect(),
+                        None => trust_settings(draft, &context.project_trust),
+                    },
+                ),
                 settings_group(
                     "Work",
                     "",
                     vec![
-                        setting_amount(
-                            "Without a commit, a changed file or an agent working on it.",
-                            &draft.work_stale_after_days,
-                            "days",
-                            SettingsField::WorkStaleAfterDays,
-                            invalid,
-                        )
-                        .keywords("stale after (days) work_stale_after_days"),
+                        match context.device.zip(context.device_stale_after_days) {
+                            Some((device, days)) => stale_after.set_elsewhere(format!(
+                                "{days} {}. {}",
+                                if days == 1 { "day" } else { "days" },
+                                chosen_on(device)
+                            )),
+                            None => daemon_setting(stale_after, context.device),
+                        },
                         toggle(
                             SettingsField::CandidatesEnabled,
                             "Work that agents hand you to review before it becomes a pull request.",
@@ -1012,12 +1063,15 @@ vec![settings_group("", "", fields),            settings_group(
                     .into_iter()
                     // Only Linux can say that no other program uses a folder.
                     .chain(cfg!(target_os = "linux").then(|| {
-                        toggle(
-                            SettingsField::DeleteFinishedWorktrees,
-                            "A day after its pull request merged, if it holds no unsaved work and nothing in cagents uses it. Its branch stays.",
-                            draft.delete_finished_worktrees,
+                        daemon_setting(
+                            toggle(
+                                SettingsField::DeleteFinishedWorktrees,
+                                "A day after its pull request merged, if it holds no unsaved work and nothing in cagents uses it. Its branch stays.",
+                                draft.delete_finished_worktrees,
+                            )
+                            .keywords("clean up cleanup merged landed remove disk space automatic delete_finished_worktrees"),
+                            context.device,
                         )
-                        .keywords("clean up cleanup merged landed remove disk space automatic delete_finished_worktrees")
                     }))
                     .collect(),
                 ),
@@ -1025,24 +1079,30 @@ vec![settings_group("", "", fields),            settings_group(
                     "Commits",
                     "",
                     vec![
-                        toggle(
-                            SettingsField::CreditCagentsInCommits,
-                            "Adds a Co-authored-by line, from an agent’s next start. Your own commits don’t change. Needs Git 2.54.",
-                            draft.credit_cagents_in_commits,
-                        )
-                        .keywords("co-author coauthor attribution trailer git commit credit_cagents_in_commits"),
+                        daemon_setting(
+                            toggle(
+                                SettingsField::CreditCagentsInCommits,
+                                "Adds a Co-authored-by line, from an agent’s next start. Your own commits don’t change. Needs Git 2.54.",
+                                draft.credit_cagents_in_commits,
+                            )
+                            .keywords("co-author coauthor attribution trailer git commit credit_cagents_in_commits"),
+                            context.device,
+                        ),
                     ],
                 ),
                 settings_group(
                     "Pull requests",
                     "",
                     vec![
-                        toggle(
-                            SettingsField::SendProblemsBack,
-                            "When it conflicts, fails a check or is refused by a reviewer. Counts against your usage limit. Only for work started from the command line or your phone.",
-                            draft.send_problems_back,
-                        )
-                        .keywords("PR merge conflict failed check CI review changes requested send_problems_back"),
+                        daemon_setting(
+                            toggle(
+                                SettingsField::SendProblemsBack,
+                                "When it conflicts, fails a check or is refused by a reviewer. Counts against your usage limit. Only for work started from the command line or your phone.",
+                                draft.send_problems_back,
+                            )
+                            .keywords("PR merge conflict failed check CI review changes requested send_problems_back"),
+                            context.device,
+                        ),
                     ],
                 ),
             ]
@@ -1063,15 +1123,21 @@ vec![settings_group("", "", fields),            settings_group(
             )
             .keywords("general confirmations confirm don't ask again"),
             settings_group(
-                "When this computer restarts",
+                match context.device {
+                    Some(_) => "After a restart",
+                    None => "When this computer restarts",
+                },
                 "",
                 vec![
-                    toggle(
-                        SettingsField::ResumeSessionsAfterReboot,
-                        "They wait for your next message.",
-                        draft.resume_sessions_after_reboot,
-                    )
-                    .keywords("resume sessions when this computer starts restarts reboot boot headless resume_sessions_after_reboot"),
+                    daemon_setting(
+                        toggle(
+                            SettingsField::ResumeSessionsAfterReboot,
+                            "They wait for your next message. Agents cut off in a task from another agent, the command line or a phone go on by themselves, even when this is off. Agent apps in terminals, such as Claude Code, aren’t reopened.",
+                            draft.resume_sessions_after_reboot,
+                        )
+                        .keywords("resume sessions when this computer starts restarts reboot boot headless resume_sessions_after_reboot"),
+                        context.device,
+                    ),
                 ],
             )
             .keywords("general"),
@@ -1112,7 +1178,9 @@ vec![settings_group("", "", fields),            settings_group(
                         settings::ComposerStatusBarItem::Branch => "git worktree",
                         settings::ComposerStatusBarItem::Account => "usage ring",
                         settings::ComposerStatusBarItem::Model => "reasoning effort",
-                        settings::ComposerStatusBarItem::Permissions => "approval mode",
+                        settings::ComposerStatusBarItem::Permissions => {
+                            "approval mode allowed actions only don't ask dontask"
+                        }
                         settings::ComposerStatusBarItem::Context => "tokens usage ring",
                         settings::ComposerStatusBarItem::Cost => "dollars spend price",
                         settings::ComposerStatusBarItem::Schedule => "loop cron recurring",
@@ -1702,7 +1770,7 @@ fn save_status<'a>(
             .into()
     };
     Some(match feedback? {
-        SettingsFeedback::Saved => design::caption(SAVED).into(),
+        SettingsFeedback::Saved => design::announced(design::caption(SAVED)).into(),
         SettingsFeedback::Pending => design::caption(SAVING).into(),
         SettingsFeedback::Invalid => refused_text(match refused {
             1 => "1 setting not saved".to_owned(),
@@ -1785,6 +1853,7 @@ fn settings_layout<'a>(
             let picker = ui_controls::field::select(labels, selected, move |index| {
                 Action::SelectSettingsCategory(listed[index])
             })
+            .name("Settings page")
             .width(Length::Fill)
             .into();
             // The report keeps the room of every fixed-length one, so the
@@ -1913,18 +1982,26 @@ fn settings_layout<'a>(
     } else if results.is_empty() {
         results.push(design::body("No matching settings").into());
     }
-    if let Some(SettingsFeedback::Error(message)) = feedback {
-        // Not any one field's fault, so it leads the page rather than
-        // sitting under a control.
-        results.insert(
-            0,
+    // Not any one field's fault, so it leads the page rather than sitting
+    // under a control. Its place is there without it too: were it one more
+    // section, each control below would take its neighbour's focus. The notice
+    // of the same words is what a screen reader hears.
+    let failed: Element<'a, Action> = if let Some(SettingsFeedback::Error(message)) = feedback {
+        widget::container(
             design::body(message)
                 .class(cosmic::theme::Text::Custom(design::destructive_text))
                 .wrapping(iced::widget::text::Wrapping::Word)
-                .width(Length::Fill)
-                .into(),
-        );
-    }
+                .width(Length::Fill),
+        )
+        .padding(iced::Padding {
+            bottom: design::rhythm::SECTION_TO_SECTION,
+            ..iced::Padding::ZERO
+        })
+        .width(Length::Fill)
+        .into()
+    } else {
+        iced::widget::Space::new().into()
+    };
     // The page title outranks the section titles under it. A narrow page
     // leaves the category's name, and its save state, to the picker above it.
     let titled = searching || !narrow;
@@ -1962,10 +2039,24 @@ fn settings_layout<'a>(
                     .into(),
             );
         }
-        let scope = if searching || category == SettingsCategory::Accounts {
-            format!(
-                "Preferences are saved on this computer. Default accounts and sign-ins are on {device}."
-            )
+        // Said once for the rows that have nothing to press.
+        let chosen_there = format!(
+            "To change a setting that says \u{201c}{}\u{201d}, use cagents on {device} or its settings.toml.",
+            chosen_on(device)
+        );
+        let accounts =
+            "Preferences are saved on this computer. Default accounts and sign-ins are on";
+        let scope = if searching {
+            format!("{accounts} {device}. {chosen_there}")
+        } else if category == SettingsCategory::Accounts {
+            format!("{accounts} {device}.")
+        } else if matches!(
+            category,
+            SettingsCategory::General
+                | SettingsCategory::Projects
+                | SettingsCategory::Notifications
+        ) {
+            format!("{chosen_there} Other settings are saved on this computer.")
         } else {
             "Settings are saved on this computer.".into()
         };
@@ -1996,10 +2087,15 @@ fn settings_layout<'a>(
     });
     let scroll = widget::scrollable(
         widget::container(
-            widget::column::with_children(results)
-                .spacing(design::rhythm::SECTION_TO_SECTION)
-                .width(Length::Fill)
-                .max_width(content_max_width),
+            widget::column::with_children(vec![
+                failed,
+                widget::column::with_children(results)
+                    .spacing(design::rhythm::SECTION_TO_SECTION)
+                    .width(Length::Fill)
+                    .into(),
+            ])
+            .width(Length::Fill)
+            .max_width(content_max_width),
         )
         .padding(iced::Padding {
             top: design::rhythm::PAGE_TO_SECTION,
@@ -2356,6 +2452,7 @@ fn keyboard_groups<'a>(
                 selection,
                 move |index| Action::SelectConflictLayout(layouts[index]),
             )
+            .name("Conflict layout")
             .into(),
         ));
     }
@@ -2450,16 +2547,24 @@ fn keyboard_groups<'a>(
     groups
 }
 
+/// The Reset button of a shortcut row.
+fn reset_shortcut_button(field: SettingsField) -> widget::Id {
+    widget::Id::new(format!("settings.shortcut.reset.{field:?}"))
+}
+
 /// The Record button of a shortcut row.
 pub fn record_shortcut_button(field: SettingsField) -> widget::Id {
     widget::Id::new(format!("settings.shortcut.record.{field:?}"))
 }
 
-/// Words a shortcut's row was known by, which still find it.
+/// Other words that find a shortcut's row: what it was known by, and names of
+/// what it leads to.
 fn former_shortcut_words(field: SettingsField) -> &'static str {
     match field {
         SettingsField::ShortcutNewThread => "thread conversation",
-        SettingsField::ShortcutChatPermissions => "permission mode conversation",
+        SettingsField::ShortcutChatPermissions => {
+            "permission mode conversation allowed actions only don't ask dontask"
+        }
         SettingsField::ShortcutToggleCheckouts => "checkouts",
         SettingsField::ShortcutOpenProject => "new project add project",
         SettingsField::ShortcutPreviousWorkspace => "previous workspace",
@@ -2497,7 +2602,7 @@ fn shortcut_input<'a>(
             let mut remaining = chords.clone();
             remaining.remove(index);
             let keys = interaction::KeyChord::new(chord.as_str());
-            let name = format!("Remove {keys} shortcut for {label}");
+            let tip = format!("Remove {keys} shortcut for {label}");
             let control = widget::button::custom(
                 widget::container(
                     widget::row::with_children(vec![
@@ -2511,7 +2616,7 @@ fn shortcut_input<'a>(
                 )
                 .center_y(Length::Fill),
             )
-            .name(name.clone())
+            .name(format!("Remove {} shortcut for {label}", keys.spoken()))
             .class(ui_controls::button::quiet_class())
             .padding([0.0, space::S])
             .height(design::DENSE_ROW_HEIGHT)
@@ -2519,7 +2624,8 @@ fn shortcut_input<'a>(
                 field,
                 value: settings::format_chords(&remaining),
             });
-            interaction::tooltip(control, name)
+            // The name says the same, with the keys as words.
+            interaction::tooltip_described(control, tip, "")
         })
         .collect();
     // Record, Reset and Source end the row as one unit: they never part
@@ -2534,6 +2640,7 @@ fn shortcut_input<'a>(
                     .on_press(Action::RecordShortcut(field))
                     .into(),
                 ui_controls::icon_button(Icon::Undo, format!("Reset {label} shortcut"))
+                    .id(reset_shortcut_button(field))
                     .compact()
                     .on_press_maybe((value != default).then_some(Action::SettingsDraftChanged {
                         field,
@@ -2588,13 +2695,25 @@ fn shortcut_input<'a>(
         .min_label(SHORTCUT_LABEL_MIN_WIDTH)
         .spacing(2.0)
         .label_gap(space::S);
-    let mut children = vec![row.into()];
+    // The last of the keys to go, or Reset once there is nothing to reset,
+    // hands the keyboard to the button beside it.
+    let row = interaction::region_focus_fallback(
+        row,
+        interaction::Watch::Leaving,
+        record_shortcut_button(field),
+    );
+    let mut children = vec![interaction::focus_fallbacks(
+        row,
+        vec![(
+            (value != default).then(|| reset_shortcut_button(field)),
+            record_shortcut_button(field),
+        )],
+    )];
     let (feedback, keywords) = if let Some(reason) = error {
         (
-            Some(
-                design::caption(reason)
-                    .class(cosmic::theme::Text::Custom(design::destructive_text)),
-            ),
+            Some(design::announced(design::caption(reason).class(
+                cosmic::theme::Text::Custom(design::destructive_text),
+            ))),
             "conflicts unsaved",
         )
     } else if let Some(warning) = warning {
@@ -3159,6 +3278,7 @@ mod keyboard_table_tests {
             active_layout: None,
             conflict_layout: ConflictLayout::Active,
             device: None,
+            device_stale_after_days: None,
             accounts: Vec::new(),
             providers: account::Account::REPORTED
                 .into_iter()
@@ -3328,6 +3448,10 @@ mod keyboard_table_tests {
         for (query, label) in [
             ("new thread", "New chat"),
             ("permission mode", "Choose chat permissions"),
+            ("allowed actions only", "Choose chat permissions"),
+            ("Don't ask", "Choose chat permissions"),
+            ("don’t ask", "Choose chat permissions"),
+            ("dontAsk", "Choose chat permissions"),
         ] {
             let controls = announced(
                 SettingsCategory::Keyboard,
@@ -3382,12 +3506,18 @@ mod keyboard_table_tests {
     #[test]
     fn shortcut_chips_name_the_chord_they_remove() {
         let controls = announced(SettingsCategory::Keyboard, "", DictationSettings::default());
+        let chips: Vec<&Announced> = controls
+            .iter()
+            .filter(|control| {
+                control.name.starts_with("Remove ") && control.name.contains(" shortcut for ")
+            })
+            .collect();
+        assert!(!chips.is_empty(), "{controls:#?}");
+        // The chord is said in words, and only once.
         assert!(
-            controls
+            chips
                 .iter()
-                .any(|control| control.name.starts_with("Remove ")
-                    && control.name.contains(" shortcut for ")
-                    && control.enabled),
+                .all(|chip| chip.enabled && chip.description.is_none() && !chip.name.contains('+')),
             "{controls:#?}"
         );
     }
@@ -3450,6 +3580,26 @@ mod keyboard_table_tests {
                     "default accounts",
                     "Default accounts and sign-ins are on amd.",
                 ),
+                (
+                    SettingsCategory::General,
+                    "",
+                    "To change a setting that says \u{201c}Chosen on amd\u{201d}, use cagents on amd",
+                ),
+                (
+                    SettingsCategory::Projects,
+                    "",
+                    "To change a setting that says \u{201c}Chosen on amd\u{201d}, use cagents on amd",
+                ),
+                (
+                    SettingsCategory::Notifications,
+                    "",
+                    "To change a setting that says \u{201c}Chosen on amd\u{201d}, use cagents on amd",
+                ),
+                (
+                    SettingsCategory::Appearance,
+                    "send_problems_back",
+                    "To change a setting that says \u{201c}Chosen on amd\u{201d}, use cagents on amd",
+                ),
             ] {
                 let scope_is_visible = |device| {
                     laid_out_with(category, width, None, query, device)
@@ -3460,6 +3610,84 @@ mod keyboard_table_tests {
                 assert!(scope_is_visible(Some("amd")), "{category:?} at {width}");
                 assert!(!scope_is_visible(None), "{category:?} at {width}");
             }
+        }
+    }
+
+    /// What only the daemon reads is set on the computer it runs on, so a
+    /// device's window says where instead of offering a control, and a search
+    /// still finds it.
+    #[test]
+    fn a_device_window_says_where_what_its_daemon_reads_is_set() {
+        const CHOSEN: &str = "Chosen on amd";
+        for (category, key, lines) in [
+            (
+                SettingsCategory::Notifications,
+                "notify_merged_worktrees",
+                1,
+            ),
+            (SettingsCategory::General, "resume_sessions_after_reboot", 1),
+            (SettingsCategory::Projects, "managed_worktree_directory", 1),
+            (SettingsCategory::Projects, "trust_projects_in_chats", 1),
+            (SettingsCategory::Projects, "project_trust", 1),
+            (SettingsCategory::Projects, "work_stale_after_days", 1),
+            #[cfg(target_os = "linux")]
+            (SettingsCategory::Projects, "delete_finished_worktrees", 1),
+            (SettingsCategory::Projects, "credit_cagents_in_commits", 1),
+            (SettingsCategory::Projects, "send_problems_back", 1),
+            // The window reads these itself.
+            (SettingsCategory::Projects, "candidates_enabled", 0),
+            (SettingsCategory::Projects, "worktree_sort", 0),
+        ] {
+            let shown = |device| {
+                laid_out_with(category, 900.0, None, key, device)
+                    .1
+                    .iter()
+                    .filter(|(text, _)| text == CHOSEN)
+                    .count()
+            };
+            assert_eq!(shown(Some("amd")), lines, "{key}");
+            assert_eq!(shown(None), 0, "{key}");
+        }
+    }
+
+    /// A device says after how long it calls work stale, so its window shows
+    /// that rather than this computer's own number.
+    #[test]
+    fn a_device_window_shows_when_the_device_calls_work_stale() {
+        let draft = SettingsDraft::from_settings(&AppSettings::default());
+        let invalid = HashMap::new();
+        for (days, expected) in [(1, "1 day. Chosen on amd"), (30, "30 days. Chosen on amd")] {
+            let mut context = test_context(&invalid, DictationSettings::default());
+            context.device = Some("amd");
+            context.device_stale_after_days = Some(days);
+            let work =
+                settings_category_controls(SettingsCategory::Projects, &draft, &context, false)
+                    .into_iter()
+                    .find(|group| group.title() == "Work")
+                    .unwrap();
+            let found = laid_out_group(work);
+            assert!(
+                found.1.iter().any(|(text, _)| text == expected),
+                "{:?}",
+                found.1
+            );
+        }
+    }
+
+    /// Reopened chats wait, while an agent cut off in a task it was given goes
+    /// on whether they are reopened or not.
+    #[test]
+    fn reopening_says_which_agents_go_on_and_which_stay_closed() {
+        let said = laid_out(SettingsCategory::General, 900.0).1;
+        for words in [
+            "wait for your next message",
+            "go on by themselves, even when this is off",
+            "Agent apps in terminals, such as Claude Code, aren’t reopened",
+        ] {
+            assert!(
+                said.iter().any(|(text, _)| text.contains(words)),
+                "{words:?} is not said: {said:?}"
+            );
         }
     }
 
@@ -3828,6 +4056,58 @@ mod keyboard_table_tests {
             let says = |words: &str| found.1.iter().any(|(text, _)| text.contains(words));
             let stays = provider == agent::Provider::Antigravity;
             assert_eq!(says("Open chats keep their account"), stays);
+        }
+    }
+
+    /// The choices speak for themselves, so the page says only that work moves
+    /// on from a chosen account, and where to keep it on one, once there is
+    /// another. A search
+    /// for what it no longer says still finds each row.
+    #[test]
+    fn default_accounts_say_only_what_the_choices_cannot() {
+        let settings = AppSettings::default();
+        let draft = SettingsDraft::from_settings(&settings);
+        let invalid = HashMap::new();
+        let mut context = test_context(&invalid, DictationSettings::default());
+        let choices = |count: usize| {
+            (0..count)
+                .map(|index| DefaultChoice {
+                    id: account::Account::system(agent::Provider::Claude).id(),
+                    label: format!("Account {index}"),
+                    standing: None,
+                    selected: false,
+                })
+                .collect::<Vec<_>>()
+        };
+        let shown = |context: &SettingsContext<'_>, query: &str| {
+            settings_category_controls(SettingsCategory::Accounts, &draft, context, false)
+                .into_iter()
+                .filter_map(|group| group.view("Accounts", query))
+                .count()
+        };
+        let detail = |context: &SettingsContext<'_>| {
+            settings_category_controls(SettingsCategory::Accounts, &draft, context, false)
+                .into_iter()
+                .find(|group| group.title() == "New chats use")
+                .map(|mut group| group.untitled())
+                .unwrap()
+        };
+        context.accounts = vec![(agent::Provider::Claude, choices(1))];
+        assert_eq!(detail(&context), "");
+        context.accounts = vec![(agent::Provider::Claude, choices(2))];
+        assert_eq!(
+            detail(&context),
+            "When the account you choose runs out, work moves to another. To keep a project on one account, open the project, then Accounts, and choose “Use for … only” in the account’s menu."
+        );
+        for query in [
+            "automatic",
+            "project account",
+            "all accounts",
+            "sign in",
+            "compare",
+            "offered",
+        ] {
+            assert!(shown(&context, query) > 0, "{query:?} finds nothing");
         }
     }
 
@@ -4265,5 +4545,163 @@ mod keyboard_table_tests {
                 .any(|label| label.contains("Settings could not be saved:")),
             "must not double-prefix SettingsFeedback::Error: {labels:#?}"
         );
+    }
+
+    /// The names of the controls that have the keyboard on `page`, after it
+    /// was given to `focus`.
+    fn keyboard_after(
+        tree: &mut iced::advanced::widget::Tree,
+        page: &mut Element<'_, Action>,
+        focus: Option<widget::Id>,
+    ) -> Vec<Option<widget::Id>> {
+        use iced::advanced::{
+            Layout, layout,
+            widget::{Operation, operation},
+        };
+        struct Focused(Vec<Option<widget::Id>>);
+        impl Operation for Focused {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+            fn focusable(
+                &mut self,
+                id: Option<&widget::Id>,
+                _: iced::Rectangle,
+                state: &mut dyn operation::Focusable,
+            ) {
+                if state.is_focused() {
+                    self.0.push(id.cloned());
+                }
+            }
+        }
+        let renderer = ui_controls::accessibility_probe::headless_renderer();
+        tree.diff(page.as_widget_mut());
+        let node = page.as_widget_mut().layout(
+            tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(900.0, 4000.0)),
+        );
+        if let Some(focus) = focus {
+            let mut focus = operation::focusable::focus::<()>(focus);
+            page.as_widget_mut()
+                .operate(tree, Layout::new(&node), &renderer, &mut focus);
+        }
+        let mut focused = Focused(Vec::new());
+        page.as_widget_mut()
+            .operate(tree, Layout::new(&node), &renderer, &mut focused);
+        focused.0
+    }
+
+    /// Reset has nothing to do once it is pressed, and a key's button goes
+    /// with its key: the keyboard goes on from the row's Record button.
+    #[test]
+    fn a_shortcut_that_is_reset_or_removed_keeps_the_keyboard_in_its_row() {
+        let field = SettingsField::ShortcutRenamePane;
+        let default = AppSettings::default();
+        assert_eq!(default.keyboard_shortcuts.rename_pane.len(), 1);
+        let mut changed = default.clone();
+        changed.keyboard_shortcuts.rename_pane = vec!["Ctrl+Alt+F9".into()];
+        let changed = SettingsDraft::from_settings(&changed);
+        let default = SettingsDraft::from_settings(&default);
+        let invalid = HashMap::new();
+        let context = test_context(&invalid, DictationSettings::default());
+        let page = |draft| settings_layout(SettingsCategory::Keyboard, draft, "", &context, 900.0);
+
+        let mut before = page(&changed);
+        let mut tree = iced::advanced::widget::Tree::new(before.as_widget());
+        let reset = reset_shortcut_button(field);
+        assert_eq!(
+            keyboard_after(&mut tree, &mut before, Some(reset.clone())),
+            [Some(reset)]
+        );
+        assert_eq!(
+            keyboard_after(&mut tree, &mut page(&default), None),
+            [Some(record_shortcut_button(field))]
+        );
+    }
+
+    /// The message above the page moves no control's focus to another.
+    #[test]
+    fn a_failed_save_leaves_the_keyboard_where_it_is() {
+        let draft = SettingsDraft::from_settings(&AppSettings::default());
+        let invalid = HashMap::new();
+        let failed = SettingsFeedback::Error("Couldn’t save your settings.".to_owned());
+        let page = |feedback| {
+            let mut context = test_context(&invalid, DictationSettings::default());
+            context.feedback = feedback;
+            settings_layout(SettingsCategory::Keyboard, &draft, "", &context, 900.0)
+        };
+        let record = record_shortcut_button(SettingsField::ShortcutRenamePane);
+        let before = page(None);
+        let mut tree = iced::advanced::widget::Tree::new(before.as_widget());
+        let mut focus = Some(record.clone());
+        for feedback in [None, Some(&failed), None] {
+            assert_eq!(
+                keyboard_after(&mut tree, &mut page(feedback), focus.take()),
+                [Some(record.clone())]
+            );
+        }
+    }
+
+    /// A setting that couldn't be saved says why without the keyboard leaving
+    /// it, and the choices drawn beside no label have a name.
+    #[test]
+    fn a_refused_setting_is_announced_and_every_menu_is_named() {
+        use iced::advanced::{Layout, layout, mouse, widget::Tree};
+        let renderer = ui_controls::accessibility_probe::headless_renderer();
+        let draft = SettingsDraft::from_settings(&AppSettings::default());
+        // What a page says, whether it has a value, as a menu has, and
+        // whether it is said by itself.
+        let read = |category, query: &str, invalid: &HashMap<_, _>, width| {
+            let context = test_context(invalid, DictationSettings::default());
+            let mut element = settings_layout(category, &draft, query, &context, width);
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 4000.0)),
+            );
+            let nodes = element.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            nodes
+                .root()
+                .iter()
+                .chain(nodes.children())
+                .filter_map(|node| {
+                    let node = node.node();
+                    Some((
+                        node.label()?.to_owned(),
+                        node.value().is_some(),
+                        node.live().is_some(),
+                    ))
+                })
+                .collect::<Vec<_>>()
+        };
+        let spoken = |said: &[(String, bool, bool)]| -> Vec<String> {
+            said.iter()
+                .filter(|(_, _, live)| *live)
+                .map(|(text, _, _)| text.clone())
+                .collect()
+        };
+        let menu = |said: &[(String, bool, bool)], name: &str| {
+            said.iter().any(|(text, chosen, _)| *chosen && text == name)
+        };
+
+        let none = HashMap::new();
+        let page = read(SettingsCategory::Keyboard, "conflicts", &none, 900.0);
+        assert_eq!(spoken(&page), Vec::<String>::new());
+        assert!(menu(&page, "Conflict layout"));
+
+        let reason = "This shortcut can’t be used.";
+        let shortcut = SettingsField::SHORTCUTS[0];
+        let refused = HashMap::from([(shortcut, reason.to_owned())]);
+        let page = read(SettingsCategory::Keyboard, "", &refused, 900.0);
+        assert_eq!(spoken(&page), [reason]);
+
+        let page = read(SettingsCategory::General, "", &none, 420.0);
+        assert!(menu(&page, "Settings page"));
     }
 }

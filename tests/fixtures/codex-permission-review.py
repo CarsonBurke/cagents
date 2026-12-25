@@ -119,6 +119,7 @@ FOLDER = "/work/project"
 # codex-cli 0.177.1's schema has it.
 DETAILS = {
     "backup": {"runAs": {"user": "root", "everyHost": True}},
+    "clean": {"availableDecisions": ["accept", "decline"]},
     "install": {
         "networkApprovalContext": {"host": "registry.npmjs.org", "protocol": "https"},
         "additionalPermissions": {
@@ -215,13 +216,12 @@ def verdicts(text):
     prompts = []
     for section in sections:
         reference = section.split("\n", 1)[0].strip()
-        # Versions from before prompts were given as JSON listed their actions.
-        offered = set(re.findall(r"^- `([^`]+)`", section, flags=re.MULTILINE))
-        data = re.search(r"^```json\n(.*?)\n```", section, flags=re.MULTILINE | re.DOTALL)
-        if data:
-            offered |= {action["id"] for action in json.loads(data[1])["actions"]}
+        offered = dict(re.findall(r"^- `([^`]+)`: (.*)$", section, flags=re.MULTILINE))
         marker, decision, action, reason = next(
             verdict for verdict in VERDICTS if verdict[0] in section)
+        if action == "decline" and action not in offered:
+            # Decisions Codex lists are offered by number, so the label tells.
+            action = next((id for id, label in offered.items() if label == "Deny"), None)
         if decision == "answer" and action not in offered:
             decision, action, reason = "defer", None, "The prompt doesn't offer the answer I'd give."
         verdict = {"ref": reference, "decision": decision, "reason": reason}

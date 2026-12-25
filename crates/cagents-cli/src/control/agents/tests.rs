@@ -131,12 +131,11 @@ fn mailbox_requests_wait_for_store_replies_beyond_the_ordinary_socket_timeout() 
 fn a_full_agent_limit_reports_its_counts_holders_and_remedy() {
     use cagents::agent_execution::{
         State,
-        concurrency::{Holder, LimitReached, Scope},
+        concurrency::{Holder, LimitReached},
     };
     use cagents::terminal::ipc::ProtocolErrorCode;
     let (mine, theirs) = (AgentId::new(), AgentId::new());
     let refusal = LimitReached {
-        scope: Scope::Caller,
         running: 3,
         limit: 3,
         yours: 3,
@@ -164,7 +163,6 @@ fn a_full_agent_limit_reports_its_counts_holders_and_remedy() {
     assert_eq!(error.message, refusal.to_string());
     let details = error.details.unwrap();
     assert_eq!(details["retryable"], true);
-    assert_eq!(details["scope"], "caller");
     assert_eq!(details["running"], 3);
     assert_eq!(details["limit"], 3);
     assert_eq!(details["yours"], 3);
@@ -177,7 +175,7 @@ fn a_full_agent_limit_reports_its_counts_holders_and_remedy() {
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(
         lines[0],
-        "Agent limit reached: you have 3 agent runs active or unconfirmed, and may have 3 at once. Nothing was started."
+        "Agent limit reached: 3 agent runs are active or unconfirmed, and 3 may be at once. Nothing was started."
     );
     assert_eq!(lines[1], "Yours:");
     let handle = |id: AgentId| Handles::default().name(id);
@@ -190,7 +188,6 @@ fn a_full_agent_limit_reports_its_counts_holders_and_remedy() {
 
     // Another caller's runs are counted, never named.
     let global = LimitReached {
-        scope: Scope::Global,
         running: 32,
         limit: 32,
         yours: 0,
@@ -199,10 +196,9 @@ fn a_full_agent_limit_reports_its_counts_holders_and_remedy() {
     let text = limit_message(&global, Handles::default(), &names);
     assert!(!text.contains("Yours"), "{text}");
     assert!(
-        text.contains("32 agent runs are active or unconfirmed across all callers"),
+        text.contains("32 agent runs are active or unconfirmed, and 32 may be at once"),
         "{text}"
     );
-    assert!(!text.contains("agent limits"), "{text}");
 
     // A sentence that only looks like one, or a final refusal, is not.
     assert_eq!(protocol_error(remote(false)).kind, "protocol");
@@ -271,6 +267,13 @@ fn accepted_wait_recovery_keeps_device_routing_and_original_error_details() {
             );
             assert_eq!(error.kind, "protocol");
             assert!(error.message.starts_with("original observation failure;"));
+            // A chat showing the command reads back that the work went ahead.
+            let read = read_run(&format!("cagents: {}", error.message)).unwrap();
+            assert_eq!(
+                read.agent,
+                cagents::agent_execution::mailbox::short(accepted.agent.id)
+            );
+            assert_eq!(read.state, None);
             let details = error.details.unwrap();
             assert_eq!(details["acceptance"]["device"], device);
             assert_eq!(details["acceptance"]["run"], json!(accepted.run));
@@ -872,6 +875,60 @@ fn slow_durable_submission(console: bool) {
     assert_eq!(timeout, Some(ordinary_budget::QUICK));
 }
 
+/// `agent send` lists the sessions, then sends its prompt whatever became of
+/// the list. On the connection a late list still comes to, the prompt's
+/// acceptance would read as a failure of a run that goes on.
+#[test]
+fn a_session_leaves_a_connection_an_answer_may_still_come_to() {
+    let _budget = ordinary_budget::quick();
+    let after = |response: Option<ServerMessage>| {
+        let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            answer(&mut server_stream, |_| true, connected());
+            let request: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
+            assert!(matches!(
+                request.request,
+                ClientRequest::Agent {
+                    operation: Operation::Sessions(_),
+                    ..
+                }
+            ));
+            if let Some(message) = response {
+                write_frame(
+                    &mut server_stream,
+                    &ServerEnvelope {
+                        version: PROTOCOL_VERSION,
+                        request_id: Some(request.request_id),
+                        proof: proof(),
+                        message,
+                    },
+                )
+                .unwrap();
+            }
+            // Open until the caller has given up on the answer.
+            let _ = released.recv();
+        });
+        let mut session = Session::new(&ServiceRequestContext {
+            authority: Authority::default(),
+            person_in_shell: Some(false),
+        });
+        session.connection = Some(ControlClient::from_stream(client_stream).unwrap());
+        assert!(session.members(&[AgentId::new()]).is_empty());
+        let kept = session.connection.is_some();
+        drop(release);
+        server.join().unwrap();
+        kept
+    };
+    assert!(!after(None), "a late list would answer the prompt");
+    let refused = ServerMessage::Error(cagents::terminal::ipc::ProtocolError::new(
+        ProtocolErrorCode::InvalidRequest,
+        "not now",
+        false,
+    ));
+    assert!(after(Some(refused)), "a refusal is the answer");
+}
+
 #[test]
 fn stalled_initial_wait_read_returns_timeout_without_inventing_a_run() {
     let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
@@ -1385,15 +1442,61 @@ fn requests_say_what_each_action_does() {
         "{text}"
     );
 
+    // One says when its choices aren't the only answers, and what is secret.
+    let field = |id: &str, choices_only, secret| Field {
+        id: id.into(),
+        label: String::new(),
+        description: String::new(),
+        choices: if secret {
+            vec![]
+        } else {
+            vec![choice("pg", "", ""), choice("sqlite", "", "")]
+        },
+        multiple: false,
+        secret,
+        initial: String::new(),
+        choices_only,
+    };
+    let form = Request {
+        kind: RequestKind::Question,
+        fields: vec![
+            field("database", false, false),
+            field("engine", true, false),
+            field("password", false, true),
+        ],
+        ..request.clone()
+    };
+    let text = requests_lines(agent, &[form], Handles::default());
+    assert!(
+        text.contains(
+            "\n  --field database=… (one of pg, sqlite, or an answer of your own)\
+             \n  --field engine=… (one of pg, sqlite)\
+             \n  --field password=… (secret, and this command shows what you type)\n"
+        ),
+        "{text}"
+    );
+
     // A patch keeps its tabs and shows what would act on the terminal.
     let patch = Request {
         kind: RequestKind::Approval,
         title: "File change approval".into(),
         description: "/work/a.rs\n\n```diff\n+\tlet a = 1;\u{1b}[2K\u{202e}\n```".into(),
         fields: vec![],
+        actions: vec![choice(
+            "accept",
+            "Allow this folder in this chat",
+            cagents::chat::subject::ACCEPTS_FOLDER,
+        )],
         ..request
     };
     let text = requests_lines(agent, &[patch], Handles::default());
+    assert!(
+        text.contains(
+            "\n    accept  Allow this folder in this chat: Codex may keep writing in that folder \
+             until this chat closes.\n"
+        ),
+        "{text}"
+    );
     assert!(
         text.contains("\n  +\tlet a = 1;\\u{1b}[2K\\u{202e}\n  ```\n"),
         "{text}"
@@ -1714,7 +1817,7 @@ fn a_follow_up_says_whether_it_went_now_or_waits() {
             &standing,
             Handles::default()
         ),
-        "; no agent slot is free for you, so it waits, unsent, and starts once one is"
+        "; no agent slot is free, so it waits, unsent, and starts once one is"
     );
 }
 
@@ -1904,6 +2007,30 @@ fn follow_ups_and_controls_take_handles_positionally() {
 }
 
 #[test]
+fn an_answer_names_its_prompt_and_a_refused_one_says_how_to_read_the_next() {
+    assert_eq!(
+        answered_line(Some("Claude: Bash\u{1b}[2J"), "r0f", "allow"),
+        "Answered \"Claude: Bash\\u{1b}[2J\" with allow"
+    );
+    for untitled in [None, Some(" ")] {
+        assert_eq!(
+            answered_line(untitled, "r0f", "allow"),
+            "Answered r0f with allow"
+        );
+    }
+    let gone = unanswered(AppError::new("agent", cagents::chat::PROMPT_GONE), "1a2b");
+    assert!(gone.message.starts_with(cagents::chat::PROMPT_GONE));
+    assert!(
+        gone.message
+            .ends_with(" agent requests 1a2b` lists what it asks now"),
+        "{}",
+        gone.message
+    );
+    let other = unanswered(AppError::new("agent", "Try again"), "1a2b");
+    assert_eq!(other.message, "Try again");
+}
+
+#[test]
 fn interrupt_requires_explicit_background_permission() {
     assert!(
         matches!(parse(&["interrupt", "1a2b", "--including-subagents"]),
@@ -1974,6 +2101,26 @@ fn a_settings_change_says_what_the_agent_uses_and_when() {
         settings_line("reviewer", &applied),
         "Agent reviewer now uses model opus, effort high, fast mode off"
     );
+    // A chat showing the command still reads the run it was sent as.
+    for human in [
+        "Accepted agent 1a2b3c4d run 5e6f7a8b",
+        "agent 1a2b3c4d (claude) run 5e6f7a8b Succeeded\n\nDone",
+    ] {
+        let mut output = CommandOutput {
+            command: "agent.send",
+            data: json!({}),
+            human: human.into(),
+        };
+        add_settings(&mut output, "1a2b3c4d", &applied);
+        assert!(
+            output
+                .human
+                .contains("\nAgent 1a2b3c4d now uses model opus")
+        );
+        assert_eq!(output.data["settings"]["model"], "opus");
+        assert_eq!(read_run(&output.human), read_run(human));
+        assert_eq!(read_run(human).unwrap().agent, "1a2b3c4d");
+    }
     assert_eq!(
         settings_line(
             "reviewer",
@@ -2031,7 +2178,7 @@ fn summary(agent: &str, run: &str) -> Summary {
 }
 
 #[test]
-fn readable_agent_list_labels_waiting_and_uncertain_results_with_an_empty_state() {
+fn readable_agent_list_labels_waiting_and_unknown_results_with_an_empty_state() {
     assert_eq!(list_human(&[], &[], &[], "cagents"), "No open agents");
     let mut entry = summary(
         "abcdef00-0000-4000-8000-000000000001",
@@ -2049,7 +2196,7 @@ fn readable_agent_list_labels_waiting_and_uncertain_results_with_an_empty_state(
              `cagents agent requests abcdef00` lists what it asks"
     );
     entry.state = cagents::agent_execution::State::Interrupted;
-    assert!(list_human(&[entry], &[], &[], "cagents").contains("Outcome uncertain"));
+    assert!(list_human(&[entry], &[], &[], "cagents").contains("Outcome unknown"));
 }
 
 /// What an agent lost when the computer stopped shows beside a run that
@@ -2338,6 +2485,38 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
             assert_eq!(data["standing"], standing.name());
         }
     }
+    {
+        use cagents::agent::{
+            ActivityState,
+            background::{Background, Task, Tasks},
+        };
+        let mut agent = found.unwrap().clone();
+        (agent.limit, agent.account) = (None, None);
+        agent.session.state = ActivityState::LeftRunning;
+        agent.background = Some(Background {
+            tasks: Tasks::new([Task::new(None, "npm run dev", true)]),
+            ..Default::default()
+        });
+        let says = "A background command is still running: npm run dev";
+        assert_eq!(
+            with_standing(status.into(), Some(&agent), 0),
+            format!("agent 1234 (claude) run 5678 Failed\n{says}\n\nActual result")
+        );
+        let mut data = json!({});
+        standing_json(&mut data, Some(&agent), 0);
+        assert_eq!(data["background"], says);
+        let mut waited = status_reply(running().1).unwrap();
+        waited.agent.id = agent.session.delegation.as_ref().unwrap().agent;
+        let waited = [waited];
+        let mut data = wait_data(&waited, false, false, "runs");
+        results_background(&mut data, &waited, std::slice::from_ref(&agent), 0);
+        assert_eq!(data["results"][0]["background"], says);
+        agent.limit = found.unwrap().limit.clone();
+        assert!(!with_standing(status.into(), Some(&agent), 0).contains(says));
+        agent.limit = None;
+        agent.exited = true;
+        assert_eq!(with_standing(status.into(), Some(&agent), 0), status);
+    }
     let mut held = found.unwrap().clone();
     held.session.delegation.as_mut().unwrap().run_state =
         Some(cagents::agent_execution::State::Accepted);
@@ -2418,12 +2597,20 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
         "another window still spent"
     );
     let mut unspent = spent(false);
+    unspent.window.used = 0.1;
     unspent.remaining_fraction = 0.9;
     account.remaining = vec![spent(true), unspent];
     assert!(
         !account_needs_attention(account),
         "the other window has room"
     );
+    // Unless the refusal came after that reset.
+    account.remaining[0].window.resets_at = Some(100);
+    account.ordinary_usage_allowed = Some(false);
+    account.observed_at = Some(200_000);
+    assert!(account_needs_attention(account), "refused since the reset");
+    account.ordinary_usage_allowed = None;
+    account.observed_at = None;
     // A reading that is only old, with no window reset, is believed:
     // a provider's own Limited or Warning, or its refusal of ordinary
     // use, needs no spent window behind it.
@@ -2432,6 +2619,7 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
     account.status = Some(cagents::account::UsageStatus::Warning);
     assert!(account_needs_attention(account), "provider warning, old");
     let mut healthy = spent(false);
+    healthy.window.used = 0.1;
     healthy.remaining_fraction = 0.9;
     account.remaining = vec![healthy];
     account.status = Some(cagents::account::UsageStatus::Ok);

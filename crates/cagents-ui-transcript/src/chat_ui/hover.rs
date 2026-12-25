@@ -656,7 +656,40 @@ where
         is_button_held: bool,
         /// One went down on `top`.
         is_top_pressed: bool,
+        /// Where the pointer last was over `base`.
+        left_base_at: Option<Point>,
         max_width: f32,
+    }
+
+    /// How far above or below `top` a way to it may lead, as no hand goes
+    /// quite straight.
+    const ASTRAY: f32 = 8.0;
+
+    /// Whether the pointer, last over `base` at `from`, is at `at` on its way
+    /// to `top`.
+    fn is_on_the_way(from: Point, at: Point, top: Rectangle) -> bool {
+        // The part of the line on from `at`, in steps of what it has come,
+        // that is within `top`'s sides, and then within its height as well.
+        let mut on = 0.0..f32::INFINITY;
+        for (step, at, start, end) in [
+            (at.x - from.x, at.x, top.x, top.x + top.width),
+            (
+                at.y - from.y,
+                at.y,
+                top.y - ASTRAY,
+                top.y + top.height + ASTRAY,
+            ),
+        ] {
+            if step == 0.0 {
+                if at < start || at > end {
+                    return false;
+                }
+                continue;
+            }
+            let (one, other) = ((start - at) / step, (end - at) / step);
+            on = on.start.max(one.min(other))..on.end.min(one.max(other));
+        }
+        on.start <= on.end
     }
 
     impl UnderState {
@@ -808,9 +841,18 @@ where
                     ..bounds
                 }
             };
+            if let Some(at) = cursor.position_over(self.anchor) {
+                self.state.left_base_at = Some(at);
+            }
+            // Beneath one end, they are also on the way from the other.
+            let on_the_way = self
+                .state
+                .left_base_at
+                .zip(cursor.position())
+                .is_some_and(|(from, at)| is_on_the_way(from, at, bounds));
             let over_top = cursor.is_over(bounds)
                 || ((self.state.is_base_hovered || self.state.is_top_hovered)
-                    && cursor.is_over(bridge));
+                    && (on_the_way || cursor.is_over(bridge)));
             if over_top != self.state.is_top_hovered {
                 self.state.is_top_hovered = over_top;
                 shell.request_redraw();
@@ -1719,6 +1761,79 @@ mod tests {
             let beneath = iced::Rectangle::new(Point::new(250.0, 44.0), Size::new(100.0, 24.0));
             assert_eq!(bounds, shown.then_some(beneath), "after {event:?}");
         }
+    }
+
+    /// Actions stand beneath the end of a long message, and the pointer comes to
+    /// them from anywhere in it, past the end of its last line.
+    #[test]
+    fn actions_stay_for_a_pointer_on_its_way_to_them() {
+        use iced::widget::Space;
+
+        let renderer = headless_renderer();
+        let viewport = iced::Rectangle::with_size(Size::new(400.0, 400.0));
+        let shown_after = |way: &[(f32, f32)]| {
+            let mut element: Element<'_, (), cosmic::Theme, cosmic::Renderer> = over_under(
+                Space::new().width(350.0).height(40.0),
+                Space::new().width(100.0).height(24.0),
+                false,
+                Place::Beside,
+                4.0,
+            );
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &Limits::new(Size::ZERO, viewport.size()),
+            );
+            let layout = Layout::new(&node);
+            let mut shown = false;
+            // Each place twice, as the frame drawn there is told of it too.
+            for &(x, y) in way.iter().flat_map(|at| [at, at]) {
+                let position = Point::new(x, y);
+                let event = iced::Event::Mouse(mouse::Event::CursorMoved { position });
+                let cursor = mouse::Cursor::Available(position);
+                if let Some(mut overlay) = element.as_widget_mut().overlay(
+                    &mut tree,
+                    layout,
+                    &renderer,
+                    &viewport,
+                    Vector::ZERO,
+                ) {
+                    let overlay = overlay.as_overlay_mut();
+                    let actions = overlay.layout(&renderer, viewport.size());
+                    overlay.update(
+                        &event,
+                        Layout::new(&actions),
+                        cursor,
+                        &renderer,
+                        &mut iced::advanced::clipboard::Null,
+                        &mut iced::advanced::Shell::new(&mut Vec::new()),
+                    );
+                }
+                element.as_widget_mut().update(
+                    &mut tree,
+                    &event,
+                    layout,
+                    cursor,
+                    &renderer,
+                    &mut iced::advanced::clipboard::Null,
+                    &mut iced::advanced::Shell::new(&mut Vec::new()),
+                    &viewport,
+                );
+                shown = element
+                    .as_widget_mut()
+                    .overlay(&mut tree, layout, &renderer, &viewport, Vector::ZERO)
+                    .is_some();
+            }
+            shown
+        };
+        // They are from 250 to 350 across, and from 44 to 68 down.
+        assert!(shown_after(&[(20.0, 20.0), (200.0, 45.0), (300.0, 56.0)]));
+        assert!(shown_after(&[(20.0, 39.0), (34.0, 41.0)]));
+        // On to the message beneath, or along its first line away from them.
+        assert!(!shown_after(&[(20.0, 20.0), (30.0, 50.0)]));
+        assert!(!shown_after(&[(200.0, 20.0), (100.0, 50.0)]));
+        assert!(!shown_after(&[(20.0, 20.0), (200.0, 45.0), (200.0, 80.0)]));
     }
 
     #[test]

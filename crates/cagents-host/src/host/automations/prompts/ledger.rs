@@ -7,12 +7,13 @@
 //! seen, and each owner has at most one turn, a firing, at a time. What is
 //! settled is settled for every owner: no prompt is decided twice.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use uuid::Uuid;
 
+use super::written::Shown;
 use crate::{
-    automations::prompts::{MAX_DETAILS_BYTES, MAX_PROMPTS_PER_TURN, PromptRef, details_bytes},
+    automations::prompts::{MAX_DETAILS_BYTES, MAX_PROMPTS_PER_TURN, PromptRef},
     chat,
     model::TerminalId,
 };
@@ -49,6 +50,23 @@ struct Tracked {
     own_failures: usize,
     /// Whether a turn has worked since the last of them.
     others_decided: bool,
+    /// How often its session couldn't be read to begin one.
+    unread: usize,
+    /// Whether it was already given back by [`Ledger::decide_anew`], for
+    /// each [`Why`].
+    decided_anew: BTreeSet<Why>,
+    /// What its automation was shown before it first was.
+    shown: Option<Shown>,
+}
+
+/// Why a prompt is decided again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Why {
+    /// The person wrote or took a message back, or the session couldn't be
+    /// read to tell.
+    Person,
+    /// Someone else wrote, or nobody known to be the person.
+    Other,
 }
 
 /// One firing deciding some of its automation's prompts.
@@ -58,6 +76,8 @@ pub(super) struct Turn {
     /// Each prompt with how the reply names it, as it was when the turn
     /// started.
     pub(super) prompts: Vec<(String, Key, chat::Request)>,
+    /// What each prompt's session had said by then.
+    pub(super) shown: BTreeMap<Key, Shown>,
 }
 
 /// Whether an automation may still answer a prompt it was asked about.
@@ -88,6 +108,49 @@ pub(super) struct Ledger {
 
 fn keyed((session, request): (TerminalId, chat::Request)) -> (Key, chat::Request) {
     ((session, request.id.clone()), request)
+}
+
+/// Whether `shown` is the prompt kept as `kept`, though an update or a
+/// restart changed how cagents words it. A provider reuses IDs, so the ID
+/// both have says too little; what the agent itself said has to match.
+fn same_prompt(kept: &chat::Request, shown: &chat::Request) -> bool {
+    if kept == shown {
+        return true;
+    }
+    // The names and terms of the answers may change, and answers be added.
+    let offered = |kept: &chat::Choice| shown.actions.iter().any(|now| now.id == kept.id);
+    if kept.kind != shown.kind
+        || kept.title != shown.title
+        || kept.fields != shown.fields
+        || !kept.actions.iter().all(offered)
+    {
+        return false;
+    }
+    match (&kept.subject, &shown.subject) {
+        // Each daemon writes a change too large to carry to a file anew.
+        (Some(before), Some(now)) => {
+            kept.actions == shown.actions
+                && kept.description == shown.description
+                && **before
+                    == chat::Subject {
+                        whole: before.whole.clone(),
+                        ..(**now).clone()
+                    }
+        }
+        // Kept before requests had a subject. What is no command, such as a
+        // change of an unknown kind, wasn't in the description then.
+        (None, Some(now)) => {
+            let command = now.changes.is_empty() && now.unshown.is_empty();
+            kept.description.contains(&now.reason)
+                && (!command || kept.description.contains(&now.literal))
+        }
+        // A line may have been added, such as which server asks.
+        (None, None) => shown
+            .description
+            .strip_prefix(&kept.description)
+            .is_some_and(|added| added.is_empty() || added.starts_with('\n')),
+        (Some(_), None) => false,
+    }
 }
 
 impl Ledger {
@@ -123,8 +186,8 @@ impl Ledger {
         let mut newly_settled = Vec::new();
         // A provider may reuse an ID for a later request, as a restarted
         // adapter can; that is a new prompt, so only the same request stays
-        // what it was. One still shown stays settled however long it waits;
-        // only one gone is forgotten, after a while.
+        // what it was, in the words it has now. One still shown stays settled
+        // however long it waits; only one gone is forgotten, after a while.
         let shown = |key: &Key| {
             pending
                 .get(key)
@@ -133,9 +196,12 @@ impl Ledger {
         };
         self.settled
             .retain(|key, (request, at_ms)| match shown(key) {
-                Some(current) if current == request => {
+                Some(current) if same_prompt(request, current) => {
                     // Kept fresh in the store too, which forgets by age.
-                    if now_ms.saturating_sub(*at_ms) >= SETTLED_RETENTION_MS / 2 {
+                    if *current != *request
+                        || now_ms.saturating_sub(*at_ms) >= SETTLED_RETENTION_MS / 2
+                    {
+                        request.clone_from(current);
                         *at_ms = now_ms;
                         newly_settled.push((key.clone(), request.clone()));
                     }
@@ -168,6 +234,9 @@ impl Ledger {
                 failed_ms: 0,
                 own_failures: 0,
                 others_decided: false,
+                unread: 0,
+                decided_anew: BTreeSet::new(),
+                shown: None,
             });
         }
         newly_settled
@@ -183,7 +252,12 @@ impl Ledger {
     ) -> Vec<(Key, chat::Request)> {
         let mut settled = Vec::new();
         for (key, request) in shown.into_iter().map(keyed) {
-            if self.prompts.contains_key(&key) || self.settled.contains_key(&key) {
+            // One settled before its ID was used again says nothing of this one.
+            let known = self
+                .settled
+                .get(&key)
+                .is_some_and(|(kept, _)| same_prompt(kept, &request));
+            if known || self.prompts.contains_key(&key) {
                 continue;
             }
             self.settled.insert(key.clone(), (request.clone(), now_ms));
@@ -233,7 +307,7 @@ impl Ledger {
                         .iter()
                         .take_while(|(_, tracked)| {
                             let first = details == 0;
-                            details += details_bytes(&tracked.request).max(1);
+                            details += tracked.request.description.len().max(1);
                             first || details <= MAX_DETAILS_BYTES
                         })
                         .count();
@@ -293,6 +367,48 @@ impl Ledger {
         }
         self.prompts.get_mut(key).expect("current").reviewing = false;
         true
+    }
+
+    /// Gives a prompt back to its automation to decide on what its session
+    /// says now, as when the person wrote there since the automation was
+    /// `shown` it. Only once for each `why`, so that it doesn't go round while
+    /// they keep writing: false after that, or when it no longer waits on a
+    /// turn.
+    pub(super) fn decide_anew(
+        &mut self,
+        key: &Key,
+        request: &chat::Request,
+        shown: Shown,
+        why: Why,
+    ) -> bool {
+        if !self.is_current(key, request) {
+            return false;
+        }
+        let tracked = self.prompts.get_mut(key).expect("current");
+        if !tracked.decided_anew.insert(why) {
+            return false;
+        }
+        tracked.shown.get_or_insert(shown);
+        tracked.reviewing = false;
+        true
+    }
+
+    /// What the automation was shown with a prompt it is to decide again,
+    /// before it first was: the next turn has to hold what came since.
+    pub(super) fn shown(&self, key: &Key) -> Option<Shown> {
+        self.prompts.get(key)?.shown.clone()
+    }
+
+    /// As [`Self::retry`], for a prompt whose session couldn't be read. False
+    /// too once it couldn't be after the longest wait: that rarely mends.
+    pub(super) fn retry_unread(&mut self, key: &Key, request: &chat::Request, now_ms: u64) -> bool {
+        if let Some(tracked) = self.prompts.get_mut(key) {
+            tracked.unread += 1;
+            if tracked.unread > RETRY_AFTER_MS.len() {
+                return false;
+            }
+        }
+        self.retry(key, request, now_ms)
     }
 
     /// Gives a prompt whose turn hung, failed or could not be started back to
@@ -405,15 +521,15 @@ impl Ledger {
 
     /// Every prompt a turn is deciding now.
     pub(super) fn deciding(&self) -> Vec<PromptRef> {
-        self.shown(|tracked| tracked.reviewing)
+        self.which(|tracked| tracked.reviewing)
     }
 
     /// Every prompt a failed turn gave back that waits to be tried again.
     pub(super) fn retrying(&self) -> Vec<PromptRef> {
-        self.shown(|tracked| !tracked.reviewing && tracked.failures > 0)
+        self.which(|tracked| !tracked.reviewing && tracked.failures > 0)
     }
 
-    fn shown(&self, which: impl Fn(&Tracked) -> bool) -> Vec<PromptRef> {
+    fn which(&self, which: impl Fn(&Tracked) -> bool) -> Vec<PromptRef> {
         self.prompts
             .iter()
             .filter(|(_, tracked)| which(tracked))

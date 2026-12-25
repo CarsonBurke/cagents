@@ -264,6 +264,8 @@ fn upgrade_is_never_handed_to_an_older_owner_cli() {
     assert!(routed(&["cagents", "daemon", "start"]));
     // The installer asks the replacement it names, never a staged owner.
     assert!(!routed(&["cagents", "daemon", "store-schema"]));
+    // A device's staged build is asked before it is the selected one.
+    assert!(!routed(&["cagents", "daemon", "latest-update"]));
     assert!(!routed(&["cagents", "daemon", "downgrade-store", "22"]));
 }
 
@@ -1399,7 +1401,12 @@ fn unattached_upgrade_conversations_are_named_with_their_reasons() {
         lines[2].starts_with("1 chat could not be restarted"),
         "{mixed}"
     );
-    assert!(lines[2].contains("Each restart was stopped"), "{mixed}");
+    assert!(lines[2].contains("left none of them running"), "{mixed}");
+    // Another conversation can have taken this one's card.
+    assert!(
+        lines[2].ends_with("unless its line below names another way."),
+        "{mixed}"
+    );
     assert!(lines[3].ends_with("within 15 seconds"), "{mixed}");
 }
 
@@ -2753,4 +2760,132 @@ fn a_definition_takes_the_names_listings_print() {
     }
     written["agent"]["provider"] = json!("codexx");
     assert!(read(&written).is_err());
+}
+
+/// A channel goes by the title or the start of the ID `channel list` prints,
+/// and by a whole ID without anything being looked up.
+#[test]
+fn a_channel_is_named_by_its_title_or_the_start_of_its_id() {
+    let repository = PathBuf::from("/repo/.git");
+    let id = |text: &str| text.parse::<ChannelId>().unwrap();
+    let review = id("aaaa1111-0000-4000-8000-000000000001");
+    let build = id("aaaa2222-0000-4000-8000-000000000002");
+    let twin = id("bbbb3333-0000-4000-8000-000000000003");
+    // A title that could also start another channel's ID.
+    let face = id("cccc4444-0000-4000-8000-000000000004");
+    let mut model = model_with_channels(
+        &repository,
+        &[
+            (review, "Review", 1),
+            (build, "Build", 2),
+            (twin, "build ", 3),
+            (face, "bbbb", 4),
+        ],
+    );
+    let named = |model: &WorkspaceModel, text: &str| {
+        channels::channel_in(Some(model), text.parse::<Handle<ChannelId>>().unwrap())
+    };
+    assert_eq!(named(&model, "review").unwrap(), review);
+    assert_eq!(named(&model, "aaaa1").unwrap(), review);
+    assert_eq!(named(&model, "AAAA2222").unwrap(), build);
+    assert_eq!(named(&model, "bbbb").unwrap(), face, "a title goes first");
+    assert_eq!(named(&model, "bbbb3").unwrap(), twin);
+    for (text, kind) in [
+        ("Build", "ambiguous"),
+        ("aaaa", "ambiguous"),
+        ("aaa", "not_found"),
+        ("Rev", "not_found"),
+        ("", "not_found"),
+    ] {
+        let error = named(&model, text).unwrap_err();
+        assert_eq!(error.kind, kind, "{text}: {}", error.message);
+    }
+    let error = named(&model, "build").unwrap_err().message;
+    assert!(error.contains(&build.to_string()) && error.contains(&twin.to_string()));
+    // Listings leave an automation's channel out, so its title names nothing.
+    model.channels[0].internal = true;
+    assert_eq!(named(&model, "review").unwrap_err().kind, "not_found");
+    assert_eq!(named(&model, "aaaa1").unwrap(), review);
+    let unknown = ChannelId::new();
+    assert_eq!(
+        channels::channel_in(None, Handle::Id(unknown)).unwrap(),
+        unknown
+    );
+}
+
+/// A channel verb reads the model only for what it has to look up there.
+#[test]
+fn a_channel_verb_resolves_every_channel_it_names() {
+    let repository = PathBuf::from("/repo/.git");
+    let (one, two) = (ChannelId::new(), ChannelId::new());
+    let model = model_with_channels(&repository, &[(one, "one", 1), (two, "two", 2)]);
+    let parse = |arguments: &[&str]| {
+        let cli = Cli::try_parse_from(["cagents", "channel"].iter().chain(arguments)).unwrap();
+        let TopCommand::Channel { command } = cli.command else {
+            panic!("expected a channel command");
+        };
+        command
+    };
+    let close = parse(&["close", "one"]);
+    assert!(channel_command_names_one(&close));
+    assert!(matches!(
+        close.resolved_with_model(Some(&model)).unwrap(),
+        ResolvedChannel::Close { channel_id } if channel_id == one
+    ));
+    assert!(!channel_command_names_one(&parse(&[
+        "close",
+        &one.to_string()
+    ])));
+    let order = parse(&["order", "--channel", "two", "--before", "one"]);
+    assert!(channel_command_names_one(&order));
+    use cagents::workspace_model::arrange::Place;
+    assert!(matches!(
+        order.resolved_with_model(Some(&model)).unwrap(),
+        ResolvedChannel::Order { channel: Some(channel), place: Place::Before(anchor) }
+            if channel == two && anchor == one
+    ));
+    let moved = parse(&["move", "--to", "two"]);
+    assert!(channel_command_names_one(&moved));
+    assert!(matches!(
+        moved.resolved_with_model(Some(&model)).unwrap(),
+        ResolvedChannel::Move {
+            target: None,
+            to: cagents::workspace_model::PaneDestination::Channel(channel),
+        } if channel == two
+    ));
+}
+
+#[test]
+fn terminal_write_types_its_text_and_presses_enter_where_asked() {
+    use clap::Parser as _;
+    let typed = |argv: &[&str]| {
+        let id = cagents::model::TerminalId::new().to_string();
+        let argv = ["cagents", "terminal", "write", &id]
+            .into_iter()
+            .chain(argv.iter().copied());
+        let super::TopCommand::Terminal {
+            command:
+                super::TerminalCommand::Write {
+                    text, file, enter, ..
+                },
+        } = super::Cli::try_parse_from(argv).unwrap().command
+        else {
+            panic!("terminal write");
+        };
+        String::from_utf8(super::terminal_input(text, file, enter).unwrap()).unwrap()
+    };
+    assert_eq!(typed(&["npm test"]), "npm test");
+    assert_eq!(typed(&["npm test", "--enter"]), "npm test\r");
+    assert_eq!(typed(&["--enter", "-y"]), "-y\r");
+    assert_eq!(typed(&["--enter"]), "\r");
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), "one\ntwo\n").unwrap();
+    let path = file.path().to_str().unwrap();
+    assert_eq!(typed(&["--file", path]), "one\ntwo\n");
+    assert_eq!(typed(&["--file", path, "--enter"]), "one\ntwo\r");
+    std::fs::write(file.path(), "one\r\n").unwrap();
+    assert_eq!(typed(&["--file", path, "--enter"]), "one\r");
+
+    let id = cagents::model::TerminalId::new().to_string();
+    assert!(super::Cli::try_parse_from(["cagents", "terminal", "write", &id]).is_err());
 }

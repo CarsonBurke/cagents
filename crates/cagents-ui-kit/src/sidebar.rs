@@ -34,8 +34,9 @@ use crate::{
         ConflictKind, DiffBasis, DirtyState, DiscardRequest, Discarded, HISTORY_PAGE_SIZE,
         HeadState, InProgressOperation, Oid, OperationKind, PathSelection, PullHow, PushTarget,
         RemoteRecord, RepoPath, RepositoryId, RepositorySnapshot, SavedDiscard, SnapshotDigest,
-        Stash, StatusSnapshot, TrackingState, ValidatedBranchName, ValidatedRefName,
-        WorktreeRecord, build_change_tree, build_file_tree_with_directories,
+        Stash, StatusSnapshot, TrackingState, UpstreamOthers, ValidatedBranchName,
+        ValidatedRefName, WorktreeRecord, bring_over_command, build_change_tree,
+        build_file_tree_with_directories, force_push_command, upstream_log_command,
     },
     splitter::{Edge as SplitterEdge, Splitter},
     ui_controls::Icon,
@@ -117,17 +118,17 @@ pub use worktree_panel::{
     focus_review_row, folded_git_inspector_panel, folded_git_inspector_panel_for,
     git_confirmation_cancel_id, git_confirmation_confirm_id, git_confirmation_dialog,
     git_inspector_panel, git_inspector_panel_for, git_panel, new_entry_control_id, offers_commit,
-    resolve_group_command, worktree_sidebar, worktree_sidebar_with_body,
-    worktree_sidebar_with_footer,
+    resolve_group_command, summarized_git_inspector_panel_for, worktree_sidebar,
+    worktree_sidebar_with_body, worktree_sidebar_with_footer,
+};
+use worktree_panel::{
+    PanelView, compose_commit_message, fill_commit_draft_entry, grouped_count, tab_count_label,
 };
 #[cfg(test)]
 use worktree_panel::{
-    PanelView, change_row_mark, change_row_page, file_row_page, group_commands, history_notice,
+    change_row_mark, change_row_page, file_row_page, group_commands, history_notice,
     history_section, push_label, row_commands, source_control_header, source_control_header_parts,
     tree_git_mark, upload_control, visible_change_rows, visible_file_rows,
-};
-use worktree_panel::{
-    compose_commit_message, fill_commit_draft_entry, grouped_count, tab_count_label,
 };
 pub(crate) use worktree_panel::{is_folded, toggle_folded};
 
@@ -2085,6 +2086,7 @@ impl SidebarWorktree {
             folded_path: _,
             delete_name: _,
             paneless_accessible_name: _,
+            description: _,
         } = chrome;
         *id == other.id
             && *path == other.path
@@ -2147,6 +2149,10 @@ impl SidebarWorktree {
                 .as_ref()
                 .filter(|dirty| dirty.is_dirty())
                 .map(|dirty| dirty_label(dirty, false).into_boxed_str()),
+            // With no branch to name, the name has the path.
+            description: branch
+                .as_ref()
+                .map_or_else(Box::default, |_| path_label.into_boxed_str()),
             label: label.into_boxed_str(),
             pull_request: None,
         };
@@ -2402,11 +2408,14 @@ impl SidebarWorktree {
             self.chrome.label,
             self.path.display()
         );
+        let mut description = self.path.display().to_string();
         if let Some(pr) = &self.chrome.pull_request {
-            use std::fmt::Write as _;
-            let _ = write!(tooltip, "\nPull request #{}: {}", pr.number, pr.title);
+            let line = format!("\nPull request #{}: {}", pr.number, pr.title);
+            tooltip.push_str(&line);
+            description.push_str(&line);
         }
         self.chrome.tooltip = tooltip.into_boxed_str();
+        self.chrome.description = description.into_boxed_str();
     }
 }
 
@@ -2464,6 +2473,9 @@ struct WorktreeChrome {
     /// a long list, built once so naming them allocates nothing per frame.
     paneless_accessible_name: Box<str>,
     tooltip: Box<str>,
+    /// What `tooltip` says that `accessible_name` doesn't: where the worktree
+    /// is and what its pull request is called.
+    description: Box<str>,
     dirty_badge: Option<Box<str>>,
     pull_request: Option<SidebarPullRequest>,
 }
@@ -3135,8 +3147,10 @@ pub enum MutationKind {
     Stage,
     Unstage,
     Discard,
-    /// Undoing a discard.
+    /// Undoing a discard, or the choice of a conflict's side.
     RestoreDiscarded,
+    /// Keeping one side of a conflicted file.
+    ResolveConflict,
     Commit,
     Push,
     /// Reading what the remote holds, without changing the branch.
@@ -3164,6 +3178,7 @@ impl MutationKind {
             Self::Unstage => "Unstaging…",
             Self::Discard => "Discarding…",
             Self::RestoreDiscarded => "Restoring…",
+            Self::ResolveConflict => "Resolving…",
             Self::Commit => "Committing…",
             Self::Push => "Pushing…",
             Self::Fetch => "Fetching…",
@@ -3192,7 +3207,11 @@ impl MutationKind {
     pub fn rewrites_files(self) -> bool {
         matches!(
             self,
-            Self::Discard | Self::RestoreDiscarded | Self::Stash | Self::RestoreStash
+            Self::Discard
+                | Self::RestoreDiscarded
+                | Self::ResolveConflict
+                | Self::Stash
+                | Self::RestoreStash
         )
     }
 
@@ -3813,6 +3832,7 @@ impl NavigationListState {
     /// checkout's. A folder's has one only where the Attention list names it.
     fn listed_under(&self, project: &SidebarProject) -> navigation::Listed {
         navigation::Listed {
+            search: self.has_search_query(),
             checkouts: self.shows_checkouts(project.id),
             panes: project.kind == ProjectKind::Git
                 || (self.filter == SidebarFilter::Attention
@@ -4232,6 +4252,8 @@ pub struct SidebarState {
     /// The background service keeps the wait, so it outlasts the process that
     /// met the limit.
     usage_waits: BTreeSet<CardId>,
+    /// Cards whose agent was asked to stop the turn it works on.
+    stopping: BTreeSet<CardId>,
     agent_activity: BTreeMap<CardId, PaneActivity>,
     decisions: DecisionSummary,
     /// Whether the pointer is over the list, as the list last heard. Outside
@@ -4836,6 +4858,11 @@ pub enum SidebarAction {
     },
     CopyGitOutput {
         key: ActiveWorktreeKey,
+    },
+    /// Copies a command the panel gives to run in a terminal.
+    CopyCommand {
+        key: ActiveWorktreeKey,
+        command: String,
     },
     /// Opens the remote picker for a branch with no upstream.
     ///
