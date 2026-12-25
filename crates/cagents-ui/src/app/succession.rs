@@ -322,6 +322,12 @@ impl Drop for State {
     }
 }
 
+fn say_crashed(how: Option<String>) {
+    if let Some(how) = how {
+        tracing::warn!(%how, "this window's next program failed");
+    }
+}
+
 fn tell(speaker: &Speaker, word: Word) {
     if let Err(error) = speaker.say(word) {
         // Its end is heard as well.
@@ -353,11 +359,9 @@ fn hand(event: &iced::Event) -> Option<bool> {
     }
 }
 
-impl Succession {
-    /// The window as the program before showed it.
-    pub(super) fn window(&self) -> Option<WindowNow> {
-        serde_json::from_value(self.facts.get(WINDOW)?.clone()).ok()
-    }
+/// The window as the program before showed it, from what that said of it.
+pub fn window_of(facts: &Facts) -> Option<WindowNow> {
+    serde_json::from_value(facts.get(WINDOW)?.clone()).ok()
 }
 
 impl Cagents {
@@ -512,7 +516,7 @@ impl Cagents {
 
     fn host_said(&mut self, word: Option<Word>) -> Task<Message> {
         let succession = &mut self.succession;
-        if let Some(Word::LetGo(Some(ask)) | Word::Stay(Some(ask))) = word
+        if let Some(Word::LetGo(Some(ask)) | Word::Stay(Some(ask), _)) = word
             && ask != succession.ask
         {
             // About a program this window has taken back its wish for.
@@ -528,10 +532,14 @@ impl Cagents {
             (Stage::Leaving { answer, .. }, Some(Word::End)) => {
                 let _ = answer.send(Answer::End);
             }
-            (Stage::Leaving { answer, .. }, Some(Word::Stay(_))) => {
+            (Stage::Leaving { answer, .. }, Some(Word::Stay(_, crashed))) => {
+                say_crashed(crashed);
                 let _ = answer.send(Answer::Stay);
             }
-            (Stage::Asked(_), Some(Word::Stay(_))) => self.successor_failed(),
+            (Stage::Asked(_), Some(Word::Stay(_, crashed))) => {
+                say_crashed(crashed);
+                self.successor_failed();
+            }
             (_, Some(Word::End)) => return self.commit_application_exit(None),
             (_, Some(Word::Leave)) => return self.update(Message::TerminationRequested),
             (_, Some(Word::Failed(why))) => {

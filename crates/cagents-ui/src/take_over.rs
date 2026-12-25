@@ -60,16 +60,37 @@ impl Words {
     /// with one that has.
     pub fn take(&mut self, own: &Path) -> Result<Facts, Box<dyn std::error::Error>> {
         let socket = cagents::terminal_ipc::local_daemon_socket_path()?;
-        let until = Instant::now() + SERVED;
-        while !any_version::hello(&socket, Instant::now() + ANSWER)
-            .is_ok_and(|service| serves(&service, own))
-        {
+        self.take_once(SERVED, || {
+            any_version::hello(&socket, Instant::now() + ANSWER)
+                .is_ok_and(|service| serves(&service, own))
+        })
+    }
+
+    fn take_once(
+        &mut self,
+        within: Duration,
+        mut served: impl FnMut() -> bool,
+    ) -> Result<Facts, Box<dyn std::error::Error>> {
+        let until = Instant::now() + within;
+        let mut given = None;
+        while !served() {
             if Instant::now() >= until {
-                return Err("the background service of this version doesn't serve yet".into());
+                // Nobody else has a window that was given already.
+                return given.ok_or_else(|| {
+                    "the background service of this version doesn't serve yet".into()
+                });
             }
-            self.hear(Some(Instant::now() + LOOK))?;
+            if given.is_some() {
+                std::thread::sleep(LOOK);
+            } else {
+                given = self.hear(Some(Instant::now() + LOOK))?;
+            }
         }
-        self.speaker.say(Word::Ready)?;
+        if let Some(facts) = given {
+            return Ok(facts);
+        }
+        // A host that is gone is heard of right after.
+        let _ = self.speaker.say(Word::Ready);
         loop {
             if let Some(facts) = self.hear(None)? {
                 return Ok(facts);
@@ -269,5 +290,32 @@ mod tests {
         let (mut kept, host) = words(true);
         drop(host);
         assert!(kept.hear(None).is_err());
+    }
+
+    /// The window has no other program then, whether the service comes back or
+    /// not.
+    #[test]
+    fn a_window_whose_program_crashes_before_the_service_is_back_is_not_lost() {
+        let (mut orphan, host) = words(false);
+        drop(host);
+        let mut looks = 0;
+        let served = || {
+            looks += 1;
+            looks > 2
+        };
+        assert_eq!(
+            orphan.take_once(SERVED, served).unwrap(),
+            Facts::new(),
+            "it says it is ready to nobody"
+        );
+        assert_eq!(looks, 3);
+
+        let (mut orphan, host) = words(false);
+        drop(host);
+        let within = Duration::from_millis(100);
+        assert!(orphan.take_once(within, || false).is_ok());
+
+        let (mut waiting, _host) = words(false);
+        assert!(waiting.take_once(within, || false).is_err());
     }
 }

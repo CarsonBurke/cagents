@@ -97,8 +97,10 @@ pub enum Word {
     Yours(Facts),
     /// To either: the window is no longer yours, end at once.
     End,
-    /// To the old program: the new one failed, take everything back.
-    Stay(Ask),
+    /// To the old program: the new one failed, take everything back. In one
+    /// sentence why if it crashed or said [`Self::Cant`]: being too slow is
+    /// the computer's fault as often as the version's.
+    Stay(Ask, Option<String>),
     /// To either: close as the person would, the session or somebody ends the
     /// window.
     Leave,
@@ -111,6 +113,8 @@ pub enum Word {
 const DESCRIPTORS: &str = "descriptors";
 /// The [`Ask`] a line is about.
 const ASK: &str = "ask";
+/// How the new program ended, beside `stay`.
+const CRASHED: &str = "crashed";
 
 impl Word {
     /// The name this word travels under, and what goes with it.
@@ -127,14 +131,14 @@ impl Word {
             Self::Gone(facts) => ("gone", facts.into()),
             Self::Yours(facts) => ("yours", facts.into()),
             Self::End => ("end", true.into()),
-            Self::Stay(_) => ("stay", true.into()),
+            Self::Stay(..) => ("stay", true.into()),
             Self::Leave => ("leave", true.into()),
             Self::Failed(why) => ("failed", why.into()),
         })
     }
 
     /// [`Self::written`] read again, unless this version doesn't know it.
-    fn read(name: &str, value: Value, ask: Ask) -> Option<Self> {
+    fn read(name: &str, value: Value, ask: Ask, crashed: Option<&str>) -> Option<Self> {
         Some(match (name, value) {
             ("window", window) => Self::Window(serde_json::from_value(window).ok()?),
             ("closing", Value::Bool(true)) => Self::Closing,
@@ -147,7 +151,7 @@ impl Word {
             ("gone", Value::Object(facts)) => Self::Gone(facts),
             ("yours", Value::Object(facts)) => Self::Yours(facts),
             ("end", Value::Bool(true)) => Self::End,
-            ("stay", Value::Bool(true)) => Self::Stay(ask),
+            ("stay", Value::Bool(true)) => Self::Stay(ask, crashed.map(str::to_owned)),
             ("leave", Value::Bool(true)) => Self::Leave,
             ("failed", Value::String(why)) => Self::Failed(why),
             _ => return None,
@@ -155,16 +159,17 @@ impl Word {
     }
 
     fn line(self, descriptors: usize) -> serde_json::Result<Vec<u8>> {
-        let ask = match self {
-            Self::Replace(_, ask) | Self::LetGo(ask) | Self::Stay(ask) => ask,
-            _ => None,
-        };
-        let (name, value) = self.written()?;
         let mut line = Facts::new();
-        line.insert(name.to_owned(), value);
-        if let Some(ask) = ask {
-            line.insert(ASK.to_owned(), ask.into());
+        if let Self::Replace(_, Some(ask)) | Self::LetGo(Some(ask)) | Self::Stay(Some(ask), _) =
+            &self
+        {
+            line.insert(ASK.to_owned(), (*ask).into());
         }
+        if let Self::Stay(_, Some(crashed)) = &self {
+            line.insert(CRASHED.to_owned(), crashed.as_str().into());
+        }
+        let (name, value) = self.written()?;
+        line.insert(name.to_owned(), value);
         if descriptors > 0 {
             line.insert(DESCRIPTORS.to_owned(), descriptors.into());
         }
@@ -330,9 +335,11 @@ impl Listener {
                 .min(self.descriptors.len());
             let descriptors = self.descriptors.drain(..count).collect();
             let ask = line.remove(ASK).and_then(|ask| ask.as_u64());
+            let crashed = line.remove(CRASHED);
+            let crashed = crashed.as_ref().and_then(Value::as_str);
             let word = line
                 .into_iter()
-                .find_map(|(name, value)| Word::read(&name, value, ask));
+                .find_map(|(name, value)| Word::read(&name, value, ask, crashed));
             if let Some(word) = word {
                 return Some((word, descriptors));
             }
@@ -537,7 +544,7 @@ mod tests {
             Word::Yours(facts),
             Word::Yours(Facts::new()),
             Word::End,
-            Word::Stay(None),
+            Word::Stay(None, None),
             Word::Leave,
             Word::Failed("No more memory".into()),
         ];
@@ -599,7 +606,7 @@ mod tests {
             (r#"{"gone":{}}"#, Word::Gone(Facts::new())),
             (r#"{"yours":{}}"#, Word::Yours(Facts::new())),
             (r#"{"end":true}"#, Word::End),
-            (r#"{"stay":true}"#, Word::Stay(None)),
+            (r#"{"stay":true}"#, Word::Stay(None, None)),
             (
                 r#"{"replace":{"program":"/t/bin/cagents-ui","arguments":[]},"ask":3}"#,
                 Word::Replace(
@@ -611,7 +618,11 @@ mod tests {
                 ),
             ),
             (r#"{"let_go":true,"ask":3}"#, Word::LetGo(Some(3))),
-            (r#"{"stay":true,"ask":3}"#, Word::Stay(Some(3))),
+            (r#"{"stay":true,"ask":3}"#, Word::Stay(Some(3), None)),
+            (
+                r#"{"stay":true,"ask":3,"crashed":"No"}"#,
+                Word::Stay(Some(3), Some("No".into())),
+            ),
             (r#"{"leave":true}"#, Word::Leave),
             (r#"{"failed":"No"}"#, Word::Failed("No".into())),
         ] {
@@ -645,7 +656,7 @@ mod tests {
         assert_eq!(heard(&mut listener).0, Word::Show);
         here.write_all(b"{\"stay\":true,\"ask\":\"another shape\"}\n")
             .unwrap();
-        assert_eq!(heard(&mut listener).0, Word::Stay(None));
+        assert_eq!(heard(&mut listener).0, Word::Stay(None, None));
     }
 
     #[test]

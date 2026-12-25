@@ -95,7 +95,16 @@ where
     let settings = program.settings();
     let window_settings = program.window();
 
-    let event_loop = EventLoop::new().expect("Create event loop");
+    #[cfg_attr(not(target_os = "macos"), expect(unused_mut))]
+    let mut event_loop = EventLoop::builder();
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::EventLoopBuilderExtMacOS as _;
+        event_loop.with_activate_ignoring_other_apps(
+            !runtime::window::opens_in_background(),
+        );
+    }
+    let event_loop = event_loop.build().expect("Create event loop");
 
     #[cfg(wayland_platform)]
     let is_wayland =

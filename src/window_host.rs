@@ -5,7 +5,7 @@
 use std::{
     io,
     os::unix::net::UnixStream,
-    process::{Child, Command},
+    process::{Child, Command, ExitStatus},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -41,6 +41,8 @@ pub fn start(watcher: Program, hands: Arc<AtomicBool>) -> io::Result<(UnixStream
         old: speaker,
         new: None,
         attempt: 0,
+        started: Instant::now(),
+        let_go: None,
         watcher,
         follows: None,
         hands,
@@ -144,6 +146,9 @@ struct Host {
     old: Speaker,
     new: Option<New>,
     attempt: u64,
+    /// The new program, and since when the window stands still for it.
+    started: Instant,
+    let_go: Option<Instant>,
     watcher: Program,
     /// See [`window_words::Window::follows`].
     follows: Option<u32>,
@@ -193,19 +198,42 @@ impl Host {
     }
 
     fn act(&mut self, event: Event) {
+        let ended = event == Event::NewEnded;
         let acts = self
             .swap
             .happened(event, self.hands.load(Ordering::Relaxed), Instant::now());
+        let mut status: Option<ExitStatus> = None;
         for act in acts {
             match act {
+                // One that ended by itself is the only one that can say how.
+                Act::TellOld(Word::Stay(ask, Some(why))) if ended => {
+                    let crashed = match status {
+                        Some(status) if status.success() => None,
+                        Some(status) => Some(format!("{why} ({status})")),
+                        None => Some(why),
+                    };
+                    tell(&self.old, Word::Stay(ask, crashed));
+                }
                 Act::Start(program) => self.start(&program),
-                Act::TellOld(word) => tell(&self.old, word),
+                Act::TellOld(word) => {
+                    match word {
+                        Word::LetGo(_) => self.let_go = Some(Instant::now()),
+                        // This process may be gone as soon as it is said.
+                        Word::End => tracing::info!(
+                            prepared = ?self.let_go.and_then(|at| at.checked_duration_since(self.started)),
+                            stood_still = ?self.let_go.map(|at| at.elapsed()),
+                            "another program has this window now"
+                        ),
+                        _ => {}
+                    }
+                    tell(&self.old, word);
+                }
                 Act::TellNew(word) => {
                     if let Some(new) = &self.new {
                         tell(&new.speaker, word);
                     }
                 }
-                Act::EndNew => self.end_new(),
+                Act::EndNew => status = self.end_new(),
                 Act::Watch => self.watch(),
                 Act::Leave => {
                     tracing::warn!("this window did not let go in time");
@@ -217,7 +245,7 @@ impl Host {
                 }
                 Act::Over(outcome) => {
                     match outcome {
-                        Outcome::Replaced => tracing::info!("another program has this window now"),
+                        Outcome::Replaced => {}
                         Outcome::Untouched(why) => {
                             tracing::warn!(%why, "this window keeps its program");
                         }
@@ -234,6 +262,7 @@ impl Host {
 
     fn start(&mut self, program: &Program) {
         self.attempt += 1;
+        (self.started, self.let_go) = (Instant::now(), None);
         let started = spawn(program).and_then(|(child, listener, speaker)| {
             self.new = Some(New { child, speaker });
             listen(listener, self.say.clone(), Some(self.attempt))
@@ -247,13 +276,13 @@ impl Host {
         }
     }
 
-    /// Whatever only one of the programs can hold is free after this.
-    fn end_new(&mut self) {
+    /// Whatever only one of the programs can hold is free after this. Says how
+    /// the new one ended, by itself if it was about to.
+    fn end_new(&mut self) -> Option<ExitStatus> {
         self.attempt += 1;
-        if let Some(mut new) = self.new.take() {
-            let _ = new.child.kill();
-            let _ = new.child.wait();
-        }
+        let mut new = self.new.take()?;
+        let _ = new.child.kill();
+        new.child.wait().ok()
     }
 
     /// Hands the conversation with the new program to a process that outlives
@@ -358,7 +387,7 @@ mod tests {
             return;
         };
         if part == "fails" {
-            return;
+            std::process::exit(3);
         }
         assert_eq!(facts, facts_of_the_old_one());
         speaker.say(Word::Show).unwrap();
@@ -445,7 +474,8 @@ mod tests {
         let mut window = Window::asks_for("fails");
         assert_eq!(window.hears(), Word::LetGo(None));
         window.speaker.say(Word::Gone(Facts::new())).unwrap();
-        assert_eq!(window.hears(), Word::Stay(None));
+        let how = "the new program ended before its first picture (exit status: 3)";
+        assert_eq!(window.hears(), Word::Stay(None, Some(how.into())));
 
         window
             .speaker
@@ -464,9 +494,14 @@ mod tests {
     /// nothing comes of it.
     #[test]
     fn a_program_that_is_never_ready_changes_nothing() {
-        for part in ["cant", "dies"] {
+        // One that ends without a word and in order didn't crash.
+        for (part, how) in [("cant", Some("Not today")), ("dies", None)] {
             let mut window = Window::asks_for(part);
-            assert_eq!(window.hears(), Word::Stay(None), "{part}");
+            assert_eq!(
+                window.hears(),
+                Word::Stay(None, how.map(str::to_owned)),
+                "{part}"
+            );
             window
                 .speaker
                 .say(Word::Replace(
@@ -477,7 +512,7 @@ mod tests {
                     None,
                 ))
                 .unwrap();
-            assert_eq!(window.hears(), Word::Stay(None));
+            assert!(matches!(window.hears(), Word::Stay(None, Some(_))));
             window
                 .speaker
                 .say(Word::Replace(next("takes over"), None))
