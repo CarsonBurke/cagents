@@ -690,12 +690,18 @@ fn carry(
     Ok(())
 }
 
+/// What a sender on a device that is no session there is known by, before the
+/// link it came over is taken into account.
+const NO_SESSION: Lineage = Lineage(TerminalId::from_uuid(uuid::Uuid::nil()));
+
 /// `mail` as this computer keeps it, from a session on `device`, whose link
 /// names this computer `link`, when it is within what a message may be.
 ///
 /// The sender's lineage is the device's own, which could name a session of
 /// this computer: it is kept as derived from `link`, as the device derives
-/// the lineage it gives a session of this computer.
+/// the lineage it gives a session of this computer. A sender that is no
+/// session there, as a person at its CLI, is given a lineage too: without one
+/// it would be this computer's person.
 fn message(mail: RelayedMail, link: uuid::Uuid, device: &str, now: u64) -> Option<Message> {
     if mail.body.trim().is_empty()
         || mail.body.len() > MAX_MESSAGE_BYTES
@@ -703,17 +709,17 @@ fn message(mail: RelayedMail, link: uuid::Uuid, device: &str, now: u64) -> Optio
     {
         return None;
     }
+    let (sender, title) = match mail.sender_lineage {
+        Some(sender) => (sender, mail.sender_title),
+        None => (NO_SESSION, Some("someone there".to_owned())),
+    };
     Some(Message {
         id: mail.id,
         from: Party {
-            lineage: mail
-                .sender_lineage
-                .map(|lineage| peer_lineage(link, lineage)),
+            lineage: Some(peer_lineage(link, sender)),
             // A session of the device, which no session here is.
             session: None,
-            title: mail
-                .sender_title
-                .map(|title| title.chars().take(TITLE_CHARS).collect()),
+            title: title.map(|title| title.chars().take(TITLE_CHARS).collect()),
             device: Some(device.to_owned()),
         },
         to: Party {
@@ -1259,6 +1265,37 @@ mod tests {
         assert!(message(relayed("a\0b"), link, "desktop", 5).is_none());
         let long = "x".repeat(MAX_MESSAGE_BYTES + 1);
         assert!(message(relayed(&long), link, "desktop", 5).is_none());
+    }
+
+    /// A device can leave out which session wrote, and give any title.
+    #[test]
+    fn relayed_mail_naming_no_session_is_neither_the_persons_nor_cagents_own() {
+        let link = uuid::Uuid::new_v4();
+        let given = |link, title: Option<&str>| {
+            let mail = RelayedMail {
+                lineage: Lineage(TerminalId::new()),
+                id: MessageId::new(),
+                sender_lineage: None,
+                sender_title: title.map(str::to_owned),
+                reply_to: None,
+                body: "Go on".into(),
+                waiting_ms: None,
+            };
+            message(mail, link, "desktop", 5).unwrap()
+        };
+        for title in [None, Some("cagents"), Some("you")] {
+            let kept = given(link, title);
+            assert!(!kept.from.is_user() && !kept.from.is_cagents());
+            let id = kept.from.short().unwrap();
+            assert!(
+                crate::agent_execution::mailbox::frame(&kept, 5).starts_with(&format!(
+                    "[cagents message from session {id} \"someone there\"; sent from desktop]\n"
+                ))
+            );
+        }
+        let sender = given(link, None).from.lineage;
+        assert_eq!(sender, given(link, None).from.lineage);
+        assert_ne!(sender, given(uuid::Uuid::new_v4(), None).from.lineage);
     }
 
     #[test]

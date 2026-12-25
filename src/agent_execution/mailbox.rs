@@ -128,13 +128,21 @@ impl Party {
         }
     }
 
-    /// Whether this is the person, at a CLI outside every cagents session.
+    /// Whether this is the person, at a CLI outside every cagents session of
+    /// this computer. Another computer's word that they wrote something is
+    /// not theirs.
     pub fn is_user(&self) -> bool {
-        self.lineage.is_none() && self.session.is_none() && !self.is_cagents()
+        self.is_no_session_here() && !self.is_cagents()
     }
 
     pub fn is_cagents(&self) -> bool {
-        self.lineage.is_none() && self.session.is_none() && self.title.as_deref() == Some(CAGENTS)
+        self.is_no_session_here() && self.title.as_deref() == Some(CAGENTS)
+    }
+
+    /// Whether this is on this computer and no session, as only the person
+    /// and cagents itself are.
+    fn is_no_session_here(&self) -> bool {
+        self.lineage.is_none() && self.session.is_none() && self.device.is_none()
     }
 
     /// The short ID a person or an agent would type back.
@@ -148,6 +156,8 @@ impl Party {
     pub fn label(&self) -> String {
         match (self.short(), self.title.as_deref().map(title)) {
             (None, _) if self.is_cagents() => CAGENTS.into(),
+            // Read as a session's, which every window opens as one.
+            (None, _) if self.device.is_some() => "session unknown".into(),
             (None, _) => "the user".into(),
             (Some(id), Some(title)) if !title.is_empty() => format!("session {id} \"{title}\""),
             (Some(id), _) => format!("session {id}"),
@@ -1611,6 +1621,23 @@ mod tests {
             let opened = seal.recognizer().open(&seal.seal(&session, 0)).unwrap();
             let id = short(session.from.session.unwrap());
             assert_eq!(opened.from, format!("agent {id}"));
+        }
+    }
+
+    /// Only this computer says that the person or cagents wrote a message:
+    /// another one naming no session is neither.
+    #[test]
+    fn mail_from_another_computer_is_never_the_persons_or_cagents_own() {
+        for claimed in [Party::user(), Party::cagents()] {
+            let mut sent = message();
+            sent.from = Party {
+                device: Some("desktop".into()),
+                ..claimed
+            };
+            assert!(!sent.from.is_user() && !sent.from.is_cagents());
+            let opened = parse(&frame(&sent, 0)).unwrap();
+            assert_eq!(opened.from, "agent unknown");
+            assert_eq!(opened.sender, "unknown on desktop");
         }
     }
 
