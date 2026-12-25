@@ -101,7 +101,8 @@ pub enum HostedTerminalStartError {
     /// could start a second program on a conversation. Trying again meets the
     /// same refusal.
     #[error(
-        "An update was interrupted while it was reopening your chats, so the background service can't start. Your chats are kept. To start without reopening them, close Cagents and open it again. Or run `cagents daemon abandon-upgrade --yes` in a terminal. Either one names any agent from before that is still running and changes nothing."
+        "An update was interrupted while it was reopening your chats, so the background service can't start. Your chats are kept. To start without reopening them, close Cagents and open it again. Or run `{} daemon abandon-upgrade --yes` in a terminal, then open Cagents. Both first look for agents that were left running in your chats, and change nothing if they find one.",
+        crate::upgrade::this_command()
     )]
     UpdateInterrupted,
     /// The daemon refuses a checkpoint of another boot that another computer

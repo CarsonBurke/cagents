@@ -208,7 +208,7 @@ cagents daemon stop --confirm
 | `daemon restart [--check \| --confirm DAEMON]` | Stop the background service and start it again, even when it doesn't answer (see below) |
 | `daemon preflight` | Print a short-lived shutdown capability for `daemon stop --confirm` |
 | `daemon prepare-upgrade --yes` | Save resumable chats and terminals and stop for a full upgrade |
-| `daemon abandon-upgrade --yes` | Archive an interrupted upgrade checkpoint without resuming it; refuses while agents from before still run, unless given `--ignore-running-agents` |
+| `daemon abandon-upgrade --yes` | Set an interrupted update aside, to start without reopening its chats and terminals; refuses if it finds agents left running in chats, or can't tell, unless given `--ignore-running-agents` |
 | `daemon protocol-version` | Print this executable's wire protocol version without contacting a daemon |
 | `daemon store-schema` | Print the shared workspace store's schema on disk, or nothing if there is none; refuses while a daemon runs |
 | `daemon downgrade-store SCHEMA` | Convert the shared workspace store back to an older schema for an older release; refuses while a daemon runs |
@@ -617,13 +617,23 @@ restore would fail, but only after it had restarted conversations.
 
 Opening cagents then says that an update was interrupted. If another computer
 uses the same data folder, close cagents there first, as it may still be
-updating. **Open cagents** first looks for agent programs that are still
-running, and names any it finds instead of starting. Then it sets the update
-aside and starts, and the daemon saves the conversation IDs as described above.
-It sets aside only the update it told you about: if that has changed since, or a
-daemon elsewhere has the data, it changes nothing, and starting cagents says
-what it finds. Chats don't reopen by themselves, and terminals that were running
-need to be started again.
+updating. **Open cagents** first looks for agent programs that were left
+running in chats, and names any it finds instead of starting. Then it sets the
+update aside and starts, and the daemon saves the conversation IDs as described
+above. It sets aside only the update it told you about: if that has changed
+since, starting cagents says what it finds. Terminals that were running need to
+be started again. Agents that were cut off [carry on by
+themselves](agent-execution.md#results-and-retries). Other chats reopen by
+themselves only if **Reopen chats and agents** is on
+([`resume_sessions_after_reboot`](configuration.md)).
+
+Setting an update aside changes nothing while a daemon serves the data, also
+from another runtime directory or on another computer, while an update on this
+computer is running, or if the ownership record of the data can't be read. That
+refusal names the file, and says when it is safe to move it. What a crash or a
+restart of the computer leaves behind doesn't refuse. Between two daemons of an
+update on another computer, nothing here shows that update: close cagents there
+first.
 
 Cleanup reads the archives too, for the sessions they name. One that this
 version can't decode is skipped with a warning, once per daemon. While it is
@@ -724,15 +734,22 @@ Within the boot that saved it, an interrupted checkpoint is never blindly
 replayed or skipped. Opening cagents then says
 that an update was interrupted, and its **Open cagents** button starts without
 the checkpoint. The button first looks for agent programs the stopped daemon
-left running, and names any it finds instead of starting.
+left running in chats, and names any it finds instead of starting. It doesn't
+look for agents in terminals, or for programs that the next daemon takes over.
 
 `cagents daemon abandon-upgrade --yes` does the same from a terminal: it
 archives the retained checkpoint without resuming any process. It requires a
 stopped daemon and leaves every earlier archive in place. Like the button, it
-first looks for agent programs still running, names any it finds and changes
-nothing; `--yes` doesn't answer for those. Stop them and run it again. Adding
-`--ignore-running-agents` goes on regardless, and opening the chat of an agent
-that is still at work then puts two agents in one chat. A provider may have
+first looks for agent programs still running in chats, names any it finds and
+changes nothing; `--yes` doesn't answer for those. Stop them and run it again.
+An agent program whose environment can't be read could be one of them, also
+after a restart of the computer. If you are sure that no agent is still working
+in any of your chats, add `--ignore-running-agents`. It goes on regardless, and
+opening the chat of an agent that is still at work then puts two agents in one
+chat. No agent carries on by itself in a chat whose old program may still run:
+it waits until you resume it. The command runs in the version it is called from,
+so a refusal gives its path if `cagents` in a terminal is another version. A
+provider may have
 named a conversation's thread only after its pane was saved, leaving the
 checkpoint as the only record of that ID; the command lists those
 conversations, and the next daemon start saves each ID to the agent and pane

@@ -2177,8 +2177,9 @@ pub(super) fn restore_upgrade_checkpoint(
         .any(|chat| ChatRestore::of(chat) != ChatRestore::Retained)
     {
         checkpoint.require_ready().map_err(|error| format!(
-            "{error}. Evidence: {}. After inspecting the exact provider conversations and stopping any agent still running in them, `cagents daemon abandon-upgrade --yes` archives this checkpoint and permits an empty daemon start. It names agents it finds still running and changes nothing; native sessions then require explicit manual recovery",
-            store.path.display()
+            "{error}. Evidence: {}. After inspecting the exact provider conversations and stopping any agent still running in them, `{} daemon abandon-upgrade --yes` archives this checkpoint, so that the daemon starts without reopening its chats; opening a chat continues it. If the command finds agents still running in chats, it names them and changes nothing",
+            store.path.display(),
+            crate::upgrade::this_command()
         ))?;
     }
     for terminal in &checkpoint.terminals {
