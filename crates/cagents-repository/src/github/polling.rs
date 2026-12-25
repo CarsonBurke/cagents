@@ -263,6 +263,17 @@ fn record_transient_failure(budget: &mut Budget, host: &str) {
     }
 }
 
+/// Whether gh could ask nothing until it is installed, updated or signed in.
+fn awaits_setup(error: &GitHubError) -> bool {
+    match error {
+        GitHubError::Process(failure) => failure.kind == ProcessFailureKind::Spawn,
+        GitHubError::UnsupportedAuthStatus { .. }
+        | GitHubError::AuthenticationRequired { .. }
+        | GitHubError::NoActiveAccount(_) => true,
+        _ => false,
+    }
+}
+
 pub fn failed(host: &str, error: &GitHubError) {
     let rate_limit = error
         .rate_limit()
@@ -279,7 +290,11 @@ pub fn failed(host: &str, error: &GitHubError) {
     }
     let mut budgets = BUDGETS.lock().unwrap_or_else(|e| e.into_inner());
     let budget = budgets.entry(budget_key(host)).or_default();
-    budget.failures = budget.failures.saturating_add(1);
+    // A missing or signed-out gh never reached the host, and the person may
+    // set it up at any moment: look again soon however often it was missing.
+    if !awaits_setup(error) {
+        budget.failures = budget.failures.saturating_add(1);
+    }
     if let Some(limit) = rate_limit {
         budget.pause(limit);
     } else {
@@ -370,6 +385,34 @@ pub(super) fn runs_low(host: &str) -> bool {
 mod tests {
     use super::*;
     use std::thread;
+
+    #[test]
+    fn a_gh_to_set_up_is_looked_for_again_soon_however_often_it_was_missing() {
+        let failure = |kind| {
+            let command = CommandSpec::new("gh");
+            crate::process::process_failure(&command, kind, "fixture", false)
+        };
+        let waits = |host: &str, error: GitHubError| {
+            with_scope("gh-to-set-up", || {
+                for _ in 0..8 {
+                    failed(host, &error);
+                }
+                let waits = ready_at(host).unwrap().saturating_sub(now());
+                BUDGETS.lock().unwrap().remove(&budget_key(host));
+                waits
+            })
+        };
+        let missing = GitHubError::Process(failure(ProcessFailureKind::Spawn));
+        assert!(waits("missing-gh.invalid", missing) <= 40);
+        let signed_out = GitHubError::AuthenticationRequired {
+            host: "signed-out.invalid".into(),
+            failure: Box::new(failure(ProcessFailureKind::Exit)),
+        };
+        assert!(waits("signed-out.invalid", signed_out) <= 40);
+        // A host that doesn't answer is still asked less and less often.
+        let silent = GitHubError::Process(failure(ProcessFailureKind::TimedOut));
+        assert!(waits("silent.invalid", silent) > 1000);
+    }
 
     /// The agents' `cagents gh` and this process keep one host budget: a
     /// limit either meets pauses the other's reads of that resource, and
