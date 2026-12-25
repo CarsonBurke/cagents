@@ -40,7 +40,7 @@ class ParseTests(unittest.TestCase):
                                     "red_lanes": ["host", "ui"], "failed_at": {}, "unbuilt": [], "likely": ["abcdef1"]})
 
     def test_a_recovered_issue_lists_no_red_lanes(self):
-        with tempfile.TemporaryDirectory() as directory, patch.object(sentinel, "github", return_value=""):
+        with tempfile.TemporaryDirectory() as directory, patch.object(sentinel, "github", return_value={}):
             state = Path(directory)
             sentinel.report_tests(state, {"tests_failing": True, "test_issue": 3839},
                                   {"sha": SHA, "passed": True, "lanes": {}})
@@ -84,9 +84,9 @@ class ParseTests(unittest.TestCase):
                     json.dumps({"error": "Run 8", "reported": False, "github_repository": "o/r", "issue": 9098}
                                if said["detail"] else {"error": run["detail"], "reported": True, "github_repository": "o/r", "issue": 9098}))
                 with patch.object(sentinel.github_runs, "read", return_value={sentinel.github_runs.RUST: said}), \
-                        patch.object(sentinel, "github", return_value="") as sent:
+                        patch.object(sentinel, "github", return_value={}) as sent:
                     sentinel.report_github_runs(Path(directory), Path(directory), "o/r")
-                [body] = [call.args[-1] for call in sent.call_args_list if call.args[2:4] == ("issue", "edit")]
+                [body] = [call.kwargs["body"] for call in sent.call_args_list if call.args[2:] == ("PATCH", "issues/9098") and "body" in call.kwargs]
                 snapshot = reader.issue(9098, reader.GITHUB_TITLE)(
                     {"number": 9098, "title": reader.GITHUB_TITLE, "state": "open", "body": body})
                 self.assertEqual(snapshot, {"state": "open", "sha": SHA, "lanes": red, "red_lanes": sorted(red), "failed_at": failed_at,

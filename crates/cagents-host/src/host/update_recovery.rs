@@ -281,7 +281,7 @@ fn publish_ready_effects(
 /// publish the new owner's aliases before permitting cutover settlement.
 #[cfg(target_os = "macos")]
 pub(super) fn reconnect_selected_codex(host: &SharedHost) -> Result<(), String> {
-    use crate::upgrade::handoff::RecoveredChat;
+    use crate::upgrade::handoff::{CODEX_RECONNECT_CONFIRMATION, RecoveredChat};
 
     let candidates = match crate::update::selected_reconnectable_codex() {
         Ok(candidates) if candidates.is_empty() => return Ok(()),
@@ -308,7 +308,9 @@ pub(super) fn reconnect_selected_codex(host: &SharedHost) -> Result<(), String> 
         {
             continue;
         }
-        match chat::codex_reconnect::restore(host, &evidence.source) {
+        // No window can connect until all of these are done, and the update
+        // counts this long for each; see `selected_reconnect_allowance`.
+        match chat::codex_reconnect::restore(host, &evidence.source, CODEX_RECONNECT_CONFIRMATION) {
             Ok(true) => {}
             Ok(false) => continue,
             Err(error) => {

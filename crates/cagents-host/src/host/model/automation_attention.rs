@@ -1267,8 +1267,8 @@ mod tests {
                         assert_eq!(agent.pop(), Some(rusqlite::types::Value::Integer(1)));
                     }
                 }
-                // Schema 69 adds whether a run was asked to stop, and the mode
-                // an agent had.
+                // Schema 69 adds whether a run was asked to stop, which one under
+                // way may have been, and the mode an agent had.
                 if table == "agent_policies" {
                     for policy in &mut after {
                         assert_eq!(policy.pop(), Some(rusqlite::types::Value::Null));
@@ -1276,7 +1276,15 @@ mod tests {
                 }
                 if table == "agent_runs" {
                     for run in &mut after {
-                        assert_eq!(run.pop(), Some(rusqlite::types::Value::Integer(0)));
+                        let stop_asked = run.pop();
+                        let under_way = ["running", "waiting"]
+                            .map(|state| rusqlite::types::Value::Text(state.into()))
+                            .iter()
+                            .any(|state| run.contains(state));
+                        assert_eq!(
+                            stop_asked,
+                            Some(rusqlite::types::Value::Integer(under_way.into()))
+                        );
                     }
                 }
                 // Schema 60 adds the built-in an automation is, which none of
