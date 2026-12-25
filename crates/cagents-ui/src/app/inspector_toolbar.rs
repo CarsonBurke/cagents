@@ -461,12 +461,13 @@ mod tests {
             "Copy branch",
             "Show folder details",
         ];
-        let mut listed: Vec<&str> = names
-            .iter()
-            .map(String::as_str)
-            .filter(|name| expected.contains(name))
-            .collect();
-        listed.dedup();
+        // Each item is a button, and its label a text inside it.
+        let mut listed: Vec<&str> = Vec::new();
+        for name in names.iter().map(String::as_str) {
+            if expected.contains(&name) && !listed.contains(&name) {
+                listed.push(name);
+            }
+        }
         assert_eq!(listed, expected);
 
         let press = |app: &mut Cagents, action| drop(app.update(Message::InspectorToolbar(action)));
