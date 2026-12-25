@@ -964,6 +964,8 @@ impl Codex {
                     // Even a late reply identifies its turn. Remember it so
                     // a delayed start cannot replace a newer turn's status.
                     self.remember_model_turn(id);
+                    // A page can overtake the start; the items follow it.
+                    self.live_turns.insert(id.to_owned());
                     self.remember_turn_pricing(id, model, tier);
                     // Notifications can finish this turn or start another before
                     // its RPC reply. An acknowledgement only fills missing state.

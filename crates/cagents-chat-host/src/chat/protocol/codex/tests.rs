@@ -3562,6 +3562,8 @@ pub(super) fn adapter() -> Codex {
         courier_refused_turn: None,
         cursor: None,
         history_initialized: false,
+        renumbers_items: false,
+        live_turns: HashSet::new(),
         received_live_plan: false,
         history_loading: false,
         history_refresh: false,
