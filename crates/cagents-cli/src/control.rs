@@ -135,6 +135,17 @@ fn invalid_definition(kind: &'static str, entity: &str, error: impl std::fmt::Di
     )
 }
 
+/// `error`, about the definition file at `path`, which it names first.
+fn in_definition(path: &Path, mut error: AppError) -> AppError {
+    let file = if standard_input(path) {
+        "Standard input".to_owned()
+    } else {
+        format::plain(&path.to_string_lossy())
+    };
+    error.message = format!("{file}: {}", error.message);
+    error
+}
+
 /// A definition, whose agents may name their provider and surface as commands
 /// take them and listings print them, such as `codex`, besides `Codex`, as a
 /// definition is saved. Those names aren't aliases on the types themselves

@@ -2055,7 +2055,7 @@ impl Application for Cagents {
             return (app, Task::batch([chrome, protections]));
         }
         let scope = app.restore_window_view(window_view, scope_project);
-        app.restore_looks();
+        app.restore_carried();
         // Closed/exited replacements can still owe a lost durable acknowledgement.
         for card in &app.durable.cards {
             let terminal = match &card.kind {
@@ -2113,6 +2113,10 @@ impl Application for Cagents {
                     app.repository_load_task(project.repository, Some(project.id), false)
                 }),
         );
+        // What was open may be what stopped it.
+        if !keeps_stopping {
+            tasks.push(app.reopen_carried());
+        }
         let task = Task::batch(tasks);
         app.sync_refresh_reconciliation_deadline();
         let chrome = app.sync_chrome();
@@ -2617,6 +2621,7 @@ impl Application for Cagents {
                 channel,
             },
         );
+        let surface = self.carried.keeping_places(surface);
         // Every press in the window, so that a popover dismissed by a press
         // its own surface never saw, such as on its toggle, still knows
         // whether the reader is on the keyboard: see `return_focus`.
@@ -2786,7 +2791,7 @@ impl Application for Cagents {
             None => task,
         };
         let task = match (self.dispatching == 0)
-            .then(|| self.take_up_looks())
+            .then(|| self.take_up_carried())
             .flatten()
         {
             Some(taken_up) => Task::batch([task, taken_up]),
