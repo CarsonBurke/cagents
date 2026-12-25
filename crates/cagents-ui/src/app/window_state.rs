@@ -496,15 +496,43 @@ pub(super) struct PendingPanelOpen {
     pub(super) found: Option<(Box<crate::repository_widget::MatchTarget>, bool)>,
 }
 
+/// How far a close held up by an editor's unsaved text has come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DirtyCloseStage {
+    /// Autosave writes the text first, and the close follows without a word.
+    /// The window goes on as usual meanwhile.
+    Saving {
+        /// The version of the text there was when the close was asked for.
+        revision: Option<u64>,
+        /// Tells this wait from an earlier one, for the timer that reports it.
+        attempt: u64,
+    },
+    /// A dialog asks what to do with the text.
+    Asking {
+        /// The person went on typing after asking for the close, so once
+        /// autosave has the text the pane stays.
+        typed_on: bool,
+    },
+}
+
 pub(super) struct DirtyRepositoryClose {
     pub(super) card: CardId,
     pub(super) remaining: VecDeque<CardId>,
     pub(super) intent: DirtyCloseIntent,
     pub(super) focused: DirtyCloseControl,
     pub(super) restore_card: Option<CardId>,
+    pub(super) stage: DirtyCloseStage,
 }
 
 impl DirtyRepositoryClose {
+    pub(super) fn is_saving_first(&self) -> bool {
+        matches!(self.stage, DirtyCloseStage::Saving { .. })
+    }
+
+    pub(super) fn holds(&self, card: CardId) -> bool {
+        self.card == card || self.remaining.contains(&card)
+    }
+
     pub(super) fn next_unresolved(
         &mut self,
         mut unresolved: impl FnMut(CardId) -> bool,

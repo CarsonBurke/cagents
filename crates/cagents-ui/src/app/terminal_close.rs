@@ -591,7 +591,7 @@ impl Cagents {
                 .dialogs
                 .dirty_repository_close
                 .as_ref()
-                .is_some_and(|close| close.card == blocker || close.remaining.contains(&blocker))
+                .is_some_and(|close| close.holds(blocker))
     }
 
     /// The close `card`'s, just asked for, has to wait for. Asked again while it
@@ -615,9 +615,15 @@ impl Cagents {
         let me = self.pane_name(card);
         let message = if self
             .dialogs
+            .close_saving_first()
+            .is_some_and(|close| close.holds(blocker))
+        {
+            format!("{me} closes once {name} has been saved.")
+        } else if self
+            .dialogs
             .dirty_repository_close
             .as_ref()
-            .is_some_and(|close| close.card == blocker || close.remaining.contains(&blocker))
+            .is_some_and(|close| close.holds(blocker))
         {
             format!("{me} closes once you decide what to do with the unsaved changes in {name}.")
         } else if self.chrome_ui.closing_group.contains(&blocker) {

@@ -1379,6 +1379,10 @@ impl Cagents {
             return self.focus_sidebar_selection();
         }
         if !unsaved.is_empty() {
+            if self.refuse_while_close_saves() {
+                self.sidebar_selection_ui.dialog = Some(dialog);
+                return self.focus_sidebar_selection();
+            }
             // Each unsaved editor is offered Save first, as deleting its
             // channel alone would; the group goes on once all are resolved.
             self.sidebar_selection_ui.resolving = Some(dialog);

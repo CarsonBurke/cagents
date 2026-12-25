@@ -941,6 +941,8 @@ impl RepositoryRuntime {
         runtime
     }
 
+    /// A buffer with unsaved text and autosave off, so nothing but the reader
+    /// decides what becomes of it.
     #[cfg(any(test, feature = "test-support"))]
     pub fn dirty_fixture(card: CardId) -> Self {
         let (mut runtime, _) = Self::post_persist_failure_fixture(card);
@@ -951,6 +953,7 @@ impl RepositoryRuntime {
         document.dirty = true;
         document.revision = 1;
         document.active_save = None;
+        runtime.auto_save = false;
         runtime
     }
 

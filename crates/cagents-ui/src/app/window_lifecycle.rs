@@ -4,6 +4,9 @@ use super::*;
 use cosmic::app::Task;
 use cosmic::iced::window;
 
+/// How long a close waits for a save before it says what it waits for.
+const CLOSE_SAVE_NOTICE_DELAY: Duration = Duration::from_secs(1);
+
 /// What the pane strip was asked to do when it refused, for
 /// [`Cagents::report_strip_error`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -381,10 +384,15 @@ impl Cagents {
 
     fn wait_holds(&self, wait: &Wait) -> bool {
         match wait {
-            Wait::Save(card) => self.cards.get(card).is_some_and(|runtime| {
-                runtime.is_saving()
-                    || matches!(runtime, CardRuntime::Repository(runtime) if runtime.refactor_running())
-            }),
+            Wait::Save(card) => {
+                self.dialogs
+                    .close_saving_first()
+                    .is_some_and(|close| close.card == *card)
+                    || self.cards.get(card).is_some_and(|runtime| {
+                        runtime.is_saving()
+                            || matches!(runtime, CardRuntime::Repository(runtime) if runtime.refactor_running())
+                    })
+            }
             Wait::Line(card) => matches!(
                 self.cards.get(card),
                 Some(CardRuntime::Repository(runtime)) if runtime.jump_waits()
@@ -888,6 +896,20 @@ impl Cagents {
     }
 
     pub(super) fn request_window_close(&mut self, window: window::Id) -> Task<Message> {
+        if self.refuse_while_close_saves() {
+            return Task::none();
+        }
+        // A file autosave is writing now is waited for like one it has still to
+        // write. Whatever else holds the window is asked about after that.
+        if let Some(saving) = self.dirty_window_editors().find(|card| {
+            matches!(self.cards.get(card),
+                Some(CardRuntime::Repository(runtime)) if runtime.saving_all_text())
+        }) {
+            let mut dirty: VecDeque<_> = self.dirty_window_editors().collect();
+            dirty.retain(|card| *card != saving);
+            dirty.push_front(saving);
+            return self.begin_dirty_close(DirtyCloseIntent::Application(window), dirty);
+        }
         let _ = crate::operation_recovery::note_close_blocked_shared(&self.operation_recovery);
         if self.window_close_transient_blocker().is_some()
             || self.unsent_changes_at_close().is_some()
@@ -1314,16 +1336,168 @@ impl Cagents {
         // while dirty-close is topmost; Cancel re-checks the live modal tree
         // and uses this only when none remains.
         let restore_card = self.workspace.focused();
-        let focused = DirtyCloseControl::Cancel;
-        self.dialogs.dirty_repository_close = Some(DirtyRepositoryClose {
+        self.save_or_ask(DirtyRepositoryClose {
             card,
             remaining: cards,
             intent,
-            focused,
+            focused: DirtyCloseControl::Cancel,
             restore_card,
+            stage: DirtyCloseStage::Asking { typed_on: false },
+        })
+    }
+
+    /// Lets autosave write the text of the editor `close` has come to, where
+    /// that is all it needs, and otherwise asks what to do with it.
+    fn save_or_ask(&mut self, mut close: DirtyRepositoryClose) -> Task<Message> {
+        close.stage = DirtyCloseStage::Asking { typed_on: false };
+        let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&close.card) else {
+            return self.ask_dirty_close(close);
+        };
+        let revision = runtime.text_revision();
+        let Some(save) = runtime.save_for_close(close.card) else {
+            return self.ask_dirty_close(close);
+        };
+        self.dialogs.close_saves = self.dialogs.close_saves.wrapping_add(1);
+        let attempt = self.dialogs.close_saves;
+        close.stage = DirtyCloseStage::Saving { revision, attempt };
+        self.dialogs.dirty_repository_close = Some(close);
+        Task::batch([
+            repository_task(save),
+            cosmic::task::future(async move {
+                tokio::time::sleep(CLOSE_SAVE_NOTICE_DELAY).await;
+                Message::CloseSaveSlow(attempt)
+            }),
+        ])
+    }
+
+    /// Opens the question about the editor `close` has come to, on Cancel.
+    fn ask_dirty_close(&mut self, mut close: DirtyRepositoryClose) -> Task<Message> {
+        close.focused = DirtyCloseControl::Cancel;
+        let focus = dirty_close_control_id(close.card, close.focused);
+        self.dialogs.dirty_repository_close = Some(close);
+        iced::widget::operation::focus(focus).map(cosmic::Action::App)
+    }
+
+    /// Goes on with a pending close after something happened in its editor.
+    /// `ended` says that a save of it is over, or did not start.
+    ///
+    /// Nothing closes over text the person typed after asking for the close,
+    /// saved or not: they are asked, or the pane stays.
+    pub(super) fn settle_dirty_close(&mut self, ended: bool) -> Task<Message> {
+        let Some((card, stage)) = self
+            .dialogs
+            .dirty_repository_close
+            .as_ref()
+            .map(|close| (close.card, close.stage))
+        else {
+            return Task::none();
+        };
+        let (saving, unresolved) = self.cards.get(&card).map_or((false, false), |runtime| {
+            (runtime.is_saving(), runtime.blocks_navigation())
         });
-        iced::widget::operation::focus(dirty_close_control_id(card, focused))
-            .map(cosmic::Action::App)
+        match stage {
+            DirtyCloseStage::Saving { revision, .. } => {
+                let typed_on = match self.cards.get(&card) {
+                    Some(CardRuntime::Repository(runtime)) => runtime
+                        .text_revision()
+                        .is_some_and(|current| Some(current) != revision),
+                    _ => false,
+                };
+                if saving || !(ended || typed_on) {
+                    return Task::none();
+                }
+                if typed_on && !unresolved {
+                    // They are in the pane already, so the keyboard stays.
+                    if let Some(close) = self.dialogs.dirty_repository_close.take() {
+                        self.forget_dirty_close(close.intent);
+                    }
+                    return Task::none();
+                }
+                if let Some(close) = self.dialogs.dirty_repository_close.as_mut() {
+                    close.stage = DirtyCloseStage::Asking { typed_on };
+                }
+                self.advance_dirty_close()
+            }
+            DirtyCloseStage::Asking { typed_on: true } if ended && !unresolved => {
+                self.cancel_dirty_close()
+            }
+            DirtyCloseStage::Asking { .. } if ended => self.advance_dirty_close(),
+            DirtyCloseStage::Asking { .. } => Task::none(),
+        }
+    }
+
+    /// Says what is held up once a save takes long enough to wonder about, or
+    /// asks if the save never began.
+    pub(super) fn close_save_slow(&mut self, attempt: u64) -> Task<Message> {
+        let Some((card, intent)) = self
+            .dialogs
+            .dirty_repository_close
+            .as_ref()
+            .filter(|close| {
+                matches!(close.stage, DirtyCloseStage::Saving { attempt: waiting, .. }
+                    if waiting == attempt)
+            })
+            .map(|close| (close.card, close.intent))
+        else {
+            return Task::none();
+        };
+        if !self.cards.get(&card).is_some_and(CardRuntime::is_saving) {
+            return self.settle_dirty_close(true);
+        }
+        let name = self.pane_name(card);
+        let message = match intent {
+            DirtyCloseIntent::Card(_) | DirtyCloseIntent::PaneGroup => {
+                format!("{name} closes once it has been saved.")
+            }
+            DirtyCloseIntent::Application(_) => {
+                format!("The window closes once {name} has been saved.")
+            }
+            DirtyCloseIntent::Channel(_) => {
+                format!("The channel is deleted once {name} has been saved.")
+            }
+            DirtyCloseIntent::SelectedChannels => {
+                format!("The channels are deleted once {name} has been saved.")
+            }
+        };
+        self.report_wait(
+            Wait::Save(card),
+            TransientNotice::new(Raised::Asked, NoticeSeverity::Progress, message),
+        );
+        Task::none()
+    }
+
+    /// Turns away something that needs the pending close out of the way while
+    /// that waits for a save, and says so. The window closing already needs no
+    /// saying again.
+    pub(super) fn refuse_while_close_saves(&mut self) -> bool {
+        let Some((card, intent)) = self
+            .dialogs
+            .close_saving_first()
+            .map(|close| (close.card, close.intent))
+        else {
+            return false;
+        };
+        if !matches!(intent, DirtyCloseIntent::Application(_)) {
+            let name = self.pane_name(card);
+            self.report_wait(
+                Wait::Save(card),
+                TransientNotice::warning(
+                    Raised::Asked,
+                    format!("Wait for {name} to finish saving, then try again."),
+                ),
+            );
+        }
+        true
+    }
+
+    /// Drops what `intent` had still to do.
+    fn forget_dirty_close(&mut self, intent: DirtyCloseIntent) {
+        match intent {
+            DirtyCloseIntent::PaneGroup => self.chrome_ui.closing_group.clear(),
+            DirtyCloseIntent::Channel(channel) => self.cancel_channel_deletion(channel),
+            DirtyCloseIntent::SelectedChannels => self.sidebar_selection_ui.resolving = None,
+            DirtyCloseIntent::Card(_) | DirtyCloseIntent::Application(_) => {}
+        }
     }
 
     pub(super) fn commit_requested_close(&mut self, id: CardId) -> Task<Message> {
@@ -1438,23 +1612,28 @@ impl Cagents {
             .get(&close.card)
             .is_some_and(CardRuntime::blocks_navigation)
         {
-            let card = close.card;
-            let focused = DirtyCloseControl::Cancel;
-            close.focused = focused;
-            self.dialogs.dirty_repository_close = Some(close);
-            return iced::widget::operation::focus(dirty_close_control_id(card, focused))
-                .map(cosmic::Action::App);
+            return self.ask_dirty_close(close);
         }
-        if let Some(card) = close.next_unresolved(|card| {
+        let unresolved = |card: CardId| {
             self.cards
                 .get(&card)
                 .is_some_and(CardRuntime::blocks_navigation)
-        }) {
-            let focused = DirtyCloseControl::Cancel;
-            close.focused = focused;
-            self.dialogs.dirty_repository_close = Some(close);
-            return iced::widget::operation::focus(dirty_close_control_id(card, focused))
-                .map(cosmic::Action::App);
+        };
+        if close.next_unresolved(unresolved).is_some() {
+            return self.save_or_ask(close);
+        }
+        // The window went on while a save ran, so a pane of the group that had
+        // nothing unsaved then may have now.
+        if close.intent == DirtyCloseIntent::PaneGroup
+            && let Some(card) = self
+                .chrome_ui
+                .closing_group
+                .iter()
+                .copied()
+                .find(|card| unresolved(*card))
+        {
+            close.card = card;
+            return self.save_or_ask(close);
         }
         match close.intent {
             DirtyCloseIntent::PaneGroup => self.close_pane_group(),
@@ -1483,12 +1662,7 @@ impl Cagents {
         let Some(close) = self.dialogs.dirty_repository_close.take() else {
             return Task::none();
         };
-        match close.intent {
-            DirtyCloseIntent::PaneGroup => self.chrome_ui.closing_group.clear(),
-            DirtyCloseIntent::Channel(channel) => self.cancel_channel_deletion(channel),
-            DirtyCloseIntent::SelectedChannels => self.sidebar_selection_ui.resolving = None,
-            DirtyCloseIntent::Card(_) | DirtyCloseIntent::Application(_) => {}
-        }
+        self.forget_dirty_close(close.intent);
         let restore_focus = self.nested_modal_focus_target().unwrap_or_else(|| {
             resolve_restore_card(close.restore_card, self.workspace.focused(), |card| {
                 self.workspace.order().any(|candidate| candidate == card)

@@ -1,4 +1,5 @@
 mod automation_work_authority;
+mod close_saves;
 pub(super) mod window_close;
 
 pub(super) const DAEMON_OUTAGE_ERROR: &str = "the daemon closed the connection before responding";
@@ -1260,6 +1261,7 @@ fn application_close_sequence_visits_every_unresolved_repository_card() {
         intent: DirtyCloseIntent::Application(window),
         focused: DirtyCloseControl::Save,
         restore_card: Some(origin),
+        stage: DirtyCloseStage::Asking { typed_on: false },
     };
     assert_eq!(close.next_unresolved(|card| card == second), Some(second));
     assert_eq!(close.restore_card, Some(origin));
@@ -5529,6 +5531,7 @@ fn close_stays_fenced_after_post_persist_failure_until_retry_succeeds() {
             },
             focused: DirtyCloseControl::Save,
             restore_card: Some(card),
+            stage: DirtyCloseStage::Asking { typed_on: false },
         });
 
         let _ = app.update(failure);
@@ -19530,6 +19533,7 @@ fn save_and_close_prepares_original_read_custody_without_prior_save() {
             intent: DirtyCloseIntent::Card(card),
             focused: DirtyCloseControl::Save,
             restore_card: None,
+            stage: DirtyCloseStage::Asking { typed_on: false },
         });
         let task = app.update(if overwrite {
             Message::OverwriteAndCloseRepository(card)

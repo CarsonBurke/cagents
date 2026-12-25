@@ -1689,7 +1689,7 @@ impl Cagents {
             }
         }
         if let Some(backwards) = is_tab_press(&event)
-            && self.dialogs.dirty_repository_close.is_some()
+            && self.dialogs.dirty_close_question().is_some()
         {
             return (self.cycle_dirty_close_focus(backwards), Projection::Full);
         }

@@ -1311,13 +1311,24 @@ impl Cagents {
                 self.apply_viewport(update, true, DurableChange::None)
             }
             Message::CloseCard(_) | Message::EndCard(_)
-                if self.dialogs.dirty_repository_close.is_some() => Task::none(),
+                if self.dialogs.dirty_close_question().is_some() => Task::none(),
+            // It is closing already, once its file is saved.
+            Message::CloseCard(id) | Message::EndCard(id)
+                if self
+                    .dialogs
+                    .dirty_repository_close
+                    .as_ref()
+                    .is_some_and(|close| close.holds(id)) => Task::none(),
             Message::CloseCard(id) | Message::EndCard(id)
                 if self
                     .cards
                     .get(&id)
                     .is_some_and(CardRuntime::blocks_navigation) =>
             {
+                if let Some(saving) = self.dialogs.close_saving_first().map(|close| close.card) {
+                    self.queue_card_close_behind(id, saving, false);
+                    return Task::none();
+                }
                 self.begin_dirty_close(DirtyCloseIntent::Card(id), VecDeque::from([id]))
             }
             Message::UpdateUi(action) => self.update_update_ui(action),
@@ -1679,7 +1690,7 @@ impl Cagents {
                 // request, and a second close must not reopen the exit.
                 if self.window_exit.exit.is_some()
                     || self.window_exit.window_close_save.is_some()
-                    || self.dialogs.dirty_repository_close.is_some()
+                    || self.dialogs.dirty_close_question().is_some()
                 {
                     return Task::none();
                 }
@@ -1863,6 +1874,10 @@ impl Cagents {
                 if !self.prepare_editor_save(id) {
                     return Task::none();
                 }
+                // Answered, so the close goes on once this save lands.
+                if let Some(close) = self.dialogs.dirty_repository_close.as_mut() {
+                    close.stage = DirtyCloseStage::Asking { typed_on: false };
+                }
                 match self.cards.get_mut(&id) {
                     Some(CardRuntime::Repository(runtime)) => repository_task(runtime.request_save(id, matches!(action, Message::OverwriteAndCloseRepository(_)))),
                     _ => Task::none(),
@@ -1886,6 +1901,7 @@ impl Cagents {
                 self.advance_dirty_close()
             }
             Message::CancelRepositoryClose => self.cancel_dirty_close(),
+            Message::CloseSaveSlow(attempt) => self.close_save_slow(attempt),
             Message::CommitClose(id) => {
                 // This Close asked for the placement only. A newly admitted
                 // source must not turn the focus callback into a stop request.
