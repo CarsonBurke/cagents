@@ -662,11 +662,19 @@ mod tests {
             }
 
             window.focus(&composer);
-            for key in [Named::Enter, Named::Space] {
-                window.press(key);
+            // Space is a character here, and types itself.
+            for key in ["Enter", " "] {
+                if key == "Enter" {
+                    window.press(Named::Enter);
+                } else {
+                    let (messages, heard) = window.deliver_letter(key);
+                    for message in messages.into_iter().chain([heard]) {
+                        window.update(message);
+                    }
+                }
                 let runtime = chat_runtime(window.app, card);
                 assert_eq!(
-                    runtime.composer.text().trim_end(),
+                    runtime.composer.text().trim(),
                     "Half a message",
                     "{key:?}"
                 );
