@@ -1221,7 +1221,7 @@ fn a_queued_interrupt_receipt_reports_only_that_the_follow_up_waits() {
         let text = String::from_utf8(output.stdout).unwrap();
         let receipt = text.lines().next().unwrap();
         assert!(
-            receipt.ends_with("it waits, unsent, until the agent's current turn ends, then starts"),
+            receipt.ends_with("it waits, unsent, and starts once the agent can take it"),
             "{receipt}"
         );
     }
