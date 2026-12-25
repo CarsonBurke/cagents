@@ -1633,6 +1633,146 @@ fn confirmed_reconnect_only_actor_is_not_a_source_update_acknowledgment() {
     );
 }
 
+#[test]
+fn adopted_codex_waiting_before_publication_publishes_waiting_notice() {
+    if isolated("adopted_codex_waiting_before_publication_publishes_waiting_notice") {
+        return;
+    }
+    let fixture = Fixture::new();
+    #[cfg(target_os = "linux")]
+    {
+        // While workspace_reopening is active and no workspace model is open
+        // (nor readable in this isolated data directory), automation ownership
+        // checks must fail closed.
+        let mut reopening_state = HostState::new(fixture.proof.clone());
+        reopening_state.workspace_reopening = true;
+        let reopening_host = Arc::new(HostLock::new(reopening_state));
+        assert!(automation_owns_attention(
+            &reopening_host,
+            fixture.source.id
+        ));
+    }
+    fs::write(fixture.root.join("resume-waiting"), []).unwrap();
+    let (notifications, mut bridge) =
+        crate::host::notifications::JournalTestBridge::new(&fixture.root.join("attention.sqlite3"))
+            .unwrap();
+    fixture
+        .host
+        .services()
+        .set_notifications(Some(notifications));
+
+    restore(&fixture.host, CLIENT, &fixture.source).unwrap();
+    assert!(!bridge.waiting_clear_pending(fixture.source.id));
+    let recorded = bridge.flush_direct_events().unwrap();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(
+        recorded[0].event.target,
+        crate::notifications::Target::Session(fixture.source.id)
+    );
+    assert_eq!(
+        recorded[0].event.evidence.kind,
+        crate::notifications::Kind::Waiting
+    );
+    assert!(
+        recorded[0]
+            .event
+            .evidence
+            .key
+            .starts_with("adopted-waiting:status:")
+    );
+    assert!(recorded[0].event.evidence.key.contains(THREAD));
+    assert!(recorded[0].event.content.is_some());
+    assert!(!recorded[0].acknowledged);
+
+    // Dismissing the status-only Waiting notice and re-adopting the same
+    // retained server process under a new execution_instance must not
+    // resurrect or duplicate the notice.
+    bridge.acknowledge(recorded[0].id).unwrap();
+    let (published, actor) = {
+        let state = fixture.host.lock().unwrap();
+        let record = &state.chats[&fixture.source.id];
+        (record.session(), record.handle())
+    };
+    actor.preserve_for_restart().unwrap();
+    bridge.flush_waiting_clears().unwrap();
+
+    restore(&fixture.host, CLIENT, &published).unwrap();
+    assert!(!bridge.waiting_clear_pending(fixture.source.id));
+    assert!(bridge.flush_direct_events().unwrap().is_empty());
+    let notices = bridge.list().unwrap();
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].acknowledged);
+}
+
+#[test]
+fn adopted_codex_idle_clears_pre_crash_waiting_notice() {
+    if isolated("adopted_codex_idle_clears_pre_crash_waiting_notice") {
+        return;
+    }
+    let fixture = Fixture::new();
+    let (notifications, mut bridge) =
+        crate::host::notifications::JournalTestBridge::new(&fixture.root.join("attention.sqlite3"))
+            .unwrap();
+    notifications.record(crate::notifications::Event::session(
+        fixture.source.id,
+        Provider::Codex,
+        fixture.source.launch.recipe.working_directory.clone(),
+        crate::notifications::Evidence {
+            key: "pre-crash-turn:waiting:1".into(),
+            kind: crate::notifications::Kind::Waiting,
+        },
+    ));
+    let initial = bridge.flush_direct_events().unwrap();
+    assert_eq!(initial.len(), 1);
+    assert!(!initial[0].acknowledged);
+    fixture
+        .host
+        .services()
+        .set_notifications(Some(notifications));
+
+    restore(&fixture.host, CLIENT, &fixture.source).unwrap();
+    assert!(bridge.waiting_clear_pending(fixture.source.id));
+    bridge.flush_waiting_clears().unwrap();
+    let notices = bridge.list().unwrap();
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].acknowledged);
+}
+
+#[test]
+fn adopted_codex_working_before_publication_clears_pre_crash_waiting_notice() {
+    if isolated("adopted_codex_working_before_publication_clears_pre_crash_waiting_notice") {
+        return;
+    }
+    let fixture = Fixture::new();
+    fs::write(fixture.root.join("resume-working"), []).unwrap();
+    let (notifications, mut bridge) =
+        crate::host::notifications::JournalTestBridge::new(&fixture.root.join("attention.sqlite3"))
+            .unwrap();
+    notifications.record(crate::notifications::Event::session(
+        fixture.source.id,
+        Provider::Codex,
+        fixture.source.launch.recipe.working_directory.clone(),
+        crate::notifications::Evidence {
+            key: "pre-crash-turn:waiting:2".into(),
+            kind: crate::notifications::Kind::Waiting,
+        },
+    ));
+    let initial = bridge.flush_direct_events().unwrap();
+    assert_eq!(initial.len(), 1);
+    assert!(!initial[0].acknowledged);
+    fixture
+        .host
+        .services()
+        .set_notifications(Some(notifications));
+
+    restore(&fixture.host, CLIENT, &fixture.source).unwrap();
+    assert!(bridge.waiting_clear_pending(fixture.source.id));
+    bridge.flush_waiting_clears().unwrap();
+    let notices = bridge.list().unwrap();
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].acknowledged);
+}
+
 struct ConstructionCleanup {
     host: SharedHost,
     actor: Option<Handle>,
@@ -2247,10 +2387,47 @@ fn provider() {
                 "initialize" => {
                     json!({"userAgent":"cagents/0.157.1 (Linux)", "codexHome":std::env::var("CODEX_HOME").unwrap()})
                 }
-                "thread/start" | "thread/resume" => {
+                "thread/start" => {
                     json!({"thread":{"id":THREAD,"canAcceptDirectInput":true,"status":{"type":"idle"}},"model":"fixture-model"})
                 }
-                "thread/read" => json!({"thread":{"id":THREAD,"turns":[]}}),
+                "thread/resume" => {
+                    let status = if root.join("resume-waiting").exists() {
+                        json!({"type":"active","activeFlags":["waitingOnApproval"]})
+                    } else if root.join("resume-working").exists() {
+                        json!({"type":"active","activeFlags":[]})
+                    } else {
+                        json!({"type":"idle"})
+                    };
+                    json!({
+                        "thread": {
+                            "id": THREAD,
+                            "canAcceptDirectInput": true,
+                            "status": status,
+                        },
+                        "model": "fixture-model",
+                    })
+                }
+                "thread/read" => {
+                    if root.join("resume-waiting").exists() {
+                        json!({
+                            "thread": {
+                                "id": THREAD,
+                                "status": {"type": "active", "activeFlags": ["waitingOnApproval"]},
+                                "turns": [],
+                            }
+                        })
+                    } else if root.join("resume-working").exists() {
+                        json!({
+                            "thread": {
+                                "id": THREAD,
+                                "status": {"type": "active", "activeFlags": []},
+                                "turns": [],
+                            }
+                        })
+                    } else {
+                        json!({"thread":{"id":THREAD,"turns":[]}})
+                    }
+                }
                 "thread/turns/list"
                 | "thread/queue/list"
                 | "thread/backgroundTerminals/list"
@@ -2258,7 +2435,8 @@ fn provider() {
                     json!({"data":[],"nextCursor":null})
                 }
                 // The adapter reads Codex's effective configuration for where it compacts.
-                "config/read" => json!({"config":{}}),
+                "config/read" => json!({"config":{},"layers":[]}),
+                "thread/goal/get" => json!({"goal":null}),
                 "model/list" | "skills/list" => json!({"data":[]}),
                 _ => panic!("unexpected provider request {method}"),
             };

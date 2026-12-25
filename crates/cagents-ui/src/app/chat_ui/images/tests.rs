@@ -849,6 +849,31 @@ fn a_suspended_attachment_returns_pixels_and_rejects_an_older_read() {
     assert!(gallery.selected_image(ViewerHost::Dialog).is_some());
 }
 
+/// A read short of memory goes on once there is some, and gives up when there
+/// is none in time.
+#[test]
+fn a_whole_picture_waits_only_so_long_for_memory() {
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let wait = |pressure: Pressure| {
+        executor.block_on(async {
+            let give_up = tokio::time::Instant::now() + Duration::from_millis(10);
+            tokio::time::timeout(Duration::from_secs(10), freed_by(give_up, pressure)).await
+        })
+    };
+    for full in [
+        Pressure::on_pixels(4),
+        Pressure::for_test(Arc::new(tokio::sync::Semaphore::new(0)), 4),
+    ] {
+        let given_up = wait(full.clone());
+        assert!(matches!(given_up, Ok(Err(pressure)) if pressure == full));
+    }
+    let free = Pressure::for_test(Arc::new(tokio::sync::Semaphore::new(4)), 4);
+    assert!(matches!(wait(free), Ok(Ok(()))));
+}
+
 #[test]
 fn a_figure_viewer_reloads_its_file_after_suspension() {
     let directory = tempfile::tempdir().unwrap();

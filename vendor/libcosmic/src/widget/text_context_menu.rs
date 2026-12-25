@@ -288,7 +288,121 @@ fn text_menu_item(label: &'static str, action: TextCtxAction) -> menu::Tree<Text
         menu::menu_button(vec![widget::text(label).into()]).on_press(action),
     ));
     item.keyboard_action = Some(RcWrapper::new(action));
-    item
+    item.named(label)
+}
+
+/// The accessibility node of `action`'s item. Its id stays the same while the
+/// menu is drawn again: a reader's request names it by that.
+#[cfg(feature = "a11y")]
+fn item_id(action: TextCtxAction) -> iced_core::widget::Id {
+    use iced_core::widget::Id;
+    use std::sync::LazyLock;
+
+    static IDS: LazyLock<[Id; 4]> = LazyLock::new(|| std::array::from_fn(|_| Id::unique()));
+    IDS[action as usize].clone()
+}
+
+/// The open `menu` as assistive technologies read it, `offset` from where it
+/// was measured. It is modal, so it holds a reader's focus, on the item the
+/// pointer or the keys are on.
+#[cfg(feature = "a11y")]
+fn menu_nodes(
+    items: &[menu::Tree<TextCtxAction>],
+    menu: &MenuBarState,
+    offset: Vector,
+) -> iced_accessibility::A11yTree {
+    use iced_accessibility::accesskit::{Action, Node, Rect, Role};
+    use iced_accessibility::{A11yId, A11yNode, A11yTree};
+    use std::sync::LazyLock;
+
+    static MENU: LazyLock<iced_core::widget::Id> = LazyLock::new(iced_core::widget::Id::unique);
+
+    let placed = |bounds: Rectangle| {
+        let bounds = bounds + offset;
+        Rect::new(
+            f64::from(bounds.x),
+            f64::from(bounds.y),
+            f64::from(bounds.x + bounds.width),
+            f64::from(bounds.y + bounds.height),
+        )
+    };
+    menu.inner.with_data(|state| {
+        let Some(open) = state.menu_states.first().filter(|_| state.open) else {
+            return A11yTree::default();
+        };
+        let (bounds, rows) = open.item_bounds();
+        let mut root = Node::new(Role::Menu);
+        root.set_label("Context menu");
+        root.set_modal();
+        root.set_bounds(placed(bounds));
+        let mut nodes = Vec::with_capacity(items.len());
+        for (index, (item, bounds)) in items.iter().zip(rows).enumerate() {
+            let (Some(name), Some(action)) = (&item.name, &item.keyboard_action) else {
+                continue;
+            };
+            let id = item_id(action.with_data(|action| *action));
+            let mut node = Node::new(Role::MenuItem);
+            node.set_label(&**name);
+            node.add_action(Action::Click);
+            node.set_bounds(placed(bounds));
+            if open.index == Some(index) {
+                root.set_active_descendant(A11yId::from(id.clone()).into());
+            }
+            nodes.push(A11yTree::leaf(node, id));
+        }
+        A11yTree::node_with_child_tree(
+            A11yNode::new(root, MENU.clone()),
+            A11yTree::join(nodes.into_iter()),
+        )
+    })
+}
+
+/// The nodes of the menu `widget` has open over the window, whose own tree
+/// they belong in: a window's accessibility tree has nothing from its
+/// overlays. Empty while the menu is closed or a popup of its own.
+#[cfg(feature = "a11y")]
+pub(crate) fn overlay_nodes<W: HasSelectableText>(
+    widget: &W,
+    tree: &Tree,
+    menu: &MenuBarState,
+    offset: Vector,
+) -> iced_accessibility::A11yTree {
+    if widget.context_menu_position(tree).is_none() {
+        return iced_accessibility::A11yTree::default();
+    }
+    let roots = build_menu_roots(widget.is_editable(), widget.selected_text(tree).is_some());
+    menu_nodes(&roots[0].children, menu, offset)
+}
+
+/// What an assistive technology chose from the open `menu`, which closes it.
+#[cfg(feature = "a11y")]
+fn chosen_by_reader(event: &event::Event, menu: &Menu<'_, TextCtxAction>) -> Option<TextCtxAction> {
+    use iced_accessibility::{IdEq, accesskit::Action};
+
+    let event::Event::A11y(id, request) = event else {
+        return None;
+    };
+    if request.action != Action::Click {
+        return None;
+    }
+    let action = menu
+        .menu_roots
+        .first()?
+        .children
+        .iter()
+        .filter_map(|item| item.keyboard_action.as_ref())
+        .map(|action| action.with_data(|action| *action))
+        .find(|action| IdEq::eq(id, &item_id(*action)))?;
+    menu.tree.inner.with_data_mut(|state| {
+        let open = state.open;
+        state.reset();
+        open.then_some(action)
+    })
+}
+
+#[cfg(not(feature = "a11y"))]
+fn chosen_by_reader(_: &event::Event, _: &Menu<'_, TextCtxAction>) -> Option<TextCtxAction> {
+    None
 }
 
 fn build_menu_roots(is_editable: bool, has_selection: bool) -> Vec<menu::Tree<TextCtxAction>> {
@@ -411,8 +525,13 @@ where
         let mut local_messages = Vec::new();
         let mut local_shell = Shell::new(&mut local_messages);
 
-        self.menu
-            .update(event, layout, cursor, renderer, clipboard, &mut local_shell);
+        if let Some(action) = chosen_by_reader(event, &self.menu) {
+            local_shell.publish(action);
+            local_shell.capture_event();
+        } else {
+            self.menu
+                .update(event, layout, cursor, renderer, clipboard, &mut local_shell);
+        }
 
         if local_shell.is_event_captured() {
             shell.capture_event();
@@ -780,7 +899,10 @@ impl<Message: Clone + 'static> iced_core::widget::Widget<Message, crate::Theme, 
         let mut local_messages: Vec<TextCtxAction> = Vec::new();
         let mut local_shell = Shell::new(&mut local_messages);
 
-        {
+        if let Some(action) = chosen_by_reader(event, &self.menu) {
+            local_shell.publish(action);
+            local_shell.capture_event();
+        } else {
             use iced_core::widget::Widget;
             Widget::<TextCtxAction, crate::Theme, crate::Renderer>::update(
                 &mut self.menu,
@@ -861,6 +983,30 @@ impl<Message: Clone + 'static> iced_core::widget::Widget<Message, crate::Theme, 
         Widget::<TextCtxAction, crate::Theme, crate::Renderer>::mouse_interaction(
             &self.menu, tree, layout, cursor, viewport, renderer,
         )
+    }
+
+    #[cfg(feature = "a11y")]
+    /// get the a11y nodes for the widget
+    fn a11y_nodes(
+        &self,
+        layout: Layout<'_>,
+        _tree: &iced_core::widget::Tree,
+        _cursor: mouse::Cursor,
+    ) -> iced_accessibility::A11yTree {
+        // The menu was measured where it opens in the window, and is drawn
+        // where the popup lays it out.
+        let measured = self.menu.tree.inner.with_data(|state| {
+            let menu = state.menu_states.first()?;
+            Some(menu.item_bounds().0.position())
+        });
+        let offset = measured
+            .zip(layout.children().next())
+            .map_or(Vector::ZERO, |(measured, drawn)| {
+                drawn.bounds().position() - measured
+            });
+        let items = self.menu.menu_roots.first();
+        let items = items.map(|root| root.children.as_slice());
+        menu_nodes(items.unwrap_or_default(), &self.menu.tree, offset)
     }
 }
 

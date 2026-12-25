@@ -53,7 +53,7 @@ pub use attention::{
 };
 pub use digest::{
     ChangesDigest, ChatShare, NextStep, SummaryActions, changes_digest, changes_digest_for,
-    changes_summary,
+    changes_summary, conflicts_label,
 };
 
 mod attention_inputs;
@@ -100,10 +100,10 @@ pub use project_list::{
     attention_mark, checkouts_toggle_focus_id, clamp_expanded_width, commit_message_focus_id_for,
     effective_width, files_block_id, files_block_id_for, files_filter_focus_id,
     files_filter_focus_id_for, files_scroll_id, files_scroll_id_for, focused_row,
-    in_progress_focus_id, in_progress_holds_focus, opaque_row_fill, publish_branch_focus_id,
-    publish_branch_focus_id_for, pull_choice_focus_id, pull_focus_id, resize_handle_id,
-    search_focus_id, search_is_reachable, search_toggle_focus_id, selected_project, status_glyph,
-    view, view_in_window, workspace_mark, worktree_indicators,
+    in_progress_focus_id, in_progress_holds_focus, opaque_row_fill, pane_attention_indicator,
+    publish_branch_focus_id, publish_branch_focus_id_for, pull_choice_focus_id, pull_focus_id,
+    push_focus_id, resize_handle_id, search_focus_id, search_is_reachable, search_toggle_focus_id,
+    selected_project, status_glyph, view, view_in_window, workspace_mark, worktree_indicators,
 };
 use project_list::{
     FileMenus, Listing, ProjectMenus, WorktreeRowState, file_context_controls, folder_root, footer,
@@ -264,7 +264,9 @@ impl SidebarMode {
 /// Coarse filters which can be combined with the free-text query. A view
 /// saved by a build that had a pull request filter restores as `All`; its
 /// list now lives in the Worktrees pane (see `known_or_default`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum SidebarFilter {
     #[default]
     All,
@@ -547,6 +549,7 @@ impl SidebarModel {
             device: self.device.as_deref(),
             primary: false,
             known_pull_request: false,
+            unborn: false,
             steward: self.steward_queue,
         }
     }
@@ -1628,15 +1631,24 @@ impl SidebarProject {
         })
     }
 
-    /// Whether an open pull request merges into `branch`, going by the last
-    /// list read while GitHub gives no newer one.
-    pub fn pull_requests_target(&self, branch: &str) -> bool {
-        self.display_pull_requests().iter().any(|pull_request| {
-            pull_request.base_ref == branch
-                && matches!(
-                    pull_request.state,
-                    Some(WorktreePullRequestState::Open | WorktreePullRequestState::Draft)
-                )
+    /// Whether pull requests merge into `branch`: one is open or draft, or
+    /// one merged lately, as with a branch that releases are gathered on. It
+    /// goes by the last list read while GitHub gives no newer one, and nothing
+    /// is known until a list names some pull request.
+    pub fn pull_requests_target(&self, branch: &str) -> Option<bool> {
+        let listed = self.display_pull_requests();
+        (!listed.is_empty()).then(|| {
+            listed.iter().any(|pull_request| {
+                pull_request.base_ref == branch
+                    && matches!(
+                        pull_request.state,
+                        Some(
+                            WorktreePullRequestState::Open
+                                | WorktreePullRequestState::Draft
+                                | WorktreePullRequestState::Merged
+                        )
+                    )
+            })
         })
     }
 
@@ -2025,6 +2037,9 @@ pub struct SidebarWorktree {
     pub branch: Option<String>,
     pub head_repository: Option<crate::github::GitHubRepoKey>,
     pub detached: bool,
+    /// Confirmed unborn `HEAD` (zero commits on the checked-out branch), set
+    /// only from an observed [`HeadState::Unborn`] status snapshot.
+    pub unborn: bool,
     pub locked: bool,
     pub dirty: Option<DirtyState>,
     pub untracked_omitted: bool,
@@ -2059,6 +2074,7 @@ impl SidebarWorktree {
             path,
             branch,
             detached,
+            unborn,
             locked,
             dirty,
             untracked_omitted,
@@ -2086,11 +2102,13 @@ impl SidebarWorktree {
             folded_path: _,
             delete_name: _,
             paneless_accessible_name: _,
+            description: _,
         } = chrome;
         *id == other.id
             && *path == other.path
             && *branch == other.branch
             && *detached == other.detached
+            && *unborn == other.unborn
             && *created_at_unix_ms == other.created_at_unix_ms
             && *checkout_birth_time == other.checkout_birth_time
             && *deletion == other.deletion
@@ -2148,6 +2166,10 @@ impl SidebarWorktree {
                 .as_ref()
                 .filter(|dirty| dirty.is_dirty())
                 .map(|dirty| dirty_label(dirty, false).into_boxed_str()),
+            // With no branch to name, the name has the path.
+            description: branch
+                .as_ref()
+                .map_or_else(Box::default, |_| path_label.into_boxed_str()),
             label: label.into_boxed_str(),
             pull_request: None,
         };
@@ -2157,6 +2179,7 @@ impl SidebarWorktree {
             path,
             branch,
             detached,
+            unborn: false,
             locked,
             dirty,
             untracked_omitted: false,
@@ -2206,6 +2229,7 @@ impl SidebarWorktree {
             ahead,
             behind,
         );
+        row.unborn = status.is_some_and(|status| matches!(status.head, HeadState::Unborn { .. }));
         row.untracked_omitted = status.is_some_and(|status| status.untracked_omitted);
         row.refresh_status_chrome();
         row.created_at_unix_ms = record.created_at_unix_ms;
@@ -2234,14 +2258,18 @@ impl SidebarWorktree {
             self.behind = None;
             self.branch = branch;
             self.detached = record.detached;
+            self.unborn = false;
             self.chrome.folded_branch = self.branch.as_deref().map(fold);
+        }
+        if record.head_oid.is_some() {
+            self.unborn = false;
         }
         self.locked = record.lock.locked;
         self.created_at_unix_ms = record.created_at_unix_ms;
         self.checkout_birth_time = record.created_at_unix_ms;
         if let Some(status) = status {
             let changes = inspected
-                .filter(|inspected| status.untracked_omitted && !inspected.untracked_omitted)
+                .filter(|inspected| !inspected.untracked_omitted)
                 .unwrap_or(status);
             self.apply_status_parts(status, changes);
         }
@@ -2256,25 +2284,39 @@ impl SidebarWorktree {
     /// Whether the row already shows what [`Self::apply_status`] would.
     pub fn shows_status(&self, status: &StatusSnapshot) -> bool {
         let (ahead, behind) = compared(&status.tracking);
-        self.shows(status, ahead, behind)
+        self.shows(
+            status,
+            ahead,
+            behind,
+            matches!(status.head, HeadState::Unborn { .. }),
+        )
     }
 
-    fn shows(&self, changes: &StatusSnapshot, ahead: Option<u64>, behind: Option<u64>) -> bool {
+    fn shows(
+        &self,
+        changes: &StatusSnapshot,
+        ahead: Option<u64>,
+        behind: Option<u64>,
+        unborn: bool,
+    ) -> bool {
         self.untracked_omitted == changes.untracked_omitted
             && self.dirty.as_ref() == Some(&changes.dirty)
             && self.ahead == ahead
             && self.behind == behind
+            && self.unborn == unborn
     }
 
     fn apply_status_parts(&mut self, status: &StatusSnapshot, changes: &StatusSnapshot) {
         let (ahead, behind) = compared(&status.tracking);
-        if self.shows(changes, ahead, behind) {
+        let unborn = matches!(status.head, HeadState::Unborn { .. });
+        if self.shows(changes, ahead, behind, unborn) {
             return;
         }
         self.dirty = Some(changes.dirty.clone());
         self.untracked_omitted = changes.untracked_omitted;
         self.ahead = ahead;
         self.behind = behind;
+        self.unborn = unborn;
         self.refresh_status_chrome();
     }
 
@@ -2403,11 +2445,14 @@ impl SidebarWorktree {
             self.chrome.label,
             self.path.display()
         );
+        let mut description = self.path.display().to_string();
         if let Some(pr) = &self.chrome.pull_request {
-            use std::fmt::Write as _;
-            let _ = write!(tooltip, "\nPull request #{}: {}", pr.number, pr.title);
+            let line = format!("\nPull request #{}: {}", pr.number, pr.title);
+            tooltip.push_str(&line);
+            description.push_str(&line);
         }
         self.chrome.tooltip = tooltip.into_boxed_str();
+        self.chrome.description = description.into_boxed_str();
     }
 }
 
@@ -2465,6 +2510,9 @@ struct WorktreeChrome {
     /// a long list, built once so naming them allocates nothing per frame.
     paneless_accessible_name: Box<str>,
     tooltip: Box<str>,
+    /// What `tooltip` says that `accessible_name` doesn't: where the worktree
+    /// is and what its pull request is called.
+    description: Box<str>,
     dirty_badge: Option<Box<str>>,
     pull_request: Option<SidebarPullRequest>,
 }
@@ -2546,7 +2594,8 @@ pub struct SidebarPullRequest {
     /// Whose credentials read it, when known.
     pub reader: Option<u64>,
     /// When this row's own GitHub read occurred (Unix ms), which vouches for
-    /// the checks and review details this row carries.
+    /// the checks and review details this row carries. Its checks can come
+    /// from an earlier read than the rest, which this is then.
     pub read_at: Option<u64>,
     /// When any credential-scoped read last confirmed this pull request's
     /// lifecycle state (Unix ms), which may be newer than `read_at`.
@@ -2628,11 +2677,11 @@ impl SidebarPullRequest {
 impl SidebarPullRequest {
     /// Read with the credentials and timestamp of `read`.
     pub fn read_by(self, read: Option<crate::work::Read>) -> Self {
-        let read_at = read.map(|read| read.at_unix_ms);
+        let confirmed_at = read.map(|read| read.at_unix_ms);
         Self {
             reader: read.map(|read| read.reader),
-            read_at,
-            confirmed_at: read_at,
+            read_at: confirmed_at.map(|at| self.read_at.map_or(at, |checks| checks.min(at))),
+            confirmed_at,
             ..self
         }
     }
@@ -2699,6 +2748,7 @@ impl SidebarPullRequest {
             .parse::<jiff::Timestamp>()
             .ok()
             .and_then(|at| u64::try_from(at.as_millisecond()).ok());
+        row.read_at = pull_request.checks_read_at;
         row.review = pull_request.work_review();
         row.merges_cleanly = pull_request.merges_cleanly();
         row.size = pull_request.work_diff().map(|diff| PullRequestSize {
@@ -3363,7 +3413,7 @@ pub use source_control_model::{
     ReviewPosition, ReviewScope, SourceControlModel, TreeGitStatus,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 enum SidebarSelection {
     Project(ProjectId),
     Worktree {
@@ -3383,7 +3433,9 @@ struct PanelSelection {
     basis: Option<DiffBasis>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum FileListMode {
     #[default]
     Tree,
@@ -3391,7 +3443,7 @@ pub enum FileListMode {
 }
 
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
 )]
 pub enum ChangeTreeScope {
     Branch,
@@ -4237,6 +4289,8 @@ pub struct SidebarState {
     failures: BTreeMap<CardId, Failure>,
     /// Cards whose agent asked for scheduled work the user has not decided.
     approval_requests: BTreeSet<CardId>,
+    /// Browser panes out of view whose page waits for an answer.
+    page_dialogs: BTreeSet<CardId>,
     /// Cards whose agent goes on by itself once its account has usage again.
     /// The background service keeps the wait, so it outlasts the process that
     /// met the limit.
@@ -4870,7 +4924,9 @@ pub enum SidebarAction {
         key: ActiveWorktreeKey,
         remote_branch: String,
     },
-    CancelPublish,
+    CancelPublish {
+        key: ActiveWorktreeKey,
+    },
     LoadMoreHistory {
         key: ActiveWorktreeKey,
         page: u32,
@@ -4946,11 +5002,11 @@ pub fn reveal<T: Send + 'static>(id: Id) -> cosmic::iced::Task<T> {
     reveal_navigation_row(id, false)
 }
 
-/// Focuses and reveals the row `next` as the rows of the channels `leaving`
-/// go, while one of them has the keyboard or nothing does any more. A control
-/// elsewhere that has it by then, such as the message being typed, keeps it.
-pub fn hand_on_from_channels<T: Send + 'static>(
-    leaving: impl IntoIterator<Item = ChannelId>,
+/// Focuses and reveals the row `next` as the rows `leaving` go, while one of
+/// them has the keyboard or nothing does any more. A control elsewhere that
+/// has it by then, such as the message being typed, keeps it.
+pub fn hand_on_from_rows<T: Send + 'static>(
+    leaving: impl IntoIterator<Item = SelectionRow>,
     next: SelectionRow,
 ) -> cosmic::iced::Task<T> {
     use cosmic::iced::advanced::widget::{Operation, operation};
@@ -4993,11 +5049,15 @@ pub fn hand_on_from_channels<T: Send + 'static>(
         // close.
         leaving: leaving
             .into_iter()
-            .flat_map(|id| {
-                [
-                    selection_row_focus_id(SelectionRow::Channel(id)),
-                    entity_id("channel.delete", id),
-                ]
+            .flat_map(|row| {
+                let delete = match row {
+                    SelectionRow::Channel(id) => Some(entity_id("channel.delete", id)),
+                    SelectionRow::Worktree(project, id) => {
+                        Some(worktree_row_id("worktree.delete", project, id))
+                    }
+                    SelectionRow::Project(_) | SelectionRow::Card(_) => None,
+                };
+                std::iter::once(selection_row_focus_id(row)).chain(delete)
             })
             .collect(),
         next: selection_row_focus_id(next),

@@ -13,15 +13,20 @@ pub(super) fn execute(command: DeviceCommand) -> Result<CommandOutput, AppError>
         wait_for_idle,
         interrupt: _,
         check,
+        follow,
+        before,
+        controlled,
     } = command
     {
         if check {
             return check_update(&name);
         }
-        return update(
-            &name,
-            cagents::device::provision::Options { yes, wait_for_idle },
-        );
+        let run = if follow {
+            Run::Follow { before }
+        } else {
+            Run::Update(cagents::device::provision::Options { yes, wait_for_idle })
+        };
+        return update(&name, run, controlled);
     }
     if let DeviceCommand::RetireWindow {
         slot,
@@ -67,7 +72,9 @@ pub(super) fn execute(command: DeviceCommand) -> Result<CommandOutput, AppError>
                 command: "device.link",
                 data: json!({ "device": name, "host": device.host, "agents_allowed": allow_agents }),
                 human: if allow_agents {
-                    format!("Linked {name}. Agents on this computer may use it.")
+                    format!(
+                        "Linked {name}. Agents on this computer may use it and list the chats and terminals running there, whose titles can quote a first prompt."
+                    )
                 } else {
                     format!(
                         "Linked {name}. No agent here may use it yet; allow it with `cagents device allow-agents {name}`."
@@ -226,17 +233,37 @@ fn check_update(name: &str) -> Result<CommandOutput, AppError> {
     })
 }
 
+/// What `cagents device update` does about the device's update.
+enum Run {
+    Update(cagents::device::provision::Options),
+    /// Only finds out how the one under way ends.
+    Follow {
+        before: Option<String>,
+    },
+}
+
 /// `cagents device update`: needs no daemon on this computer, only the
 /// device's SSH connection and this computer's installed build.
-fn update(
-    name: &str,
-    options: cagents::device::provision::Options,
-) -> Result<CommandOutput, AppError> {
-    use cagents::device::provision::{Outcome, Step};
+fn update(name: &str, run: Run, controlled: bool) -> Result<CommandOutput, AppError> {
+    use cagents::device::provision::{self, Outcome, Step};
     let device = saved(name)?;
     cagents::device::select(Some(name)).map_err(|error| AppError::new("device", error))?;
     let mut version = cagents::version().to_owned();
     let terminal = io::stderr().is_terminal();
+    let control = std::sync::Arc::new(provision::Control::default());
+    if controlled {
+        let (control, name) = (control.clone(), name.to_owned());
+        std::thread::Builder::new()
+            .name("device-update-control".into())
+            .spawn(move || {
+                if cancel_when_asked(io::stdin().lock(), &control)
+                    == provision::Cancelling::OnceUnpacked
+                {
+                    say(format_args!("Cancelling once {name} finishes unpacking…\n"));
+                }
+            })
+            .map_err(|error| AppError::new("device", error))?;
+    }
     // Without a terminal, such as under the app, each tenth is a line of its own.
     let mut reported_tenth = None;
     let mut note = None;
@@ -246,12 +273,14 @@ fn update(
             Step::Sending { read, total } => {
                 let percent = read.saturating_mul(100) / total.max(1);
                 if terminal {
-                    eprint!("\rSending cagents {version} to {name}: {percent}%");
-                    if percent >= 100 {
-                        eprintln!();
-                    }
+                    let end = if percent >= 100 { "\n" } else { "" };
+                    say(format_args!(
+                        "\rSending cagents {version} to {name}: {percent}%{end}"
+                    ));
                 } else if reported_tenth.replace(percent / 10) != Some(percent / 10) {
-                    eprintln!("Sending cagents {version} to {name}: {percent}%");
+                    say(format_args!(
+                        "Sending cagents {version} to {name}: {percent}%\n"
+                    ));
                 }
                 return;
             }
@@ -259,16 +288,30 @@ fn update(
             Step::Upgrading => {
                 format!("Handing {name}'s background service over to cagents {version}…")
             }
+            Step::Committed => {
+                if controlled {
+                    // The result follows on a line of its own.
+                    print_event(&json!({ "event": "cancel", "available": false }));
+                }
+                return;
+            }
+            Step::LinkLost => {
+                format!("Lost the connection to {name}. It may still be updating; looking again…")
+            }
+            Step::Following => format!("{name} is still updating…"),
             Step::Verifying => format!("Connecting to {name}…"),
             Step::Note(text) => {
                 note = Some(text.to_owned());
                 text.to_owned()
             }
         };
-        eprintln!("{line}");
+        say(format_args!("{line}\n"));
     };
-    let outcome = cagents::device::provision::update(&device, options, &mut progress)
-        .map_err(|error| AppError::new("device", error))?;
+    let outcome = match run {
+        Run::Update(options) => provision::update(&device, options, &control, &mut progress),
+        Run::Follow { before } => provision::follow(&device, before, &control, &mut progress),
+    }
+    .map_err(update_error)?;
     let protocol = cagents::terminal_ipc::PROTOCOL_VERSION;
     let (state, sent, human) = match outcome {
         Outcome::AlreadyCompatible { running: true } => (
@@ -294,6 +337,7 @@ fn update(
                 format!("Updated cagents to {version} on {name}."),
             )
         }
+        Outcome::Cancelled(cancelled) => ("cancelled", None, cancelled.describe(name)),
         Outcome::Installed { sent } => (
             "installed",
             Some(sent),
@@ -312,9 +356,51 @@ fn update(
             "sent_bytes": sent,
             // Already printed with the progress, for the app to keep.
             "note": note,
+            // Only a cancellation is told in these words by the app.
+            "message": (state == "cancelled").then_some(&human),
         }),
         human,
     })
+}
+
+/// Waits for `cancel` or the end of `input`, whose writer has gone, and
+/// cancels the update.
+fn cancel_when_asked(
+    input: impl io::BufRead,
+    control: &cagents::device::provision::Control,
+) -> cagents::device::provision::Cancelling {
+    let _ = input
+        .lines()
+        .map_while(Result::ok)
+        .find(|line| line.trim() == "cancel");
+    control.cancel()
+}
+
+/// Writes progress, which an update outlives: whoever read it may have gone,
+/// and the device must still be left in order.
+fn say(progress: std::fmt::Arguments) {
+    write_or_drop(io::stderr().lock(), progress);
+}
+
+fn print_event(event: &Value) {
+    write_or_drop(io::stdout().lock(), format_args!("{event}\n"));
+}
+
+fn write_or_drop(mut to: impl io::Write, text: std::fmt::Arguments) {
+    let _ = to.write_fmt(text).and_then(|()| to.flush());
+}
+
+/// An update whose end isn't known is a kind of its own, with what a later
+/// `--follow` needs to find out.
+fn update_error(error: io::Error) -> AppError {
+    match error.downcast::<cagents::device::provision::Unsettled>() {
+        Ok(unsettled) => AppError {
+            kind: "device_update_unsettled",
+            message: unsettled.to_string(),
+            details: Some(json!({ "lost": unsettled.lost, "before": unsettled.before })),
+        },
+        Err(error) => AppError::new("device", error),
+    }
 }
 
 fn set_allowed(
@@ -334,7 +420,9 @@ fn set_allowed(
         },
         data: json!({ "device": name, "agents_allowed": allowed }),
         human: if allowed {
-            format!("Agents on this computer may now use {name}.")
+            format!(
+                "Agents on this computer may now use {name} and list the chats and terminals running there, whose titles can quote a first prompt."
+            )
         } else {
             format!(
                 "Agents on this computer may no longer use {name}. Agents they started there keep running."
@@ -382,7 +470,7 @@ fn on_device<T>(
     request: impl FnOnce(&mut ControlClient) -> Result<T, ControlError>,
 ) -> Result<(), AppError> {
     cagents::device::select(Some(name)).map_err(|error| AppError::new("device", error))?;
-    cagents::device::prepare().map_err(super::device_app_error)?;
+    cagents::device::prepare_with(effective_authority()).map_err(super::device_app_error)?;
     let mut remote = control_daemon_client()?;
     request(&mut remote).map_err(protocol_error)?;
     Ok(())
@@ -531,6 +619,60 @@ mod tests {
         let fresh = link_peer(&links, "devx");
         assert!(links.iter().all(|link| link.peer != fresh));
         assert_ne!(fresh, link_peer(&links, "devx"));
+    }
+
+    #[test]
+    fn a_window_cancels_by_asking_or_by_going() {
+        use cagents::device::provision::{Cancelling, Control};
+        for input in ["cancel\n", "wait\ncancel\nmore\n", ""] {
+            assert_eq!(
+                cancel_when_asked(input.as_bytes(), &Control::default()),
+                Cancelling::Stopping,
+                "{input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn progress_nobody_reads_is_dropped() {
+        let (reader, writer) = io::pipe().unwrap();
+        write_or_drop(&writer, format_args!("Sending: 20%\n"));
+        drop(reader);
+        for percent in [30, 100] {
+            write_or_drop(&writer, format_args!("Sending: {percent}%\n"));
+        }
+    }
+
+    /// Its progress is lost with the window, and the update is cancelled.
+    #[test]
+    fn a_window_that_closes_midway_cancels_and_nothing_fails() {
+        use cagents::device::provision::{Cancelling, Control};
+        let (window, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        write_or_drop(&cli, format_args!("Sending: 20%\n"));
+        drop(window);
+        write_or_drop(&cli, format_args!("Sending: 30%\n"));
+        let control = Control::default();
+        let asked = cancel_when_asked(io::BufReader::new(&cli), &control);
+        assert_eq!(asked, Cancelling::Stopping);
+        write_or_drop(&cli, format_args!("Update cancelled.\n"));
+    }
+
+    #[test]
+    fn an_update_whose_end_is_unknown_says_what_to_follow() {
+        let unsettled = cagents::device::provision::Unsettled {
+            device: "build-host".into(),
+            lost: true,
+            before: Some("earlier".into()),
+        };
+        let error = update_error(unsettled.into());
+        assert_eq!(error.kind, "device_update_unsettled");
+        assert_eq!(
+            error.details,
+            Some(json!({ "lost": true, "before": "earlier" }))
+        );
+        assert!(!error.message.contains("did not"), "{}", error.message);
+        let refused = update_error(io::Error::other("no space left"));
+        assert_eq!((refused.kind, refused.details), ("device", None));
     }
 
     #[test]

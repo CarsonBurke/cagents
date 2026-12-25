@@ -1,6 +1,53 @@
 //! Automations and the panes their runs open.
+//!
+//! These replies are JSON text, so an older client reads a field added since
+//! as one it can ignore. A new value of a field isn't: [`as_known_to`] leaves
+//! those out for it.
 
 use super::*;
+use crate::{
+    automations::{Response, When},
+    terminal_ipc::{STEWARD_QUEUE, encoding_for},
+};
+
+/// What a client of `protocol` can read of `response`: a list without what it
+/// doesn't know starts an automation, and nothing about such an automation
+/// alone.
+fn as_known_to(protocol: u16, mut response: Response) -> Result<Response, ProtocolError> {
+    let unknown = |when: &When| !known_to(protocol, when);
+    let alone = match &mut response {
+        Response::Listed(automations) => {
+            for automation in automations {
+                automation.event.take_if(|when| !known_to(protocol, when));
+            }
+            false
+        }
+        Response::Automation(automation) => unknown(&automation.definition.when),
+        Response::Proposal(proposal) => {
+            unknown(&proposal.definition.when) || unknown(&proposal.requested.when)
+        }
+        Response::Detail(detail) => unknown(&detail.definition.when),
+        _ => false,
+    };
+    if alone {
+        return Err(needs_newer_peer());
+    }
+    Ok(response)
+}
+
+fn known_to(protocol: u16, when: &When) -> bool {
+    protocol >= STEWARD_QUEUE || !matches!(when, When::StewardQueue { .. })
+}
+
+/// Replies as the client's protocol names what started a run.
+fn automation_reply<R: Operation>(
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+    payload: R::Reply,
+    extras: Vec<ServerMessage>,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    encoding_for(frame.version, || reply::<R>(frame, proof, payload, extras))
+}
 
 pub(super) fn for_chat(
     host: &SharedHost,
@@ -55,13 +102,13 @@ pub(super) fn with_visibility(
     if let Some(definition) = operation.definition_mut() {
         definition.visibility = visibility;
     }
-    refuse_event_automation_to_older_peer(host, &operation)?;
+    refuse_unknown_automation(host, &operation, |when| !when.is_event())?;
     crate::host::automations::service::keep_saved_reuse_time(host, &mut operation);
     let (response, extras) = automation_response(host, client_id, stream, authority, operation)?;
     if carries_event_definition(&response) {
         return Err(needs_newer_peer());
     }
-    reply::<AutomationWithVisibility>(
+    automation_reply::<AutomationWithVisibility>(
         frame,
         proof,
         AutomationWithVisibilityReply(response),
@@ -86,8 +133,10 @@ pub(super) fn json(
             false,
         )
     })?;
+    refuse_unknown_automation(host, &operation, |when| known_to(frame.version, when))?;
     let (response, extras) = automation_response(host, client_id, stream, authority, operation)?;
-    reply::<AutomationJson>(
+    let response = as_known_to(frame.version, response)?;
+    automation_reply::<AutomationJson>(
         frame,
         proof,
         AutomationWithVisibilityReply(response),
@@ -108,14 +157,14 @@ pub(super) fn run_detail(
         AutomationRunLookup::Run(run) => crate::automations::Request::ShowRun { run },
     };
     let (response, extras) = automation_response(host, client_id, stream, authority, operation)?;
-    let crate::automations::Response::Detail(detail) = response else {
+    let Response::Detail(detail) = as_known_to(frame.version, response)? else {
         return Err(ProtocolError::new(
             ProtocolErrorCode::Internal,
             "automation run detail request returned an unexpected reply",
             false,
         ));
     };
-    reply::<AutomationRunDetail>(frame, proof, AutomationRunDetailReply(detail), extras)
+    automation_reply::<AutomationRunDetail>(frame, proof, AutomationRunDetailReply(detail), extras)
 }
 
 pub(super) fn open_pane(
@@ -165,4 +214,50 @@ pub(super) fn open_pane(
         crate::terminal_ipc::named::OpenedPane(pane),
         Vec::new(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::automations::{PromptScope, Summary, Visibility};
+
+    #[test]
+    fn a_list_leaves_out_an_event_its_reader_does_not_know() {
+        let summary = |event| Summary {
+            id: uuid::Uuid::nil(),
+            revision: 1,
+            name: "Steward".into(),
+            provider: crate::agent::Provider::Claude,
+            directory: "/work".into(),
+            enabled: true,
+            next: None,
+            active_firing: None,
+            last_state: None,
+            waiting: None,
+            blocked: None,
+            paused_because: None,
+            visibility: Visibility::Headless,
+            event: Some(event),
+            builtin: None,
+        };
+        let queue = When::StewardQueue {
+            scope: PromptScope::Everywhere,
+            at_once: 1,
+        };
+        let merged = When::PullRequestMerged {
+            scope: PromptScope::Everywhere,
+        };
+        let listed = Response::Listed(vec![summary(queue.clone()), summary(merged.clone())]);
+        let events = |protocol| {
+            let Ok(Response::Listed(listed)) = as_known_to(protocol, listed.clone()) else {
+                panic!("a list is always answered");
+            };
+            listed
+                .into_iter()
+                .map(|automation| automation.event)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(events(STEWARD_QUEUE - 1), [None, Some(merged.clone())]);
+        assert_eq!(events(STEWARD_QUEUE), [Some(queue), Some(merged)]);
+    }
 }

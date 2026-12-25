@@ -223,11 +223,11 @@ pub(super) fn insert_or_coalesce(
     key: &str,
     auto_open: bool,
 ) -> Result<(), String> {
-    let latest: Option<String> = tx
+    let latest: Option<(String, String)> = tx
         .query_row(
-            "SELECT record FROM automation_firings WHERE automation=?1 ORDER BY rowid DESC LIMIT 1",
+            "SELECT id,record FROM automation_firings WHERE automation=?1 ORDER BY rowid DESC LIMIT 1",
             [firing.automation.to_string()],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .map_err(|error| error.to_string())?;
@@ -235,11 +235,13 @@ pub(super) fn insert_or_coalesce(
         firing.skipped_occurrences = Some(summary(firing)?);
     }
     insert_firing(tx, firing, key, Some(auto_open))?;
-    if let Some(raw) = latest {
-        let mut previous: Firing = decode(&raw)?;
-        if merge(tx, &mut previous, firing)? {
-            *firing = previous;
-        }
+    // One that can't be read stays a row of its own, and doesn't keep its
+    // automation from starting again.
+    if let Some(mut previous) =
+        latest.and_then(|(id, raw)| readable("automation_firings", &id, decode(&raw)))
+        && merge(tx, &mut previous, firing)?
+    {
+        *firing = previous;
     }
     Ok(())
 }
@@ -247,25 +249,27 @@ pub(super) fn insert_or_coalesce(
 /// Coalesce only adjacent insertion-order rows after actual cleanup, including
 /// a newer consecutive group which could not merge while this owner was live.
 fn compact(tx: &Transaction<'_>, firing: &mut Firing) -> Result<(), String> {
-    let previous:Option<String>=tx.query_row(
-        "SELECT record FROM automation_firings WHERE automation=?1 AND id=(SELECT previous_firing FROM automation_firings WHERE id=?2)",
-        params![firing.automation.to_string(),firing.id.to_string()],|row|row.get(0))
+    let previous:Option<(String,String)>=tx.query_row(
+        "SELECT id,record FROM automation_firings WHERE automation=?1 AND id=(SELECT previous_firing FROM automation_firings WHERE id=?2)",
+        params![firing.automation.to_string(),firing.id.to_string()],|row|Ok((row.get(0)?,row.get(1)?)))
         .optional().map_err(|error|error.to_string())?;
-    if let Some(raw) = previous {
-        let mut old: Firing = decode(&raw)?;
-        if merge(tx, &mut old, firing)? {
-            *firing = old;
-        }
+    if let Some(mut old) =
+        previous.and_then(|(id, raw)| readable("automation_firings", &id, decode(&raw)))
+        && merge(tx, &mut old, firing)?
+    {
+        *firing = old;
     }
     // Normal writes have <=500 eligible rows. Legacy cleanup can make more
     // adjacent rows eligible; bound this one transaction's compaction work.
     for _ in 0..HISTORY_RETAINED_ROWS {
-        let next:Option<String>=tx.query_row(
-            "SELECT record FROM automation_firings WHERE automation=?1 AND previous_firing=?2 ORDER BY rowid LIMIT 1",
-            params![firing.automation.to_string(),firing.id.to_string()],|row|row.get(0))
+        let next:Option<(String,String)>=tx.query_row(
+            "SELECT id,record FROM automation_firings WHERE automation=?1 AND previous_firing=?2 ORDER BY rowid LIMIT 1",
+            params![firing.automation.to_string(),firing.id.to_string()],|row|Ok((row.get(0)?,row.get(1)?)))
             .optional().map_err(|error|error.to_string())?;
-        let Some(raw) = next else { break };
-        if !merge(tx, firing, &decode::<Firing>(&raw)?)? {
+        let next =
+            next.and_then(|(id, raw)| readable("automation_firings", &id, decode::<Firing>(&raw)));
+        let Some(next) = next else { break };
+        if !merge(tx, firing, &next)? {
             break;
         }
     }
@@ -313,6 +317,7 @@ pub(super) fn prune_revisions_sql(scoped: bool) -> String {
     )
 }
 
+#[cfg(test)]
 pub(super) fn prune(
     tx: &Transaction<'_>,
     automation: Option<Uuid>,
@@ -320,6 +325,26 @@ pub(super) fn prune(
     limit: usize,
 ) -> Result<(), String> {
     super::super::schema::require_current(tx)?;
+    prune_inner(tx, automation, now_ms, limit)
+}
+
+pub(super) fn prune_with_cache(
+    tx: &Transaction<'_>,
+    cookie_cache: &super::super::schema::CookieCache,
+    automation: Option<Uuid>,
+    now_ms: u64,
+    limit: usize,
+) -> Result<(), String> {
+    super::super::schema::require_current_with_cache(tx, cookie_cache)?;
+    prune_inner(tx, automation, now_ms, limit)
+}
+
+fn prune_inner(
+    tx: &Transaction<'_>,
+    automation: Option<Uuid>,
+    now_ms: u64,
+    limit: usize,
+) -> Result<(), String> {
     let limit = limit.max(1);
     let cutoff = now_ms.saturating_sub(REMOVED_TTL_MS);
     // Protected rows do not consume any settled-history slots. One latest
@@ -410,8 +435,8 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
-        super::super::schema::require_current(&tx)?;
-        prune(&tx, None, now_ms, HISTORY_RETAINED_ROWS)?;
+        super::super::schema::require_current_with_cache(&tx, &self.validated_schema_cookie)?;
+        prune_inner(&tx, None, now_ms, HISTORY_RETAINED_ROWS)?;
         tx.commit().map_err(|e| e.to_string())
     }
 
@@ -449,7 +474,7 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
-        super::super::schema::require_current(&tx)?;
+        super::super::schema::require_current_with_cache(&tx, &self.validated_schema_cookie)?;
         let cutoff = now_ms.saturating_sub(REMOVED_TTL_MS);
         let ids=tx.prepare(&format!("SELECT a.id FROM automations a WHERE a.deleted_ms<?1 AND (
             EXISTS(SELECT 1 FROM automation_firings f JOIN automation_revisions r
@@ -461,7 +486,7 @@ impl Registry {
             .map_err(|e|e.to_string())?.query_map([cutoff],|row| row.get::<_,String>(0))
             .map_err(|e|e.to_string())?.collect::<rusqlite::Result<Vec<_>>>().map_err(|e|e.to_string())?;
         for id in ids {
-            prune(
+            prune_inner(
                 &tx,
                 Some(
                     id.parse()
@@ -507,7 +532,7 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
-        super::super::schema::require_current(&tx)?;
+        super::super::schema::require_current_with_cache(&tx, &self.validated_schema_cookie)?;
         let raw: Option<String> = tx
             .query_row(
                 "SELECT record FROM automation_firings WHERE id=?1",
@@ -543,7 +568,7 @@ impl Registry {
           ON CONFLICT(firing) DO UPDATE SET evidence=excluded.evidence WHERE revision=excluded.revision",
           params![id.to_string(),revision,evidence]).map_err(|e|e.to_string())?;
         compact(&tx, &mut firing)?;
-        prune(&tx, Some(firing.automation), now_ms, HISTORY_RETAINED_ROWS)?;
+        prune_inner(&tx, Some(firing.automation), now_ms, HISTORY_RETAINED_ROWS)?;
         tx.commit().map_err(|e| e.to_string())
     }
 }

@@ -31,7 +31,7 @@ pub use device_review::{
     DeviceReview, device_polling_scope, review_outdated, window_picture, window_review,
 };
 pub use history_mutations::HistoryMutations;
-pub use index::Index;
+pub use index::{DiscardedFile, Index};
 
 use cagents::github::{
     BranchHead, BranchPullRequest, GitHubAvailability, GitHubRepoKey, GitHubService, PullRequest,
@@ -308,10 +308,23 @@ fn read_github<E: ProcessExecutor, G: ProcessExecutor>(
     branches: &[(std::path::PathBuf, String)],
     cancellation: &CancellationToken,
 ) -> GitHubRead {
+    // Before GitHub, whose answer can use up the request's time.
+    let head_repositories = cagents::github::worktree_head_repositories(
+        service,
+        github,
+        branches
+            .iter()
+            .map(|(checkout, branch)| (checkout.as_path(), branch.as_str())),
+        cancellation,
+    );
+    let checked_out = branches
+        .iter()
+        .map(|(_, branch)| branch.as_str())
+        .collect::<Vec<_>>();
     let mut availability = match service.remotes(worktree, cancellation) {
         Ok(remotes) => {
             github
-                .read_repository(worktree, &remotes, revalidate, cancellation)
+                .read_repository(worktree, &remotes, &checked_out, revalidate, cancellation)
                 .availability
         }
         Err(error) => GitHubAvailability::Failed {
@@ -320,10 +333,8 @@ fn read_github<E: ProcessExecutor, G: ProcessExecutor>(
     };
     let sources = branches
         .iter()
-        .filter_map(|(checkout, branch)| {
-            let key = cagents::github::worktree_head_repository(checkout, branch, cancellation)?;
-            Some((checkout, branch, key))
-        })
+        .zip(head_repositories)
+        .filter_map(|((checkout, branch), key)| Some((checkout, branch, key?)))
         .collect::<Vec<_>>();
     if let GitHubAvailability::Ready {
         repository_key,
@@ -505,6 +516,32 @@ pub fn answer_repository(
         .map_err(|error| error.to_string());
     }
     ask_device(request, cagents::device_service::request_for_reader)
+}
+
+/// Reads a project's GitHub state where the window's worktrees are: on this
+/// computer with its own Git and gh, or in a device window by the device's,
+/// preserving whether a failure was a lost daemon or device connection rather
+/// than the device's answer.
+#[cfg(feature = "ui")]
+pub fn read_device_github(
+    request: RepositoryRequest,
+    cancellation: &CancellationToken,
+) -> Result<GitHubRead, cagents::device_service::ReaderError> {
+    let reply = if !cagents::device::is_remote() {
+        find_tools(&request);
+        run(
+            request,
+            &RepositoryService::system("git").waits_for_hooks(),
+            None,
+            cancellation,
+        )
+        .map_err(|error| cagents::device_service::ReaderError::Other(error.to_string()))?
+    } else {
+        ask_device(request, cagents::device_service::request_for_reader_typed)?
+    };
+    reply
+        .into_github()
+        .map_err(cagents::device_service::ReaderError::Other)
 }
 
 #[cfg(feature = "ui")]

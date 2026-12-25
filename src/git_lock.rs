@@ -4,8 +4,13 @@
 use std::{
     ffi::{OsStr, OsString},
     fs,
-    os::unix::fs::PermissionsExt,
+    io::Write as _,
+    os::unix::{
+        ffi::OsStrExt as _,
+        fs::{MetadataExt as _, PermissionsExt},
+    },
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use cagents_os::credentials::lines_without_credentials;
@@ -190,15 +195,126 @@ pub(crate) fn primary_checkout(
         })
 }
 
-/// Never publish file bytes or remove a foreign/stale lock. A crash leaves
-/// the same lock file Git itself leaves. The daemon removes one only when it
-/// is from before the computer started; any other needs a person to delete it.
+/// A lock file that Git and every other writer respects.
+///
+/// Whoever is killed leaves it behind, and a killed Git's can't be told from a
+/// running one's. This one can: it says that this program made it, and is
+/// locked itself for as long as its maker, or a Git command that was
+/// [given it](Self::held_by), lives. One that nobody holds any more is removed
+/// by [`clear_abandoned`]. So nothing is ever written to the lock that is meant
+/// for the file it locks; [`Self::replacement`] is.
 pub struct GitFileLock {
     pub(crate) parent: fs_safety::Root,
     pub(crate) name: OsString,
-    pub(crate) file: fs::File,
+    pub(crate) file: Arc<fs::File>,
     pub(crate) version: (u64, u64, u64, i64, i64, i64, i64),
     pub(crate) active: bool,
+}
+
+/// What a [`GitFileLock`] contains. Git never reads a lock. Another computer
+/// that shares the disk can't see whether the file is locked, so only a lock
+/// from the same start of the same computer is ever taken for abandoned.
+fn marker() -> std::io::Result<String> {
+    Ok(format!(
+        "cagents {}\n",
+        crate::model::current_boot_id()?.as_str()
+    ))
+}
+
+/// Has the new lock `file` recognised once nobody holds it any more. Where that
+/// can't be done it is as good a lock, but stays after a kill, as Git's does.
+fn mark(mut file: &fs::File) {
+    let marked = file
+        .try_lock()
+        .map_err(std::io::Error::from)
+        .and_then(|()| file.write_all(marker()?.as_bytes()));
+    if let Err(error) = marked {
+        tracing::warn!(%error, "a Git lock can't be marked as this program's");
+    }
+}
+
+/// Removes the lock `name` in `parent` if a [`GitFileLock`] made it, and
+/// neither the process it was in nor a Git command it was handed to still runs.
+/// Answers whether it did; any other lock is somebody's and stays.
+pub fn clear_abandoned(parent: &fs_safety::Root, name: &OsStr) -> bool {
+    let cleared = (|| {
+        let mut file =
+            fs_safety::open_beneath(parent, Path::new(name)).map_err(std::io::Error::other)?;
+        let marker = marker()?;
+        if !file.metadata()?.is_file()
+            || fs_safety::read_bounded(&mut file, marker.len() as u64)? != marker.as_bytes()
+        {
+            return Ok(false);
+        }
+        // Held until the name is gone, so that two that find the same lock
+        // never remove the one that is made in its place.
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => return Ok(false),
+            Err(fs::TryLockError::Error(error)) => return Err(error),
+        }
+        let named =
+            fs_safety::metadata_beneath(parent, Path::new(name)).map_err(std::io::Error::other)?;
+        let opened = file.metadata()?;
+        if (named.dev(), named.ino()) != (opened.dev(), opened.ino()) {
+            return Ok(false);
+        }
+        fs_safety::unlink_within(parent, name).map_err(std::io::Error::other)?;
+        Ok(true)
+    })();
+    let path = parent.path().join(name);
+    match cleared {
+        Ok(true) => {
+            tracing::info!(path = %path.display(), "removed a Git lock whose maker is gone");
+            true
+        }
+        Ok(false) => false,
+        Err(error) => {
+            tracing::debug!(path = %path.display(), %error, "a Git lock was kept");
+            false
+        }
+    }
+}
+
+/// The next contents of a locked file, written beside it. Only
+/// [`Self::publish`] gives them its name; until then dropping this removes them.
+#[cfg_attr(not(any(feature = "ui", feature = "host")), allow(dead_code))]
+pub(crate) struct Replacement<'a> {
+    lock: &'a GitFileLock,
+    /// `None` once it is published.
+    name: Option<OsString>,
+    pub(crate) file: fs::File,
+}
+
+impl Replacement<'_> {
+    /// Replaces the locked file, which stays locked.
+    #[cfg_attr(not(any(feature = "ui", feature = "host")), allow(dead_code))]
+    pub(crate) fn publish(mut self) -> Result<(), String> {
+        let target = self
+            .lock
+            .name
+            .as_bytes()
+            .strip_suffix(b".lock")
+            .ok_or("the Git lock has no file to replace")?;
+        self.file.sync_all().map_err(|error| error.to_string())?;
+        self.lock.check()?;
+        if let Some(name) = &self.name {
+            fs_safety::rename_within(&self.lock.parent, name, OsStr::from_bytes(target))
+                .map_err(|error| error.to_string())?;
+        }
+        self.name = None;
+        Ok(())
+    }
+}
+
+impl Drop for Replacement<'_> {
+    fn drop(&mut self) {
+        if let Some(name) = &self.name
+            && let Err(error) = fs_safety::unlink_within(&self.lock.parent, name)
+        {
+            tracing::warn!(%error, "could not remove the unused contents of a locked file");
+        }
+    }
 }
 
 impl GitFileLock {
@@ -252,7 +368,13 @@ impl GitFileLock {
         name.push(".lock");
         let (file, temporary) =
             fs_safety::create_temporary_in(&parent, 0o600).map_err(|error| error.to_string())?;
-        if let Err(error) = fs_safety::publish_new_between(&parent, &temporary, &parent, &name) {
+        mark(&file);
+        let publish = || fs_safety::publish_new_between(&parent, &temporary, &parent, &name);
+        let published = match publish() {
+            Err(error) if error.is_already_exists() && clear_abandoned(&parent, &name) => publish(),
+            published => published,
+        };
+        if let Err(error) = published {
             let mut reason = format!(
                 "cannot acquire {}: {error}",
                 parent.path().join(&name).display()
@@ -279,22 +401,49 @@ impl GitFileLock {
             parent,
             name,
             version: Self::version(&metadata),
-            file,
+            file: Arc::new(file),
             active: true,
         })
+    }
+
+    /// Has a Git command that works under this lock hold it too: killed, this
+    /// program leaves that command running.
+    #[cfg(feature = "host")]
+    pub fn held_by(&self, command: CommandSpec) -> std::io::Result<CommandSpec> {
+        command.inherit_file(Arc::clone(&self.file))
+    }
+
+    /// A new empty file, which only this user can read, for the next contents
+    /// of the file this locks.
+    #[cfg_attr(not(any(feature = "ui", feature = "host")), allow(dead_code))]
+    pub(crate) fn replacement(&self) -> Result<Replacement<'_>, String> {
+        let (file, name) = fs_safety::create_temporary_in(&self.parent, 0o600)
+            .map_err(|error| error.to_string())?;
+        Ok(Replacement {
+            lock: self,
+            name: Some(name),
+            file,
+        })
+    }
+
+    /// Leaves the lock as a kill does. Unlocked by name, as a child that
+    /// another test starts may share the file.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn leave_behind(mut self) {
+        self.active = false;
+        self.file.unlock().unwrap();
     }
 
     /// Returns the retained lock's device and inode while its name still
     /// resolves to it.
     pub fn retained_identity(&self) -> Result<(u64, u64), String> {
-        use std::os::unix::fs::MetadataExt;
         self.owns_lock()?;
         let metadata = self.file.metadata().map_err(|error| error.to_string())?;
         Ok((metadata.dev(), metadata.ino()))
     }
 
     pub(crate) fn version(metadata: &fs::Metadata) -> (u64, u64, u64, i64, i64, i64, i64) {
-        use std::os::unix::fs::MetadataExt;
         (
             metadata.dev(),
             metadata.ino(),
@@ -320,7 +469,6 @@ impl GitFileLock {
 
     /// Verifies that the lock and its parent directory still name the retained files.
     pub fn check(&self) -> Result<(), String> {
-        use std::os::unix::fs::MetadataExt;
         let opened = self.parent.metadata().map_err(|error| error.to_string())?;
         let named = fs::metadata(self.parent.path()).map_err(|error| error.to_string())?;
         if (opened.dev(), opened.ino()) != (named.dev(), named.ino()) {
@@ -329,40 +477,29 @@ impl GitFileLock {
         self.owns_lock()
     }
 
-    /// Replaces the file this locks with a copy of `contents`, as Git
-    /// publishes an index: written to the lock, which then takes the file's
-    /// name and so is held no longer. The copy keeps its modification time,
-    /// which Git compares with the files it records.
+    /// Replaces the index this locks with a copy of `contents`, which keeps its
+    /// modification time: Git compares that with the files it records.
     #[cfg(any(feature = "ui", feature = "host"))]
-    pub fn publish(&mut self, contents: &Path) -> Result<(), String> {
-        use std::os::unix::ffi::OsStrExt as _;
+    pub fn publish(&self, contents: &Path) -> Result<(), String> {
         self.check()?;
-        let name = self
-            .name
-            .as_bytes()
-            .strip_suffix(b".lock")
-            .map(|name| OsStr::from_bytes(name).to_owned())
-            .ok_or("the Git lock has no file to replace")?;
-        let written = (|| {
+        let mut new = self.replacement()?;
+        (|| {
             let mut source = fs::File::open(contents)?;
             let metadata = source.metadata()?;
-            std::io::copy(&mut source, &mut self.file)?;
-            let mode = fs_safety::metadata_beneath(&self.parent, Path::new(&name))
-                .map_err(std::io::Error::other)?
-                .permissions();
-            self.file.set_permissions(mode)?;
-            self.file
-                .set_times(fs::FileTimes::new().set_modified(metadata.modified()?))?;
-            self.file.sync_all()
-        })();
-        // The lock is still this one, and still to be removed, after a write
-        // that failed half-way.
-        self.version = Self::version(&self.file.metadata().map_err(|error| error.to_string())?);
-        written.map_err(|error| format!("cannot write the index: {error}"))?;
-        self.check()?;
-        fs_safety::rename_within(&self.parent, &self.name, &name)
-            .map_err(|error| error.to_string())?;
-        self.active = false;
+            std::io::copy(&mut source, &mut new.file)?;
+            let index = self.name.as_bytes().strip_suffix(b".lock");
+            let mode = fs_safety::metadata_beneath(
+                &self.parent,
+                Path::new(OsStr::from_bytes(index.unwrap_or_default())),
+            )
+            .map_err(std::io::Error::other)?
+            .permissions();
+            new.file.set_permissions(mode)?;
+            new.file
+                .set_times(fs::FileTimes::new().set_modified(metadata.modified()?))
+        })()
+        .map_err(|error: std::io::Error| format!("cannot write the index: {error}"))?;
+        new.publish()?;
         if let Err(error) = fs_safety::sync_directory(&self.parent) {
             // Published all the same; only a power cut could still undo it.
             tracing::warn!(%error, "could not sync the index's folder");

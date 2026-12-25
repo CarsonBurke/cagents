@@ -1,6 +1,7 @@
 //! Auto-save scheduling, file/device save writers, disk comparison, and in-place reload for [`RepositoryRuntime`].
 
 use super::*;
+use crate::editor::unsaved::{Edits, Place, Saving, UnsavedCopy, Unwritten};
 
 impl RepositoryRuntime {
     /// Whether typing an opening bracket or quote also puts in its closer.
@@ -103,25 +104,74 @@ impl RepositoryRuntime {
         }
     }
 
-    /// Keeps a copy of edits no save is writing yet, on this computer. A
-    /// save waits for typing to pause, so its being due is no reason to go
-    /// without. A device's text never touches this one's disk.
+    /// Keeps a copy of the edits no file holds yet, on this computer, also of
+    /// a device's file. A save waits for typing to pause and can take long
+    /// over a bad connection, or fail, so one that is due or running is no
+    /// reason to go without. A saved text the disk didn't confirm is kept as
+    /// well.
     fn unsaved_copy_task(&self) -> Option<Task<RepositoryAction>> {
+        let writes = self.unsaved_copy()?.write_soon()?;
+        Some(Task::future(writes).discard())
+    }
+
+    /// Whatever of the unsaved text isn't in its copy yet, for a process
+    /// about to be replaced. None without unsaved text.
+    pub fn unwritten_edits(&self) -> Option<Unwritten> {
+        self.unsaved_copy().map(UnsavedCopy::unwritten)
+    }
+
+    /// Which file the copy of `document`'s unsaved text belongs to, unless
+    /// none can be kept.
+    fn copy_place(&self, document: &EditorDocument) -> Option<Place> {
+        self.host
+            .place(self.descriptor.worktree.join(&document.source))
+    }
+
+    /// Whether unsaved text would not be there again in another process: no
+    /// copy of it can be kept, or opening its file again wouldn't find it, as
+    /// that goes by the file that is read then.
+    pub(super) fn edits_end_with_process(&self) -> bool {
+        let DocumentState::Editable(document) = &self.document else {
+            return false;
+        };
+        let found_again = match &document.disk_problem {
+            // Opening the link again leads elsewhere, or nowhere.
+            None => !document.left_link,
+            Some(DiskProblem::Deleted) => document.source == document.path,
+            Some(DiskProblem::Unreadable { .. }) => {
+                !self.host.is_local() && document.source == document.path
+            }
+            Some(DiskProblem::Relinked { .. } | DiskProblem::NotText { .. }) => false,
+        };
+        document.dirty && !(found_again && self.copy_place(document).is_some())
+    }
+
+    /// The copy of the unsaved text, which has been given all of it. None
+    /// without unsaved text, or where it can't be kept.
+    fn unsaved_copy(&self) -> Option<&UnsavedCopy> {
         let DocumentState::Editable(document) = &self.document else {
             return None;
         };
-        if !document.dirty || document.active_save.is_some() || !self.host.is_local() {
+        if !document.dirty && document.durability_warning().is_none() {
             return None;
         }
+        let place = self.copy_place(document)?;
         document
             .unsaved_copy
-            .keep(
-                &self.descriptor.worktree.join(&document.source),
-                document.edited_version(),
-                document.revision,
-                || document.content.text_snapshot(),
-            )
-            .map(|writes| Task::future(writes).discard())
+            .take(place, document.edited_version(), document.revision, || {
+                Edits {
+                    text: document.content.text_snapshot().into(),
+                    saving: match &document.active_save {
+                        Some(save) => Some(Saving::Text(save.snapshot_source.clone().into())),
+                        // One whose answer was lost may still have landed.
+                        None => document
+                            .device_unconfirmed
+                            .last()
+                            .map(|(_, text)| Saving::Version(*text)),
+                    },
+                }
+            });
+        Some(&document.unsaved_copy)
     }
 
     fn timed_save_task(&mut self, card: CardId) -> Task<RepositoryAction> {
@@ -287,9 +337,6 @@ impl RepositoryRuntime {
         if self.has_editor_recovery() {
             return Task::none();
         }
-        if let FileHost::Device(device) = &self.host {
-            return self.request_device_save(card, overwrite, device.clone());
-        }
         if !overwrite
             && let DocumentState::Editable(document) = &mut self.document
             && document.older_than_file() == Some(DiskVersionOrigin::Recovered)
@@ -297,9 +344,15 @@ impl RepositoryRuntime {
         {
             // The edits were made to an older file, so writing them takes a
             // choice, as for a file that changed while it was open.
-            document.error = Some(SAVE_CONFLICT.into());
+            document.error = Some(match &document.disk_problem {
+                Some(DiskProblem::Unreadable { cause }) => cause.clone(),
+                _ => SAVE_CONFLICT.into(),
+            });
             document.error_from_document_watch = false;
             return Task::none();
+        }
+        if let FileHost::Device(device) = &self.host {
+            return self.request_device_save(card, overwrite, device.clone());
         }
         // A file created again replaces nothing, so it needs no attested
         // read of what is there, which a Reload that found nothing can't give.
@@ -522,8 +575,8 @@ impl RepositoryRuntime {
 
     /// Saves a device pane's buffer on its device. The device holds the
     /// save to the file the buffer was read from, as a save here is held to
-    /// this computer's; there is no crash-recovery copy on this computer to
-    /// take custody of, because the bytes never touch its disk.
+    /// this computer's; there is no crash-recovery copy to take custody of,
+    /// because the file it replaces is on the device's disk.
     pub(super) fn request_device_save(
         &mut self,
         card: CardId,

@@ -31,7 +31,8 @@ const RELEASES: &str = "https://release.files.ghostty.org/libghostty-vt";
 /// The optional parts of the library the terminal calls; the rest are left
 /// out (their functions return `GHOSTTY_UNSUPPORTED`). Kitty graphics stays
 /// out because nothing displays the images it would keep in memory.
-const FEATURES: &str = "-all,+formatter,+selection,+render-state,+input-encode,+grid-introspection";
+const FEATURES: &str =
+    "-all,+snapshot,+formatter,+selection,+render-state,+input-encode,+grid-introspection";
 /// Bump when this script changes how it builds, to retire cached builds.
 const RECIPE: &str = "1";
 /// Cached builds unused this long are removed after a build.

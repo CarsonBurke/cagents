@@ -4,8 +4,15 @@ use super::{FIELDS_HELP, Handle, PathBuf, Subcommand, parse_positive_seconds};
 use crate::{
     account::reference::AccountRef,
     agent::Provider,
-    model::{AgentId, ChannelId},
+    model::{AgentId, ChannelId, id_prefix},
 };
+
+/// What the commands that act on any session's agent take.
+const ANY_HANDLE: &str = "Agent handle or ID, or a session ID. Unique ID prefixes work";
+/// Whose agents they act on.
+const ANY_AGENT: &str = "The person, and an agent with Full approvals, can name any \
+    session's agent or chat, whoever started it. It keeps its owner. An agent with limited \
+    approvals can name only agents it started.";
 
 // Parsed once per CLI invocation and dispatched at once, so boxing `Spawn` would only add indirection.
 #[allow(clippy::large_enum_variant)]
@@ -36,16 +43,23 @@ pub enum AgentCommand {
         /// or in your own shell to the default you set for new chats.
         #[arg(long, value_parser = parse_provider)]
         provider: Option<Provider>,
-        /// The open project to work in, by any directory inside it; defaults
-        /// to the one containing the agent's directory.
+        /// The open project to work in, by name or any directory inside it;
+        /// defaults to the one containing the agent's directory, or
+        /// --channel's project when --directory is omitted outside any open
+        /// project.
         #[arg(long, visible_alias = "project")]
         repository: Option<PathBuf>,
-        /// The agent's working directory; defaults to the --project path, or
-        /// else the current directory.
+        /// The agent's working directory; defaults to --worktree or
+        /// --channel's bound worktree (unless --project names another project),
+        /// else the current directory when inside the chosen project, else the
+        /// --project path or the chosen project's main checkout.
         #[arg(long)]
         directory: Option<PathBuf>,
         /// Place the agent in this channel, by its title, its ID or at least
-        /// four characters of that; the default is below.
+        /// four characters of that. Without --directory, a channel bound to a
+        /// worktree starts there unless --project names another project;
+        /// without --project either, an unbound channel starts in its project's
+        /// main checkout from outside any open project. The default is below.
         #[arg(long)]
         channel: Option<Handle<ChannelId>>,
         /// Place the agent among the panes of the project's folder or of
@@ -90,7 +104,7 @@ pub enum AgentCommand {
         sends nothing; settings that took stay changed even if the prompt is then refused."
     )]
     Send {
-        /// Agent handle, ID, or unique ID prefix.
+        #[arg(help = ANY_HANDLE)]
         agent: String,
         #[command(flatten)]
         prompt: PromptArgs,
@@ -103,9 +117,9 @@ pub enum AgentCommand {
         /// whole run ID: `wait AGENT` follows the last waiting run.
         #[arg(long)]
         interrupt: bool,
-        /// After inspecting the chat, acknowledge the uncertain outcome
-        /// of its interrupted run and start a new run. Takes the run's ID, or
-        /// at least four characters of it, as `agent list` shows it.
+        /// Go on only if this is the run that was interrupted. Without it, the
+        /// prompt goes on from whichever run was. Takes the run's ID, or at
+        /// least four characters of it, as `agent list` shows it.
         #[arg(long, value_name = "RUN", conflicts_with = "interrupt", value_parser = parse_run_prefix)]
         acknowledge_interrupted: Option<String>,
         #[command(flatten)]
@@ -115,14 +129,16 @@ pub enum AgentCommand {
         #[command(flatten)]
         show: ShowArgs,
     },
-    /// Read an owned agent and its latest run.
+    /// Read agents, each with its latest run.
+    #[command(after_help = ANY_AGENT)]
     Status {
-        #[arg(help = "Agent handle, ID, or unique ID prefix")]
-        agent: String,
+        #[arg(help = ANY_HANDLE, value_name = "AGENT", required = true)]
+        agents: Vec<String>,
         #[command(flatten)]
         show: ShowArgs,
     },
     /// List this caller's open agents without their results.
+    #[command(after_help = "`cagents sessions --all` lists every session's agents and chats.")]
     List {
         #[arg(long, value_name = "FIELDS", value_delimiter = ',', help = FIELDS_HELP,
             value_parser = clap::builder::PossibleValuesParser::new(LIST_FIELDS))]
@@ -135,9 +151,9 @@ pub enum AgentCommand {
         first ready run decides; otherwise failure outranks input, then timeout."
     )]
     Wait {
-        #[arg(required = true, value_name = "AGENT_OR_RUN")]
+        #[arg(value_name = "AGENT_OR_RUN")]
         #[arg(
-            help = "Agent handles or IDs wait for the agent's last waiting run, or its standing one, and any active turn. Run IDs wait for that run. Unique prefixes work, except of a run with others waiting behind it, which takes its whole ID."
+            help = "Without any, waits for every agent of yours that hasn't finished. Agent handles, IDs or their session IDs wait for the agent's last waiting run, or its standing one, and any active turn. Run IDs wait for that run. Unique prefixes work, except of a run with others waiting behind it, which takes its whole ID."
         )]
         handles: Vec<String>,
         /// Return as soon as any of them is ready, rather than all.
@@ -149,14 +165,21 @@ pub enum AgentCommand {
         #[command(flatten)]
         show: ShowArgs,
     },
-    /// List the questions and approvals an owned agent is waiting on.
+    /// List the questions and approvals agents are waiting on.
+    #[command(after_help = ANY_AGENT)]
     Requests {
-        #[arg(help = "Agent handle, ID, or unique ID prefix")]
-        agent: String,
+        #[arg(
+            help = "Agent handle or ID, or a session ID. Unique ID prefixes work. Without one, lists what each of your agents asks"
+        )]
+        agent: Option<String>,
+        /// List what every session's agent or chat asks, whoever started it.
+        #[arg(long, conflicts_with = "agent")]
+        all: bool,
     },
-    /// Answer one of an owned agent's requests with one of its actions.
+    /// Answer one of an agent's requests with one of its actions.
+    #[command(after_help = ANY_AGENT)]
     Answer {
-        #[arg(help = "Agent handle, ID, or unique ID prefix")]
+        #[arg(help = ANY_HANDLE)]
         agent: String,
         /// The request ID `requests` lists.
         request: String,
@@ -168,14 +191,16 @@ pub enum AgentCommand {
         #[arg(long = "field", value_name = "FIELD=VALUE")]
         fields: Vec<String>,
     },
-    /// Interrupt an owned agent's active run.
+    /// Interrupt an agent's active run.
     #[command(
         after_help = "It also withdraws, unsent, the prompts you left waiting for the \
-        agent, and names them. Messages from others stay and run next. To stop the agent \
-        and tell it something else, use `agent send --interrupt`."
+        agent, and names them. Messages from others stay and run next, as does everything \
+        that waits for an agent you didn't start. To stop your agent and tell it something \
+        else, use `agent send --interrupt`. The person, and an agent with Full approvals, \
+        can name any session's agent or chat. It keeps its owner."
     )]
     Interrupt {
-        #[arg(help = "Agent handle, ID, or unique ID prefix")]
+        #[arg(help = ANY_HANDLE)]
         agent: String,
         /// Also stop the provider's background subagents with the interrupt,
         /// including any waiting on their own background work.
@@ -192,20 +217,22 @@ pub enum AgentCommand {
             .args(["model", "effort", "fast", "no_fast"]))
     )]
     Set {
-        #[arg(help = "Agent handle, ID, or unique ID prefix")]
+        #[arg(help = ANY_HANDLE)]
         agent: String,
         #[command(flatten)]
         settings: SettingsArgs,
     },
-    /// Stop and close an agent, including its background subagents.
+    /// Stop and close agents, including their background subagents.
+    #[command(after_help = ANY_AGENT)]
     Close {
-        #[arg(help = "Agent handle, ID, or unique ID prefix")]
+        #[arg(help = ANY_HANDLE)]
         #[arg(
             required_unless_present = "interrupted",
             conflicts_with = "interrupted"
         )]
-        agent: Option<String>,
-        /// Close your open agents whose interrupted runs still hold a slot.
+        #[arg(value_name = "AGENT")]
+        agents: Vec<String>,
+        /// Close your open agents whose interrupted runs nobody has continued.
         #[arg(long)]
         interrupted: bool,
     },
@@ -216,8 +243,8 @@ pub enum AgentCommand {
 // flattens these options (see `deferred_commands_keep_their_own_summaries`).
 #[derive(Debug, clap::Args)]
 pub struct PromptArgs {
-    /// The prompt, which may begin with `-`; a lone `-` reads standard input.
-    #[arg(value_name = "PROMPT", allow_hyphen_values = true)]
+    /// The prompt; pass `--` before text beginning with `-`, or a lone `-` to read standard input.
+    #[arg(value_name = "PROMPT")]
     pub text: Option<String>,
     /// Read the prompt from this file, or from standard input for `-`.
     #[arg(
@@ -293,21 +320,13 @@ pub struct ShowArgs {
     pub full: bool,
     /// How many of a result's last lines to print; pictures in earlier ones
     /// are named too.
-    #[arg(long, default_value_t = 20)]
+    #[arg(long, default_value_t = 400)]
     pub tail: usize,
 }
 
 /// A run ID, whole or shortened to at least four characters.
 fn parse_run_prefix(value: &str) -> Result<String, String> {
-    let prefix = value.to_ascii_lowercase();
-    let whole = "00000000-0000-0000-0000-000000000000";
-    let fits = prefix.len() >= 4
-        && prefix.len() <= whole.len()
-        && prefix.chars().zip(whole.chars()).all(|(given, place)| {
-            (place == '-') == (given == '-') && (given == '-' || given.is_ascii_hexdigit())
-        });
-    fits.then_some(prefix)
-        .ok_or_else(|| "give the run's ID, or at least four characters of it".into())
+    id_prefix(value).ok_or_else(|| "give the run's ID, or at least four characters of it".into())
 }
 
 pub fn parse_provider(value: &str) -> Result<Provider, String> {
@@ -344,6 +363,7 @@ pub const LIST_FIELDS: &[&str] = &[
     "worktree",
     "session",
     "console",
+    "background",
     "created_at",
 ];
 

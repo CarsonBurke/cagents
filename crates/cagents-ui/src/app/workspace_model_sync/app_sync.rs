@@ -509,6 +509,7 @@ impl Cagents {
         if enclosing.is_none() {
             tasks.push(self.settle_fresh_chat_starts());
             tasks.push(self.settle_pane_resumes());
+            tasks.push(self.settle_agent_project_reopens());
         }
         (Task::batch(tasks), projection)
     }
@@ -593,10 +594,11 @@ impl Cagents {
         } else {
             let fresh = self.settle_fresh_chat_starts();
             let resumed = self.settle_pane_resumes();
-            if fresh.units() == 0 && resumed.units() == 0 {
+            let reopened = self.settle_agent_project_reopens();
+            if fresh.units() == 0 && resumed.units() == 0 && reopened.units() == 0 {
                 task
             } else {
-                Task::batch([task, fresh, resumed])
+                Task::batch([task, fresh, resumed, reopened])
             }
         };
         (task, projection.widen(settled_projection))
@@ -1549,7 +1551,11 @@ impl Cagents {
                     return Task::none();
                 }
                 let closed = self.apply_closed_project_tombstones();
-                Task::batch([closed, self.reconcile_workspace_model()])
+                Task::batch([
+                    closed,
+                    self.reconcile_workspace_model(),
+                    self.read_all_waiting_work(),
+                ])
             }
             ModelUpdate::ReopenFailed {
                 reopen,
@@ -1590,7 +1596,9 @@ impl Cagents {
             proof.filter(|_| self.durable.workspace_model_identity == Some(model.identity)),
         );
         self.shared_views.registry_unavailable = false;
-        self.browser_agents.reconnected();
+        if let Some(trust) = &mut self.settings_ui.device_trust {
+            trust.reconnected();
+        }
         let old_seed_refusals = self.join_workspace_model(model.identity);
         if old_seed_refusals.is_some()
             && let Some(report) = registry_report()
@@ -1639,7 +1647,12 @@ impl Cagents {
                 }
             }
         }
-        Task::batch([closed, reconciled, device_pick])
+        Task::batch([
+            closed,
+            reconciled,
+            device_pick,
+            self.read_all_waiting_work(),
+        ])
     }
 
     /// Installs one observed change and projects it once. A publishing window
@@ -1990,7 +2003,13 @@ impl Cagents {
         let mut restored_agents = Vec::new();
         let mut removed_agents = Vec::new();
         let mut withdrawn_agents = Vec::new();
+        let mut worked_on = HashSet::new();
         for agent in effects.agents {
+            // The edge also tells of the agent's runs, which its record, still
+            // the same, doesn't.
+            if execution_edge {
+                worked_on.extend(chat_ui::waiting_work::chat_of(&agent));
+            }
             if (stale_automation_edge && automation_agent(&agent))
                 || !accepts(MetadataKey::Agent(agent.id))
             {
@@ -2025,6 +2044,7 @@ impl Cagents {
             }
         }
         model.sequence = model.sequence.max(sequence);
+        tasks.push(self.read_waiting_work(&worked_on));
         for id in restored_agents {
             self.forget_withdrawn_automation_agent(id);
         }
