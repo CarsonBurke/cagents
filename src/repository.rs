@@ -3044,6 +3044,25 @@ fn pathspec_arguments<'a>(
     arguments
 }
 
+/// How a Git repository stores its references.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefStorage {
+    Files,
+    Reftable,
+    Unsupported,
+}
+
+impl RefStorage {
+    /// Classifies the output of `git config --get extensions.refStorage`.
+    pub fn from_config_value(value: Option<&[u8]>) -> Self {
+        match value.map(trim_one_line_ending) {
+            None | Some(b"files") => Self::Files,
+            Some(b"reftable") => Self::Reftable,
+            Some(_) => Self::Unsupported,
+        }
+    }
+}
+
 /// A cooperative lock for the linked checkout's HEAD.
 pub struct WorktreeHeadLock(GitFileLock);
 
