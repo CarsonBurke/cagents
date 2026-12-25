@@ -1756,7 +1756,7 @@ impl CodexProcessJudge<'_> {
     ) -> Result<Judgement, String> {
         // The effective user, not the owner of `/proc/<pid>`, which becomes
         // root for a process that made itself non-dumpable.
-        let status = match std::fs::read_to_string(path.join("status")) {
+        let status = match crate::process::stat::read_lossy(path.join("status")) {
             Ok(status) => status,
             Err(error) if inaccessible_process(&error) => return Ok(Judgement::Unrelated),
             Err(error) => return Err(format!("Cannot inspect process status: {error}")),
@@ -1932,7 +1932,7 @@ fn processes_serving_listener(
             continue;
         };
         let path = entry.path();
-        let status = match std::fs::read_to_string(path.join("status")) {
+        let status = match crate::process::stat::read_lossy(path.join("status")) {
             Ok(status) => status,
             Err(error) if inaccessible_process(&error) => continue,
             Err(error) => return Err(format!("Cannot inspect process status: {error}")),
@@ -2216,15 +2216,14 @@ fn threads(process: &Path) -> Result<Threads, String> {
 /// whole says it can.
 fn thread_ended(thread: &Path) -> Result<bool, String> {
     let unreadable = |error: io::Error| format!("Cannot inspect process exit state: {error}");
-    let stat = match std::fs::read_to_string(thread.join("stat")) {
+    let stat = match std::fs::read(thread.join("stat")) {
         Ok(stat) => stat,
         Err(error) if inaccessible_process(&error) => return Ok(true),
         Err(error) => return Err(unreadable(error)),
     };
     // Fields after the command name begin at state (3); flags is field 9.
-    let fields = stat
-        .rsplit_once(')')
-        .map(|(_, fields)| fields.split_whitespace().collect::<Vec<_>>())
+    let fields = crate::model::agent_recovery::process_stat_fields(&stat)
+        .map(Iterator::collect::<Vec<_>>)
         .unwrap_or_default();
     let Some(flags) = fields.get(6).and_then(|flags| flags.parse::<u64>().ok()) else {
         return Ok(false);
@@ -2232,7 +2231,7 @@ fn thread_ended(thread: &Path) -> Result<bool, String> {
     if matches!(fields[0], "Z" | "X") || flags & PF_EXITING != 0 {
         return Ok(true);
     }
-    let status = match std::fs::read_to_string(thread.join("status")) {
+    let status = match crate::process::stat::read_lossy(thread.join("status")) {
         Ok(status) => status,
         Err(error) if inaccessible_process(&error) => return Ok(true),
         Err(error) => return Err(unreadable(error)),

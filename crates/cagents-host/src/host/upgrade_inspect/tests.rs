@@ -1866,6 +1866,47 @@ fn codex_proof_finds_a_writer_among_the_processes_it_found_starting() {
     );
 }
 
+/// Linux cuts a process name at 15 bytes, which can split a character. Any
+/// user's program can have such a name.
+#[test]
+fn codex_proof_reads_past_a_name_cut_inside_a_character() {
+    let processes = fake_table();
+    starting_process(processes.path(), 4242);
+    let process = processes.path().join("4242");
+    let status = |uid: u32| {
+        let ids = format!("\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n");
+        [&b"Name:\t\xd0"[..], ids.as_bytes()].concat()
+    };
+    let judge = |uid: u32| {
+        std::fs::write(process.join("status"), status(uid)).unwrap();
+        unrelated_judge().judge(&process, |_| Err("its arguments were read".into()))
+    };
+    let uid = crate::daemon::current_uid();
+    assert!(matches!(
+        judge(uid.wrapping_add(1)),
+        Ok(Judgement::Unrelated)
+    ));
+    assert!(matches!(judge(uid), Err(reason) if reason == "its arguments were read"));
+
+    let thread = process.join("task/4242");
+    let stat = |state: &str| {
+        let fields = format!(") {state} 1 4242 4242 0 0 0 0");
+        [&b"4242 (\xd0"[..], fields.as_bytes()].concat()
+    };
+    std::fs::write(thread.join("stat"), stat("Z")).unwrap();
+    assert_eq!(thread_ended(&thread), Ok(true));
+    std::fs::write(thread.join("stat"), stat("S")).unwrap();
+    for (pending, ended) in [(0, false), (1 << (libc::SIGKILL - 1), true)] {
+        let mask = format!("\nSigPnd:\t{pending:016x}\n");
+        std::fs::write(
+            thread.join("status"),
+            [&b"Name:\t\xd0"[..], mask.as_bytes()].concat(),
+        )
+        .unwrap();
+        assert_eq!(thread_ended(&thread), Ok(ended));
+    }
+}
+
 /// A process still starting outranks a reason the table could not be
 /// read; once it settles, that reason is the answer.
 #[test]

@@ -22,6 +22,19 @@ pub fn process_stat_fields(stat: &[u8]) -> Option<std::str::SplitAsciiWhitespace
     )
 }
 
+/// A file of `/proc` that names a process, such as its `status` or `comm`.
+///
+/// Linux cuts that name at 15 bytes, which can split a character, so such a
+/// file isn't always UTF-8. What isn't reads as U+FFFD: every other field is
+/// intact, and the name equals none written in valid characters.
+///
+/// # Errors
+///
+/// Returns the underlying error when the file cannot be read.
+pub fn read_lossy(file: impl AsRef<Path>) -> io::Result<String> {
+    Ok(String::from_utf8_lossy(&fs::read(file)?).into_owned())
+}
+
 /// The parent of the process whose `/proc` directory is `process`.
 pub fn parent_of(process: &Path) -> io::Result<u32> {
     let stat = fs::read(process.join("stat"))?;

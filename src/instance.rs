@@ -1361,7 +1361,7 @@ pub(crate) fn editor_executable(
             // an opaque old editor without treating every hardened desktop
             // process as editor ownership. Custom-renamed binaries are outside
             // the same installed-product identity policy as the exe census.
-            let name = match fs::read_to_string(process.join("comm")) {
+            let name = match crate::process::stat::read_lossy(process.join("comm")) {
                 Ok(name) => name,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     return match process.metadata() {

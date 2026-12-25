@@ -679,11 +679,10 @@ struct ProcessTable {
     starts: std::collections::HashMap<u32, u64>,
 }
 
-/// The fields of `/proc/<pid>/stat` after the parenthesized name, which can
-/// itself contain spaces and parentheses.
+/// The fields of `/proc/<pid>/stat` after the parenthesized name.
 #[cfg(any(feature = "host", feature = "ui"))]
-fn stat_fields(stat: &str) -> Option<Vec<&str>> {
-    Some(stat.rsplit_once(')')?.1.split_whitespace().collect())
+fn stat_fields(stat: &[u8]) -> Option<Vec<&str>> {
+    crate::process::stat::process_stat_fields(stat).map(Iterator::collect)
 }
 
 /// Indices into [`stat_fields`]: the stat field number less three.
@@ -716,7 +715,7 @@ impl ProcessTable {
             if metadata.uid() != crate::daemon::current_uid() {
                 continue;
             }
-            let stat = match fs::read_to_string(entry.path().join("stat")) {
+            let stat = match fs::read(entry.path().join("stat")) {
                 Ok(stat) => stat,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(process_error(error)),
@@ -894,7 +893,7 @@ impl<'a> Scan<'a> {
             return false;
         };
         self.evidence.hosted_native_process(pid, start)
-            && fs::read_to_string(path.join("stat")).is_ok_and(|stat| {
+            && fs::read(path.join("stat")).is_ok_and(|stat| {
                 stat_fields(&stat)
                     .and_then(|fields| fields.get(stat_field::START)?.parse::<u64>().ok())
                     == Some(start)
@@ -920,15 +919,14 @@ impl<'a> Scan<'a> {
             // a single-thread process cannot return to userspace or write the
             // conversation. An exiting leader can still have live threads.
             // Keep its ancestry above; descendants are inspected separately.
-            let stat = match fs::read_to_string(path.join("stat")) {
+            let stat = match fs::read(path.join("stat")) {
                 Ok(stat) => stat,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     return Ok(Inspected::Unrelated);
                 }
                 Err(error) => return Err(process_error(error)),
             };
-            if stat.rsplit_once(')').is_some_and(|(_, fields)| {
-                let fields: Vec<_> = fields.split_whitespace().collect();
+            if stat_fields(&stat).is_some_and(|fields| {
                 fields.get(17) == Some(&"1")
                     && fields
                         .get(19)
@@ -1024,16 +1022,16 @@ impl<'a> Scan<'a> {
         if environment.is_empty() {
             // Sandboxes can intentionally launch with no environment. Only an
             // initialized zero-length range proves this is not an exec-time gap.
-            let stat = match fs::read_to_string(path.join("stat")) {
+            let stat = match fs::read(path.join("stat")) {
                 Ok(stat) => stat,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     return Ok(Inspected::Unrelated);
                 }
                 Err(error) => return Err(process_error(error)),
             };
-            let published_empty = stat.rsplit_once(')').is_some_and(|(_, fields)| {
+            let published_empty = stat_fields(&stat).is_some_and(|fields| {
                 // Fields after comm begin at 3; env_start/env_end are 50/51.
-                let mut fields = fields.split_whitespace().skip(47);
+                let mut fields = fields.into_iter().skip(47);
                 let start = fields.next().and_then(|value| value.parse::<u64>().ok());
                 let end = fields.next().and_then(|value| value.parse::<u64>().ok());
                 matches!((start, end), (Some(start), Some(end)) if start != 0 && start == end)
@@ -1089,7 +1087,7 @@ impl<'a> Scan<'a> {
         // Check after reading the sessions and cgroup. If the PID was recycled
         // since the table snapshot, neither old consent nor those exclusions
         // can establish that this process is unrelated.
-        let stat = match fs::read_to_string(path.join("stat")) {
+        let stat = match fs::read(path.join("stat")) {
             Ok(stat) => stat,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Ok(Inspected::Unrelated);
@@ -1146,7 +1144,7 @@ impl<'a> Scan<'a> {
         }
         let monitor = self.proc_root.join(parent.to_string());
         let monitor_start = || {
-            let stat = fs::read_to_string(monitor.join("stat")).ok()?;
+            let stat = fs::read(monitor.join("stat")).ok()?;
             let fields = stat_fields(&stat)?;
             let live = !matches!(*fields.get(stat_field::STATE)?, "Z" | "X");
             let session = fields.get(stat_field::SESSION)?.parse::<u32>().ok()?;
@@ -1160,7 +1158,7 @@ impl<'a> Scan<'a> {
         // The process directory's owner can be root for an undumpable
         // process. The kernel's real, effective, saved and filesystem UIDs
         // must all identify a root monitor.
-        let status = fs::read_to_string(monitor.join("status")).ok()?;
+        let status = crate::process::stat::read_lossy(monitor.join("status")).ok()?;
         let uids = status.lines().find_map(|line| line.strip_prefix("Uid:"))?;
         if !uids.split_whitespace().eq(["0"; 4]) {
             return None;
@@ -1188,7 +1186,7 @@ impl<'a> Scan<'a> {
             return false;
         }
         let path = self.proc_root.join(leader.to_string());
-        let Ok(stat) = fs::read_to_string(path.join("stat")) else {
+        let Ok(stat) = fs::read(path.join("stat")) else {
             return false;
         };
         let Some(fields) = stat_fields(&stat) else {
@@ -1218,7 +1216,7 @@ impl<'a> Scan<'a> {
 
 #[cfg(any(feature = "host", feature = "ui"))]
 fn process_name(process: &Path) -> Option<String> {
-    fs::read_to_string(process.join("comm"))
+    crate::process::stat::read_lossy(process.join("comm"))
         .ok()
         .map(|name| name.trim_end().to_owned())
         .filter(|name| !name.is_empty())
@@ -1307,12 +1305,12 @@ fn detached_browser_helper(process: &Path) -> bool {
     ) {
         return false;
     }
-    let Ok(stat) = fs::read_to_string(process.join("stat")) else {
+    let Ok(stat) = fs::read(process.join("stat")) else {
         return false;
     };
-    let detached = stat.rsplit_once(')').is_some_and(|(_, fields)| {
+    let detached = stat_fields(&stat).is_some_and(|fields| {
         // Fields after comm start at 3; tty_nr is field 7.
-        fields.split_whitespace().nth(4) == Some("0")
+        fields.get(4) == Some(&"0")
     });
     if !detached {
         return false;

@@ -192,6 +192,8 @@ fn only_the_worktrees_own_sessions_take_their_processes_with_them() {
         symlink(program, process.join("exe")).unwrap();
         symlink(directory, process.join("cwd")).unwrap();
     }
+    // Linux cuts a name at 15 bytes, which can split a character.
+    std::fs::write(proc.join("22/stat"), b"22 (\xd0) S 21 0 0\n").unwrap();
     let mut closing = closing_processes(&proc, 10, &worktree).unwrap();
     closing.sort_unstable();
     assert_eq!(closing, [10, 11, 20, 21, 22]);

@@ -446,17 +446,7 @@ fn membership(pid: u32) -> io::Result<String> {
 }
 
 fn parent(pid: u32) -> io::Result<u32> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
-    // The command name is parenthesized and may itself contain ") ".
-    let after = stat
-        .rsplit_once(") ")
-        .ok_or_else(|| io::Error::other("malformed process status"))?
-        .1;
-    after
-        .split_whitespace()
-        .nth(1)
-        .and_then(|ppid| ppid.parse().ok())
-        .ok_or_else(|| io::Error::other("malformed process status"))
+    crate::process::stat::parent_of(Path::new(&format!("/proc/{pid}")))
 }
 
 struct Pidfd(OwnedFd);

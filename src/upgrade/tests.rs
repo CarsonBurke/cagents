@@ -1604,6 +1604,40 @@ fn an_unreadable_process_in_an_unmarked_session_is_ruled_out() {
     ));
 }
 
+/// Linux cuts a process name at 15 bytes, which can split a character. One
+/// such program mustn't block every Close and Retry, nor hide a survivor.
+#[cfg(any(feature = "host", feature = "ui"))]
+#[test]
+fn a_process_name_cut_inside_a_character_neither_stops_a_scan_nor_hides_a_survivor() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = checkpoint(directory.path()).terminals.remove(0).source;
+    let name = &"обработка".as_bytes()[..15];
+    assert!(std::str::from_utf8(name).is_err());
+    let pid = u32::MAX - 1;
+    readable_process(directory.path(), pid, "S", "PATH=/bin\0", 100);
+    let process = directory.path().join(pid.to_string());
+    let stat = process_stat(pid, "S", 1, pid, 100);
+    let (before, after) = stat.split_once("process").unwrap();
+    let stat = [before.as_bytes(), name, after.as_bytes()].concat();
+    fs::write(process.join("stat"), stat).unwrap();
+    fs::write(process.join("comm"), [name, b"\n"].concat()).unwrap();
+    let scan = || surviving_process(&source, u32::MAX, directory.path(), &[]);
+    assert_eq!(scan(), Ok(None));
+
+    fs::write(
+        process.join("environ"),
+        format!("CAGENTS_TERMINAL_ID={}\0", source.id),
+    )
+    .unwrap();
+    let survivor = scan().unwrap().unwrap();
+    assert_eq!((survivor.pid, survivor.link), (pid, SurvivorLink::Lineage));
+    assert_eq!(survivor.name.as_deref(), Some("обработ\u{fffd}"));
+
+    // A record without what follows the name still proves nothing.
+    fs::write(process.join("stat"), [before.as_bytes(), name].concat()).unwrap();
+    assert!(matches!(scan(), Err(ScanError::Incomplete(_))));
+}
+
 /// A zombie shows no arguments for as long as its parent leaves it, and it
 /// has stopped running, so it mustn't block every Close and Retry.
 #[cfg(any(feature = "host", feature = "ui"))]

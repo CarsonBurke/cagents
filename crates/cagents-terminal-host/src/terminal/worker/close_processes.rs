@@ -1453,7 +1453,7 @@ fn sanitize_display_text(text: &str, max_chars: usize) -> String {
 #[cfg(target_os = "linux")]
 fn read_process_display(process: &CloseProcess) -> (String, String) {
     let pid = process.pid;
-    let name = fs::read_to_string(format!("/proc/{pid}/comm"))
+    let name = crate::process::stat::read_lossy(format!("/proc/{pid}/comm"))
         .map(|comm| sanitize_display_text(&comm, 64))
         .unwrap_or_default();
     let command = fs::read(format!("/proc/{pid}/cmdline"))
