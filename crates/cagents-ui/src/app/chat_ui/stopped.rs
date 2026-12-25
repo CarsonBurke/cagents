@@ -355,9 +355,15 @@ impl Runtime {
         // Attaching again would only bring back this same stopped actor, and
         // nothing here can start its provider on the conversation yet.
         Stopped {
-            guidance: format!(
-                "{provider} stopped, and this tab can't start it again. To continue, close this tab, then reopen the chat with Resume chat in the new tab (+) menu. Anything unsent comes back with it."
-            ),
+            guidance: if self.return_session().launch.session_id.is_some() {
+                format!(
+                    "{provider} stopped, and this tab can't start it again. To continue, close this tab, then reopen the chat with Resume chat in the new tab (+) menu. Anything unsent comes back with it."
+                )
+            } else {
+                format!(
+                    "{provider} stopped before this chat was saved, so it can't be started again. To continue, copy anything you need from here and open a new chat."
+                )
+            },
             primary: None,
             secondary: None,
             primary_labels: &[],
