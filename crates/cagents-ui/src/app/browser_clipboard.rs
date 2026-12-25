@@ -261,6 +261,8 @@ mod tests {
                 address: BrowserAddress::location(&page),
                 typing: None,
                 address_error: false,
+                unverified: false,
+                cut_off: false,
                 cursor: None,
                 load_state: None,
                 title: None,
@@ -356,7 +358,10 @@ mod tests {
         let request = ask(&mut app, card);
         drop(app.handle_browser_event(
             card,
-            BrowserEvent::DocumentStarted(crate::browser::DocumentArrival::Other),
+            BrowserEvent::DocumentStarted {
+                arrival: crate::browser::DocumentArrival::Other,
+                unverified: false,
+            },
         ));
         assert!(matches!(&answers(&app, card)[..], [(id, Err(_))] if *id == request));
         assert!(app.browser_clipboard_question(card).is_none());

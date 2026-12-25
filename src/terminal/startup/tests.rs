@@ -1129,6 +1129,41 @@ fn launched_daemon_that_dies_while_restoring_fails_without_its_allowance() {
     assert!(started.elapsed() < Duration::from_secs(5));
 }
 
+/// Whether or not an update was interrupted: opening without its checkpoint
+/// would only meet the full disk again.
+#[test]
+fn a_daemon_that_ends_on_a_full_disk_is_named_for_it_before_any_update() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let exited = || HostedTerminalStartError::HostExited {
+        path: "daemon.sock".into(),
+        status: ExitStatus::from_raw(1 << 8),
+    };
+    let closed = || HostedTerminalStartError::HostProtocol(ControlError::ConnectionClosed);
+    for ended in [exited(), closed()] {
+        let named = name_interrupted_update(name_full_disk(ended, || true), || {
+            panic!("an update was looked for on a full disk")
+        });
+        assert!(
+            matches!(named, HostedTerminalStartError::DiskFull),
+            "{named:?}"
+        );
+        assert!(crate::terminal_ipc::says_disk_is_full(&named.to_string()));
+    }
+    assert!(matches!(
+        name_full_disk(exited(), || false),
+        HostedTerminalStartError::HostExited { .. }
+    ));
+    let slow = HostedTerminalStartError::HostReadyTimeout {
+        path: "daemon.sock".into(),
+        timeout: Duration::from_secs(5),
+    };
+    assert!(matches!(
+        name_full_disk(slow, || true),
+        HostedTerminalStartError::HostReadyTimeout { .. }
+    ));
+}
+
 #[test]
 fn a_daemon_that_ends_over_an_interrupted_update_is_named_for_it() {
     use crate::upgrade::handoff::Store;
@@ -1158,9 +1193,9 @@ fn a_daemon_that_ends_over_an_interrupted_update_is_named_for_it() {
     assert_eq!(named(closed()), None, "no update was running");
     let here = crate::daemon::read_boot_id().unwrap();
     for (boot, phase, expected) in [
-        ("boot", "Prepared", Some("interrupted")),
+        ("boot", "Prepared", Some("another boot's")),
         ("boot", "Ready", Some("another boot's")),
-        ("boot", "Restoring", Some("interrupted")),
+        ("boot", "Restoring", Some("another boot's")),
         (here.as_str(), "Prepared", Some("interrupted")),
         (here.as_str(), "Ready", None),
         (here.as_str(), "Restoring", Some("interrupted")),
@@ -1283,6 +1318,20 @@ fn scoped_launch_turns_off_expansion_only_for_a_path_it_would_change() {
             .get_args()
             .any(|argument| argument == "--expand-environment=no")
     );
+}
+
+#[test]
+fn a_daemon_does_not_inherit_how_a_window_was_asked_for() {
+    for scoped in [false, true] {
+        let command = daemon_launch_command(
+            Path::new("/opt/cagents/bin/cagentsd"),
+            crate::notifications::Application::Cagents,
+            scoped,
+        );
+        assert!(command.get_envs().any(|(name, value)| name
+            == crate::instance::UI_LAUNCH_FROM_APP_ENV
+            && value.is_none()));
+    }
 }
 
 #[test]
@@ -1524,4 +1573,18 @@ fn startup_lease_release_does_not_wait_for_concurrent_pre_exec() {
         matches!(result, Err(HostedTerminalStartError::HostExited { .. })),
         "{result:?}"
     );
+}
+
+#[test]
+fn a_refused_update_of_another_boot_says_when_and_how_to_go_on_without_it() {
+    let told = HostedTerminalStartError::UpdateFromAnotherBoot.to_string();
+    let safe = told
+        .find("no other computer that uses this data is running or updating Cagents")
+        .unwrap();
+    let command = format!(
+        "`{} daemon abandon-upgrade --yes`",
+        crate::upgrade::this_command()
+    );
+    let command = told.find(&command).unwrap();
+    assert!(safe < command, "{told}");
 }

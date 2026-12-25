@@ -10,7 +10,10 @@
 //! when it settles; one due while no session of its lineage runs moves on to
 //! its next time. While this computer has lost its network, or has none yet in
 //! the first ten minutes, what is due waits for it, as a wakeup spent on a turn
-//! that can't reach its provider would be the last of its loop.
+//! that can't reach its provider would be the last of its loop. Where such a
+//! turn fails all the same, because its provider can't be reached or has no
+//! room, before the agent set its next wakeup, the one it ran is set again for
+//! a little later; see [`Loop`].
 //!
 //! A one-time job or wakeup never lapses (see [`Schedule::kept`]). One that
 //! comes due while its conversation is busy, or while cagents restarts its
@@ -33,6 +36,7 @@ use std::{
 use self::store::Store;
 use super::{
     agent_execution,
+    model::Cause,
     state::{HostLock, SharedHost},
     wake::Wake,
 };
@@ -48,7 +52,7 @@ use crate::{
     model::TerminalId,
 };
 
-const FILE_NAME: &str = "schedules.sqlite3";
+pub(super) const FILE_NAME: &str = "schedules.sqlite3";
 /// How often it looks again with nothing due, in case a wake was missed.
 const IDLE_RECHECK: Duration = Duration::from_secs(60);
 /// How often it looks again while something due waits for its conversation,
@@ -205,6 +209,9 @@ struct Work {
     /// Lineages whose scheduled run was handed to their conversation, until
     /// it says the run's turn started; see [`Firing`].
     firing: HashMap<Lineage, Firing>,
+    /// The latest turn of each self-paced loop, while it may yet have to be
+    /// tried again.
+    loops: HashMap<Lineage, Loop>,
     /// What the reader stopped while its conversation's turn ran, which that
     /// turn may not schedule again: a loop the reader stops mid-turn would
     /// otherwise set its next wakeup as the turn ends.
@@ -227,6 +234,22 @@ struct Firing {
     /// before the run was handed to it.
     turn: u64,
     since: u64,
+}
+
+/// A turn that a loop's wakeup started. The agent sets the next wakeup in that
+/// turn, so one that its provider cuts short would be the loop's last.
+#[derive(Debug, Clone)]
+struct Loop {
+    /// What the turn was started with.
+    wakeup: Wakeup,
+    /// The conversation's [turn count](chat::runtime::Handle::turn_generation)
+    /// before the wakeup was handed to it.
+    after: u64,
+    /// How many of the loop's turns in a row its provider cut short.
+    failures: u32,
+    /// When the wakeup was set for again, once the turn was cut short or its
+    /// conversation refused it.
+    again: Option<u64>,
 }
 
 /// What a turn may not schedule again; see [`Work::held`].
@@ -448,8 +471,15 @@ impl Handle {
 
     /// [`Self::open`] with the `wake` its thread waits on.
     fn open_with(host: Weak<HostLock>, path: &Path, wake: Arc<Wake>) -> Result<Self, String> {
-        let store = Store::open(path)?;
-        let schedules = store.load()?;
+        let (store, schedules) = super::damaged::open_or_repair(
+            path,
+            |_, _| Ok(()),
+            |path| {
+                let store = Store::open(path)?;
+                let schedules = store.load()?;
+                Ok::<_, String>((store, schedules))
+            },
+        )?;
         Ok(Self(Arc::new(Inner {
             host,
             work: Mutex::new(Work {
@@ -461,6 +491,7 @@ impl Handle {
                 show_refused: HashMap::new(),
                 lineages: HashMap::new(),
                 firing: HashMap::new(),
+                loops: HashMap::new(),
                 held: HashMap::new(),
                 exited: HashMap::new(),
                 had_network: false,
@@ -579,6 +610,7 @@ impl Handle {
         let live = self.live(host).inspect_err(|_| self.reclose(&closed))?;
         let now = chat::now_ms().ok_or("The system clock is outside the supported range")?;
         self.forget_closed(host, &live, closed)?;
+        self.take_up_loops(host, &live, now);
         let due = self.settle(&live, now);
         for due in due {
             let chat = &live[due.chat];
@@ -614,14 +646,19 @@ impl Handle {
                 Fired::Waits | Fired::Stopped => {}
                 Fired::Refused { error, handed_over } => {
                     tracing::debug!(chat = %chat.id, %error, "a conversation refused a scheduled run");
-                    if handed_over
-                        && let Some(firing) = work.firing.remove(&due.lineage)
-                        && let Some(held) = work.held.get_mut(&due.lineage)
-                    {
-                        // A Stop meanwhile held the run's turn, which won't come.
-                        held.release_starting(firing.turn);
-                        if held.is_empty() {
-                            work.held.remove(&due.lineage);
+                    if handed_over && let Some(firing) = work.firing.remove(&due.lineage) {
+                        if let Item::Wakeup(at) = due.item
+                            && let Some(turn) = work.loops.get_mut(&due.lineage)
+                        {
+                            // Still set for when it was, and handed over again.
+                            turn.again = Some(at);
+                        }
+                        if let Some(held) = work.held.get_mut(&due.lineage) {
+                            // A Stop meanwhile held the run's turn, which won't come.
+                            held.release_starting(firing.turn);
+                            if held.is_empty() {
+                                work.held.remove(&due.lineage);
+                            }
                         }
                     }
                     work.run_refused.insert(chat.id, now + REFUSAL_BACKOFF_MS);
@@ -693,8 +730,87 @@ impl Handle {
             work.save(lineage, Schedule::default());
             work.firing.remove(&lineage);
             work.held.remove(&lineage);
+            work.loops.remove(&lineage);
         }
         Ok(())
+    }
+
+    /// Sets the wakeup of each loop again whose turn its provider cut short
+    /// before the agent set the next one.
+    fn take_up_loops(&self, host: &SharedHost, live: &[Live], now: u64) {
+        if self.work().loops.is_empty() {
+            return;
+        }
+        // Read before the service's lock is taken, as in `fire`.
+        let presentation = host.chat_presentation();
+        let providers: HashMap<_, _> = live
+            .iter()
+            .filter_map(|chat| Some((chat.id, presentation.provider(chat.id)?)))
+            .collect();
+        let mut work = self.work();
+        let Work {
+            schedules,
+            firing,
+            loops,
+            ..
+        } = &mut *work;
+        let mut again = Vec::new();
+        loops.retain(|lineage, turn| {
+            let next = schedules
+                .get(lineage)
+                .and_then(|schedule| schedule.wakeup.as_ref());
+            if turn.again.is_some() {
+                // Waits to be handed over, which begins another turn.
+                return next.is_some_and(|wakeup| Some(wakeup.at) == turn.again);
+            }
+            let Some(chat) = live
+                .iter()
+                .find(|chat| chat.running && chat.lineage == *lineage)
+            else {
+                return false;
+            };
+            let state = chat.handle.turn_state();
+            if state.generation <= turn.after || state.scheduled == Some(false) {
+                return firing.contains_key(lineage);
+            }
+            // What a turn that went on met on its way is no reason to run it
+            // again: only its outcome says that it failed.
+            let failed = match state.outcome {
+                None => return true,
+                Some(outcome) => outcome == crate::notifications::Kind::Failed,
+            };
+            if !failed || next.is_some() {
+                return false;
+            }
+            // Its error can follow the rest of what ended it.
+            let Some(failure) = chat.handle.failure().filter(|_| !state.running) else {
+                return true;
+            };
+            turn.failures += 1;
+            let Some(wait) = providers
+                .get(&chat.id)
+                .and_then(|provider| Cause::of_failure(*provider, &failure))
+                .and_then(|cause| cause.tried_again_after(turn.failures))
+            else {
+                return false;
+            };
+            let at = now.saturating_add(wait);
+            tracing::info!(%lineage, failures = turn.failures, "a loop's turn was cut short; it is tried again");
+            turn.again = Some(at);
+            again.push((
+                *lineage,
+                Wakeup {
+                    at,
+                    ..turn.wakeup.clone()
+                },
+            ));
+            true
+        });
+        for (lineage, wakeup) in again {
+            let mut schedule = work.schedules.get(&lineage).cloned().unwrap_or_default();
+            schedule.wakeup = Some(wakeup);
+            work.save(lineage, schedule);
+        }
     }
 
     /// Notes `closed` again, for the next look.
@@ -899,7 +1015,12 @@ impl Handle {
         }
         let mut schedule = work.schedules.get(&lineage).cloned().unwrap_or_default();
         prune(&mut schedule, now);
+        let paces = matches!(request, Request::Wakeup { .. } | Request::StopWakeup);
         let outcome = apply(&mut schedule, request, now)?;
+        if paces {
+            // The agent said how its loop goes on.
+            work.loops.remove(&lineage);
+        }
         work.save(lineage, schedule);
         drop(work);
         self.wake();
@@ -931,6 +1052,9 @@ impl Handle {
                     held.add_starting(after, items);
                 }
             }
+        }
+        if matches!(stop, Stop::Wakeup | Stop::All) {
+            work.loops.remove(&lineage);
         }
         let mut stopped = schedule;
         if stop.apply(&mut stopped) {
@@ -1025,6 +1149,7 @@ impl Handle {
                 }
                 let turn = chat.handle.turn_generation();
                 handed_over = true;
+                work.loop_turn(due, turn);
                 if let Some(previous) = work.firing.insert(due.lineage, Firing { turn, since: now })
                     && let Some(held) = work.held.get_mut(&due.lineage)
                 {
@@ -1058,6 +1183,37 @@ impl Work {
     fn lost_network(&mut self, may_connect: bool) -> bool {
         self.had_network |= may_connect;
         !may_connect && (self.had_network || Instant::now() < self.network_by)
+    }
+
+    /// Notes that `due` is handed over after turn `after` of its conversation;
+    /// see [`Self::loops`].
+    fn loop_turn(&mut self, due: &Due, after: u64) {
+        let Item::Wakeup(at) = due.item else {
+            // A job's turn between two of the loop's leaves what is set again.
+            self.loops
+                .retain(|lineage, turn| *lineage != due.lineage || turn.again.is_some());
+            return;
+        };
+        let last = self.loops.remove(&due.lineage);
+        let Some(wakeup) = self
+            .schedules
+            .get(&due.lineage)
+            .and_then(|schedule| schedule.wakeup.clone())
+        else {
+            return;
+        };
+        let failures = last
+            .filter(|last| last.again == Some(at))
+            .map_or(0, |last| last.failures);
+        self.loops.insert(
+            due.lineage,
+            Loop {
+                wakeup,
+                after,
+                failures,
+                again: None,
+            },
+        );
     }
 
     /// Keeps `schedule` as `lineage`'s and saves it if it changed. One that

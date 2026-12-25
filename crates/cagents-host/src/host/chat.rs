@@ -15,8 +15,9 @@ pub(super) use capacity::open_saved_history;
 mod codex_owners;
 mod commands;
 mod publish;
-mod trust;
+pub(super) mod trust;
 use publish::*;
+pub(in crate::host) use trust::mode_within_limits;
 mod account_recovery;
 #[cfg(all(test, target_os = "linux"))]
 pub(in crate::host) use account_recovery::BEFORE_RETAINED_UPGRADE_CONFIRMATION;
@@ -30,7 +31,7 @@ pub(in crate::host) use account_recovery::{REACHED, Reached};
 mod lost_execution;
 use lost_execution::*;
 pub(in crate::host) use lost_execution::{
-    fence_lost_automation, let_go_of_lost, lost_processes, nothing_runs,
+    SCHEDULED_AGENT, fence_lost_automation, let_go_of_lost, lost_processes, nothing_runs,
 };
 mod upgrade;
 use commands::*;

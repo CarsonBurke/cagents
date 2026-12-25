@@ -130,6 +130,7 @@ fn tab_button<'a, Message: Clone + 'a>(
         .class(view_tab_style(selected))
         .name(name.clone())
         .selected(selected)
+        .current(selected)
         .padding([0.0, if compact { space::S } else { space::M }])
         .height(view_tab_height(compact))
         .on_press_maybe(if selected && !returns { None } else { on_press });
@@ -189,6 +190,7 @@ fn pill_tab<'a, Message: Clone + 'a>(tab: ViewTab<'a, Message>) -> Element<'a, M
         .class(tab_style(selected, PILL_TAB_HEIGHT / 2.0))
         .name(name.clone())
         .selected(selected)
+        .current(selected)
         .padding([0.0, space::S])
         .height(PILL_TAB_HEIGHT)
         .on_press_maybe(if selected { None } else { on_press });
@@ -301,6 +303,46 @@ mod tests {
                 "{kind}: one line when they fit: {wide:?}"
             );
             assert!(narrow[2].1.y > narrow[0].1.y, "{kind}: {narrow:?}");
+        }
+    }
+
+    #[test]
+    fn the_current_tab_says_it_is_selected() {
+        use cosmic::iced::Size;
+        use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+        let tabs = || {
+            ["Commits", "Files"]
+                .into_iter()
+                .map(|label| ViewTab {
+                    label: label.into(),
+                    description: label.into(),
+                    count: None,
+                    selected: label == "Files",
+                    id: None,
+                    on_press: Some(()),
+                })
+                .collect::<Vec<_>>()
+        };
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        for mut row in [view_tabs(tabs(), false), pill_tabs(tabs())] {
+            let mut tree = Tree::new(row.as_widget());
+            let node = row.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(600.0, 100.0)),
+            );
+            let nodes =
+                row.as_widget()
+                    .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+            let selected: Vec<_> = nodes
+                .root()
+                .iter()
+                .chain(nodes.children())
+                .map(|node| node.node())
+                .filter(|node| node.is_selected() == Some(true))
+                .filter_map(|node| node.label())
+                .collect();
+            assert_eq!(selected, ["Files"]);
         }
     }
 

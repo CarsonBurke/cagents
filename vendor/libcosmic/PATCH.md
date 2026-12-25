@@ -71,6 +71,21 @@ The application regression `disabled_buttons_are_not_focus_stops` in
 directions, locating, disabling a focused button and one kept a stop. Those in
 `icon_button.rs` there cover a disabled button's focus and release.
 
+`Button::tab_stop(false)` passes over a button that can be pressed, for one
+that does what the control beside it does, such as a project's chevron beside
+a heading that folds. `a_chevron_is_a_tab_stop_only_where_its_heading_does_not_fold`
+in `crates/cagents-ui-kit/src/sidebar/tests.rs` covers it.
+
+# A button can say it is the selected one
+
+`Button::selected` only draws a button as selected. `Button::current` also
+sets `selected` on its accessibility node. It is set apart because a toggle is
+drawn the same way and says `toggled` instead, and an option in a list already
+says it is selected. `current_rows_say_they_are_selected` in
+`crates/cagents-ui-kit/src/sidebar/tests.rs` and
+`the_current_tab_says_it_is_selected` in
+`crates/cagents-ui-kit/src/ui_controls/tabs.rs` cover it.
+
 # The settings portal reconnects with a backoff
 
 `desktop_settings` reconnected to the desktop settings portal as soon as both
@@ -261,7 +276,8 @@ A context menu is an overlay, which iced's accessibility tree never reads, and
 its rows are shared widgets with no names of their own (cagents #9687).
 `menu_items` now names each row it makes and `Tree::named` names a custom one;
 `ContextMenu::open_menus` lists the menus open now with their rows' names,
-states and bounds. cagents' menu surface makes its accessibility nodes from it.
+states, key bindings and bounds. cagents' menu surface makes its accessibility
+nodes from it, each item described by its shortcut in words (cagents #4751).
 `ContextMenu::activation` is the message a row sends, for the surface to publish
 when a screen reader chooses that row's node.
 
@@ -369,4 +385,16 @@ selection and stop, or do nothing without one. A hidden field still refuses to
 cut, and Shift+Delete still deletes there.
 
 `shift_delete_and_ctrl_x_cut_the_selection_once_and_nothing_without_one` in
+`crates/cagents-ui-kit/src/ui_controls/editable.rs` covers it.
+
+# A double click takes one word in a text input
+
+A double click on the outer half of a word's first or last letter put the caret
+on the word's edge, and the selection then reached past that edge to the word
+beside it. `Value::word_at` now asks cosmic-text for the bounds it gives a word
+selection in a text editor, so a field and an editor select the same word (see
+`vendor/cosmic-text/LOCAL_CHANGES.md`). As there, punctuation is no word of its
+own. Moving and deleting by word are unchanged.
+
+`a_double_click_in_a_field_takes_only_the_word_under_it` in
 `crates/cagents-ui-kit/src/ui_controls/editable.rs` covers it.

@@ -46,6 +46,12 @@ pub(crate) fn reads_stdin(argv: &[String]) -> bool {
         TopCommand::Agent {
             command: AgentCommand::Spawn { prompt, .. } | AgentCommand::Send { prompt, .. },
         } => prompt.reads_stdin(),
+        TopCommand::Terminal {
+            command: TerminalCommand::Write { text, file, .. },
+        } => {
+            text.as_deref().is_some_and(standard_input)
+                || file.as_deref().is_some_and(standard_input)
+        }
         TopCommand::Linear(linear) => linear.reads_stdin(),
         TopCommand::Automation { command } => command.reads_stdin(),
         TopCommand::Command { command } => command.reads_stdin(),
@@ -147,7 +153,7 @@ pub(crate) fn coordination(argv: &[String], stdin: Text) -> Option<Kind> {
             AgentCommand::Status { agent, .. } => Kind::Act(Act::Status { agent }),
             AgentCommand::List { .. } => Kind::Act(Act::Agents),
             AgentCommand::Wait { handles, .. } => Kind::Act(Act::Wait { agents: handles }),
-            AgentCommand::Requests { agent } => Kind::Act(Act::Requests { agent }),
+            AgentCommand::Requests { agent, .. } => Kind::Act(Act::Requests { agent }),
             AgentCommand::Answer {
                 agent,
                 request,
@@ -159,14 +165,10 @@ pub(crate) fn coordination(argv: &[String], stdin: Text) -> Option<Kind> {
                 action,
             }),
             AgentCommand::Interrupt { agent, .. } => Kind::Act(Act::Interrupt { agent }),
-            AgentCommand::Close {
-                agent: Some(agent), ..
-            } => Kind::Act(Act::Close {
-                agents: vec![agent],
-            }),
-            AgentCommand::Close { agent: None, .. } => {
+            AgentCommand::Close { agents, .. } if agents.is_empty() => {
                 Kind::Act(Act::Cli("agent close --interrupted".to_owned()))
             }
+            AgentCommand::Close { agents, .. } => Kind::Act(Act::Close { agents }),
             AgentCommand::Set { .. } => Kind::Act(Act::Cli(subcommand_path(argv))),
             AgentCommand::Console { .. } => return None,
         },
@@ -548,6 +550,10 @@ mod tests {
             Some(Kind::Act(Act::Wait {
                 agents: vec!["a".into(), "b".into()]
             }))
+        );
+        assert_eq!(
+            parse("cagents agent requests", None),
+            Some(Kind::Act(Act::Requests { agent: None }))
         );
         assert_eq!(
             parse("cagents agent close --interrupted", None),
@@ -950,6 +956,15 @@ mod tests {
         );
         assert_eq!(outcome.run.unwrap().result, "Done.");
         assert_eq!(outcome.receipt, None);
+
+        // With every agent slot taken it says at once that it waits for one.
+        let outcome = super::outcome(
+            &prompt,
+            "Accepted agent 1a2b3c4d run 5e6f7a8b; no agent slot is free\nhint: `cagents agent list` shows them\nagent 1a2b3c4d (claude) run 5e6f7a8b Succeeded\n\nDone.",
+        );
+        let run = outcome.run.unwrap();
+        assert_eq!(run.state, Some(crate::agent_execution::State::Succeeded));
+        assert_eq!(run.result, "Done.");
     }
 
     #[test]

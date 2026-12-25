@@ -23,7 +23,7 @@ use crate::{
     },
     chat::{self, Session},
     host::model::RESUMED_SIGN_IN_KEY,
-    model::{AgentId, BootId, ChannelId, RunId, TerminalId},
+    model::{AgentId, BootId, ChannelId, MIN_ID_PREFIX, RunId, TerminalId},
     terminal_ipc::{ClientRequest, ProtocolError, ServerResponse},
     upgrade::floor,
 };
@@ -703,7 +703,17 @@ pub(in crate::host) fn stage_stopped_login_prompt(
     if !tool_rules_proven {
         return Err("The original prompt was kept because the stopped Antigravity launch did not pin its account's tool rules.".into());
     }
-    super::refuse_limited(limit)?;
+    if let Some(limit) = limit.filter(|limit| limit.resets_at.is_some()) {
+        let reset = limit
+            .reset
+            .as_deref()
+            .map(|reset| format!(", resets {reset}"))
+            .unwrap_or_default();
+        return Err(format!(
+            "This agent is stopped by a usage limit ({}{reset}), so its prompt was not sent. Resume it once the limit resets.",
+            limit.summary
+        ));
+    }
     store
         .adopt_acp_login_with_prompt(stopped, started, origin, &request, super::now())
         .map(Some)
@@ -1645,10 +1655,9 @@ pub(super) fn resolve<'a>(
     mine: impl Fn(TerminalId) -> bool,
 ) -> Result<Resolved<'a>, String> {
     let handle = handle.trim().to_ascii_lowercase();
-    if handle.len() < mailbox::MIN_HANDLE {
+    if handle.len() < MIN_ID_PREFIX {
         return Err(format!(
-            "Name the session by at least {} characters of its ID",
-            mailbox::MIN_HANDLE
+            "Name the session by at least {MIN_ID_PREFIX} characters of its ID"
         ));
     }
     let matches = |id: &dyn std::fmt::Display| id.to_string().starts_with(&handle);

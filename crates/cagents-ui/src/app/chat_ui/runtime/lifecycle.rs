@@ -291,17 +291,18 @@ impl Runtime {
             || self.send_under_way()
     }
 
-    /// Whether a message the person sent is still in the composer because it
-    /// waits to go: for an account, for a look at what its start would use,
-    /// for an attachment or the last dictated words, or for its chat's
-    /// provider. It goes by itself wherever the chat is, but not without
-    /// this window. One edited while its provider comes up no longer goes.
+    /// Whether a message the person sent has yet to leave this window because
+    /// it waits: for an account, for a look at what its start would use, for
+    /// an attachment or the last dictated words, or for its chat's provider.
+    /// It goes by itself wherever the chat is, but not without this window.
+    /// One edited while its provider comes up no longer goes.
     pub(in crate::app) fn send_under_way(&self) -> bool {
         self.send_waits
             || self.draft_permission.checking_start.is_some()
             || self.attachment_inserts.admission.has_pending_send()
             || self.has_deferred_dictation_send()
             || self.send_waits_for_provider()
+            || self.holds_until_connected()
     }
 
     /// Whether the message in the composer goes once the start under way has
@@ -388,6 +389,7 @@ impl Runtime {
             // read subscriptions. A connected socket need not own its actor.
             self.release_transcript_caches();
             self.logical_prose.release();
+            self.saved_shown = None;
             self.history.release_if_idle();
             tracing::trace!(target: "cagents::memory", process_id = std::process::id(), owner = "chat_runtime", chat_id = %self.session.id,
                 resident_bytes = self.snapshot.transcript_bytes(), cache_entries = 0usize,
@@ -464,6 +466,7 @@ impl Runtime {
         self.release_transcript_caches();
         self.held_results = Default::default();
         self.logical_prose.release();
+        self.saved_shown = None;
         Snapshot::evict_shared_transcript(&mut self.snapshot);
         self.prose_layout = Arc::default();
         self.history.release_if_idle();
@@ -486,6 +489,7 @@ impl Runtime {
         // Raw parts, complete-read budgets and their subscriptions no longer
         // belong to an actor Resume can retire before its reply arrives.
         self.logical_prose.release();
+        self.saved_shown = None;
         self.history.release_if_idle();
         // Dropping the old client's interest also drops its resident body
         // synchronously. A concurrent disconnect is handled by Resume itself.
@@ -679,6 +683,13 @@ impl Runtime {
         )
     }
 
+    /// What the window calls the computer the conversation runs on.
+    pub(in crate::app::chat_ui) fn computer(&self) -> String {
+        self.files_elsewhere
+            .clone()
+            .unwrap_or_else(conversation_place)
+    }
+
     /// The source this runtime can identify, including provider identity
     /// learned after its durable descriptor was installed.
     pub(in crate::app) fn return_session(&self) -> chat::Session {
@@ -774,9 +785,17 @@ impl Runtime {
     /// it and a returning runtime restores it, so typing a single character no
     /// longer makes the card impossible to leave. Attached files and managed
     /// image receipts are stashed alongside it, and so are the messages that
-    /// wait here for their turn. An image with a malformed receipt and
-    /// half-entered request answers still need this runtime.
+    /// wait here for their turn. An image with a malformed receipt still needs
+    /// this runtime, and so does an answer begun, since a choice or a secret
+    /// is nothing a draft can keep.
     pub(in crate::app) fn transition_blocker(&self) -> Option<&'static str> {
+        self.pending_blocker().or_else(|| {
+            self.answer_begun()
+                .then_some("Submit or clear the answer you started first.")
+        })
+    }
+    /// What only this runtime has, beside the answers begun.
+    fn pending_blocker(&self) -> Option<&'static str> {
         if self.choosing_attachments() {
             self.unfinished_input()
         } else if self.attachment_inserts.count() != 0 {
@@ -791,7 +810,7 @@ impl Runtime {
     }
 
     /// The part of [`Self::transition_blocker`] that stays until the reader
-    /// deals with it.
+    /// deals with it, beside the answers begun.
     pub(in crate::app) fn unfinished_input(&self) -> Option<&'static str> {
         if self.choosing_attachments() {
             Some("Finish or cancel the file chooser first.")
@@ -812,8 +831,6 @@ impl Runtime {
             })
         {
             Some("Send or remove the attached images first.")
-        } else if self.begun().any(|(.., value)| !value.is_empty()) {
-            Some("Submit or clear the answer you started first.")
         } else {
             None
         }
@@ -865,18 +882,22 @@ impl Runtime {
     }
     /// What is under way here that a restart would cut off.
     ///
-    /// Composer text, attached files, managed image receipts and the messages
-    /// waiting for their turn are included in the workspace snapshot flushed
-    /// before the window goes. An image whose receipt is malformed, answers
-    /// and in-flight work still need a live UI, a message on its way out
-    /// would come back as an unsent draft, and the text of one on its way
-    /// back would be lost.
+    /// Composer text, attached files, managed image receipts, the messages
+    /// waiting for their turn and the answers begun are included in the
+    /// workspace snapshot flushed before the window goes. For a chat behind
+    /// its terminal, what was typed as an answer is in the draft kept for that
+    /// terminal, and what was chosen is with the other answers. A secret is in
+    /// neither. It and an image whose receipt is malformed still need a live
+    /// UI, as does in-flight work: a message on its way out would come back as
+    /// an unsent draft, and the text of one on its way back would be lost.
     pub(in crate::app) fn unfinished_blocker(&self) -> Option<&'static str> {
-        self.transition_blocker().or_else(|| {
+        self.pending_blocker().or_else(|| {
             if self.send_under_way() {
                 Some("Wait for your message to be sent first.")
             } else if self.text_returning() {
                 Some("Wait for the message you took back first.")
+            } else if self.secret_answer_begun() {
+                Some(SECRET_ANSWER_BLOCKER)
             } else {
                 None
             }

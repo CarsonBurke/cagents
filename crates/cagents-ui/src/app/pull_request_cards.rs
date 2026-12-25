@@ -386,8 +386,15 @@ impl Cagents {
             // Opened again, it is seen again, and one the daemon couldn't
             // keep the last time is told once more.
             pane.read = None;
+            pane.opened_file = None;
         }
         let attends = attends(&action);
+        // One opened with the pointer leaves the keyboard where it was.
+        let selects = matches!(&action, pull_request_review::Action::SelectFile(_));
+        let from_row = selects && !crate::interaction::pointer_pressed_last();
+        if selects {
+            pane.opened_file = None;
+        }
         let wanted = match &action {
             pull_request_review::Action::Open(target) => Some(target.pull_request.number),
             pull_request_review::Action::OpenNumber(number)
@@ -395,7 +402,24 @@ impl Cagents {
             | pull_request_review::Action::ReviewChanges(number) => Some(*number),
             _ => None,
         };
+        // A step to another file, also from a file's last change, closes a
+        // comment nothing is written in, and leaves any other with its file.
+        // What had the keyboard goes with it.
+        let leaves = !crate::interaction::pointer_pressed_last()
+            && matches!(
+                &action,
+                pull_request_review::Action::NextChange
+                    | pull_request_review::Action::PreviousChange
+                    | pull_request_review::Action::NextFile
+                    | pull_request_review::Action::PreviousFile
+                    | pull_request_review::Action::NextUnviewed
+                    | pull_request_review::Action::MarkViewedAndAdvance
+            )
+            && pane.review.writes_comment_here();
+        let file = pane.review.selected().filter(|_| leaves).cloned();
         let (review_task, applied) = pane.review.apply_action(card, action, &mut pane.runtime);
+        // The description comes before the first file.
+        let comment_left = file.is_some() && pane.review.selected() != file.as_ref();
         pane.keep_origin();
         // A draft can keep the pane from opening another. The person asked
         // for that one, not for what is new in this.
@@ -500,7 +524,77 @@ impl Cagents {
         self.cancel_stale_pr_creations();
         tasks.push(self.complete_closed_projects());
         tasks.push(self.pull_request_read(card));
+        if from_row || comment_left {
+            tasks.push(self.read_opened_file(card));
+        }
         Task::batch(tasks)
+    }
+
+    /// Moves the keyboard from a file's row, or a comment's controls that were
+    /// left for the file, to the diff it opened. Until that is drawn the
+    /// pane's title holds it, and [`Self::settle_opened_file`] hands it on.
+    fn read_opened_file(&mut self, card: CardId) -> Task<Message> {
+        if !self.card_holds_keyboard(card) {
+            return Task::none();
+        }
+        let target = self.card_keyboard_focus(card);
+        let owed = target == self.card_header_widget_id(card);
+        if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
+            pane.opened_file = Some(OpenedFile { owed });
+        }
+        iced::widget::operation::focus(target).map(cosmic::Action::App)
+    }
+
+    /// Hands the keyboard to a diff that was still loading when its file was
+    /// opened, unless the person chose another control since.
+    pub(super) fn settle_opened_file(&mut self) -> Task<Message> {
+        let focused = self.workspace.focused();
+        let mut owing = None;
+        for (card, runtime) in &mut self.cards {
+            if let CardRuntime::PullRequests(pane) = runtime
+                && let Some(opened) = pane.opened_file.as_mut().filter(|opened| opened.owed)
+            {
+                if focused == Some(*card) {
+                    owing = focused;
+                } else {
+                    // The person left before it was drawn.
+                    opened.owed = false;
+                }
+            }
+        }
+        let Some(card) = owing else {
+            return Task::none();
+        };
+        let title = self.card_header_widget_id(card);
+        let target = self.card_keyboard_focus(card);
+        if target == title || !self.card_holds_keyboard(card) {
+            return Task::none();
+        }
+        if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
+            pane.opened_file = Some(OpenedFile { owed: false });
+        }
+        workspace_widget::focus_after_loading(title, target).map(cosmic::Action::App)
+    }
+
+    /// Gives the keyboard back to the file list of the focused pull request,
+    /// to the row of the file it shows now, which stepping may have changed.
+    /// `None` where no file was opened from there with the keyboard, or the
+    /// list is hidden.
+    pub(super) fn return_to_file_row(&mut self) -> Option<Task<Message>> {
+        let card = self.workspace.focused()?;
+        let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card) else {
+            return None;
+        };
+        pane.opened_file?;
+        if self.pane_content_inputs_blocked(card) || !self.pull_request_side_shown(card, pane) {
+            return None;
+        }
+        let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) else {
+            return None;
+        };
+        let row = pane.review.focus_file_row()?;
+        pane.opened_file = None;
+        Some(row.map(cosmic::Action::App))
     }
 
     /// Shows every pull request's description with its sections open, or
@@ -870,10 +964,10 @@ pub(super) fn not_created_notice(failure: &crate::process::ProcessFailure) -> Tr
     if let Some(refusal) = CreationRefusal::of(failure) {
         let message = match refusal {
             CreationRefusal::AlreadyOpen { url: Some(url) } => {
-                format!("This branch already has an open pull request: {url}")
+                format!("Your text is kept. This branch already has an open pull request: {url}")
             }
             CreationRefusal::AlreadyOpen { url: None } => {
-                "This branch already has an open pull request. Refresh to see it.".into()
+                "Your text is kept. This branch already has an open pull request. Refresh to see it.".into()
             }
             CreationRefusal::HeadMissing => "GitHub doesn't have this head branch. Check its name, or publish it from Changes, then try again.".into(),
             CreationRefusal::BaseMissing => {
@@ -942,7 +1036,9 @@ fn pull_request_refused(error: &crate::github_identity::GitHubValidationError) -
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{accessible_nodes, headless_renderer, pull_request_test_app};
+    use super::super::tests::{
+        accessible_nodes, headless_renderer, pull_request_test_app, task_focuses_from,
+    };
     use super::*;
     use crate::{
         pull_request_review::{Action, test_support as review},
@@ -959,6 +1055,11 @@ mod tests {
     /// Opens pull request 7, which changes `a.rs` and `b.rs`, in a pane of
     /// its own.
     fn open_review(app: &mut Cagents) -> CardId {
+        open_review_listing(app, &[])
+    }
+
+    /// [`open_review`], where GitHub has said that `unviewed` aren't viewed.
+    fn open_review_listing(app: &mut Cagents, unviewed: &[&str]) -> CardId {
         let (card, _) = app.add_pull_requests_card("/repo".into());
         let action = Action::Select(7);
         drop(app.update(Message::PullRequestReview { card, action }));
@@ -966,7 +1067,8 @@ mod tests {
             panic!("a pull request pane");
         };
         let files = ["a.rs", "b.rs"].map(|file| review::entry(file, ChangeKind::Modified));
-        let mut loaded = review::loaded(files.into(), Vec::new());
+        let marks = unviewed.iter().map(|file| review::remote_file(file, false));
+        let mut loaded = review::loaded(files.into(), marks.collect());
         loaded.pull_request = review::pull_request(7);
         loaded.range.number = 7;
         review::finish_load(&mut pane.review, loaded);
@@ -1300,6 +1402,204 @@ mod tests {
         send(&mut app, Action::ShowDescription(7));
         assert_eq!(app.focused_repository_card_with_find(), None);
         assert_eq!(app.focused_findable_repository_card(), None);
+    }
+
+    /// Enter on a file's row goes on to its diff once that is drawn, and
+    /// Escape there comes back to the row.
+    #[test]
+    fn a_file_opened_with_a_key_takes_the_keyboard_and_gives_it_back() {
+        let (mut app, _) = pull_request_test_app(&[7]);
+        drop(app.workspace.resize_viewport(3000.0));
+        let card = open_review(&mut app);
+        app.workspace.focus(card).unwrap();
+        assert!(app.return_to_file_row().is_none());
+
+        let action = Action::SelectFile(RepoPath::parse("a.rs").unwrap());
+        drop(app.update(Message::PullRequestReview { card, action }));
+        let owed = |app: &Cagents| pane(app, card).opened_file.map(|opened| opened.owed);
+        assert_eq!(owed(&app), Some(true), "the diff is still loading");
+        let title = app.card_header_widget_id(card);
+        let Some(CardRuntime::PullRequests(shown)) = app.cards.get_mut(&card) else {
+            panic!("a pull request pane");
+        };
+        repository_widget::test_support::finish_comparison(&mut shown.runtime, "old\n", "new\n");
+        let diff = repository_widget::diff_focus_id(card);
+        assert_eq!(app.card_keyboard_focus(card), diff);
+        let handed = app.settle_opened_file();
+        assert_eq!(task_focuses_from(handed, &diff, &title), (true, false));
+        assert_eq!(owed(&app), Some(false));
+
+        // Escape on a control of the toolbar isn't about the file.
+        escape_on(&mut app, None);
+        assert_eq!(owed(&app), Some(false));
+        escape_on(&mut app, Some(card));
+        assert_eq!(owed(&app), None);
+        assert!(app.return_to_file_row().is_none(), "it is on the row now");
+    }
+
+    /// Undo of a comment on another file opens that file. The comment takes the
+    /// keyboard once it is drawn, so nothing else may hold it until then.
+    #[test]
+    fn a_comment_taken_up_in_another_file_takes_the_keyboard_there() {
+        use cosmic::iced::widget::text_editor::{Action as Type, Edit};
+        use pull_request_review::discussion_ui::Action as Discussion;
+
+        let (mut app, _) = pull_request_test_app(&[7]);
+        drop(app.workspace.resize_viewport(3000.0));
+        let card = open_review(&mut app);
+        app.workspace.focus(card).unwrap();
+        let send = |app: &mut Cagents, action| {
+            drop(app.update(Message::PullRequestReview { card, action }));
+        };
+        let select = |file| Action::SelectFile(RepoPath::parse(file).unwrap());
+        send(&mut app, select("a.rs"));
+        for action in [
+            Discussion::BeginFile("a.rs".into()),
+            Discussion::Composer(Type::Edit(Edit::Insert('?'))),
+            Discussion::Cancel,
+        ] {
+            send(&mut app, Action::Discussion(action));
+        }
+        send(&mut app, select("b.rs"));
+        let Some(CardRuntime::PullRequests(shown)) = app.cards.get_mut(&card) else {
+            panic!("a pull request pane");
+        };
+        shown.opened_file = None;
+
+        send(&mut app, Action::Discussion(Discussion::Undo));
+        let shown = pane(&app, card);
+        assert_eq!(
+            shown.review.selected(),
+            RepoPath::parse("a.rs").ok().as_ref()
+        );
+        assert!(
+            shown.opened_file.is_none(),
+            "neither the title nor the diff"
+        );
+        let Some(CardRuntime::PullRequests(shown)) = app.cards.get_mut(&card) else {
+            panic!("a pull request pane");
+        };
+        assert_eq!(shown.review.changes_read(card, &shown.runtime).units(), 0);
+        repository_widget::test_support::finish_comparison(&mut shown.runtime, "old\n", "new\n");
+        assert_ne!(shown.review.changes_read(card, &shown.runtime).units(), 0);
+    }
+
+    /// A step to another file closes a comment nothing is written in. The
+    /// keyboard goes from its box to that file's diff, or from the first file
+    /// to the title over the description.
+    #[test]
+    fn a_step_out_of_an_empty_comment_takes_the_keyboard_along() {
+        use pull_request_review::discussion_ui::Action as Discussion;
+
+        let steps = [
+            (Action::NextChange, Some("b.rs")),
+            (Action::NextFile, Some("b.rs")),
+            (Action::NextUnviewed, Some("b.rs")),
+            (Action::MarkViewedAndAdvance, Some("b.rs")),
+            (Action::PreviousFile, None),
+        ];
+        let steps = steps
+            .iter()
+            .flat_map(|step| [true, false].map(|comments| (step, comments)));
+        for ((step, leads_to), comments) in steps {
+            let (mut app, _) = pull_request_test_app(&[7]);
+            drop(app.workspace.resize_viewport(3000.0));
+            let card = open_review_listing(&mut app, &["a.rs", "b.rs"]);
+            app.workspace.focus(card).unwrap();
+            let action = Action::SelectFile(RepoPath::parse("a.rs").unwrap());
+            drop(app.update(Message::PullRequestReview { card, action }));
+            let Some(CardRuntime::PullRequests(shown)) = app.cards.get_mut(&card) else {
+                panic!("a pull request pane");
+            };
+            repository_widget::test_support::finish_comparison(
+                &mut shown.runtime,
+                "old\n",
+                "new\n",
+            );
+            shown.opened_file = None;
+            if comments {
+                let action = Action::Discussion(Discussion::BeginFile("a.rs".into()));
+                drop(app.update(Message::PullRequestReview { card, action }));
+            }
+            let action = step.clone();
+            drop(app.update(Message::PullRequestReview { card, action }));
+            let shown = pane(&app, card);
+            let selected = shown.review.selected().map(|path| path.display());
+            assert_eq!(selected.as_deref(), *leads_to, "{step:?}");
+            // Without a comment the keyboard stays where it was.
+            let owed = shown.opened_file.map(|opened| opened.owed);
+            assert_eq!(owed, comments.then_some(true), "{step:?}");
+        }
+    }
+
+    /// Presses Escape on a control in `pane`, or outside every pane, as the
+    /// window delivers it.
+    fn escape_on(app: &mut Cagents, pane: Option<CardId>) {
+        use cosmic::iced::advanced::widget::{Tree, operation::focusable};
+        use cosmic::iced::advanced::{Layout, Shell, clipboard, layout};
+
+        let escape = super::super::tests::KeyPress::named(keyboard::key::Named::Escape);
+        let control = widget::Id::new("the control in use");
+        let button: Element<'_, ()> = widget::button::text("Press")
+            .id(control.clone())
+            .on_press(())
+            .into();
+        let button = match pane {
+            Some(card) => {
+                widget::id_container(button, workspace_widget::card_widget_id(card)).into()
+            }
+            None => button,
+        };
+        let mut window = crate::input_trace::observe(button, &app.input_focus.input_trace);
+        let renderer = headless_renderer();
+        let viewport = iced::Rectangle::with_size(iced::Size::new(300.0, 300.0));
+        let mut tree = Tree::new(&window);
+        let node = window.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, viewport.size()),
+        );
+        window.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut focusable::focus::<()>(control),
+        );
+        window.as_widget_mut().update(
+            &mut tree,
+            &iced::Event::Keyboard(escape.clone().event()),
+            Layout::new(&node),
+            iced::mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut Vec::new()),
+            &viewport,
+        );
+        drop(app.update(escape.message(false)));
+    }
+
+    /// Each pane gives the keyboard back to its own list, whatever was opened
+    /// in another since.
+    #[test]
+    fn two_panes_each_return_to_their_own_file_row() {
+        let (mut app, _) = pull_request_test_app(&[7]);
+        drop(app.workspace.resize_viewport(3000.0));
+        let cards = [open_review(&mut app), open_review(&mut app)];
+        // A pane still sliding in is too narrow to show its files.
+        app.workspace.tick(std::time::Duration::from_secs(1));
+        for card in cards {
+            app.workspace.focus(card).unwrap();
+            let action = Action::SelectFile(RepoPath::parse("a.rs").unwrap());
+            drop(app.update(Message::PullRequestReview { card, action }));
+        }
+        let owed =
+            |app: &Cagents| cards.map(|card| pane(app, card).opened_file.map(|opened| opened.owed));
+        assert_eq!(owed(&app), [Some(false), Some(true)]);
+        for card in cards {
+            app.workspace.focus(card).unwrap();
+            assert!(app.return_to_file_row().is_some());
+            assert!(app.return_to_file_row().is_none(), "it returns once");
+        }
     }
 
     /// The keys and the toolbar both go on from a file's last change to the next

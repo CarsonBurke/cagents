@@ -29,6 +29,7 @@ pub struct TextInput<'a, Message> {
     on_input: Option<Rc<dyn Fn(String) -> Message + 'a>>,
     on_focus: Option<Message>,
     combobox: Option<Combobox>,
+    fresh_enter: bool,
 }
 
 /// What a field that keeps focus while its keys move a highlight says of
@@ -90,6 +91,7 @@ impl<'a, Message: Clone + 'static> TextInput<'a, Message> {
             on_input: None,
             on_focus: None,
             combobox: None,
+            fresh_enter: false,
         }
     }
     /// The search field of a picker that keeps keyboard focus while its
@@ -146,6 +148,13 @@ impl<'a, Message: Clone + 'static> TextInput<'a, Message> {
         } else {
             self
         }
+    }
+    /// Submits on an Enter pressed for it and not on the repeats of one held
+    /// down, which may have been pressed for something else: for a form whose
+    /// submission can't be taken back.
+    pub fn submit_on_fresh_enter(mut self) -> Self {
+        self.fresh_enter = true;
+        self
     }
     pub fn on_focus(mut self, message: Message) -> Self {
         self.inner = self.inner.on_focus(message.clone());
@@ -225,6 +234,18 @@ fn character_to_grapheme(text: &str, index: usize) -> Option<usize> {
     }
     text.grapheme_indices(true)
         .position(|(byte, _)| byte == offset)
+}
+/// Whether `event` is a repeat of an Enter that is held down.
+fn is_repeated_enter(event: &Event) -> bool {
+    use cosmic::iced::keyboard::{self, Key, key::Named};
+    matches!(
+        event,
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(Named::Enter),
+            repeat: true,
+            ..
+        })
+    )
 }
 fn bounds(rect: Rectangle) -> Rect {
     Rect::new(
@@ -524,6 +545,17 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextInput<'_
                 shell.request_redraw();
                 return;
             }
+        }
+        if self.fresh_enter
+            && !shell.is_event_captured()
+            && is_repeated_enter(event)
+            && tree.children[0]
+                .state
+                .downcast_ref::<widget::text_input::State>()
+                .is_focused()
+        {
+            shell.capture_event();
+            return;
         }
         if crate::input_trace::resizes_beside(event, layout.bounds(), cursor) {
             return;
@@ -877,6 +909,30 @@ mod tests {
         });
         assert!(doubled, "{:?} is selected", primary.0);
         assert_eq!(value, NAME);
+    }
+
+    /// As in the text editor: every point of a word selects it alone, its
+    /// outer letters' outer halves too.
+    #[test]
+    fn a_double_click_in_a_field_takes_only_the_word_under_it() {
+        let mut words = Vec::new();
+        for x in (1..90).step_by(2).map(|x| x as f32) {
+            let mut value = "foo bar".to_owned();
+            let mut tree = typed_tree(&value);
+            let mut primary = PrimarySelection(String::new());
+            // A press too late to be the second of a double click is a first.
+            let doubled = (0..20).any(|_| {
+                for event in [pressed(mouse::Button::Left), released()] {
+                    typed(&mut value, false, &mut tree, &mut primary, x, event);
+                }
+                !primary.0.is_empty()
+            });
+            assert!(doubled, "at {x}");
+            if words.last() != Some(&primary.0) {
+                words.push(primary.0);
+            }
+        }
+        assert_eq!(words, ["foo", "bar"]);
     }
 
     #[test]

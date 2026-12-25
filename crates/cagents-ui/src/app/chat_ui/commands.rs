@@ -40,6 +40,7 @@
 use super::*;
 use crate::model::{BootId, MessageSending, UnconfirmedMessage};
 use std::collections::VecDeque;
+use unsent_answers::AskedField;
 
 /// How long a model or permission mode the provider took reads as chosen
 /// while the conversation still reports the one before it. A provider
@@ -74,6 +75,12 @@ pub(super) struct PendingCommand {
     pub(super) recall: Option<String>,
     pub(super) id: u64,
     pub(super) request: Option<String>,
+    /// What that request asked as this command answered it. Another can have
+    /// its ID by the time the outcome is known.
+    pub(super) asked: Vec<AskedField>,
+    /// That request as the reader answered it, which has to be the one open
+    /// when this command goes.
+    pub(super) answered: Option<Box<chat::Request>>,
     /// The first user prompt, used to name a new channel once locally queued.
     pub(super) first_prompt: Option<(String, bool)>,
     /// The provider conversation and storage selected for the prompt.
@@ -142,6 +149,8 @@ impl PendingCommand {
             recall: None,
             id,
             request: command.answered_request().map(str::to_owned),
+            asked: Vec::new(),
+            answered: None,
             first_prompt,
             prompt_source: None,
             choice: Choice::of(command),
@@ -199,7 +208,16 @@ impl PendingCommand {
 
     /// Whether this command moves the transcript window to an item.
     pub(super) fn seeks(&self) -> bool {
-        matches!(self.repeat, Some(Command::Seek { .. }))
+        self.sought().is_some()
+    }
+
+    /// The item this command moves the transcript window to, by its place in
+    /// the conversation.
+    pub(super) fn sought(&self) -> Option<u64> {
+        match self.repeat {
+            Some(Command::Seek { index }) => Some(index),
+            _ => None,
+        }
     }
 
     /// Marks this command as carrying the held follow-ups `ids`, which
@@ -587,9 +605,10 @@ impl Outgoing {
     /// or among those held for later, or it never will. A turn started and
     /// finished since has had this message's place in it; a reader looking
     /// at earlier history sees it arrive out of view; an exited conversation
-    /// shows nothing more. A message steered into a turn has had its place
-    /// once that turn is over. A snapshot without its items, as a hidden
-    /// chat's is, can only show where the message is held.
+    /// shows nothing more, and is asked [`Self::went_down_in`] first. A
+    /// message steered into a turn has had its place once that turn is over.
+    /// A snapshot without its items, as a hidden chat's is, can only show
+    /// where the message is held.
     fn settled_by(&self, snapshot: &Snapshot, items: bool) -> bool {
         self.reached(snapshot, items)
             || (snapshot.turn_generation > self.turns && !snapshot.busy)
@@ -626,16 +645,38 @@ impl Outgoing {
         reads(text) || reads(&completion::invocations(text, &snapshot.skills))
     }
 
-    /// Whether `snapshot` shows the provider gone, or its turn failed, before
-    /// this message, steered into that turn, had its place in it.
+    /// Whether `snapshot` shows the provider gone before this message had its
+    /// place in the conversation, or the turn it was steered into failed. A
+    /// provider can take a message, and even begin its turn, before it keeps
+    /// it: Codex does. One held for later comes back with the others held.
     fn went_down_in(&self, snapshot: &Snapshot, items: bool) -> bool {
-        self.mode == PromptMode::Steer
-            && !self.reached(snapshot, items)
-            && (snapshot.exited
-                || (snapshot.generation > self.generation
-                    && !snapshot.busy
-                    && snapshot.error.is_some()
-                    && snapshot.error != self.error))
+        if self.reached(snapshot, items) {
+            return false;
+        }
+        match self.mode {
+            PromptMode::Steer => {
+                snapshot.exited
+                    || (snapshot.generation > self.generation
+                        && !snapshot.busy
+                        && snapshot.error.is_some()
+                        && snapshot.error != self.error)
+            }
+            PromptMode::Send => {
+                snapshot.exited
+                    && snapshot.generation > self.generation
+                    && !self.turn_over_in(snapshot)
+            }
+            PromptMode::Queue => false,
+        }
+    }
+
+    /// Whether `snapshot`, of a provider that is gone, shows that the turn
+    /// this message started was over by then. A long turn leaves the message
+    /// before the window, so the items alone can't tell. A provider is parked
+    /// only with nothing in hand, and a turn cut off has no finish.
+    fn turn_over_in(&self, snapshot: &Snapshot) -> bool {
+        snapshot.provider_parked
+            || (snapshot.turn_generation > self.turns && snapshot.finished_at.is_some())
     }
 
     /// The command that sends this message.
@@ -1033,12 +1074,17 @@ impl Commands {
             .any(|pending| pending.request.as_deref() == Some(request))
     }
 
-    /// The requests whose answer has left for the provider.
-    pub(super) fn sent_answers(&self) -> impl Iterator<Item = &str> {
+    /// Whether an answer to `question` is on its way.
+    pub(super) fn answering_field(&self, question: &AskedField) -> bool {
+        self.iter().any(|pending| pending.asked.contains(question))
+    }
+
+    /// The questions whose answer has left for the provider.
+    pub(super) fn sent_answers(&self) -> impl Iterator<Item = &AskedField> {
         self.in_flight
             .iter()
             .chain(&self.ahead)
-            .filter_map(|pending| pending.request.as_deref())
+            .flat_map(|pending| &pending.asked)
     }
 
     /// Whether a command is carrying held follow-ups to the provider.
@@ -1223,6 +1269,30 @@ impl Commands {
             )
         });
         self.waiting.extend(later);
+        withdrawn
+    }
+
+    /// Withdraws the waiting answers whose request's ID is another's among
+    /// `requests`, those open now. One whose request is gone still goes, and
+    /// the provider says so.
+    pub(super) fn withdraw_misdirected(
+        &mut self,
+        requests: &[chat::Request],
+    ) -> Vec<PendingCommand> {
+        let mut withdrawn = Vec::new();
+        for (pending, command) in std::mem::take(&mut self.waiting) {
+            let misdirected = pending.answered.as_ref().is_some_and(|read| {
+                requests
+                    .iter()
+                    .find(|open| open.id == read.id)
+                    .is_some_and(|open| !unsent_answers::takes_answer(read, open, &command))
+            });
+            if misdirected {
+                withdrawn.push(pending);
+            } else {
+                self.waiting.push_back((pending, command));
+            }
+        }
         withdrawn
     }
 
@@ -3625,14 +3695,19 @@ mod tests {
     /// Steers `text` into the turn `snapshot` shows, which the provider takes
     /// in the computer's run "first".
     fn steered(text: &str, snapshot: &Snapshot) -> Commands {
+        taken(text, PromptMode::Steer, snapshot)
+    }
+
+    /// The same for a message that goes by `mode`.
+    fn taken(text: &str, mode: PromptMode, snapshot: &Snapshot) -> Commands {
         let mut commands = Commands::default();
-        let mut outgoing = Outgoing::new(text.into(), Vec::new(), PromptMode::Steer, snapshot);
+        let mut outgoing = Outgoing::new(text.into(), Vec::new(), mode, snapshot);
         outgoing.leaves_after(snapshot, true);
         outgoing.service = Some(daemon_of("first"));
         let command = Command::Prompt {
             text: text.into(),
             attachments: Vec::new(),
-            mode: PromptMode::Steer,
+            mode,
         };
         let mut pending = PendingCommand::new(1, &command);
         pending.outgoing = Some(outgoing);
@@ -3729,6 +3804,67 @@ mod tests {
                 assert!(commands.unconfirmed().is_empty());
             }
         }
+    }
+
+    /// Codex takes a message, and may begin its turn, before it keeps it: a
+    /// Codex that goes down in between takes the message with it.
+    #[test]
+    fn a_sent_message_outlives_the_provider_that_took_it() {
+        let mut before = third_turn(&["Fix the tests"]);
+        before.busy = false;
+        for began in [false, true] {
+            for items in [true, false] {
+                let mut commands = taken("Now the docs", PromptMode::Send, &before);
+                let mut exited = before.clone();
+                exited.generation += 1;
+                exited.turn_generation += u64::from(began);
+                exited.exited = true;
+                assert!(commands.settle(&exited, items).failed.is_empty());
+                assert!(commands.take_accepted_changed());
+                assert_eq!(commands.accepted().count(), 0);
+                assert_eq!(commands.unconfirmed().len(), 1);
+                assert!(commands.unconfirmed()[0].outgoing.lost);
+                assert!(commands.ask_unconfirmed().is_empty());
+
+                // Let go of once the conversation shows it after all.
+                let mut shown = exited.clone();
+                shown.turn_generation = before.turn_generation + 1;
+                shown.items.push(user_text("u-1", "Now the docs"));
+                let _ = commands.settle(&shown, true);
+                assert!(commands.unconfirmed().is_empty());
+            }
+        }
+
+        // The turn it started was over before the provider went, and too long
+        // for the window to reach back to it.
+        let mut finished = before.clone();
+        finished.generation += 1;
+        finished.turn_generation += 1;
+        finished.exited = true;
+        finished.has_earlier = true;
+        finished.items.clear();
+        let mut parked = finished.clone();
+        parked.provider_parked = true;
+        finished.finished_at = Some(1);
+        for over in [parked, finished] {
+            for items in [true, false] {
+                let mut commands = taken("Now the docs", PromptMode::Send, &before);
+                assert!(commands.settle(&over, items).failed.is_empty());
+                assert_eq!(commands.accepted().count(), 0);
+                assert!(commands.unconfirmed().is_empty());
+            }
+        }
+
+        // Shown before the provider went, it is where it belongs.
+        let mut commands = taken("Now the docs", PromptMode::Send, &before);
+        let mut exited = before.clone();
+        exited.generation += 1;
+        exited.turn_generation += 1;
+        exited.exited = true;
+        exited.items.push(user_text("u-1", "Now the docs"));
+        let _ = commands.settle(&exited, true);
+        assert_eq!(commands.accepted().count(), 0);
+        assert!(commands.unconfirmed().is_empty());
     }
 
     /// Another message queued behind a steered one says nothing of whether the

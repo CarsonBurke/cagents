@@ -747,6 +747,9 @@ impl Cagents {
         if runtime.is_draft() {
             return self.route_chat_draft(target);
         }
+        if mode != PromptMode::Steer && runtime.sends_by_reconnecting() {
+            return self.send_once_connected(target, mode);
+        }
         if runtime.can_send_after_idle_resume()
             || runtime.sends_by_reconnecting()
             || runtime.sends_by_resuming_saved()
@@ -774,25 +777,7 @@ impl Cagents {
                     },
                 );
             }
-            let id = runtime.next_written;
-            runtime.next_written += 1;
-            let text = runtime.composer.text().trim_end().to_owned();
-            let attachments = runtime.take_attachments();
-            runtime.finish_history_walk_after_send(&attachments);
-            let anchor = runtime.held_prompt_anchor();
-            runtime
-                .followups
-                .push(Followup::new(id, text, attachments, anchor));
-            // Written since any stop, it goes, and what waited for the
-            // reader goes with it.
-            if runtime.snapshot.busy && !runtime.snapshot.stopping() {
-                runtime.followups_stopped = false;
-            } else {
-                runtime.release_followups(runtime.snapshot.turn_generation);
-            }
-            runtime.error = None;
-            runtime.note_written();
-            let _ = runtime.present();
+            runtime.queue_written(false);
             let busy = runtime.turn_under_way();
             let continued = self.update_resume_continued(target.card);
             let dispatched = if busy {
@@ -962,6 +947,7 @@ impl Cagents {
             runtime.session.terminal = Some(Box::new(terminal.clone()));
         }
         let session = runtime.session.clone();
+        let chat = session.id;
         if preserve {
             // Save the confirmed thread and console for local conversion.
             // The daemon publishes the managed pane's final surface.
@@ -973,6 +959,8 @@ impl Cagents {
         }
         let kept = self.keep_chat_on_terminal_return(target.card, terminal.id, None);
         if !preserve {
+            // The words of its answers are with what was kept, which comes back.
+            self.forget_unsent_answers(target.card, chat);
             self.stash_unsent_chat(target.card);
         }
         if preserve && let Some(CardRuntime::Chat(mut runtime)) = self.cards.remove(&target.card) {

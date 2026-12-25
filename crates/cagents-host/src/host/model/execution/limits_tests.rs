@@ -154,6 +154,36 @@ fn a_held_run_is_sent_only_what_carries_it_on() {
     assert_eq!(registry.run_ahead_of(queued).unwrap(), None);
 }
 
+/// What waits behind a run at its limit waits for what that run does, until it
+/// goes on. The run itself was given to its provider, so it isn't listed.
+#[test]
+fn a_run_behind_a_limited_one_waits_for_usage() {
+    use crate::chat::waiting_work::For;
+    let (mut registry, _directory, spawn) = fixture();
+    let (head, queued) = stopped_at_limit(&mut registry, &spawn, 5);
+    let waits = |registry: &Registry| -> Vec<_> {
+        registry
+            .waiting_agent_runs(head.agent.id)
+            .unwrap()
+            .into_iter()
+            .map(|run| (run.id, run.waits))
+            .collect()
+    };
+    assert_eq!(waits(&registry), [(queued, For::Usage)]);
+    // An automation's run is held for its sign-in or for capacity too.
+    registry
+        .db
+        .execute(
+            "UPDATE agent_run_limits
+             SET result = json_set(result, '$.diagnostic', 'authentication_error: invalid credentials')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(waits(&registry), [(queued, For::Access)]);
+    go_on(&mut registry, head.run.id, 6);
+    assert_eq!(waits(&registry), [(queued, For::Turn)]);
+}
+
 fn said(text: &str, input_tokens: u64, output_tokens: u64) -> ResultSummary {
     ResultSummary {
         text: text.into(),
@@ -389,6 +419,34 @@ fn a_message_refused_before_it_was_read_still_arrives() {
     assert_eq!(message_state(&registry, &message), Mail::Pending);
 }
 
+/// So does one whose run someone stopped as its provider refused it.
+#[test]
+fn a_message_refused_as_its_run_is_stopped_still_arrives() {
+    use crate::agent_execution::mailbox::State as Mail;
+    let (mut registry, _directory, mut spawn) = fixture();
+    let Destination::New(spec) = &mut spawn.destination else {
+        unreachable!()
+    };
+    spec.provider = Provider::Codex;
+    let (head, source) = agent_in_a_turn(&mut registry, &spawn);
+    let (message, queued) = message_run(&mut registry, &head.agent, &source, 3);
+    report(
+        &mut registry,
+        head.run.id,
+        State::Succeeded,
+        Default::default(),
+        4,
+    );
+    let run = queued.run.id;
+    assert!(claim(&mut registry, run, 5));
+    start(&mut registry, run, 6);
+    registry.ask_agent_to_stop(source.id(), true).unwrap();
+    report(&mut registry, run, State::Failed, refused(), 7);
+    let ended = registry.agent_run(run).unwrap();
+    assert_eq!((ended.state, ended.result), (State::Cancelled, refused()));
+    assert_eq!(message_state(&registry, &message), Mail::Pending);
+}
+
 /// A run that can't go on ends as though nothing had held it.
 #[test]
 fn a_run_given_up_fails_with_the_limit_that_stopped_it() {
@@ -466,6 +524,68 @@ fn an_interrupt_ends_a_run_a_limit_stopped() {
         assert!(!registry.held_run_may_go_on(run).unwrap());
         assert_eq!(registry.run_ahead_of(queued).unwrap(), None);
     }
+}
+
+/// Someone's stop stands though the limit is what their provider reports, as
+/// where it hit that before it heard of the stop. One it refused was none.
+#[test]
+fn a_run_asked_to_stop_does_not_go_on_after_a_limit() {
+    for refused in [false, true] {
+        let (mut registry, _directory, spawn) = fixture();
+        let (run, queued) = at_work(&mut registry, &spawn);
+        let chat = chat(&registry, run);
+        registry.ask_agent_to_stop(chat, true).unwrap();
+        if refused {
+            registry.ask_agent_to_stop(chat, false).unwrap();
+        }
+        report(&mut registry, run, State::Failed, limited(), 5);
+        let reported = registry.agent_run(run).unwrap();
+        assert_eq!(registry.agent_run_is_held(run).unwrap(), refused);
+        if refused {
+            assert_carries_on(&registry, &reported, queued);
+            continue;
+        }
+        assert_eq!(reported.state, State::Cancelled);
+        assert_eq!(reported.result, limited());
+        assert_eq!(reported.finished_ms, Some(5));
+        assert!(!registry.agent_run_resumes_after_update(run).unwrap());
+        assert_eq!(registry.run_ahead_of(queued).unwrap(), None);
+    }
+}
+
+/// An update asks the provider to stop as well, for the run to go on.
+#[test]
+fn a_run_an_update_stops_goes_on_after_a_limit() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (run, queued) = at_work(&mut registry, &spawn);
+    let agent = registry.agent_run(run).unwrap().agent;
+    let chat = chat(&registry, run);
+    assert_eq!(
+        registry.mark_update_suspension(agent, 4).unwrap(),
+        Some(run)
+    );
+    registry.ask_agent_to_stop(chat, true).unwrap();
+    report(&mut registry, run, State::Failed, limited(), 5);
+    assert!(registry.agent_run_is_held(run).unwrap());
+    assert_carries_on(&registry, &registry.agent_run(run).unwrap(), queued);
+}
+
+/// 2 says that nobody knows whether a run was asked to stop. It goes on, as it
+/// did when no stop was kept.
+#[test]
+fn a_run_not_known_to_be_stopped_goes_on_after_a_limit() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (run, queued) = at_work(&mut registry, &spawn);
+    registry
+        .db
+        .execute(
+            "UPDATE agent_runs SET stop_asked = 2 WHERE id = ?1",
+            [run.to_string()],
+        )
+        .unwrap();
+    report(&mut registry, run, State::Failed, limited(), 5);
+    assert!(registry.agent_run_is_held(run).unwrap());
+    assert_carries_on(&registry, &registry.agent_run(run).unwrap(), queued);
 }
 
 /// Its provider had its prompt and may have changed files, so however it is

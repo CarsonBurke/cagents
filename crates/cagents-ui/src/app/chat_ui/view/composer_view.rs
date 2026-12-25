@@ -135,14 +135,21 @@ impl Runtime {
         } else {
             "without stopping the turn."
         };
+        let others = self.turn_running() && self.waiting_work.outlasts_stop();
+        let (queued, messages) = if others {
+            ("Your queued messages", "your queued messages")
+        } else {
+            ("Queued messages", "queued messages")
+        };
         let queued = match (returns, self.can_send_now()) {
             (true, true) => Some(format!(
-                "Queued messages return to the composer. Send now delivers them {spared}"
+                "{queued} return to the composer. Send now delivers them {spared}"
             )),
-            (true, false) => Some("Queued messages return to the composer.".to_owned()),
-            (false, true) => Some(format!("Send now delivers queued messages {spared}")),
+            (true, false) => Some(format!("{queued} return to the composer.")),
+            (false, true) => Some(format!("Send now delivers {messages} {spared}")),
             (false, false) => None,
         };
+        let others = others.then(|| "What others sent stays queued.".to_owned());
         // Stop leaves the turn's background subagents at work where the
         // provider spares them; each has its own Stop.
         let running_on = self
@@ -178,7 +185,7 @@ impl Runtime {
                 .note("Unsent messages return to the composer.")
         }
         .shortcut("Escape");
-        let notes = [running_on, queued].into_iter().flatten();
+        let notes = [running_on, queued, others].into_iter().flatten();
         let tooltip = notes
             .filter(|_| !stopping)
             .fold(tooltip, crate::interaction::RichTip::note);
@@ -1239,29 +1246,22 @@ impl Runtime {
             // Manual choices are made before the first message. Automatic
             // routing can hand off later at a safe idle boundary.
             //
-            // The glyph alone says nothing to a screen reader, so it carries
-            // the figure, and the account's name too wherever the caption
-            // beside it may be cut short or left out.
-            let avatar = match (fit == FooterFit::Wide, gauge) {
-                (true, None) => glyph(true),
-                (true, Some(gauge)) => {
-                    crate::ui_controls::labelled(glyph(true), gauge.label.clone())
-                }
-                (false, None) => crate::ui_controls::labelled(
-                    glyph(true),
-                    format!("Account: {}", accounts.current),
-                ),
-                (false, Some(gauge)) => crate::ui_controls::labelled(
-                    glyph(true),
-                    format!("Account: {}, {}", accounts.current, gauge.label),
-                ),
+            // The glyph says nothing to a screen reader and the name beside
+            // it may be cut short or left out, so the two are one node that
+            // says both, which the tooltip then describes.
+            let words = match gauge {
+                Some(gauge) => format!("Account: {}, {}", accounts.current, gauge.label),
+                None => format!("Account: {}", accounts.current),
             };
             return crate::interaction::tooltip_above(
-                footer_cell(
-                    widget::row::with_children(std::iter::once(avatar).chain(named.then(label)))
-                        .spacing(step::GAP_XS)
-                        .align_y(Alignment::Center),
-                ),
+                footer_cell(crate::ui_controls::labelled(
+                    widget::row::with_children(
+                        std::iter::once(glyph(true)).chain(named.then(label)),
+                    )
+                    .spacing(step::GAP_XS)
+                    .align_y(Alignment::Center),
+                    words,
+                )),
                 usage(
                     crate::interaction::RichTip::new(accounts.current.to_owned()).note(
                         if self.session.launch.provider == Provider::Antigravity && !self.is_draft() {
@@ -1328,10 +1328,7 @@ impl Runtime {
         let tip = if fit == FooterFit::Wide {
             tip
         } else {
-            tip.row(crate::interaction::TipRow::new(
-                "Account",
-                accounts.current.to_owned(),
-            ))
+            tip.row(crate::interaction::TipRow::new("Account", accounts.current.to_owned()).named())
         };
         let tip = match self.rerouted(&accounts) {
             Some(why) => tip.note(why),
@@ -1544,7 +1541,7 @@ impl Runtime {
         let tight = fit == FooterFit::Tight;
         let limit = fit.label_limit();
         let mut tooltip = if tight || label.chars().count() > limit {
-            tip.row(crate::interaction::TipRow::new("Model", label.to_string()))
+            tip.row(crate::interaction::TipRow::new("Model", label.to_string()).named())
         } else {
             tip
         };
@@ -1760,11 +1757,7 @@ pub(super) fn send_changes_control<'a>(
     enter_sends: bool,
     submit: Action,
 ) -> Element<'a, Message> {
-    let chord = if enter_sends {
-        "Enter".to_owned()
-    } else {
-        format!("{}+Enter", crate::settings::ModifierNames::CURRENT.primary)
-    };
+    let chord = send_chord(enter_sends);
     crate::interaction::tooltip_above(
         crate::ui_controls::button::primary("Send changes")
             .compact()

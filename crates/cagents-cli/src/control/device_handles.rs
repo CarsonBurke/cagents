@@ -2,12 +2,18 @@
 //! `--device DEVICE` with the bare handle does. Neither a name nor an ID has a
 //! colon, so nothing on this computer is named so.
 
-use cagents::control::grammar::agents::AgentCommand;
+use std::collections::BTreeMap;
+
+use cagents::{
+    agent_execution::{Authority, Lineage},
+    control::grammar::agents::AgentCommand,
+    device_trust::{DeviceSessions, ElsewhereRow},
+};
 
 use super::{AppError, TopCommand};
 
 /// The handles `command` names sessions, agents or runs by.
-fn handles(command: &mut TopCommand) -> &mut [String] {
+pub(super) fn handles(command: &mut TopCommand) -> &mut [String] {
     use std::slice::from_mut;
     match command {
         TopCommand::Send(arguments) => from_mut(&mut arguments.to),
@@ -18,11 +24,11 @@ fn handles(command: &mut TopCommand) -> &mut [String] {
         TopCommand::Agent { command } => match command {
             AgentCommand::Send { agent, .. }
             | AgentCommand::Status { agent, .. }
-            | AgentCommand::Requests { agent }
             | AgentCommand::Answer { agent, .. }
             | AgentCommand::Interrupt { agent, .. }
             | AgentCommand::Set { agent, .. } => from_mut(agent),
-            AgentCommand::Close { agent, .. } => agent.as_mut_slice(),
+            AgentCommand::Requests { agent, .. } => agent.as_mut_slice(),
+            AgentCommand::Close { agents, .. } => agents,
             AgentCommand::Wait { handles, .. } => handles,
             _ => &mut [],
         },
@@ -83,9 +89,30 @@ pub(super) fn take(
     Ok(Some(device))
 }
 
+/// The fewest characters of an ID that name what has it.
+const MIN_ID: usize = 4;
+/// The most of a list a refusal gives.
+const NAMED: usize = 5;
+
+/// Adds to `message`, where it says that this computer has nothing by one of
+/// `handles`, how to name what a linked device lists by it, or else how to
+/// name something on a saved device.
+pub(super) fn elsewhere(message: &mut String, handles: &[String]) {
+    let Some(missing) = Missing::from(message, handles) else {
+        return;
+    };
+    let saved = saved();
+    if saved.is_empty() {
+        return;
+    }
+    let hint = missing.hint(&saved, &listed());
+    message.truncate(message.trim_end_matches('.').len());
+    message.push_str(&hint);
+}
+
 /// The saved devices something missing here might be on: none when the command
 /// already looked on one.
-pub(super) fn others() -> Vec<String> {
+fn saved() -> Vec<String> {
     if cagents::device::is_remote() {
         return Vec::new();
     }
@@ -93,41 +120,157 @@ pub(super) fn others() -> Vec<String> {
     devices.into_iter().map(|device| device.name).collect()
 }
 
-/// Adds where else to look to `message` when it says that this computer has
-/// nothing by the handle given and `devices` might.
-pub(super) fn elsewhere(message: &mut String, devices: &[String]) {
-    const NOT_HERE: &[&str] = &[
-        "No recipient matches ",
-        "No session or agent matches ",
-        cagents::agent_execution::transcript::NO_SESSION,
-        "No open agent or run of yours is named or starts with ",
-    ];
-    let Some(first) = devices.first() else {
-        return;
-    };
-    if !NOT_HERE.iter().any(|start| message.starts_with(start)) {
-        return;
+/// What runs on the linked devices agents here may use, as far as the daemon
+/// that refused the handle can say.
+fn listed() -> Vec<DeviceSessions> {
+    super::connect_existing_daemon_client()
+        .ok()
+        .and_then(|mut client| client.elsewhere(Authority::from_environment()).ok()?)
+        .unwrap_or_default()
+}
+
+/// What a command takes a handle for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Takes {
+    /// A session or agent, by an ID or the agent's name.
+    Recipient,
+    /// One of the caller's agents or their runs, by an ID or the agent's name.
+    OwnAgent,
+    /// A session or agent, by an ID alone.
+    Id,
+}
+
+/// A handle this computer has nothing by.
+pub(super) struct Missing {
+    handle: String,
+    takes: Takes,
+}
+
+impl Missing {
+    /// The one of `handles` that `message` says is not here, if it does and
+    /// the command could take it on another computer.
+    pub(super) fn from(message: &str, handles: &[String]) -> Option<Self> {
+        const NOT_HERE: &[(&str, Takes)] = &[
+            ("No open agent or run of yours goes by ", Takes::OwnAgent),
+            ("No recipient matches ", Takes::Recipient),
+            // `compact` and `resume`, then `transcript`.
+            ("No session or agent matches ", Takes::Id),
+            (cagents::agent_execution::transcript::NO_SESSION, Takes::Id),
+        ];
+        let (takes, rest) = NOT_HERE
+            .iter()
+            .find_map(|(start, takes)| Some((*takes, message.strip_prefix(start)?)))?;
+        let plain = |handle: &String| handle.trim().to_ascii_lowercase();
+        let handle = match handles {
+            [only] => plain(only),
+            many => {
+                let rest = rest.trim_start().to_ascii_lowercase();
+                many.iter()
+                    .map(plain)
+                    .find(|handle| rest.starts_with(&format!("{handle};")))?
+            }
+        };
+        let id = |handle: &str| {
+            handle
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+        };
+        (takes != Takes::Id || id(&handle)).then_some(Self { handle, takes })
     }
-    let mut names = devices
-        .iter()
-        .take(5)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(", ");
-    if devices.len() > 5 {
-        names.push_str(" and others");
+
+    /// How to name it on one of the `saved` devices, going by the sessions
+    /// `listed` of the linked ones.
+    fn hint(&self, saved: &[String], listed: &[DeviceSessions]) -> String {
+        let mut found: Vec<String> = listed
+            .iter()
+            .filter(|device| saved.contains(&device.device))
+            .flat_map(|device| self.on(device))
+            .collect();
+        match found.as_slice() {
+            [] => {}
+            [only] => return format!(". It is on another computer: write `{only}` instead"),
+            many => {
+                let more = many.len() > NAMED;
+                found.truncate(NAMED);
+                let mut choices = format!("`{}`", found.join("` or `"));
+                if more {
+                    choices.push_str(" or another that `cagents ls --all` lists");
+                }
+                return format!(
+                    ". More than one on another computer matches it: write {choices} instead"
+                );
+            }
+        }
+        if let [only] = saved {
+            return format!(
+                ". If it is on {only}, write `{}` instead; `{} ls --all` lists what runs there",
+                on(only, &self.handle),
+                super::format::device_program(only)
+            );
+        }
+        let mut names = saved[..saved.len().min(NAMED)].join(", ");
+        if saved.len() > NAMED {
+            names.push_str(" and others");
+        }
+        format!(
+            ". If it is on another computer ({names}), write that computer's name and a colon before it, as in `DEVICE:{}`; `cagents --device DEVICE ls --all` lists what runs there",
+            self.handle
+        )
     }
-    message.truncate(message.trim_end_matches('.').len());
-    message.push_str(&format!(
-        ". If it is on another computer ({names}), write `{first}:` before it; `{} ls --all` lists what runs there",
-        super::format::device_program(first)
-    ));
+
+    /// What names it on `device`, by the full ID where the handle would name
+    /// more than one session there.
+    fn on(&self, device: &DeviceSessions) -> Vec<String> {
+        let found: BTreeMap<Lineage, String> = device
+            .rows
+            .iter()
+            .filter(|listed| self.names(listed))
+            .map(|ElsewhereRow { row, .. }| {
+                let id = match row.agent {
+                    Some(agent) if self.takes == Takes::OwnAgent => agent.to_string(),
+                    _ => row.session.to_string(),
+                };
+                (row.lineage, id)
+            })
+            .collect();
+        if found.len() == 1 {
+            return vec![on(&device.device, &self.handle)];
+        }
+        found.values().map(|id| on(&device.device, id)).collect()
+    }
+
+    /// Whether the command that missed it would take it for `listed` there.
+    fn names(&self, ElsewhereRow { row, yours }: &ElsewhereRow) -> bool {
+        let starts = |id: String| self.handle.len() >= MIN_ID && id.starts_with(&self.handle);
+        let named = self.takes != Takes::Id && row.name.as_deref() == Some(self.handle.as_str());
+        let agent = named || row.agent.is_some_and(|agent| starts(agent.to_string()));
+        if self.takes == Takes::OwnAgent {
+            return *yours && (agent || row.run.is_some_and(|run| starts(run.to_string())));
+        }
+        // No command that takes a handle takes a plain shell's.
+        let shell = row.terminal && row.provider.is_none();
+        !shell && (agent || starts(row.session.to_string()) || starts(row.lineage.to_string()))
+    }
+}
+
+/// `handle` on `device` as an argument.
+fn on(device: &str, handle: &str) -> String {
+    use super::format::shell_word;
+    if device.starts_with('-') {
+        // Before a handle it would read as a flag.
+        return format!("--device={} {}", shell_word(device), shell_word(handle));
+    }
+    shell_word(&format!("{device}:{handle}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cagents::control::grammar::Cli;
+    use cagents::{
+        control::grammar::Cli,
+        device_trust::{DirectoryRow, RelayState, RowOwner, RowState},
+        model::TerminalId,
+    };
 
     fn parse(arguments: &[&str]) -> TopCommand {
         Cli::parse_arguments(std::iter::once(&"cagents").chain(arguments))
@@ -221,24 +364,127 @@ mod tests {
         assert!(unknown.contains("\"stuido\""), "{unknown}");
     }
 
+    /// What a refusal of `handle` says beyond itself.
+    fn hinted(message: &str, handle: &str, saved: &[&str], listed: &[DeviceSessions]) -> String {
+        let saved: Vec<String> = saved.iter().map(|&name| name.to_owned()).collect();
+        Missing::from(message, &[handle.to_owned()])
+            .expect("nothing here matches")
+            .hint(&saved, listed)
+    }
+
+    fn device(name: &str, rows: Vec<ElsewhereRow>) -> DeviceSessions {
+        DeviceSessions {
+            device: name.into(),
+            state: RelayState::Connected,
+            rows,
+            left_out: 0,
+        }
+    }
+
+    /// Session `number` on a device, which an agent called `name` runs.
+    fn row(number: u128, name: Option<&str>, yours: bool) -> ElsewhereRow {
+        let session = TerminalId::from_uuid(uuid::Uuid::from_u128(number << 96));
+        ElsewhereRow {
+            row: DirectoryRow {
+                session,
+                lineage: Lineage(session),
+                agent: None,
+                run: None,
+                name: name.map(str::to_owned),
+                provider: Some("claude".into()),
+                title: None,
+                project: None,
+                terminal: false,
+                state: RowState::Idle,
+                owner: RowOwner::Person,
+            },
+            yours,
+        }
+    }
+
+    const NO_RECIPIENT: &str = "No recipient matches \"tests\". Use an agent name";
+    const NO_AGENT: &str =
+        "No open agent or run of yours goes by tests; `cagents agent list` lists them";
+
     #[test]
-    fn a_name_this_computer_lacks_says_how_to_reach_another() {
-        let devices = ["studio".to_owned(), "lab".to_owned()];
-        let told = |message: &str, devices: &[String]| {
-            let mut message = message.to_owned();
-            elsewhere(&mut message, devices);
-            message
-        };
-        let missing = "No recipient matches \"tests\". Use an agent name.";
-        let hinted = told(missing, &devices);
-        assert!(
-            hinted.contains(
-                "agent name. If it is on another computer (studio, lab), write `studio:`"
-            ),
-            "{hinted}"
+    fn a_handle_missing_here_is_named_on_each_device_that_lists_it() {
+        let lab = device("lab", vec![row(0x7c0f_ba49, Some("tests"), false)]);
+        let nas = device("nas", vec![row(0x7c0f_ba49, None, false)]);
+        let both = [lab.clone(), nas.clone()];
+        let saved = ["studio", "lab", "nas"];
+        assert_eq!(
+            hinted(NO_RECIPIENT, "Tests", &saved, &both),
+            ". It is on another computer: write `lab:tests` instead"
         );
-        assert_eq!(told(missing, &[]), missing);
-        let other = "The background service is stopping";
-        assert_eq!(told(other, &devices), other);
+        assert_eq!(
+            hinted(NO_RECIPIENT, "7c0fba49", &saved, &both),
+            ". More than one on another computer matches it: write `lab:7c0fba49` or `nas:7c0fba49` instead"
+        );
+        // One device's own matches are told apart by their IDs.
+        let twice = [device(
+            "lab",
+            vec![row(0x7c0f_0001, None, false), row(0x7c0f_0002, None, false)],
+        )];
+        assert_eq!(
+            hinted(NO_RECIPIENT, "7c0f", &saved, &twice),
+            ". More than one on another computer matches it: write `lab:7c0f0001-0000-0000-0000-000000000000` or `lab:7c0f0002-0000-0000-0000-000000000000` instead"
+        );
+        // An agent command takes only the caller's own there.
+        assert!(!hinted(NO_AGENT, "tests", &saved, &both).contains("`lab:tests`"));
+        let own = [device("lab", vec![row(1, Some("tests"), true)])];
+        assert!(hinted(NO_AGENT, "tests", &saved, &own).contains("`lab:tests`"));
+        // Nor does any take a plain shell, or a device that isn't saved.
+        let mut shell = row(0x7c0f_ba49, None, false);
+        shell.row.terminal = true;
+        shell.row.provider = None;
+        let shell = [device("lab", vec![shell])];
+        assert!(!hinted(NO_RECIPIENT, "7c0fba49", &saved, &shell).contains("`lab:"));
+        assert!(!hinted(NO_RECIPIENT, "tests", &["studio"], &both).contains("`lab:"));
+    }
+
+    /// `transcript`, `compact` and `resume` would refuse a name there too.
+    #[test]
+    fn a_command_that_takes_only_ids_is_not_sent_elsewhere_by_a_name() {
+        let transcript = |handle: &str| {
+            format!(
+                "{} {handle}; list them with `cagents ls --all`",
+                cagents::agent_execution::transcript::NO_SESSION
+            )
+        };
+        let other = |handle: &str| format!("No session or agent matches {handle}; list them");
+        for refusal in [&transcript as &dyn Fn(&str) -> String, &other] {
+            assert!(Missing::from(&refusal("tests"), &["tests".to_owned()]).is_none());
+            // A name that could be an ID is still not taken for one.
+            let lab = [device("lab", vec![row(0x7c0f_ba49, Some("cafe"), true)])];
+            let saved = ["studio", "lab"];
+            let named = hinted(&refusal("cafe"), "cafe", &saved, &lab);
+            assert!(!named.contains("lab:"), "{named}");
+            assert_eq!(
+                hinted(&refusal("7c0fba49"), "7c0fba49", &saved, &lab),
+                ". It is on another computer: write `lab:7c0fba49` instead"
+            );
+        }
+    }
+
+    #[test]
+    fn a_handle_no_device_lists_says_how_to_name_one_there() {
+        assert_eq!(
+            hinted(NO_RECIPIENT, "tests", &["studio"], &[]),
+            ". If it is on studio, write `studio:tests` instead; `cagents --device studio ls --all` lists what runs there"
+        );
+        let several = hinted(NO_RECIPIENT, "tests", &["studio", "lab"], &[]);
+        assert!(several.contains("(studio, lab)"), "{several}");
+        assert!(several.contains("`DEVICE:tests`"), "{several}");
+        for name in ["studio", "lab"] {
+            assert!(!several.contains(&format!("{name}:")), "{several}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_is_read_for_the_handle_it_is_about() {
+        let handles = ["lint".to_owned(), "Tests".to_owned()];
+        assert_eq!(Missing::from(NO_AGENT, &handles).unwrap().handle, "tests");
+        assert!(Missing::from("The background service is stopping", &handles).is_none());
+        assert!(Missing::from(NO_AGENT, &["lint".into(), "test".into()]).is_none());
     }
 }

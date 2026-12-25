@@ -38,8 +38,9 @@ impl Runtime {
                 .reader()
                 .and_then(|handle| handle.resident_snapshot_with_clock())
                 .is_some_and(|(snapshot, _)| {
-                    self.logical_prose
-                        .has_projected(self.with_kept_place(&snapshot))
+                    self.over_saved_view_already(&snapshot).is_some_and(|read| {
+                        self.logical_prose.has_projected(self.with_kept_place(read))
+                    })
                 })
     }
 
@@ -110,6 +111,7 @@ impl Runtime {
         source_clock: Option<chat::client::SourceClock>,
     ) -> TranscriptPass {
         let snapshot = self.over_saved_view(snapshot);
+        self.send_now_unanswered = self.leaves_send_now_unanswered(&snapshot);
         if self.outlived_error(&snapshot) {
             self.error = None;
         }
@@ -118,6 +120,8 @@ impl Runtime {
         // number it first appeared with for as long as it stays listed.
         self.child_ordinals.observe(&snapshot.subagents);
         self.observe_stopped_followups(&snapshot);
+        self.reveal_draft(&snapshot);
+        self.follow_placed_offer(&snapshot);
         // The turn that was told to stop has ended. An agent started again
         // here counts its turns anew, so a later one could share its number.
         if self.snapshot.busy && !snapshot.busy {
@@ -153,9 +157,11 @@ impl Runtime {
         if !self.presents() {
             self.settle_recalls(&snapshot);
             self.observe_plan(&snapshot);
+            self.put_message_back(&snapshot);
             self.keep_answers_of_gone_questions(&snapshot);
             self.release_transcript_presentation();
             self.settle_commands(&snapshot, false);
+            self.observe_turn_start(&snapshot);
             Snapshot::evict_shared_transcript(&mut snapshot);
             // Evicted, its agents have no transcripts to scan.
             self.agent_work.observe(&snapshot.subagents);
@@ -172,6 +178,7 @@ impl Runtime {
             self.agent_work.observe(&snapshot.subagents);
             self.pull_request_tooled
                 .observe(self.session.id, &self.snapshot, &snapshot);
+            self.observe_turn_start(&snapshot);
         }
         let pass = self.install_presented_snapshot(snapshot, source_clock);
         if let Some((row, at)) = landing {
@@ -213,6 +220,41 @@ impl Runtime {
             self.plan_turn = snapshot.turn_generation;
         }
         pinned
+    }
+
+    /// Note when the turn `snapshot` is in was asked for. An agent can also
+    /// begin one by itself, long after the newest message, and that message
+    /// may have been stopped before it had any answer. So only one that is
+    /// seen to arrive counts, and no longer than the turn it arrived for.
+    fn observe_turn_start(&mut self, snapshot: &Snapshot) {
+        let before = &self.snapshot;
+        if !snapshot.busy || snapshot.turn_generation != before.turn_generation {
+            self.turn_began = None;
+        }
+        if !snapshot.busy || snapshot.has_later || before.has_later {
+            return;
+        }
+        // Work done in the background is reported as the person's too, but
+        // begins nothing they asked for.
+        let items = &snapshot.items;
+        let newest = items
+            .iter()
+            .rposition(|item| item.reader_message() && !item.steered());
+        let Some(at) = newest else { return };
+        let asked = &items[at];
+        let arrived = match before.items.last() {
+            // An older page brings messages too, but above what was shown.
+            Some(last) => {
+                snapshot.turn_generation <= before.turn_generation.saturating_add(1)
+                    && before.items.iter().rev().all(|item| item.id != asked.id)
+                    && items[..at].iter().rev().any(|item| item.id == last.id)
+            }
+            // Nothing was here to compare with, unless the chat only begins.
+            None => items.len() == 1 && !snapshot.has_earlier && snapshot.turn_generation <= 1,
+        };
+        if arrived {
+            self.turn_began = asked.started_at.or(asked.at);
+        }
     }
 
     /// Rebuild disposable presentation from a publication that is already
@@ -614,8 +656,6 @@ impl Runtime {
             }
         }
         self.keep_answers_of_gone_questions(&snapshot);
-        self.denial_notes
-            .retain(|id| snapshot.requests.iter().any(|request| &request.id == id));
         for request in &snapshot.requests {
             for field in &request.fields {
                 self.answers
@@ -627,17 +667,7 @@ impl Runtime {
             .follow(&snapshot.requests, self.syntax_theme);
         self.leave_gone_request();
         self.aim_empty_draft();
-        if snapshot.composer != self.snapshot.composer
-            && self.composer.text().trim().is_empty()
-            && let Some(text) = &snapshot.composer
-        {
-            // A picture may still be loading into the empty draft.
-            self.insert_in_draft(
-                text_editor::Content::with_text(text),
-                0,
-                attachment_draft::Side::Before,
-            );
-        }
+        self.put_message_back(&snapshot);
         if snapshot.session_id.is_some() || self.snapshot.session_id.is_some() {
             self.session.launch.session_id = snapshot.session_id.clone();
         }
@@ -815,5 +845,147 @@ impl Runtime {
         images::sync(self);
         self.refresh_find();
         TranscriptPass::Made
+    }
+
+    /// The draft that the provider suggests, with any hidden characters
+    /// written out.
+    pub(in crate::app::chat_ui) fn provider_draft(&self) -> Option<&str> {
+        let text = self.snapshot.composer.as_deref()?;
+        Some(self.revealed_draft.as_deref().unwrap_or(text))
+    }
+
+    /// Reads a new draft for hidden characters once, not on every frame.
+    fn reveal_draft(&mut self, snapshot: &Snapshot) {
+        if snapshot.composer != self.snapshot.composer {
+            let text = snapshot.composer.as_deref();
+            self.revealed_draft = text.and_then(crate::hidden_text::reveal);
+        }
+    }
+
+    /// The message that the person goes back to before by choosing `point`.
+    /// Only OMP gives it back.
+    pub(in crate::app::chat_ui) fn back_to_before(&self, point: &str) -> Option<GoingBack> {
+        if self.session.launch.provider != Provider::Omp {
+            return None;
+        }
+        let points = &self.snapshot.branch_points;
+        let label = points
+            .iter()
+            .find(|branch| branch.id == point)?
+            .label
+            .clone();
+        let said = self.snapshot.items.iter().filter_map(|item| {
+            let chat::ItemContent::Text { text, .. } = &item.content else {
+                return None;
+            };
+            let chosen = account::clean_label(text).as_ref() == Some(&label);
+            (chosen && chat::asked::typed(item, text, 0)).then(|| text.trim().to_owned())
+        });
+        let said = said.collect();
+        Some(GoingBack { label, said })
+    }
+
+    /// Puts what the person wrote back in an empty box: a message the provider
+    /// dropped unread, and the one they chose, here, to go back to before. A
+    /// draft the provider sends of its own accord is only offered above the
+    /// box: put there, one Enter would send it as the person's words, whether
+    /// they had seen it or not.
+    fn put_message_back(&mut self, snapshot: &Snapshot) {
+        let gone_back_to = self.gone_back_to(snapshot);
+        let before = self.snapshot.returned_draft.as_deref().unwrap_or_default();
+        let returned = (snapshot.returned_draft.as_deref())
+            .and_then(|text| newly_returned(before, text))
+            .filter(|text| crate::hidden_text::reveal(text).is_none());
+        if !self.composer.text().trim().is_empty() {
+            return;
+        }
+        let texts = [returned, gone_back_to].into_iter().flatten();
+        let text = texts.collect::<Vec<_>>().join("\n");
+        if !text.trim().is_empty() {
+            // A picture may still be loading into the empty draft.
+            self.insert_in_draft(
+                text_editor::Content::with_text(&text),
+                0,
+                attachment_draft::Side::Before,
+            );
+            self.placed_offer = Some(text);
+        }
+    }
+
+    /// The message that `snapshot` brings because the person went back to
+    /// before it.
+    fn gone_back_to<'a>(&mut self, snapshot: &'a Snapshot) -> Option<&'a str> {
+        let going_back = self.going_back.as_ref()?;
+        // Going back opens another conversation, and the message comes with it.
+        // OMP can also cancel that, which nothing says: the conversation stays,
+        // and a draft that comes in it is the agent's own.
+        let went_back = snapshot.session_id != self.snapshot.session_id;
+        let text = suggested_part(snapshot).filter(|text| {
+            went_back && suggested_part(&self.snapshot) != Some(*text) && going_back.is_of(text)
+        });
+        // What was refused or done without a message is over by the next turn.
+        // Between the two conversations a snapshot can name neither, and the
+        // message is still to come.
+        if text.is_some()
+            || (went_back && snapshot.session_id.is_some())
+            || snapshot.turn_generation != self.snapshot.turn_generation
+        {
+            self.going_back = None;
+        }
+        text
+    }
+}
+
+/// What of the returned messages in `text` came since those in `before`, which
+/// the person may have cleared or sent in other words. A new one is added at
+/// the end. Where some went and others stayed, what is new can't be told, so
+/// all of it is only offered.
+fn newly_returned<'a>(before: &str, text: &'a str) -> Option<&'a str> {
+    if let Some(rest) = text.strip_prefix(before)
+        && !before.is_empty()
+        && (rest.is_empty() || rest.starts_with('\n'))
+    {
+        return rest.strip_prefix('\n');
+    }
+    let stayed = |line: &str| !line.trim().is_empty() && before.lines().any(|old| old == line);
+    (!text.lines().any(stayed)).then_some(text)
+}
+
+/// What the provider suggests, without the person's own words before it.
+fn suggested_part(snapshot: &Snapshot) -> Option<&str> {
+    let offer = snapshot.composer.as_deref()?;
+    match snapshot.returned_draft.as_deref() {
+        Some(returned) => offer.strip_prefix(returned)?.strip_prefix('\n'),
+        None => Some(offer),
+    }
+}
+
+/// A message the person chose to go back to before.
+pub(in crate::app::chat_ui) struct GoingBack {
+    /// How it was offered to them: its start, on one line.
+    label: String,
+    /// What they wrote that starts so, as far as it was here.
+    said: Vec<String>,
+}
+
+impl GoingBack {
+    /// Whether `text`, which the provider gives back, is that message. One
+    /// longer than a label can differ after it, so it has to be here whole,
+    /// with no other that starts alike.
+    fn is_of(&self, text: &str) -> bool {
+        // The label they chose it by shows nothing of hidden characters, and
+        // neither does the box.
+        if crate::hidden_text::reveal(text).is_some() {
+            return false;
+        }
+        let text = text.trim();
+        account::clean_label(text).as_ref() == Some(&self.label)
+            && self.said.iter().all(|said| said == text)
+            && (!self.said.is_empty()
+                || (text.chars().count() < account::LABEL_LIMIT
+                    // Files sent with it are named beneath it.
+                    && !chat::quotation::parts(text).iter().any(|part| part.quoted)
+                    && !chat::worded_by_cagents(text)
+                    && !crate::agent_execution::mailbox::opens_as_frame(text)))
     }
 }

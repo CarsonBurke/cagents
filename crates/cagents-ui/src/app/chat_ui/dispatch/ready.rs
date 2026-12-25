@@ -251,6 +251,7 @@ impl Cagents {
                         self.chat_ui
                             .phases
                             .insert(target.card, Phase::Starting(attempt));
+                        self.chat_ui.rebinding.insert(target);
                         let ready = Ready(Arc::new(Mutex::new(Some(Ok(handle)))));
                         return cosmic::task::future(async move {
                             let result = rebind_receipt(receipt)
@@ -293,6 +294,7 @@ impl Cagents {
                         self.chat_ui
                             .phases
                             .insert(target.card, Phase::Starting(attempt));
+                        self.chat_ui.rebinding.insert(target);
                         let ready = Ready(Arc::new(Mutex::new(Some(Ok(handle)))));
                         return cosmic::task::future(async move {
                             let result = rebind_receipt(receipt)
@@ -450,6 +452,7 @@ impl Cagents {
                     if runtime.session.id != session.id {
                         runtime.restored_queue = None;
                         runtime.forget_limit_wait();
+                        runtime.waiting_work = Default::default();
                     }
                     runtime.complete_exit_queue = false;
                     let previous_session = std::mem::replace(&mut runtime.session, session.clone());
@@ -721,6 +724,11 @@ impl Cagents {
                     self.note_cancelled_account_send(target);
                 }
                 let confirmed = (confirmed_idle_resume || confirmed_reconnect) && !disconnected;
+                if !confirmed {
+                    self.end_idle_resume(target);
+                } else if let Some(runtime) = self.chat_card_runtime_mut(target) {
+                    runtime.followups_connected();
+                }
                 let mut idle_resume_action = None;
                 if let Some(runtime) = self.chat_card_runtime_mut(target)
                     && let Some(&(attempted, _)) = runtime.idle_resume.as_ref()
@@ -813,6 +821,7 @@ impl Cagents {
                     } else {
                         self.ask_limit_wait(target)
                     },
+                    self.read_waiting_work_of(target),
                 ])
             }
             Err(failure)
@@ -1001,6 +1010,19 @@ impl Cagents {
                 }
                 let blocked = if unnamed_agent {
                     Some(blocked_recovery::Reopen::UnnamedAgent)
+                } else if account_source.is_none()
+                    // A managed Codex conversation's reconnect reports this
+                    // as one that may pass, which it can't by itself.
+                    && matches!(
+                        failure.recovery,
+                        chat::Recovery::Blocked | chat::Recovery::Retry
+                    )
+                    && crate::workspace_model::refused_for_closed_project(&failure.message)
+                    && self
+                        .closed_agent_project(target.card, &attempt.session)
+                        .is_some()
+                {
+                    Some(blocked_recovery::Reopen::ProjectClosed(attempt.intent))
                 } else {
                     blocked_recovery::Reopen::of(failure.recovery)
                 };
@@ -1062,6 +1084,7 @@ impl Cagents {
                 {
                     self.open_unconnected_chat(target, attempt.session.clone());
                 }
+                let coming_up = failure.is_ownership_changing();
                 let switch_notice = if let Some(CardRuntime::Chat(runtime)) =
                     self.cards.get_mut(&target.card)
                 {
@@ -1086,7 +1109,11 @@ impl Cagents {
                     runtime.retry_saved_view();
                     self.end_idle_resume(target);
                     self.observe_agent_activity_for_card(target.card, None);
-                    Task::none()
+                    if coming_up {
+                        self.chat_still_coming_up(target.card, Instant::now())
+                    } else {
+                        Task::none()
+                    }
                 } else if matches!(
                     self.card_state(target.card).map(|state| &state.kind),
                     Some(CardKind::Chat(_))

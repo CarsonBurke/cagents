@@ -56,6 +56,11 @@ enum ViewTransition<'a> {
         sends: bool,
         /// It has, and takes over once the file being attached is in.
         attaching: Option<Attaching>,
+        /// There is more to the conversation than its page, which its agent
+        /// reads first.
+        long: bool,
+        /// It began too lately to say anything of it.
+        quiet: bool,
     },
     /// The conversation is going back to its terminal.
     Returning,
@@ -166,6 +171,8 @@ fn transition_status(transition: ViewTransition<'_>, card: CardId) -> Element<'s
             provider,
             sends,
             attaching,
+            long,
+            quiet: _,
         } => {
             let provider = provider.label();
             match attaching {
@@ -176,6 +183,7 @@ fn transition_status(transition: ViewTransition<'_>, card: CardId) -> Element<'s
                 Some(Attaching::Loading) => {
                     format!("{provider} connects once your file has loaded.")
                 }
+                None if long => "Reading a long conversation…".into(),
                 None => format!("Connecting to {provider}…"),
             }
         }
@@ -1180,6 +1188,7 @@ struct MainTranscriptShell {
     catalog: Option<Arc<selection::Catalog>>,
     request_context: Option<selection::RequestContext>,
     bookmark: std::rc::Rc<std::cell::RefCell<selection::Bookmark>>,
+    menu_link: selection::MenuLink,
 }
 
 impl MainTranscriptShell {
@@ -1214,9 +1223,11 @@ impl MainTranscriptShell {
                     self.catalog.clone(),
                     self.request_context,
                     self.bookmark.clone(),
+                    self.menu_link.clone(),
                 ),
                 self.target,
                 self.bookmark.clone(),
+                self.menu_link.clone(),
             ),
         ))
     }
@@ -1653,6 +1664,15 @@ fn composer_hint(
     }
 }
 
+/// The key that sends what the composer holds, as `enter_sends` binds it.
+fn send_chord(enter_sends: bool) -> String {
+    if enter_sends {
+        "Enter".to_owned()
+    } else {
+        format!("{}+Enter", crate::settings::ModifierNames::CURRENT.primary)
+    }
+}
+
 /// A submit control's icon and its tooltip, whose title is also its name.
 ///
 /// The tooltip shows the chord that presses it, as `enter_sends` binds it,
@@ -1668,11 +1688,7 @@ fn submit_control(
     refusal: Option<String>,
 ) -> (Icon, crate::interaction::RichTip<'static>) {
     let command = crate::settings::ModifierNames::CURRENT.primary;
-    let primary = if enter_sends {
-        "Enter".to_owned()
-    } else {
-        format!("{command}+Enter")
-    };
+    let primary = send_chord(enter_sends);
     let alternate_chord = format!("{command}+Shift+Enter");
     let verb = match mode {
         PromptMode::Send => "Send message",
@@ -1746,6 +1762,9 @@ fn history_key(
 const TASK_CHARS: usize = 160;
 /// How much of a child's name its row and its tooltip say.
 pub(super) const CHILD_LABEL_CHARS: usize = 80;
+/// How much of a failed child's task, and of its error, a screen reader is
+/// told on the control that counts the failures.
+const FAILURE_SPOKEN_CHARS: usize = 160;
 
 /// How much of a waiting message is handed to its row to be laid out. One
 /// line never shows more, and a hundred entries of sixteen kibibytes each
@@ -1771,9 +1790,17 @@ enum QueueTiming {
     AfterUpdate,
     /// Held here until the conversation is on an account with usage.
     WithUsage,
+    /// Another's, which the daemon holds until an agent slot is free.
+    ForSlot,
+    /// Another's, held until the agent's account or model takes work again.
+    ForAccess,
+    /// Another's, which lets what the reader has queued go first.
+    AfterReader,
     /// Held here until the conversation's provider, which stopped, runs
     /// again.
     OnceRunning,
+    /// Held here until the conversation's agent has connected.
+    OnceConnected,
     /// Held by a stop or a refusal until the reader sends it.
     Held,
     /// Goes by itself once the turn being stopped has.
@@ -1846,9 +1873,22 @@ impl QueueTiming {
                 Some(Icon::Pending),
                 "Sent once this chat's account has usage, or it moves to one that has",
             ),
+            Self::ForSlot => (Some(Icon::Pending), "Sent once an agent slot is free"),
+            Self::ForAccess => (
+                Some(Icon::Pending),
+                "The agent can't take work now. Sent once it can",
+            ),
+            Self::AfterReader => (
+                Some(Icon::Pending),
+                "Sent once the messages you queued have gone",
+            ),
             Self::OnceRunning => (
                 Some(Icon::Pending),
                 "Sent once this chat's agent is running again",
+            ),
+            Self::OnceConnected => (
+                Some(Icon::Pending),
+                "Sent once this chat's agent has connected",
             ),
             Self::Held => (
                 Some(Icon::AgentWaiting),
@@ -1882,7 +1922,11 @@ impl QueueTiming {
             Self::NextTurn => "Next turn",
             Self::AfterUpdate => "After the update",
             Self::WithUsage => "Waiting for usage",
+            Self::ForSlot => "Waiting for an agent slot",
+            Self::ForAccess => "Waiting",
+            Self::AfterReader => "After your messages",
             Self::OnceRunning => "Once the agent runs again",
+            Self::OnceConnected => "Once connected",
             Self::Held | Self::Check => "Waiting for you",
             Self::AfterStop => "Goes after the stop",
             Self::HeldByStop => "Waits for you after the stop",
@@ -1906,7 +1950,11 @@ impl QueueTiming {
             Self::NextTurn
             | Self::AfterUpdate
             | Self::WithUsage
+            | Self::ForSlot
+            | Self::ForAccess
+            | Self::AfterReader
             | Self::OnceRunning
+            | Self::OnceConnected
             | Self::Held
             | Self::AfterStop
             | Self::HeldByStop
@@ -2734,6 +2782,7 @@ fn turn_state_row<'a>(
     glyph: TurnStateGlyph,
     label: String,
     tooltip: Option<String>,
+    elapsed: Option<disclosure::Elapsed>,
     failure: Option<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     let ink = if glyph == TurnStateGlyph::Icon(Icon::Error) {
@@ -2763,6 +2812,16 @@ fn turn_state_row<'a>(
         }
         parts.push(failure);
     }
+    if let Some(elapsed) = elapsed {
+        parts.push(
+            widget::tooltip(
+                widget::container(elapsed.view()).padding(iced::Padding::ZERO.left(step::GAP_S)),
+                design::caption("Since the message this work began with"),
+                widget::tooltip::Position::Top,
+            )
+            .into(),
+        );
+    }
     let status = widget::scrollable(widget::row::with_children(parts).align_y(Alignment::Center))
         .width(Length::Fill)
         .direction(iced::widget::scrollable::Direction::Horizontal(
@@ -2788,9 +2847,10 @@ fn turn_state_row<'a>(
 fn activity_row<'a>(
     glyph: TurnStateGlyph,
     label: String,
+    elapsed: Option<disclosure::Elapsed>,
     failure: Option<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    turn_state_row(glyph, label, None, failure)
+    turn_state_row(glyph, label, None, elapsed, failure)
 }
 
 /// What leads a [`menu_row`]: nothing, in a list without icons, or the list
@@ -3509,16 +3569,20 @@ impl Cagents {
         if self.chat_opens_to_page(card)
             && let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card)
         {
+            let sends = runtime.send_waits_for_provider();
+            let attaching = self.holds_start(card).then(|| {
+                if runtime.choosing_attachments() {
+                    Attaching::Choice
+                } else {
+                    Attaching::Loading
+                }
+            });
             return ViewTransition::ConnectingToPage {
                 provider: runtime.session.launch.provider,
-                sends: runtime.send_waits_for_provider(),
-                attaching: self.holds_start(card).then(|| {
-                    if runtime.choosing_attachments() {
-                        Attaching::Choice
-                    } else {
-                        Attaching::Loading
-                    }
-                }),
+                sends,
+                attaching,
+                long: runtime.snapshot.has_earlier,
+                quiet: !sends && attaching.is_none() && runtime.page_is_quiet(),
             };
         }
         match ViewTransition::from(phase) {
@@ -3626,9 +3690,10 @@ impl Cagents {
             ViewTransition::Idle | ViewTransition::ConnectingToPage { sends: false, .. } => {
                 return None;
             }
-            ViewTransition::ConnectingToPage { sends: true, .. } => format!(
-                "Your message is sent once {provider} connects. To change it first, press Cancel."
-            ),
+            // The line above the box says when it goes.
+            ViewTransition::ConnectingToPage { sends: true, .. } => {
+                "Press Cancel to change your message before it's sent.".to_owned()
+            }
             ViewTransition::PreparingAutomaticDraft => {
                 "Preparing to send on another account. You can still cancel.".into()
             }

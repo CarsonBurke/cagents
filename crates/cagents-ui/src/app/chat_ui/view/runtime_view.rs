@@ -443,6 +443,23 @@ impl Runtime {
                 Action::ShowInInspector(self.target, crate::app::context_sections::Section::Agents),
             ),
         };
+        // The tip lists every failure whole; a screen reader, which the name
+        // tells how many there are, hears the start of the first.
+        let detail = Self::short_description(
+            &reasoning::one_line(&failed[0].detail),
+            FAILURE_SPOKEN_CHARS,
+        );
+        let spoken = if failed.len() == 1 {
+            detail
+        } else {
+            let task = Self::agent_failure_task(failed[0]);
+            let task = Self::short_description(&task, FAILURE_SPOKEN_CHARS);
+            if detail.is_empty() {
+                format!("First: {task}")
+            } else {
+                format!("First: {task}: {detail}")
+            }
+        };
         let tooltip = failed
             .iter()
             .map(|agent| {
@@ -464,6 +481,12 @@ impl Runtime {
         .padding(0)
         .class(crate::ui_controls::control_style(false, None))
         .on_press(action(on_press));
+        // With no error to tell, the tip is only the task the name gives.
+        let button = if spoken.is_empty() {
+            button
+        } else {
+            button.description(spoken)
+        };
         Some(crate::interaction::tooltip_above(button, tooltip))
     }
 
@@ -913,12 +936,30 @@ impl Runtime {
         let (shown, words) =
             self.closing_line(glyph, label.clone(), failure.is_some(), selected)?;
         let named = failure.is_none() && words != label;
-        let row = activity_row(shown, words, failure);
+        let elapsed = selected
+            .is_none()
+            .then(|| self.closing_elapsed(shown))
+            .flatten();
+        let row = activity_row(shown, words, elapsed, failure);
         Some(if named {
             crate::ui_controls::labelled(row, label)
         } else {
             row
         })
+    }
+
+    /// How long the turn under way has taken, for a closing line that alone
+    /// says it is: where a step or a thought does, its own row counts.
+    pub(super) fn closing_elapsed(&self, shown: TurnStateGlyph) -> Option<disclosure::Elapsed> {
+        if shown != TurnStateGlyph::Spinner
+            || !self.snapshot.busy
+            || self.snapshot.has_later
+            || self.stopping_turn()
+        {
+            return None;
+        }
+        self.turn_began
+            .map(|start_ms| disclosure::Elapsed::live(start_ms, self.shared_source_clock()))
     }
 
     /// The settled turn-state row closing an idle transcript (e.g.
@@ -939,6 +980,7 @@ impl Runtime {
             TurnStateGlyph::Icon(outcome.icon()),
             caption,
             Some(full),
+            None,
             again.map(|words| self.closing_schedule_control(words)),
         );
         let mut controls = Vec::new();
@@ -1105,6 +1147,23 @@ impl Runtime {
         self.provider_compacting() && !self.snapshot.stopping()
     }
 
+    /// Whether `next` has given up waiting for the provider to say what became
+    /// of a Send now, or did before: the turn goes on, without a failure of its
+    /// own to report, and every message there was still waits.
+    pub(in crate::app::chat_ui) fn leaves_send_now_unanswered(&self, next: &Snapshot) -> bool {
+        let shown = &*self.snapshot;
+        (self.send_now_unanswered || shown.send_now == Some(chat::SendNow::Requested))
+            && next.send_now.is_none()
+            && next.busy
+            && next.turn_generation == shown.turn_generation
+            && next.error == shown.error
+            && shown.queued_messages.iter().all(|waiting| {
+                next.queued_messages
+                    .iter()
+                    .any(|queued| queued.id == waiting.id)
+            })
+    }
+
     /// How a Send now asked for stands, while something is left for it to
     /// send.
     pub(super) fn send_now_standing(&self) -> Option<chat::SendNow> {
@@ -1143,6 +1202,9 @@ impl Runtime {
             None
         };
         match self.snapshot.send_now {
+            _ if self.holds_until_connected() => {
+                ("Queued", Some(format!("goes once {provider} connects")))
+            }
             _ if after_stop == Some(QueueTiming::HeldByStop) => {
                 queued("waits for you after the stop")
             }
@@ -1158,6 +1220,9 @@ impl Runtime {
             }
             Some(chat::SendNow::Stopped) if send_now > 0 => queued("reply cut short, sending now…"),
             Some(chat::SendNow::Declined) if send_now > 0 => queued("couldn't send early"),
+            None if self.send_now_unanswered && self.can_send_now() => {
+                queued("not taken yet, try again")
+            }
             _ if self.update_holds && !self.followups.is_empty() => queued("held for the update"),
             _ if self.queue_held() => queued("waiting for you"),
             // Restored after an update, they may have gone already.
@@ -1256,10 +1321,12 @@ impl Runtime {
     /// the `listed` messages. It names how many go where that is not all of
     /// them. It is quiet beside a turn that sends the queue anyway, and
     /// filled when the queue is held for the reader, whose next move it is.
-    /// A narrow queue, by its `width`, drops its words.
+    /// A narrow queue, by its `width`, drops its words. The tooltip names the
+    /// key that does the same, as `enter_sends` binds it, while it would.
     pub(super) fn send_now_control(
         &self,
         transitioning: bool,
+        enter_sends: bool,
         listed: usize,
         width: f32,
     ) -> Option<Element<'_, Message>> {
@@ -1315,6 +1382,12 @@ impl Runtime {
                  reply being written may be cut short.{stop}"
             )
             .into()
+        };
+        let tooltip: Cow<'_, str> = if !transitioning && self.send_key_sends_queue() {
+            let key = send_chord(enter_sends);
+            format!("{tooltip} With nothing typed, {key} does the same.").into()
+        } else {
+            tooltip
         };
         let press = (!transitioning).then(|| action(Action::SendQueuedNow(self.target)));
         let id = card_control_id(self.target.card, "chat-send-now");
@@ -2773,7 +2846,7 @@ impl Runtime {
             match main_transcript {
                 Some(built) => {
                     let preparing_owned: HashSet<Cow<'static, str>> =
-                        if self.scroll_memory.preserve_arrived(None) {
+                        if self.scroll_memory.awaits_rows(None) {
                             snapshot
                                 .items
                                 .iter()
@@ -2877,6 +2950,7 @@ impl Runtime {
                         catalog,
                         request_context,
                         bookmark,
+                        menu_link: self.selection_menu_link.clone(),
                     });
                     let shell_for_layout = std::rc::Rc::clone(&shell);
                     let reset_controls_for_layout = std::rc::Rc::new(reset_controls);
@@ -2930,7 +3004,7 @@ impl Runtime {
                     .center_x(Length::Fill);
                     let preparing: HashSet<Cow<'_, str>> = if self
                         .scroll_memory
-                        .preserve_arrived(self.selected_subagent.as_deref())
+                        .awaits_rows(self.selected_subagent.as_deref())
                     {
                         selected
                             .map_or(snapshot.items.as_slice(), |agent| agent.items.as_slice())
@@ -2972,9 +3046,11 @@ impl Runtime {
                                     catalog,
                                     request_context,
                                     bookmark.clone(),
+                                    self.selection_menu_link.clone(),
                                 ),
                                 target,
                                 bookmark,
+                                self.selection_menu_link.clone(),
                             ),
                         )),
                     )
@@ -3050,6 +3126,10 @@ impl Runtime {
         // An explicit resume says so on its own stopped control, whereas a
         // silently parked conversation wakes with a subtle inline status.
         if (transitioning || connecting_to_page)
+            && !matches!(
+                transition,
+                ViewTransition::ConnectingToPage { quiet: true, .. }
+            )
             && self.queued.is_none()
             && (!matches!(transition, ViewTransition::Resuming) || self.silently_parked())
             && !(matches!(transition, ViewTransition::Connecting)
@@ -3188,9 +3268,10 @@ impl Runtime {
         }
         // The draft is copied out only where its text is shown or searched:
         // `text()` allocates the whole draft, and this runs on every frame.
-        if let Some(provided) = &snapshot.composer
+        if let Some(provided) = self.provider_draft()
             && !provided.trim().is_empty()
-            && !self.composer.text().contains(provided.as_str())
+            && self.placed_offer.as_deref() != Some(provided)
+            && !self.composer.text().contains(provided)
         {
             content.push(
                 widget::button::custom(design::body("Append provider's suggested draft"))
@@ -3786,6 +3867,19 @@ impl Runtime {
                             target,
                         ))));
                     }
+                    // With nothing typed the key sends what waits, as Send
+                    // now does. Not one still held down from sending the
+                    // message, nor one that ends a composition.
+                    if available
+                        && !press.repeat
+                        && !press.composing
+                        && let Some(mode) = submit_chord(&press, key_submit.0, None, enter_sends)
+                        && self.send_key_sends_queue()
+                    {
+                        return Some(text_editor::Binding::Custom(action(
+                            Action::SendQueueByKey(target, mode),
+                        )));
+                    }
                     if let Some(mode) =
                         submit_chord(&press, key_submit.0, key_submit.1, enter_sends)
                     {
@@ -3941,7 +4035,7 @@ impl Runtime {
                 widget::column::with_children(vec![
                     subagent_bar,
                     widget::column::with_children(
-                        self.queue_view(transitioning, content_width)
+                        self.queue_view(transitioning, enter_sends, content_width)
                             .map(|queue| self.with_keys_resting(queue))
                             .into_iter()
                             .chain(self.restored_waiting_notice())

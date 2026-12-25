@@ -338,38 +338,6 @@ pub fn words(queue: &Queue, entry: &Entry, landing: Option<Landing>) -> Cow<'sta
         })
 }
 
-/// The state as a sentence that stands by itself, without its full stop, for
-/// the lines about a piece of work.
-pub fn sentence(entry: &Entry, landing: Option<Landing>) -> Cow<'static, str> {
-    match entry.state {
-        State::Queued => {
-            let marked = match entry.mode {
-                Mode::Soft => "Will be stewarded",
-                Mode::Merge => "Will be merged when it’s ready",
-            };
-            if entry.automation.is_none() {
-                format!("{marked} once an automation for it is on").into()
-            } else if entry.note.is_some() {
-                format!("{marked}, but is held up").into()
-            } else {
-                marked.into()
-            }
-        }
-        // Its run has something to say only while it can't go on.
-        State::Running if entry.note.is_some() => "Stewarding is held up".into(),
-        State::Running => "Stewarding".into(),
-        State::NeedsMe => "Stewarding needs you".into(),
-        State::Done => match landing.filter(|_| was_to_merge(entry)) {
-            Some(Landing::Merged) => "Merged".into(),
-            Some(Landing::NotMerged) => "Stewarded, but not merged".into(),
-            Some(Landing::NoneFound) => "Stewarded, but no pull request was found".into(),
-            None if left_work(entry) => "Stewarded, but its background work was stopped".into(),
-            None => "Stewarded".into(),
-        },
-        State::Failed => "Stewarding failed".into(),
-    }
-}
-
 /// The same with what it is about, for where nothing beside it says that.
 pub fn line(queue: &Queue, entry: &Entry, landing: Option<Landing>) -> String {
     format!("{}: {}", entry.mode.label(), words(queue, entry, landing))
@@ -749,57 +717,6 @@ mod tests {
         done.mode = Mode::Merge;
         assert_eq!(words(&queue, &done, None), left);
         assert_eq!(words(&queue, &done, Some(Landing::Merged)), "Merged");
-    }
-
-    /// Beside other sentences about a piece of work, each says by itself what
-    /// becomes of it, and what the person asked for.
-    #[test]
-    fn a_state_is_a_sentence_of_its_own() {
-        let of = |mode, state, landing| {
-            sentence(
-                &Entry {
-                    mode,
-                    ..entry(branch("one"), state)
-                },
-                landing,
-            )
-        };
-        for (state, soft, merge) in [
-            (
-                State::Queued,
-                "Will be stewarded",
-                "Will be merged when it’s ready",
-            ),
-            (State::Running, "Stewarding", "Stewarding"),
-            (
-                State::NeedsMe,
-                "Stewarding needs you",
-                "Stewarding needs you",
-            ),
-            (State::Done, "Stewarded", "Stewarded, but not merged"),
-            (State::Failed, "Stewarding failed", "Stewarding failed"),
-        ] {
-            let landing = Some(Landing::NotMerged);
-            assert_eq!(of(Mode::Soft, state, landing), soft);
-            assert_eq!(of(Mode::Merge, state, landing), merge);
-        }
-        assert_eq!(
-            of(Mode::Merge, State::Done, Some(Landing::Merged)),
-            "Merged"
-        );
-        assert_eq!(of(Mode::Merge, State::Done, None), "Stewarded");
-
-        let mut waiting = entry(branch("one"), State::Queued);
-        waiting.note = Some("Its project is closed".into());
-        assert_eq!(
-            sentence(&waiting, None),
-            "Will be stewarded, but is held up"
-        );
-        waiting.automation = None;
-        assert_eq!(
-            sentence(&waiting, None),
-            "Will be stewarded once an automation for it is on"
-        );
     }
 
     #[test]

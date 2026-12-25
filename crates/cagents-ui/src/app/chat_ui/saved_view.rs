@@ -11,8 +11,12 @@
 //!
 //! A chat someone resumes opens this way too, beside the start of its agent,
 //! which can take long. Until that answers, the page is there to read and the
-//! message box to write in. One message can be sent: it waits for the agent.
+//! message box to write in. What is sent waits for the agent in the queue.
 use super::*;
+
+/// How long a page waits for its agent before it says so. Most are there by
+/// then, and a line that comes and goes only distracts.
+const QUIET: Duration = Duration::from_secs(1);
 
 /// Where the reader of an unconnected chat's saved conversation stands.
 pub(super) enum SavedView {
@@ -70,6 +74,8 @@ pub(super) enum EmptyPage {
     OpeningSaved,
     /// It has a saved conversation that only connecting can show.
     NeedsConnection,
+    /// It is opening, and most do before there is a need to say so.
+    Quiet,
 }
 
 impl EmptyPage {
@@ -81,6 +87,7 @@ impl EmptyPage {
             Self::NeedsConnection => {
                 format!("Your chat appears here once {provider} connects.").into()
             }
+            Self::Quiet => "".into(),
         }
     }
 }
@@ -140,11 +147,22 @@ impl Runtime {
     /// `read` as the page shows it: the saved conversation, with everything
     /// the pane last knew of the chat itself. What reads the file has ended
     /// and takes no messages, which says nothing about the chat.
-    pub(super) fn over_saved_view(&self, read: Arc<Snapshot>) -> Arc<Snapshot> {
+    pub(super) fn over_saved_view(&mut self, read: Arc<Snapshot>) -> Arc<Snapshot> {
         if !self.reads_saved_view() {
+            self.saved_shown = None;
             return read;
         }
-        let read = Arc::unwrap_or_clone(read);
+        if let Some(shown) = self.over_saved_view_already(&read) {
+            return shown.clone();
+        }
+        // A finished read of a long message installs what is shown again.
+        // That is still the same page, and the reader's next look at it has
+        // to find it so.
+        let from = match self.saved_shown.take() {
+            Some((from, shown)) if Arc::ptr_eq(self.with_kept_place(&shown), &read) => from,
+            _ => read,
+        };
+        let read = (*from).clone();
         let mut shown = (*self.snapshot).clone();
         shown.generation = read.generation;
         shown.items = read.items;
@@ -159,7 +177,28 @@ impl Runtime {
             shown.plan_turn = read.plan_turn;
         }
         shown.session_id = read.session_id.or(shown.session_id);
-        Arc::new(shown)
+        let shown = Arc::new(shown);
+        self.saved_shown = Some((from, shown.clone()));
+        shown
+    }
+
+    /// What [`Self::over_saved_view`] made of `read` before, while the page
+    /// still shows just that. Anything the pane learned of the chat since
+    /// belongs over it too, and makes it a new one.
+    pub(super) fn over_saved_view_already<'a>(
+        &'a self,
+        read: &'a Arc<Snapshot>,
+    ) -> Option<&'a Arc<Snapshot>> {
+        if !self.reads_saved_view() {
+            return Some(read);
+        }
+        let (from, shown) = self.saved_shown.as_ref()?;
+        let stands = Arc::ptr_eq(from, read)
+            && self
+                .logical_prose
+                .projected(self.with_kept_place(shown))
+                .is_some_and(|projected| Arc::ptr_eq(projected, &self.snapshot));
+        stands.then_some(shown)
     }
 
     /// Whether the page has nothing to show that reading the saved
@@ -189,6 +228,20 @@ impl Runtime {
 
     /// What the page says while it has nothing to show.
     pub(super) fn empty_page(&self) -> EmptyPage {
+        match self.empty_page_now() {
+            EmptyPage::OpeningSaved | EmptyPage::Starting if self.page_is_quiet() => {
+                EmptyPage::Quiet
+            }
+            page => page,
+        }
+    }
+
+    /// Whether the page began to wait for its agent too lately to say so.
+    pub(super) fn page_is_quiet(&self) -> bool {
+        matches!(self.page_wait, Some((_, false)))
+    }
+
+    fn empty_page_now(&self) -> EmptyPage {
         // What was said before is on its way, so the page isn't one where
         // nothing has been said.
         if !self.disconnected
@@ -250,8 +303,50 @@ impl Cagents {
     /// Whether `action` works on `card`'s page while its agent connects. The
     /// draft is fixed once it waits to be sent.
     pub(super) fn page_takes_while_connecting(&self, card: CardId, action: &Action) -> bool {
-        (action.reads_page() || (action.writes_draft() && !self.chat_composer_read_only(card)))
+        (action.reads_page()
+            || ((action.writes_draft() || action.changes_held_queue())
+                && !self.chat_composer_read_only(card)))
             && self.chat_opens_to_page(card)
+    }
+
+    /// Begins to time each page on screen that waits for a start it didn't
+    /// before.
+    fn time_page_waits(&mut self) -> Task<Message> {
+        let begun: Vec<_> = self
+            .workspace
+            .mounted_visibility()
+            .filter_map(|(card, _)| {
+                let start = self.chat_ui.attempt(card)?.target;
+                let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
+                    return None;
+                };
+                (runtime.page_wait.is_none_or(|(timed, _)| timed != start)
+                    && self.chat_opens_to_page(card))
+                .then_some(start)
+            })
+            .collect();
+        Task::batch(begun.into_iter().map(|start| {
+            if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&start.card) {
+                runtime.page_wait = Some((start, false));
+            }
+            cosmic::task::future(async move {
+                tokio::time::sleep(QUIET).await;
+                action(Action::PageWaited(start))
+            })
+        }))
+    }
+
+    /// The page that waited for `start` says so from here on.
+    pub(super) fn page_waited(&mut self, start: Target) {
+        let runtime = match self.cards.get_mut(&start.card) {
+            Some(CardRuntime::Chat(runtime)) => Some(runtime),
+            _ => self.chat_ui.parked.get_mut(&start.card),
+        };
+        if let Some((timed, said)) = runtime.and_then(|runtime| runtime.page_wait.as_mut())
+            && *timed == start
+        {
+            *said = true;
+        }
     }
 
     /// Whether the start `target` has to wait to take over `card`'s page: a
@@ -390,6 +485,7 @@ impl Cagents {
     /// Opens the saved conversation of each chat on screen that isn't
     /// connected and has no page. Off screen, one waits until it is shown.
     pub(in crate::app) fn open_saved_views(&mut self) -> Task<Message> {
+        let timed = self.time_page_waits();
         let wanted: Vec<_> = self
             .workspace
             .mounted_visibility()
@@ -403,7 +499,9 @@ impl Cagents {
             })
             .map(|(card, _)| card)
             .collect();
-        Task::batch(wanted.into_iter().map(|card| self.open_saved_view(card)))
+        Task::batch(
+            std::iter::once(timed).chain(wanted.into_iter().map(|card| self.open_saved_view(card))),
+        )
     }
 
     fn open_saved_view(&mut self, card: CardId) -> Task<Message> {
@@ -634,6 +732,71 @@ mod tests {
         }
     }
 
+    /// A long page's messages are prepared one after another, and each one
+    /// would otherwise have the whole page looked through again.
+    #[test]
+    fn a_saved_page_that_is_shown_is_not_installed_again() {
+        let (mut app, card, _) = unconnected(Provider::Claude);
+        let view = opening(&app, card);
+        let handle = saved(&app, card, page("The shed is tidy."));
+        answer(&mut app, view, Ok(handle));
+        let runtime = chat_runtime_mut(&mut app, card);
+        preparation::drain_fixture(runtime);
+        assert!(runtime.shows_publication());
+        let before = runtime.snapshot.clone();
+        runtime.refresh();
+        assert!(Arc::ptr_eq(&runtime.snapshot, &before));
+
+        // What the pane learns of the chat goes over the page once more.
+        Arc::make_mut(&mut runtime.snapshot).error = Some("fixture: gone".into());
+        assert!(!runtime.shows_publication());
+        runtime.refresh();
+        assert_eq!(runtime.snapshot.error.as_deref(), Some("fixture: gone"));
+        assert_eq!(runtime.snapshot.items.len(), 2);
+        assert!(runtime.shows_publication());
+    }
+
+    /// A long message is read whole after its page is shown, and the page is
+    /// then installed with it, once.
+    #[test]
+    fn a_saved_page_stays_installed_after_a_long_message_is_read() {
+        let (mut app, card, _) = unconnected(Provider::Claude);
+        let view = opening(&app, card);
+        let handle = saved(&app, card, page("The shed is tidy."));
+        answer(&mut app, view, Ok(handle.clone()));
+        let runtime = chat_runtime_mut(&mut app, card);
+        preparation::drain_fixture(runtime);
+        Arc::make_mut(&mut runtime.snapshot).error = Some("fixture: gone".into());
+
+        // As `Action::LogicalProseRead` does.
+        let raw = runtime.logical_prose.raw().unwrap();
+        let clock = runtime.source_clock;
+        runtime.install_snapshot(raw, clock);
+        assert_eq!(runtime.snapshot.error.as_deref(), Some("fixture: gone"));
+        assert_eq!(runtime.snapshot.items.len(), 2);
+        assert!(runtime.shows_publication());
+        let (from, _) = runtime.saved_shown.as_ref().unwrap();
+        assert!(Arc::ptr_eq(from, &handle.snapshot()));
+    }
+
+    /// A chat out of sight keeps nothing of the page it showed.
+    #[test]
+    fn a_hidden_saved_page_is_let_go() {
+        let (mut app, card, _) = unconnected(Provider::Claude);
+        let view = opening(&app, card);
+        let handle = saved(&app, card, page("The shed is tidy."));
+        answer(&mut app, view, Ok(handle));
+        let runtime = chat_runtime_mut(&mut app, card);
+        preparation::drain_fixture(runtime);
+        let kept = Arc::downgrade(&runtime.saved_shown.as_ref().unwrap().1);
+
+        runtime.set_visible(false).unwrap();
+        runtime.cool();
+        assert!(runtime.snapshot.items.is_empty());
+        assert!(runtime.saved_shown.is_none());
+        assert!(kept.upgrade().is_none());
+    }
+
     /// A new window shows what was said and typed in a chat that stopped with
     /// its service, beside Reopen, which is what starts it again.
     #[test]
@@ -792,27 +955,19 @@ mod tests {
         let attempt = app.chat_ui.attempt(card).expect("it connects");
         assert_eq!(attempt.intent, chat::Intent::RetryStart);
         let attempt = attempt.target;
-        assert_eq!(
-            chat_runtime(&app, card).composer.text().trim_end(),
-            "Kept words"
-        );
+        assert_eq!(queued(&app, card), ["Kept words"]);
+        assert!(chat_runtime(&app, card).composer.is_empty());
         // A second press adds nothing.
         drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
         assert_eq!(chat_runtime_attempt(&app, card), attempt);
+        assert_eq!(queued(&app, card), ["Kept words"]);
 
         let handle = fixture_handle(&app, card, Some(THREAD));
         answer_start(&mut app, attempt, Ok(handle));
         let runtime = chat_runtime(&app, card);
         assert!(runtime.connected());
         assert!(runtime.saved_view.is_none());
-        assert!(runtime.idle_resume.is_none());
-        assert_eq!(
-            runtime
-                .commands
-                .in_flight()
-                .and_then(|sent| sent.sent.as_deref()),
-            Some("Kept words")
-        );
+        assert_eq!(sent(&app, card).as_deref(), Some("Kept words"));
     }
 
     /// What was read further back stays on screen while the connected chat,
@@ -913,13 +1068,7 @@ mod tests {
         let attempt = chat_runtime_attempt(&app, card);
         let handle = fixture_handle(&app, card, Some(THREAD));
         answer_start(&mut app, attempt, Ok(handle));
-        assert_eq!(
-            chat_runtime(&app, card)
-                .commands
-                .in_flight()
-                .and_then(|sent| sent.sent.as_deref()),
-            Some("Kept words")
-        );
+        assert_eq!(sent(&app, card).as_deref(), Some("Kept words"));
     }
 
     /// One that can't connect keeps the message and says so.
@@ -931,7 +1080,7 @@ mod tests {
         answer_start(&mut app, attempt, Err(chat::StartFailure::retry(REASON)));
         let runtime = chat_runtime(&app, card);
         assert!(runtime.disconnected);
-        assert!(runtime.idle_resume.is_none());
+        assert!(runtime.followups.is_empty());
         assert_eq!(runtime.composer.text().trim_end(), "Kept words");
         // The press failed, so a card says so, with the cause.
         let said = shown(&app, card);
@@ -990,26 +1139,24 @@ mod tests {
             )))))),
         )));
         let runtime = chat_runtime(&app, card);
-        assert!(runtime.idle_resume.is_none());
+        assert!(runtime.followups.is_empty());
         assert!(!runtime.send_under_way());
         assert_eq!(runtime.composer.text().trim_end(), "Kept words");
         assert!(runtime.declined_send_note().is_some());
     }
 
-    /// Words changed while it connected are not what was sent.
+    /// What is written after a message was sent stays in the box.
     #[test]
-    fn words_changed_while_connecting_wait_for_another_press() {
+    fn words_written_while_connecting_wait_for_their_own_press() {
         let (mut app, card, target) = unconnected(Provider::Claude);
         drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
         let attempt = chat_runtime_attempt(&app, card);
-        chat_runtime_mut(&mut app, card)
-            .replace_draft(text_editor::Content::with_text("Other words"));
-        assert!(!chat_runtime(&app, card).send_under_way());
+        write(&mut app, card, "Other words");
         let handle = fixture_handle(&app, card, Some(THREAD));
         answer_start(&mut app, attempt, Ok(handle));
+        assert_eq!(sent(&app, card).as_deref(), Some("Kept words"));
         let runtime = chat_runtime(&app, card);
         assert!(runtime.connected());
-        assert!(runtime.commands.in_flight().is_none());
         assert_eq!(runtime.composer.text().trim_end(), "Other words");
     }
 
@@ -1076,15 +1223,19 @@ mod tests {
         (app, card, attempt, target)
     }
 
-    fn held(app: &Cagents, card: CardId) -> bool {
-        chat_runtime(app, card).send_waits_for_provider()
+    /// What waits in the queue for the agent to connect.
+    fn queued(app: &Cagents, card: CardId) -> Vec<&str> {
+        chat_runtime(app, card)
+            .followups
+            .iter()
+            .filter(|followup| followup.until_connected)
+            .map(|followup| followup.text.as_str())
+            .collect()
     }
 
-    fn sent(app: &Cagents, card: CardId) -> Option<&str> {
-        chat_runtime(app, card)
-            .commands
-            .in_flight()
-            .and_then(|sent| sent.sent.as_deref())
+    /// The message on its way to the agent.
+    fn sent(app: &Cagents, card: CardId) -> Option<String> {
+        chat_runtime(app, card).commands.in_flight()?.sent.clone()
     }
 
     /// Its agent may take long to come up. What was said is there meanwhile,
@@ -1094,6 +1245,13 @@ mod tests {
         for provider in [Provider::Claude, Provider::Codex] {
             let (mut app, card, attempt, _) = resumed(provider);
             let line = format!("Connecting to {}…", provider.label());
+            let long = "Reading a long conversation…";
+            // Most are there within a second, and nothing is said until then.
+            let said = shown(&app, card);
+            for absent in ["Opening the saved chat", &line, long, "starting"] {
+                assert!(!said.contains(absent), "{absent}: {said}");
+            }
+            drop(app.update(Message::ChatUi(Action::PageWaited(attempt))));
             let said = shown(&app, card);
             assert_eq!(said.matches("Opening the saved chat").count(), 1, "{said}");
             assert_eq!(said.matches(&line).count(), 1, "{said}");
@@ -1103,10 +1261,16 @@ mod tests {
             answer(&mut app, view, Ok(handle));
             preparation::drain_fixture(chat_runtime_mut(&mut app, card));
             assert_eq!(chat_runtime(&app, card).snapshot.items.len(), 2);
+            // There is more of it than the page, so it says what takes long.
             let said = shown(&app, card);
-            assert_eq!(said.matches(&line).count(), 1, "{said}");
+            assert_eq!(said.matches(long).count(), 1, "{said}");
             assert!(said.contains("Load earlier history"), "{said}");
-            for absent in ["Reconnect", "isn't connected", "Opening the saved chat"] {
+            for absent in [
+                "Connecting to",
+                "Reconnect",
+                "isn't connected",
+                "Opening the saved chat",
+            ] {
                 assert!(!said.contains(absent), "{absent}: {said}");
             }
             assert!(app.chat_start_pending(card));
@@ -1281,42 +1445,127 @@ mod tests {
         );
     }
 
-    /// One message waits for the agent, fixed as it was sent, and goes once.
+    /// Each start is timed once, and a late word of an earlier one says
+    /// nothing of the next.
     #[test]
-    fn a_message_sent_while_the_agent_connects_goes_once_it_has() {
+    fn a_page_is_quiet_for_the_first_second_of_each_start() {
         let (mut app, card, attempt, target) = resumed_to_page(Provider::Claude);
-        for _ in 0..2 {
-            drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
-            assert!(held(&app, card));
-            assert_eq!(chat_runtime_attempt(&app, card), attempt, "no second start");
-            assert_eq!(sent(&app, card), None);
-        }
-        assert!(app.chat_composer_read_only(card));
-        write(&mut app, card, "Other words");
-        assert_eq!(
-            chat_runtime(&app, card).composer.text().trim_end(),
-            "Kept words"
-        );
+        assert!(chat_runtime(&app, card).page_is_quiet());
+        drop(app.update(Message::ChatUi(Action::PageWaited(attempt))));
+        assert!(!chat_runtime(&app, card).page_is_quiet());
+        answer_start(&mut app, attempt, Err(chat::StartFailure::retry(REASON)));
+        assert!(!chat_runtime(&app, card).page_is_quiet());
+
+        drop(app.update(Message::ChatUi(Action::Reconnect(target))));
+        let again = chat_runtime_attempt(&app, card);
+        assert_ne!(again, attempt);
+        assert!(chat_runtime(&app, card).page_is_quiet());
+        drop(app.update(Message::ChatUi(Action::PageWaited(attempt))));
+        assert!(chat_runtime(&app, card).page_is_quiet());
+        drop(app.update(Message::ChatUi(Action::PageWaited(again))));
+        assert!(!chat_runtime(&app, card).page_is_quiet());
+    }
+
+    /// Messages wait for the agent in the queue over the box, which stays
+    /// free for the next one, and go together, in order, once it is there.
+    #[test]
+    fn messages_sent_while_the_agent_connects_wait_in_the_queue() {
+        let (mut app, card, attempt, target) = resumed_to_page(Provider::Claude);
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        assert_eq!(queued(&app, card), ["Kept words"]);
+        assert!(!app.chat_composer_read_only(card));
+        assert!(chat_runtime(&app, card).composer.is_empty());
+        assert!(chat_runtime(&app, card).send_under_way());
         let said = shown(&app, card);
-        let line = "Your message is sent once Claude Code connects.";
-        assert_eq!(said.matches(line).count(), 1, "{said}");
-        assert!(said.contains("Cancel"), "{said}");
+        assert_eq!(
+            said.matches("Goes once Claude Code connects").count(),
+            1,
+            "{said}"
+        );
+        assert!(!said.contains("Your message is sent once"), "{said}");
+
+        write(&mut app, card, "And the roof");
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        assert_eq!(queued(&app, card), ["Kept words", "And the roof"]);
+        assert_eq!(chat_runtime_attempt(&app, card), attempt, "no second start");
+        assert_eq!(sent(&app, card), None);
+        let said = shown(&app, card);
+        assert!(said.contains("2 queued"), "{said}");
 
         let handle = fixture_handle(&app, card, Some(THREAD));
         answer_start(&mut app, attempt, Ok(handle));
-        assert!(!held(&app, card));
-        assert_eq!(sent(&app, card), Some("Kept words"));
+        assert_eq!(
+            sent(&app, card).as_deref(),
+            Some("Kept words\nAnd the roof")
+        );
+        assert!(queued(&app, card).is_empty());
     }
 
-    /// Cancel gives the message back to edit. The chat still connects, and
-    /// sends nothing when it has.
+    /// The turn the chat ended with was stopped, which holds back only what
+    /// was written before that.
     #[test]
-    fn cancelling_a_held_message_leaves_the_chat_connecting() {
+    fn a_stopped_last_turn_holds_back_nothing_sent_since() {
         let (mut app, card, attempt, target) = resumed_to_page(Provider::Claude);
         drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        let handle = fixture_handle(&app, card, Some(THREAD));
+        republish(&handle, |snapshot| {
+            snapshot.turn_generation = 3;
+            snapshot.unknown_turn_stopped_by_reader = true;
+        });
+        answer_start(&mut app, attempt, Ok(handle));
+        assert_eq!(sent(&app, card).as_deref(), Some("Kept words"));
+    }
+
+    /// A command is read as one only by itself, by an agent that is there. It
+    /// waits in the box, and one line says so, also when sent again.
+    #[test]
+    fn a_command_waits_in_the_box_for_the_agent() {
+        let (mut app, card, attempt, target) = resumed_to_page(Provider::Claude);
+        chat_runtime_mut(&mut app, card).replace_draft(text_editor::Content::with_text("/compact"));
+        for _ in 0..2 {
+            drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+            assert!(chat_runtime(&app, card).send_waits_for_provider());
+            assert_eq!(chat_runtime_attempt(&app, card), attempt, "no second start");
+        }
+        assert!(queued(&app, card).is_empty());
+        assert!(app.chat_composer_read_only(card));
+        let said = shown(&app, card);
+        let line = "Your message is sent once Claude Code connects.";
+        assert_eq!(said.matches(line).count(), 1, "{said}");
+
         drop(app.update(Message::ChatUi(Action::CancelAutomaticSend(card))));
-        assert!(!held(&app, card));
+        assert!(!chat_runtime(&app, card).send_waits_for_provider());
         assert!(!app.chat_composer_read_only(card));
+        assert_eq!(
+            chat_runtime(&app, card).composer.text().trim_end(),
+            "/compact"
+        );
+        assert_eq!(chat_runtime_attempt(&app, card), attempt);
+
+        // Behind a message that waits, it can't go by itself.
+        chat_runtime_mut(&mut app, card)
+            .replace_draft(text_editor::Content::with_text("/etc/hosts is wrong"));
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        assert_eq!(queued(&app, card), ["/etc/hosts is wrong"]);
+        chat_runtime_mut(&mut app, card).replace_draft(text_editor::Content::with_text("/compact"));
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        assert_eq!(queued(&app, card), ["/etc/hosts is wrong"]);
+        let note = chat_runtime(&app, card).composer_note();
+        assert!(
+            note.is_some_and(|note| note.contains("messages waiting here first")),
+            "{note:?}"
+        );
+    }
+
+    /// Taken back, a message is there to edit. The chat still connects, and
+    /// sends nothing when it has.
+    #[test]
+    fn taking_back_a_waiting_message_leaves_the_chat_connecting() {
+        let (mut app, card, attempt, target) = resumed_to_page(Provider::Claude);
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        drop(app.update(Message::ChatUi(Action::TakeBackQueued(target, None))));
+        assert!(queued(&app, card).is_empty());
+        assert!(!chat_runtime(&app, card).send_under_way());
         assert_eq!(chat_runtime_attempt(&app, card), attempt);
         assert_eq!(
             chat_runtime(&app, card).composer.text().trim_end(),
@@ -1327,6 +1576,66 @@ mod tests {
         answer_start(&mut app, attempt, Ok(handle));
         assert!(chat_runtime(&app, card).connected());
         assert_eq!(sent(&app, card), None);
+    }
+
+    /// What the agent last asked is part of the saved conversation, but
+    /// nobody is there to take an answer: the page offers none, and one given
+    /// all the same goes nowhere.
+    #[test]
+    fn nothing_the_saved_page_asks_can_be_answered() {
+        let ask = chat::Request {
+            kind: chat::RequestKind::Approval,
+            id: "approval".into(),
+            title: "Allow Bash?".into(),
+            description: String::new(),
+            fields: vec![],
+            actions: vec![chat::Choice {
+                id: "allow".into(),
+                label: "Allow it".into(),
+                description: String::new(),
+            }],
+            subject: None,
+        };
+        for connecting in [true, false] {
+            let (mut app, card, target) = if connecting {
+                let (app, card, _, target) = resumed(Provider::Claude);
+                (app, card, target)
+            } else {
+                unconnected(Provider::Claude)
+            };
+            let view = opening(&app, card);
+            let mut read = page("The shed is tidy.");
+            read.requests = vec![ask.clone()];
+            let handle = saved(&app, card, read);
+            answer(&mut app, view, Ok(handle));
+            preparation::drain_fixture(chat_runtime_mut(&mut app, card));
+
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(runtime.snapshot.items.len(), 2);
+            assert!(runtime.snapshot.requests.is_empty());
+            let said = shown(&app, card);
+            assert!(!said.contains("Allow"), "{said}");
+
+            let session = runtime.session.id;
+            drop(app.update(Message::ChatUi(Action::Answer(Box::new(
+                AnswerSubmission {
+                    target,
+                    host: None,
+                    session,
+                    request: Arc::new(ask.clone()),
+                    action: "allow".into(),
+                },
+            )))));
+            drop(app.handle_chat_ui(Action::Command(
+                target,
+                Command::Answer {
+                    request_id: ask.id.clone(),
+                    action: "allow".into(),
+                    answers: Vec::new(),
+                },
+            )));
+            assert!(chat_runtime(&app, card).commands.is_idle());
+        }
     }
 
     /// An agent that doesn't come up leaves the page there to read, says so
@@ -1340,7 +1649,7 @@ mod tests {
         let runtime = chat_runtime(&app, card);
         assert_eq!(runtime.snapshot.items.len(), 2);
         assert_eq!(runtime.composer.text().trim_end(), "Kept words");
-        assert!(!held(&app, card));
+        assert!(queued(&app, card).is_empty());
         assert!(!app.chat_composer_read_only(card));
         let said = shown(&app, card);
         assert_eq!(
@@ -1445,7 +1754,7 @@ mod tests {
         assert_eq!(chat_runtime_attempt(&app, card), attempt);
         let handle = fixture_handle(&app, card, Some(THREAD));
         answer_start(&mut app, attempt, Ok(handle));
-        assert_eq!(sent(&app, card), Some("Kept words"));
+        assert_eq!(sent(&app, card).as_deref(), Some("Kept words"));
     }
 
     /// Its agent may be at work already, started where this window can't see

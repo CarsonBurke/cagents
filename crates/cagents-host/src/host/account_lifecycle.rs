@@ -1494,10 +1494,6 @@ pub(crate) mod tests {
         let path = root.path().join("account");
         std::fs::create_dir(&path).unwrap();
         let home = Home::capture(path.clone()).unwrap();
-        let account = Account {
-            provider: Provider::Claude,
-            home: AccountHome::SystemAt { path: path.clone() },
-        };
         let mut session = crate::chat::fresh_session(
             Provider::Claude,
             crate::model::TerminalId::new(),
@@ -1518,6 +1514,7 @@ pub(crate) mod tests {
                 .unwrap()
                 .chat_spawning
                 .hold(session.id, session.clone(), holder);
+            let account = Account::system(Provider::Claude);
             let refused = removal::ensure_unoccupied(&host, &account, &home, &[]).unwrap_err();
             assert!(
                 refused.message.contains("still starting on this account"),

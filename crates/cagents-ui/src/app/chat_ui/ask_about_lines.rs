@@ -291,8 +291,7 @@ impl Cagents {
         // A sent message shown again isn't what they were writing.
         runtime.restore_unsent_after_recall();
         if !runtime.change_quotes(|composer| composer.quote(quote)) {
-            // A name with a line break in it doesn't fold, so it reads as
-            // the text it is.
+            // What doesn't fold reads as the text it is.
             let text = format!("{quote}{}", runtime.composer.text());
             runtime.insert_in_draft(
                 text_editor::Content::with_text(&text),
@@ -305,7 +304,7 @@ impl Cagents {
     /// [`Action::QuoteWords`]: after what is written so far, as Markdown has
     /// it, with the cursor under it for what they say about it.
     pub(super) fn quote_words_in_draft(&mut self, target: Target, words: &str) -> Task<Message> {
-        let Some(quoted) = quoted_words(words) else {
+        let Some(quoted) = chat::quotation::words(words) else {
             return Task::none();
         };
         if self.chat_composer_read_only(target.card) {
@@ -334,6 +333,11 @@ impl Cagents {
         let pasted =
             self.handle_chat_ui(Action::Composer(target, text_editor::Action::Edit(pasted)));
         self.persist();
+        // The words are read off the UI thread, so a dialog may have opened
+        // since they were asked for, and it keeps the keyboard.
+        if !self.card_holds_keyboard(target.card) {
+            return pasted;
+        }
         Task::batch([
             pasted,
             iced::widget::operation::focus(card_control_id(target.card, "chat-composer"))
@@ -394,25 +398,6 @@ impl Cagents {
             ))
         )
     }
-}
-
-/// `words` as a Markdown quotation, unless there are none.
-fn quoted_words(words: &str) -> Option<String> {
-    let words = words.trim_matches('\n').trim_end();
-    if words.is_empty() {
-        return None;
-    }
-    let lines: Vec<String> = words
-        .lines()
-        .map(|line| {
-            if line.is_empty() {
-                ">".to_owned()
-            } else {
-                format!("> {line}")
-            }
-        })
-        .collect();
-    Some(lines.join("\n"))
 }
 
 #[cfg(test)]

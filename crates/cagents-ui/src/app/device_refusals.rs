@@ -223,7 +223,7 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::CancelDiscard
         | A::DismissDiscardUndo { .. }
         | A::CancelGitConfirmation
-        | A::CancelPublish
+        | A::CancelPublish { .. }
         | A::Resize { .. }
         | A::ResizeFinished => Reach::Window,
     }
@@ -1247,6 +1247,7 @@ mod tests {
             pane_move_notice(DeviceKey::Primary),
             "This pane runs on refusal-test and stays there. Open a new pane in that channel instead."
         );
+        assert_eq!(computer_name(DeviceKey::Primary), "refusal-test");
     }
 
     /// What a device window refuses before any handler runs is said by the

@@ -6,6 +6,7 @@ thread_local! {
 
 mod lifecycle;
 mod snapshot_install;
+pub(super) use snapshot_install::GoingBack;
 
 /// Whether taking in a publication passed over the transcript's prepared
 /// messages ([`Runtime::prepare_transcript_cache`]).
@@ -922,6 +923,7 @@ impl Runtime {
                 .chain(self.commands.unsent())
                 .all(|outgoing| outgoing.in_transcript())
             && self.followups.is_empty()
+            && self.waiting_work.rows().is_empty()
     }
 
     pub(in crate::app) fn queue_taken_back(&self, id: &str) -> bool {
@@ -1117,6 +1119,31 @@ impl Runtime {
                 .any(|followup| followup.held_for_update || followup.resumes_work)
     }
 
+    /// Moves what is written in the composer to the end of what this window
+    /// holds, to go after the running turn or, `until_connected`, once the
+    /// chat's agent has connected.
+    pub(super) fn queue_written(&mut self, until_connected: bool) {
+        let id = self.next_written;
+        self.next_written += 1;
+        let text = self.composer.text().trim_end().to_owned();
+        let attachments = self.take_attachments();
+        self.finish_history_walk_after_send(&attachments);
+        let anchor = self.held_prompt_anchor();
+        let mut followup = Followup::new(id, text, attachments, anchor);
+        followup.until_connected = until_connected;
+        self.followups.push(followup);
+        // Written since any stop, it goes, and what waited for the reader
+        // goes with it.
+        if self.snapshot.busy && !self.snapshot.stopping() {
+            self.followups_stopped = false;
+        } else {
+            self.release_followups(self.snapshot.turn_generation);
+        }
+        self.error = None;
+        self.note_written();
+        let _ = self.present();
+    }
+
     /// Lets what this window holds go once `turn` has ended, however it does.
     pub(super) fn release_followups(&mut self, turn: u64) {
         self.followups_stopped = false;
@@ -1261,6 +1288,44 @@ impl Runtime {
         let (text, attachments) = self.combined_followups();
         self.followups.clear();
         self.take_back(&text, attachments, PromptMode::Queue);
+        true
+    }
+
+    /// Whether messages here wait for the chat's agent to connect.
+    pub(super) fn holds_until_connected(&self) -> bool {
+        self.disconnected
+            && self
+                .followups
+                .iter()
+                .any(|followup| followup.until_connected)
+    }
+
+    /// The agent has connected: what waited for that goes now, or after the
+    /// turn it is already in, whatever became of the turns before.
+    pub(super) fn followups_connected(&mut self) {
+        let mut waited = false;
+        for followup in &mut self.followups {
+            waited |= std::mem::take(&mut followup.until_connected);
+        }
+        if waited {
+            self.release_followups(self.latest_snapshot().turn_generation);
+            let _ = self.present();
+        }
+    }
+
+    /// The agent didn't connect: what waited for that is the reader's again,
+    /// in the composer. Whether there was any.
+    pub(super) fn return_unconnected_followups(&mut self) -> bool {
+        let (back, stay): (Vec<_>, Vec<_>) = std::mem::take(&mut self.followups)
+            .into_iter()
+            .partition(|followup| followup.until_connected);
+        self.followups = stay;
+        if back.is_empty() {
+            return false;
+        }
+        let (text, attachments) = combine_followups(back.iter());
+        self.take_back(&text, attachments, PromptMode::Send);
+        let _ = self.present();
         true
     }
 
@@ -1976,6 +2041,15 @@ impl Runtime {
                 }
             }
         }
+        // A side question given back is saved as the draft where there is no
+        // other. OMP's refused prompts are saved apart.
+        if text.trim().is_empty()
+            && attachments.is_empty()
+            && self.session.launch.provider != Provider::Omp
+            && let Some(question) = self.history.last_recoverable()
+        {
+            text.clone_from(&question.text);
+        }
         (text, attachments)
     }
 
@@ -2169,6 +2243,7 @@ impl Runtime {
             files_elsewhere: None,
             usage_limit: None,
             limit_wait: Default::default(),
+            waiting_work: Default::default(),
             limit_ways: Default::default(),
             continuing: Default::default(),
             has_keyboard: Default::default(),
@@ -2223,6 +2298,8 @@ impl Runtime {
             prose_layout: Arc::default(),
             fork_requested: false,
             fork_seen: None,
+            going_back: None,
+            revealed_draft: None,
             file_suggestions: Default::default(),
             find: None,
             find_matches: Revised::default(),
@@ -2279,6 +2356,7 @@ impl Runtime {
             opened: Revised::default(),
             settled_folds: HashSet::new(),
             settled_generation: 0,
+            turn_began: None,
             kept_previews: Revised::default(),
             edits_unfolded: Revised::default(),
             tool_groups_expanded: false,
@@ -2315,17 +2393,22 @@ impl Runtime {
             request_cards: request_card::Cards::default(),
             keyboard_card: None,
             composer_rests: std::cell::Cell::new(None),
+            queue_key_rests: std::cell::Cell::new(None),
+            send_now_unanswered: false,
             commands: commands::Commands::default(),
             next_command: 0,
             disconnected: false,
             saved_view: None,
+            saved_shown: None,
             connect: saved_view::Connect::default(),
+            page_wait: None,
             rejoin: reattach::Rejoin::Left,
             listed_models: 0,
             visible: AtomicBool::new(visible),
             warm: None,
             error: None,
             composer_notes: composer_note::Notes::default(),
+            placed_offer: None,
             declined_started: false,
             side_question: None,
             dictation: None,
@@ -2354,6 +2437,7 @@ impl Runtime {
             picker_opener: None,
             history: Default::default(),
             selection_bookmarks: Default::default(),
+            selection_menu_link: Default::default(),
             selection_document: Default::default(),
             denial_inputs: Default::default(),
             scroll: view::Scroll::default(),
@@ -2412,6 +2496,7 @@ impl Runtime {
         self.history_estimate.take();
         self.sought = None;
         self.kept_place = None;
+        self.saved_shown = None;
         self.own_message = None;
         self.window_held = false;
         self.deferred_hold = false;
@@ -2864,7 +2949,6 @@ impl Runtime {
             self.session.native_continuity,
             chat::NativeContinuity::ReconnectOnly
         ) && self.session.terminal.is_none()
-            && self.session.owned_codex_listener.is_none()
             && self
                 .session
                 .proof
@@ -3743,6 +3827,7 @@ impl Runtime {
 
     pub(in crate::app) fn awaits_history_viewport(&self) -> bool {
         self.deferred_hold
+            || self.awaits_own_place()
             || self
                 .deferred_page
                 .is_some_and(|page| page.needs_viewport(self.scroll_memory.edge(None)))

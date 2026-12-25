@@ -406,6 +406,7 @@ impl Runtime {
         let attached = attachments
             .iter()
             .map(Attachment::label)
+            .chain(self.attachment_inserts.left_unsent_labels())
             .collect::<Vec<_>>();
         let mut children = Vec::new();
         // What was just tried here, answered where the composer will be read
@@ -1619,8 +1620,12 @@ impl Cagents {
                 || self.workspace_model.chat_pane_keeps_draft(pane.id, &runtime.session, session));
         // What waited for the old conversation's turn must not go to another.
         // What is already on its way is kept as unconfirmed instead.
-        if !same_source && !same_conversation && !runtime.followups_sending() {
-            runtime.return_followups();
+        if !same_source && !same_conversation {
+            if !runtime.followups_sending() {
+                runtime.return_followups();
+            }
+            // The other conversation doesn't ask this one's questions.
+            runtime.return_answers();
         }
         // The copy can only be read and copied, so only text and attachments
         // earn one, and messages the old conversation may have. A model choice alone stays bound to its own draft and is

@@ -53,7 +53,7 @@ pub struct AskArgs {
 
 #[derive(Debug, clap::Args)]
 pub struct ReplyArgs {
-    /// The message to answer, by its ID or a prefix of it.
+    /// The message to answer, by its ID or at least four characters of it.
     #[arg(value_name = "MESSAGE_ID")]
     pub id: String,
     #[command(flatten)]

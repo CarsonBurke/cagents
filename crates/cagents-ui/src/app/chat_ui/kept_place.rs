@@ -1100,6 +1100,47 @@ mod tests {
         }
     }
 
+    /// The new daemon counts fewer items before it than the kept rows say, so
+    /// asking for it by their count would take the reader somewhere else.
+    #[test]
+    fn a_message_among_kept_rows_is_not_asked_for_by_its_old_index() {
+        let asks = |snapshot: &mut Snapshot, row: usize| {
+            snapshot.items[row] = Arc::new(chat::Item {
+                role: chat::Role::User,
+                ..(*presentation_text(&id(202), "Why is it slow?")).clone()
+            });
+        };
+        let (mut app, card) = reading();
+        let runtime = chat_runtime(&app, card);
+        let (target, handle) = (runtime.target, runtime.handle().unwrap().clone());
+        publish(&mut app, target, &handle, |snapshot| asks(snapshot, 2));
+        read_at(&app, card, &[&id(205), &id(206)]);
+        let (target, handle) = reconnect(&mut app, card, |snapshot| {
+            show(snapshot, 0, items(500..520));
+        });
+        step(&mut app, target, answer(Some(105), Earlier::None));
+        assert!(seeks(&app, card, 105));
+
+        let goes_there = |app: &Cagents| {
+            (chat_runtime(app, card).scroll_memory.bound_for())
+                .is_some_and(|rows| rows.contains_key(&id(202)))
+        };
+        drop(app.go_to_own_message(target, Side::Earlier));
+        assert!(keeps(&app, card) && goes_there(&app));
+        assert_eq!(chat_runtime(&app, card).deferred_page, None);
+
+        settle(&mut app, card, Ok(()));
+        publish(&mut app, target, &handle, |snapshot| {
+            show(snapshot, 50, items(150..278));
+            snapshot.has_later = true;
+            asks(snapshot, 52);
+        });
+        assert!(!keeps(&app, card) && goes_there(&app));
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.deferred_page, None);
+        assert!(runtime.commands.is_idle());
+    }
+
     #[test]
     fn going_elsewhere_ends_the_wait_for_ones_own_message() {
         let (mut app, card, target, _handle) = reconnected();

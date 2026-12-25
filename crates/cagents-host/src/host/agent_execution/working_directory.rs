@@ -13,7 +13,7 @@ use crate::{
     agent_execution::{Agent, DirectoryIdentity, HostedSession, Origin},
     host::automations::target::Identity as AutomationDirectoryIdentity,
     model::AgentId,
-    workspace_model::ModelProject,
+    workspace_model::{ModelProject, TARGET_PROJECT_NOT_OPEN},
 };
 use std::{
     fs::File,
@@ -107,7 +107,12 @@ pub(in crate::host) fn ensure_in_project(
         .iter()
         .any(|project| project.repository == repository)
     {
-        return Err("The target project is not open".into());
+        return Err(format!(
+            "{TARGET_PROJECT_NOT_OPEN}. `cagents project open {}` opens it",
+            crate::process::shell_quote(
+                &crate::workspace_model::primary_checkout(repository).to_string_lossy()
+            )
+        ));
     }
     let containing = crate::project_location::place_among(directory, projects).project;
     if containing.as_deref() != Some(repository) {
@@ -498,9 +503,13 @@ mod tests {
             Ok(())
         );
 
+        let closed = root.join("closed");
         assert_eq!(
-            ensure_in_project(&checkout, &root.join("closed"), &as_git).unwrap_err(),
-            "The target project is not open"
+            ensure_in_project(&checkout, &closed, &as_git).unwrap_err(),
+            format!(
+                "{TARGET_PROJECT_NOT_OPEN}. `cagents project open {}` opens it",
+                closed.display()
+            )
         );
     }
 }

@@ -12,6 +12,7 @@ use cagents::work::{
     holders::{Contributor, Holders, SendBack},
 };
 use cagents::worktree_content::Verdict;
+use cagents::worktree_setup::{TrustReply, TrustRequest};
 use cagents_work_client::{self as work_client, BOARD_TIMEOUT, FRESH_BOARD_TIMEOUT};
 
 mod holders;
@@ -23,8 +24,9 @@ use holders::{holder_cell, holder_json};
 /// daemon's own minute.
 const PLAN_TIMEOUT: Duration = Duration::from_secs(90);
 /// Why a daemon that predates the answer doesn't say who holds a card.
-const HOLDERS_NEED_UPDATE: &str =
-    "the running background service is older than this command. Restart cagents to update it";
+fn holders_need_update() -> String {
+    older_service("the running background service is older than this command.")
+}
 const FETCHED_PLAN_TIMEOUT: Duration = Duration::from_secs(150);
 /// Removal inspects twice, or inspects and snapshots, then gives Git up to
 /// ten minutes to delete the files.
@@ -55,6 +57,31 @@ impl Daemon {
                 .map_err(protocol_error)?;
         }
         Ok(Self { client })
+    }
+
+    /// [`Self::connect`] for a command that checks for long, or asks GitHub,
+    /// before it changes anything. A caller that may change only its own
+    /// sessions hears that from the daemon now rather than at the end.
+    fn connect_to_change(context: &ServiceRequestContext) -> Result<Self, AppError> {
+        let mut daemon = Self::connect(context, true)?;
+        if context.scoped() {
+            super::confirm_shared_reach(&mut daemon.client).map_err(protocol_error)?;
+        }
+        Ok(daemon)
+    }
+
+    /// The connection a removal's plan is read on. Confirmed with `--yes`, it
+    /// is one the removal itself would be allowed on, though that asks on
+    /// one of its own.
+    fn connect_to_remove(
+        arguments: &RemoveArgs,
+        context: &ServiceRequestContext,
+    ) -> Result<Self, AppError> {
+        if arguments.yes {
+            Self::connect_to_change(context)
+        } else {
+            Self::connect(context, false)
+        }
     }
 
     /// The projects a command covers: the open project `project` names, or
@@ -160,6 +187,7 @@ pub(super) fn execute_with_context(
             project,
         } => pin(item, Some(column), project, context),
         WorkCommand::Unpin { item, project } => pin(item, None, project, context),
+        WorkCommand::Merge(arguments) => merge::merge(arguments, context),
         WorkCommand::Rm(arguments) if arguments.landed => landed::remove(arguments, context),
         WorkCommand::Rm(arguments) => remove(arguments, context),
         WorkCommand::Restore { snapshot, project } => restore::restore(&snapshot, project, context),
@@ -186,9 +214,55 @@ fn setup_error(error: cagents::worktree_setup::SetupError) -> AppError {
     AppError::new(code, error.to_string())
 }
 
+fn too_old() -> AppError {
+    AppError::new(
+        "unsupported",
+        "The running background service is older than this command. Restart cagents to update it",
+    )
+}
+
+/// Has the daemon change a project's setup trust for an agent. It decides
+/// whether this one may and records which one did, which this process can't be
+/// taken at its word for.
+fn trust_as_agent(
+    request: &TrustRequest,
+    context: &ServiceRequestContext,
+) -> Result<TrustReply, AppError> {
+    let request = request
+        .encode()
+        .map_err(|error| AppError::new("work_setup", error))?;
+    let reply = Daemon::connect(context, true)?
+        .client
+        .worktree_creation(request, Duration::from_secs(45))
+        .map_err(|error| match error {
+            // A daemon that can only record trust says it doesn't know this.
+            ControlError::Remote {
+                code: ProtocolErrorCode::InvalidRequest,
+                message,
+                ..
+            } if message.starts_with("unknown variant") => too_old(),
+            error => protocol_error(error),
+        })?
+        .ok_or_else(too_old)?;
+    TrustReply::decode(&reply).map_err(|error| AppError::new("work_setup", error))
+}
+
+fn unexpected_trust() -> AppError {
+    AppError::new("work_setup", "Unexpected answer about worktree setup trust")
+}
+
 fn setup(
     command: WorkSetupCommand,
     context: &ServiceRequestContext,
+) -> Result<CommandOutput, AppError> {
+    setup_with(command, context, |request| trust_as_agent(request, context))
+}
+
+/// [`setup`], where `trust` changes the trust for an agent.
+fn setup_with(
+    command: WorkSetupCommand,
+    context: &ServiceRequestContext,
+    trust: impl FnOnce(&TrustRequest) -> Result<TrustReply, AppError>,
 ) -> Result<CommandOutput, AppError> {
     if cagents::device::is_remote() {
         return Err(AppError::new(
@@ -331,12 +405,6 @@ fn setup(
             project,
             fingerprint,
         } => {
-            if context.hosted_agent() {
-                return Err(AppError::new(
-                    "work_setup_user_only",
-                    "Trusting .cagents/worktree.toml requires the user's local CLI, outside cagents chats and terminals",
-                ));
-            }
             let start = match project {
                 Some(path) => path,
                 None => std::env::current_dir()
@@ -362,7 +430,18 @@ fn setup(
                     ),
                 ));
             }
-            cagents::worktree_setup::trust(&primary, &plan, &cancel).map_err(setup_error)?;
+            if context.hosted_agent() {
+                let request = TrustRequest::Trust {
+                    primary: primary.clone(),
+                    plan: plan.clone(),
+                };
+                match trust(&request)? {
+                    TrustReply::Trusted => {}
+                    _ => return Err(unexpected_trust()),
+                }
+            } else {
+                cagents::worktree_setup::trust(&primary, &plan, &cancel).map_err(setup_error)?;
+            }
             Ok(CommandOutput {
                 command: "work.setup.trust",
                 data: json!({
@@ -378,20 +457,23 @@ fn setup(
             })
         }
         WorkSetupCommand::Untrust { project } => {
-            if context.hosted_agent() {
-                return Err(AppError::new(
-                    "work_setup_user_only",
-                    "Revoking .cagents/worktree.toml trust requires the user's local CLI, outside cagents chats and terminals",
-                ));
-            }
             let start = match project {
                 Some(path) => path,
                 None => std::env::current_dir()
                     .map_err(|error| AppError::new("work_setup", error.to_string()))?,
             };
             let primary = resolve_primary_checkout(&start)?;
-            let revoked =
-                cagents::worktree_setup::untrust(&primary, &cancel).map_err(setup_error)?;
+            let revoked = if context.hosted_agent() {
+                let request = TrustRequest::Untrust {
+                    primary: primary.clone(),
+                };
+                match trust(&request)? {
+                    TrustReply::Untrusted { revoked } => revoked,
+                    _ => return Err(unexpected_trust()),
+                }
+            } else {
+                cagents::worktree_setup::untrust(&primary, &cancel).map_err(setup_error)?
+            };
             let human = if revoked {
                 format!(
                     "Revoked .cagents/worktree.toml trust in {}",
@@ -562,21 +644,26 @@ fn setup(
             let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
             let exit_code = output.status.code();
             if !output.status.success() {
-                let detail = stderr.trim();
-                let message = if detail.is_empty() {
-                    format!(
-                        "Worktree setup command failed in {} (status: {}); worktree and completed copies were kept",
-                        worktree.display(),
-                        output.status
-                    )
-                } else {
-                    format!(
-                        "Worktree setup command failed in {} (status: {}): {detail}",
-                        worktree.display(),
-                        output.status
-                    )
-                };
-                return Err(AppError::new("work_setup_failed", message));
+                let mut message = format!(
+                    "Worktree setup command failed in {} ({}); worktree and completed copies were kept",
+                    worktree.display(),
+                    output.status
+                );
+                // Many tools report what went wrong on standard output.
+                for (stream, said) in [("stdout", &stdout), ("stderr", &stderr)] {
+                    if let Some(said) = last_lines(stream, said) {
+                        message.push_str(&said);
+                    }
+                }
+                return Err(AppError {
+                    kind: "work_setup_failed",
+                    message,
+                    details: Some(json!({
+                        "exit_code": exit_code,
+                        "stdout": stdout,
+                        "stderr": stderr,
+                    })),
+                });
             }
             let mut lines = vec![format!(
                 "Completed worktree setup in {} ({} copied, {} skipped, {} missing)",
@@ -607,11 +694,31 @@ fn setup(
     }
 }
 
+/// How many lines of each stream a failed setup command's message repeats.
+const SETUP_FAILURE_LINES: usize = 20;
+
+/// The end of what a setup command `said` on `stream`, under a heading.
+fn last_lines(stream: &str, said: &str) -> Option<String> {
+    let said = said.trim_end();
+    if said.is_empty() {
+        return None;
+    }
+    Some(
+        match said.rmatch_indices('\n').nth(SETUP_FAILURE_LINES - 1) {
+            Some((at, _)) => format!(
+                "\n{stream}, its last {SETUP_FAILURE_LINES} lines:\n{}",
+                &said[at + 1..]
+            ),
+            None => format!("\n{stream}:\n{said}"),
+        },
+    )
+}
+
 fn remove(
     arguments: RemoveArgs,
     context: &ServiceRequestContext,
 ) -> Result<CommandOutput, AppError> {
-    let mut daemon = Daemon::connect(context, false)?;
+    let mut daemon = Daemon::connect_to_remove(&arguments, context)?;
     let scope = daemon.scope(arguments.project)?;
     let item = item_argument(arguments.item.expect("clap requires one without --landed"));
     let request = Request::RemovalPlan {
@@ -695,10 +802,7 @@ fn remove(
 /// A removal's failed request. Without an answer it may still be running.
 fn unanswered(error: ControlError) -> AppError {
     match error {
-        error
-            if matches!(error, ControlError::ReplyTimeout { .. })
-                || error.is_connection_closed() =>
-        {
+        error if error.may_have_been_carried_out() => {
             let program = super::format::program();
             AppError::new(
                 "work_removal_unanswered",
@@ -941,7 +1045,7 @@ fn list(
     let (holders, holders_unavailable) = if holders_shown {
         match daemon.client.work_holders(scope.clone()) {
             Ok(Some(holders)) => (holders, None),
-            Ok(None) => (Holders::default(), Some(HOLDERS_NEED_UPDATE.to_owned())),
+            Ok(None) => (Holders::default(), Some(holders_need_update())),
             Err(error) => {
                 reads_on = false;
                 (Holders::default(), Some(error.to_string()))
@@ -1733,6 +1837,7 @@ fn sessions(sessions: &[cagents::work::Session]) -> String {
 }
 
 mod landed;
+mod merge;
 mod restore;
 #[cfg(test)]
 mod tests;

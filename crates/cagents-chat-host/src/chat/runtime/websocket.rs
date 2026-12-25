@@ -400,19 +400,21 @@ impl Actor {
         device: u64,
         inode: u64,
     ) -> Result<(), String> {
+        #[cfg(test)]
+        tests::age(path, &mut self.started);
         let socket = connect(path, device, inode)?;
         self.serve_websocket(initial, socket)
     }
 
     fn serve_websocket(&mut self, initial: Step, socket: UnixStream) -> Result<(), String> {
+        let pid = crate::pinned_process::peer_credentials(&socket)
+            .ok()
+            .and_then(|credentials| i32::try_from(credentials.pid).ok());
         if self.native_holder.is_some() {
             // The peer is only a candidate: an adopted server must match the
             // identity its holder recorded, and the holder proves a new one
             // descends from it before confirming it.
-            let pid = crate::pinned_process::peer_credentials(&socket)
-                .ok()
-                .and_then(|credentials| i32::try_from(credentials.pid).ok())
-                .ok_or("Cannot verify owned app-server peer")?;
+            let pid = pid.ok_or("Cannot verify owned app-server peer")?;
             let peer = crate::daemon::holder_registry::Process::read(pid)
                 .map_err(|error| error.to_string())?;
             if self
@@ -428,7 +430,12 @@ impl Actor {
             if let Some(holder) = self.native_holder.as_mut() {
                 holder.observe_server(peer.clone());
             }
+            self.request_ids.follow(&peer);
             self.native_peer = Some(peer);
+        } else if let Some(peer) =
+            pid.and_then(|pid| crate::daemon::holder_registry::Process::read(pid).ok())
+        {
+            self.request_ids.follow(&peer);
         }
         let config = WebSocketConfig::default()
             .read_buffer_size(8192)
@@ -441,6 +448,9 @@ impl Actor {
             budget: 64 * 1024,
             progress: ReadProgress::default(),
         };
+        // Not `self.started`: waiting for the server to start can use up most of
+        // that before there is anything to shake hands with.
+        let connected = Instant::now();
         let mut handshake = client_with_config("ws://localhost/", stream, Some(config));
         let mut socket = loop {
             match handshake {
@@ -454,7 +464,7 @@ impl Actor {
                     if self.stop.load(Ordering::Acquire) {
                         return Ok(());
                     }
-                    if self.started.elapsed() > IO_TIMEOUT {
+                    if connected.elapsed() > IO_TIMEOUT {
                         return Err(connection_lost(
                             "Codex WebSocket handshake timed out after 30 seconds",
                         ));
@@ -775,6 +785,15 @@ impl Actor {
 mod tests {
     use super::*;
 
+    /// Endpoints whose actors count as having waited long to connect.
+    static AGED: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
+
+    pub(super) fn age(path: &Path, started: &mut Instant) {
+        if AGED.lock().unwrap().iter().any(|aged| aged == path) {
+            *started = started.checked_sub(IO_TIMEOUT * 2).unwrap();
+        }
+    }
+
     /// Join without lock waits, under the production limits.
     fn join(
         path: &Path,
@@ -788,6 +807,81 @@ mod tests {
             || None,
             halted,
         )
+    }
+
+    /// The wait for a server to start is timed on its own, and must not leave
+    /// its handshake without any time.
+    #[test]
+    fn a_server_that_was_long_in_starting_still_gets_its_handshake() {
+        struct Idle;
+        impl Adapter for Idle {
+            fn initialize(&mut self) -> Result<Step, String> {
+                Ok(Step {
+                    events: vec![Event::Ready(true)],
+                    ..Step::default()
+                })
+            }
+
+            fn command(&mut self, _: Command) -> Result<Step, String> {
+                Ok(Step::default())
+            }
+
+            fn receive(&mut self, _: serde_json::Value) -> Result<Step, String> {
+                Ok(Step::default())
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("slow-start.sock");
+        AGED.lock().unwrap().push(path.clone());
+        let listener = crate::descriptor::bind(&path).unwrap();
+        let metadata = std::fs::metadata(&path).unwrap();
+        let (connected, handshake) = crossbeam_channel::bounded(1);
+        let server = thread::spawn(move || {
+            let (stream, _) = crate::descriptor::accept(&listener).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            // The client must find no answer yet when it first looks.
+            thread::sleep(Duration::from_millis(100));
+            let accepted = tungstenite::accept(stream);
+            connected.send(accepted.is_ok()).unwrap();
+            if let Ok(mut socket) = accepted {
+                while socket.read().is_ok() {}
+            }
+        });
+        let spec = ProcessSpec {
+            execution: None,
+            messages: None,
+            stdout_noise: None,
+            followed: false,
+            transport: TransportSpec::UnixWebSocket {
+                socket: path,
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            },
+            program: "/nonexistent/slow-start-fixture".into(),
+            arguments: Vec::new(),
+            working_directory: directory.path().into(),
+            environment: BTreeMap::new(),
+            unset_environment: Default::default(),
+        };
+        let mut adapter: Box<dyn Adapter> = Box::new(Idle);
+        let mut initial = adapter.initialize().unwrap();
+        let store = preflight(&spec, &mut initial).unwrap();
+        let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+        // Without time left, the client is gone before the server answers,
+        // which the answer itself may still not notice.
+        assert!(handshake.recv_timeout(Duration::from_secs(5)).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !handle.snapshot(None).unwrap().ready {
+            assert_eq!(handle.failure(), None);
+            assert!(Instant::now() < deadline, "the chat never became ready");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(handle.failure(), None);
+        handle.close().unwrap();
+        server.join().unwrap();
     }
 
     #[test]

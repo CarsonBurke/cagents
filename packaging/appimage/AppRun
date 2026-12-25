@@ -35,6 +35,12 @@ fail() {
     show_failure "$*"
     exit 1
 }
+# Opens the installed copy in $1. Without any terminal the desktop opened this,
+# and the window takes the login shell's PATH as one from the menu does.
+open_ui() {
+    [[ -t 0 || -t 1 || -t 2 ]] || export CAGENTS_FROM_MENU=1
+    exec "$1/bin/cagents" ui "${@:2}" 9<&-
+}
 appdir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 IFS= read -r version < "$appdir/VERSION"
 stable='(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
@@ -107,7 +113,7 @@ if [[ -e $current || -L $current ]]; then
         # before this image can run the selected CLI.
         :
     elif [[ $newest == "$installed" ]]; then
-        exec "$existing/bin/cagents" ui "$@" 9<&-
+        open_ui "$existing" "$@"
     else
         # Early local builds can support staging before the first tagged
         # release that includes it. Ask the installed CLI before staging.
@@ -116,7 +122,7 @@ if [[ -e $current || -L $current ]]; then
             fail 'the installed version cannot review a staged update. Follow the cold installation steps at https://github.com/CarsonBurke/cagents/blob/main/docs/installation.md#cold-installation-for-older-linux-installs'
         fi
         # Keep the existing UI open so it can offer the staged update.
-        "$existing/bin/cagents" ui "$@" 9<&-
+        (open_ui "$existing" "$@")
         open_after_stage=0
         # Another double-click is adding this update, or just did. The app is
         # open either way.
@@ -148,5 +154,5 @@ cat -- "$errors" >&2
 
 if [[ $open_after_stage == 1 ]]; then
     rm -f -- "$errors"
-    exec "$current/bin/cagents" ui "$@" 9<&-
+    open_ui "$current" "$@"
 fi
