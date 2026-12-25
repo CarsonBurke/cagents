@@ -1203,11 +1203,13 @@ mod tests {
             generation,
             crate::work_ui::Watch::Board {
                 version: crate::work_ui::BoardVersion {
-                    daemon: Arc::new(crate::model::HostSessionProof {
-                        host_session_id: crate::model::HostSessionId::new("host"),
-                        boot_id: crate::model::BootId::new("boot"),
-                        host_incarnation: crate::model::HostIncarnation::new("one"),
-                    }),
+                    daemon: Arc::new(crate::model::DaemonRun::from(
+                        crate::model::HostSessionProof {
+                            host_session_id: crate::model::HostSessionId::new("host"),
+                            boot_id: crate::model::BootId::new("boot"),
+                            host_incarnation: crate::model::HostIncarnation::new("one"),
+                        },
+                    )),
                     revision: 1,
                 },
                 board: Arc::new(board),
