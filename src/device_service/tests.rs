@@ -1111,6 +1111,12 @@ fn a_removed_worktree_is_recreated_on_its_own_branch_where_it_was() {
         recreated_branch_recorded(&other_branch, "main"),
         Some("feat/report")
     );
+    let named = "sk-upload-retries-2024";
+    let other_branch = recreate(&path, Some(named)).unwrap_err();
+    assert_eq!(
+        recreated_branch_recorded(&other_branch, named),
+        Some("feat/report")
+    );
     assert_eq!(recreate(&path, None), created);
     assert_eq!(checked_out(), ("feat/report\n".into(), tip.clone()));
 
@@ -1136,6 +1142,10 @@ fn a_removed_worktree_is_recreated_on_its_own_branch_where_it_was() {
     git(&["branch", "-D", "feat/report"]);
     let gone = recreate(&path, Some("feat/report")).unwrap_err();
     assert_eq!(recreated_branch_gone(&gone), Some("feat/report"), "{gone}");
+    // The window starts the new branch's name from this one, as it is.
+    let named = "sk-upload-retries-2024";
+    let gone = recreate(&path, Some(named)).unwrap_err();
+    assert_eq!(recreated_branch_gone(&gone), Some(named));
     assert!(
         recreate(&path, Some("-b"))
             .unwrap_err()
