@@ -813,8 +813,15 @@ fn saved_chats(
 /// What every hosted agent is doing, by everything the daemon knows of it. A
 /// plain shell is no agent, and has no entry.
 pub(super) fn standings(host: &SharedHost) -> Vec<(TerminalId, Standing)> {
+    standings_of(host, &hosted_sessions(host, true))
+}
+
+/// What each agent of `live` is doing, as [`standings`] says it.
+pub(in crate::host) fn standings_of(
+    host: &SharedHost,
+    live: &[Live],
+) -> Vec<(TerminalId, Standing)> {
     let now = super::now();
-    let live = hosted_sessions(host, true);
     let recorded = host
         .services()
         .unfinished()
