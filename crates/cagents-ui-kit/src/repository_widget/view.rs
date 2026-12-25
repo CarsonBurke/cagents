@@ -804,6 +804,7 @@ fn file_chrome<'a, M: Clone + 'a>(
     } else if let Some(notes) = diff_notes_strip(card, runtime) {
         rows.push(notes.map(map.clone()));
     }
+    rows.extend(conflict_strip(card, runtime).map(|strip| strip.map(map.clone())));
     rows.extend(find_strip(card, runtime).map(|find| find.map(map)));
     // Pressing the note takes it away, and the keyboard with it.
     let noted = runtime.source_surface == SourceSurface::Diff
@@ -916,6 +917,130 @@ fn diff_notes_strip<'a>(
         .width(Length::Fill)
         .into(),
     )
+}
+
+/// The most of a marker's name a button shows.
+const SIDE_NAME: usize = 24;
+
+/// The conflicts of the text below: the choice of one the caret is in, the way
+/// to the others, and once none is left, the way to say so to Git.
+pub(super) fn conflict_strip<'a>(
+    card: CardId,
+    runtime: &RepositoryRuntime,
+) -> Option<Element<'a, RepositoryAction>> {
+    use crate::ui_controls::button;
+    let (conflicts, revision, line) = runtime.shown_conflicts()?;
+    let count = conflicts.whole.len();
+    let within = conflicts.at(line);
+    let said = match (within, count, conflicts.broken.first()) {
+        (Some(index), ..) => format!("Conflict {} of {count}", index + 1),
+        (None, 0, None) => "No conflicts left in this file".to_owned(),
+        (None, 0, Some(broken)) => format!(
+            "Line {} has a conflict marker without its counterpart. Edit it by hand.",
+            broken + 1
+        ),
+        (None, 1, _) => "1 conflict left".to_owned(),
+        (None, count, _) => format!("{count} conflicts left"),
+    };
+    let mut row: Vec<Element<'a, RepositoryAction>> = vec![
+        crate::design::body(said)
+            .wrapping(iced::widget::text::Wrapping::Word)
+            .into(),
+    ];
+    if let Some(index) = within {
+        let [upper, lower] = &conflicts.whole[index].names;
+        // Two sides called the same are told apart by where they are.
+        let named = upper != lower;
+        let choice = |label: String, description: String, keep| -> Element<'a, RepositoryAction> {
+            button::secondary(label)
+                .compact()
+                .description(description)
+                .on_press(RepositoryAction::KeepLines {
+                    card,
+                    revision,
+                    conflict: index,
+                    keep,
+                })
+                .into()
+        };
+        let side = |name: &str, place: &str, keep| {
+            let label = if named && !name.is_empty() {
+                format!("Keep {}", short_name(name))
+            } else {
+                format!("Keep {place}")
+            };
+            let of = if name.is_empty() {
+                String::new()
+            } else {
+                format!(", from {name}")
+            };
+            choice(label, format!("Keep only the {place} lines{of}"), keep)
+        };
+        row.extend([
+            side(upper, "upper", KeptLines::Upper),
+            side(lower, "lower", KeptLines::Lower),
+            choice(
+                "Keep both".to_owned(),
+                "Keep the upper lines, then the lower ones".to_owned(),
+                KeptLines::Both,
+            ),
+        ]);
+    }
+    if conflicts.is_empty() {
+        row.push(if runtime.is_dirty() {
+            button::primary("Save")
+                .compact()
+                .on_press_maybe(runtime.can_save().then_some(RepositoryAction::Save {
+                    card,
+                    overwrite: false,
+                }))
+                .into()
+        } else {
+            button::primary("Mark resolved")
+                .compact()
+                .description("Stage the file as it is now")
+                .on_press_maybe(
+                    runtime
+                        .selected_staging_selection(true)
+                        .is_some()
+                        .then_some(RepositoryAction::StageSelected { card, stage: true }),
+                )
+                .into()
+        });
+    } else {
+        row.push(toolbar_group(vec![
+            icon_button(Icon::ChevronUp, "Previous conflict")
+                .on_press(RepositoryAction::PreviousChange { card })
+                .into(),
+            icon_button(Icon::ChevronDown, "Next conflict")
+                .on_press(RepositoryAction::NextChange { card })
+                .into(),
+        ]));
+    }
+    Some(
+        widget::container(
+            widget::row::with_children(row)
+                .spacing(crate::design::TOOLBAR_GROUP_SPACING)
+                .align_y(Alignment::Center)
+                .wrap()
+                .vertical_spacing(space::S),
+        )
+        .padding(iced::Padding {
+            top: 0.0,
+            right: crate::design::TOOLBAR_INSET,
+            bottom: space::S,
+            left: crate::design::TOOLBAR_INSET,
+        })
+        .width(Length::Fill)
+        .into(),
+    )
+}
+
+fn short_name(name: &str) -> String {
+    match name.char_indices().nth(SIDE_NAME) {
+        Some((end, _)) => format!("{}…", name[..end].trim_end()),
+        None => name.to_owned(),
+    }
 }
 
 /// The width from which the diff header is one line, with its notes.
@@ -3442,6 +3567,14 @@ fn conflict_view(
             )
             .wrapping(iced::widget::text::Wrapping::Word)
             .into(),
+        );
+    }
+    if runtime.can_edit_conflicts() {
+        rows.push(
+            crate::ui_controls::button::secondary("Resolve in the file")
+                .description("Choose for each conflict in the text by itself")
+                .on_press(RepositoryAction::EditConflicts { card })
+                .into(),
         );
     }
     if runtime.blocks_navigation() {
