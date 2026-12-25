@@ -2444,15 +2444,27 @@ fn scheduled_attention_activation_waits_for_modal_and_preserves_local_close() {
 }
 
 /// A window that started again still has the pane saved as closed, though the
-/// agent's next wait has listed it in its view since.
+/// agent's next wait has listed it in its view since. The seed of that view
+/// names the pane closed, so the alert waits for what the registry keeps.
 #[test]
 fn pressing_the_alert_opens_a_listed_agent_whose_pane_was_closed_here() {
-    use crate::workspace_model::views::{Pane, View};
-    for automation in [false, true] {
+    use crate::workspace_model::{
+        ModelEdit,
+        views::{Pane, View},
+    };
+    let closed_by_user = "closed by user";
+    // What the window store saves for a pane it only left out.
+    let omitted = "absent from a newer workspace snapshot";
+    for (automation, reason, kept) in [
+        (false, closed_by_user, false),
+        (false, omitted, true),
+        (true, closed_by_user, true),
+    ] {
         let (mut app, mut agent) = scheduled_attention_fixture();
         if !automation {
             agent.origin = crate::agent_execution::Origin::User;
         }
+        let scope = agent.placement.clone();
         let console = agent.console.clone().unwrap();
         let session = console.id;
         let card = CardId::from_uuid(agent.id.as_uuid());
@@ -2465,7 +2477,7 @@ fn pressing_the_alert_opens_a_listed_agent_whose_pane_was_closed_here() {
             kind: CardKind::Terminal(console),
         };
         let pane = Pane::from_card(&saved, Some(agent.spec.target.directory.clone())).unwrap();
-        saved.existence = super::super::project_ui::removed_existence("closed by user");
+        saved.existence = super::super::project_ui::removed_existence(reason);
         Arc::make_mut(&mut app.durable).cards.push(saved);
 
         // Pressed as the window starts, it waits for the shared views.
@@ -2480,19 +2492,102 @@ fn pressing_the_alert_opens_a_listed_agent_whose_pane_was_closed_here() {
         app.workspace_model.views = vec![View {
             revision: 1,
             panes: vec![pane],
-            ..View::empty(agent.placement.clone())
+            ..View::empty(scope.clone())
         }];
         app.workspace_model.agents.push(agent);
+        let (tx, rx) = crate::app::workspace_model_sync::test_model_channel();
+        app.workspace_model_tx = tx;
+        app.publish_view_changes();
+        let named = std::iter::from_fn(|| rx.try_recv().ok())
+            .find_map(|edit| match edit {
+                ModelEdit::SeedView { closed, .. } => Some(closed),
+                _ => None,
+            })
+            .expect("the window seeds its view");
+        assert_eq!(named.contains(&card), reason == closed_by_user);
         drop(app.retry_notification_activation());
         app.complete_automation_pane_open_for_test(card);
-        assert!(
+        assert_eq!(app.notification_ui.session_activation, Some(session));
+        assert!(!app.card_state(card).unwrap().existence.is_open());
+
+        if !kept {
+            let view = &mut app.workspace_model.views[0];
+            view.revision += 1;
+            view.panes.clear();
+            view.retired.push(card);
+        }
+        app.acknowledge_view_edit(scope, None);
+        drop(app.retry_notification_activation());
+        app.complete_automation_pane_open_for_test(card);
+        assert_eq!(
             app.card_state(card).unwrap().existence.is_open(),
-            "automation {automation}"
+            kept,
+            "automation {automation}, {reason}"
         );
-        assert_eq!(app.workspace.focused(), Some(card));
+        assert_eq!(app.workspace.focused() == Some(card), kept);
         assert_eq!(app.durable.cards.len(), 1);
-        assert!(app.notification_ui.session_activation.is_none());
+        if kept {
+            assert!(app.notification_ui.session_activation.is_none());
+        }
     }
+}
+
+/// What a closed chat had not sent returns with the pane its alert opens,
+/// also once the person has taken the chat over from its automation.
+#[test]
+fn an_alert_that_reopens_a_closed_chat_brings_back_what_it_had_not_sent() {
+    use crate::workspace_model::views::{Pane, View};
+    let (mut app, mut agent) = scheduled_attention_fixture();
+    let console = agent.console.take().unwrap();
+    let session = crate::chat::Session {
+        native_continuity: Default::default(),
+        id: TerminalId::new(),
+        proof: console.continuity.live_proof(),
+        terminal: None,
+        owned_codex_listener: None,
+        launch: crate::chat::Launch {
+            provider: agent.spec.provider,
+            session_id: None,
+            recipe: console.launch,
+            draft_model: None,
+        },
+    };
+    agent.origin = crate::agent_execution::Origin::User;
+    agent.spec.surface = crate::agent_execution::Surface::Chat;
+    agent.session = Some(crate::agent_execution::HostedSession::Chat(session.clone()));
+    let card = CardId::from_uuid(agent.id.as_uuid());
+    let mut saved = CardState {
+        id: card,
+        generation: 0,
+        title: "Scheduled agent".into(),
+        width_fraction: 0.5,
+        existence: Existence::Open,
+        kind: CardKind::Chat(session.clone()),
+    };
+    let pane = Pane::from_card(&saved, Some(agent.spec.target.directory.clone())).unwrap();
+    saved.existence = super::super::project_ui::removed_existence("closed by user");
+    let durable = Arc::make_mut(&mut app.durable);
+    durable.cards.push(saved);
+    durable.kept_chat_drafts.insert(
+        card,
+        crate::model::KeptChatDraft {
+            text: "still writing".into(),
+            closed_at_unix_ms: unix_millis(),
+            ..Default::default()
+        },
+    );
+    app.workspace_model.views = vec![View {
+        revision: 1,
+        panes: vec![pane],
+        ..View::empty(agent.placement.clone())
+    }];
+    app.acknowledge_view_edit(agent.placement.clone(), None);
+    app.workspace_model.agents.push(agent);
+
+    drop(app.update_notifications(Action::Activated(Target::Session(session.id))));
+    assert!(app.card_state(card).unwrap().existence.is_open());
+    assert!(!app.durable.kept_chat_drafts.contains_key(&card));
+    assert_eq!(app.draft_to_keep(card, None).text, "still writing");
 }
 
 /// An agent moved to another project's channel than the one it works in

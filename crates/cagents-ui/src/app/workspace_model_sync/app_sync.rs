@@ -3009,7 +3009,7 @@ impl Cagents {
         // newly adopted chat Loading there would never subscribe to its actor.
         let attach = match &session {
             HostedSession::Chat(session) => {
-                if automation && self.durable.kept_chat_drafts.contains_key(&card_id) {
+                if self.durable.kept_chat_drafts.contains_key(&card_id) {
                     self.reclaim_kept_draft_for_actor(card_id);
                 }
                 self.open_chat(card_id, session.clone(), crate::chat::Intent::Restore)

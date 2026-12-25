@@ -3418,10 +3418,7 @@ impl Cagents {
                     // unrelated client state.
                     // A detached Close has its own scoped, bounded publication.
                     // A pane given another terminal or conversation since it
-                    // closed here isn't what closed. Nor may an automation's
-                    // be: its agent's next wait lists the same pane again,
-                    // and a close saved before that would take it from every
-                    // window.
+                    // closed here isn't what closed.
                     let closed: Vec<CardId> = view_indices
                         .get(&scope)
                         .map(|&index| &self.workspace_model.views[index])
@@ -3438,7 +3435,6 @@ impl Cagents {
                                             ) && !cagents_window_store::is_snapshot_absence(
                                                 &card.existence,
                                             ) && holds_what_closed(&card.kind, &pane.kind)
-                                                && !self.shows_open_automation(pane.id)
                                         })
                                         .then_some(pane.id)
                                 })

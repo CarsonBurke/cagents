@@ -24508,9 +24508,27 @@ fn a_pane_its_view_reopened_after_its_stop_is_not_taken_away() {
     reopened.revision += 1;
     reopened.panes.push(pane.clone());
     reopened.retired.clear();
+    // What the next launch would take the pane away by.
+    let durable = Arc::make_mut(&mut app.durable);
+    durable.stopping_chats = vec![crate::model::StoppingChat {
+        session: session.clone(),
+        card,
+        title: String::new(),
+        close_receipt: None,
+        refused: None,
+        dismissed: false,
+        stopped: true,
+        device: None,
+        kept_running: false,
+    }];
+    durable
+        .pending_chat_pane_removals
+        .insert(card, session.clone());
     app.shared_views.closed.insert(card);
     app.admit_reopened_panes(&[reopened], &[]);
     assert!(app.shared_chat_close(card, session).is_none());
+    assert!(app.durable.stopping_chats.is_empty());
+    assert!(app.durable.pending_chat_pane_removals.is_empty());
     assert!(app.card_state(card).is_none(), "it is admitted as new");
 }
 

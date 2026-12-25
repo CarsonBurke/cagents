@@ -1915,11 +1915,19 @@ impl Cagents {
                 // The shared views may list the pane again once they arrive.
                 return Task::none();
             }
+            let listed = managed
+                .as_ref()
+                .filter(|activation| activation.display.pane.is_some());
+            if listed.is_some_and(|activation| self.awaits_view_seed(&activation.display.scope)) {
+                // The answer need not change anything an attempt is judged
+                // by, so the next update tries again.
+                self.notification_ui.activation_attempt = None;
+                return Task::none();
+            }
             // The person asks for this pane, so a close saved here doesn't
             // keep it from them while its view shows it.
-            let returns = managed.as_ref().is_some_and(|activation| {
-                activation.display.pane.is_some()
-                    && self.closed_pane_can_return(CardId::from_uuid(activation.agent.id.as_uuid()))
+            let returns = listed.is_some_and(|activation| {
+                self.closed_pane_can_return(CardId::from_uuid(activation.agent.id.as_uuid()))
             });
             if !returns {
                 self.notification_ui.session_activation = None;

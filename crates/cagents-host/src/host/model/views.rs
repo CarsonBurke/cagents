@@ -495,6 +495,19 @@ fn automation_pane_hidden(db: &Connection, id: crate::model::CardId) -> Result<b
     .map_err(|error| error.to_string())
 }
 
+/// Whether `id` is the pane of an automation's agent that hasn't closed. The
+/// saved origin says so also once the person has taken its chat over, which
+/// the workspace then shows as their own.
+fn is_open_automation_agent(db: &Connection, id: crate::model::CardId) -> Result<bool, String> {
+    db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM agents WHERE id=?1 AND closed=0
+             AND CASE WHEN json_valid(origin)
+                      THEN json_extract(origin, '$.Automation.id') END IS NOT NULL)",
+    )
+    .and_then(|mut query| query.query_row([id.to_string()], |row| row.get(0)))
+    .map_err(|error| error.to_string())
+}
+
 /// Release an automatic presentation while keeping the provider and its
 /// reusable card identity. Only an exact pane the daemon opened can be
 /// hidden; an explicitly opened pane belongs to the user.
@@ -912,6 +925,12 @@ pub(super) fn apply_with_chat_source(
             // Migration is additive, including old independent windows. Closed
             // IDs are applied first and prevent stale caches from resurrecting.
             for id in closed {
+                // A window that quit may still hold a close from before the
+                // agent's latest wait listed its pane again. One made since
+                // arrives as a change of its own.
+                if is_open_automation_agent(transaction, *id)? {
+                    continue;
+                }
                 if view.apply(&Change::Remove { id: *id })? {
                     changed = true;
                     recorder.closed.push(*id);

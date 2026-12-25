@@ -1820,16 +1820,12 @@ impl Cagents {
                 .any(|(_, _, change)| change.pane_id() == id)
     }
 
-    /// Whether `id` is the pane of an automation's agent that is still open.
-    pub(super) fn shows_open_automation(&self, id: CardId) -> bool {
-        self.workspace_model.agents.iter().any(|agent| {
-            agent.id.as_uuid() == id.as_uuid()
-                && !agent.closed
-                && matches!(
-                    agent.origin,
-                    crate::agent_execution::Origin::Automation { .. }
-                )
-        })
+    /// Whether the seed of `scope` has yet to be answered. It names the panes
+    /// closed here, so until then the view may list one its answer removes.
+    pub(in crate::app) fn awaits_view_seed(&self, scope: &Scope) -> bool {
+        self.shared_views.seeding.contains(scope)
+            || !(self.shared_views.initialized.contains(scope)
+                || self.shared_views.scope_settled(scope))
     }
 
     /// Lets the pane of an automation's agent back in where this window

@@ -2117,8 +2117,17 @@ impl Cagents {
 
     /// Forgets that the closed pane `card` goes again if a view brings it
     /// back. Its view heard of the close and has reopened the pane since, so
-    /// taking it away now would close it in every window.
+    /// taking it away now would close it in every window. The projection of
+    /// that view saves this: a save here, before the view is installed, would
+    /// publish against the one it replaces.
     pub(in crate::app) fn forget_returned_close(&mut self, card: CardId) {
+        // Forgotten while it is still known to have stopped.
+        self.drop_settled_stop(card);
+        if self.durable.pending_chat_pane_removals.contains_key(&card) {
+            Arc::make_mut(&mut self.durable)
+                .pending_chat_pane_removals
+                .remove(&card);
+        }
         self.chat_ui.stopped_closes.remove(&card);
         self.chat_ui.returns_to_remove.remove(&card);
     }
@@ -2127,6 +2136,14 @@ impl Cagents {
     /// gone, its conversation having stopped. Until then the next launch
     /// would take the pane away.
     pub(in crate::app) fn forget_stop_of_removed(&mut self, card: CardId) {
+        if self.drop_settled_stop(card) {
+            self.persist();
+        }
+    }
+
+    /// Drops the saved stop of `card` if its conversation is known to have
+    /// stopped, without saving. Whether there was one.
+    fn drop_settled_stop(&mut self, card: CardId) -> bool {
         let settled = |app: &Self, stopping: &StoppingChat| {
             stopping.card == card
                 && stopping.refused.is_none()
@@ -2138,7 +2155,7 @@ impl Cagents {
             .iter()
             .any(|stopping| settled(self, stopping))
         {
-            return;
+            return false;
         }
         let kept = self
             .durable
@@ -2148,7 +2165,7 @@ impl Cagents {
             .cloned()
             .collect();
         Arc::make_mut(&mut self.durable).stopping_chats = kept;
-        self.persist();
+        true
     }
 
     /// Forgets each stop saved only for a closed pane that has since gone by
