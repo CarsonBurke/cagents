@@ -580,10 +580,27 @@ impl Cagents {
             .ok_or_else(|| "this window has nowhere to save".to_owned())?
             .request_flush()?;
         Ok(WorkspaceSave {
+            edits: Vec::new(),
             settings: self.capture_settings_save(),
             view: self.capture_window_view_save(),
             flush,
         })
+    }
+
+    /// [`Self::capture_workspace_save`] for a window whose process is about to
+    /// be replaced, with the unsaved text of its open files.
+    pub(super) fn capture_update_save(&mut self) -> Result<WorkspaceSave, String> {
+        let edits = self
+            .cards
+            .values()
+            .filter_map(|runtime| match runtime {
+                CardRuntime::Repository(editor) => editor.unwritten_edits(),
+                _ => None,
+            })
+            .chain(self.device_ui.unwritten_edits())
+            .collect();
+        self.capture_workspace_save()
+            .map(|save| WorkspaceSave { edits, ..save })
     }
 
     pub(super) fn synchronize_lifecycle_budget(&mut self) {

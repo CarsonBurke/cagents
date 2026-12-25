@@ -2147,11 +2147,13 @@ the moment an alert is sent can lose or repeat it.
   durability warnings stop autosave and stay visible; autosave never silently
   overwrites external changes. Turn off **Save files automatically** in Settings
   to save manually.
-- Unsaved edits are kept in a private file on this computer while you type. If
-  the app or the computer goes down, opening the file again brings them back
-  under **Recovered unsaved edits**. **Keep mine** keeps them, **Reload** takes the
-  file on disk, and **Compare** shows how they differ. Copies are deleted
-  after 30 days.
+- Unsaved edits are kept in a private file on this computer while you type, also
+  those of a file on another computer. If the app or the computer goes down, they are
+  there again when you open the file, still unsaved. If the file has changed in the
+  meantime, you choose under **Recovered unsaved edits**: **Keep mine** keeps them,
+  **Reload** takes the file on disk, and **Compare** shows how they differ. The
+  dialog that browses another computer's files says instead that the file isn't the
+  version you edited. Copies are deleted after 30 days.
 - A read-only file is never written over by autosave. Saving it asks first.
 - **Wrap long lines** is off by default. Markdown and plain text wrap anyway unless
   you turn off **Wrap Markdown and text**. Editor and terminal text default to 14
