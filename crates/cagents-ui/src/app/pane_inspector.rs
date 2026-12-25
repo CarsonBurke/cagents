@@ -1,6 +1,9 @@
 //! Each pane's own inspector, docked on the pane's trailing edge.
 //!
 //! A pane opens and closes its inspector independently of every other pane.
+//! Only how it starts looks at the others: one opened beside a pane that
+//! already has its inspector open on the same worktree starts closed, so the
+//! two don't squeeze both panes' content to say one thing.
 //! Closed, the pane keeps only the toggle, floating over its content's
 //! top-right corner, so it takes no row of its own. Open, the inspector docks
 //! beside the pane's content, taking a part of the pane that [`width`] works
@@ -102,8 +105,9 @@ struct PaneState {
     /// Whether the inspector is open: as the user left it, or, until they
     /// open or close it, as the default says.
     open: bool,
-    /// Whether the user opened or closed it, so `open` is their choice and
-    /// the default no longer applies. This is what is saved.
+    /// Whether the user opened or closed it, or it started closed beside
+    /// one on the same worktree, so the default no longer applies. This is
+    /// what is saved.
     chosen: bool,
     /// Open, but closed for now because the pane is too narrow for it.
     narrowed: bool,
@@ -140,8 +144,9 @@ impl PaneState {
     }
 }
 
-/// The panes whose inspectors the user opened or closed, as a window view
-/// saves them. Every other pane follows the default.
+/// The panes whose inspectors the user opened or closed, or which started
+/// closed beside another on the same worktree, as a window view saves them.
+/// Every other pane follows the default.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(super) struct Choices {
@@ -153,9 +158,10 @@ pub(super) struct Choices {
 #[derive(Debug, Default)]
 pub(super) struct PaneInspectors {
     panes: HashMap<CardId, PaneState>,
-    /// What the user chose for panes this window has not seen yet: those
-    /// saved, as a workspace restored after the window view brings them, and
-    /// copies of panes whose inspectors the user opened or closed.
+    /// How panes this window has not seen yet start, other than as the
+    /// default says: those saved, as a workspace restored after the window
+    /// view brings them, copies of panes whose inspectors the user opened or
+    /// closed, and those that [start closed](Self::start_closed).
     restored: HashMap<CardId, bool>,
     /// Whether a pane the user has not opened or closed an inspector in has
     /// it open.
@@ -338,8 +344,8 @@ impl PaneInspectors {
     }
 
     /// Starts `copy`, a pane split from `source`, with `source`'s inspector
-    /// as the user left it, or, if they never opened or closed it, as the
-    /// default says.
+    /// as the user left it, or, if they never opened or closed it, as any
+    /// new pane's starts.
     pub(super) fn inherit(&mut self, source: CardId, copy: CardId) {
         let choice = match self.panes.get(&source) {
             Some(pane) => pane.chosen.then_some(pane.open),
@@ -349,6 +355,38 @@ impl PaneInspectors {
             self.restored.insert(copy, open);
             self.synced = None;
         }
+    }
+
+    /// Starts `successor`, a pane about to take `replaced`'s place, with
+    /// `replaced`'s inspector: as the user left it, or following the default
+    /// whatever the panes beside it show.
+    pub(super) fn succeed(&mut self, replaced: CardId, successor: CardId) {
+        self.inherit(replaced, successor);
+        if !self.restored.contains_key(&successor) {
+            self.panes.insert(
+                successor,
+                PaneState {
+                    open: self.open_by_default,
+                    ..PaneState::default()
+                },
+            );
+            self.synced = None;
+        }
+    }
+
+    /// Whether `card` is a pane not seen yet, whose inspector would open only
+    /// because the default says so.
+    fn starts_open_by_default(&self, card: CardId) -> bool {
+        self.open_by_default
+            && !self.panes.contains_key(&card)
+            && !self.restored.contains_key(&card)
+    }
+
+    /// Starts `card`, a pane not seen yet, with its inspector closed. It is
+    /// kept as the user's own choice is, so a restart doesn't open it.
+    fn start_closed(&mut self, card: CardId) {
+        self.restored.insert(card, false);
+        self.synced = None;
     }
 
     /// Whether the pane's inspector is open on screen.
@@ -1226,6 +1264,35 @@ impl Cagents {
         self.set_pane_inspector_open(card, open)
     }
 
+    /// Opens or closes the focused pane's inspector for its shortcut, which
+    /// takes the keyboard into the inspector as it opens and back to the
+    /// pane as it closes.
+    pub(super) fn toggle_focused_inspector(&mut self) -> Task<Message> {
+        let Some(card) = self.focused_inspector_pane() else {
+            return Task::none();
+        };
+        let open = self.pane_inspectors.is_open(card);
+        // The shortcut that showed a deferred inspector over a narrow pane
+        // defers it again, as Escape does, rather than closing it for good.
+        if open && self.pane_inspectors.is_expanded(card) {
+            return self.close_pane_inspector_overlay(card);
+        }
+        let toggled = self.toggle_pane_inspector(card);
+        // One over the pane's content moves the keyboard itself.
+        if self.pane_inspector_layout(card) != Some(InspectorLayout::Docked) {
+            return toggled;
+        }
+        let focus = if !open {
+            iced::widget::operation::focus(self.pane_inspector_toggle_id(card))
+                .map(cosmic::Action::App)
+        } else if self.card_holds_keyboard(card) && !self.automation_pane_needs_open(card) {
+            self.focus_pane_keyboard(card)
+        } else {
+            Task::none()
+        };
+        Task::batch([toggled, focus])
+    }
+
     /// The panes on screen in the strip that have an inspector to show now;
     /// one hidden while it closes counts for neither the button nor the
     /// toggle.
@@ -1423,8 +1490,6 @@ impl Cagents {
         Task::batch([self.rebind_source_control(), focus])
     }
 
-    /// Runs at the tail of every update, before the source-control rebind;
-    /// see [`PaneInspectors::sync`].
     /// Opens or closes every inspector the user has not opened or closed,
     /// as the open-by-default setting now says.
     pub(super) fn set_inspectors_open_by_default(&mut self, open: bool) {
@@ -1441,7 +1506,44 @@ impl Cagents {
         });
     }
 
+    /// The worktree whose changes and files `card`'s inspector shows.
+    fn inspector_worktree(&self, card: CardId) -> Option<ActiveWorktreeKey> {
+        self.pane_worktree_key(card, &self.work_summary(card).scope)
+    }
+
+    /// Whether another pane in view with `card` keeps its inspector open on
+    /// the worktree `card`'s own would show.
+    fn worktree_shown_beside(&self, card: CardId) -> bool {
+        if !self.workspace.rests_in_view(card) {
+            return false;
+        }
+        let Some(worktree) = self.inspector_worktree(card) else {
+            return false;
+        };
+        self.workspace.shown().any(|other| {
+            other != card
+                && self.pane_inspectors.keeps_open(other)
+                && self.workspace.rests_in_view(other)
+                && self.inspector_worktree(other).as_ref() == Some(&worktree)
+        })
+    }
+
+    /// Runs at the tail of every update, before the source-control rebind;
+    /// see [`PaneInspectors::sync`].
     pub(super) fn sync_pane_inspectors(&mut self) {
+        // Panes opened since the last sync, in the strip that shows them.
+        let beside: Vec<CardId> = self
+            .workspace
+            .shown()
+            .filter(|card| {
+                self.pane_inspectors.starts_open_by_default(*card)
+                    && self.pane_has_inspector(*card)
+                    && self.worktree_shown_beside(*card)
+            })
+            .collect();
+        for card in beside {
+            self.pane_inspectors.start_closed(card);
+        }
         let browsers_available = self.active_workspace.is_some();
         let inputs = SyncInputs {
             focused: self.workspace.focused(),

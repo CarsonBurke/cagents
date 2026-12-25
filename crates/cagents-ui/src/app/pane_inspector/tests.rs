@@ -2135,6 +2135,133 @@ fn active_worktree(app: &Cagents) -> Option<PathBuf> {
         .map(|key| key.canonical_path.clone())
 }
 
+/// Two half-width panes fit beside each other, and inspectors open by
+/// default. The app's terminal, in the fix worktree, shows its own.
+fn split_app() -> (Cagents, CardId) {
+    let (mut app, terminal) = worktree_app();
+    app.card_state_mut(terminal).unwrap().width_fraction = 0.5;
+    app.workspace
+        .set_card_width(terminal, crate::workspace::CardWidth::Fraction(0.5))
+        .unwrap();
+    app.workspace.resize_viewport(1800.0);
+    app.set_inspectors_open_by_default(true);
+    app.sync_pane_inspectors();
+    assert!(app.pane_inspectors.is_open(terminal));
+    (app, terminal)
+}
+
+/// Beside a pane whose inspector shows the same worktree, a second card
+/// would only repeat it.
+#[test]
+fn a_pane_opened_beside_its_worktrees_inspector_starts_closed() {
+    let (mut app, terminal) = split_app();
+    drop(app.clone_focused_pane());
+    let split = app.workspace.focused().unwrap();
+    assert_ne!(split, terminal);
+    assert!(app.workspace.rests_in_view(terminal) && app.workspace.rests_in_view(split));
+    assert!(app.pane_inspectors.is_open(terminal), "left as it was");
+    assert!(!app.pane_inspectors.is_open(split));
+    assert!(app.pane_shows_inspector_toggle(split));
+    // A restart finds both as they were.
+    let choices = app.saved_inspector_choices();
+    assert_eq!(choices.closed, vec![split]);
+    assert!(choices.opened.is_empty());
+
+    // Opened by the user, it stays open beside the other.
+    app.open_pane_inspector_now(split);
+    app.sync_pane_inspectors();
+    assert!(app.pane_inspectors.is_open(terminal) && app.pane_inspectors.is_open(split));
+}
+
+/// Nothing is repeated where the neighbour's inspector is closed, is on
+/// another worktree, or is out of view.
+#[test]
+fn a_pane_opened_beside_no_such_inspector_follows_the_default() {
+    let (mut app, terminal) = split_app();
+    drop(app.set_pane_inspector_open(terminal, false));
+    app.settle_pane_inspectors();
+    let id = app.new_terminal_id();
+    let launch = super::super::tests::launch_recipe(FIX);
+    drop(app.insert_terminal_card(terminal_session_with_id(launch, id), None));
+    let beside_closed = app.workspace.focused().unwrap();
+    assert_ne!(beside_closed, terminal);
+    assert!(app.pane_inspectors.is_open(beside_closed));
+
+    let (mut app, _) = split_app();
+    let id = app.new_terminal_id();
+    let launch = super::super::tests::launch_recipe(MAIN);
+    drop(app.insert_terminal_card(terminal_session_with_id(launch, id), None));
+    let elsewhere = app.workspace.focused().unwrap();
+    assert!(app.pane_inspectors.is_open(elsewhere));
+
+    let (mut app, terminal) = split_app();
+    app.card_state_mut(terminal).unwrap().width_fraction = 1.0;
+    app.workspace
+        .set_card_width(terminal, crate::workspace::CardWidth::Fraction(1.0))
+        .unwrap();
+    drop(app.clone_focused_pane());
+    let alone = app.workspace.focused().unwrap();
+    assert!(!app.workspace.rests_in_view(terminal));
+    assert!(app.pane_inspectors.is_open(alone));
+}
+
+/// A pane taking another's place isn't one more beside it.
+#[test]
+fn a_successor_keeps_the_inspector_of_the_pane_it_replaces() {
+    let panes = cards(1);
+    let mut inspectors = PaneInspectors::default().with_default(true);
+    let sync = |inspectors: &mut PaneInspectors, cards: &[CardId]| {
+        inspectors.sync(
+            cards,
+            cards.first().copied(),
+            |_| Availability::Available,
+            |_| false,
+            |_| true,
+        );
+    };
+    sync(&mut inspectors, &panes);
+    let successor = CardId::new();
+    inspectors.succeed(panes[0], successor);
+    assert!(!inspectors.starts_open_by_default(successor));
+    sync(&mut inspectors, &[panes[0], successor]);
+    assert!(inspectors.is_open(successor));
+    assert_eq!(inspectors.choices(|_| true), Choices::default());
+
+    close(&mut inspectors, successor);
+    let next = CardId::new();
+    inspectors.succeed(successor, next);
+    sync(&mut inspectors, &[successor, next]);
+    assert!(!inspectors.is_open(next));
+}
+
+/// The shortcut opens an inspector that started closed and takes the
+/// keyboard into it, and gives it back to the pane as it closes.
+#[test]
+fn the_shortcut_moves_the_keyboard_into_a_docked_inspector_and_back() {
+    let (mut app, _) = split_app();
+    drop(app.clone_focused_pane());
+    let split = app.workspace.focused().unwrap();
+    assert!(!app.pane_inspectors.is_open(split));
+    let size = iced::Size::new(900.0, 800.0);
+    let mut cache = cosmic::iced::runtime::user_interface::Cache::new();
+    let toggle = app.pane_inspector_toggle_id(split);
+
+    let opening = app.toggle_focused_inspector();
+    app.settle_pane_inspectors();
+    assert_eq!(
+        app.pane_inspector_layout(split),
+        Some(InspectorLayout::Docked)
+    );
+    let (_, focused) = pane_keyboard(&app, split, size, &mut cache, opening, &[]);
+    assert_eq!(focused.as_ref(), Some(&toggle));
+
+    let closing = app.toggle_focused_inspector();
+    app.settle_pane_inspectors();
+    assert!(!app.pane_inspectors.is_open(split));
+    let (_, focused) = pane_keyboard(&app, split, size, &mut cache, closing, &[]);
+    assert_ne!(focused.as_ref(), Some(&toggle), "back in the pane");
+}
+
 /// Toggling an inspector, by its shortcut or its button, saves the
 /// window's view once and rebinds source control once: the update's
 /// projection syncs the inspectors and rebinds after them, so the toggle

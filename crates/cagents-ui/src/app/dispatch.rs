@@ -2940,19 +2940,7 @@ impl Cagents {
                 }
                 self.handle_terminal_transfer(action)
             }
-            Message::ToggleContextInspector => match self.focused_inspector_pane() {
-                // The shortcut that showed a deferred inspector over a narrow
-                // pane defers it again, as Escape does, rather than closing
-                // it for good.
-                Some(card)
-                    if self.pane_inspectors.is_expanded(card)
-                        && self.pane_inspectors.is_open(card) =>
-                {
-                    self.close_pane_inspector_overlay(card)
-                }
-                Some(card) => self.toggle_pane_inspector(card),
-                None => Task::none(),
-            },
+            Message::ToggleContextInspector => self.toggle_focused_inspector(),
             Message::TogglePaneInspector(_)
                 | Message::ClosePaneInspector(_)
                 if self.modal_is_open() =>

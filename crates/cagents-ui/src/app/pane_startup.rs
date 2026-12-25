@@ -1099,7 +1099,8 @@ impl Cagents {
         let save_title = user_title.is_some();
         let mut card = source;
         card.id = CardId::new();
-        // A split starts with its inspector as the pane it came from had it.
+        // A split starts with its inspector as the user left it in the pane
+        // it came from.
         self.pane_inspectors.inherit(source_id, card.id);
         card.existence = Existence::Open;
         card.generation = self.durable.generation;

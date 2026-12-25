@@ -1280,7 +1280,7 @@ impl Cagents {
                     .is_some_and(|source| matches!(source.kind, CardKind::Terminal(_)))
         });
         if let Some(terminal) = continued {
-            self.pane_inspectors.inherit(terminal, card_id);
+            self.pane_inspectors.succeed(terminal, card_id);
             if let Some(name) = self.chrome_ui.agent_names.get(&terminal).cloned() {
                 self.chrome_ui.agent_names.insert(card_id, name);
             }
