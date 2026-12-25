@@ -117,19 +117,80 @@ fn an_amended_or_reset_commit_keeps_the_worktree() {
 }
 
 #[test]
-fn a_commit_that_only_orig_head_names_keeps_the_worktree() {
+fn a_commit_that_only_orig_head_or_rebase_head_names_keeps_the_worktree() {
     let fixture = Fixture::new();
     let elsewhere = git(
         &fixture.repository,
         &["commit-tree", "-m", "elsewhere", "HEAD^{tree}"],
     );
-    let original = fixture.private.join("ORIG_HEAD");
-    fs::write(&original, format!("{elsewhere}\n")).unwrap();
-    fixture.stays(NOWHERE);
-    fs::write(&original, "").unwrap();
-    fixture.stays("ORIG_HEAD can't be read");
-    fs::remove_file(&original).unwrap();
+    for name in ["ORIG_HEAD", "REBASE_HEAD"] {
+        let named = fixture.private.join(name);
+        fs::write(&named, format!("{elsewhere}\n")).unwrap();
+        fixture.stays(NOWHERE);
+        fs::write(&named, "").unwrap();
+        fixture.stays(&format!("{name} can't be read"));
+        fs::remove_file(&named).unwrap();
+        assert_eq!(fixture.held(), Ok(()));
+    }
+}
+
+#[test]
+fn a_file_nobody_knows_in_its_git_directory_keeps_the_worktree() {
+    let fixture = Fixture::new();
+    let write = |name: &str| {
+        let file = fixture.private.join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "").unwrap();
+        file
+    };
+    // What Git and cagents leave there, and the lock the removal holds.
+    for name in [
+        "AUTO_MERGE",
+        "COMMIT_EDITMSG",
+        "FETCH_HEAD",
+        "HEAD.lock",
+        "MERGE_MODE",
+        "MERGE_MSG",
+        "MERGE_RR",
+        "SQUASH_MSG",
+        "cagents-offload-digests",
+        "info/sparse-checkout",
+    ] {
+        write(name);
+    }
+    fs::create_dir_all(fixture.private.join("refs/bisect")).unwrap();
     assert_eq!(fixture.held(), Ok(()));
+    for name in [
+        "NOTES_MERGE_PARTIAL",
+        "SAVED_HEAD",
+        "index.lock",
+        "info/notes.md",
+        "logs/refs/worktree/mark",
+        "notes.md",
+        "refs/worktree/mark",
+    ] {
+        let file = write(name);
+        fixture.stays(&format!("{name} in Git's directory for it"));
+        fs::remove_file(file).unwrap();
+        assert_eq!(fixture.held(), Ok(()), "{name}");
+    }
+    // Nor is a folder what its name says.
+    fs::remove_file(fixture.private.join("MERGE_MSG")).unwrap();
+    write("MERGE_MSG/notes.md");
+    fixture.stays("MERGE_MSG in Git's directory for it");
+}
+
+#[test]
+fn a_setting_or_an_operation_of_its_own_keeps_the_worktree() {
+    let fixture = Fixture::new();
+    let settings = fixture.private.join("config.worktree");
+    fs::write(&settings, "[core]\n\tsparseCheckout = true\n").unwrap();
+    assert_eq!(fixture.held(), Ok(()));
+    fs::write(&settings, "[user]\n\tname = Somebody\n").unwrap();
+    fixture.stays("the setting user.name");
+    fs::remove_file(&settings).unwrap();
+    fs::write(fixture.private.join("MERGE_HEAD"), "").unwrap();
+    fixture.stays("a merge is in progress");
 }
 
 #[test]

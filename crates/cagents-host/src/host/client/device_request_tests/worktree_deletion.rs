@@ -726,6 +726,32 @@ fn staged_work_outlives_a_missing_folder() {
 }
 
 #[test]
+fn changes_a_merge_set_aside_stay_and_the_way_to_the_stash_is_told() {
+    isolated(|fixture| {
+        let draft = fixture.worktree.join("draft");
+        std::fs::write(&draft, "only here\n").unwrap();
+        git(&fixture.worktree, &["add", "draft"]);
+        let commit = git(&fixture.worktree, &["stash", "create"]);
+        git(&fixture.worktree, &["rm", "-q", "-f", "draft"]);
+        let confirmed = fixture.confirm(&fixture.review());
+        let admin = git(&fixture.worktree, &["rev-parse", "--absolute-git-dir"]);
+        let set_aside = Path::new(&admin).join("MERGE_AUTOSTASH");
+        std::fs::write(set_aside, format!("{commit}\n")).unwrap();
+
+        let refused = || review(&fixture.host, USER, &fixture.root, &fixture.worktree).unwrap_err();
+        assert!(refused().contains("`git merge --quit`"), "{}", refused());
+        let error = fixture.delete(&confirmed).unwrap_err();
+        assert!(error.contains("`git merge --quit`"), "{error}");
+        assert!(fixture.worktree.exists() && fixture.registered());
+
+        std::fs::remove_dir_all(&fixture.worktree).unwrap();
+        let store = format!("`git stash store {commit} ");
+        assert!(refused().contains(&store), "{}", refused());
+        assert!(fixture.registered());
+    });
+}
+
+#[test]
 fn a_ref_only_the_worktree_has_outlives_a_missing_folder() {
     isolated(|fixture| {
         git(

@@ -193,6 +193,22 @@ pub fn unfinished_operation(admin: &Path) -> Option<Operation> {
         .map(|(_, operation)| operation)
 }
 
+/// The commit of the uncommitted changes that a merge set aside in the worktree
+/// whose Git directory is `admin`, and has yet to put back. `git merge --squash
+/// --autostash` leaves it once its conflict is restored away: no operation is
+/// in progress then, and neither `git status` nor the stash tells of it.
+pub fn merge_autostash(admin: &Path) -> std::io::Result<Option<String>> {
+    let commit = match std::fs::read_to_string(admin.join("MERGE_AUTOSTASH")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        read => read?.trim().to_owned(),
+    };
+    if matches!(commit.len(), 40 | 64) && commit.bytes().all(|digit| digit.is_ascii_hexdigit()) {
+        Ok(Some(commit))
+    } else {
+        Err(std::io::Error::other("MERGE_AUTOSTASH names no commit"))
+    }
+}
+
 /// Where snapshots live. Shared by every worktree, unlike `refs/worktree/`.
 pub const SNAPSHOT_REFS: &str = "refs/cagents/snapshots/";
 

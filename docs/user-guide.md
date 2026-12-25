@@ -785,14 +785,15 @@ Its uncommitted changes are saved first, and you can
 
 A new worktree can take the place of one whose folder is gone. Commits that only
 the old one still knew are saved in a snapshot first. If Git still keeps changes
-you staged there, an unfinished merge or rebase, settings you gave that worktree
-alone, or a checked-out commit on no branch, nothing is made. The message has
-the commands that bring the old worktree back or let it go; or give the new one
-another name. Which folders a sparse checkout showed isn't kept; choose them
-again. Nor is anything made while the old worktree is locked, or may be on a
-disk that isn't connected: the folder that held it is missing too and wasn't
-inside the project, or hasn't changed since the worktree was made. You can still
-delete such a worktree; the question says that its disk may not be connected.
+you staged there or a merge set aside, an unfinished merge or rebase, settings
+you gave that worktree alone, or a checked-out commit on no branch, nothing is
+made. The message has the commands that bring the old worktree back or let it
+go; or give the new one another name. Which folders a sparse checkout showed
+isn't kept; choose them again. Nor is anything made while the old worktree is
+locked, or may be on a disk that isn't connected: the folder that held it is
+missing too and wasn't inside the project, or hasn't changed since the worktree
+was made. You can still delete such a worktree; the question says that its disk
+may not be connected.
 
 ### Names and locations for new worktrees
 
@@ -1407,7 +1408,9 @@ judges what removal would lose:
   branch or tag holds. Removal needs `--snapshot` or `--discard`.
 - **Refused**: for example, the primary or a locked worktree, a merge or
   rebase in progress, a submodule with untracked files, another file system
-  mounted inside it, or more than 1 GiB of untracked files.
+  mounted inside it, or more than 1 GiB of untracked files. If a merge set
+  changes aside and never put them back, `git merge --quit` in the worktree moves
+  them to the stash, and it can be removed then.
 
 Ignored files, such as `node_modules` and `.env`, are always deleted with the
 worktree; the plan lists them. A snapshot cannot keep files that a clean
@@ -1514,7 +1517,9 @@ A worktree goes only if all of this holds:
   default branch. A commit made on no branch keeps it, and so does one you
   amended, rebased or reset away, since only Git's logs still know those. If the
   worktree's own log is missing or incomplete, it stays. Git trims that log
-  after 90 days by default, so an older worktree may stay for that reason
+  after 90 days by default, so an older worktree may stay for that reason. So
+  does a file in the worktree's own Git directory that neither Git nor cagents is
+  known to leave there, or a setting that worktree alone has
 
 Its branch always stays, so `git worktree add` brings the worktree back. Files
 in folders that tools recreate, such as `node_modules`, `build` or `dist`, are

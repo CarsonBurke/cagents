@@ -33,6 +33,11 @@ pub enum ContentError {
     Io(#[from] std::io::Error),
     #[error("removal is refused: {0}")]
     Blocked(Blocker),
+    #[error(
+        "a merge set uncommitted changes aside in this worktree and never put them back. To move \
+         them to the stash, run `git merge --quit` in the worktree, then try again"
+    )]
+    SetAside,
     #[error("the worktree changed since it was inspected")]
     Changed,
     #[error("the inspection was cancelled")]

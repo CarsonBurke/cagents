@@ -1208,6 +1208,31 @@ fn a_name_staged_without_content_is_no_work_a_missing_worktree_keeps() {
 }
 
 #[test]
+fn changes_a_merge_set_aside_in_a_missing_worktree_can_go_to_the_stash() {
+    let mut fixture = Fixture::new();
+    let mut commit = String::new();
+    let (destination, admin) = missing_worktree(&mut fixture, |fixture, worktree| {
+        fs::write(Path::new(worktree).join("tracked.txt"), "only here\n").unwrap();
+        commit = fixture.git(&["-C", worktree, "stash", "create"]);
+        fixture.git(&["-C", worktree, "restore", "."]);
+    });
+    fs::write(admin.join("MERGE_AUTOSTASH"), format!("{commit}\n")).unwrap();
+    let refusal = fixture.refusal("foo", &destination);
+    assert!(
+        refusal.contains("still keeps changes that a merge set aside"),
+        "{refusal}"
+    );
+    let store = shown_commands(&refusal)
+        .into_iter()
+        .find(|command| command.starts_with(&format!("git stash store {commit} ")))
+        .unwrap();
+    fixture.shell(store);
+    assert_eq!(fixture.git(&["show", "stash@{0}:tracked.txt"]), "only here");
+    fixture.resolve(input_at(&fixture, "foo", &destination));
+    assert!(fixture.request.replaces_missing);
+}
+
+#[test]
 fn a_rejected_worktree_recreation_preserves_the_original_journal() {
     let mut fixture = Fixture::new();
     fixture.resolve(fixture.input("foo"));

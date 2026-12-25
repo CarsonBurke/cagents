@@ -184,11 +184,22 @@ fn refuse_losing_record(
         .map_err(|error| error.to_string())?
     {
         None => Ok((common.to_owned(), admin)),
-        Some(work) => Err(format!(
-            "This worktree's folder is gone, but Git still keeps {work} for it. If the folder \
-             moved, run `git worktree repair` in it. To discard {work}, run {}.",
-            restore::remove_command(repository, path)
-        )),
+        Some(work) => {
+            let keep = work
+                .keeping_command(&admin)
+                .map(|command| {
+                    format!(
+                        "To move them to the stash, run `{command}` in the project, then try \
+                         again. "
+                    )
+                })
+                .unwrap_or_default();
+            Err(format!(
+                "This worktree's folder is gone, but Git still keeps {work} for it. If the folder \
+                 moved, run `git worktree repair` in it. {keep}To discard {work}, run {}.",
+                restore::remove_command(repository, path)
+            ))
+        }
     }
 }
 

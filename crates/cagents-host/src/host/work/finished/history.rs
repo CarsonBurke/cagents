@@ -1,17 +1,57 @@
-//! Whether the commits a worktree was ever on are kept by something else.
+//! Whether what only Git's own directory for a worktree knows is kept by
+//! something else.
 //!
-//! Its own log of HEAD goes with the worktree, and may be all that still knows
-//! a commit made on a detached HEAD, amended or reset away.
-use std::{collections::BTreeSet, ffi::OsString, fs, io, path::Path};
+//! The log of HEAD goes with the worktree, and may be all that still knows
+//! a commit made on a detached HEAD, amended or reset away. Other files there
+//! can be the only copy of something too.
+use std::{
+    collections::BTreeSet,
+    ffi::OsString,
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 use crate::{
     process::{CancellationToken, CommandSpec, ProcessExecutor, SystemProcessExecutor},
     repository::RepositoryService,
+    worktree_content::{merge_autostash, unfinished_operation},
 };
 
+/// The files in a worktree's own Git directory that are the only copy of
+/// nothing, or that something judges.
+const KNOWN: [&str; 19] = [
+    // Judged here, and by the inspection before a removal.
+    "HEAD",
+    "ORIG_HEAD",
+    "REBASE_HEAD",
+    "config.worktree",
+    "index",
+    "locked",
+    "logs/HEAD",
+    // Where it belongs, and which of its files are shown.
+    "commondir",
+    "gitdir",
+    "info/sparse-checkout",
+    // The removal's own at the second look. It can't begin while another
+    // command holds this.
+    "HEAD.lock",
+    // What Git made of other commits in the last fetch or conflict.
+    "AUTO_MERGE",
+    "FETCH_HEAD",
+    "MERGE_MODE",
+    "MERGE_RR",
+    // The last commit message, which Git leaves in place once it is used.
+    "COMMIT_EDITMSG",
+    "MERGE_MSG",
+    "SQUASH_MSG",
+    // What `scripts/cargo-offload` last sent to the build host.
+    "cagents-offload-digests",
+];
+
 /// Refuses the worktree at `path` unless a branch, a tag or the default branch
-/// holds every commit that its HEAD's log and its ORIG_HEAD name. The log has
-/// to be whole, from the worktree's creation to the commit it is on.
+/// holds every commit that its HEAD's log, ORIG_HEAD and REBASE_HEAD name. The
+/// log has to be whole, from the worktree's creation to the commit it is on.
+/// Nor may its Git directory hold anything that isn't [`KNOWN`].
 ///
 /// A remote-tracking branch other than the default one holds nothing: a
 /// pruning fetch drops it once it is deleted on the remote. Nor does a branch's
@@ -19,17 +59,32 @@ use crate::{
 pub(super) fn ensure_held(path: &Path, cancellation: &CancellationToken) -> Result<(), String> {
     let git = crate::project_location::git_directories(path)
         .ok_or("Git's directory for it can't be read")?;
-    // A merge that was given up can leave this, and nothing else shows it.
-    match fs::symlink_metadata(git.private.join("MERGE_AUTOSTASH")) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        _ => return Err("it still holds changes that a merge set aside".into()),
+    if let Some(operation) = unfinished_operation(&git.private) {
+        return Err(format!("a {operation} is in progress in it"));
+    }
+    if !matches!(merge_autostash(&git.private), Ok(None)) {
+        return Err("it still holds changes that a merge set aside".into());
+    }
+    if let Some(name) = unknown_in(&git.private, Path::new(""))
+        .map_err(|error| format!("Git's directory for it can't be read: {error}"))?
+    {
+        return Err(format!(
+            "{} in Git's directory for it may be the only copy of something",
+            name.display()
+        ));
+    }
+    let service = RepositoryService::system("git");
+    if let Some(name) = service
+        .own_setting(&git.private, cancellation)
+        .map_err(|error| format!("its settings can't be read: {error}"))?
+    {
+        return Err(format!("it alone has the setting {name}"));
     }
     let log = fs::read(git.private.join("logs/HEAD")).map_err(|error| {
         format!("Git's log of what was checked out in it can't be read: {error}")
     })?;
     let Log { mut commits, last } =
         parse(&log).ok_or("Git's log of what was checked out in it is incomplete")?;
-    let service = RepositoryService::system("git");
     let run = |command: &CommandSpec| {
         SystemProcessExecutor
             .execute(command, cancellation)
@@ -40,13 +95,16 @@ pub(super) fn ensure_held(path: &Path, cancellation: &CancellationToken) -> Resu
     if run(&service.git_read(path, ["rev-parse", "--verify", "HEAD^{commit}"]))? != last {
         return Err("Git's log of what was checked out in it doesn't end at its commit".into());
     }
-    match fs::read(git.private.join("ORIG_HEAD")) {
-        Ok(original) => {
-            let first = original.split(u8::is_ascii_whitespace).next();
-            commits.insert(first.and_then(id).ok_or("its ORIG_HEAD can't be read")?);
+    for name in ["ORIG_HEAD", "REBASE_HEAD"] {
+        match fs::read(git.private.join(name)) {
+            Ok(named) => {
+                let first = named.split(u8::is_ascii_whitespace).next();
+                let commit = first.and_then(id);
+                commits.insert(commit.ok_or_else(|| format!("its {name} can't be read"))?);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("its {name} can't be read: {error}")),
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("its ORIG_HEAD can't be read: {error}")),
     }
     let default = service
         .default_branch_ref(path, cancellation)
@@ -82,6 +140,30 @@ pub(super) fn ensure_held(path: &Path, cancellation: &CancellationToken) -> Resu
         "commit {} was checked out in it and is on no branch or tag",
         lost.get(..12).unwrap_or(&lost)
     ))
+}
+
+/// Something in `folder` of the Git directory `private` that isn't [`KNOWN`],
+/// by its path in there. Git leaves empty folders behind for refs and logs.
+fn unknown_in(private: &Path, folder: &Path) -> io::Result<Option<PathBuf>> {
+    for entry in fs::read_dir(private.join(folder))? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let name = folder.join(entry.file_name());
+        let unknown = if kind.is_dir()
+            && ["info", "logs", "refs"]
+                .iter()
+                .any(|known| name.starts_with(known))
+        {
+            unknown_in(private, &name)?
+        } else {
+            let known = kind.is_file() && KNOWN.iter().any(|known| name == Path::new(known));
+            (!known).then_some(name)
+        };
+        if unknown.is_some() {
+            return Ok(unknown);
+        }
+    }
+    Ok(None)
 }
 
 /// What a whole log of HEAD says.
