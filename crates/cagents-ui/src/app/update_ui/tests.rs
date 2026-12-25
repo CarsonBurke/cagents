@@ -921,6 +921,27 @@ fn a_refused_updates_review_says_why_and_leaves_the_refusing_window_usable() {
     drop(app.update(polled()));
     assert!(!app.modal_is_open(), "the draft stays in reach");
     assert!(app.notice_stands(NoticeKey::UpdateAwaitsWindow));
+    let waits_for = |app: &Cagents, reason: &str| {
+        app.status
+            .iter()
+            .chain(app.notices.recent().map(|entry| &entry.notice))
+            .any(|notice| {
+                notice.key == Some(NoticeKey::UpdateAwaitsWindow) && notice.message.contains(reason)
+            })
+    };
+
+    // Another blocker takes the first one's place, and gives it back.
+    let draft = app.window_update_blocker().unwrap();
+    assert!(waits_for(&app, draft));
+    app.settings_ui
+        .pending
+        .insert(SettingsField::TerminalFontSize, (0, "18".into()));
+    let pending = app.window_update_blocker().unwrap();
+    drop(app.update(polled()));
+    assert!(waits_for(&app, pending) && !waits_for(&app, draft));
+    app.settings_ui.pending.clear();
+    drop(app.update(polled()));
+    assert!(waits_for(&app, draft) && !waits_for(&app, pending));
 
     assert!(app.automation_ui.discard_draft_before_close());
     drop(app.update(Message::RefreshUi(refresh_ui::Action::Focused(
@@ -1201,7 +1222,7 @@ pub(in crate::app) fn awaiting(confirmation: &crate::update::UpdateConfirmation)
         id: uuid::Uuid::new_v4().to_string(),
         version: "9.8.7".into(),
         phase: UpdatePhase::AwaitingConfirmation,
-        message: "Ready".into(),
+        message: crate::update::REVIEW_READY.into(),
         log_path: "/fixture/update.log".into(),
         confirmation: Some(confirmation.clone()),
         refusal: None,

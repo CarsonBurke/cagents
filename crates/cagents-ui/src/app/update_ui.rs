@@ -31,6 +31,8 @@ pub(super) struct State {
     poll_retry: bool,
     listening_for_progress: Option<String>,
     review_deferred: bool,
+    /// Why the update waits for this window, as its notice last said.
+    awaits_window: Option<&'static str>,
     /// Whether this window runs from an installation tree, the only place an
     /// install can leave it behind.
     watch_installation: bool,
@@ -2054,8 +2056,29 @@ impl Cagents {
             return task;
         }
         self.update_ui.review_deferred = false;
-        self.resolve_notice(NoticeKey::UpdateAwaitsWindow);
+        self.say_update_awaits_window(None);
         Task::batch([task, self.update_update_ui(Action::Poll)])
+    }
+
+    /// Says that the update waits for this window because of `reason`, anew
+    /// when that changes, or takes it back.
+    fn say_update_awaits_window(&mut self, reason: Option<&'static str>) {
+        if self.update_ui.awaits_window == reason {
+            return;
+        }
+        self.update_ui.awaits_window = reason;
+        match reason {
+            None => self.resolve_notice(NoticeKey::UpdateAwaitsWindow),
+            Some(reason) => {
+                self.status = Some(
+                    TransientNotice::warning(
+                        Raised::Background,
+                        format!("The update is waiting for this window. {reason}"),
+                    )
+                    .with_key(NoticeKey::UpdateAwaitsWindow),
+                );
+            }
+        }
     }
 
     fn apply_update_action(&mut self, action: Action) -> Task<Message> {
@@ -2543,26 +2566,14 @@ impl Cagents {
                         self.update_ui.confirmation = confirmation
                             .filter(|_| !self.update_ui.review_deferred)
                             .cloned();
-                        match awaits_window {
-                            None => self.resolve_notice(NoticeKey::UpdateAwaitsWindow),
-                            Some(_) if self.notice_stands(NoticeKey::UpdateAwaitsWindow) => {}
-                            Some(reason) => {
-                                self.status = Some(
-                                    TransientNotice::warning(
-                                        Raised::Background,
-                                        format!("The update is waiting for this window. {reason}"),
-                                    )
-                                    .with_key(NoticeKey::UpdateAwaitsWindow),
-                                );
-                            }
-                        }
+                        self.say_update_awaits_window(awaits_window);
                         let offer = self.offer_update_resume(&job);
                         self.update_ui.job = Some(job);
                         return Task::batch([offer, followup]);
                     }
                     Ok(None) => {
                         self.update_ui.review_deferred = false;
-                        self.resolve_notice(NoticeKey::UpdateAwaitsWindow);
+                        self.say_update_awaits_window(None);
                         self.update_ui.poll_retry = self.update_ui.updating();
                         if !self.update_ui.poll_retry {
                             self.withdraw_update_failure();
