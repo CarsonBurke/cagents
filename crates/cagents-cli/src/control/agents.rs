@@ -2590,8 +2590,9 @@ fn waits_for_slot(start: &cagents::agent_execution::Start, run: &Run) -> bool {
         && run.result.diagnostic.as_deref() == Some(WAITS_FOR_SLOT)
 }
 
-/// What shows and frees the slots a run waits for. An interrupted run
-/// keeps its slot until its owner says so, so waiting frees none of those.
+/// What shows and frees the slots a run waits for. An interrupted run whose
+/// process may still be running keeps its slot until its owner says so, so
+/// waiting frees none of those.
 fn slot_steps(program: &str, summaries: &[Summary]) -> Vec<(String, &'static str)> {
     let mut steps = vec![(
         format!("{program} agent list"),
@@ -2603,7 +2604,7 @@ fn slot_steps(program: &str, summaries: &[Summary]) -> Vec<(String, &'static str
     {
         steps.push((
             format!("{program} agent close --interrupted"),
-            "closes your interrupted agents, which keep their slots until then",
+            "closes your interrupted agents, which can keep slots until then",
         ));
     }
     steps
