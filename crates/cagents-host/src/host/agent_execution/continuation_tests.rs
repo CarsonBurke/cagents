@@ -3969,6 +3969,11 @@ impl LimitedAgent {
 
     /// When a listing says the agent can work again.
     fn limited_until(&self) -> Option<i64> {
+        self.listed_limit().resets_at
+    }
+
+    /// The limit a listing says the agent is stopped at.
+    fn listed_limit(&self) -> UsageLimit {
         let listing = super::super::directory::sessions(
             &self.chat.host,
             &Authority::default(),
@@ -3983,7 +3988,6 @@ impl LimitedAgent {
             })
             .expect("the agent is listed")
             .expect("a limit stops it")
-            .resets_at
     }
 
     /// Whether a held run can be sent on, as where the disk is full it can't.
@@ -5436,6 +5440,34 @@ fn an_agents_run_waits_for_its_own_account_where_the_others_history_stays_unread
     agent.chat.scan();
     let ended = run_ended(&agent.chat.host, run);
     assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
+}
+
+/// Why nothing carried the run on follows what its provider said of the limit,
+/// and can hold a time as well. When the agent can work again is read from the
+/// provider's own words alone.
+#[test]
+fn the_reason_a_run_ended_for_does_not_change_when_its_limit_resets() {
+    if isolated("host::agent_execution::continuation::tests::the_reason_a_run_ended_for_does_not_change_when_its_limit_resets").is_some() {
+        return;
+    }
+    const WHY: &str = "Session limit reached. Try again at 11:11 AM.";
+    let agent = LimitedAgent::new(|_, _| {});
+    let run = agent.stopped_and_undecided();
+    let gave_up = with_registry(&agent.chat.host, |registry| {
+        registry.give_up_held_run(run, Some(WHY), now())
+    });
+    assert_eq!(gave_up, Ok(true));
+    let said = run_ended(&agent.chat.host, run).result.diagnostic.unwrap();
+    assert_eq!(
+        said,
+        format!(
+            "You've hit your weekly limit · resets Nov 8, 8am (America/Vancouver). cagents could not carry it on: {WHY}"
+        )
+    );
+    assert_eq!(
+        agent.listed_limit().reset.as_deref(),
+        Some("Nov 8, 8am (America/Vancouver)")
+    );
 }
 
 /// Taking back the prompt that carries a run on, as a Stop does while its

@@ -2160,6 +2160,24 @@ pub(in crate::host) mod tests {
         assert_eq!(all.each_ref().map(gone), [false, false, true]);
     }
 
+    /// Nothing but the list tells of a linked account, so where the list itself
+    /// is lost that one reads as removed. A managed one comes back.
+    #[test]
+    fn only_a_linked_account_is_gone_with_a_lost_list() {
+        if isolated("only_a_linked_account_is_gone_with_a_lost_list").is_none() {
+            return;
+        }
+        let accounts = Accounts::new();
+        let provider = Accounts::PROVIDER;
+        let linked = accounts.link(&accounts.other);
+        std::fs::remove_file(Store::installation().unwrap().path()).unwrap();
+        let selection = AccountSelection::installation().unwrap();
+        let gone = |account: &Account| selection.is_gone(provider, &account.id());
+        assert!(!gone(&Account::system(provider)));
+        assert!(!gone(&accounts.default));
+        assert!(gone(&linked));
+    }
+
     /// An automation held for its ChatGPT login doesn't go on by itself on an
     /// API key put in the same home, where each use is billed.
     #[test]
