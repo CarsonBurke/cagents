@@ -543,7 +543,7 @@ fn provider_running<'a>(
         {
             Some(Provider::Claude)
         }
-        name => Provider::from_program(name),
+        name => Provider::from_executable(&executable.with_file_name(name)),
     }
 }
 
@@ -1808,7 +1808,7 @@ pub mod handoff {
                                 .terminal
                                 .as_ref()
                                 .is_some_and(|source| source.id == terminal.source.id)
-                            && chat.launch.terminal_recipe().as_ref() == Some(&terminal.recipe)
+                            && chat.launch.resumes_in_terminal(&terminal.recipe)
                     });
                 if paired_codex {
                     let terminal = self
@@ -2046,7 +2046,7 @@ pub mod handoff {
             .as_deref()
             .ok_or("Upgrade pair is missing")?;
         if chat.launch.provider != crate::agent::Provider::Codex
-            || chat.launch.terminal_recipe().as_ref() != Some(&terminal.recipe)
+            || !chat.launch.resumes_in_terminal(&terminal.recipe)
             || (terminal.source.resume_hint != original.resume_hint
                 && terminal
                     .source

@@ -419,12 +419,19 @@ class Transport(unittest.TestCase):
             with self.subTest(status):
                 build = offload.Offload("host", offload.parse(["check"]),
                                         {"CAGENTS_BUILD_REMOTE_COMMAND_TIMEOUT_SECONDS": "5"})
-                build.lease = subprocess.Popen(["sh", "-c", f"exit {status}"])
-                build.lease.wait()
-                with patch.object(build, "run_build", side_effect=lambda: build.transfer(["true"])), \
+
+                def lease_slot(*_):
+                    build.lease = subprocess.Popen(["sh", "-c", f"exit {status}"], stdin=subprocess.PIPE)
+                    build.lease.wait()
+                    return None, "slot"
+
+                with patch.object(build, "lease_slot", lease_slot), \
+                        patch.object(build, "build", side_effect=lambda *_: build.transfer(["true"])), \
                         patch.object(offload, "say") as say:
-                    self.assertEqual(build.run(), status)
+                    self.assertEqual(build.build_leased("base", "top", "workspace", "cwd", {}), status)
                 say.assert_called_once_with(words)
+                # At its limit it would only be reached again.
+                self.assertEqual(build.repeatable(), status == 255)
 
     def test_bad_local_admission_configuration_has_a_diagnostic(self):
         build = offload.Offload("host", offload.parse(["check"]), {"CAGENTS_BUILD_LOCAL_SYNC_SLOTS": "0"})
@@ -622,6 +629,63 @@ class Transport(unittest.TestCase):
                                         stdin=subprocess.DEVNULL, timeout=HANG_GUARD)
                 self.assertEqual(result.returncode, 255)
                 self.assertEqual(result.stdout, b"")
+
+    def test_only_a_lost_connection_keeps_a_build_its_place_and_repeats_it(self):
+        lives = "import os\nwhile block := os.read(0, 99): os.write(1, block)"
+        for ending, lease, said, lost in (
+                (offload.offload_client.LocalSyncCancelled(), lives, ".", False),
+                (offload.offload_client.LocalSyncTimeout("timed out"), lives, ".", False),
+                (offload.LeaseLost(), "import sys; sys.exit(255)", "", True),
+                (offload.LeaseLost(), f"import sys; sys.exit({offload.EXPIRED})", ".", False),
+                # Its command was killed there, or its connection was lost.
+                (255, lives, ".", False),
+                (255, "import sys; sys.exit(255)", "", True),
+                ("cancelled", lives, "..", False)):
+            with self.subTest(ending=ending, lease=lease), FixtureDirectory() as scope:
+                build = offload.Offload("host", offload.parse(["check"]), {}, loopback=True)
+                build.cancel_reader, build.cancel_writer = os.pipe()
+                said_there = Path(scope.name, "said")
+
+                def lease_slot(*_):
+                    # What the lease hears, even once it has ended.
+                    with open(said_there, "w") as output:
+                        build.lease = scope.popen([sys.executable, "-c", lease], stdin=subprocess.PIPE,
+                                                  stdout=output, text=True)
+                    build.children.append(build.lease)
+                    build.slot_generation = "generation"
+                    return None, "slot"
+
+                def work(*_):
+                    if lease is not lives:
+                        build.lease.wait(timeout=HANG_GUARD)
+                    if ending == "cancelled":
+                        build.cancel(signal.SIGTERM, None)
+                        # Told before the command has ended.
+                        wait_until(lambda: said_there.read_text() == "." or build.lease.poll() is not None)
+                        return 128 + build.cancelled
+                    if isinstance(ending, Exception):
+                        raise ending
+                    return ending
+
+                finish = build.finish_lease
+                told = []
+                try:
+                    with patch.object(build, "lease_slot", lease_slot), \
+                            patch.object(build, "build", work), \
+                            patch.object(build, "finish_lease", lambda: (told.append("."), finish())), \
+                            patch.object(offload, "LEASE_FOLLOWS", 0.5), patch.object(offload, "say"), \
+                            contextlib.suppress(offload.offload_client.LocalSyncCancelled,
+                                                offload.offload_client.LocalSyncTimeout):
+                        build.build_leased("base", "top", "workspace", "cwd", {})
+                    self.assertEqual("".join(told), said)
+                    self.assertEqual(build.repeatable(), lost)
+                    build.cancelled = signal.SIGTERM
+                    self.assertFalse(build.repeatable())
+                    if lease is lives:
+                        self.assertEqual(said_there.read_text(), said)
+                finally:
+                    os.close(build.cancel_reader)
+                    os.close(build.cancel_writer)
 
     def test_a_run_channel_retries_before_sending_a_cargo_request(self):
         with FixtureDirectory() as scope:
@@ -1815,6 +1879,68 @@ fn bounded_allocation() {
                 self.assertEqual(build.wait(timeout=120), 0, said)
                 grants = (slot.parent / "leases.log").read_text().splitlines()
                 self.assertEqual(json.loads(grants[-1])["returned"], sign > 4)
+
+    def test_a_lost_connection_repeats_only_what_compiles_and_gave_no_output(self):
+        # An ssh whose connections of the moment are lost once `drop` is there.
+        ssh = self.gate.parent / "ssh"
+        ssh.rename(self.gate.parent / "ssh-there")
+        drop = self.root / "drop"
+        ssh.write_text(textwrap.dedent(f"""\
+            #!/usr/bin/python3
+            import os, select, subprocess, sys
+            drop = {str(drop)!r}
+            later = os.path.exists(drop)
+            there = subprocess.Popen([{str(self.gate.parent / "ssh-there")!r}, *sys.argv[1:]],
+                                     stdin=subprocess.PIPE)
+            incoming = [0]
+            while there.poll() is None:
+                if not later and os.path.exists(drop):
+                    there.stdin.close()
+                    sys.exit(255)
+                if select.select(incoming, [], [], 0.05)[0]:
+                    block = os.read(0, 65536)
+                    try:
+                        if block:
+                            there.stdin.write(block)
+                            there.stdin.flush()
+                        else:
+                            incoming = []
+                            there.stdin.close()
+                    except OSError:
+                        incoming = []
+            sys.exit(there.returncode if there.returncode >= 0 else 1)
+        """))
+        ssh.chmod(0o755)
+        log = self.host_home / ".cache/cagents-offload/crate/leases.log"
+        for command, tries in ((["clippy"], 2), (["test"], 1),
+                               (["check", "--message-format=json"], 1)):
+            with self.subTest(command=command):
+                drop.unlink(missing_ok=True)
+                runs = self.root / f"runs-{command[0]}"
+                # Its first run goes on until it is ended.
+                (self.crate / "build.rs").write_text(textwrap.dedent(f"""
+                    use std::io::Write;
+                    fn main() {{
+                        let runs = {json.dumps(str(runs))};
+                        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(runs).unwrap();
+                        file.write_all(b"run\\n").unwrap();
+                        if std::fs::read(runs).unwrap().len() == 4 {{
+                            std::thread::sleep(std::time::Duration::from_secs(120));
+                        }}
+                    }}
+                """))
+                granted = len(log.read_text().splitlines()) if log.exists() else 0
+                build = self.scope.popen([str(self.gate), *command], cwd=self.crate, env=self.remote_env(),
+                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                wait_until(lambda: runs.exists() or build.poll() is not None, timeout=120)
+                drop.touch()
+                _, said = build.communicate(timeout=120)
+                self.assertEqual(build.returncode, 0 if tries == 2 else 255, said)
+                self.assertEqual(runs.read_text(), "run\n" * tries, said)
+                self.assertEqual(said.count("so it runs again"), tries - 1, said)
+                grants = [json.loads(line)["returned"] for line in log.read_text().splitlines()[granted:]]
+                self.assertEqual(len(grants), tries)
+                self.assertEqual(grants[1:], [True] * (tries - 1))
 
     def build_under_hold(self, held, *changed):
         """A gated build inside a hold whose lock is `held` and whose record
@@ -3729,6 +3855,12 @@ class RemoteRun(unittest.TestCase):
         return lock, waiting
 
     def leave(self, lease):
+        """Ends a lease as a build that ended does, or was cancelled in line."""
+        os.write(lease.stdin.fileno(), offload.LEASE_DONE)
+        self.lose(lease)
+
+    def lose(self, lease):
+        """Ends a lease as a lost connection does."""
         lease.stdin.close()
         self.assertEqual(lease.wait(timeout=HANG_GUARD), 0)
 
@@ -3754,6 +3886,55 @@ class RemoteRun(unittest.TestCase):
             self.assertEqual([grant["returned"] for grant in grants], [False, True, False])
             # Each place ends with the lease it waited for.
             self.assertEqual(os.listdir(Path(base, "waiting")), [".lock"])
+
+    def test_a_build_whose_connection_was_lost_leaves_its_place_and_an_ended_one_none(self):
+        for end, ahead, order in (
+                (self.lose, "wait", ["first", "second", "third", "again", "fourth"]),
+                (self.leave, "wait line 2", ["first", "second", "third", "fourth", "again"])):
+            with self.subTest(end=end.__name__), self.slots() as base:
+                lock, line = self.in_line(base, "first", "second", "third", "fourth")
+                builds = dict(zip(("first", "second", "third", "fourth"), line))
+                lock.close()
+                self.assert_granted(builds["first"][1])
+                end(builds["first"][0])
+                self.assert_granted(builds["second"][1])
+                # The third is at the head of the line, which it keeps.
+                builds["again"] = self.lease(base, slots=1, place="first")
+                self.assertEqual(builds["again"][1].next(HANG_GUARD), ahead)
+                self.leave(builds["second"][0])
+                for name, after in zip(order[2:], [*order[3:], None]):
+                    self.assert_granted(builds[name][1])
+                    if after is not None:
+                        with self.assertRaises(TimeoutError):
+                            builds[after][1].next(1)
+                    self.leave(builds[name][0])
+                self.assertEqual(os.listdir(Path(base, "waiting")), [".lock"])
+
+    def test_a_lost_builds_place_is_found_before_its_lease_learns_of_the_loss(self):
+        place = self.places()
+        with self.slots() as base:
+            for found in ("named", "silent"):
+                with self.subTest(found=found):
+                    lost = place(base, "same")
+                    lost.enter()
+                    lost.hold()
+                    # A build beside one whose caller is there gets its own.
+                    beside = place(base, "same")
+                    beside.enter()
+                    self.assertFalse(beside.returned)
+                    beside.step_out()
+                    if found == "silent":
+                        quiet = time.time() - offload.CALLER_SILENCE - 1
+                        os.utime(lost.path, (quiet, quiet))
+                    again = place(base, "same")
+                    again.enter(lost.since if found == "named" else None)
+                    self.assertEqual((again.returned, again.since), (True, lost.since))
+                    # The place is taken: the lease has none left to leave.
+                    lost.heard()
+                    lost.leave()
+                    self.assertEqual(sorted(os.listdir(Path(base, "waiting"))),
+                                     [".lock", os.path.basename(again.path)])
+                    again.step_out()
 
     def test_a_place_in_line_is_not_kept_for_long_or_for_a_build_that_gives_way(self):
         for checkout, away in (("second", offload.PLACE_KEPT + 1), ("", 0)):
@@ -3848,7 +4029,7 @@ class RemoteRun(unittest.TestCase):
         source = offload.REMOTE_AGENT
         source = source[source.index("class Place:"):source.index("def repair_incremental(")]
         exec("import contextlib, fcntl, hashlib, os, time\n"
-             f"PLACE_KEPT = {offload.PLACE_KEPT}\n" + source, agent)
+             f"PLACE_KEPT, CALLER_SILENCE = {offload.PLACE_KEPT}, {offload.CALLER_SILENCE}\n" + source, agent)
         return agent["Place"]
 
     def test_a_place_outlasts_a_wait_outside_the_line(self):

@@ -1489,6 +1489,7 @@ dependencies = [
  "cagents-terminal-client",
  "crossbeam-channel",
  "iced_accessibility",
+ "iced_winit",
  "libcosmic",
  "tempfile",
  "tokio",

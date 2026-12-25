@@ -5,6 +5,7 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
     provider: Provider::Codex,
     executable: "codex",
     aliases: &[],
+    packaged_program: |_| false,
     label: "Codex",
     recognizes_script: |path| {
         matches!(
@@ -60,11 +61,7 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
         "--remote",
         "--remote-auth-token-env",
     ],
-    switches: &[
-        "--no-alt-screen",
-        "--search",
-        "--dangerously-bypass-approvals-and-sandbox",
-    ],
+    switches: &["--no-alt-screen", "--search", BYPASS_SWITCH],
     resume_flag: "resume",
     resume_precedes_options: true,
     resume_picker: true,
@@ -79,6 +76,152 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
     #[cfg(feature = "host")]
     forwards_to_native_child: true,
 };
+
+/// Runs every command without asking and without a sandbox.
+pub const BYPASS_SWITCH: &str = "--dangerously-bypass-approvals-and-sandbox";
+/// Codex's other name for [`BYPASS_SWITCH`].
+pub const BYPASS_ALIAS: &str = "--yolo";
+
+/// The approval policy and sandbox a permission mode of cagents names, as
+/// Codex spells them: one of the named modes, or a pair such as
+/// `never/workspace-write`.
+fn permission_pair(mode: &str) -> Option<(&str, &str)> {
+    let (approval, sandbox) = match mode {
+        "readOnly" => ("on-request", "read-only"),
+        "workspaceWrite" => ("on-request", "workspace-write"),
+        "yolo" => ("never", "danger-full-access"),
+        pair => pair.split_once('/')?,
+    };
+    (ADAPTER.permission_modes.contains(&approval)
+        && ADAPTER.permission_sandboxes.contains(&sandbox))
+    .then_some((approval, sandbox))
+}
+
+/// The options that start Codex with this approval policy and sandbox. Codex's
+/// `--ask-for-approval` no longer takes every policy its configuration does.
+fn permission_options((approval, sandbox): (&str, &str)) -> Vec<String> {
+    if (approval, sandbox) == ("never", "danger-full-access") {
+        return vec![BYPASS_SWITCH.into()];
+    }
+    let mut options = if matches!(approval, "on-request" | "never") {
+        vec!["--ask-for-approval".into(), approval.into()]
+    } else {
+        vec!["--config".into(), format!("approval_policy={approval}")]
+    };
+    options.extend(["--sandbox".into(), sandbox.into()]);
+    options
+}
+
+/// Which options [`take_options`] takes out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Taking {
+    /// The ones that choose an approval policy or a sandbox.
+    Mode,
+    /// Every one Codex counts as choosing a resumed thread's permissions.
+    /// Codex then sets the thread to this launch's permissions, or won't
+    /// resume a thread that another server runs.
+    Overrides,
+}
+
+impl Taking {
+    fn takes_config(self, value: &str) -> bool {
+        let key = value.split('=').next().unwrap_or_default();
+        match key.trim().split('.').next().unwrap_or_default() {
+            "approval_policy" | "sandbox_mode" | "default_permissions" | "permissions" => true,
+            "approvals_reviewer" | "sandbox_workspace_write" | "network" => self == Self::Overrides,
+            _ => false,
+        }
+    }
+}
+
+/// Takes permission options out of `arguments`, and returns the approval
+/// policy and sandbox they set when they say both.
+fn take_options(arguments: &mut Vec<String>, taking: Taking) -> Option<(String, String)> {
+    let mut kept = Vec::with_capacity(arguments.len());
+    let (mut bypasses, mut configured) = (false, false);
+    let (mut approval, mut sandbox) = (None, None);
+    let mut original = std::mem::take(arguments).into_iter();
+    while let Some(argument) = original.next() {
+        let (flag, inline) = argument
+            .split_once('=')
+            .map_or((argument.as_str(), None), |(flag, value)| {
+                (flag, Some(value.to_owned()))
+            });
+        let separate = inline.is_none();
+        match flag {
+            BYPASS_SWITCH | BYPASS_ALIAS if separate => bypasses = true,
+            "-a" | "--ask-for-approval" => approval = inline.or_else(|| original.next()),
+            "-s" | "--sandbox" => sandbox = inline.or_else(|| original.next()),
+            _ if Provider::Codex.is_value_option(flag) => {
+                let value = inline.or_else(|| original.next());
+                match flag {
+                    "--add-dir" if taking == Taking::Overrides => continue,
+                    "-c" | "--config"
+                        if value
+                            .as_deref()
+                            .is_some_and(|value| taking.takes_config(value)) =>
+                    {
+                        configured = true;
+                        continue;
+                    }
+                    _ => {}
+                }
+                kept.push(argument);
+                kept.extend(value.filter(|_| separate));
+            }
+            _ => kept.push(argument),
+        }
+    }
+    *arguments = kept;
+    if bypasses {
+        Some(("never".into(), "danger-full-access".into()))
+    } else if configured {
+        None
+    } else {
+        approval.zip(sandbox)
+    }
+}
+
+/// Takes the options that choose an approval policy or a sandbox out of
+/// `arguments`.
+pub fn clear_permission_mode(arguments: &mut Vec<String>) {
+    take_options(arguments, Taking::Mode);
+}
+
+/// Makes a terminal launch run in its chat's permission mode.
+///
+/// A saved thread keeps its own permissions, including the ones last chosen
+/// in its chat, and Codex restores them when a resume names none. A new
+/// thread starts in `mode` once its chat reported one, and as launched until
+/// then.
+pub fn apply_permission_mode(
+    arguments: &mut Vec<String>,
+    mode: Option<&str>,
+) -> Result<(), &'static str> {
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == ADAPTER.resume_flag)
+    {
+        take_options(arguments, Taking::Overrides);
+        return Ok(());
+    }
+    let Some(mode) = mode else {
+        return Ok(());
+    };
+    let pair = permission_pair(mode).ok_or(
+        "Codex's permission mode is unknown. Choose a supported mode in chat before switching to terminal.",
+    )?;
+    let mut others = arguments.clone();
+    let named = take_options(&mut others, Taking::Mode);
+    if named
+        .as_ref()
+        .is_none_or(|(approval, sandbox)| (approval.as_str(), sandbox.as_str()) != pair)
+    {
+        others.extend(permission_options(pair));
+        *arguments = others;
+    }
+    Ok(())
+}
 
 /// Directory entries a rollout search visits before giving up.
 #[cfg(any(feature = "ui", feature = "host"))]
