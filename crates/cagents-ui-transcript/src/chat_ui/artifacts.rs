@@ -176,6 +176,7 @@ mod tests {
         for (uri, path, fragment) in [
             ("Cargo.toml:42", "/producer/worktree/Cargo.toml", "L42"),
             ("main.rs:42:7", "/producer/worktree/main.rs", "L42:7"),
+            ("main.rs:42-50", "/producer/worktree/main.rs", "L42"),
             ("src/main.rs:9:2", "/producer/worktree/src/main.rs", "L9:2"),
             ("/other/file.rs:3", "/other/file.rs", "L3"),
             ("résumé.rs:8:3", "/producer/worktree/résumé.rs", "L8:3"),

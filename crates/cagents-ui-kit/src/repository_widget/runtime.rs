@@ -3758,28 +3758,22 @@ impl RepositoryRuntime {
 
     /// Shows the line or heading `fragment` names in the open file.
     pub(super) fn show_fragment(&mut self, card: CardId, fragment: &str) -> Task<RepositoryAction> {
-        if let Some(coordinates) = fragment.strip_prefix('L') {
-            let (line, column) = coordinates
-                .split_once(':')
-                .or_else(|| coordinates.split_once('C'))
-                .unwrap_or((coordinates, "1"));
-            if let (Ok(line), Ok(column)) = (line.parse::<u32>(), column.parse::<u32>()) {
-                self.set_surface_mode(SourceSurface::Editor, MarkdownMode::Edit);
-                self.move_cursor_to(LspPosition::new(
-                    line.saturating_sub(1),
-                    column.saturating_sub(1),
-                ));
-                if let DocumentState::Editable(document) = &mut self.document {
-                    document
-                        .content
-                        .restore_scroll_position(text_editor::ScrollPosition {
-                            line: line.saturating_sub(1) as usize,
-                            vertical: 0.0,
-                            horizontal: 0.0,
-                        });
-                }
-                return Task::none();
+        if let Some((line, column)) = crate::document_link::line_fragment(fragment) {
+            self.set_surface_mode(SourceSurface::Editor, MarkdownMode::Edit);
+            self.move_cursor_to(LspPosition::new(
+                line.saturating_sub(1),
+                column.saturating_sub(1),
+            ));
+            if let DocumentState::Editable(document) = &mut self.document {
+                document
+                    .content
+                    .restore_scroll_position(text_editor::ScrollPosition {
+                        line: line.saturating_sub(1) as usize,
+                        vertical: 0.0,
+                        horizontal: 0.0,
+                    });
             }
+            return Task::none();
         }
         if fragment.is_empty() {
             return self.preview_at(card, 0.0);

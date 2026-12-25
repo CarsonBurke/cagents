@@ -25,6 +25,7 @@ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 */
 use super::{image_preview, math, pull_request_links};
+use crate::document_link::{EXTENSIONLESS_FILES, file_extension, names_host, written_position};
 use crate::ui_controls::ReferenceState;
 use cosmic::iced::widget::{span, text};
 use cosmic::iced::{Font, font};
@@ -3406,27 +3407,6 @@ fn references(text: &str) -> impl Iterator<Item = (usize, usize, Uri)> + '_ {
         })
 }
 
-/// Domain suffixes that end a host name far more often than a file name.
-const HOST_SUFFIXES: [&str; 17] = [
-    "com",
-    "net",
-    "org",
-    "io",
-    "co",
-    "dev",
-    "app",
-    "ai",
-    "edu",
-    "gov",
-    "test",
-    "localhost",
-    "internal",
-    "local",
-    "lan",
-    "cloud",
-    "svc",
-];
-
 /// Dotfiles common enough to link by name in a code span, where `.items` and
 /// `.env` as often read a field.
 const KNOWN_DOTFILES: [&str; 17] = [
@@ -3447,22 +3427,6 @@ const KNOWN_DOTFILES: [&str; 17] = [
     ".prettierrc.json",
     ".python-version",
     ".travis.yml",
-];
-
-/// File names that are conventionally written without an extension.
-const EXTENSIONLESS_FILES: [&str; 12] = [
-    "Makefile",
-    "GNUmakefile",
-    "makefile",
-    "Dockerfile",
-    "Containerfile",
-    "Justfile",
-    "justfile",
-    "Rakefile",
-    "Gemfile",
-    "Procfile",
-    "Vagrantfile",
-    "Jenkinsfile",
 ];
 
 /// Extensions a file name in a code span, with no directory or line, is
@@ -3546,8 +3510,9 @@ const KNOWN_FILE_NAMES: [&str; 31] = [
 /// A file needs a name that reads as one: an alphanumeric extension that
 /// starts with a letter, a dotfile, or a conventional extensionless name in a
 /// directory, such as `docker/Dockerfile`. It also needs one of:
-/// - a line, as in `src/lib.rs:12`, so a time such as `12:30`, `issue:42`,
-///   and an image tag such as `bitnami/redis:7` stay text;
+/// - a line or a range of them, as in `src/lib.rs:12-18` or
+///   `src/lib.rs#L12`, so a time such as `12:30`, `issue:42`, and an image tag
+///   such as `bitnami/redis:7` stay text;
 /// - a directory, as in `docs/report.html` or `/tmp/out.pdf`, so `and/or`
 ///   and `I/O` stay text. A first directory that reads as a host, such as
 ///   `localhost` or `docs.rs`, a web route, as in `/api/users.json`, and in
@@ -3581,19 +3546,10 @@ fn destination(reference: &str, code: bool) -> Option<Uri> {
     if reference.contains("://") {
         return None;
     }
-    let (path, position) = crate::document_link::file_position(reference);
+    let (path, position) = written_position(reference);
     // `api.example.com:5432` and `ghcr.io/org/app:2` name a host's port or an
     // image's tag, not a line of a file.
-    // No host starts with a dot, and dotfiles such as `.env.local` end in one.
-    let first = path.split('/').next().unwrap_or(path);
-    if first.starts_with(['@', '$']) {
-        return None;
-    }
-    if !first.starts_with('.')
-        && first.rsplit_once('.').is_some_and(|(_, suffix)| {
-            HOST_SUFFIXES.contains(&suffix.to_ascii_lowercase().as_str())
-        })
-    {
+    if path.starts_with(['@', '$']) || names_host(path) {
         return None;
     }
     if path.contains(':')
@@ -3604,11 +3560,7 @@ fn destination(reference: &str, code: bool) -> Option<Uri> {
         return None;
     }
     let name = path.rsplit('/').next().unwrap_or(path);
-    // `application/vnd.api+json` names a media type.
-    let extension = name.rsplit_once('.').filter(|(_, extension)| {
-        extension.starts_with(|ch: char| ch.is_ascii_alphabetic())
-            && extension.chars().all(|ch| ch.is_ascii_alphanumeric())
-    });
+    let extension = file_extension(name);
     let file = EXTENSIONLESS_FILES.contains(&name) || extension.is_some();
     let directory = !name.is_empty()
         && path.split_once('/').is_some_and(|(first, rest)| {

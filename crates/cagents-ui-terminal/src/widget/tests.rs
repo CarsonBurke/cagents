@@ -1823,6 +1823,50 @@ fn terminal_links_open_plain_and_quoted_paths_without_filesystem_probes() {
     }
 }
 
+/// A range of lines opens the file at the first one. Verses, times, ports and
+/// versions are written with the same signs.
+#[test]
+fn terminal_links_open_ranges_of_lines_at_the_first() {
+    let link = |text: &str, column: u16| {
+        let snapshot = RenderSnapshot {
+            lines: vec![row(text)].into(),
+            ..RenderSnapshot::empty()
+        };
+        terminal_link_at(&snapshot, 0, column, std::path::Path::new("/repo"))
+            .map(|url| url.to_string())
+    };
+    for (text, target) in [
+        ("src/lib.rs:42-50", "file:///repo/src/lib.rs#L42:1"),
+        ("src/lib.rs:42–50", "file:///repo/src/lib.rs#L42:1"),
+        ("src/lib.rs:42:5-9", "file:///repo/src/lib.rs#L42:5"),
+        ("(src/lib.rs:42-50),", "file:///repo/src/lib.rs#L42:1"),
+        ("src/lib.rs#L42-L50", "file:///repo/src/lib.rs#L42:1"),
+        ("src/lib.rs#L42:7", "file:///repo/src/lib.rs#L42:7"),
+        ("Makefile:3-9", "file:///repo/Makefile#L3:1"),
+        ("\"a report.md\":12-18", "file:///repo/a%20report.md#L12:1"),
+        ("\"a report.md\":12-", "file:///repo/a%20report.md#L12:1"),
+    ] {
+        assert_eq!(link(text, 4).as_deref(), Some(target), "{text}");
+    }
+    let suffix = link("\"a report.md\":12-18", 17);
+    assert_eq!(suffix.as_deref(), Some("file:///repo/a%20report.md#L12:1"));
+    for text in [
+        "3:42-50",
+        "12:30-45",
+        "12:30-13:00",
+        "localhost:3000-3010",
+        "127.0.0.1:8000-8010",
+        "db.internal:5432-5440",
+        "node:18-20",
+        "bitnami/redis:7-8",
+        "v1.2:3-4",
+        "src/lib.rs:50-42",
+        "\"key\":3-4",
+    ] {
+        assert_eq!(link(text, 2), None, "{text}");
+    }
+}
+
 #[test]
 fn terminal_artifact_shorthand_is_not_a_concrete_file_link() {
     let directory = tempfile::tempdir().unwrap();
