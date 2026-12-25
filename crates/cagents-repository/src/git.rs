@@ -1,5 +1,6 @@
 //! Git remote records and branch-name validation shared with GitHub.
 
+use crate::github::address_without_credentials;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -14,6 +15,24 @@ pub struct RemoteRecord {
     /// which decides the repository gh commands in this checkout name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gh_resolved: Option<String>,
+}
+
+impl RemoteRecord {
+    /// The remote with each [`address_without_credentials`].
+    pub fn without_credentials(self) -> Self {
+        let Self {
+            name,
+            fetch_url,
+            push_url,
+            gh_resolved,
+        } = self;
+        Self {
+            name,
+            fetch_url: fetch_url.map(address_without_credentials),
+            push_url: push_url.map(address_without_credentials),
+            gh_resolved,
+        }
+    }
 }
 
 /// The remote to suggest when a repository has no commits yet: `origin` when
@@ -33,7 +52,6 @@ pub fn preferred_remote_name<'a>(remotes: impl IntoIterator<Item = &'a str>) -> 
     }
     first
 }
-
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
 pub enum ValidationError {
     #[error("branch name is invalid: {0}")]
