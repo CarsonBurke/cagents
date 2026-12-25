@@ -53,7 +53,9 @@ pub(super) mod sandbox;
 mod saved_conversation;
 pub(in crate::host) mod settings;
 mod starting;
-pub(super) use resume::{reopen_ended, resume_after_boot, stage_stopped_login_prompt};
+pub(super) use resume::{
+    reopen_ended, resume_after_boot, send_refused_prompt_once_signed_in, stage_stopped_login_prompt,
+};
 pub(super) use starting::Unnamed;
 pub(super) mod terminals;
 mod transcript;
@@ -3216,8 +3218,8 @@ fn framed_or_bare(linked: bool, framed: Option<String>) -> Result<Option<String>
 /// not keep the provider, or an abandoned update, would otherwise leave the
 /// agent and its pane pointing at no conversation. `hosted` is the actor this
 /// daemon is running, so the bound descriptor is authenticated by being the
-/// same process; only the ID and its native continuity change. Retained Claude
-/// helpers save theirs through the outcome broker under their census instead.
+/// same process; only the ID and its native continuity change. Retained helpers
+/// save theirs through the outcome broker under their census instead.
 fn save_confirmed_identity(
     host: &SharedHost,
     registry: &SharedRegistry,
@@ -3260,12 +3262,14 @@ pub(super) fn persist_confirmed_identity(
     let Some(confirmed) = confirmed else {
         return Ok(false);
     };
-    if !matches!(
-        hosted.launch.provider,
-        crate::agent::Provider::Codex
-            | crate::agent::Provider::Antigravity
-            | crate::agent::Provider::Muse
-    ) {
+    if continuity.is_retained_actor()
+        || !matches!(
+            hosted.launch.provider,
+            crate::agent::Provider::Codex
+                | crate::agent::Provider::Antigravity
+                | crate::agent::Provider::Muse
+        )
+    {
         return Ok(false);
     }
     let Some(agent) = store.agent_for_session(hosted.id)? else {
@@ -5970,10 +5974,7 @@ fn create_console(
             .ok_or("The provider changed before opening its console")?;
         record.console_recipe = Some(recipe.clone());
     }
-    let mut retained_before = session.clone();
-    retained_before.launch.session_id = handle.confirmed_session_id();
-    chat::protocol::align_resume_identity(&mut retained_before.launch)?;
-    retained_before.native_continuity = handle.native_continuity();
+    let retained_before = handle.confirmed_source(session)?;
     let terminal = crate::model::TerminalSession {
         id: session.id,
         launch: recipe.clone(),
