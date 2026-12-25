@@ -111,7 +111,7 @@ impl StartupTrouble {
                 "cagents needs some disk space to open",
                 cagents::terminal_ipc::DISK_FULL.to_owned(),
                 vec![
-                    "Your projects, chats and drafts are kept, and open again once there is space.",
+                    "Everything saved so far is kept, and opens again once there is space.",
                 ],
             ),
             Self::UpdateInterrupted => (

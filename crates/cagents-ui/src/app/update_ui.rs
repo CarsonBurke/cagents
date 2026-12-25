@@ -40,8 +40,8 @@ pub(super) struct State {
     watch_review_fixture: bool,
     inspecting: bool,
     /// The installed UI executable this window has been left behind by.
-    superseded: Option<PathBuf>,
-    restarting: bool,
+    pub(super) superseded: Option<PathBuf>,
+    pub(super) restarting: bool,
     pub(super) confirmation: Option<crate::update::UpdateConfirmation>,
     submitted_confirmation: Option<String>,
     /// The conversations a confirmed update holds new turns in, by job.
@@ -2315,6 +2315,9 @@ impl Cagents {
                     return Task::none();
                 };
                 let cached = release.clone();
+                if let Some(asking) = self.ask_before_update_loses_changes(Action::Apply) {
+                    return asking;
+                }
                 self.update_ui.applying = true;
                 if !crate::update::discovers_releases() {
                     return Self::spawn_apply_release(*cached);
@@ -2594,6 +2597,9 @@ impl Cagents {
                     || self.window_update_blocker().is_some()
                 {
                     return Task::none();
+                }
+                if let Some(asking) = self.ask_before_update_loses_changes(Action::Restart) {
+                    return asking;
                 }
                 self.update_ui.restarting = true;
                 cosmic::task::future(async move {

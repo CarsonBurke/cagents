@@ -815,6 +815,7 @@ impl Cagents {
         {
             self.dialogs.automation_close_generation =
                 self.dialogs.automation_close_generation.wrapping_add(1);
+            self.dialogs.update_losing_changes = None;
             self.dialogs.transient_work_close = Some(window);
             return dialog_ui::Question::CloseWithUnsavedWork.focus(
                 widget::Id::new(TRANSIENT_CLOSE_CANCEL),
@@ -824,6 +825,24 @@ impl Cagents {
         self.dialogs.transient_work_close = None;
         let dirty = self.dirty_window_editors().collect();
         self.begin_dirty_close(DirtyCloseIntent::Application(window), dirty)
+    }
+
+    /// Asks whether `update`, which closes this window, may lose changes the
+    /// background service hasn't taken. `None` when it loses none.
+    pub(super) fn ask_before_update_loses_changes(
+        &mut self,
+        update: update_ui::Action,
+    ) -> Option<Task<Message>> {
+        self.unsent_changes_lost_by(LeavingBy::Update)?;
+        self.dialogs.automation_close_generation =
+            self.dialogs.automation_close_generation.wrapping_add(1);
+        self.dialogs.transient_work_close = Some(self.core.main_window_id()?);
+        self.dialogs.close_save_error = None;
+        self.dialogs.update_losing_changes = Some(update);
+        Some(dialog_ui::Question::CloseWithUnsavedWork.focus(
+            widget::Id::new(TRANSIENT_CLOSE_CANCEL),
+            widget::Id::new(TRANSIENT_CLOSE_DISCARD),
+        ))
     }
 
     pub(super) fn dirty_window_editors(&self) -> impl Iterator<Item = CardId> + '_ {
@@ -927,6 +946,7 @@ impl Cagents {
             .with_key(NoticeKey::WindowCloseSave),
         );
         self.dialogs.transient_work_close = Some(window);
+        self.dialogs.update_losing_changes = None;
         self.dialogs.close_save_error = Some(error);
         dialog_ui::Question::CloseWithUnsavedWork.focus(
             widget::Id::new(TRANSIENT_CLOSE_CANCEL),
