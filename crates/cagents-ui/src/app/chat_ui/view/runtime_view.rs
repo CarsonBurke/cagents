@@ -1294,7 +1294,7 @@ impl Runtime {
             // Where Stop also ends background work, say so: that is the
             // difference that makes Send now worth choosing.
             let stop = if self.snapshot.capabilities.interrupt_stops_background {
-                " Stop cancels the turn and its background work."
+                " Stop ends the turn and its background work."
             } else {
                 ""
             };
@@ -1765,25 +1765,34 @@ impl Runtime {
         purpose: selection::Purpose,
     ) -> Task<Message> {
         // Notes that the document changed, where it has since it was shown.
-        drop(self.ready_selection_catalog());
-        let document = self.find_navigation.document_epoch();
+        self.observe_selection_document();
         let bookmark = *self.selection_bookmark().borrow();
-        if bookmark.unverified_in(document) {
-            return Task::none();
-        }
-        selection::CopyRequest::of(bookmark, document, purpose)
-            .map_or_else(Task::none, |request| self.request_selection_copy(request))
+        selection::CopyRequest::of(
+            bookmark,
+            self.selected_subagent.clone(),
+            self.find_navigation.document_epoch(),
+            purpose,
+        )
+        .map_or_else(Task::none, |request| self.request_selection_copy(request))
     }
 
+    /// Copies what `request` was made for. A chunk of a streaming answer may
+    /// have arrived since, so the text is checked against the document of now
+    /// rather than refused because that moved on.
     pub(in crate::app::chat_ui) fn request_selection_copy(
         &self,
         request: selection::CopyRequest,
     ) -> Task<Message> {
         let catalog = self.ready_selection_catalog();
-        if request.document != self.find_navigation.document_epoch() || !request.intent.is_current()
-        {
+        let Some(request) = request
+            .still_for(
+                self.selected_subagent.as_deref(),
+                self.find_navigation.document_epoch(),
+            )
+            .filter(|request| request.intent.is_current())
+        else {
             return Task::none();
-        }
+        };
         if let Some(catalog) = catalog {
             return request.copy(self.target, move || catalog);
         }
@@ -2156,7 +2165,7 @@ impl Runtime {
                 cached.image_source.is_some(),
                 cached.image_wait.is_some(),
                 cached.image_unavailable,
-                cached.image_unreadable,
+                (cached.image_unreadable, cached.image_passing),
                 self.preview_requested(item),
             )
                 .hash(&mut revision);
@@ -3449,6 +3458,7 @@ impl Runtime {
             design::raised
         };
         let read_only = self.composer_read_only(transitioning);
+        let menu_open = self.has_open_menu();
         let editor = crate::ui_controls::field::editor("Message", &self.composer)
             .id(card_control_id(target.card, "chat-composer"))
             .placeholder(placeholder)
@@ -3499,6 +3509,11 @@ impl Runtime {
                         return Some(text_editor::Binding::Custom(action(
                             Action::CancelAutomaticSend(target.card),
                         )));
+                    }
+                    // A list or menu over the box has these keys: see
+                    // `Cagents::chat_menu_key`.
+                    if menu_open && MenuKey::of(&press.key, press.modifiers).is_some() {
+                        return None;
                     }
                     // Enter says at the composer why the draft can't go yet,
                     // as it does in a box that takes typing.
@@ -3625,6 +3640,12 @@ impl Runtime {
                         return self
                             .composer_history(target, redo)
                             .map(text_editor::Binding::Custom);
+                    }
+                    // A list or menu open over the box has these keys, however
+                    // it was opened, and none of them sends the draft from
+                    // under it: see `Cagents::chat_menu_key`.
+                    if menu_open && MenuKey::of(&press.key, press.modifiers).is_some() {
+                        return None;
                     }
                     if (press.modifiers.is_empty() || own_message_modifiers(press.modifiers))
                         && matches!(
@@ -4239,10 +4260,11 @@ impl Runtime {
             card_control_id(target.card, "chat-composer"),
             transcript_slot_id,
             // The key that took the control away, pressed twice, sends no
-            // draft. Here rather than in what each control does, so that
-            // none that goes is left out.
-            move || {
-                self.rest_composer_keys();
+            // draft, nor does one meant for a control that left by itself.
+            // Here rather than in what each control does, so that none that
+            // goes is left out.
+            move |by_itself| {
+                self.rest_composer_after(by_itself);
                 self.composer_keys_rest()
                     .then(|| action(Action::ComposerRests))
             },

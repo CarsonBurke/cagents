@@ -265,7 +265,7 @@ impl<E> ChatCloseError<E> {
 
 /// Whether a refusal is a stopping daemon's, which refuses nearly everything
 /// until its chats and terminals have closed.
-pub(crate) fn is_daemon_stopping(code: ProtocolErrorCode, message: &str) -> bool {
+pub fn is_daemon_stopping(code: ProtocolErrorCode, message: &str) -> bool {
     code == ProtocolErrorCode::TerminalUnavailable
         && message.starts_with(crate::terminal_ipc::DAEMON_STOPPING)
 }
@@ -2175,7 +2175,7 @@ impl ControlClient {
 
     /// Capture a listed chat's transcript immediately before acting on it.
     /// This can recover source history, so it must never be used for polling.
-    pub(crate) fn capture_chat_snapshot(
+    pub fn capture_chat_snapshot(
         &mut self,
         session: crate::chat::Session,
     ) -> Result<crate::chat::Snapshot, ControlError> {
@@ -3920,7 +3920,8 @@ impl ControlClient {
         self.request_named_until(request, Instant::now() + DEVICE_OPERATION_DEADLINE)
     }
 
-    #[cfg(feature = "ui")]
+    /// Where the computer that runs `terminal` keeps its output, or `None` from
+    /// a service too old to say.
     pub fn prepare_terminal_transcript(
         &mut self,
         terminal: TerminalId,

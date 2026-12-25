@@ -3,15 +3,31 @@
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
-use super::{ExecutionError, Registry};
+use super::{ExecutionError, Registry, automations::HELD};
 use crate::{
     agent_execution::{Agent, HostedSession, Origin, Run, State},
-    automations::{Firing, LifecycleCause, Trigger},
+    automations::{Firing, LifecycleCause, SUBAGENTS_AT_WORK, Trigger},
     model::RunId,
     notifications::{Content, Event, Evidence, Kind, Target, presentation},
 };
 
 const MAX_PAGE: usize = 100;
+
+/// The edges `a` whose reader would find what came of the run. One that
+/// succeeded is held back until its firing says so too, as only then is it known
+/// whether it left subagents at work, and while it says that it did. It goes
+/// once its automation lets go of it, or can't.
+fn ready() -> String {
+    format!(
+        "automation_run_attention a WHERE NOT EXISTS(
+             SELECT 1 FROM automation_firings f JOIN agent_runs r ON r.id=f.run_id
+             WHERE f.run_id=a.run AND r.state='succeeded'
+               AND EXISTS(SELECT 1 FROM {HELD} WHERE held.firing=f.id)
+               AND (f.state IN ('\"accepted\"', '\"running\"', '\"waiting\"')
+                    OR json_extract(f.record, '$.release_pending')
+                       AND instr(json_extract(f.record, '$.diagnostic'), '{SUBAGENTS_AT_WORK}')=1))"
+    )
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(in crate::host) struct AutomationAttentionReceipt {
@@ -248,7 +264,7 @@ impl Registry {
     pub(crate) fn has_pending_automation_attention(&self) -> Result<bool, String> {
         self.db
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM automation_run_attention)",
+                &format!("SELECT EXISTS(SELECT 1 FROM {})", ready()),
                 [],
                 |row| row.get(0),
             )
@@ -327,11 +343,12 @@ impl Registry {
 
 fn read_pending(db: &Connection, limit: usize) -> Result<Vec<PendingAutomationAttention>, String> {
     let mut query = db
-        .prepare(
-            "SELECT a.run, a.revision, a.event, f.record FROM automation_run_attention a
-                 LEFT JOIN automation_firings f ON f.run_id=a.run
-                 ORDER BY a.ordinal LIMIT ?1",
-        )
+        .prepare(&format!(
+            "SELECT a.run, a.revision, a.event,
+                 (SELECT record FROM automation_firings WHERE run_id=a.run)
+             FROM {} ORDER BY a.ordinal LIMIT ?1",
+            ready()
+        ))
         .map_err(|error| error.to_string())?;
     let rows = query
         .query_map([limit.clamp(1, MAX_PAGE)], |row| {
@@ -546,6 +563,7 @@ mod tests {
                 500,
             )
             .unwrap();
+        registry.reconcile_automation_run(finished.id, 501).unwrap();
         let pending = registry.pending_automation_attention(100).unwrap();
         assert_eq!(pending[0].receipt.revision, finished.revision);
         assert_eq!(pending[0].event.target, Target::AgentRun(finished.id));
@@ -623,6 +641,71 @@ mod tests {
                 .unwrap()
                 .is_empty(),
             "reopen never backfills acknowledged history"
+        );
+    }
+
+    /// The notice of a run that left subagents at work waits until its
+    /// automation lets go of it or can't, and holds back no other's.
+    #[test]
+    fn a_finished_runs_notice_waits_for_its_subagents() {
+        let (mut registry, directory, first) = fixture();
+        let [second, third] = [(); 2].map(|()| accept(&mut registry));
+        let finish = |registry: &mut Registry, run: &Run| {
+            let running = start(registry, run);
+            let update = Update::Finished {
+                state: State::Succeeded,
+                result: ResultSummary::default(),
+            };
+            registry
+                .update_agent_run(run.id, running.revision, update, 400)
+                .unwrap();
+        };
+        let mirrored = |registry: &mut Registry, run: &Run| {
+            registry
+                .reconcile_automation_run(run.id, 401)
+                .unwrap()
+                .unwrap()
+                .id
+        };
+        let told = |registry: &Registry, limit| {
+            registry
+                .pending_automation_attention(limit)
+                .unwrap()
+                .into_iter()
+                .map(|pending| pending.receipt.run)
+                .collect::<Vec<_>>()
+        };
+
+        finish(&mut registry, &first.run);
+        finish(&mut registry, &second.run);
+        assert!(told(&registry, 100).is_empty(), "not known yet");
+        assert!(!registry.has_pending_automation_attention().unwrap());
+        let blocked = mirrored(&mut registry, &first.run);
+        let released = mirrored(&mut registry, &second.run);
+        assert_eq!(told(&registry, 100), [first.run.id, second.run.id]);
+        for firing in [blocked, released] {
+            assert!(registry.automation_awaits_subagents(firing, 402).unwrap());
+        }
+        finish(&mut registry, &third.run);
+        mirrored(&mut registry, &third.run);
+        assert_eq!(told(&registry, 1), [third.run.id], "it left none at work");
+
+        drop(registry);
+        let mut registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
+        assert_eq!(told(&registry, 100), [third.run.id]);
+        registry
+            .block_automation_release(blocked, "Still there".into(), 403)
+            .unwrap();
+        assert_eq!(told(&registry, 100), [first.run.id, third.run.id]);
+        let closed = registry
+            .close_agent(&second.agent.origin, second.agent.id)
+            .unwrap();
+        registry
+            .finish_automation_release(released, &closed, 404)
+            .unwrap();
+        assert_eq!(
+            told(&registry, 100),
+            [first.run.id, second.run.id, third.run.id]
         );
     }
 

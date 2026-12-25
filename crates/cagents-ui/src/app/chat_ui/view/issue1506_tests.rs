@@ -596,6 +596,49 @@ fn one_working_child_remains_in_the_footer_while_the_parent_waits_or_is_blocked(
     );
 }
 
+/// A question is said over a failure the turn went on past, except one that
+/// keeps its answer from going anywhere.
+#[test]
+fn a_failure_does_not_hide_that_the_chat_asks_something() {
+    for (error, failed, asking) in [
+        (
+            "connection reset by peer",
+            "Connection interrupted",
+            (Some(Icon::Question), "Waiting for your answer".to_owned()),
+        ),
+        (
+            "authentication_error: invalid credentials",
+            "Sign-in required",
+            (Some(Icon::AgentWorking), "Sign-in required".to_owned()),
+        ),
+    ] {
+        let (mut runtime, handle) = frame_cost::live_runtime(&[]);
+        let mut snapshot = runtime.snapshot.as_ref().clone();
+        snapshot.generation += 1;
+        snapshot.busy = true;
+        snapshot.error = Some(error.into());
+        handle.publish_snapshot_for_test(snapshot.clone());
+        runtime.refresh();
+        assert_eq!(
+            runtime.conversation_status(false),
+            (Some(Icon::AgentWorking), failed.to_owned())
+        );
+        snapshot.generation += 1;
+        snapshot.requests.push(chat::Request {
+            kind: chat::RequestKind::Question,
+            id: "question".into(),
+            title: "Which database?".into(),
+            description: String::new(),
+            fields: Vec::new(),
+            actions: Vec::new(),
+            subject: None,
+        });
+        handle.publish_snapshot_for_test(snapshot);
+        runtime.refresh();
+        assert_eq!(runtime.conversation_status(false), asking);
+    }
+}
+
 #[test]
 fn mixed_blocked_waiting_and_working_children_do_not_hide_real_work_or_clear_parent_failure() {
     let (mut runtime, handle) = frame_cost::live_runtime(&[]);
