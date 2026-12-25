@@ -1529,9 +1529,7 @@ pub enum GitHubError {
     Validation(#[from] GitHubValidationError),
     #[error(transparent)]
     Process(#[from] ProcessFailure),
-    #[error(
-        "GitHub CLI cannot report active accounts as JSON. Upgrade gh from https://cli.github.com."
-    )]
+    #[error("Your GitHub CLI is too old for cagents. Update it from https://cli.github.com.")]
     UnsupportedAuthStatus { failure: Box<ProcessFailure> },
     #[error("GitHub authentication is required for {host}")]
     AuthenticationRequired {
@@ -1684,10 +1682,10 @@ impl GitHubAvailability {
     pub fn guidance(&self) -> String {
         match self {
             Self::MissingCli => {
-                "GitHub CLI was not found on PATH. Install it from https://cli.github.com.".into()
+                "GitHub CLI isn't installed. Get it from https://cli.github.com, then sign in with gh auth login.".into()
             }
             Self::UnsupportedCli => {
-                "This GitHub CLI does not support gh auth status --json hosts. Upgrade gh from https://cli.github.com.".into()
+                "Your GitHub CLI is too old for cagents. Update it from https://cli.github.com.".into()
             }
             Self::Unauthenticated => {
                 "GitHub CLI is not signed in. Run gh auth login in a terminal.".into()
@@ -1720,7 +1718,7 @@ impl GitHubAvailability {
     pub fn label(&self) -> &'static str {
         match self {
             Self::MissingCli => "Install GitHub CLI from cli.github.com.",
-            Self::UnsupportedCli => "Upgrade GitHub CLI from cli.github.com.",
+            Self::UnsupportedCli => "Update GitHub CLI from cli.github.com.",
             Self::Unauthenticated => "Sign in with gh auth login.",
             Self::NotAssociated => "Add a GitHub remote to browse pull requests.",
             Self::Loading { .. } => "Refreshing GitHub.",
