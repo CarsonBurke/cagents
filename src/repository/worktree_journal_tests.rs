@@ -1285,6 +1285,42 @@ fn unavailable_remote_branch_refresh_falls_back_to_cached_ref_with_warning() {
     );
 }
 
+/// The worktree holds the local commits then, not the last fetch.
+#[test]
+fn an_unfetched_remote_branch_says_when_the_local_one_is_ahead_of_it() {
+    let mut fixture = Fixture::new();
+    let remote = Fixture::new();
+    remote.git(&["branch", "topic"]);
+    fixture.add_remote("origin", &remote);
+    fixture.git(&["fetch", "origin"]);
+    let ahead = fixture.git(&[
+        "commit-tree",
+        "origin/topic^{tree}",
+        "-p",
+        "origin/topic",
+        "-m",
+        "ahead",
+    ]);
+    fixture.git(&["branch", "--no-track", "topic", &ahead]);
+    fixture.git(&[
+        "remote",
+        "set-url",
+        "origin",
+        "/nonexistent/cagents-offline-remote.git",
+    ]);
+    fixture.resolve(fixture.input("origin/topic"));
+    let report = fixture.run(&CancellationToken::new());
+    assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+    assert_eq!(fixture.git(&["rev-parse", "topic"]), ahead);
+    assert!(
+        matches!(&report.outcome, Some(WorktreeCreationOutcome::Created { warnings, .. })
+        if warnings.iter().map(|warning| warning.message.as_str()).eq([
+            "Couldn't fetch origin/topic, so this starts from the local topic, which is ahead of the copy fetched earlier",
+        ])),
+        "{report:?}"
+    );
+}
+
 #[test]
 fn cached_remote_resolution_preserves_configured_remote_names_containing_slashes() {
     let mut fixture = Fixture::new();

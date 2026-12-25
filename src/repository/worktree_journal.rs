@@ -927,6 +927,17 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                     if output.success {
                         // Locally ahead: keep every local commit.
                         oid.clone_from(existing);
+                        // The base couldn't be fetched, but isn't what this
+                        // starts from either.
+                        if let Some(warning) = journal.warnings.first_mut() {
+                            warning.message = warning.message.replace(
+                                "the copy fetched earlier",
+                                &format!(
+                                    "the local {}, which is ahead of the copy fetched earlier",
+                                    journal.request.branch.as_str()
+                                ),
+                            );
+                        }
                     } else if output.exit_code == Some(1) {
                         self.run_checked(&self.git_read(&journal.request.repository,
                             ["merge-base", "--is-ancestor", existing.as_str(), oid.as_str()]), cancellation)
