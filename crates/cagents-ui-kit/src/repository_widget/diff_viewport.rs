@@ -273,9 +273,14 @@ impl RepositoryRuntime {
         if let Some(followed) = self.followed() {
             // The change being read is in that commit, not in a later one, for
             // as long as `HEAD`'s history has it.
-            let searching = (self.departed.as_ref())
-                .is_some_and(|departed| matches!(departed.search, Search::Running(_)));
-            if searching || followed.head.as_ref() == Some(&head) {
+            let waits = (self.departed.as_ref()).is_some_and(|departed| match departed.search {
+                Search::Running(_) => true,
+                Search::Failed { retry_at } => {
+                    departed.head.as_ref() == Some(&head) && Instant::now() < retry_at
+                }
+                Search::Nothing => false,
+            });
+            if waits || followed.head.as_ref() == Some(&head) {
                 return Task::none();
             }
             let old_path = followed.old_path.clone();

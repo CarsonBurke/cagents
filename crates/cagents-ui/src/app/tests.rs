@@ -11354,6 +11354,65 @@ mod repository_clone_navigation {
         assert_shows(&app, card, "other.txt", &DiffBasis::IndexToWorktree);
     }
 
+    /// A search for the commit being read that Git failed is made again with
+    /// the next wake for changes, though its checkout has none: a device's pane
+    /// reads its list only when there are some.
+    #[tokio::test]
+    async fn a_failed_search_is_made_again_without_a_change_to_the_checkout() {
+        let fixture = Fixture::new().await;
+        let (mut app, first) = fixture.app(false, false).await;
+        app.workspace.resize_viewport(2400.0);
+        let text = changed_lines(&fixture, &[50]);
+        std::fs::write(fixture.root.join("current.txt"), text).unwrap();
+        let key = bind_sidebar(&mut app, &fixture, first);
+        read_again(&mut app, &fixture, &key, first).await;
+        let task = open_change(&mut app, &key, "current.txt", ChangeArea::Unstaged);
+        settle(&mut app, task).await;
+        let card = app.workspace.focused().unwrap();
+        let head_change = || DiffBasis::CommitToParent {
+            oid: crate::repository::Oid::parse(git(&fixture, &["rev-parse", "HEAD"])).unwrap(),
+            parent: crate::repository::Oid::parse(git(&fixture, &["rev-parse", "HEAD~1"])).ok(),
+        };
+        git(&fixture, &["commit", "-qam", "an agent's"]);
+        read_again(&mut app, &fixture, &key, card).await;
+        let committed = head_change();
+        assert_shows(&app, card, "current.txt", &committed);
+
+        git(&fixture, &["commit", "-qm", "reworded", "--amend"]);
+        let task = repository_runtime_mut(&mut app, card).refresh_visible(card);
+        let mut tasks = vec![repository_task(task)];
+        let mut failed = 0;
+        while let Some(task) = tasks.pop() {
+            let Some(mut stream) = iced::runtime::task::into_stream(task) else {
+                continue;
+            };
+            while let Some(action) = stream.next().await {
+                if let iced::runtime::Action::Output(cosmic::Action::App(Message::Repository(
+                    mut action,
+                ))) = action
+                {
+                    if let RepositoryAction::DiffBasisRefreshed { result, .. } = &mut action {
+                        *result = Err("Git didn't answer".into());
+                        failed += 1;
+                    }
+                    tasks.push(app.update(Message::Repository(action)));
+                }
+            }
+        }
+        assert_eq!(failed, 1);
+        assert_shows(&app, card, "current.txt", &committed);
+
+        app.refresh_ui.source_reload = Default::default();
+        app.refresh_ui
+            .source_reload
+            .owe_others(std::time::Instant::now(), false);
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        assert!(!app.refresh_ui.changed_panes.contains(&card));
+        let task = app.update(Message::RefreshUi(refresh_ui::Action::SourceReload(due)));
+        settle(&mut app, task).await;
+        assert_shows(&app, card, "current.txt", &head_change());
+    }
+
     /// A new file an agent commits is still among the new ones, also when it is
     /// gone back to.
     #[tokio::test]

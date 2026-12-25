@@ -1595,6 +1595,40 @@ fn saves_as_read(runtime: &RepositoryRuntime) -> bool {
 mod tests {
     use super::*;
 
+    /// A diff whose commit Git couldn't be asked about says so once the quick
+    /// retries are over, and until one succeeds, not only between them.
+    #[test]
+    fn a_failed_search_is_said_until_one_succeeds() {
+        use crate::repository_widget::test_support::{follow_commit, move_head, search_answer};
+
+        let card = CardId::new();
+        let mut runtime = RepositoryRuntime::new(crate::model::RepositoryView {
+            project: crate::model::ProjectId::new(),
+            repository: "/repo/.git".into(),
+            worktree: "/repo".into(),
+            selected_file: None,
+            reveal: None,
+        });
+        follow_commit(&mut runtime);
+        let said = |runtime: &RepositoryRuntime| comparison_state(runtime, None).unwrap().0;
+        move_head(&mut runtime, "3");
+        for then in ["Committed", "Committed", "Not checked"] {
+            drop(runtime.recheck_change(card));
+            assert_eq!(said(&runtime), "Committed");
+            let answer = search_answer(&runtime, card, false);
+            drop(runtime.update(answer));
+            assert_eq!(said(&runtime), then);
+        }
+        for (head, found, then) in [("4", false, "Not checked"), ("5", true, "Committed")] {
+            move_head(&mut runtime, head);
+            drop(runtime.recheck_change(card));
+            assert_eq!(said(&runtime), "Not checked", "while it is asked again");
+            let answer = search_answer(&runtime, card, found);
+            drop(runtime.update(answer));
+            assert_eq!(said(&runtime), then);
+        }
+    }
+
     /// A comparison that can't sit beside an editor names what holds the
     /// editor open: there is nothing to save or discard in one that is loading
     /// or warning about its last save.

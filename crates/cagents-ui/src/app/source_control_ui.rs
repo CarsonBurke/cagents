@@ -376,13 +376,45 @@ impl Cagents {
         // One that failed is tried again without waiting for a change.
         let failed = shown.any(|source| source.failure().is_some());
         let wait = if !failed && self.refresh_ui.device_source_watch.reports() {
-            DEVICE_SOURCE_READ_WATCHED
+            // No report tells when Git can be asked again for a change.
+            self.device_search_wait()
+                .unwrap_or(DEVICE_SOURCE_READ_WATCHED)
         } else {
             self.refresh_ui
                 .device_source_poll
                 .delay(self.refresh_ui.watching())
         };
         self.refresh_ui.source_reload.poll(Instant::now() + wait);
+    }
+
+    /// How long until a pane in view looks again for a change that Git
+    /// couldn't be asked about, no sooner than a device is read anyway.
+    fn device_search_wait(&self) -> Option<Duration> {
+        let wait = (self.cards.iter())
+            .filter_map(|(&card, runtime)| match runtime {
+                CardRuntime::Repository(runtime) if self.workspace.stays_visible(card) => {
+                    runtime.search_wait()
+                }
+                _ => None,
+            })
+            .min()?;
+        let poll = self
+            .refresh_ui
+            .device_source_poll
+            .delay(self.refresh_ui.watching());
+        Some(wait.max(poll))
+    }
+
+    /// Brings a device's next read forward for a search that failed, or whose
+    /// pane came into view, after it was owed.
+    pub(super) fn expedite_device_search(&mut self) {
+        if crate::device::is_remote()
+            && let Some(wait) = self.device_search_wait()
+        {
+            self.refresh_ui
+                .source_reload
+                .expedite(Instant::now() + wait);
+        }
     }
 
     /// Searches a device's folder once typing in its filter pauses, so that

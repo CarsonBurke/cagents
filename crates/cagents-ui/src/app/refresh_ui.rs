@@ -761,7 +761,9 @@ impl Cagents {
         visible
     }
 
-    /// Reads the panes in view that [`Self::mark_changed_panes`] marked.
+    /// Reads the panes in view that [`Self::mark_changed_panes`] marked. The
+    /// others look again for the change on screen if that is owed, which on a
+    /// device no other tick asks for.
     pub(super) fn refresh_changed_panes(&mut self) -> Task<Message> {
         let mut tasks = Vec::new();
         let cards = &mut self.cards;
@@ -777,6 +779,14 @@ impl Cagents {
             tasks.push(repository_task(runtime.refresh_changed(card)));
             false
         });
+        for (&card, runtime) in cards.iter_mut() {
+            if let CardRuntime::Repository(runtime) = runtime
+                && workspace.stays_visible(card)
+                && !runtime.file_list_read_outstanding()
+            {
+                tasks.push(repository_task(runtime.recheck_change(card)));
+            }
+        }
         Task::batch(tasks)
     }
 
@@ -1317,7 +1327,10 @@ impl Cagents {
             .then(|| {
                 let sources = self.sync_inspector_sources();
                 if crate::device::is_remote() {
-                    Task::batch([sources, self.schedule_device_source_read()])
+                    let read = self.schedule_device_source_read();
+                    // The read already owed may be a rare one.
+                    self.expedite_device_search();
+                    Task::batch([sources, read])
                 } else {
                     sources
                 }
@@ -1652,6 +1665,8 @@ fn identity_task(path: PathBuf, project_id: ProjectId) -> Task<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file_watch::{FileWatch, Observed, Reply, Target, device::DeviceWatches};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     fn projects<const N: usize>() -> [ProjectId; N] {
         std::array::from_fn(|_| ProjectId::new())
@@ -2143,25 +2158,12 @@ mod tests {
         (app, card, key)
     }
 
-    /// A device that reports changes is read when it does and otherwise
-    /// left alone, until the panel goes away and takes its watch along.
-    #[test]
-    fn a_device_that_reports_changes_is_not_polled() {
-        use crate::file_watch::{FileWatch, Observed, Reply, Target, device::DeviceWatches};
-        use std::sync::atomic::{AtomicU64, Ordering};
-
-        if !in_a_device_window(
-            "app::refresh_ui::tests::a_device_that_reports_changes_is_not_polled",
-        ) {
-            return;
-        }
-        let digest = crate::repository::SnapshotDigest::fixture(1);
-        let (mut app, card, key) = showing_device_changes(digest);
-        let version = Arc::new(AtomicU64::new(1));
-        let now = Arc::clone(&version);
-        let watches = DeviceWatches::asking(move |request, cancel| {
+    /// A device that reports a change each time `version` moves.
+    fn a_reporting_device(version: &Arc<AtomicU64>) -> Arc<DeviceWatches> {
+        let version = Arc::clone(version);
+        DeviceWatches::asking(move |request, cancel| {
             loop {
-                let observed = Observed::At(now.load(Ordering::SeqCst).to_string());
+                let observed = Observed::At(version.load(Ordering::SeqCst).to_string());
                 if cancel.is_cancelled()
                     || request
                         .targets
@@ -2173,19 +2175,33 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
-        });
-        let watch = FileWatch::through(&watches);
-        let finish = |app: &mut Cagents| {
-            let request = app.refresh_ui.source_generation;
-            drop(app.source_control_loaded(
-                key.clone(),
-                request,
-                Ok(SourceControlRead::Unchanged {
-                    digest: Some(digest),
-                }),
-            ));
-        };
-        finish(&mut app);
+        })
+    }
+
+    /// The panel's read ends and found what it shows.
+    fn finish_unchanged(
+        app: &mut Cagents,
+        key: &ActiveWorktreeKey,
+        digest: crate::repository::SnapshotDigest,
+    ) {
+        let request = app.refresh_ui.source_generation;
+        drop(app.source_control_loaded(
+            key.clone(),
+            request,
+            Ok(SourceControlRead::Unchanged {
+                digest: Some(digest),
+            }),
+        ));
+    }
+
+    /// Has `watch` report what the panel shows, which is then left to it.
+    fn rely_on_reports(
+        app: &mut Cagents,
+        watch: &FileWatch,
+        key: &ActiveWorktreeKey,
+        digest: crate::repository::SnapshotDigest,
+    ) {
+        finish_unchanged(app, key, digest);
         app.refresh_ui.device_source_watch =
             device_source_watch::DeviceSourceWatch::through(watch.clone());
         let wanted = app.device_source_targets();
@@ -2197,9 +2213,108 @@ mod tests {
         let due = app.refresh_ui.source_reload.due().unwrap();
         assert!(due <= Instant::now() + Duration::from_secs(30));
         drop(app.update_refresh(Action::SourceReload(due)));
-        finish(&mut app);
+        finish_unchanged(app, key, digest);
         let due = app.refresh_ui.source_reload.due().unwrap();
         assert!(due > Instant::now() + Duration::from_secs(4 * 60));
+    }
+
+    /// While Git can't be asked about a commit in view, a quiet device that
+    /// reports its changes is read at the pace of one that doesn't, then once
+    /// the pane may ask again, whichever of the read and the search ends first.
+    #[test]
+    fn a_search_owed_on_a_quiet_device_does_not_wait_for_its_rare_read() {
+        use crate::repository_widget::test_support::{follow_commit, move_head, search_answer};
+
+        if !in_a_device_window(
+            "app::refresh_ui::tests::a_search_owed_on_a_quiet_device_does_not_wait_for_its_rare_read",
+        ) {
+            return;
+        }
+        let digest = crate::repository::SnapshotDigest::fixture(1);
+        let (mut app, card, key) = showing_device_changes(digest);
+        app.workspace.resize_viewport(2400.0);
+        assert!(app.workspace.stays_visible(card));
+        let watches = a_reporting_device(&Arc::new(AtomicU64::new(1)));
+        rely_on_reports(&mut app, &FileWatch::through(&watches), &key, digest);
+        let mut runtime = RepositoryRuntime::new(crate::model::RepositoryView {
+            project: key.project_id,
+            repository: key.canonical_path.join(".git"),
+            worktree: key.canonical_path.clone(),
+            selected_file: None,
+            reveal: None,
+        });
+        follow_commit(&mut runtime);
+        move_head(&mut runtime, "3");
+        app.cards
+            .insert(card, CardRuntime::Repository(Box::new(runtime)));
+
+        let end_search = |app: &mut Cagents, found| {
+            let runtime = super::super::tests::repository_runtime_mut(app, card);
+            let answer = search_answer(runtime, card, found);
+            drop(app.update_repository(answer));
+        };
+        let wait = |app: &Cagents| {
+            let due = app.refresh_ui.source_reload.due().unwrap();
+            due.saturating_duration_since(Instant::now())
+        };
+        let (rare, soon) = (Duration::from_secs(4 * 60), Duration::from_secs(30));
+        for (search_first, at_least, at_most) in [
+            (true, Duration::ZERO, soon),
+            (false, Duration::ZERO, soon),
+            (false, soon, Duration::from_secs(60)),
+        ] {
+            let due = app.refresh_ui.source_reload.due().unwrap();
+            drop(app.update_refresh(Action::SourceReload(due)));
+            if search_first {
+                end_search(&mut app, false);
+                finish_unchanged(&mut app, &key, digest);
+            } else {
+                finish_unchanged(&mut app, &key, digest);
+                assert!(wait(&app) > rare, "nothing is owed while it is looked for");
+                end_search(&mut app, false);
+            }
+            assert!((at_least..=at_most).contains(&wait(&app)));
+        }
+
+        // A pane that comes into view brings the rare read forward, once.
+        let mut catch_up_with_a_rare_read_owed = || {
+            app.refresh_ui.source_reload = SourceReload::default();
+            let at = Instant::now() + Duration::from_secs(5 * 60);
+            app.refresh_ui.source_reload.poll(at);
+            let shown = app.catch_up_shown_changes().is_some();
+            (shown, wait(&app) > rare)
+        };
+        assert_eq!(catch_up_with_a_rare_read_owed(), (true, false));
+        assert_eq!(catch_up_with_a_rare_read_owed(), (false, true));
+
+        // Once Git answers, the device is left alone again.
+        move_head(
+            super::super::tests::repository_runtime_mut(&mut app, card),
+            "4",
+        );
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        drop(app.update_refresh(Action::SourceReload(due)));
+        end_search(&mut app, true);
+        finish_unchanged(&mut app, &key, digest);
+        assert!(wait(&app) > rare);
+    }
+
+    /// A device that reports changes is read when it does and otherwise
+    /// left alone, until the panel goes away and takes its watch along.
+    #[test]
+    fn a_device_that_reports_changes_is_not_polled() {
+        if !in_a_device_window(
+            "app::refresh_ui::tests::a_device_that_reports_changes_is_not_polled",
+        ) {
+            return;
+        }
+        let digest = crate::repository::SnapshotDigest::fixture(1);
+        let (mut app, card, key) = showing_device_changes(digest);
+        let version = Arc::new(AtomicU64::new(1));
+        let watches = a_reporting_device(&version);
+        let watch = FileWatch::through(&watches);
+        rely_on_reports(&mut app, &watch, &key, digest);
+        let due = app.refresh_ui.source_reload.due().unwrap();
         app.device_source_activity(true);
         assert_eq!(app.refresh_ui.source_reload.due(), Some(due));
 
@@ -2210,7 +2325,7 @@ mod tests {
         assert!(due <= Instant::now() + SOURCE_RELOAD_DELAY);
         drop(app.update_refresh(Action::SourceReload(due)));
         assert!(app.refresh_ui.source_cancel.is_some());
-        finish(&mut app);
+        finish_unchanged(&mut app, &key, digest);
 
         // A read that failed is tried again without waiting for a change.
         let due = app.refresh_ui.source_reload.due().unwrap();
