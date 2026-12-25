@@ -6,12 +6,12 @@ use std::{
 pub(super) use crate::close_proof::KeptPane;
 #[cfg(test)]
 use crate::close_proof::{Evidence, prove_not_hosted_with};
-#[cfg(test)]
-pub(super) use crate::terminal::recovery::admitted;
 use crate::terminal::recovery::{self, RecoveryPlan, refuse_conversation_held_elsewhere};
+#[cfg(test)]
+pub(super) use crate::terminal::recovery::{admitted, same_recovery_content};
 pub(super) use crate::terminal::recovery::{
     adoptable_lineage, conversation_hosted_elsewhere, ensure_admitted, list_terminals_for_source,
-    same_recovery_content,
+    matches_recovery_descendant,
 };
 
 mod inventory;

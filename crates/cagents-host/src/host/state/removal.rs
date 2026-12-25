@@ -720,6 +720,87 @@ impl HostState {
             })
     }
 
+    /// Every terminal ID known to this daemon that shares `source`'s
+    /// `recovery_origin` or lies on a forward `predecessor` chain from
+    /// `source.id`, across resident terminals, in-flight spawns, pending
+    /// publications, and held agents.
+    pub(in crate::host) fn recovery_lineage_sibling_ids(
+        &self,
+        source: &TerminalSession,
+    ) -> Vec<TerminalId> {
+        let root = source.recovery_origin.unwrap_or(source.id);
+        let mut sessions: Vec<(TerminalId, Option<TerminalId>, Option<TerminalId>)> = Vec::new();
+        for record in self.terminals.values() {
+            sessions.push((
+                record.session.id,
+                record.session.recovery_origin,
+                record.session.predecessor,
+            ));
+        }
+        for session in self.spawning_terminals.values() {
+            sessions.push((session.id, session.recovery_origin, session.predecessor));
+        }
+        for pending in self.publication_pending.values() {
+            sessions.push((
+                pending.source.id,
+                pending.source.recovery_origin,
+                pending.source.predecessor,
+            ));
+        }
+        for (held_id, held) in self.held_agents() {
+            let mut recorded = false;
+            for chat in &held.sources {
+                if let Some(terminal) = chat.terminal.as_deref() {
+                    let held_origin = terminal
+                        .recovery_origin
+                        .or_else(|| (terminal.id == root).then_some(root));
+                    sessions.push((held_id, held_origin, terminal.predecessor));
+                    if terminal.id != held_id {
+                        sessions.push((
+                            terminal.id,
+                            terminal.recovery_origin,
+                            terminal.predecessor,
+                        ));
+                    }
+                    recorded = true;
+                }
+            }
+            if !recorded && (held_id == source.id || held_id == root) {
+                sessions.push((held_id, Some(root), None));
+            }
+        }
+
+        // Walk forward `predecessor` edges from `source.id` with a visited set
+        // so cycles terminate safely.
+        let mut visited = std::collections::HashSet::from([source.id]);
+        let mut queue = std::collections::VecDeque::from([source.id]);
+        let mut result = Vec::new();
+        let mut included = std::collections::HashSet::new();
+        let mut push = |id: TerminalId| {
+            if id != source.id && included.insert(id) {
+                result.push(id);
+            }
+        };
+
+        while let Some(parent) = queue.pop_front() {
+            for &(id, origin, predecessor) in &sessions {
+                if origin.is_none_or(|origin| origin == root)
+                    && predecessor == Some(parent)
+                    && visited.insert(id)
+                {
+                    push(id);
+                    queue.push_back(id);
+                }
+            }
+        }
+        for &(id, origin, _) in &sessions {
+            if origin == Some(root) || id == root {
+                push(id);
+            }
+        }
+        result
+    }
+
     fn removal_chat_owner(&self, id: TerminalId) -> bool {
         self.chats.values().any(|record| {
             record.session().id == id

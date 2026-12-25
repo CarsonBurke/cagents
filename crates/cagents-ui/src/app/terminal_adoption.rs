@@ -118,29 +118,84 @@ fn read_observed_lineage(
     verified
 }
 
+/// Whether `hosted` lies on a forward `predecessor` chain from `saved.id`
+/// within `saved`'s `recovery_origin` (never walking backwards, cycle-safe).
+fn is_forward_predecessor_linked(
+    saved: &TerminalSession,
+    hosted: &TerminalSession,
+    observed: &[TerminalSession],
+) -> bool {
+    if hosted.id == saved.id {
+        return false;
+    }
+    let origin = saved.recovery_origin.unwrap_or(saved.id);
+    if hosted.recovery_origin != Some(origin) {
+        return false;
+    }
+    if hosted.predecessor == Some(saved.id) {
+        return true;
+    }
+    if observed.is_empty() {
+        return false;
+    }
+    let mut visited = HashSet::from([saved.id]);
+    let mut queue = VecDeque::from([saved.id]);
+    while let Some(parent) = queue.pop_front() {
+        for candidate in observed {
+            if candidate.recovery_origin != Some(origin)
+                || candidate.predecessor != Some(parent)
+                || !visited.insert(candidate.id)
+            {
+                continue;
+            }
+            if candidate.id == hosted.id {
+                return true;
+            }
+            queue.push_back(candidate.id);
+        }
+    }
+    false
+}
+
 /// Whether `card` claims `terminal`.
 ///
 /// Existence is deliberately not consulted. A closed card still claims its
 /// terminal, because the user's close is an instruction: the daemon may keep
 /// hosting that process, and a later observation of it must not reopen the card
 /// the user shut.
-fn saved_terminal_claims_host(saved: &TerminalSession, hosted: &TerminalSession) -> bool {
-    saved.id == hosted.id
+fn saved_terminal_claims_host(
+    saved: &TerminalSession,
+    hosted: &TerminalSession,
+    observed: &[TerminalSession],
+) -> bool {
+    if saved.id == hosted.id {
+        return true;
+    }
+    let origin = saved.recovery_origin.unwrap_or(saved.id);
+    if hosted.recovery_origin != Some(origin) {
+        return false;
+    }
+    let predecessor_linked = is_forward_predecessor_linked(saved, hosted, observed);
+    let lineage_authorized = predecessor_linked
         || (saved.continuity.live_proof().is_some()
-            && saved.continuity.live_proof() != hosted.continuity.live_proof()
-            && hosted.recovery_origin == Some(saved.recovery_origin.unwrap_or(saved.id))
-            && super::daemon_recovery::same_recovery_content(saved, hosted))
+            && saved.continuity.live_proof() != hosted.continuity.live_proof());
+    lineage_authorized
+        && super::daemon_recovery::matches_recovery_descendant(saved, hosted, predecessor_linked)
 }
 
-fn card_claims_terminal(card: &CardState, terminal: &TerminalSession) -> bool {
+fn card_claims_terminal(
+    card: &CardState,
+    terminal: &TerminalSession,
+    observed: &[TerminalSession],
+) -> bool {
     match &card.kind {
-        CardKind::Terminal(session) => saved_terminal_claims_host(session, terminal),
+        CardKind::Terminal(session) => saved_terminal_claims_host(session, terminal, observed),
         CardKind::Chat(session) => {
             session.id == terminal.id
                 || session
                     .terminal
                     .as_ref()
-                    .is_some_and(|saved| saved_terminal_claims_host(saved, terminal))
+                    .is_some_and(|saved| saved_terminal_claims_host(saved, terminal, observed))
                 // The terminal this chat returned to, before its conversion is
                 // saved or while storage refuses it. A second card would own
                 // that terminal in storage, which refuses the conversion for good.
@@ -432,8 +487,8 @@ impl Cagents {
             return Task::none();
         }
         let mut tasks = Vec::new();
-        for session in terminals {
-            tasks.extend(self.recheck_saved_terminal(&session));
+        for session in &terminals {
+            tasks.extend(self.recheck_saved_terminal(session));
             let waiting = self
                 .durable
                 .cards
@@ -460,10 +515,10 @@ impl Cagents {
             if !waiting.is_empty() {
                 tasks.push(self.lifecycle_sweep());
             }
-            if !self.adoptable(&session) {
+            if !self.adoptable_in(session, &terminals) {
                 continue;
             }
-            tasks.push(self.adopt_hosted_terminal(session));
+            tasks.push(self.adopt_hosted_terminal(session.clone()));
         }
         if tasks.is_empty() {
             return Task::none();
@@ -513,7 +568,12 @@ impl Cagents {
         self.terminal_adoption.begin_start(card);
     }
 
+    #[cfg(test)]
     fn adoptable(&self, session: &TerminalSession) -> bool {
+        self.adoptable_in(session, &[])
+    }
+
+    fn adoptable_in(&self, session: &TerminalSession, observed: &[TerminalSession]) -> bool {
         // Only a terminal the daemon still hosts can be attached. An exited one
         // would have to be relaunched, and relaunching is a user's decision.
         session.continuity.live_proof().is_some()
@@ -525,7 +585,7 @@ impl Cagents {
                 .durable
                 .cards
                 .iter()
-                .any(|card| card_claims_terminal(card, session))
+                .any(|card| card_claims_terminal(card, session, observed))
     }
 
     fn adopt_hosted_terminal(&mut self, session: TerminalSession) -> Task<Message> {
@@ -1084,6 +1144,87 @@ mod tests {
 
         descendant.launch.arguments[1] = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb".into();
         assert!(app.adoptable(&descendant));
+    }
+
+    #[test]
+    fn predecessor_linked_fresh_agent_and_hinted_shell_descendants_are_claimed() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+
+        // 1. Fresh unconfirmed agent CLI (same daemon and across restart).
+        let mut fresh = hosted("/repo");
+        fresh.launch.program = "claude".into();
+        drop(app.observe_hosted_terminals(vec![fresh.clone()]));
+        let fresh_card = cards_for(&app, fresh.id)[0].id;
+        drop(app.finish_terminal_start(fresh_card));
+        let cards_before = app.durable.cards.len();
+
+        let fresh_id = fresh.id;
+        let mut linked_same_host = fresh;
+        linked_same_host.id = TerminalId::new();
+        linked_same_host.recovery_origin = Some(fresh_id);
+        linked_same_host.predecessor = Some(fresh_id);
+        assert!(!app.adoptable(&linked_same_host));
+
+        let mut linked_picker = linked_same_host;
+        linked_picker.id = TerminalId::new();
+        linked_picker.launch.arguments = vec!["--resume".into()];
+        linked_picker.continuity = TerminalContinuity::DetachedSameBoot {
+            host_session_id: HostSessionId::new("replacement"),
+            boot_id: BootId::new("boot"),
+            host_incarnation: HostIncarnation::new("replacement"),
+        };
+        assert!(!app.adoptable(&linked_picker));
+
+        // Multi-hop forward link observed together does not duplicate cards.
+        let mut hop_two = linked_picker.clone();
+        hop_two.id = TerminalId::new();
+        hop_two.predecessor = Some(linked_picker.id);
+        drop(app.observe_hosted_terminals(vec![linked_picker.clone(), hop_two]));
+        assert_eq!(app.durable.cards.len(), cards_before);
+
+        // Unlinked or mismatched fresh agents are still not claimed.
+        let mut unlinked = linked_picker.clone();
+        unlinked.predecessor = None;
+        assert!(app.adoptable(&unlinked));
+
+        let mut mismatched = linked_picker;
+        mismatched.launch.program = "codex".into();
+        assert!(app.adoptable(&mismatched));
+
+        // 2. Shell without resume_hint whose linked replacement gained a hint.
+        let shell = hosted("/repo");
+        let shell_id = shell.id;
+        drop(app.observe_hosted_terminals(vec![shell.clone()]));
+        let cards_before = app.durable.cards.len();
+
+        let mut observed_agent = shell.launch.clone();
+        observed_agent.program = "claude".into();
+        observed_agent.arguments = vec![
+            "--resume".into(),
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".into(),
+        ];
+        let hint = crate::model::agent_recovery::hint_from_launch(&observed_agent).unwrap();
+
+        let mut hinted_shell = shell;
+        hinted_shell.id = TerminalId::new();
+        hinted_shell.recovery_origin = Some(shell_id);
+        hinted_shell.predecessor = Some(shell_id);
+        hinted_shell.resume_hint = Some(hint);
+        assert!(!app.adoptable(&hinted_shell));
+        drop(app.observe_hosted_terminals(vec![hinted_shell.clone()]));
+        assert_eq!(app.durable.cards.len(), cards_before);
+
+        // Across a daemon restart: linked hinted shell is still claimed, while
+        // an unlinked hinted shell on a different host proof reaches
+        // `matches_recovery_descendant(..., false)` and is not claimed.
+        hinted_shell.continuity = TerminalContinuity::DetachedSameBoot {
+            host_session_id: HostSessionId::new("replacement"),
+            boot_id: BootId::new("boot"),
+            host_incarnation: HostIncarnation::new("replacement"),
+        };
+        assert!(!app.adoptable(&hinted_shell));
+        hinted_shell.predecessor = None;
+        assert!(app.adoptable(&hinted_shell));
     }
 
     #[test]
