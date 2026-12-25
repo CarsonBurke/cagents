@@ -747,13 +747,17 @@ instance lock they hold, so it also lists those built outside a checkout's
 An instance stops by itself 10 minutes after the session that started it ends:
 the agent's provider process for a hosted caller, otherwise the shell that ran
 the runner. The grace period is meant to leave an instance alone while its
-agent moves on to its next step. A restarted provider is a new process,
-though, so the instance doesn't pass to it: it still stops 10 minutes after the
-first one ended. Outside a cagents session the starter is the process that ran
-the runner, or the one that ran mise if a mise task did. A tool that runs each command in a shell of its own, as an agent in a
-plain terminal does, ends that shell as soon as the command returns, so its
-instance stops 10 minutes later; start it with `--keep` or `--ttl` instead. `CAGENTS_INSTANCE_GRACE_SECONDS` changes the 10 minutes for
-the instances a launch starts.
+agent moves on to its next step. A restarted provider is a new process, though,
+so the instance doesn't pass to it: it still stops 10 minutes after the first
+one ended. Outside a cagents session the starter is the process that ran the
+runner, or the one that ran mise if a mise task did. If that is a service
+manager such as `systemd --user`, because a service ran the runner or because
+the starter had already ended, the instance stops 10 minutes after it started.
+A tool that runs each command in a shell of its own, as an agent in a plain
+terminal does, ends that shell as soon as the command returns, so its instance
+stops 10 minutes later; start it with `--keep` or `--ttl` instead.
+`CAGENTS_INSTANCE_GRACE_SECONDS` changes the 10 minutes for the instances a
+launch starts.
 
 - `--keep` keeps it until someone stops it, so another agent or a person can
   go on using it. Use it when you start an instance for someone else, or
@@ -1627,14 +1631,14 @@ caller knows whether that may happen twice. `check`, `clippy`, `build` and `doc`
 only compile. After a lost connection the client runs them again, up to three
 times, from the same place in line, and waits for the host first if it is away.
 It says so on standard error. It does not repeat a command that was killed on
-the build host while the connection stayed, as for its memory, nor any with `--fix`, in a slot
-that an enclosing `exec --hold` holds, after its admission budget has run out,
-or once any of the command's standard output was passed on, since a reader of
-Cargo's JSON messages would get them twice. Waiting for the build
-host to accept a lease keeps its separate admission budget and retry interval.
-Source and artifact transfers hold the slot on the build host until they exit.
-A delayed channel must still prove its exact lease before it starts. If a
-gate update refuses a command inside an older hold, finish that hold and
+the build host while the connection stayed, as for its memory, nor any with
+`--fix`, in a slot that an enclosing `exec --hold` holds, after its admission
+budget has run out, or once any of the command's standard output was passed on,
+since a reader of Cargo's JSON messages would get them twice. Waiting for the
+build host to accept a lease keeps its separate admission budget and retry
+interval. Source and artifact transfers hold the slot on the build host until
+they exit. A delayed channel must still prove its exact lease before it starts.
+If a gate update refuses a command inside an older hold, finish that hold and
 start a new one.
 
 The host has build slots under
@@ -2108,6 +2112,8 @@ It never touches:
 - a native-evidence task's `shots/`, its marker or its owner record;
 - other users' files;
 - anything reached through a symlink.
+
+A machine that sends its builds to another host runs no local build, so the guard above, its floor and its low-space run never act there. What fills its disk is the executables those builds bring back into each worktree's `target/`, which carry none of Cargo's markers. `scripts/cargo-offload` therefore lists the ones it brings into a linked worktree's own `target/` in that worktree's Git directory (`cagents-offloaded.json`), with each file's size, times and inode, and after a build that brought some back, at most every `CAGENTS_BUILD_PRUNE_INTERVAL_HOURS` per repository, starts `scripts/prune-build-dirs --offloaded` in the background. That removes a worktree's listed files together, only when no build has brought any back for 7 days, none was written or changed in that time, no build of the worktree is running and no process has anything open in the `target/`. Running such a program doesn't renew it; the next build brings it back. It never removes a file that isn't listed, such as `.check-format-cache` or an executable brought back before there were lists, or one that is no longer as it was listed, though the others go. It leaves alone the main checkout, a `target/` that Cargo itself built in or that is a symlink, and test harnesses in a separate build directory. Its schedule and removal records are in `cagents-offloaded/` in the repository's Git directory. Run `scripts/prune-build-dirs --offloaded "$(git rev-parse --path-format=absolute --git-common-dir)" --verbose` to see what it would remove.
 
 Up to 1 MiB of recent removal records go to `/var/tmp/cagents-prune-build-dirs-UID.tsv` (`CAGENTS_BUILD_PRUNE_STATE` sets the prefix). The pruner's explicit `--log FILE` option appends without rotating. The last two background runs' output goes to `.log` and `.log.1` beside it. Run `scripts/prune-build-dirs --verbose` without `--apply` to see what it would remove and why the rest stays. On the build host, gated builds take this path too. Builds offloaded from other hosts write only into the slots there, and the leases manage those. Cargo run without the gate is pruned only when a gated build next runs on that host. Remove worktrees you no longer need. Set `CAGENTS_BUILD_FREE_FLOOR_GIB` to change the floor, or `0` to disable the guard.
 
