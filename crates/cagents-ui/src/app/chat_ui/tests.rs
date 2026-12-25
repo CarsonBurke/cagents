@@ -23035,10 +23035,13 @@ fn a_message_is_not_edited_while_the_chat_works_or_without_all_of_it() {
 /// A Codex chat showing `items`, whose messages can be edited in a new chat.
 fn editable_codex_chat(items: Vec<Arc<chat::Item>>) -> (Cagents, CardId, Target) {
     let (mut app, card, target) = live_app_for(Provider::Codex, Some(KNOWN_THREAD));
-    let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
+    let mut snapshot = (*chat_runtime(&app, card).snapshot).clone();
+    snapshot.generation += 1;
+    snapshot.capabilities.branch = true;
     snapshot.capabilities.branches_before = true;
     snapshot.has_earlier = false;
     snapshot.items = items;
+    show_chat_snapshot_for_test(&mut app, card, snapshot);
     (app, card, target)
 }
 
@@ -23152,8 +23155,6 @@ fn a_fork_and_an_edited_codex_message_wait_for_each_other() {
         presentation_text("two/b", "It is blue."),
     ]);
     let whole = Command::Branch { id: None };
-    let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
-    snapshot.capabilities.branch = true;
     drop(app.handle_chat_ui(Action::Command(target, whole.clone())));
     settle(&mut app, card, Ok(()));
     drop(app.handle_chat_ui(Action::EditInNewChat(target, "two/a/input/0".into())));
