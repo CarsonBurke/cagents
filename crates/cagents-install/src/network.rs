@@ -1,0 +1,223 @@
+//! What computers say to each other about updating cagents, whatever versions
+//! they run: `ssh HOST cagents network`.
+//!
+//! The command reads one JSON object per line and answers with one, for as
+//! long as the connection lasts. It answers from the installation's files and
+//! from what the service there says about itself, so it works while that is
+//! off, being replaced or of another version. It starts and changes nothing
+//! but [`State::wanted`] and [`State::prepare`]: the service brings itself to
+//! what is wanted there.
+//!
+//! Nobody sends a program or an address. Every computer finds a version,
+//! verifies and tries it itself, so the worst a hostile one can do to another
+//! is to ask it for a genuine release early.
+//!
+//! What was released stays readable for good, so every field is optional,
+//! unknown fields are ignored, words are plain text rather than enums, and a
+//! field is only ever added. `tests` holds what each release says.
+
+mod answer;
+mod plan;
+
+pub use answer::{Here, Service, answer_to, serve, to_prepare};
+pub use plan::{Computer, Step, Target, due, follows, stands};
+
+use semver::Version;
+use serde::{Deserialize, Serialize};
+
+pub const HELLO: &str = "hello";
+pub const STATUS: &str = "status";
+pub const PREPARE: &str = "prepare";
+pub const GO: &str = "go";
+pub const WATCH: &str = "watch";
+
+/// One question. A computer that doesn't know the word says so, with
+/// [`Answer::unsupported`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Ask {
+    pub ask: String,
+    /// With [`PREPARE`] and [`GO`]: the release that is meant.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// With [`GO`]: which press of the button it is. The same one again is no
+    /// new wish.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub press: Option<String>,
+    /// With [`GO`]: the name of the computer it was pressed on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+}
+
+impl Ask {
+    pub fn new(word: &str) -> Self {
+        Self {
+            ask: word.to_owned(),
+            ..Self::default()
+        }
+    }
+
+    /// As it goes over the connection.
+    pub fn line(&self) -> String {
+        line(self)
+    }
+}
+
+/// Exactly one field is set, named for the question it answers, or saying why
+/// there is no answer. To [`WATCH`] it is `status`, and again whenever that
+/// changes, until the next question.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Answer {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hello: Option<Hello>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<Status>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prepare: Option<Accepted>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub go: Option<Accepted>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refused: Option<Refused>,
+    /// The word that was asked, which this computer doesn't know.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unsupported: Option<String>,
+}
+
+impl Answer {
+    /// What a line says. Nothing for one that is no answer, as a greeting that
+    /// the login shell prints.
+    pub fn read(line: &str) -> Option<Self> {
+        let answer = serde_json::from_str::<Self>(line).ok()?;
+        (answer != Self::default()).then_some(answer)
+    }
+
+    /// As it goes over the connection.
+    pub fn line(&self) -> String {
+        line(self)
+    }
+}
+
+fn line<T: Serialize>(words: &T) -> String {
+    let mut line = serde_json::to_string(words).expect("plain fields are JSON");
+    line.push('\n');
+    line
+}
+
+/// Which program answers.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Hello {
+    pub version: String,
+    /// The platform its releases are built for.
+    pub target: String,
+    /// What it can be asked.
+    pub asks: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Status {
+    /// The version of the service. Absent where none runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub running: Option<String>,
+    /// Whether that service answers ordinary requests.
+    pub serving: bool,
+    /// The version that worked there for a while and that everything starts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected: Option<String>,
+    /// The version it can go on to at once.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ready: Option<String>,
+    /// The version it is to bring itself to, and the press that asked for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wanted: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub press: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub failed: Vec<Failure>,
+    /// Versions it knows their publisher took back.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub withdrawn: Vec<String>,
+    /// Why this computer never updates itself, in one sentence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cant: Option<String>,
+    /// Why it isn't ready although it was asked to be, in one sentence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trouble: Option<String>,
+}
+
+/// A version that did not work there.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Failure {
+    pub version: String,
+    /// One sentence for a person.
+    pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub press: Option<String>,
+}
+
+/// It was understood and is remembered. How it goes is in [`Status`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Accepted {
+    pub accepted: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Refused {
+    /// One sentence for a person.
+    pub why: String,
+    /// Whether asking again later can succeed with nothing else changed.
+    pub retry: bool,
+    /// One of the words below, where a program can do better than show `why`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl Refused {
+    /// This computer never updates itself.
+    pub const CANT: &str = "cant";
+    /// That version was tried for this press and did not work here.
+    pub const FAILED: &str = "failed";
+    /// Its publisher took that version back.
+    pub const WITHDRAWN: &str = "withdrawn";
+    /// Whoever asks may not, however often.
+    pub const CALLER: &str = "caller";
+    /// The question can't be read.
+    pub const UNREADABLE: &str = "unreadable";
+
+    pub fn because(reason: &str, why: impl Into<String>) -> Self {
+        Self {
+            why: why.into(),
+            retry: false,
+            reason: Some(reason.to_owned()),
+        }
+    }
+}
+
+/// Whether `version` is later than `than`. One that is built from source
+/// counts as the release it was built from, and what is no version is never
+/// later.
+pub fn later(version: &str, than: &str) -> bool {
+    let (Ok(version), Ok(than)) = (Version::parse(version), Version::parse(than)) else {
+        return false;
+    };
+    version.cmp_precedence(&than).is_gt()
+}
+
+/// Whether `version` is `than` or later.
+fn reaches(version: &str, than: &str) -> bool {
+    Version::parse(version).is_ok() && Version::parse(than).is_ok() && !later(than, version)
+}
+
+/// Whether `version` names a release that everybody can get, which one built
+/// from source is not.
+fn is_release(version: &str) -> bool {
+    Version::parse(version).is_ok_and(|version| version.build.is_empty())
+}
+
+#[cfg(test)]
+mod tests;

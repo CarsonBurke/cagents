@@ -1179,6 +1179,57 @@ fn a_bridge_becomes_the_installed_version_with_its_streams_open() {
     assert!(bridge.wait().unwrap().success());
 }
 
+/// Another computer asks whatever is installed here, and learns why nothing
+/// will come of it, without a service that runs or is started.
+#[test]
+fn another_computer_is_answered_without_a_service() {
+    use std::{io::Write, process::Stdio};
+
+    if !user_fixture::enter() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let ask = |questions: &str| {
+        let mut command = fixture.process(&fixture.cli);
+        let mut asked = command
+            .arg("network")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = asked.stdin.take().unwrap();
+        input.write_all(questions.as_bytes()).unwrap();
+        drop(input);
+        let output = asked.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let answers = ask(concat!(
+        r#"{"ask":"hello"}"#,
+        "\n",
+        r#"{"ask":"status"}"#,
+        "\n",
+        r#"{"ask":"go","version":"9.9.9","press":"one","by":"laptop"}"#,
+        "\n",
+        r#"{"ask":"something later"}"#,
+        "\n",
+    ));
+    assert_eq!(answers.len(), 4, "{answers:?}");
+    assert!(answers[0]["hello"]["version"].is_string(), "{answers:?}");
+    let status = &answers[1]["status"];
+    assert_eq!(status["serving"], false, "{answers:?}");
+    assert!(status.get("running").is_none(), "{answers:?}");
+    // This one lies in no installation.
+    assert!(status["cant"].is_string(), "{answers:?}");
+    assert_eq!(answers[2]["refused"]["reason"], "cant", "{answers:?}");
+    assert_eq!(answers[3]["unsupported"], "something later", "{answers:?}");
+    assert!(!fixture.root.path().join("spawned").exists());
+}
+
 #[test]
 fn a_genuine_ssh_failure_is_not_an_already_stopped_remote_daemon() {
     if !user_fixture::enter() {

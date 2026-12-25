@@ -554,6 +554,10 @@ pub enum TopCommand {
         #[arg(help = "Link target current must still hold.")]
         expect_current: PathBuf,
     },
+    /// Answer another computer's questions about updating cagents here, one
+    /// JSON object per line (used by SSH).
+    #[command(hide = true)]
+    Network,
     /// Save, close and reopen every window with this installation's executables.
     #[command(hide = true)]
     RestartWindows {
