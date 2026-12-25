@@ -169,13 +169,15 @@ impl Cagents {
         } = match result {
             Ok(resolved) => resolved,
             Err(error) => {
-                self.status = Some(match error.cause {
-                    Some(cause) => {
-                        TransientNotice::failure(Raised::Asked, error.summary.clone(), cause)
-                    }
+                self.status = Some(match &error.cause {
+                    Some(cause) => TransientNotice::failure(
+                        Raised::Asked,
+                        error.summary.clone(),
+                        cause.clone(),
+                    ),
                     None => TransientNotice::error(Raised::Asked, error.summary.clone()),
                 });
-                finish_repository_load_failure(&mut self.sidebar_model, project_id, error.summary);
+                finish_repository_load_failure(&mut self.sidebar_model, project_id, error);
                 return Task::none();
             }
         };
@@ -231,7 +233,7 @@ impl Cagents {
         open_cards: bool,
         project_id: ProjectId,
         generation: u64,
-        result: Result<Box<LoadedRepository>, String>,
+        result: Result<Box<LoadedRepository>, repository_load::RepositoryLoadError>,
     ) -> Handled {
         if self.repository_load.generations.get(&project_id) != Some(&generation) {
             return ControlFlow::Break(Task::none());
@@ -428,7 +430,9 @@ impl Cagents {
                         // whatever an earlier failure recorded about
                         // the row it landed on no longer holds.
                         existing.unreachable = None;
+                        existing.unreachable_detail = None;
                         existing.reloading = false;
+                        self.sidebar_state.clear_project_error_details(existing.id);
                         existing.default_remote.clone_from(&loaded.default_remote);
                         if loaded.name_from_checkout
                             && existing.repository == loaded.project.repository
@@ -743,7 +747,7 @@ impl Cagents {
                     self.cancel_published_project_reopen(&target.repository);
                 }
                 let unavailable = GitHubAvailability::Failed {
-                    detail: error.clone(),
+                    detail: error.summary.clone(),
                 };
                 if let Some(project) = self
                     .sidebar_model
@@ -770,7 +774,7 @@ impl Cagents {
                 self.status = Some(TransientNotice::failure(
                     Raised::asked_if(open_cards),
                     message,
-                    &error,
+                    error.cause.as_deref().unwrap_or(&error.summary),
                 ));
                 finish_repository_load_failure(&mut self.sidebar_model, project_id, error);
                 task = Task::batch([
@@ -887,8 +891,11 @@ mod tests {
         // One saved by an older version says how to bring it back.
         let refusal = read().err().unwrap();
         assert!(
-            refusal.contains("Open the main folder as a project"),
-            "{refusal}"
+            refusal
+                .summary
+                .contains("Open the main folder as a project"),
+            "{}",
+            refusal.summary
         );
         let picked = crate::project_location::discover_checkout(&primary).unwrap();
         assert_eq!(picked.key, metadata);

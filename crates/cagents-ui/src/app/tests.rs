@@ -10914,7 +10914,7 @@ fn repository_load_result(
         open_cards: false,
         project_id,
         generation: 1,
-        result: result.map(Box::new),
+        result: result.map(Box::new).map_err(Into::into),
     }
 }
 

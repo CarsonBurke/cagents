@@ -861,12 +861,12 @@ pub enum Action {
         generation: u64,
         result: Result<Box<LocalRead>, String>,
     },
-    /// A local read found the project's folder moved or deleted, and `reason`
-    /// says so.
+    /// A local read found the project's folder moved or deleted, and `error`
+    /// carries the plain summary plus optional raw cause.
     Gone {
         project: ProjectId,
         generation: u64,
-        reason: String,
+        error: repository_load::RepositoryLoadError,
     },
 }
 
@@ -1390,7 +1390,7 @@ impl Cagents {
             Action::Gone {
                 project,
                 generation,
-                reason,
+                error,
             } => {
                 let Some(entry) = self
                     .refresh_ui
@@ -1404,7 +1404,7 @@ impl Cagents {
                 entry.cancellation = None;
                 let current = self.repository_load.generations.get(&project) == Some(&generation);
                 let panel = if current {
-                    self.project_root_gone(project, reason)
+                    self.project_root_gone(project, error)
                 } else {
                     Task::none()
                 };
@@ -1601,7 +1601,11 @@ impl Cagents {
 
     /// Says on `project`'s row that its folder is gone, and stops reading and
     /// watching it. Its next read waits for the folder, or for Try again.
-    fn project_root_gone(&mut self, project: ProjectId, reason: String) -> Task<Message> {
+    fn project_root_gone(
+        &mut self,
+        project: ProjectId,
+        error: repository_load::RepositoryLoadError,
+    ) -> Task<Message> {
         self.refresh_ui.git.forget(project);
         if self.sidebar_model.project(project).is_none() {
             return Task::none();
@@ -1610,7 +1614,7 @@ impl Cagents {
         // first, and the row now says it better.
         self.resolve_notice(NoticeKey::GitWatch(project));
         self.resolve_notice(NoticeKey::GitStatus(project));
-        finish_repository_load_failure(&mut self.sidebar_model, project, reason);
+        finish_repository_load_failure(&mut self.sidebar_model, project, error);
         self.refresh_ui.gone.insert(project, false);
         // The Changes panels read the folder once more, to say so themselves
         // rather than keep showing what was there.
@@ -1688,17 +1692,22 @@ impl Cagents {
                     );
                     // Asked whatever the read came to: one that found every
                     // checkout gone is no failure to it.
-                    let gone = repository_load::missing_root(&root)
-                        .map(|error| project_path_error(&root, Some(ProjectKind::Git), error));
+                    let gone = repository_load::missing_root(&root).map(|error| {
+                        repository_load::project_path_load_error(
+                            &root,
+                            Some(ProjectKind::Git),
+                            error,
+                        )
+                    });
                     (result, gone)
                 })
                 .await
                 .unwrap_or_else(|error| (Err(error.to_string()), None));
                 Message::GitUi(match gone {
-                    Some(reason) => Action::Gone {
+                    Some(error) => Action::Gone {
                         project,
                         generation,
-                        reason,
+                        error,
                     },
                     None => Action::Read {
                         project,

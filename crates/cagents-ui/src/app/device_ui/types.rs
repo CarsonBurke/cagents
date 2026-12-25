@@ -58,10 +58,13 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::OpenWorktree { .. }
         | SidebarAction::Refresh
         | SidebarAction::RefreshProject { .. }
+        | SidebarAction::CloseProjectPanes { .. }
+        | SidebarAction::ToggleProjectErrorDetails(_)
         // Only this computer's windows adopt shared checkouts, so a device
         // window never draws an unavailable one.
         | SidebarAction::RetryUnavailableProject(_)
         | SidebarAction::RemoveUnavailableProject(_)
+        | SidebarAction::ToggleUnavailableErrorDetails(_)
         | SidebarAction::ToggleProjects
         | SidebarAction::SetProjectsCollapsed(_)
         | SidebarAction::ToggleProject(_)
