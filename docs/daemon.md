@@ -207,6 +207,7 @@ cagents daemon stop --confirm
 | `daemon start` | Start the background service if it is not already running; one that is still closing is waited for, up to 30 seconds |
 | `daemon status` | Report whether the background service runs, with `cli_version` and `daemon_version` |
 | `daemon boot enable [--resume-sessions \| --no-resume-sessions]`, `disable`, `status` | Start the background service at boot through a systemd user unit, and optionally resume stopped chats and agents when this computer starts (Linux; see [Starting at boot](#starting-at-boot)) |
+| `update [VERSION]` | Update to the newest release, or to VERSION, without a question, and wait for completion. An installed version that the service doesn't run yet goes first |
 | `daemon upgrade [--yes] [--wait-for-idle]` | Review a staged installation, save windows, replace the service when needed, and wait for completion |
 | `daemon stop` | Stop the background service and wait for exit (see below) |
 | `daemon restart [--check \| --confirm DAEMON]` | Stop the background service and start it again, even when it doesn't answer (see below) |
@@ -303,7 +304,7 @@ By default, `install.sh` verifies the staged CLI against the running daemon
 before switching the `current` symlink. Compatible upgrades keep the daemon PID,
 session proof, and PTYs. An incompatible default upgrade stages the new matched
 set and keeps the running daemon and its matching UI alive. Finish the update
-from the application's update notice or with `cagents daemon upgrade`. The
+from the application's update notice or with `cagents update`. The
 coordinator retains the running daemon's own CLI, including across successive
 staged installs, so a protocol change does not require manually composing shell
 commands. Unknown ownership refuses the switch. If publishing launchers fails, the installer
@@ -475,7 +476,7 @@ encoding, not meaning, and not JSON carried as text inside a message.
 A full upgrade replaces the daemon without ending its terminals: each one is
 carried across, processes, screen and scrollback intact. Native chats, and
 terminals a chat owns, are resumed in new processes. The in-app **Update** action coordinates saving and closing windows
-automatically, and `cagents daemon upgrade` does the same from the command line
+automatically, and `cagents update` does the same from the command line
 (see [Updating](installation.md#updating)). The verified installer's
 `--restart-daemon` replaces the daemon at once, without that review.
 
@@ -493,7 +494,7 @@ an ordinary `daemon stop`.
 `--yes` it refuses before contacting the daemon. Its JSON success command is
 `daemon.prepare_upgrade`, with `terminals` and `chats` checkpoint counts.
 Success means the checkpoint was persisted and shutdown requested, so callers
-must still wait for `daemon status` to report stopped. Prefer `cagents daemon upgrade`
+must still wait for `daemon status` to report stopped. Prefer `cagents update`
 when replacing an installed release.
 
 A terminal is carried by handing it to its holder process, which keeps its

@@ -136,7 +136,7 @@ fn a_completed_update_shows_success_and_keeps_the_pane_notice() {
     };
     app.update_ui.job = Some(job.clone());
     job.phase = UpdatePhase::Complete;
-    job.message = "Update installed; saved windows reopened\n\nGemini could not reconnect.".into();
+    job.message = "Updated to cagents 0.2.3\n\nGemini could not reconnect.".into();
     for _ in 0..2 {
         drop(app.update_update_ui(Action::Polled(
             Some(job.id.clone()),
@@ -148,7 +148,10 @@ fn a_completed_update_shows_success_and_keeps_the_pane_notice() {
         panic!("expected one completion notice");
     };
     assert_eq!(entry.notice.message, "Updated to cagents 0.2.3");
-    assert_eq!(entry.notice.details.as_deref(), Some(job.message.as_str()));
+    assert_eq!(
+        entry.notice.details.as_deref(),
+        Some("Gemini could not reconnect.")
+    );
     assert_eq!(entry.repeats, 1);
     assert!(app.update_ui.failed().is_none());
 }
@@ -247,7 +250,7 @@ fn a_reopened_window_waits_out_an_older_workers_verification() {
     let mut app = open();
     let mut completed = finishing.clone();
     completed.phase = UpdatePhase::Complete;
-    completed.message = "Update installed; saved windows reopened".into();
+    completed.message = "Updated to cagents 0.2.4".into();
     drop(app.update_update_ui(Action::Polled(
         Some(finishing.id.clone()),
         Ok(Some(Box::new(completed))),
@@ -258,6 +261,7 @@ fn a_reopened_window_waits_out_an_older_workers_verification() {
         panic!("expected one completion notice");
     };
     assert_eq!(entry.notice.message, "Updated to cagents 0.2.4");
+    assert_eq!(entry.notice.details, None);
 
     // The verification never settled: the recorded failure is shown.
     let mut app = open();
@@ -2281,7 +2285,7 @@ fn census_and_lineage_dumps_render_as_concise_notices_with_on_demand_disclosure(
     let mut complete = job.clone();
     complete.phase = UpdatePhase::Complete;
     complete.message = format!(
-        "Update installed; saved windows reopened\n\n3 saved panes could not reconnect. {}",
+        "Updated to cagents 0.2.16\n\n3 saved panes could not reconnect. {}",
         "diagnostic line ".repeat(24)
     );
     let (complete_notice, record) = notice::present_update_complete(&complete);

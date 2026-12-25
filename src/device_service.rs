@@ -403,7 +403,7 @@ fn with_update(state: &str, terminal: &str) -> String {
 
 fn update_command(upgrades: bool, terminal: &str) -> String {
     if upgrades {
-        format!("Run `cagents daemon upgrade` {terminal} to update it.")
+        format!("Run `cagents update` {terminal} to update it.")
     } else {
         // It starts the service that belongs to the command.
         format!(

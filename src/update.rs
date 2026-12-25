@@ -21,6 +21,7 @@ pub use cutover::{
 pub(crate) use cutover::{Original as ReadyCutoverOriginal, record as record_ready_cutover};
 #[cfg(target_os = "macos")]
 pub(crate) use cutover::{selected_listener_startup, selected_startup_allowance};
+pub mod direct;
 mod feed;
 mod floor;
 mod floor_display;
@@ -155,6 +156,11 @@ const NO_DAEMON_INSTALLED: &str = "The application files are installed. No daemo
 enum Handoff {
     Served,
     NoDaemon,
+}
+
+/// What an update says once this version serves.
+fn updated(job: &UpdateJob) -> String {
+    format!("Updated to cagents {}", job.version)
 }
 
 struct Completion {
@@ -346,7 +352,7 @@ impl UpdatePhase {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateJob {
     pub id: String,
     pub version: String,

@@ -20,9 +20,10 @@ use crate::terminal_ipc::named::{
     RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat,
     RoutingUsage, SearchFiles, SendOnce, SessionListing, SessionListingV2, ShowDeviceNotices,
     ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached, StartAttachedReply,
-    StewardQueue, StewardQueueReply, TerminalHookActivity, UpdateInterruptionImpact, UsageReport,
-    UsageReportReply, WatchFiles, WorkHolders, WorkHoldersReply, WorkSentBack, WorkSentBackReply,
-    WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply, WorktreeCreation,
+    StartUpdate, StartUpdateReply, StewardQueue, StewardQueueReply, TerminalHookActivity,
+    UpdateInterruptionImpact, UsageReport, UsageReportReply, WatchFiles, WorkHolders,
+    WorkHoldersReply, WorkSentBack, WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence,
+    WorkspaceSequenceReply, WorktreeCreation,
 };
 
 mod accounts;
@@ -33,6 +34,7 @@ mod chats;
 mod device;
 mod project_trust;
 mod terminals;
+mod update;
 mod usage;
 mod work;
 mod workspace;
@@ -257,6 +259,7 @@ fn dispatch(
         Some(WorkHolders::CAPABILITY) => work::holders(host, client_id, frame, proof),
         Some(WorkSentBack::CAPABILITY) => work::sent_back(host, client_id, frame, proof),
         Some(MergePullRequest::CAPABILITY) => work::merge(host, client_id, frame, proof),
+        Some(StartUpdate::CAPABILITY) => update::start(host, client_id, frame, proof),
         Some(WorkShow::CAPABILITY) => work::show(host, client_id, frame, proof),
         Some(TerminalHookActivity::CAPABILITY) => {
             agents::hook_activity(host, client_id, frame, proof)

@@ -674,6 +674,21 @@ impl ControlClient {
         Ok(reply.map(|reply| reply.0))
     }
 
+    /// Has the daemon start an update, for the session this connection
+    /// authenticated as; see [`crate::update::direct`]. `Ok(None)` from a
+    /// daemon that predates it.
+    pub fn start_update(
+        &mut self,
+        version: Option<String>,
+    ) -> Result<Option<crate::update::direct::Answer>, ControlError> {
+        use crate::terminal_ipc::named::{StartUpdate, StartUpdateRequest};
+        let reply = self.request_named_until(
+            StartUpdate(StartUpdateRequest { version }),
+            Instant::now() + crate::update::direct::START_DEADLINE,
+        )?;
+        Ok(reply.map(|reply| reply.0))
+    }
+
     /// One pull request or card and who worked on it, asked for as
     /// `authority`'s session; see [`crate::work::show`]. `Ok(None)` from a
     /// daemon that predates this read. The daemon may first scan the project

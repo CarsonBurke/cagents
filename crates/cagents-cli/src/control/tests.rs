@@ -497,6 +497,25 @@ fn release_upgrade_preserves_the_selected_version_and_review_options() {
     );
 }
 
+/// The command itself updates, whichever version's service runs, and needs no
+/// service to do it.
+#[test]
+fn update_runs_in_the_command_that_was_typed() {
+    use clap::Parser;
+    for (arguments, asked) in [
+        (&["cagents", "update"][..], None),
+        (&["cagents", "update", "0.2.21"][..], Some("0.2.21")),
+    ] {
+        let command = super::Cli::try_parse_from(arguments).unwrap().command;
+        assert!(!super::routes_to_staged_owner(&command));
+        assert!(!super::staged_command_requires_daemon(&command));
+        assert!(matches!(
+            command,
+            super::TopCommand::Update { version } if version.as_deref() == asked
+        ));
+    }
+}
+
 /// A hosted session stops a development daemon with a runtime of its own,
 /// as `scripts/run-development --stop-instance` does, unless that daemon
 /// hosts it. The daemon here is a process holding the instance's lock.

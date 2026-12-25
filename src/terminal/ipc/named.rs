@@ -1013,6 +1013,29 @@ impl Operation for MergePullRequest {
     type Reply = MergePullRequestReply;
 }
 
+/// Has the background service start an update, for the person or an agent with
+/// Full approvals; see [`crate::update::direct`]. What a chat or terminal runs
+/// can't start one itself. JSON, so either side can gain fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartUpdate(#[serde(with = "automation_reply_json")] pub StartUpdateRequest);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StartUpdateRequest {
+    /// The release to update to, or the newest.
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartUpdateReply(
+    #[serde(with = "automation_reply_json")] pub crate::update::direct::Answer,
+);
+
+impl Operation for StartUpdate {
+    const CAPABILITY: Capability = Capability::StartUpdate;
+    type Reply = StartUpdateReply;
+}
+
 /// One pull request or card, and who worked on it; see
 /// [`crate::work::show`]. JSON-encoded as [`WorkHolders`] is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3398,6 +3421,18 @@ mod tests {
                 ],
             }))),
             &MergePullRequestReply(Reply::Failed("It conflicts with main.".into())),
+        );
+    }
+
+    #[test]
+    fn start_update_frames_match_the_recording() {
+        use crate::update::direct::Answer;
+        exchange_matches_its_recording(
+            331,
+            &StartUpdate(StartUpdateRequest {
+                version: Some("0.2.21".into()),
+            }),
+            &StartUpdateReply(Answer::Newest),
         );
     }
 
