@@ -8855,28 +8855,31 @@ fn send_now_takes_what_waits_for_usage_to_another_account() {
     assert!(chat_runtime(&app, card).followups.is_empty());
 }
 
-/// With no room anywhere, or a draft that would go too, it stays queued.
+/// With no room anywhere, or a draft or a file still waiting for its device
+/// that would go too, it stays queued.
 #[test]
 fn send_now_keeps_a_message_queued_that_has_nowhere_to_go() {
-    for draft in [false, true] {
+    for case in ["no room", "draft", "file"] {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let (card, target) = queued_out_of_usage(&mut app, 0);
-        if draft {
-            write(&mut app, card, "Another thought");
-        } else {
-            let alternate = Account::managed(
-                Provider::Codex,
-                uuid::Uuid::from_u128(105),
-                std::path::PathBuf::new(),
-            );
-            report_codex_quota(&mut app, &alternate.id(), false);
+        match case {
+            "draft" => write(&mut app, card, "Another thought"),
+            "file" => app.leave_attachment_unsent(card),
+            _ => {
+                let alternate = Account::managed(
+                    Provider::Codex,
+                    uuid::Uuid::from_u128(105),
+                    std::path::PathBuf::new(),
+                );
+                report_codex_quota(&mut app, &alternate.id(), false);
+            }
         }
         drop(app.update(Message::ChatUi(Action::SendQueuedNow(target))));
         assert!(app.chat_ui.attempt(card).is_none());
         let runtime = chat_runtime(&app, card);
-        assert_eq!(runtime.followups.len(), 1);
-        assert!(runtime.commands.is_idle());
-        assert!(runtime.composer_note().is_some(), "it says why");
+        assert_eq!(runtime.followups.len(), 1, "{case}");
+        assert!(runtime.commands.is_idle(), "{case}");
+        assert!(runtime.composer_note().is_some(), "{case}: it says why");
     }
 }
 
@@ -22567,6 +22570,34 @@ fn a_send_refused_during_idle_retirement_resumes_the_original_draft() {
             },
         ))
     );
+}
+
+/// A file that waited for its device meanwhile is for another message, so
+/// the refused one waits for the reader.
+#[test]
+fn a_send_refused_during_idle_retirement_takes_no_file_meant_for_the_next() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let card = live_chat_for_provider(&mut app, Provider::Claude, None);
+    let runtime = chat_runtime(&app, card);
+    let target = runtime.target;
+    let handle = runtime.handle().unwrap();
+    let mut ready = (*handle.snapshot()).clone();
+    ready.generation += 1;
+    ready.session_id = Some(KNOWN_THREAD.into());
+    ready.native_continuity = chat::NativeContinuity::RetainedClaudeActor { protocol: 2 };
+    handle.publish_snapshot_for_test(ready);
+    drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+    write(&mut app, card, "Continue the stopped conversation");
+    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+    let id = chat_runtime(&app, card).commands.in_flight().unwrap().id;
+    app.leave_attachment_unsent(card);
+
+    drop(app.handle_chat_ui(Action::ProviderParkedBeforeSend(target, id)));
+    assert!(app.chat_ui.attempt(card).is_none());
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer.text(), "Continue the stopped conversation");
+    assert!(runtime.idle_resume.is_none());
+    assert!(runtime.attachment_inserts.unsent.is_some());
 }
 
 fn parked_claude_chat() -> (Cagents, CardId, Target) {

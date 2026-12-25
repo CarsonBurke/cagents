@@ -173,6 +173,22 @@ fn a_cut_off_chat_never_sets_a_draft_aside() {
     assert!(!shown.contains("Add a check first"), "{shown}");
 }
 
+/// Nor does it take along a file that still waits for its device.
+#[test]
+fn a_cut_off_chat_leaves_a_file_waiting_for_its_device() {
+    let (mut app, card, target, _handle) = answered();
+    told(&mut app, card, Some(CUT_OFF), Some(COMMANDS));
+    app.leave_attachment_unsent(card);
+    assert!(!offers(&app, card));
+    drop(app.handle_chat_ui(Action::CheckAndContinue(target)));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.commands.is_idle());
+    assert!(runtime.attachment_inserts.unsent.is_some());
+    // The check waits beside the file, for the reader to send both.
+    let draft = runtime.composer.text();
+    assert!(draft.starts_with("You were cut off."), "{draft}");
+}
+
 /// It goes once the daemon no longer says so, as when the person marked the
 /// chat as done, and a turn that failed is said by its own notice.
 #[test]

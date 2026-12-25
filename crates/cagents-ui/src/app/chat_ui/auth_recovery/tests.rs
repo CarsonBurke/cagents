@@ -192,6 +192,13 @@ fn the_message_is_sent_again_with_one_press_after_signing_in() {
         .unwrap()
         .replace_draft(text_editor::Content::new());
 
+    // So is a file that still waits for its device.
+    app.leave_attachment_unsent(card);
+    assert!(!offers_to_send_again(&app, card));
+    drop(app.handle_chat_ui(Action::SendUnanswered(target)));
+    assert_eq!(chat_runtime(&app, card).commands.outgoing().count(), 0);
+    drop(app.handle_chat_ui(Action::DiscardUnsentAttachments(target)));
+
     drop(app.handle_chat_ui(Action::SendUnanswered(target)));
     let runtime = chat_runtime(&app, card);
     let sent: Vec<_> = runtime

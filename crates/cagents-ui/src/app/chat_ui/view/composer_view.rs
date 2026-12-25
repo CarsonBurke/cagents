@@ -191,11 +191,13 @@ impl Runtime {
         control.into()
     }
 
-    /// Whether the composer is empty and nothing is on its way into it, so
-    /// a message written for the reader would displace nothing of theirs.
+    /// Whether the composer is empty, nothing is on its way into it and no
+    /// file waits there for its device, so a message written for the reader
+    /// would displace nothing of theirs and take nothing along.
     pub(in crate::app::chat_ui) fn composer_is_untouched(&self) -> bool {
         !self.composer_has_draft()
             && self.attachment_inserts.count() == 0
+            && !self.attachment_inserts.owes_device()
             && !self.choosing_attachments()
     }
 

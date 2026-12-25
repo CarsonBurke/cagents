@@ -637,6 +637,32 @@ mod tests {
         );
     }
 
+    /// A file its device didn't receive is for the reader's own next message.
+    #[test]
+    fn a_file_waiting_for_its_device_does_not_go_with_try_again() {
+        let (mut app, card, target, _) = failed(
+            Provider::Claude,
+            vec![
+                asked("ask", "Tidy the notes"),
+                error(Provider::Claude, "error", OVERLOADED),
+            ],
+            Some(OVERLOADED),
+        );
+        assert!(offers(&app, card));
+        app.leave_attachment_unsent(card);
+        assert!(!offers(&app, card));
+        drop(app.handle_chat_ui(Action::TryAgain(target)));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.attachment_inserts.unsent.is_some());
+        assert_eq!(runtime.composer.text().trim(), "");
+        assert!(sent(&app, card).is_empty());
+        let said = visible_text(&app, card).join("\n");
+        assert!(
+            said.contains("Send what you've written to continue."),
+            "{said}"
+        );
+    }
+
     /// The message went back to the composer, and the turn before it was
     /// answered.
     #[test]
