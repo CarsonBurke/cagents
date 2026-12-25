@@ -352,6 +352,8 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
     let error = stays(3, "would lose");
     assert!(matches!(error, Stays::Lasting(_)));
     std::fs::remove_file(&note).unwrap();
+    // A scan may have seen it, and taken it for work done just now.
+    fixture.refresh();
 
     let removed = remove(3).unwrap();
     assert_eq!(removed.path, landed);
