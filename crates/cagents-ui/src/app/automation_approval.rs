@@ -1757,12 +1757,25 @@ impl Cagents {
                         PromptReview::new(&automation.definition.prompt, None)
                     }
                 };
+                let changes_command = matches!(
+                    &proposal,
+                    Proposal::Command(command)
+                        if matches!(command.change, crate::commands::Change::Edit { .. })
+                );
                 self.automation_approval.proposal = Some(proposal);
                 self.automation_approval.focus = 0;
                 self.automation_approval.error = None;
                 self.automation_approval.restore_keyboard_nav = Some(self.core.keyboard_nav());
                 self.core.set_keyboard_nav(false);
-                approval_focus(self.automation_approval.generation, 0)
+                Task::batch([
+                    approval_focus(self.automation_approval.generation, 0),
+                    // Which automations would follow a changed command.
+                    if changes_command {
+                        self.read_command_users()
+                    } else {
+                        Task::none()
+                    },
+                ])
             }
             Action::Dismiss {
                 id,
@@ -2043,6 +2056,16 @@ impl Cagents {
                             .into(),
                     );
                 }
+                if let crate::commands::Change::Edit { command, .. } = command.change
+                    && let Some(warning) =
+                        crate::commands::Followers::of(self.commands.users(command)).unattended()
+                {
+                    rows.push(
+                        design::caption(shown.line(warning))
+                            .class(cosmic::theme::Text::Custom(design::warning_text))
+                            .into(),
+                    );
+                }
                 if command.requested.variants != definition.variants {
                     rows.push(
                         design::caption(
@@ -2186,6 +2209,7 @@ pub(super) mod tests {
             session_mode: SessionMode::Fresh,
             reuse_minutes: None,
             account_chosen: false,
+            command: None,
             precheck: None,
             builtin: None,
         };

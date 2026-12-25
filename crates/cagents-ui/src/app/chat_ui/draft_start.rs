@@ -1650,6 +1650,7 @@ impl Cagents {
             runtime.snapshot.selected_model.clone(),
             runtime.snapshot.reasoning.clone(),
         );
+        runtime.finish_history_walk_after_send(&attachments);
         runtime.queued = Some(Queued {
             automatic_account: pending.automatic_account,
             prompt: prompt::LocalPrompt::new(pending.text, attachments),
@@ -1671,7 +1672,6 @@ impl Cagents {
             rechecking: false,
             admission: None,
         });
-        runtime.replace_edited_draft(text_editor::Content::new());
         runtime.error = None;
         runtime.view_refused = None;
         runtime.close_start_pickers();

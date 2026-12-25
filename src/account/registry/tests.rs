@@ -672,6 +672,162 @@ fn what_a_later_version_adds_survives_a_change_by_this_one() {
 }
 
 #[test]
+fn what_a_later_version_adds_to_an_account_survives_a_change_by_this_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::at(directory.path().join("config"));
+    let claude_key = Uuid::new_v4();
+    let agy_key = Uuid::new_v4();
+    let pending_key = Uuid::new_v4();
+    let agy_pending_key = Uuid::new_v4();
+
+    let document = format!(
+        r#"version = 7
+revision = 1
+
+[[account]]
+key = "{claude_key}"
+provider = "claude"
+label = "Before"
+email = "claude@example.com"
+added_at = 10
+z_scalar = "keep-me"
+tier = 2
+
+[account.a_nested]
+z_flag = true
+
+[account.a_nested.a_inner]
+weight = 3
+
+[[account.scopes]]
+name = "default"
+
+[[antigravity_account]]
+position = 0
+key = "{agy_key}"
+provider = "agy"
+label = "Clear me"
+email = "agy@example.com"
+added_at = 20
+z_agy_note = "stay"
+
+[antigravity_account.a_agy_meta]
+plan = "team"
+
+[[pending]]
+key = "{pending_key}"
+provider = "codex"
+started_at = 30
+z_pending_tag = "still-here"
+
+[pending.a_pending_meta]
+step = 1
+
+[[antigravity_pending]]
+position = 0
+key = "{agy_pending_key}"
+provider = "agy"
+started_at = 40
+z_agy_pending_tag = "still-here-too"
+
+[antigravity_pending.a_agy_pending_meta]
+step = 2
+"#
+    );
+    fs::create_dir_all(&store.directory).unwrap();
+    fs::write(store.path(), document).unwrap();
+
+    let claude = Account::managed(Provider::Claude, claude_key, PathBuf::new());
+    let agy = Account::managed(Provider::Antigravity, agy_key, PathBuf::new());
+    let (updated, ()) = store
+        .update(|registry| {
+            registry.set_label(&claude, Some("After".into()));
+            registry.set_label(&agy, None);
+        })
+        .unwrap();
+
+    let saved: toml::Table = fs::read_to_string(store.path()).unwrap().parse().unwrap();
+
+    let accounts = saved["account"].as_array().unwrap();
+    assert_eq!(accounts.len(), 1);
+    let claude_row = accounts[0].as_table().unwrap();
+    assert_eq!(claude_row["label"].as_str(), Some("After"));
+    assert_eq!(claude_row["z_scalar"].as_str(), Some("keep-me"));
+    assert_eq!(claude_row["tier"].as_integer(), Some(2));
+    assert_eq!(claude_row["a_nested"]["z_flag"].as_bool(), Some(true));
+    assert_eq!(
+        claude_row["a_nested"]["a_inner"]["weight"].as_integer(),
+        Some(3)
+    );
+    assert_eq!(
+        claude_row["scopes"].as_array().unwrap()[0]["name"].as_str(),
+        Some("default")
+    );
+
+    let agy_accounts = saved["antigravity_account"].as_array().unwrap();
+    assert_eq!(agy_accounts.len(), 1);
+    let agy_row = agy_accounts[0].as_table().unwrap();
+    assert!(
+        !agy_row.contains_key("label"),
+        "cleared known field must not be resurrected"
+    );
+    assert_eq!(agy_row["z_agy_note"].as_str(), Some("stay"));
+    assert_eq!(agy_row["a_agy_meta"]["plan"].as_str(), Some("team"));
+
+    let pending = saved["pending"].as_array().unwrap();
+    assert_eq!(pending.len(), 1);
+    let pending_row = pending[0].as_table().unwrap();
+    assert_eq!(pending_row["z_pending_tag"].as_str(), Some("still-here"));
+    assert_eq!(pending_row["a_pending_meta"]["step"].as_integer(), Some(1));
+
+    let agy_pending = saved["antigravity_pending"].as_array().unwrap();
+    assert_eq!(agy_pending.len(), 1);
+    let agy_pending_row = agy_pending[0].as_table().unwrap();
+    assert_eq!(
+        agy_pending_row["z_agy_pending_tag"].as_str(),
+        Some("still-here-too")
+    );
+    assert_eq!(
+        agy_pending_row["a_agy_pending_meta"]["step"].as_integer(),
+        Some(2)
+    );
+
+    assert_eq!(store.load().unwrap(), updated);
+    let wire = serde_json::to_string(&updated).unwrap();
+    assert_eq!(serde_json::from_str::<Registry>(&wire).unwrap(), updated);
+
+    // Removing a record drops its extra fields too, so re-adding the same key
+    // starts clean.
+    let (after_remove, ()) = store
+        .update(|registry| {
+            registry.unregister(claude_key);
+            registry.abandon(pending_key);
+        })
+        .unwrap();
+    assert!(
+        after_remove
+            .records
+            .account_others
+            .get(&claude_key)
+            .is_none()
+    );
+    assert!(
+        after_remove
+            .records
+            .pending_others
+            .get(&pending_key)
+            .is_none()
+    );
+    assert!(after_remove.records.account_others.contains_key(&agy_key));
+    assert!(
+        after_remove
+            .records
+            .pending_others
+            .contains_key(&agy_pending_key)
+    );
+}
+
+#[test]
 fn a_registry_round_trips_through_a_private_file() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::at(directory.path().join("config"));

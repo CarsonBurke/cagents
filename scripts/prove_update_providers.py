@@ -1201,7 +1201,8 @@ from prove_update_providers import {run}
 # turn, as Codex does.
 STATE = {
     "codex": {"codex-fixture.json": '{"retained": true}\n', "home/.codex/fixture-user-items": "",
-              "home/.codex/fixture-rollouts": "", "home/.codex/fixture-thread-history": ""},
+              "home/.codex/fixture-rollouts": "", "home/.codex/fixture-thread-history": "",
+              "home/.codex/fixture-goals": ""},
     "agy": {"home/.gemini/antigravity-cli/antigravity-oauth-token": "{}\n"},
     "muse": {"config/muse/auth.json": "{}\n",
              "bin/muse": '#!/bin/sh\nexec muse-upstream "$@"\n'},

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 from pathlib import Path
@@ -517,6 +518,21 @@ class TortureProviderHookTests(unittest.TestCase):
         self.assertEqual(torture.resolve_allow_action({"id": "r7"}), "allow")
         self.assertEqual(torture.resolve_allow_action(None), "allow")
 
+    def test_only_an_open_agent_long_without_work_is_at_rest(self):
+        agent = {"closed": False, "session": {"Chat": {"id": "c"}}}
+        idle = torture.IDLE_PROVIDER_MS
+        self.assertTrue(torture.is_at_rest(agent, {"finished_ms": 1000}, 1000 + idle))
+        for what, other, run, now in (
+            ("it worked just now", agent, {"finished_ms": 1000}, 999 + idle),
+            ("it is at work", agent, {"finished_ms": None}, 1000 + idle),
+            ("nothing is known of its work", agent, None, 1000 + idle),
+            ("it is closed", {**agent, "closed": True}, {"finished_ms": 1000}, 1000 + idle),
+            ("it never had a conversation", {**agent, "session": None}, {"finished_ms": 1000}, 1000 + idle),
+            ("the service doesn't know it", None, {"finished_ms": 1000}, 1000 + idle),
+        ):
+            with self.subTest(what):
+                self.assertFalse(torture.is_at_rest(other, run, now))
+
     def test_is_transient_prelaunch_child_edge_cases(self):
         for state in ("Accepted", "accepted", "Running", "running"):
             with self.subTest(allowed_state=state):
@@ -906,6 +922,62 @@ class SetupTests(unittest.TestCase):
             "run", "--profile", "smoke", "--codex-chats", "3", "--acp-chats", "1", "--acp-provider", "muse",
         ])
         self.assertEqual((opts.codex_chats, opts.acp_chats, opts.acp_provider), (3, 1, "muse"))
+
+    def test_cli_kill_at_kind_option_and_work_send_child(self):
+        opts = torture.build_parser().parse_args([
+            "run", "--kill-at", "agent_dispatch_after_arm_before_input", "--kill-at-kind", "owner",
+        ])
+        self.assertEqual(opts.kill_at, "agent_dispatch_after_arm_before_input")
+        self.assertEqual(opts.kill_at_kind, "owner")
+        default_opts = torture.build_parser().parse_args(["run"])
+        self.assertEqual(default_opts.kill_at_kind, "prompt")
+
+        with tempfile.TemporaryDirectory(prefix="tw", dir="/var/tmp") as directory:
+            root = Path(directory)
+            (root / ".cagents-fixture-root").write_text("fixture\n", encoding="utf-8")
+            home = root / "home"
+            config = root / "claude"
+            runtime = root / "run"
+            for path in (home, config, runtime):
+                path.mkdir(parents=True, exist_ok=True)
+            recorded_arm = {}
+
+            def fake_run(cmd, **kwargs):
+                arm_path = home / ".cagents-torture-kill-arm"
+                recorded_arm["contents"] = arm_path.read_text(encoding="utf-8") if arm_path.is_file() else None
+                recorded_arm["cmd"] = cmd
+                return torture.subprocess.CompletedProcess(
+                    cmd, 0, stdout=json.dumps({"ok": True, "data": {"run": {"id": "run-owner-1"}}}), stderr=""
+                )
+
+            env_patch = {
+                "HOME": str(home),
+                "CLAUDE_CONFIG_DIR": str(config),
+                "XDG_RUNTIME_DIR": str(runtime),
+            }
+            prompt = (
+                "Send owner prompt [torture-prompt: ptok-1 steps=1 sleep=0.05 "
+                "send-child=fault-child-1 child-token=otok-1 arm-fault=agent_dispatch_after_arm_before_input]"
+            )
+            with (
+                unittest.mock.patch.dict(torture.os.environ, env_patch, clear=False),
+                unittest.mock.patch.object(torture.sys, "stdin", io.StringIO(prompt)),
+                unittest.mock.patch.object(torture.subprocess, "run", side_effect=fake_run),
+                unittest.mock.patch("sys.stdout", new=io.StringIO()),
+            ):
+                rc = torture.run_provider_work(str(config / "sess-1.jsonl"), "1", "1")
+            self.assertEqual(rc, 0)
+            self.assertEqual(recorded_arm["contents"], "agent_dispatch_after_arm_before_input\n")
+            self.assertIn("fault-child-1", recorded_arm["cmd"])
+            ledger_rows = [
+                json.loads(line)
+                for line in (root / "ledger.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            child_sent = [r for r in ledger_rows if r.get("event") == "child_sent"]
+            self.assertEqual(len(child_sent), 1)
+            self.assertEqual(child_sent[0]["token"], "otok-1")
+            self.assertEqual(child_sent[0]["child_run_id"], "run-owner-1")
 
 
 class EndingProcessesTests(unittest.TestCase):

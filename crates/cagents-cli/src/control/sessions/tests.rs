@@ -814,11 +814,49 @@ fn a_session_says_what_it_asks() {
         session_row(&member, None, Detail::Sparse, 0)["needs"],
         "Run cargo test?"
     );
-    assert!(context(&Row::from(&member), 8, false, None, 0).contains("needs: Run cargo test?"));
-    member.exited = true;
     assert!(
         session_row(&member, None, Detail::Sparse, 0)
+            .get("asked_at_ms")
+            .is_none()
+    );
+    assert!(context(&Row::from(&member), 8, false, None, 0).contains("needs: Run cargo test?"));
+    assert!(format_member_line_at(&member, 0).contains("needs: Run cargo test?"));
+
+    // When asked_at_ms is present, human views show the wait duration and JSON
+    // carries asked_at_ms.
+    let now = 20 * 60_000;
+    let asked_at = 8 * 60_000;
+    member.request.as_mut().unwrap().asked_at_ms = Some(asked_at);
+    assert_eq!(
+        session_row(&member, None, Detail::Sparse, now)["asked_at_ms"],
+        asked_at
+    );
+    assert!(
+        context(&Row::from(&member), 8, false, None, now)
+            .contains("needs (waiting 12 min): Run cargo test?")
+    );
+    assert!(
+        format_member_line_at(&member, now).contains("needs (waiting 12 min): Run cargo test?")
+    );
+    let tree = topology_human_at(
+        &cagents::agent_execution::topology::build_topology(&Sessions {
+            caller: None,
+            scope: Scope::All,
+            sessions: vec![member.clone()],
+        }),
+        now,
+    );
+    assert!(tree.contains("waiting 12 min): Run cargo test?"), "{tree}");
+
+    member.exited = true;
+    assert!(
+        session_row(&member, None, Detail::Sparse, now)
             .get("needs")
+            .is_none()
+    );
+    assert!(
+        session_row(&member, None, Detail::Sparse, now)
+            .get("asked_at_ms")
             .is_none()
     );
 }
@@ -2297,6 +2335,7 @@ fn tree_and_rollup_show_control_characters_in_names_as_spaces() {
         id: "req-1".into(),
         token: "tok-1".into(),
         quick: Vec::new(),
+        asked_at_ms: None,
     });
     let sessions = Sessions {
         caller: None,
@@ -2397,6 +2436,7 @@ fn rollup_and_topology_human_surface_cold_caches_providers_accounts_and_blocks()
         id: "req-1".into(),
         token: "tok-1".into(),
         quick: Vec::new(),
+        asked_at_ms: None,
     });
     claude_member.account = Some(SessionAccount {
         id: "claude/system".parse().unwrap(),

@@ -681,8 +681,11 @@ impl Limited {
     /// from here on. No look has found this one where it is now.
     fn hold_unseen(&self) {
         let courier = self.continuations();
+        courier.continuations().state().moving = Some(moving_to(TerminalId::new()));
+        // Let any pass that checked `moving` before it was set finish first,
+        // so its `at_the_stop` cannot record a turn after `unseen` clears it.
+        self.scan();
         let mut state = courier.continuations().state();
-        state.moving = Some(moving_to(TerminalId::new()));
         for followed in state.waits.values_mut() {
             followed.unseen();
         }
@@ -5183,7 +5186,7 @@ fn answered_after_a_failed_move(pressed: bool) -> (Limited, TerminalId) {
     let handle = chat.handle(reopened);
     chat.prompt(reopened, "a message of my own");
     eventually("its turn ending", || {
-        chat.prompts().len() == 2 && handle.finished_at().is_some()
+        chat.prompts().len() == 2 && handle.finished_at().is_some() && handle.is_idle()
     });
     assert_eq!(handle.turn_generation(), 1);
     std::fs::remove_file(refusal(&chat.accounts)).unwrap();
@@ -10334,6 +10337,30 @@ fn a_mode_nobody_chose_in_a_process_this_daemon_opened_is_not_kept() {
     assert_eq!(next, None);
     last_look(&chat.host, chat.chat.id);
     assert_eq!(chat.mode_kept(&chat.named(chat.chat.id)), None);
+}
+
+/// Nothing is kept of the mode its agent went to by itself, and what the person
+/// chooses then allows more than that. The launch allows more still.
+#[test]
+fn a_mode_chosen_after_the_agent_changed_it_is_there_when_the_chat_is_opened_again() {
+    if isolated("host::agent_execution::continuation::tests::a_mode_chosen_after_the_agent_changed_it_is_there_when_the_chat_is_opened_again").is_some() {
+        return;
+    }
+    let mut chat = Limited::worked_as(&FULL_ACCESS);
+    let id = chat.chat.id;
+    let conversation = chat.named(id);
+    chat.takes_mode_unseen("plan");
+    assert_eq!(chat.mode_kept(&conversation), None);
+    chat.choose_mode(id, "acceptEdits");
+    eventually("the choice being kept", || {
+        chat.mode_kept(&conversation).as_deref() == Some("acceptEdits")
+    });
+
+    let session = chat.session(id);
+    chat.save_pane(session.clone());
+    chat.reboot_into("the-second-boot");
+    let opened = resume::reopen(&chat.host, &session, resume::Basis::Prompt).unwrap();
+    assert_eq!(chat.goes_on_in(opened.session.id), "acceptEdits");
 }
 
 impl Limited {

@@ -5537,9 +5537,19 @@ fn a_helpers_reading_of_its_requests_reaches_the_daemon() {
     resident.requests = vec![request.clone()];
     resident.request_readings =
         std::collections::BTreeMap::from([(request.id.clone(), reading.clone())]);
+    resident.request_asked_at =
+        std::collections::BTreeMap::from([(request.id.clone(), 1_700_000_000_000)]);
     let sent = serde_json::to_value(&resident).unwrap();
+    assert_eq!(
+        sent["request_asked_at"][&request.id],
+        serde_json::json!(1_700_000_000_000_u64)
+    );
     let received: Resident = serde_json::from_value(sent.clone()).unwrap();
     assert_eq!(received.request_readings.get("toolu_1"), Some(&reading));
+    assert_eq!(
+        received.request_asked_at.get("toolu_1"),
+        Some(&1_700_000_000_000)
+    );
     let summary = request
         .summary(None, received.request_readings.get("toolu_1"))
         .unwrap();
@@ -5547,8 +5557,16 @@ fn a_helpers_reading_of_its_requests_reaches_the_daemon() {
 
     let mut old = sent;
     old.as_object_mut().unwrap().remove("request_readings");
+    old.as_object_mut().unwrap().remove("request_asked_at");
     let received: Resident = serde_json::from_value(old).unwrap();
     assert!(received.request_readings.is_empty());
+    assert!(received.request_asked_at.is_empty());
+
+    // Empty request_asked_at is omitted from serialized JSON so older readers
+    // never see a new field unless a request is actually stamped.
+    let empty_resident = RemoteActor::fixture().state().as_ref().clone();
+    let empty_json = serde_json::to_value(&empty_resident).unwrap();
+    assert!(empty_json.get("request_asked_at").is_none());
 }
 
 /// A helper that shows its provider's own ids has them replaced before anyone
@@ -6249,6 +6267,23 @@ fn an_older_helper_is_not_taken_to_stop_only_one_turn() {
     assert_eq!(
         serde_json::to_value(InputPayload::InterruptTurn { generation: 3 }).unwrap(),
         json!({"InterruptTurn": {"generation": 3}})
+    );
+}
+
+#[test]
+fn an_older_helper_is_not_taken_to_stop_one_command() {
+    let actor = RemoteActor::fixture();
+    let mut encoded = serde_json::to_value(actor.state().as_ref()).unwrap();
+    assert_eq!(encoded["stops_one_task"], json!(true));
+    encoded.as_object_mut().unwrap().remove("stops_one_task");
+    assert!(
+        !serde_json::from_value::<Resident>(encoded)
+            .unwrap()
+            .stops_one_task
+    );
+    assert_eq!(
+        serde_json::to_value(InputPayload::StopTask("call".into())).unwrap(),
+        json!({"StopTask": "call"})
     );
 }
 

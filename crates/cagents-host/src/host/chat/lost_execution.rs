@@ -145,6 +145,119 @@ pub(in crate::host) fn fence_lost_automation(
     Ok(nothing_runs(host, session)?.then_some(LostHolderFence(fence)))
 }
 
+/// Holds an automation's unconfirmed launch from an earlier daemon while its
+/// close retires `agent_launches` and closes the agent, when nothing of that
+/// launch still runs. `None` leaves it to the ordinary close or retry.
+pub(in crate::host) fn fence_lost_automation_launch(
+    host: &SharedHost,
+    agent_id: crate::model::AgentId,
+    session: &Session,
+    console: Option<&crate::model::TerminalSession>,
+) -> Result<Option<LostHolderFence>, String> {
+    let Ok(fence) = reserve_unhosted_allocation(host, session, console) else {
+        return Ok(None);
+    };
+    let proof = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if !claimed_for_close(&state, session) {
+            return Ok(None);
+        }
+        state.proof().clone()
+    };
+    Ok(what_holds_for_launch(host, agent_id, session, &proof)?
+        .is_none()
+        .then_some(LostHolderFence(fence)))
+}
+
+fn what_holds_for_launch(
+    host: &SharedHost,
+    agent_id: crate::model::AgentId,
+    session: &Session,
+    proof: &HostSessionProof,
+) -> Result<Option<Holds>, String> {
+    let Some(saved_proof) = session.proof.as_ref().filter(|saved| saved.is_complete()) else {
+        return Ok(Some(Holds::Unproved));
+    };
+    if saved_proof == proof {
+        return Ok(Some(Holds::InProgress));
+    }
+    if host.execution_startups().contains_key(&agent_id) {
+        return Ok(Some(Holds::LaunchUnconfirmed));
+    }
+    {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if codex_terminal_owner(&state, session).is_some()
+            || state.chat_handoffs.contains_key(&session.id)
+            || state.native_actor_startups.values().any(|startup| {
+                startup.source.id == session.id || startup.requested.id == session.id
+            })
+        {
+            return Ok(Some(Holds::InProgress));
+        }
+    }
+    if has_native_owner(session).map_err(|error| error.message)? {
+        return Ok(Some(Holds::InProgress));
+    }
+    // A bare socket without a holder record on the same boot may belong to a
+    // helper killed after spawning its provider and before writing `<id>.json`.
+    if saved_proof.boot_id == proof.boot_id {
+        let directory = crate::daemon::holder_registry::directory(
+            crate::daemon::holder_registry::Kind::Native,
+        )?;
+        let socket = crate::daemon::holder_registry::socket(&directory, session.id);
+        match std::fs::symlink_metadata(&socket) {
+            Ok(_) => {
+                // If `<id>.json` is present as a regular file, `has_native_owner`
+                // above already validated it and proved the holder/provider dead.
+                let record = socket.with_extension("json");
+                if !matches!(
+                    std::fs::symlink_metadata(&record),
+                    Ok(meta) if meta.file_type().is_file()
+                ) {
+                    return Ok(Some(Holds::Unproved));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Ok(Some(Holds::Unproved)),
+        }
+    }
+    let owners = {
+        let registry = crate::host::agent_execution::registry(host)?;
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        if registry.agent_for_session(session.id)?.is_some() {
+            return Ok(Some(Holds::LaunchUnconfirmed));
+        }
+        let matches_own_launch = matches!(
+            registry.pending_agent_launch(agent_id)?,
+            Some(crate::agent_execution::HostedSession::Chat(pending))
+                if crate::agent_execution::same_chat_process(&pending, session)
+        );
+        if !matches_own_launch {
+            return Ok(Some(Holds::LaunchUnconfirmed));
+        }
+        registry.native_actor_owners_of(session.id)
+    };
+    use crate::host::upgrade_inspect::ExecutionEnd;
+    match crate::host::upgrade_inspect::execution_end(session, &proof.boot_id, owners, None) {
+        ExecutionEnd::Ended => {}
+        ExecutionEnd::Running => return Ok(Some(Holds::Running)),
+        ExecutionEnd::Starting => return Ok(Some(Holds::Starting)),
+        ExecutionEnd::Unproved => return Ok(Some(Holds::Unproved)),
+    }
+    match session
+        .owned_codex_listener
+        .as_ref()
+        .filter(|_| session.owns_codex_listener())
+    {
+        Some(listener)
+            if owned_listener::served(&listener.socket).map_err(|error| error.to_string())? =>
+        {
+            Ok(Some(Holds::Running))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Lets go of what was kept for `session` until its helper answered, once its
 /// close or release is saved. The caller still claims the conversation.
 pub(in crate::host) fn let_go_of_lost(host: &SharedHost, session: &Session) {
