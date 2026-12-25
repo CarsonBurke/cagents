@@ -260,16 +260,12 @@ assert set(resumed) <= {saved["thread"], saved["child"]}, resumed
     exit 0
 fi
 if [ "${VARIANT:-}" = diverged ]; then
-    # Nothing holds the daemon, so its refusal arrives at once.
+    # Nothing holds the daemon, so its refusal arrives at once, and the
+    # composer says it with the daemon's own reason.
     diverge
     "$ne" drive key Return >/dev/null
     sleep 5
     shot refused
-    # Open the report's details, which carry the daemon's own reason.
-    at=$(locate 'Details')
-    [ -n "$at" ] || { echo 'Could not locate the report details.' >&2; exit 1; }
-    "$ne" drive click "$at" >/dev/null
-    shot refused-details
     converge
     composer
     "$ne" drive key Return >/dev/null
