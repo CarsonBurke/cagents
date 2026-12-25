@@ -511,6 +511,7 @@ impl Server {
             // process's policy is in place.
             delegation_restrictions: Some(self.actor.delegation_restrictions()),
             record_changes: self.actor.record_changes(),
+            preserves_tool_rules: self.actor.preserves_tool_rules(),
             work_hold: Some(work_hold),
             account_reports,
             side_answers,
@@ -1683,6 +1684,7 @@ impl Server {
             self.published_exit_queue,
             recovery.as_deref() == Some(snapshot.queued_messages.as_slice()),
             self.actor.stopped_claude_settings(),
+            self.actor.stopped_antigravity_settings(),
             #[cfg(target_os = "macos")]
             self.actor.detached_cleanup_proved(),
         )?;

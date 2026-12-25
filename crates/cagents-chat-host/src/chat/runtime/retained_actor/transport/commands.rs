@@ -1435,12 +1435,15 @@ impl RemoteActor {
         })
     }
     pub(in crate::chat::runtime) fn supports_provider_retirement(&self) -> bool {
-        self.0.identity.record.build.as_ref().is_some_and(|build| {
+        let retires = self.0.identity.record.build.as_ref().is_some_and(|build| {
             build
                 .capabilities
                 .iter()
                 .any(|capability| capability == PROVIDER_RETIREMENT)
-        })
+        });
+        retires
+            && (self.0.source.launch.provider != crate::agent::Provider::Antigravity
+                || self.state().preserves_tool_rules)
     }
 
     pub(in crate::chat::runtime) fn try_retire_idle_provider(

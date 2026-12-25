@@ -206,7 +206,7 @@ pub(super) type SettingsDocument = serde_json::Map<String, serde_json::Value>;
 /// The policy actually prepared for this actor, before the provider answers.
 /// A private settings snapshot keeps the original tool rules and sandbox as
 /// well as the mode. None means the bypass launch used live account settings.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct StartupPermissionPolicy {
     pub(super) mode: String,
     pub(super) pinned: Option<Arc<SettingsDocument>>,
@@ -220,6 +220,15 @@ impl StartupPermissionPolicy {
     pub fn preserves_tool_rules(&self) -> bool {
         self.pinned.is_some()
     }
+}
+
+/// What a conversation whose provider ended starts with again, however the
+/// account's settings changed since.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ResumeSettings {
+    pub policy: StartupPermissionPolicy,
+    pub model: Option<String>,
+    pub reasoning: Option<String>,
 }
 
 /// The permission policy of a conversation that asks, decided before its

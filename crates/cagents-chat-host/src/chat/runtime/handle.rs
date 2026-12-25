@@ -957,10 +957,7 @@ impl Handle {
                             .native_continuity,
                         crate::chat::NativeContinuity::Durable { .. }
                     );
-                owned_codex
-                    || self
-                        .antigravity_startup_policy()
-                        .is_some_and(|policy| policy.preserves_tool_rules())
+                owned_codex || local.preserves_tool_rules()
             }
         }
     }

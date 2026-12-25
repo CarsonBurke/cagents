@@ -2230,6 +2230,34 @@ impl LocalHandle {
             .unwrap_or_else(|p| p.into_inner())
             .claude_settings()
     }
+    /// None too where the provider ended in a mode it had not confirmed.
+    pub(super) fn stopped_antigravity_settings(
+        &self,
+    ) -> Option<super::super::protocol::acp::antigravity::ResumeSettings> {
+        let policy = self
+            .0
+            .stopped_continuity
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .antigravity_policy()?;
+        let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        Some(super::super::protocol::acp::antigravity::ResumeSettings {
+            policy,
+            model: state.selected_model.clone(),
+            reasoning: state.reasoning.clone(),
+        })
+    }
+    /// Whether the provider runs under permission rules of its own, which it
+    /// can be started with again, rather than under the account's.
+    pub(super) fn preserves_tool_rules(&self) -> bool {
+        self.0
+            .provider_policy
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .antigravity_startup
+            .as_ref()
+            .is_some_and(|policy| policy.preserves_tool_rules())
+    }
     /// When the latest turn and its delegated work finished, in daemon Unix
     /// milliseconds; absent while a turn runs or before the first one ends.
     /// Like [`Self::failure`], this reads no transcript.

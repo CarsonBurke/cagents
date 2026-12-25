@@ -102,7 +102,16 @@ fn start(
     meanwhile: impl FnOnce(),
     notify: impl Fn(Update) + Send + Sync + 'static,
 ) -> Owner {
-    let (spec, adapter) = chat::protocol::create_for_start(&source.launch).unwrap();
+    let created = chat::protocol::create_for_start(&source.launch).unwrap();
+    start_created(source, created, meanwhile, notify)
+}
+
+fn start_created(
+    source: &chat::Session,
+    (spec, adapter): (ProcessSpec, Box<dyn chat::protocol::Adapter>),
+    meanwhile: impl FnOnce(),
+    notify: impl Fn(Update) + Send + Sync + 'static,
+) -> Owner {
     let prepared = chat::protocol::Prepared::of(&source.launch, adapter.as_ref()).unwrap();
     assert!(private_settings(&spec.arguments, &source.launch).is_none());
     drop(adapter);
@@ -195,6 +204,7 @@ fn a_helper_writes_and_keeps_the_settings_its_antigravity_process_was_started_wi
     );
     let restrictions = || owner.0.delegation_restrictions();
     assert_eq!(restrictions(), [Restriction::StrictReview]);
+    assert!(owner.0.supports_provider_retirement());
 
     // It switches to a process that approves everything and back to one that
     // asks under the same rules, each with only its own settings.
@@ -218,14 +228,120 @@ fn a_helper_writes_and_keeps_the_settings_its_antigravity_process_was_started_wi
     assert!(!first.exists());
     // The bypass keeps the account's rules, and only those.
     assert_eq!(restrictions(), [Restriction::PermissionRules]);
+    // Nothing would keep those from changing while its process is parked.
+    assert!(!owner.0.supports_provider_retirement());
     let asking = switch("default", 3);
     let second = private_settings(&asking, &source.launch).expect("the chat asks again");
     assert_eq!(settings_in(&second)["toolPermission"], "strict");
     assert_eq!(restrictions(), [Restriction::StrictReview]);
+    assert!(owner.0.supports_provider_retirement());
 
     owner.0.close().unwrap();
     owner.0.finish_close().unwrap();
     assert!(!second.exists());
+}
+
+/// What the conversation ran under outlives its helper, for the one that goes
+/// on with it after its idle process was parked.
+#[test]
+fn a_parked_conversation_goes_on_under_the_settings_it_had() {
+    if isolated() {
+        return;
+    }
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let source = source(&root);
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, source.proof.as_ref().unwrap()).unwrap();
+    save_settings(&root, "strict");
+    let owner = start(&source, || {}, |_| {});
+    owner
+        .0
+        .submit(
+            None,
+            Command::Prompt {
+                text: "Remember this".into(),
+                attachments: Vec::new(),
+                mode: chat::PromptMode::Send,
+            },
+        )
+        .unwrap();
+    eventually(&owner.0, |state| state.finished_at.is_some());
+    let choose = |choice: Command, taken: fn(&Snapshot) -> bool| {
+        owner.0.submit(None, choice).unwrap();
+        eventually(&owner.0, |_| taken(&owner.0.snapshot(None).unwrap()));
+    };
+    choose(
+        Command::SetPermissionMode {
+            mode: "plan".into(),
+        },
+        |snapshot| snapshot.permission_mode.as_deref() == Some("plan"),
+    );
+    choose(
+        Command::SetModel {
+            model: "gemini-3.8-flash".into(),
+            reasoning: Some("medium".into()),
+        },
+        |snapshot| {
+            snapshot.selected_model.as_deref() == Some("gemini-3.8-flash")
+                && snapshot.reasoning.as_deref() == Some("medium")
+        },
+    );
+    eventually(&owner.0, |state| {
+        owner
+            .0
+            .try_retire_idle_provider(state.generation, DetachedWork::Spare)
+            .map_err(RetirementUnconfirmed::wait)
+            .unwrap()
+    });
+    owner.0.finish_close().unwrap();
+
+    // The account approves everything by the time the conversation goes on.
+    save_settings(&root, "always-proceed");
+    let inspection =
+        RemoteActor::inspect_retained_retirement(&owner.0.0.identity.record, &owner.0.0.proof)
+            .unwrap();
+    let RetirementInspection::Verified(retired) = inspection else {
+        panic!("the parked conversation left no proof of its end");
+    };
+    let kept = retired.antigravity_settings().expect("what it ran under");
+    assert_eq!(kept.policy.mode(), "plan");
+    assert_eq!(kept.model.as_deref(), Some("gemini-3.8-flash"));
+    assert_eq!(kept.reasoning.as_deref(), Some("medium"));
+
+    let mut next = source.clone();
+    next.id = crate::model::TerminalId::new();
+    next.launch
+        .session_id
+        .clone_from(&retired.receipt().confirmed_session);
+    assert!(next.launch.session_id.is_some());
+    assert!(chat::apply_native_permission_mode(
+        &mut next.launch.recipe,
+        next.launch.provider,
+        kept.policy.mode(),
+    ));
+    let created =
+        chat::protocol::create_for_antigravity_policy_resume(&next.launch, &kept.policy).unwrap();
+    let before = launches(&root).len();
+    let successor = start_created(&next, created, || {}, |_| {});
+    let started = launches(&root);
+    assert_eq!(started.len(), before + 1, "{started:?}");
+    let private = private_settings(&started[before], &next.launch).expect("the chat still asks");
+    assert_eq!(settings_in(&private)["toolPermission"], "strict");
+    assert_eq!(
+        settings_in(&private)["permissions"]["deny"],
+        json!(["command(example)"])
+    );
+    let snapshot = successor.0.snapshot(None).unwrap();
+    assert_eq!(snapshot.permission_mode.as_deref(), Some("plan"));
+    assert_eq!(
+        successor.0.delegation_restrictions(),
+        [Restriction::StrictReview]
+    );
+    assert_eq!(
+        successor.0.state().confirmed_session,
+        next.launch.session_id
+    );
 }
 
 /// What the conversation's work is listed from reaches a daemon that doesn't

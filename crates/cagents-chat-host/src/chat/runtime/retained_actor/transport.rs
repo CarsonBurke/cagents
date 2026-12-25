@@ -451,6 +451,11 @@ pub struct Resident {
     /// read it. A helper that predates it reports none, and serves none.
     #[serde(default)]
     pub record_changes: u64,
+    /// Whether the provider can be started again with the permission rules it
+    /// runs under, which an Antigravity conversation is only parked with. A
+    /// helper that predates it reports false.
+    #[serde(default)]
+    pub preserves_tool_rules: bool,
     /// What holds the conversation, by name. A helper that predates it
     /// reports none; see [`Resident::work_hold`].
     #[serde(default)]
@@ -1120,6 +1125,7 @@ impl RemoteActor {
             ended_turn: None,
             delegation_restrictions: Some(Vec::new()),
             record_changes: 0,
+            preserves_tool_rules: false,
             work_hold: None,
             account_reports: Vec::new(),
             side_answers: Vec::new(),
