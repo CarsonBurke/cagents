@@ -1156,6 +1156,115 @@ fn a_daemon_that_leaves_what_a_newer_version_saved_is_named_for_it() {
     ));
 }
 
+/// An installation with one folder per version, each with its programs.
+fn installation(versions: &[&str]) -> (tempfile::TempDir, PathBuf) {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    fs::write(root.join(".cagents-install-root"), "cagents install root\n").unwrap();
+    fs::create_dir(root.join("versions")).unwrap();
+    for folder in [root.clone(), root.join("versions")] {
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    for version in versions {
+        let bin = root.join("versions").join(version).join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        for program in ["cagents", "cagentsd"] {
+            fs::write(bin.join(program), "").unwrap();
+        }
+    }
+    (folder, root)
+}
+
+#[test]
+fn an_installation_starts_its_selected_version_whichever_one_asks() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let (_folder, root) = installation(&["0.2.20", "0.2.21", "0.2.22"]);
+    let daemon = |version: &str| root.join("versions").join(version).join("bin/cagentsd");
+    let window = root.join("versions/0.2.20/bin/cagents");
+    // Nothing is selected, so all that is left is the program that asks.
+    assert_eq!(startable_daemons(&window).unwrap(), [daemon("0.2.20")]);
+
+    symlink("versions/0.2.22", root.join("current")).unwrap();
+    assert_eq!(startable_daemons(&window).unwrap(), [daemon("0.2.22")]);
+    symlink("versions/0.2.21", root.join("previous")).unwrap();
+    assert_eq!(
+        startable_daemons(&window).unwrap(),
+        [daemon("0.2.22"), daemon("0.2.21")]
+    );
+    // A selected version that has gone leaves the one before it.
+    fs::remove_dir_all(root.join("versions/0.2.22")).unwrap();
+    assert_eq!(startable_daemons(&window).unwrap(), [daemon("0.2.21")]);
+}
+
+#[test]
+fn a_program_outside_an_installation_starts_the_daemon_beside_it() {
+    let folder = tempfile::tempdir().unwrap();
+    let program = folder.path().join("cagents");
+    std::fs::write(&program, "").unwrap();
+    assert!(matches!(
+        startable_daemons(&program),
+        Err(HostedTerminalStartError::HostBinaryMissing(_))
+    ));
+    let beside = folder.path().join("cagentsd");
+    std::fs::write(&beside, "").unwrap();
+    assert_eq!(startable_daemons(&program).unwrap(), [beside]);
+}
+
+#[test]
+fn the_version_before_starts_only_if_the_selected_one_cannot_run() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let daemons = [PathBuf::from("selected"), PathBuf::from("before")];
+    let started = |first: fn() -> HostedTerminalStartError| {
+        let mut tried = Vec::new();
+        let result = start_first_that_runs(&daemons, |daemon| {
+            tried.push(daemon.to_owned());
+            if tried.len() == 1 {
+                Err(first())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(result.is_ok(), tried.len() == 2, "{result:?}");
+        tried.len()
+    };
+    fn exited(status: i32) -> HostedTerminalStartError {
+        HostedTerminalStartError::HostExited {
+            path: "daemon.sock".into(),
+            status: ExitStatus::from_raw(status),
+        }
+    }
+
+    // A library is missing, or it was built for another processor.
+    assert_eq!(started(|| exited(127 << 8)), 2);
+    assert_eq!(started(|| exited(libc::SIGILL)), 2);
+    assert_eq!(
+        started(|| HostedTerminalStartError::LaunchHost {
+            path: "selected".into(),
+            source: io::Error::from_raw_os_error(libc::ENOEXEC),
+        }),
+        2
+    );
+    // It ran and says no, somebody ended it, or there is no room for another
+    // process just now.
+    assert_eq!(started(|| exited(1 << 8)), 1);
+    assert_eq!(
+        started(|| exited(i32::from(crate::daemon::NEWER_STORE_EXIT) << 8)),
+        1
+    );
+    assert_eq!(started(|| exited(libc::SIGKILL)), 1);
+    assert_eq!(
+        started(|| HostedTerminalStartError::LaunchHost {
+            path: "selected".into(),
+            source: io::Error::from_raw_os_error(libc::EAGAIN),
+        }),
+        1
+    );
+}
+
 #[test]
 fn a_daemon_that_needs_a_newer_version_is_not_started_again_without_a_scope() {
     let directory = tempfile::tempdir().unwrap();

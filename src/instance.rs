@@ -69,6 +69,7 @@ pub use daemon_admission::DAEMON_FENCE_ENV;
 pub use daemon_admission::DaemonAdmissionGuard;
 pub use daemon_admission::DaemonStillStarting;
 #[doc(hidden)]
+pub(crate) use daemon_admission::has_inherited_fence;
 pub use daemon_admission::inherit_daemon_fence;
 pub(crate) use daemon_admission::{LaunchFence, daemon_launch_is_updating};
 
