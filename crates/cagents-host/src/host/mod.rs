@@ -1885,6 +1885,13 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             .unwrap_or_else(|p| p.into_inner())
             .startup_recovery()
             .is_some();
+    if recovered_prepared {
+        // Nothing starts them later: the recovery's report says so too.
+        tracing::warn!(
+            "messages between sessions, scheduled runs, automations and the Work board are off \
+             after recovering an update; they start with the next start of this daemon"
+        );
+    }
     if !recovery_only
         && let Err(error) = account_lifecycle::repair_released_home_markers(Arc::downgrade(&host))
     {
