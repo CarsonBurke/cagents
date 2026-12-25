@@ -34,6 +34,7 @@ mod view;
 pub use device_host::{EarlierSaves, SelectedDevice, UnreachableDevice};
 pub use file_host::{DeviceFiles, FileHost};
 pub use match_target::{MatchMiss, MatchTarget};
+pub use runtime::ClosingSave;
 pub use trail::Travel;
 pub use typing::LineEdit;
 #[cfg(test)]
@@ -1574,6 +1575,9 @@ const UNCONFIRMED_SAVE: &str = "Your last save is in the file, but it might not 
 /// Why a save was refused: the file changed after the buffer read it.
 const SAVE_CONFLICT: &str = "The file changed on disk after it was opened.";
 const DEVICE_SAVE_CONFLICT: &str = "The file changed on the device after it was opened.";
+/// The same, noticed before any save.
+const NEWER_ON_DISK: &str =
+    "The file has changed since this text was written. Overwriting replaces that newer version.";
 
 /// Why the open file can no longer be read as its buffer's text.
 #[derive(Debug, Clone, PartialEq, Eq)]
