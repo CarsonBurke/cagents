@@ -1781,6 +1781,22 @@ impl SidebarState {
         }
     }
 
+    /// Marks what was just opened in `key`, unless the panel shows another
+    /// worktree, whose file of the same name it is not.
+    fn select_opened(
+        &mut self,
+        key: &ActiveWorktreeKey,
+        path: &RepoPath,
+        basis: Option<DiffBasis>,
+    ) {
+        if self.is_primary_worktree(key) {
+            self.worktree_view.panel_selection = Some(PanelSelection {
+                path: path.clone(),
+                basis,
+            });
+        }
+    }
+
     pub fn directory_is_expanded(&self, path: &RepoPath) -> bool {
         self.worktree_view.expanded_directories.contains(path)
     }
@@ -2609,46 +2625,36 @@ impl SidebarState {
                     .or_default();
                 toggle_folded(collapsed, path, innermost);
             }
-            SidebarAction::OpenFile { path, .. } => {
-                self.worktree_view.panel_selection = Some(PanelSelection {
-                    path: path.clone(),
-                    basis: None,
-                });
-            }
-            SidebarAction::OpenChange { path, area, .. } => {
-                self.worktree_view.panel_selection = Some(PanelSelection {
-                    path: path.clone(),
-                    basis: Some(if *area == ChangeArea::Staged {
-                        DiffBasis::HeadToIndex
-                    } else {
-                        DiffBasis::IndexToWorktree
-                    }),
-                });
+            SidebarAction::OpenFile { key, path } => self.select_opened(key, path, None),
+            SidebarAction::OpenChange { key, path, area } => {
+                let basis = if *area == ChangeArea::Staged {
+                    DiffBasis::HeadToIndex
+                } else {
+                    DiffBasis::IndexToWorktree
+                };
+                self.select_opened(key, path, Some(basis));
             }
             SidebarAction::OpenBranchFile {
+                key,
                 path,
                 base_ref,
                 head,
                 merge_base,
                 ..
             } => {
-                self.worktree_view.panel_selection = Some(PanelSelection {
-                    path: path.clone(),
-                    basis: Some(DiffBasis::MergeBaseToHead {
-                        base_ref: base_ref.clone(),
-                        head: head.clone(),
-                        merge_base: merge_base.clone(),
-                    }),
-                });
+                let basis = DiffBasis::MergeBaseToHead {
+                    base_ref: base_ref.clone(),
+                    head: head.clone(),
+                    merge_base: merge_base.clone(),
+                };
+                self.select_opened(key, path, Some(basis));
             }
-            SidebarAction::OpenCommitFile { oid, path, .. } => {
-                self.worktree_view.panel_selection = Some(PanelSelection {
-                    path: path.clone(),
-                    basis: Some(DiffBasis::CommitToParent {
-                        oid: oid.clone(),
-                        parent: None,
-                    }),
-                });
+            SidebarAction::OpenCommitFile { key, oid, path } => {
+                let basis = DiffBasis::CommitToParent {
+                    oid: oid.clone(),
+                    parent: None,
+                };
+                self.select_opened(key, path, Some(basis));
             }
             SidebarAction::CommitMessageChanged { key, message } => {
                 self.fill_commit_draft_for(key, message);

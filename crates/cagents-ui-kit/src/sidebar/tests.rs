@@ -18280,6 +18280,27 @@ fn source_control_selection_tracks_comparison_changes_for_the_same_file() {
 }
 
 #[test]
+fn a_file_opened_in_another_worktree_leaves_the_panels_selection() {
+    let mut state = SidebarState::default();
+    assert!(state.sync_active_worktree(&panel_model(), &focus_on(&main_key())));
+    let open = |key| SidebarAction::OpenChange {
+        key,
+        path: repo_path("src/app.rs"),
+        area: ChangeArea::Unstaged,
+    };
+    state.apply(&open(fix_key()));
+    assert_eq!(state.worktree_view.panel_selection, None);
+    state.apply(&open(main_key()));
+    assert_eq!(
+        state.worktree_view.panel_selection,
+        Some(PanelSelection {
+            path: repo_path("src/app.rs"),
+            basis: Some(DiffBasis::IndexToWorktree),
+        })
+    );
+}
+
+#[test]
 fn rebinding_scopes_panel_drafts_and_restores_the_worktrees_commit_draft() {
     let model = panel_model();
     let mut state = SidebarState::default();
