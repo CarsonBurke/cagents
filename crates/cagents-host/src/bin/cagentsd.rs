@@ -152,6 +152,10 @@ fn main() -> std::process::ExitCode {
         };
     }
     if matches.get_flag("prepare-update") {
+        // The service started it, and has nobody to read what it prints.
+        cagents::instance::install_panic_hook("cagentsd");
+        let _trace_writer =
+            cagents::diagnostics::install_daemon_tracing("cagentsd=info,cagents=info,warn");
         return cagents_host::host::next_version::prepare(
             matches
                 .get_one::<std::path::PathBuf>("from")
