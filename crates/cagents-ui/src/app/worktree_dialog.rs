@@ -1939,7 +1939,7 @@ mod tests {
 
         let refusal = WorktreeInputError::from_resolution(
             &ValidationError::InvalidBase(
-                "The branch main already exists. Clear the base to use the branch as it is, or choose another name to start a new branch from this base"
+                "An existing branch keeps its history; clear the base override or choose a new branch"
                     .into(),
             )
             .into(),

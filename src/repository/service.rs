@@ -3429,36 +3429,10 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             candidates.pop()
         };
         let existing = local.is_some() || selected_remote.is_some();
-        let typed_base = input.base.trim();
-        if existing && !typed_base.is_empty() {
-            // A creation that stopped keeps the branch it made from this
-            // base, so asking again for the same means that branch.
-            let at_base = match local {
-                Some(local) if selected_remote.is_none() => {
-                    let base = self.resolve_worktree_base(
-                        &repository,
-                        typed_base,
-                        &refs,
-                        &remotes,
-                        cancellation,
-                    )?;
-                    self.resolve_optional_revision(
-                        &repository,
-                        &base.revision_argument(),
-                        cancellation,
-                    )?
-                    .as_ref()
-                        == Some(&local.oid)
-                }
-                _ => false,
-            };
-            if !at_base {
-                return Err(ValidationError::InvalidBase(format!(
-                    "The branch {} already exists. Clear the base to use the branch as it is, or choose another name to start a new branch from this base",
-                    branch.as_str()
-                ))
-                .into());
-            }
+        if existing && !input.base.trim().is_empty() {
+            return Err(ValidationError::InvalidBase(
+                "An existing branch keeps its history; clear the base override or choose a new branch".into()
+            ).into());
         }
         let listed = self.list_worktrees(&repository, cancellation)?;
         let (base, track) = if let Some((remote, name)) = selected_remote {
@@ -3468,9 +3442,15 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             )
         } else if local.is_some() {
             (BaseRevision::LocalBranch(branch.clone()), false)
-        } else if !typed_base.is_empty() {
+        } else if !input.base.trim().is_empty() {
             (
-                self.resolve_worktree_base(&repository, typed_base, &refs, &remotes, cancellation)?,
+                self.resolve_worktree_base(
+                    &repository,
+                    input.base.trim(),
+                    &refs,
+                    &remotes,
+                    cancellation,
+                )?,
                 false,
             )
         } else {
