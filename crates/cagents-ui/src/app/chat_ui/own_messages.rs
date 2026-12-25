@@ -201,6 +201,8 @@ impl Cagents {
             }
             return Task::none();
         }
+        // Beyond rows kept over a reconnect is what the new one has loaded.
+        runtime.let_go_of_kept_place();
         let beyond = match side {
             Side::Earlier => runtime.snapshot.has_earlier || runtime.snapshot.history.earlier() > 0,
             Side::Later => runtime.snapshot.has_later,

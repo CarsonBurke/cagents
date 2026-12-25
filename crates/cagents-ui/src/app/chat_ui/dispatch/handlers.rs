@@ -846,10 +846,11 @@ impl Cagents {
     /// Takes the reader to the end of the conversation, where the message
     /// they just sent and its answer appear. What arrives without their
     /// asking leaves them where they are reading.
-    pub(super) fn follow_sent_message(&mut self, target: Target) -> Task<Message> {
+    pub(in crate::app::chat_ui) fn follow_sent_message(&mut self, target: Target) -> Task<Message> {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
+        runtime.let_go_of_kept_place();
         if runtime.selected_subagent.is_some() {
             // The message is in the main transcript: it waits there for the
             // reader's return, and the subagent's keeps their place.
@@ -1031,6 +1032,21 @@ impl Cagents {
             return Task::none();
         }
         let current_layout = scroll.history_layout() == Some(runtime.history_layout());
+        if runtime.kept_place.is_some() {
+            // Nothing is loaded beside rows kept over a reconnect. Moving
+            // among them is what the next step looks for, and their end leads
+            // to the newest messages.
+            if direction.is_some() {
+                runtime.find_navigation.cancel();
+            }
+            if current_layout {
+                runtime.scroll = scroll;
+                if scroll.at_bottom() {
+                    return self.handle_chat_action(Action::Latest(target));
+                }
+            }
+            return Task::none();
+        }
         let hold_requested = !runtime.window_held
             && runtime.visible.load(Ordering::Relaxed)
             && direction.is_some()

@@ -626,6 +626,9 @@ pub enum Action {
     /// Goes on toward the turn that filed a candidate, by the ticket of the
     /// press that asked, with what the daemon said of where it is.
     SeekFiledTurn(u64, Option<Result<Option<Box<chat::find::Found>>, String>>),
+    /// Goes on toward the place kept over a reconnect, with what the daemon
+    /// said of where it is.
+    SeekKeptPlace(Target, Option<kept_place::Answer>),
     /// The first and last item on screen, where a search starts from.
     FindFrom(Target, Option<(String, String)>),
     /// Where the person's own message beyond the loaded window is, by the
@@ -909,6 +912,7 @@ impl Action {
             | Self::FindGroups(target, ..)
             | Self::FindWhole(target, ..)
             | Self::FindFrom(target, ..)
+            | Self::SeekKeptPlace(target, ..)
             | Self::OwnMessage(target, ..)
             | Self::FindRoomChanged(target, ..)
             | Self::FindRoomSettled(target)
@@ -1220,6 +1224,7 @@ impl Action {
             Self::FindGroups(..) => "FindGroups",
             Self::FindWhole(..) => "FindWhole",
             Self::SeekFiledTurn(..) => "SeekFiledTurn",
+            Self::SeekKeptPlace(..) => "SeekKeptPlace",
             Self::FindFrom(..) => "FindFrom",
             Self::OwnMessage(..) => "OwnMessage",
             Self::FindTryAgain(..) => "FindTryAgain",
@@ -1339,6 +1344,7 @@ impl Action {
                 | Self::FindGroups(..)
                 | Self::FindWhole(..)
                 | Self::SeekFiledTurn(..)
+                | Self::SeekKeptPlace(..)
                 | Self::FindFrom(..)
                 | Self::OwnMessage(..)
                 // The sensor reports a size once.

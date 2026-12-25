@@ -194,6 +194,7 @@ mod flow_layout;
 mod frozen_source_tests;
 pub(super) mod images;
 mod kept_draft;
+mod kept_place;
 pub(in crate::app) mod limit_wait;
 mod reported_reset;
 use kept_draft::ConfirmedLoss;
@@ -4796,6 +4797,8 @@ pub(super) struct Runtime {
     /// The conversation index the window was last moved to, while the
     /// reader is still in the unloaded history around it.
     sought: Option<u64>,
+    /// The rows a reader far back keeps while a new connection loads them.
+    kept_place: Option<kept_place::KeptPlace>,
     /// The message of their own the reader is on the way to.
     own_message: Option<own_messages::Going>,
     /// The conversation's window was last told to stay with the reader
