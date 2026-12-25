@@ -1324,6 +1324,27 @@ impl Codex {
         Ok(())
     }
 
+    /// What a fork of this thread is told, but for where it ends. Codex would
+    /// start it on the account's default model, effort and speed, and make a
+    /// sandbox that lets it write read-only without word of the project's
+    /// trust. The approval policy it keeps by itself.
+    pub(super) fn fork_params(&self) -> Value {
+        let mut config = json!({});
+        if let Some(projects) = &self.projects {
+            config["projects"] = projects.clone();
+        }
+        if let Some(effort) = &self.reasoning {
+            config[REASONING_EFFORT_KEY] = json!(effort);
+        }
+        json!({
+            "threadId": self.thread,
+            "excludeTurns": true,
+            "model": self.selected,
+            "serviceTier": self.service_tier,
+            "config": config,
+        })
+    }
+
     pub(super) fn call(
         &mut self,
         step: &mut Step,

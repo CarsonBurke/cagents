@@ -5434,6 +5434,39 @@ fn queue_mutations_and_forks_use_exact_provider_identifiers() {
     assert_eq!(response.writes[0]["method"], "thread/unsubscribe");
 }
 
+/// Codex gives a fork the account's defaults for whatever it isn't told.
+#[test]
+fn a_fork_keeps_the_settings_of_the_chat_it_came_from() {
+    let mut adapter = adapter();
+    adapter.projects = Some(json!({"/work":{"trust_level":"trusted"}}));
+    adapter.service_tier = Some("fast".into());
+    adapter.fast_models.insert("model".into());
+    adapter.models[0].reasoning = vec!["high".into()];
+    // Chosen for the next message, so that Codex hasn't heard of it yet.
+    adapter
+        .command(Command::SetModel {
+            model: "model".into(),
+            reasoning: Some("high".into()),
+        })
+        .unwrap();
+    let fork = adapter.command(Command::Branch { id: None }).unwrap();
+    assert_eq!(fork.writes[0]["method"], "thread/fork");
+    assert_eq!(
+        fork.writes[0]["params"],
+        json!({
+            "threadId":"thread-exact",
+            "lastTurnId":null,
+            "excludeTurns":true,
+            "model":"model",
+            "serviceTier":"fast",
+            "config":{
+                "projects":{"/work":{"trust_level":"trusted"}},
+                "model_reasoning_effort":"high",
+            },
+        })
+    );
+}
+
 #[test]
 fn child_listing_recovers_newest_first_descendants_without_trusting_foreign_threads() {
     let mut adapter = adapter();
