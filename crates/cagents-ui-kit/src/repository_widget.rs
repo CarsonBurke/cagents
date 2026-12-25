@@ -104,11 +104,11 @@ use crate::{
     lsp::{LspCompletionItem, LspDocumentId, LspPosition, LspRange, LspTextEdit},
     model::{CardId, RepositoryView},
     repository::{
-        CancellationToken, ChangeArea, ChangeKind, ChangedPath, ConflictKind, DiffBasis,
-        DiffContent, DiffSide, FileInventoryDigest, FileInventoryRead, HistoryRequest,
-        HistoryRevision, MAX_DIFF_SIDE_BYTES, MAX_FILE_INVENTORY_OUTPUT_BYTES, ProcessFailureKind,
-        RepoPath, RepositoryError, RepositoryService, RepositorySnapshot, StatusSnapshot,
-        ValidatedRefName, WorkingFiles,
+        CancellationToken, ChangeArea, ChangeKind, ChangedPath, CommitSummary, ConflictKind,
+        DiffBasis, DiffContent, DiffSide, FileInventoryDigest, FileInventoryRead, HistoryRequest,
+        HistoryRevision, MAX_DIFF_SIDE_BYTES, MAX_FILE_INVENTORY_OUTPUT_BYTES, Oid,
+        ProcessFailureKind, RepoPath, RepositoryError, RepositoryService, RepositorySnapshot,
+        StatusSnapshot, ValidatedRefName, WorkingFiles,
     },
     ui_controls::{Icon, icon_button},
 };
@@ -2749,14 +2749,19 @@ impl Drop for DiffState {
 }
 
 /// A change on screen that Git lists no more: committed or discarded.
+///
+/// Also a commit the pane followed it to, while `HEAD`'s history is searched
+/// for that commit again.
 struct Departed {
     path: PathBuf,
     basis: DiffBasis,
     old_path: Option<PathBuf>,
     search: Search,
+    /// The commit `HEAD` named when the search began.
+    head: Option<String>,
 }
 
-/// Looking for a [`Departed`] change in the last commit.
+/// Looking for a [`Departed`] change in what is committed.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Search {
     Running,
@@ -2768,12 +2773,19 @@ enum Search {
 
 /// A comparison the pane went over to because an agent staged, unstaged or
 /// committed the change being read.
+#[derive(Debug, Clone, PartialEq)]
 struct Followed {
     path: PathBuf,
     basis: DiffBasis,
     /// The comparison the file was opened as.
     reviewed: DiffBasis,
     old_path: Option<PathBuf>,
+    /// The `HEAD` whose history was last searched for the commit `basis`
+    /// names. Another one may not have it, as after an amend.
+    head: Option<String>,
+    /// That history has neither the commit nor what it was rewritten to, and
+    /// the file has no changes either.
+    gone: bool,
 }
 
 /// A comparison kept on screen after it stopped being current.
@@ -3248,10 +3260,10 @@ pub struct RepositoryRuntime {
     pub opened_from: Option<(PathBuf, CardId)>,
     /// Selected lines on their way to a chat, until the host knows which.
     pub asking_about: Vec<String>,
-    /// The file and Changes group the host last opened a working diff of
+    /// The Changes group the host last opened a working diff of each file
     /// here from. Once the file leaves that group, as staging it does, its
-    /// review still steps through the group it was in.
-    pub review_origin: Option<(PathBuf, crate::repository::ChangeArea)>,
+    /// review still steps through the group it was in, also when gone back to.
+    pub review_origins: HashMap<PathBuf, ChangeArea>,
     /// The file whose comparison stays as chosen once staging has emptied it;
     /// see [`RepositoryRuntime::keep_comparison`].
     kept_comparison: Option<(PathBuf, DiffBasis)>,
@@ -3955,33 +3967,70 @@ fn resolve_basis(worktree: &Path, choice: CommittedChoice) -> Result<ResolvedBas
                 },
             })
         }
-        CommittedChoice::LastCommit => last_commit(worktree, None),
+        CommittedChoice::LastCommit => {
+            read_history(worktree, HistoryRevision::Head, None).map(|page| last_commit(&page))
+        }
     }
 }
 
-/// `HEAD`'s own commit against its first parent, or with `path` the last
-/// commit that changed it.
-fn last_commit(worktree: &Path, path: Option<RepoPath>) -> Result<ResolvedBasis, String> {
-    let page = RepositoryService::system("git")
+/// The latest commits `revision` reaches, or with `path` those of them that
+/// changed it, newest first.
+fn read_history(
+    worktree: &Path,
+    revision: HistoryRevision,
+    path: Option<RepoPath>,
+) -> Result<Vec<CommitSummary>, String> {
+    RepositoryService::system("git")
         .history(
             &HistoryRequest {
                 worktree: worktree.to_path_buf(),
-                revision: HistoryRevision::Head,
+                revision,
                 page: 0,
                 path,
             },
             &CancellationToken::new(),
         )
-        .map_err(|error| error.to_string())?;
-    // History is newest first, so the commit is the first entry and its first
-    // parent is what it was written against.
-    Ok(match page.first() {
-        Some(commit) => ResolvedBasis::Ready(DiffBasis::CommitToParent {
-            oid: commit.oid.clone(),
-            parent: commit.parents.first().cloned(),
-        }),
-        None => ResolvedBasis::NoCommit,
+        .map_err(|error| error.to_string())
+}
+
+/// `commit` against its first parent, which is what it was written against.
+fn commit_basis(commit: &CommitSummary) -> DiffBasis {
+    DiffBasis::CommitToParent {
+        oid: commit.oid.clone(),
+        parent: commit.parents.first().cloned(),
+    }
+}
+
+/// The newest commit of a page of history.
+fn last_commit(page: &[CommitSummary]) -> ResolvedBasis {
+    page.first().map_or(ResolvedBasis::NoCommit, |commit| {
+        ResolvedBasis::Ready(commit_basis(commit))
     })
+}
+
+/// The commit `oid`, which changed `path`, as `HEAD`'s history has it now:
+/// itself, or what an amend or a rebase made of it, which keeps its author and
+/// the time it was written. `None` when it has neither.
+fn standing_commit(
+    host: &FileHost,
+    worktree: &Path,
+    path: &Path,
+    oid: &Oid,
+) -> Result<Option<DiffBasis>, String> {
+    let commits = host.commits_of(worktree, HistoryRevision::Head, path)?;
+    if let Some(commit) = commits.iter().find(|commit| commit.oid == *oid) {
+        return Ok(Some(commit_basis(commit)));
+    }
+    let before = host.commits_of(worktree, HistoryRevision::Object { oid: oid.clone() }, path)?;
+    let Some(commit) = before.iter().find(|commit| commit.oid == *oid) else {
+        return Ok(None);
+    };
+    // Commits made within a second of each other are told apart by subject.
+    Ok(commits
+        .iter()
+        .filter(|candidate| candidate.author == commit.author && !before.contains(candidate))
+        .min_by_key(|candidate| candidate.subject != commit.subject)
+        .map(commit_basis))
 }
 
 /// The last commit that changed `path`, if it is where the change in `shown`
@@ -3998,7 +4047,7 @@ fn committed_change(
     shown: &DiffModel,
     current: Option<&str>,
 ) -> Result<ResolvedBasis, String> {
-    let found = host.last_commit_of(worktree, path)?;
+    let found = last_commit(&host.commits_of(worktree, HistoryRevision::Head, path)?);
     let ResolvedBasis::Ready(basis) = &found else {
         return Ok(found);
     };

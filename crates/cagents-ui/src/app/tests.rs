@@ -11103,6 +11103,50 @@ mod repository_clone_navigation {
         settle(&mut app, task).await;
         assert_shows(&app, card, "other.txt", &DiffBasis::IndexToWorktree);
         assert_eq!(position(&app, card), "2 of 3 unstaged");
+
+        // Back is still in that list, and so is a commit `HEAD` has left.
+        let task = app.travel(repository_widget::Travel::Back);
+        settle(&mut app, task).await;
+        assert_shows(&app, card, "current.txt", &committed);
+        assert_eq!(position(&app, card), "Committed · 3 unstaged");
+        git(&fixture, &["checkout", "-q", "--detach", "HEAD~1"]);
+        read_again(&mut app, &fixture, &key, card).await;
+        assert_shows(&app, card, "current.txt", &committed);
+        assert_eq!(position(&app, card), "No longer committed · 3 unstaged");
+        let task = app.step_review_file(card, true);
+        settle(&mut app, task).await;
+        assert_shows(&app, card, "other.txt", &DiffBasis::IndexToWorktree);
+    }
+
+    /// A new file an agent commits is still among the new ones, also when it is
+    /// gone back to.
+    #[tokio::test]
+    async fn back_to_a_new_file_an_agent_committed_goes_on_through_the_new_files() {
+        let fixture = Fixture::new().await;
+        let (mut app, first) = fixture.app(false, false).await;
+        for name in ["new-a.txt", "new-b.txt", "other.txt"] {
+            std::fs::write(fixture.root.join(name), "changed\n").unwrap();
+        }
+        let key = bind_sidebar(&mut app, &fixture, first);
+        read_again(&mut app, &fixture, &key, first).await;
+        let task = open_change(&mut app, &key, "new-a.txt", ChangeArea::Untracked);
+        settle(&mut app, task).await;
+        let card = app.workspace.focused().unwrap();
+        git(&fixture, &["add", "new-a.txt"]);
+        git(&fixture, &["commit", "-qm", "an agent's"]);
+        read_again(&mut app, &fixture, &key, card).await;
+        assert_eq!(position(&app, card), "Committed · 1 untracked");
+
+        let task = app.step_review_file(card, true);
+        settle(&mut app, task).await;
+        assert_shows(&app, card, "new-b.txt", &DiffBasis::IndexToWorktree);
+        let task = app.travel(repository_widget::Travel::Back);
+        settle(&mut app, task).await;
+        assert_eq!(
+            runtime(&app, card).selected_path(),
+            Some(Path::new("new-a.txt"))
+        );
+        assert_eq!(position(&app, card), "Committed · 1 untracked");
     }
 
     /// A file of the branch goes on to the branch's new commits, on its line.

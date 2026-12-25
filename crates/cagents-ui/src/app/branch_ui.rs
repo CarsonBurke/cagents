@@ -49,6 +49,10 @@ fn comparison_state(
         return Some(match shown {
             DiffBasis::HeadToIndex => ("Staged", "This change is staged now"),
             DiffBasis::IndexToWorktree => ("Unstaged", "This change isn’t staged any more"),
+            _ if runtime.followed_commit_is_gone() => (
+                "No longer committed",
+                "The commit this change was in isn’t on this branch any more",
+            ),
             _ => ("Committed", "This change is committed now"),
         });
     }
@@ -555,7 +559,7 @@ impl Cagents {
         if let Some(CardRuntime::Repository(runtime)) =
             card.and_then(|card| self.cards.get_mut(&card))
         {
-            runtime.review_origin = Some((origin, area));
+            runtime.review_origins.insert(origin, area);
         }
         (task, card)
     }
@@ -599,10 +603,10 @@ impl Cagents {
                         .is_some_and(|group| group.rows().iter().any(|row| row.entry.path == path))
                 };
                 let origin = runtime
-                    .review_origin
-                    .as_ref()
-                    .filter(|(origin, area)| origin == selected && *area != ChangeArea::Staged)
-                    .map(|(_, area)| *area);
+                    .review_origins
+                    .get(selected)
+                    .copied()
+                    .filter(|area| *area != ChangeArea::Staged);
                 let area = origin
                     .filter(|area| holds(*area))
                     .or_else(|| {

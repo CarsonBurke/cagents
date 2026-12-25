@@ -43,7 +43,7 @@ impl RepositoryRuntime {
             descriptor,
             opened_from: None,
             asking_about: Vec::new(),
-            review_origin: None,
+            review_origins: HashMap::new(),
             kept_comparison: None,
             departed: None,
             followed: None,
@@ -1353,10 +1353,14 @@ impl RepositoryRuntime {
         let Some(subject) = self.subject_file() else {
             return Task::none();
         };
-        let emptied =
-            !self.file_has_basis(&subject, &self.diff_basis) && self.basis_resolution.is_none();
+        let emptied = self.basis_resolution.is_none()
+            && (!self.file_has_basis(&subject, &self.diff_basis)
+                || self.followed_commit_is_gone() && subject.changed());
         if !emptied {
-            self.departed = None;
+            // The search for a commit doesn't depend on the file's status.
+            if !self.diff_basis.is_immutable() {
+                self.departed = None;
+            }
         } else if self.keeps_comparison() {
             // The rows it had aren't changes any more.
             self.stale_diff = None;
@@ -1388,7 +1392,8 @@ impl RepositoryRuntime {
     /// other changes, on the line being read, or to the file without any.
     fn leave_emptied_comparison(&mut self, subject: &RepositoryFile) {
         self.departed = None;
-        let basis = if subject.unstaged {
+        // A commit that was undone may leave its change staged beside others.
+        let basis = if subject.unstaged && !subject.staged {
             DiffBasis::IndexToWorktree
         } else {
             DiffBasis::HeadToIndex
@@ -1428,14 +1433,17 @@ impl RepositoryRuntime {
             basis,
             reviewed,
             old_path,
+            head: None,
+            gone: false,
         });
         self.restore_native_viewport();
     }
 
-    /// Looks for the change on screen, which Git no longer lists, in the last
-    /// commit that changed the file. Its rows stay on screen meanwhile. `None`
-    /// when no rows are on screen.
-    fn find_committed_change(
+    /// Looks for the change on screen in what is committed: one Git no longer
+    /// lists in the last commit that changed the file, and a commit's in the
+    /// history `HEAD` has now. Its rows stay on screen meanwhile. `None` when
+    /// no rows are on screen.
+    pub(super) fn find_committed_change(
         &mut self,
         card: CardId,
         old_path: Option<PathBuf>,
@@ -1446,9 +1454,7 @@ impl RepositoryRuntime {
         self.retain_displayed_diff();
         let shown = Arc::clone(self.shared_diff_model()?);
         let current = match &self.document {
-            DocumentState::Editable(document) if !document.dirty => {
-                Some(document.saved_text.clone())
-            }
+            DocumentState::Editable(document) => Some(document.saved_text.clone()),
             _ => None,
         };
         let path = self.selected_path()?.to_path_buf();
@@ -1460,11 +1466,18 @@ impl RepositoryRuntime {
             basis: previous.clone(),
             old_path: old_path.clone(),
             search: Search::Running,
+            head: self.list_head.clone().flatten(),
         });
         let (host, git) = (self.host.clone(), Arc::clone(&self.git));
+        let shown_basis = previous.clone();
         Some(cosmic::task::future(async move {
             let worktree = identity.worktree.clone();
-            let result = tokio::task::spawn_blocking(move || {
+            let result = tokio::task::spawn_blocking(move || -> Result<ResolvedBasis, String> {
+                if let DiffBasis::CommitToParent { oid, .. } = &shown_basis
+                    && let Some(basis) = standing_commit(&host, &worktree, &pathspec, oid)?
+                {
+                    return Ok(ResolvedBasis::Ready(basis));
+                }
                 committed_change(
                     &host,
                     git.as_ref(),
@@ -1502,21 +1515,43 @@ impl RepositoryRuntime {
         {
             return Task::none();
         }
+        // A followed commit is still what the pane compares while the file is
+        // open to edit.
+        let stays = self.shows_diff() || previous.is_immutable();
         if result.is_err()
-            && self.shows_diff()
+            && stays
             && let Some(departed) = &mut self.departed
         {
             // That says nothing about the change, so its rows stay.
             departed.search = Search::Failed;
             return Task::none();
         }
-        let old_path = self.departed.take().and_then(|departed| departed.old_path);
+        let Some(Departed { old_path, head, .. }) = self.departed.take() else {
+            return Task::none();
+        };
         let Some(subject) = self.subject_file() else {
             return Task::none();
         };
+        let found = match &result {
+            Ok(ResolvedBasis::Ready(basis)) => Some(basis),
+            _ => None,
+        };
+        // Nothing holds the change now, but `HEAD` may only be passing by, as
+        // in a rebase. The rows stay, and the next `HEAD` is searched too.
+        let gone = previous.is_immutable() && found.is_none() && !subject.changed();
+        if gone || found == Some(previous) {
+            if let Some(followed) = &mut self.followed {
+                followed.head = head;
+                followed.gone = gone;
+            }
+            return Task::none();
+        }
         match result {
-            Ok(ResolvedBasis::Ready(basis)) if self.shows_diff() => {
+            Ok(ResolvedBasis::Ready(basis)) if stays => {
                 self.go_over_to(basis, old_path);
+                if let Some(followed) = &mut self.followed {
+                    followed.head = head;
+                }
             }
             _ if self.shows_diff() && !subject.changed() => self.lose_change(old_path),
             _ => self.leave_emptied_comparison(&subject),
@@ -1537,6 +1572,7 @@ impl RepositoryRuntime {
             basis: self.diff_basis.clone(),
             old_path,
             search: Search::Nothing,
+            head: None,
         });
     }
 
@@ -1549,8 +1585,7 @@ impl RepositoryRuntime {
         })
     }
 
-    /// Whether the change on screen has left Git's list and is being looked
-    /// for in the last commit.
+    /// Whether the change on screen is being looked for in what is committed.
     pub(super) fn finds_change(&self) -> bool {
         self.departed_change()
             .is_some_and(|departed| departed.search != Search::Nothing)
@@ -1575,6 +1610,12 @@ impl RepositoryRuntime {
             followed.basis == self.diff_basis
                 && self.selected_path() == Some(followed.path.as_path())
         })
+    }
+
+    /// Whether the commit the pane followed the change to is no longer in
+    /// `HEAD`'s history, and nothing else holds the change.
+    pub fn followed_commit_is_gone(&self) -> bool {
+        self.followed().is_some_and(|followed| followed.gone)
     }
 
     /// The comparison the file was opened as. The pane shows another once an

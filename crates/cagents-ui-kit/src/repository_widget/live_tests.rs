@@ -2710,6 +2710,125 @@ async fn staging_and_committing_the_change_being_read_keeps_the_line() {
     assert_eq!(runtime.selected_path(), Some(Path::new("notes.md")));
     assert!(runtime.shows_diff(), "Back goes to the diff");
     assert_eq!(runtime.diff_basis, committed);
+    assert_eq!(
+        runtime.reviewed_basis(),
+        &DiffBasis::IndexToWorktree,
+        "and to the list it was opened from"
+    );
+
+    // From there it is followed on, too.
+    git(root, &["reset", "-q", "--soft", "HEAD~1"]);
+    git(root, &["commit", "-qm", "two again", "--amend"]);
+    refresh(&mut runtime, card).await;
+    assert_eq!(runtime.diff_basis, head_change(root, "HEAD"));
+    assert_eq!(runtime.reviewed_basis(), &DiffBasis::IndexToWorktree);
+}
+
+/// Going back to a change an agent staged goes to it as it was left: staged,
+/// in the list it was opened from.
+#[tokio::test]
+async fn back_to_a_change_an_agent_staged_keeps_the_list_it_was_opened_from() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let (card, mut runtime) = reading_change(root, false).await;
+    git(root, &["add", "notes.md"]);
+    refresh(&mut runtime, card).await;
+    for action in [
+        RepositoryAction::OpenFile {
+            card,
+            path: "other.md".into(),
+        },
+        RepositoryAction::Travel {
+            card,
+            travel: Travel::Back,
+        },
+    ] {
+        let task = runtime.update(action);
+        settle(&mut runtime, task).await;
+    }
+    assert_eq!(runtime.selected_path(), Some(Path::new("notes.md")));
+    assert!(runtime.shows_diff());
+    assert_eq!(runtime.diff_basis, DiffBasis::HeadToIndex);
+    assert_eq!(runtime.reviewed_basis(), &DiffBasis::IndexToWorktree);
+    assert!(!runtime.can_stage_hunks());
+}
+
+/// The commit being read is rewritten or undone. The pane goes on to what
+/// holds the change then, on the same line.
+#[tokio::test]
+async fn a_commit_being_read_is_followed_when_it_is_rewritten_or_undone() {
+    let commands: [(&[&str], Option<DiffBasis>); 4] = [
+        (&["commit", "-qm", "reworded", "--amend"], None),
+        // Onto a commit that changed another part of the file.
+        (&["rebase", "-q", "upstream"], None),
+        (
+            &["reset", "-q", "--soft", "HEAD~1"],
+            Some(DiffBasis::HeadToIndex),
+        ),
+        (&["reset", "-q", "HEAD~1"], Some(DiffBasis::IndexToWorktree)),
+    ];
+    for (command, expected) in commands {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let (card, mut runtime) = reading_change(root, false).await;
+        git(root, &["commit", "-qam", "two"]);
+        git(root, &["checkout", "-q", "-b", "upstream", "HEAD~1"]);
+        let text = std::fs::read_to_string(root.join("notes.md")).unwrap();
+        let text = text.replace("line 5\n", "upstream 5\n");
+        std::fs::write(root.join("notes.md"), text).unwrap();
+        git(root, &["commit", "-qam", "upstream"]);
+        git(root, &["checkout", "-q", "main"]);
+        refresh(&mut runtime, card).await;
+        assert_reading(&runtime, &head_change(root, "HEAD"));
+
+        git(root, command);
+        refresh(&mut runtime, card).await;
+        let expected = expected.unwrap_or_else(|| head_change(root, "HEAD"));
+        assert_reading(&runtime, &expected);
+        assert_eq!(runtime.reviewed_basis(), &DiffBasis::IndexToWorktree);
+        assert!(!runtime.finds_change(), "{command:?}");
+    }
+}
+
+/// A commit that `HEAD` has left, as in the middle of a rebase, isn't called
+/// committed. Its rows stay, and it is one again once `HEAD` is back.
+#[tokio::test]
+async fn a_commit_being_read_that_head_leaves_stays_on_screen() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let (card, mut runtime) = reading_change(root, false).await;
+    git(root, &["commit", "-qam", "two"]);
+    refresh(&mut runtime, card).await;
+    let committed = head_change(root, "HEAD");
+    assert!(!runtime.followed_commit_is_gone());
+
+    git(root, &["checkout", "-q", "--detach", "HEAD~1"]);
+    refresh(&mut runtime, card).await;
+    assert_reading(&runtime, &committed);
+    assert!(runtime.followed_commit_is_gone());
+
+    git(root, &["checkout", "-q", "main"]);
+    refresh(&mut runtime, card).await;
+    assert_reading(&runtime, &committed);
+    assert!(!runtime.followed_commit_is_gone());
+}
+
+/// The commit has what is on disk, whatever is typed over it.
+#[tokio::test]
+async fn a_staged_change_with_unsaved_edits_is_found_in_its_commit() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let (card, mut runtime) = reading_change(root, true).await;
+    let task = runtime.update(RepositoryAction::ApplySourceSurface { card, diff: false });
+    settle(&mut runtime, task).await;
+    type_text(card, &mut runtime, "mine\n").await;
+    let task = runtime.update(RepositoryAction::ApplySourceSurface { card, diff: true });
+    settle(&mut runtime, task).await;
+    assert_eq!(runtime.diff_basis, DiffBasis::HeadToIndex);
+    git(root, &["commit", "-qam", "two"]);
+    refresh(&mut runtime, card).await;
+    assert!(runtime.shows_diff() && runtime.is_dirty());
+    assert_eq!(runtime.diff_basis, head_change(root, "HEAD"));
 }
 
 /// Git failing to say where the change went doesn't make it a discarded one.
