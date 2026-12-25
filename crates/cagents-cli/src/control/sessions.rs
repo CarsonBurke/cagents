@@ -6,8 +6,8 @@ use cagents::agent_execution::{
     Operation, Reply,
     directory::{
         Entry, Listed as Selection, Listing as DaemonListing, Member, Members, Owner,
-        PanePlacement, PromptCache, Relation, Scope, SessionAccount, Sessions, Surface, TtlBasis,
-        UsageLimit, Warmth,
+        PanePlacement, PromptCache, Relation, Scope, SessionAccount, Sessions, Shown, Surface,
+        TtlBasis, UsageLimit, Warmth,
     },
 };
 use cagents::control::grammar::sessions::*;
@@ -1049,9 +1049,11 @@ fn listing_json_with<'a>(
 /// A listed session as `--json` reports it, with only the facts it has.
 /// `relation` is `me`, `parent` or `child`, and left out for a peer.
 /// `surface` is left out for a chat. `state` is the one a listing shows:
-/// `exited` or `limited` outrank the provider's last activity, and a live
-/// terminal with no observed agent has none. `needs` is what it waits for an
-/// answer to. `background` says, for a person,
+/// `limited`, how it failed or `exited` outrank the provider's last activity,
+/// and a live terminal with no observed agent has none. `exited` is left out
+/// where the state says it, so one with it was stopped by what its state
+/// names. `needs` is what it waits for an answer to. `background` says, for a
+/// person,
 /// what an agent at rest left running or when it runs again. `project`
 /// is the open project's name, `worktree` the checkout containing
 /// `directory` where that is not `directory` itself, and `account` the ID
@@ -1097,6 +1099,11 @@ pub(super) fn session_row(
         .put(
             "state",
             member.state_label().map(|state| state.replace(' ', "_")),
+        )
+        .put_unless(
+            "exited",
+            member.exited,
+            member.shown() == Some(Shown::Exited),
         )
         .put("needs", needs(member))
         .put("asked_at_ms", asked_at_ms(member))
