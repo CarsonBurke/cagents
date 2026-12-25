@@ -1876,4 +1876,207 @@ mod tests {
             "The device this project is on has an older cagents that can't create pull requests from here. Update it, then try again."
         );
     }
+
+    fn channel_pair(
+        app: &mut Cagents,
+        project: ProjectId,
+    ) -> (crate::model::ChannelId, crate::model::ChannelId) {
+        use crate::model::{ChannelId, ProjectChannel};
+
+        let review_channel = ChannelId::new();
+        let agent_channel = ChannelId::new();
+        Arc::make_mut(&mut app.durable).channels = vec![
+            ProjectChannel {
+                id: review_channel,
+                project_id: project,
+                title: "Review".into(),
+                title_source: Default::default(),
+                ordinal: 0,
+                checkout: None,
+                shared: true,
+                cards: Vec::new(),
+                focused: None,
+            },
+            ProjectChannel {
+                id: agent_channel,
+                project_id: project,
+                title: "Agent".into(),
+                title_source: Default::default(),
+                ordinal: 1,
+                checkout: None,
+                shared: true,
+                cards: Vec::new(),
+                focused: None,
+            },
+        ];
+        (review_channel, agent_channel)
+    }
+
+    fn open_pull_request_cards(app: &Cagents) -> Vec<CardId> {
+        app.durable
+            .cards
+            .iter()
+            .filter(|card| {
+                card.existence.is_open() && matches!(card.kind, CardKind::PullRequests(_))
+            })
+            .map(|card| card.id)
+            .collect()
+    }
+
+    /// Returning to PR #7 from an agent chat in another channel reveals the
+    /// existing PR #7 pane instead of spawning a duplicate, keeping its active
+    /// file, candidates stepping context, and unsent comment draft intact.
+    /// Opening a different PR (#8) from the agent's channel leaves PR #7 alone.
+    #[test]
+    fn returning_to_a_pull_request_from_another_channel_reuses_its_existing_pane() {
+        use cosmic::iced::widget::text_editor::{Action as Type, Edit};
+        use pull_request_review::discussion_ui::Action as Discussion;
+
+        let (mut app, project) = pull_request_test_app(&[7, 8]);
+        let (review_channel, agent_channel) = channel_pair(&mut app, project);
+        let (folder, runtime) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        app.worktree_protections
+            .use_fixture_runtime(runtime.path().to_owned());
+        drop(app.workspace.resize_viewport(1600.0));
+
+        // Open PR #7 in Channel A, move to unviewed file b.rs, record
+        // candidates stepping context, and write an unsent comment draft.
+        drop(app.navigate_to_channel(review_channel));
+        let review_card = open_review_listing(&mut app, &["a.rs", "b.rs"]);
+        drop(app.update(Message::PullRequestReview {
+            card: review_card,
+            action: Action::SelectFile(RepoPath::parse("b.rs").unwrap()),
+        }));
+        drop(app.update(Message::PullRequestReview {
+            card: review_card,
+            action: Action::Discussion(Discussion::CommentBox(Type::Edit(Edit::Paste(Arc::new(
+                "Keep this review draft".into(),
+            ))))),
+        }));
+        if let Some(CardRuntime::PullRequests(shown)) = app.cards.get_mut(&review_card) {
+            shown.from_candidates = Some(7);
+        }
+
+        // Jump to the agent's chat in Channel B.
+        drop(app.navigate_to_channel(agent_channel));
+        let agent_chat = crate::app::chat_ui::tests::live_chat_in(
+            &mut app,
+            crate::agent::Provider::Claude,
+            folder.path(),
+            Some("agent-pr-7"),
+        );
+        assert_eq!(app.durable.active_channel, Some(agent_channel));
+        assert!(app.workspace.card(agent_chat).is_some());
+        assert!(app.workspace.card(review_card).is_none());
+
+        // Clicking PR #7 from the chat's Inspector Work list (changes=true)
+        // reveals Channel A's existing PR #7 pane without spawning a duplicate.
+        let repo_key = GitHubRepoKey::new("github.com", None, "o", "r").unwrap();
+        let pr_url = Url::parse("https://github.com/o/r/pull/7").unwrap();
+        drop(
+            app.update(Message::PullRequestUi(pull_request_ui::Action::Open {
+                repository: repo_key,
+                number: 7,
+                url: pr_url,
+                changes: true,
+            })),
+        );
+        assert_eq!(app.durable.active_channel, Some(review_channel));
+        assert!(app.workspace.card(review_card).is_some());
+        assert_eq!(open_pull_request_cards(&app), vec![review_card]);
+        let shown = pane(&app, review_card);
+        assert_eq!(
+            shown
+                .review
+                .selected()
+                .map(|path| path.display())
+                .as_deref(),
+            Some("b.rs"),
+            "active unviewed file stays open"
+        );
+        assert_eq!(shown.from_candidates, Some(7));
+        assert_eq!(
+            shown.review.answer_text().trim_end(),
+            "Keep this review draft"
+        );
+
+        // Returning to Channel B and opening a DIFFERENT PR (#8) must not yank
+        // back to Channel A or collide with PR #7's unsent draft.
+        drop(app.navigate_to_channel(agent_channel));
+        drop(app.review_pull_request(project, 8, false));
+        assert_eq!(app.durable.active_channel, Some(agent_channel));
+        let cards = open_pull_request_cards(&app);
+        assert_eq!(cards.len(), 2);
+        let pr8_card = app.pull_requests_card(Path::new("/repo")).unwrap();
+        assert_ne!(pr8_card, review_card);
+        assert!(pane(&app, pr8_card).review.is_on(8));
+        assert!(pane(&app, review_card).review.is_on(7));
+        assert_eq!(
+            pane(&app, review_card).review.answer_text().trim_end(),
+            "Keep this review draft"
+        );
+
+        // From Channel B (even while it now holds PR #8), clicking PR #7 again
+        // still returns to Channel A's PR #7 pane rather than duplicating PR #7.
+        drop(app.review_pull_request(project, 7, true));
+        assert_eq!(app.durable.active_channel, Some(review_channel));
+        assert!(app.workspace.card(review_card).is_some());
+        assert_eq!(open_pull_request_cards(&app).len(), 2);
+        assert!(pane(&app, pr8_card).review.is_on(8));
+    }
+
+    /// In Workspace/Slots mode, returning to PR #7 after its slot was replaced
+    /// by the agent's chat puts the existing PR #7 pane back in a slot instead
+    /// of creating a duplicate review pane.
+    #[test]
+    fn returning_to_a_pull_request_in_slots_mode_reuses_its_existing_pane() {
+        let (mut app, project) = pull_request_test_app(&[7]);
+        let (review_channel, agent_channel) = channel_pair(&mut app, project);
+        let (folder, runtime) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        app.worktree_protections
+            .use_fixture_runtime(runtime.path().to_owned());
+        drop(app.workspace.resize_viewport(1600.0));
+
+        drop(app.navigate_to_channel(review_channel));
+        let review_card = open_review_listing(&mut app, &["a.rs", "b.rs"]);
+        drop(app.update(Message::PullRequestReview {
+            card: review_card,
+            action: Action::SelectFile(RepoPath::parse("b.rs").unwrap()),
+        }));
+
+        drop(app.navigate_to_channel(agent_channel));
+        let agent_chat = crate::app::chat_ui::tests::live_chat_in(
+            &mut app,
+            crate::agent::Provider::Claude,
+            folder.path(),
+            Some("agent-slots-pr-7"),
+        );
+
+        // Enter Workspace/Slots mode while on Channel B's agent chat: only the
+        // agent chat is in the slots strip, while Channel A's PR #7 pane stays
+        // open off-strip.
+        app.settings
+            .set_experiment(crate::settings::Experiment::WorkspaceView, true);
+        app.slots_ui.ready = true;
+        drop(app.update(Message::Slots(slots::Action::Toggle)));
+        assert!(app.slots_shown());
+        assert!(app.workspace.card(agent_chat).is_some());
+        assert!(app.workspace.card(review_card).is_none());
+
+        // Clicking PR #7 brings the existing PR #7 pane into the workspace slot
+        // without spawning a second pull request card.
+        drop(app.review_pull_request(project, 7, true));
+        assert!(app.slots_shown());
+        assert!(app.workspace.card(review_card).is_some());
+        assert!(app.is_workspace_slot(review_card));
+        assert_eq!(open_pull_request_cards(&app), vec![review_card]);
+        assert_eq!(
+            pane(&app, review_card)
+                .review
+                .selected()
+                .map(|path| path.display())
+                .as_deref(),
+            Some("b.rs")
+        );
+    }
 }
