@@ -1,4 +1,4 @@
-use super::{PinnedProcess, Process, Survivor, command_for_display};
+use super::{PinnedProcess, Process, Provider, Survivor, command_for_display};
 use std::{io, path::Path};
 
 /// What `/proc/<pid>/stat` says of one process.
@@ -104,6 +104,62 @@ pub fn listener_census(named: &[Process]) -> Result<Vec<Survivor>, String> {
             && id_kept(proc, provider)?;
         Ok(Some(survivor(process, pid, stat, proved)))
     })
+}
+
+/// Whether the `provider` that a daemon started with `authority` still runs.
+///
+/// A daemon starts each provider at the head of a process group in its own
+/// session. A command that the provider ran can lead a group too, as `timeout`
+/// does, and outlive the provider. It is told apart by the mark the provider
+/// gave it, or by its session, which another command leads.
+pub fn provider_given(provider: Provider, authority: &str) -> Result<bool, String> {
+    let proc = Path::new("/proc");
+    let uid = crate::daemon::current_uid();
+    let gone = |error: &io::Error| {
+        error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
+    };
+    let providers = scan(proc, |process, pid, stat| {
+        if stat.zombie || stat.group != pid || stat.session == pid || !owned_by(process, uid)? {
+            return Ok(None);
+        }
+        let read = |process: &Path, name: &str| match std::fs::read(process.join(name)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            // What hides its environment, as ssh does, is no provider.
+            Err(error) if gone(&error) || error.kind() == io::ErrorKind::PermissionDenied => {
+                Ok(None)
+            }
+            Err(error) => Err(format!(
+                "Cannot read process {}: {error}",
+                process.display()
+            )),
+        };
+        let mut environment = read(process, "environ")?;
+        if environment.as_ref().is_some_and(Vec::is_empty) {
+            // While a process execs it shows neither of them, and it may have
+            // finished in between.
+            if read(process, "cmdline")?.is_some_and(|command| command.is_empty()) {
+                return Err(format!("Process {pid} is still starting"));
+            }
+            environment = read(process, "environ")?;
+        }
+        let given = |environment: Option<&[u8]>| {
+            environment.is_some_and(|it| super::has_authority(entries(it), authority))
+        };
+        let environment = environment.as_deref();
+        if !given(environment)
+            || environment.is_some_and(|it| super::is_command_of(entries(it), provider))
+            || given(read(&proc.join(stat.session.to_string()), "environ")?.as_deref())
+        {
+            return Ok(None);
+        }
+        Ok(Some(survivor(process, pid, stat, true)))
+    })?;
+    Ok(!providers.is_empty())
+}
+
+/// The entries of what `/proc/<pid>/environ` holds.
+fn entries(environment: &[u8]) -> impl Iterator<Item = &[u8]> {
+    environment.split(|byte| *byte == 0)
 }
 
 /// Whether `process` runs as `uid`, by its real user ID, which is what
@@ -300,6 +356,102 @@ mod tests {
         // The same for the provider's group.
         stat(root.path(), 101, 101, 101, 95);
         assert_eq!(census_in(root.path(), &helper, &provider).unwrap(), []);
+    }
+
+    /// A tool the provider left behind has its authority too, and says nothing
+    /// of the provider.
+    #[test]
+    fn a_provider_is_known_apart_from_the_tools_it_left() {
+        use std::{os::unix::process::CommandExt, process::Command};
+
+        let authority = uuid::Uuid::new_v4().to_string();
+        // Any process of this computer may be starting while it is read.
+        let given = |authority: &str| {
+            (0..200)
+                .find_map(|_| {
+                    let runs = super::super::provider_given(Provider::Antigravity, authority);
+                    if runs.is_err() {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    runs.ok()
+                })
+                .unwrap()
+        };
+        let runs = || given(&authority);
+        let sleep = |group: Option<i32>, tool: bool| {
+            let mut command = Command::new("/bin/sleep");
+            command
+                .arg("1000")
+                .env(crate::agent_execution::AUTHORITY_ENV, &authority);
+            if tool {
+                command.env("ANTIGRAVITY_CONVERSATION_ID", "one");
+            }
+            match group {
+                Some(group) => {
+                    command.process_group(group);
+                }
+                // SAFETY: setsid is async-signal-safe.
+                None => unsafe {
+                    command.pre_exec(|| match libc::setsid() {
+                        -1 => Err(io::Error::last_os_error()),
+                        _ => Ok(()),
+                    });
+                },
+            }
+            command.spawn().unwrap()
+        };
+        let mut provider = sleep(Some(0), false);
+        let mut in_its_group = sleep(Some(provider.id() as i32), false);
+        let mut detached = sleep(None, false);
+        let mut in_its_own_group = sleep(Some(0), true);
+        // As a shell that a tool runs in, which marks nothing.
+        let mut shell = Command::new("/bin/sh");
+        shell
+            .args(["-c", "timeout 1000 sleep 1000 & echo $!; wait"])
+            .env(crate::agent_execution::AUTHORITY_ENV, &authority)
+            .stdout(std::process::Stdio::piped());
+        // SAFETY: setsid is async-signal-safe.
+        unsafe {
+            shell.pre_exec(|| match libc::setsid() {
+                -1 => Err(io::Error::last_os_error()),
+                _ => Ok(()),
+            });
+        }
+        let mut shell = shell.spawn().unwrap();
+        let mut timeout = String::new();
+        io::BufRead::read_line(
+            &mut io::BufReader::new(shell.stdout.take().unwrap()),
+            &mut timeout,
+        )
+        .unwrap();
+        let timeout: i32 = timeout.trim().parse().unwrap();
+        while read_stat(&Path::new("/proc").join(timeout.to_string()))
+            .unwrap()
+            .is_none_or(|stat| stat.group != timeout)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(runs());
+        assert!(!given(&uuid::Uuid::new_v4().to_string()));
+
+        provider.kill().unwrap();
+        while !read_stat(&Path::new("/proc").join(provider.id().to_string()))
+            .unwrap()
+            .is_some_and(|stat| stat.zombie)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!runs(), "one that ended can't write");
+        provider.wait().unwrap();
+        assert!(!runs());
+        // It passes this on to what it runs, and its shell then ends.
+        // SAFETY: its shell has not waited for it yet.
+        assert_eq!(unsafe { libc::kill(timeout, libc::SIGTERM) }, 0);
+        shell.wait().unwrap();
+        for tool in [&mut in_its_group, &mut detached, &mut in_its_own_group] {
+            tool.kill().unwrap();
+            tool.wait().unwrap();
+        }
     }
 
     #[test]

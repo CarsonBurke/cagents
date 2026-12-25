@@ -43,6 +43,9 @@ fn every_released_helper_is_read_whole() {
             let inspected: ActorInspection = whole(version, &answers["inspect"]);
             let _: Attached = whole(version, &answers["attach"]);
             let resident: Resident = whole(version, &answers["state"]);
+            // It says nothing of what restricts its conversation, which is
+            // not the same as saying that nothing does.
+            assert_eq!(resident.delegation_restrictions, None);
             let snapshot: Snapshot = whole(version, &answers["snapshot"]);
             assert_eq!(inspected.source.id, inspected.identity.record.terminal);
             assert_eq!(resident.session_id, snapshot.session_id);
@@ -119,6 +122,22 @@ fn every_message_of_a_long_conversation_is_read_for_itself() {
             .iter()
             .all(|item| { item.at.is_none() && matches!(item.content, ItemContent::Text { .. }) })
     );
+}
+
+/// The follower isn't served a read twice, so one message that this version
+/// cannot read must not cost it the others.
+#[test]
+fn an_unknown_message_costs_the_follower_only_that_one() {
+    let message = waiting_snapshot()["items"][0].clone();
+    let mut drawn = message.clone();
+    drawn["content"] = json!({"Hologram": {"depth": 3}});
+    let mut told = serde_json::to_value(Unread::default()).unwrap();
+    told["items"] = json!([drawn, message]);
+    told["more"] = json!(true);
+    let read: Unread = super::read(told).unwrap();
+    assert_eq!(read.items.len(), 1);
+    assert_eq!(json!(read.items[0].id), message["id"]);
+    assert!(read.more);
 }
 
 #[test]
@@ -326,4 +345,27 @@ fn an_outcome_that_cannot_be_read_takes_its_turn() {
     // Without its place, nothing could be acknowledged.
     told[0]["sequence"] = json!("first");
     assert!(super::read::<Vec<OutboxEntry>>(told).is_err());
+}
+
+#[test]
+fn a_restriction_that_cannot_be_read_still_restricts() {
+    use crate::agent_execution::permission::Restriction;
+
+    let mut state = answers(RELEASED[0].1, "asks")["state"].clone();
+    let mut read = |restrictions: Value| {
+        state["delegation_restrictions"] = restrictions;
+        whole::<Resident>("a later version", &state).delegation_restrictions
+    };
+    assert_eq!(read(json!([])), Some(Vec::new()));
+    assert_eq!(
+        read(json!(["Sandbox", "PermissionRules"])),
+        Some(vec![Restriction::Sandbox, Restriction::PermissionRules])
+    );
+    assert_eq!(
+        read(json!(["Sandbox", {"OnlyReads": "/project"}])),
+        Some(vec![Restriction::Sandbox, Restriction::UnreadableSettings])
+    );
+    for unknown in [json!({"mode": "Sandbox"}), Value::Null] {
+        assert_eq!(read(unknown), Some(vec![Restriction::UnreadableSettings]));
+    }
 }
