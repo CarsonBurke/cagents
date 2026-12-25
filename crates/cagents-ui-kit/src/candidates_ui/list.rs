@@ -54,6 +54,22 @@ const TITLE_CENTER: f32 = ROW_TOP + design::LINE_BODY / 2.0;
 const HEADING_HEIGHT: f32 = 32.0;
 /// The line that folds the old rows away.
 const OLD_HEIGHT: f32 = 26.0;
+/// Between one line and the next.
+const LINE_GAP: f32 = design::BORDER_WIDTH;
+
+/// How tall `lines`, one after another, are drawn.
+pub(super) fn height_of(lines: &[Line]) -> f32 {
+    let tall: f32 = lines
+        .iter()
+        .map(|line| match line {
+            Line::Project(_) => HEADING_HEIGHT,
+            Line::Row(_) => ROW_HEIGHT,
+            Line::Old => OLD_HEIGHT,
+        })
+        .sum();
+    tall + lines.len().saturating_sub(1) as f32 * LINE_GAP
+}
+
 /// A row's leading edge, which holds its mark and is where it is selected.
 /// The mark keeps to the list grid's icon column, and what follows starts on
 /// its label column, under the text of the filter field.
@@ -398,7 +414,7 @@ impl<'a> View<'a> {
                     Line::Old => view.old(option),
                 }
             })
-            .spacing(design::BORDER_WIDTH)
+            .spacing(LINE_GAP)
             .estimate(ROW_HEIGHT)
             .keep_built(stop.map(|line| state.keys[line])),
             option_id(LIST_ID),
@@ -419,7 +435,7 @@ impl<'a> View<'a> {
                     .width(Length::Fill)
                     .height(Length::Fill),
                 ),
-                &state.scroll_y,
+                &state.scroll,
                 &state.scrolled,
             ),
             design::base,

@@ -378,6 +378,18 @@ impl ListScroll {
 /// publishing a message.
 pub trait ScrollYCell {
     fn set_scroll_y(&self, offset: f32);
+    /// How tall the scrollable's view is, for a cell that keeps it.
+    fn set_view(&self, _height: f32) {}
+}
+
+/// The offset, and how tall the view is.
+impl ScrollYCell for Cell<(f32, f32)> {
+    fn set_scroll_y(&self, offset: f32) {
+        self.set((offset, self.get().1));
+    }
+    fn set_view(&self, height: f32) {
+        self.set((self.get().0, height));
+    }
 }
 
 impl ScrollYCell for Cell<f32> {
@@ -1564,9 +1576,10 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
         self.content
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, &mut found);
-        let Some((offset, _)) = found.0 else {
+        let Some((offset, view)) = found.0 else {
             return;
         };
+        self.seen.set_view(view);
         let last = tree
             .state
             .downcast_mut::<TrackScrollState>()

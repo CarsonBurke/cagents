@@ -202,6 +202,8 @@ fn pressing(key: &str, modifiers: Modifiers) -> keyboard::Event {
         "Up" => Key::Named(Named::ArrowUp),
         "Home" => Key::Named(Named::Home),
         "End" => Key::Named(Named::End),
+        "PageDown" => Key::Named(Named::PageDown),
+        "PageUp" => Key::Named(Named::PageUp),
         "Enter" => Key::Named(Named::Enter),
         "Escape" => Key::Named(Named::Escape),
         character => Key::Character(character.into()),
@@ -215,6 +217,15 @@ fn pressing(key: &str, modifiers: Modifiers) -> keyboard::Event {
         text: None,
         repeat: false,
     }
+}
+
+/// The key of `code` pressed on a layout that types `character` with it.
+fn typing(character: &str, code: keyboard::key::Code, modifiers: Modifiers) -> keyboard::Event {
+    let mut event = pressing(character, modifiers);
+    if let keyboard::Event::KeyPressed { physical_key, .. } = &mut event {
+        *physical_key = keyboard::key::Physical::Code(code);
+    }
+    event
 }
 
 /// Presses a key the view answers, and does what it asks for.
@@ -392,7 +403,7 @@ fn leaving_a_page_returns_the_keyboard_to_its_row() {
 #[test]
 fn typing_finds_work_and_enter_opens_the_first() {
     let mut state = viewing(two_projects(), Vec::new());
-    state.update(Action::Step(1));
+    state.update(Action::Step(ListStep::Next));
     // As the project's name does.
     state.update(Action::Query("s".into()));
     assert_eq!(shown(&state), ["First", "Second", "1 older"]);
@@ -418,7 +429,7 @@ fn typing_finds_work_and_enter_opens_the_first() {
 
     // Escape empties the field, then leaves it for the list.
     state.update(Action::Query("third".into()));
-    state.update(Action::Step(1));
+    state.update(Action::Step(ListStep::Next));
     let effects = state.update(Action::ClearFilter);
     assert!(matches!(effects[..], [Effect::Focus(_)]), "{effects:?}");
     assert_eq!(shown(&state).len(), 6);
@@ -581,8 +592,8 @@ fn an_empty_list_says_what_hides_the_work_and_offers_it_again() {
 #[test]
 fn rows_hold_their_places_until_the_person_comes_back() {
     let mut state = viewing(two_projects(), Vec::new());
-    state.update(Action::Step(1));
-    state.update(Action::Step(1));
+    state.update(Action::Step(ListStep::Next));
+    state.update(Action::Step(ListStep::Next));
     assert_eq!(current(&state).as_deref(), Some("Second"));
     let changed = board(
         &["atlas", "comet"],
@@ -665,8 +676,8 @@ fn no_project_offers_a_folder_to_open() {
 fn the_rows_are_options_the_keyboard_moves_through_and_keep_their_node() {
     use iced_accessibility::{A11yId, accesskit::NodeId};
     let mut state = viewing(two_projects(), Vec::new());
-    state.update(Action::Step(1));
-    let effects = state.update(Action::Step(1));
+    state.update(Action::Step(ListStep::Next));
+    let effects = state.update(Action::Step(ListStep::Next));
     let focused = match effects.as_slice() {
         [Effect::Reveal(id)] => NodeId::from(A11yId::from(id.clone())),
         effects => panic!("{effects:?}"),
@@ -2229,7 +2240,7 @@ fn a_projects_mark_selects_all_of_its_rows_and_lets_them_go() {
     let mark = |state: &mut State, project: &str| {
         state.update(Action::CheckProject(project.into()));
     };
-    state.update(Action::Step(1));
+    state.update(Action::Step(ListStep::Next));
     state.update(Action::ToggleCurrent);
     mark(&mut state, "/atlas/.git");
     assert_eq!(picked(&state), ["First", "Second"]);
@@ -2247,8 +2258,8 @@ fn the_keyboard_arrives_on_a_row() {
     let mut state = inbox();
     let first = state.shown[0].clone();
     assert_eq!(state.keyboard_focus(), Some(row_id(&first)));
-    state.update(Action::Step(1));
-    state.update(Action::Step(1));
+    state.update(Action::Step(ListStep::Next));
+    state.update(Action::Step(ListStep::Next));
     let second = state.shown[1].clone();
     assert_eq!(state.keyboard_focus(), Some(row_id(&second)));
 }
@@ -2441,6 +2452,60 @@ fn shift_and_the_arrows_select_up_to_the_row_reached() {
     assert_eq!(picked(&state), ["First", "Second", "Third"]);
 }
 
+/// The page keys go as far as still shows the row they left, and select with
+/// Shift as the arrows do.
+#[test]
+fn page_keys_step_by_what_the_list_shows() {
+    let none = Modifiers::empty();
+    let mut state = inbox();
+    // Room for three rows.
+    let row = |at: usize| Line::Row(at);
+    let height = list::height_of(&[row(0), row(1), row(2)]);
+    state.scroll.set((0.0, height));
+    press(&mut state, "Home", none);
+    let mut walked = Vec::new();
+    for key in ["PageDown", "PageDown", "PageDown", "PageUp"] {
+        press(&mut state, key, none);
+        walked.extend(current(&state));
+    }
+    assert_eq!(
+        walked,
+        ["Candidate 3", "Candidate 5", "Candidate 6", "Candidate 4"]
+    );
+    press(&mut state, "Home", none);
+    press(&mut state, "PageDown", Modifiers::SHIFT);
+    assert_eq!(
+        picked(&state),
+        ["Candidate 1", "Candidate 2", "Candidate 3"]
+    );
+}
+
+/// The letters the view answers are found by their keys on a layout of
+/// another script.
+#[test]
+fn letters_answer_on_cyrillic_and_greek_layouts() {
+    use keyboard::key::Code;
+    let none = Modifiers::empty();
+    let mut state = listed(vec![candidate(1, "One", 10)]);
+    state.set_halts(HashMap::from([(session(1), cut_off(None))]));
+    press(&mut state, "Home", none);
+    assert!(matches!(
+        state.key(&typing("ф", Code::KeyA, Modifiers::CTRL)),
+        Some(Action::SelectAll)
+    ));
+    for character in ["с", "ψ"] {
+        assert!(matches!(
+            state.key(&typing(character, Code::KeyC, none)),
+            Some(Action::OpenChat(chat)) if chat == session(1)
+        ));
+    }
+    state.open_page(id(1));
+    assert!(matches!(
+        state.key(&typing("с", Code::KeyC, none)),
+        Some(Action::Page(page::Action::FocusComposer))
+    ));
+}
+
 /// Before the list is drawn, no key acts on rows nobody sees.
 #[test]
 fn keys_wait_for_the_list() {
@@ -2451,7 +2516,7 @@ fn keys_wait_for_the_list() {
     }
     assert!(state.key(&pressing("a", Modifiers::CTRL)).is_none());
     assert!(state.update(Action::OpenCurrent).is_empty());
-    assert!(state.update(Action::Step(1)).is_empty());
+    assert!(state.update(Action::Step(ListStep::Next)).is_empty());
     read(&mut state, Ok(Vec::new()));
     assert_eq!(press(&mut state, "Down", Modifiers::empty()).len(), 1);
 }

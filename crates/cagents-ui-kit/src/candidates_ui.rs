@@ -44,6 +44,7 @@ use crate::{
     },
     chat::unfinished::{CUT_OFF, Fact},
     design,
+    interaction::{Ends, ListStep, latin_key},
     live_read::{LiveRead, Ticket},
     model::{ChannelId, TerminalId},
     settings::PullRequestFilter,
@@ -339,10 +340,10 @@ pub enum Action {
     /// The answer to a read of what was filed: `None` when the revision it
     /// checked first was the one last read.
     Listed(Ticket, Result<Option<Listed>, String>),
-    /// The keyboard moves through the list, by this many lines.
-    Step(isize),
-    /// The keyboard moves by this many lines, selecting what it passes.
-    Extend(isize),
+    /// The keyboard moves through the list.
+    Step(ListStep),
+    /// The keyboard moves through the list, selecting what it passes.
+    Extend(ListStep),
     /// Opens the work under the keyboard, or the line of old rows.
     OpenCurrent,
     /// Selects the row under the keyboard, or takes it out.
@@ -572,9 +573,9 @@ pub struct State {
     /// When the pull request being read was opened from here.
     reading: Option<Instant>,
     /// Whether they scrolled the list since this was last looked at, and
-    /// how far down it is, which the list notes as it moves.
+    /// how far down it is and how tall its view, which the list notes.
     scrolled: Cell<bool>,
-    scroll_y: Cell<f32>,
+    scroll: Cell<(f32, f32)>,
     /// The open menu: its opener's identity.
     menu: Option<&'static str>,
     cursor: Option<Cursor>,
@@ -1909,11 +1910,11 @@ impl State {
 
     /// The lines the keyboard stops on: all but the projects' names.
     fn stops(&self) -> impl Iterator<Item = usize> + '_ {
-        self.lines
-            .iter()
-            .enumerate()
-            .filter(|(_, line)| !matches!(line, Line::Project(_)))
-            .map(|(index, _)| index)
+        (0..self.lines.len()).filter(|line| self.is_stop(*line))
+    }
+
+    fn is_stop(&self, line: usize) -> bool {
+        !matches!(self.lines[line], Line::Project(_))
     }
 
     /// Where a keyboard that has not moved yet starts: on work, rather than
@@ -1981,30 +1982,34 @@ impl State {
         vec![Effect::Reveal(control)]
     }
 
-    fn step(&mut self, step: isize) -> Vec<Effect> {
+    fn step(&mut self, step: ListStep) -> Vec<Effect> {
         if self.page.is_some() || !self.ready() {
             return Vec::new();
         }
-        let stops: Vec<_> = self.stops().collect();
-        let Some(last) = stops.len().checked_sub(1) else {
-            return Vec::new();
-        };
-        let at = self
-            .cursor_line()
-            .and_then(|line| stops.binary_search(&line).ok());
-        let next = match at {
-            Some(at) => stops[at.saturating_add_signed(step).min(last)],
+        let next = match self.cursor_line() {
             // The first key finds the first row, but for End.
-            None if step == isize::MAX => stops[last],
-            None => self.first_stop().unwrap_or(stops[0]),
+            None if step != ListStep::Last => self.first_stop(),
+            at => step.target(
+                at,
+                self.lines.len(),
+                Ends::Stop,
+                |line| self.is_stop(line),
+                |from, to| self.show_at_once(from, to),
+            ),
         };
-        self.go_to(next)
+        next.map_or_else(Vec::new, |line| self.go_to(line))
     }
 
-    /// Shift with an arrow: every row from the one the keyboard was on when
-    /// Shift went down to the one it reaches joins the selection, and going
-    /// back lets go of those it leaves.
-    fn extend(&mut self, step: isize) -> Vec<Effect> {
+    /// Whether the lines `from` to `to` show at once.
+    fn show_at_once(&self, from: usize, to: usize) -> bool {
+        let (_, view) = self.scroll.get();
+        list::height_of(&self.lines[from..=to]) <= view
+    }
+
+    /// Shift with a key that steps: every row from the one the keyboard was on
+    /// when Shift went down to the one it reaches joins the selection, and
+    /// going back lets go of those it leaves.
+    fn extend(&mut self, step: ListStep) -> Vec<Effect> {
         if self.selection.sweeping_from().is_none()
             && let (Some(_), Some(Cursor::Card(card))) = (self.cursor_line(), &self.cursor)
         {
@@ -2298,16 +2303,17 @@ impl State {
     }
 
     /// The key the view answers while it has the keyboard and nothing in it
-    /// took the key. The arrows, Home and End walk the list, selecting with
-    /// Shift; Enter opens the row, `c` the chat of its agent that stopped,
-    /// Space selects it, Ctrl+A selects every row listed and Escape clears the
-    /// selection. On a candidate's page, Escape goes back and `c` writes
-    /// feedback.
+    /// took the key. The arrows, Page Up and Page Down, Home and End walk the
+    /// list, selecting with Shift; Enter opens the row, `c` the chat of its
+    /// agent that stopped, Space selects it, Ctrl+A selects every row listed
+    /// and Escape clears the selection. On a candidate's page, Escape goes back
+    /// and `c` writes feedback.
     pub fn key(&self, event: &iced::keyboard::Event) -> Option<Action> {
         use iced::keyboard::{Event, Key, key::Named};
         let Event::KeyPressed {
             key,
             modifiers,
+            physical_key,
             repeat,
             ..
         } = event
@@ -2317,12 +2323,11 @@ impl State {
         if self.menu.is_some() || (self.page.is_none() && !self.ready()) {
             return None;
         }
+        let letter = latin_key(key, *physical_key);
         let key = key.as_ref();
         let command = modifiers.control() || modifiers.logo();
         if self.page.is_none() && command && !modifiers.alt() && !modifiers.shift() {
-            return (matches!(key, Key::Character(c) if c.eq_ignore_ascii_case("a"))
-                && !self.shown.is_empty())
-            .then_some(Action::SelectAll);
+            return (letter == Some('a') && !self.shown.is_empty()).then_some(Action::SelectAll);
         }
         if command || modifiers.alt() {
             return None;
@@ -2339,18 +2344,13 @@ impl State {
                     None if page.comment_open() => Some(Action::Page(page::Action::CloseDraft)),
                     None => Some(Action::Back),
                 },
-                Key::Character("c") => Some(Action::Page(page::Action::FocusComposer)),
+                _ if letter == Some('c') => Some(Action::Page(page::Action::FocusComposer)),
                 _ => None,
             };
         }
-        let step = match key {
-            Key::Named(Named::ArrowDown) => Some(1),
-            Key::Named(Named::ArrowUp) => Some(-1),
-            Key::Named(Named::End) => Some(isize::MAX),
-            Key::Named(Named::Home) => Some(isize::MIN),
-            _ => None,
-        };
-        if let Some(step) = step {
+        if let Key::Named(named) = key
+            && let Some(step) = ListStep::named(named)
+        {
             return Some(if modifiers.shift() {
                 Action::Extend(step)
             } else {
@@ -2361,13 +2361,18 @@ impl State {
             // Held, it selects once rather than flicker.
             Key::Character(" ") if !repeat => Some(Action::ToggleCurrent),
             Key::Named(Named::Enter) => Some(Action::OpenCurrent),
-            Key::Character(c) if c.eq_ignore_ascii_case(CHAT_KEY) => match self.current() {
-                Some((_, Line::Row(row))) => {
-                    let (chat, _) = self.halt(&self.rows[row])?;
-                    Some(Action::OpenChat(chat))
+            _ if letter.is_some_and(|letter| {
+                CHAT_KEY.eq_ignore_ascii_case(letter.encode_utf8(&mut [0; 4]))
+            }) =>
+            {
+                match self.current() {
+                    Some((_, Line::Row(row))) => {
+                        let (chat, _) = self.halt(&self.rows[row])?;
+                        Some(Action::OpenChat(chat))
+                    }
+                    _ => None,
                 }
-                _ => None,
-            },
+            }
             Key::Named(Named::Escape) if !self.selection.is_empty() => Some(Action::ClearSelection),
             _ => None,
         }
