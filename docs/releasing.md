@@ -916,6 +916,9 @@ The workflow's jobs:
   both disk image names. The app bundle uses macOS ad hoc code signing.
 - **files** has no signing secrets. It takes both artifacts by ID, and makes and
   checks the [file lists and pieces](#file-lists-and-pieces) of both platforms.
+  A manual Release run does the same with what it built, so a fault in them
+  shows before a tag is pushed. It keeps nothing, and makes them of the Linux
+  archive alone when the run has no Apple Silicon one.
 - **sign** takes the three artifacts by ID and verifies them as one inventory
   before signing its metadata. The `release` environment exposes `RELEASE_SIGNING_KEY`
   to this job's signing step on `v*` tags. The step uses memory-backed storage
