@@ -1153,13 +1153,11 @@ Use matched CLI, UI, daemon, and ceditor builds when enabling this option (wire 
 
 ### Direct daemon admission
 
-A direct `cagentsd` start also observes surviving local windows. Before taking
-mutable daemon ownership, it holds the existing update launch fence and checks
-an authenticated protocol capability in each live window lease. The capability
-belongs to the exact kernel lease owner, process lifetime, boot, and executable;
-it does not depend on the installation pathname. Compatible windows can
-reconnect to a matched daemon, including development builds in their separate
-runtime namespace.
+A direct `cagentsd` start holds the existing update launch fence before it
+takes mutable daemon ownership, so no update runs and no window opens until its
+listener is ready. No open window keeps it from starting: compatible windows
+reconnect, and a window that speaks another protocol is told so when it
+connects.
 
 A daemon that takes the fence itself declares it as an admission until its
 listener is ready, and so does a worktree removal that briefly checks the
@@ -1178,12 +1176,9 @@ is waiting therefore still opens the update progress window. A standalone
 editor does not wait: while a daemon is starting it opens without its folders
 and says they cannot be opened safely yet.
 
-An incompatible window, or an older window without this capability, refuses
-startup before socket or daemon state changes. Close that window through the
-reviewed handoff before starting the replacement. Unlocked stale lease records
-do not block startup. Public staged-owner routing and explicit reviewed update
-handoffs keep their existing ownership checks; admission does not stop windows
-or hosted terminals automatically.
+Public staged-owner routing and explicit reviewed update handoffs keep their
+own checks of the open windows; admission does not stop windows or hosted
+terminals.
 
 ## Explicit daemon endpoints
 
