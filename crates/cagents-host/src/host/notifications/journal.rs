@@ -27,8 +27,17 @@ const HAS_PREVIEW: &str =
 
 mod rollback;
 
-/// A journal connection, with the notices it last decoded.
-pub(super) struct Journal(Connection, Option<Listed>);
+/// A journal connection, with the notices it last decoded and the `(dev, ino)`
+/// identity of the file it opened.
+pub(super) struct Journal(Connection, Option<Listed>, Option<(u64, u64)>);
+
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    std::fs::symlink_metadata(path)
+        .ok()
+        .map(|metadata| (metadata.dev(), metadata.ino()))
+}
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum OpenError {
@@ -94,8 +103,9 @@ impl From<String> for OpenError {
 
 impl Journal {
     /// As [`Self::open`] for the broker, which alone writes to it. A reader
-    /// that has the damaged file open goes on reading that one.
-    fn open_or_repair(path: &Path) -> Result<Self, OpenError> {
+    /// that has the damaged file open goes on reading that one until it checks
+    /// [`Self::replaced_at`].
+    pub(super) fn open_or_repair(path: &Path) -> Result<Self, OpenError> {
         crate::host::damaged::open_or_repair(path, |db, _| rollback::count_on(db), Self::open)
     }
 
@@ -107,6 +117,7 @@ impl Journal {
         let uri = url::Url::from_file_path(absolute).map_err(|()| {
             OpenError::Permanent("Notification journal path cannot be represented as a file URI")
         })?;
+        let identity = file_identity(path);
         let mut connection = Connection::open_with_flags(
             uri.as_str(),
             OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -168,7 +179,7 @@ impl Journal {
         rollback::install(&tx).map_err(OpenError::retryable)?;
         prune_acknowledged(&tx, 0).map_err(OpenError::retryable)?;
         tx.commit().map_err(OpenError::retryable)?;
-        Ok(Self(connection, None))
+        Ok(Self(connection, None, identity))
     }
 
     /// The broker remains the sole writer. A reader can observe committed
@@ -180,6 +191,7 @@ impl Journal {
         let mut url = url::Url::from_file_path(absolute)
             .map_err(|()| "Notification journal path cannot be represented as a file URI")?;
         url.query_pairs_mut().append_pair("mode", "ro");
+        let identity = file_identity(path);
         let connection = Connection::open_with_flags(
             url.as_str(),
             OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -196,7 +208,19 @@ impl Journal {
         connection
             .execute_batch("PRAGMA query_only=ON; PRAGMA busy_timeout=100;")
             .map_err(|error| error.to_string())?;
-        Ok(Self(connection, None))
+        Ok(Self(connection, None, identity))
+    }
+
+    /// The `(dev, ino)` identity of the file this connection opened.
+    pub(super) fn identity(&self) -> Option<(u64, u64)> {
+        self.2
+    }
+
+    /// Whether a different file has taken the place of the one this connection
+    /// opened, as after the broker repaired a damaged journal.
+    pub(super) fn replaced_at(&self, path: &Path) -> bool {
+        self.2
+            .is_some_and(|opened| file_identity(path) != Some(opened))
     }
 
     pub(super) fn unread_predecessor_ids(

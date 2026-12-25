@@ -1281,3 +1281,150 @@ fn a_wake_left_by_the_last_daemon_keeps_its_age() {
         );
     }
 }
+
+#[test]
+fn reopens_and_delivers_after_live_journal_replacement() {
+    // 1. Salvaged replacement (`latest >= through`): no duplicate wakes for
+    // already-considered notices, while later notices still wake.
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("agent-attention.sqlite3");
+    let mut writer = Journal::open(&path).unwrap();
+    record(&mut writer, Kind::Waiting); // ordinal 1 (startup backlog)
+    let mut reader = Journal::open_reader(&path).unwrap();
+    let phone = enrolment("https://fcm.googleapis.com/fcm/send/phone");
+    let watching = Watching::default();
+    let mut wakes = Wakes::default();
+    let start = Instant::now();
+    let poll = |wakes: &mut Wakes, reader: &mut Journal, now: Instant| {
+        let mut sent = Vec::new();
+        let wall = BEGAN + now.saturating_duration_since(start).as_secs();
+        wakes
+            .poll(
+                now,
+                wall,
+                reader,
+                std::slice::from_ref(&phone),
+                false,
+                &watching,
+                |_, wake, _| {
+                    sent.push(wake);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        sent
+    };
+    assert_eq!(poll(&mut wakes, &mut reader, start), []);
+    record(&mut writer, Kind::Waiting); // ordinal 2
+    assert_eq!(poll(&mut wakes, &mut reader, start), []);
+    let woke = start + URGENT_COALESCE;
+    assert_eq!(poll(&mut wakes, &mut reader, woke), [Wake::Needs]);
+
+    // Corrupt a secondary index page so `open_or_repair` salvages all rows
+    // with `latest >= through` onto a new inode.
+    drop(writer);
+    {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .unwrap();
+        let page: usize = db
+            .query_row(
+                "SELECT rootpage FROM sqlite_schema WHERE name = 'attention_notices_ordinal'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        drop(db);
+        let mut bytes = fs::read(&path).unwrap();
+        let page_size = usize::from(u16::from_be_bytes([bytes[16], bytes[17]]));
+        let offset = (page - 1) * page_size;
+        bytes[offset..offset + 512].fill(0xff);
+        fs::write(&path, &bytes).unwrap();
+    }
+    crate::damaged_database::note(&path);
+    let mut writer = Journal::open_or_repair(&path).unwrap();
+    assert!(reader.replaced_at(&path));
+    let mut reader = Journal::open_reader(&path).unwrap();
+    assert!(!reader.replaced_at(&path));
+    assert!(reader.latest_ordinal().unwrap() >= 2);
+    wakes.journal_replaced();
+
+    let after_salvage = woke + MIN_INTERVAL;
+    assert_eq!(
+        poll(&mut wakes, &mut reader, after_salvage),
+        [],
+        "salvaged notices at or below `through` must not wake again"
+    );
+    assert_eq!(
+        poll(&mut wakes, &mut reader, after_salvage + QUIET_COALESCE),
+        []
+    );
+    record(&mut writer, Kind::Failed); // ordinal 3
+    let next = after_salvage + QUIET_COALESCE + MIN_INTERVAL;
+    assert_eq!(poll(&mut wakes, &mut reader, next), []);
+    assert_eq!(
+        poll(&mut wakes, &mut reader, next + URGENT_COALESCE),
+        [Wake::Needs]
+    );
+    drop(writer);
+
+    // 2. Empty rebuild (`latest < through`): resets `through` to 0 and clears
+    // stale ordinals so ordinal 1 in the rebuilt journal is delivered cleanly.
+    fs::write(&path, b"unrecoverable corrupt header").unwrap();
+    let mut rebuilt = Journal::open_or_repair(&path).unwrap();
+    assert!(reader.replaced_at(&path));
+    let mut reader = Journal::open_reader(&path).unwrap();
+    assert_eq!(reader.latest_ordinal().unwrap(), 0);
+    wakes.journal_replaced();
+
+    // First poll on the empty rebuilt journal resets `through` without
+    // emitting a spurious Clear for vanished ordinals.
+    let after_empty = next + URGENT_COALESCE + MIN_INTERVAL;
+    assert_eq!(poll(&mut wakes, &mut reader, after_empty), []);
+    assert_eq!(
+        poll(&mut wakes, &mut reader, after_empty + QUIET_COALESCE),
+        []
+    );
+
+    // Now ordinal 1 arrives in the rebuilt journal and must be delivered.
+    record(&mut rebuilt, Kind::Waiting);
+    assert_eq!(reader.latest_ordinal().unwrap(), 1);
+    let ordinal_one = after_empty + QUIET_COALESCE + MIN_INTERVAL;
+    assert_eq!(poll(&mut wakes, &mut reader, ordinal_one), []);
+    assert_eq!(
+        poll(&mut wakes, &mut reader, ordinal_one + URGENT_COALESCE),
+        [Wake::Needs]
+    );
+    // Old ordinal 1 is now in `lane.shown`; add ordinal 2 so `through == 2`.
+    record(&mut rebuilt, Kind::Waiting);
+    let ordinal_two = ordinal_one + URGENT_COALESCE + MIN_INTERVAL;
+    assert_eq!(poll(&mut wakes, &mut reader, ordinal_two), []);
+    assert_eq!(
+        poll(&mut wakes, &mut reader, ordinal_two + URGENT_COALESCE),
+        [Wake::Needs]
+    );
+    drop(rebuilt);
+
+    // 3. Empty rebuild where new ordinal 1 arrives BEFORE the first poll while
+    // old ordinal 1 is still in `lane.shown`: stale ordinals `<= latest` must
+    // be cleared rather than matched against the rebuilt journal, and new
+    // ordinal 1 must still wake.
+    fs::write(&path, b"second corrupt header").unwrap();
+    let mut rebuilt_again = Journal::open_or_repair(&path).unwrap();
+    assert!(reader.replaced_at(&path));
+    record(&mut rebuilt_again, Kind::Waiting);
+    let mut reader = Journal::open_reader(&path).unwrap();
+    assert_eq!(reader.latest_ordinal().unwrap(), 1);
+    wakes.journal_replaced();
+
+    let after_second_rebuild = ordinal_two + URGENT_COALESCE + MIN_INTERVAL;
+    assert_eq!(poll(&mut wakes, &mut reader, after_second_rebuild), []);
+    assert_eq!(
+        poll(
+            &mut wakes,
+            &mut reader,
+            after_second_rebuild + URGENT_COALESCE
+        ),
+        [Wake::Needs]
+    );
+}

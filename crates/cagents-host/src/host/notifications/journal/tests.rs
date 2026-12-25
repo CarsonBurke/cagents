@@ -1922,3 +1922,35 @@ fn a_merged_worktree_back_in_an_earlier_state_says_so_without_a_new_alert() {
     assert_eq!(notice.id, second.id);
     assert!(notice.acknowledged);
 }
+
+#[test]
+fn replaced_at_flips_true_after_open_or_repair_swaps_inode() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("attention.sqlite3");
+    let mut writer = Journal::open(&path).unwrap();
+    writer
+        .record(event(TerminalId::new(), "before-repair"), false)
+        .unwrap()
+        .unwrap();
+    writer
+        .0
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        .unwrap();
+    drop(writer);
+
+    let reader = Journal::open_reader(&path).unwrap();
+    assert!(!reader.replaced_at(&path));
+
+    // Corrupt header so `open_or_repair` replaces `path` with a new inode.
+    std::fs::write(&path, b"corrupt notification journal").unwrap();
+    let mut repaired = Journal::open_or_repair(&path).unwrap();
+    assert!(reader.replaced_at(&path));
+
+    let fresh_reader = Journal::open_reader(&path).unwrap();
+    assert!(!fresh_reader.replaced_at(&path));
+    repaired
+        .record(event(TerminalId::new(), "after-repair"), false)
+        .unwrap()
+        .unwrap();
+    assert!(!fresh_reader.replaced_at(&path));
+}

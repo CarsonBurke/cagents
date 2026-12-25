@@ -105,6 +105,7 @@ pub(super) fn acquire(
     // of the boot and computer both share still holds.
     Ok(StateClaim {
         lock,
+        path: path.to_owned(),
         earlier,
         serving: None,
     })

@@ -275,6 +275,7 @@ fn run(
     let mut saved = None;
     let mut save_failed = false;
     let mut journal = None;
+    let mut last_identity = None;
     // Journal reads that failed in a row, which lengthen the wait before
     // the next.
     let mut failures = 0u32;
@@ -311,6 +312,7 @@ fn run(
             // Nothing to wake: forget the journal, so registering starts
             // from the attention of that moment.
             journal = None;
+            last_identity = None;
             wakes = Wakes::default();
             failures = 0;
             saved = None;
@@ -321,9 +323,26 @@ fn run(
                 tracing::warn!(%error, "Could not forget the phone wakes to send");
             }
         } else {
+            if journal
+                .as_ref()
+                .is_some_and(|reader| reader.replaced_at(&paths.journal))
+            {
+                tracing::info!("Attention journal was replaced; reopening push wake reader");
+                journal = None;
+                wakes.journal_replaced();
+            }
             if journal.is_none() {
                 match Journal::open_reader(&paths.journal) {
                     Ok(reader) => {
+                        if let Some(id) = reader.identity() {
+                            if last_identity.is_some_and(|prev| prev != id) {
+                                tracing::info!(
+                                    "Attention journal was replaced; resetting push wake reader state"
+                                );
+                                wakes.journal_replaced();
+                            }
+                            last_identity = Some(id);
+                        }
                         journal = Some(reader);
                         if wakes.through.is_none() {
                             wakes.owed = Owed::load(&owed_path);
@@ -494,6 +513,8 @@ pub(super) struct Wakes {
     through: Option<i64>,
     /// When the previous pass read the journal.
     polled: Option<Instant>,
+    /// Whether the journal file was replaced since the previous pass.
+    journal_replaced: bool,
     phones: HashMap<String, Lane>,
 }
 
@@ -651,6 +672,10 @@ impl Attention for Journal {
 }
 
 impl Wakes {
+    pub(super) fn journal_replaced(&mut self) {
+        self.journal_replaced = true;
+    }
+
     /// What a daemon started now would have to send. `None` before the first
     /// pass, when that is still what the last one left.
     fn owed(&self) -> Option<Owed> {
@@ -716,44 +741,60 @@ impl Wakes {
                     .collect();
                 lane.pending = Pending::owed(owed, now, wall);
             }
+            self.journal_replaced = false;
             self.through = Some(through);
             self.polled = Some(now);
             return Ok(Vec::new());
         };
+        let reset = self.journal_replaced && latest < through;
+        let effective_through = if reset { 0 } else { through };
         // Every journal read happens before any state changes, so a failed
         // read leaves the next pass to see the same news and clears.
         let mut news = BTreeMap::new();
-        if latest > through {
-            for (ordinal, event) in journal.unread_notices_since(through, latest)? {
+        if latest > effective_through {
+            for (ordinal, event) in journal.unread_notices_since(effective_through, latest)? {
                 if let Some(wake) = classify(&event, finished) {
                     news.insert(ordinal, Unwoken { wake, at: wall });
                 }
             }
         }
         // Which of the notices any phone may show, could see, or waits to be
-        // woken for are still unread.
-        let tracked: BTreeSet<i64> = self
-            .phones
-            .values()
-            .flat_map(|lane| {
-                lane.shown
-                    .iter()
-                    .chain(lane.seen_live.keys())
-                    .chain(
-                        lane.pending
-                            .iter()
-                            .flat_map(|pending| pending.notices.keys()),
-                    )
-                    .copied()
-            })
-            .chain(news.keys().copied())
-            .collect();
+        // woken for are still unread. On a rebuilt journal whose ordinals
+        // restarted below `through`, old tracked ordinals belong to the
+        // replaced file and must not be matched against new notices.
+        let tracked: BTreeSet<i64> = if reset {
+            news.keys().copied().collect()
+        } else {
+            self.phones
+                .values()
+                .flat_map(|lane| {
+                    lane.shown
+                        .iter()
+                        .chain(lane.seen_live.keys())
+                        .chain(
+                            lane.pending
+                                .iter()
+                                .flat_map(|pending| pending.notices.keys()),
+                        )
+                        .copied()
+                })
+                .chain(news.keys().copied())
+                .collect()
+        };
         let unread = if tracked.is_empty() {
             BTreeSet::new()
         } else {
             journal.unread_among(&tracked)?
         };
 
+        self.journal_replaced = false;
+        if reset {
+            for lane in self.phones.values_mut() {
+                lane.shown.clear();
+                lane.seen_live.clear();
+                lane.pending = None;
+            }
+        }
         self.through = Some(latest);
         let since = self.polled.replace(now).unwrap_or(now);
         self.phones

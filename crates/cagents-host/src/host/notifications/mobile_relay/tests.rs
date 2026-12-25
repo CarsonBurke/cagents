@@ -692,3 +692,170 @@ fn settings_watch_wakes_for_initial_creation_and_atomic_opt_out() {
     changes.recv_timeout(Duration::from_secs(20)).unwrap();
     assert!(!Settings::load(&config).unwrap().enabled);
 }
+
+#[test]
+fn reopens_and_delivers_after_live_journal_replacement() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("agent-attention.sqlite3");
+    let settings = Settings {
+        enabled: true,
+        ..Settings::default()
+    };
+    let record_notice = |journal: &mut Journal, kind: Kind| {
+        let event = Event::session(
+            TerminalId::new(),
+            Provider::Claude,
+            PathBuf::from("/private/workspace"),
+            Evidence {
+                key: "evidence".into(),
+                kind,
+            },
+        );
+        journal.record(event, false).unwrap().unwrap()
+    };
+    let start = Instant::now();
+    let mut delivery = Delivery::default();
+
+    // Ordinal 1 is startup backlog, ordinal 2 is delivered.
+    let mut writer = Journal::open(&path).unwrap();
+    record_notice(&mut writer, Kind::Waiting);
+    let mut reader = Journal::open_reader(&path).unwrap();
+    delivery
+        .poll(
+            || start,
+            &mut reader,
+            &settings,
+            |_| panic!("startup backlog must not deliver"),
+        )
+        .unwrap();
+    record_notice(&mut writer, Kind::Waiting);
+    delivery
+        .poll(
+            || start,
+            &mut reader,
+            &settings,
+            |_| panic!("still coalescing"),
+        )
+        .unwrap();
+    let sent = Cell::new(0usize);
+    let first_sent_at = start + COALESCE;
+    delivery
+        .poll(
+            || first_sent_at,
+            &mut reader,
+            &settings,
+            |_| {
+                sent.set(sent.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(sent.get(), 1);
+
+    // 1. Salvaged replacement (`latest >= through`): corrupt an index page so
+    // `open_or_repair` swaps the inode while retaining all rows.
+    drop(writer);
+    {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .unwrap();
+        let page: usize = db
+            .query_row(
+                "SELECT rootpage FROM sqlite_schema WHERE name = 'attention_notices_ordinal'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        drop(db);
+        let mut bytes = fs::read(&path).unwrap();
+        let page_size = usize::from(u16::from_be_bytes([bytes[16], bytes[17]]));
+        let offset = (page - 1) * page_size;
+        bytes[offset..offset + 512].fill(0xff);
+        fs::write(&path, &bytes).unwrap();
+    }
+    crate::damaged_database::note(&path);
+    let mut writer = Journal::open_or_repair(&path).unwrap();
+    assert!(reader.replaced_at(&path));
+    let mut reader = Journal::open_reader(&path).unwrap();
+    assert!(!reader.replaced_at(&path));
+    assert!(reader.latest_ordinal().unwrap() >= 2);
+    delivery.journal_replaced();
+
+    // Already-delivered notices must not duplicate after salvaged replacement.
+    let after_salvage = first_sent_at + MIN_INTERVAL;
+    delivery
+        .poll(
+            || after_salvage,
+            &mut reader,
+            &settings,
+            |_| panic!("salvaged notices must not re-deliver"),
+        )
+        .unwrap();
+    delivery
+        .poll(
+            || after_salvage + COALESCE,
+            &mut reader,
+            &settings,
+            |_| panic!("salvaged notices must not re-deliver"),
+        )
+        .unwrap();
+
+    // New ordinal 3 on the salvaged journal delivers normally.
+    record_notice(&mut writer, Kind::Failed);
+    let third_at = after_salvage + COALESCE + MIN_INTERVAL;
+    delivery
+        .poll(
+            || third_at,
+            &mut reader,
+            &settings,
+            |_| panic!("coalescing ordinal 3"),
+        )
+        .unwrap();
+    delivery
+        .poll(
+            || third_at + COALESCE,
+            &mut reader,
+            &settings,
+            |_| {
+                sent.set(sent.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(sent.get(), 2);
+    drop(writer);
+
+    // 2. Empty rebuild (`latest < through`): resets `through` to 0 and delivers
+    // ordinal 1 on the newly rebuilt journal.
+    fs::write(&path, b"unrecoverable corrupt header").unwrap();
+    let mut rebuilt = Journal::open_or_repair(&path).unwrap();
+    assert!(reader.replaced_at(&path));
+    let mut reader = Journal::open_reader(&path).unwrap();
+    assert_eq!(reader.latest_ordinal().unwrap(), 0);
+    delivery.journal_replaced();
+
+    // Notice arrives at ordinal 1 before the next poll (1 < through == 3).
+    record_notice(&mut rebuilt, Kind::Waiting);
+    assert_eq!(reader.latest_ordinal().unwrap(), 1);
+    let rebuilt_at = third_at + COALESCE + MIN_INTERVAL;
+    delivery
+        .poll(
+            || rebuilt_at,
+            &mut reader,
+            &settings,
+            |_| panic!("coalescing ordinal 1"),
+        )
+        .unwrap();
+    delivery
+        .poll(
+            || rebuilt_at + COALESCE,
+            &mut reader,
+            &settings,
+            |_| {
+                sent.set(sent.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(sent.get(), 3);
+}

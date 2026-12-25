@@ -184,6 +184,7 @@ fn run(
 ) {
     let mut settings = None;
     let mut journal = None;
+    let mut last_identity = None;
     let mut delivery = Delivery::default();
     let (wake, changed) = bounded(1);
     let watch_failed = Arc::new(AtomicBool::new(false));
@@ -205,11 +206,31 @@ fn run(
         if next != settings {
             settings = next;
             journal = None;
+            last_identity = None;
             delivery.reset();
         }
         if let Some(settings) = &settings {
-            if journal.is_none() {
-                journal = Journal::open_reader(journal_path).ok();
+            if journal
+                .as_ref()
+                .is_some_and(|reader| reader.replaced_at(journal_path))
+            {
+                tracing::info!("Attention journal was replaced; reopening mobile relay reader");
+                journal = None;
+                delivery.journal_replaced();
+            }
+            if journal.is_none()
+                && let Ok(reader) = Journal::open_reader(journal_path)
+            {
+                if let Some(id) = reader.identity() {
+                    if last_identity.is_some_and(|prev| prev != id) {
+                        tracing::info!(
+                            "Attention journal was replaced; resetting mobile relay state"
+                        );
+                        delivery.journal_replaced();
+                    }
+                    last_identity = Some(id);
+                }
+                journal = Some(reader);
             }
             if let Some(reader) = &mut journal
                 && delivery
@@ -278,6 +299,8 @@ fn run(
 struct Delivery {
     /// Notices already covered, including the startup and opt-in backlog.
     through: Option<i64>,
+    /// Whether the journal file was replaced since the previous pass.
+    journal_replaced: bool,
     batch: Option<Batch>,
     minimum_until: Option<Instant>,
     relay_until: HashMap<Origin, Instant>,
@@ -296,7 +319,12 @@ struct Batch {
 impl Delivery {
     fn reset(&mut self) {
         self.through = None;
+        self.journal_replaced = false;
         self.batch = None;
+    }
+
+    fn journal_replaced(&mut self) {
+        self.journal_replaced = true;
     }
 
     fn ready_at(&self, now: Instant, server: &Url) -> Instant {
@@ -327,22 +355,33 @@ impl Delivery {
     ) -> rusqlite::Result<()> {
         let now = clock();
         let latest = journal.latest_ordinal()?;
-        let Some(mut through) = self.through else {
+        let Some(through) = self.through else {
+            self.journal_replaced = false;
             self.through = Some(latest);
             return Ok(());
         };
-        if let Some(batch) = self.batch
+        let reset = self.journal_replaced && latest < through;
+        let mut effective_through = if reset { 0 } else { through };
+        let mut active_batch = if reset { None } else { self.batch };
+        let mut expired = false;
+        if let Some(batch) = active_batch
             && now >= batch.expires
         {
-            through = batch.through;
-            self.through = Some(through);
-            self.batch = None;
+            effective_through = batch.through;
+            active_batch = None;
+            expired = true;
         }
-        if latest <= through {
+        if latest <= effective_through {
+            self.journal_replaced = false;
+            if reset {
+                self.through = Some(0);
+            } else if expired {
+                self.through = Some(effective_through);
+            }
             self.batch = None;
             return Ok(());
         }
-        let mut batch = self.batch.unwrap_or(Batch {
+        let mut batch = active_batch.unwrap_or(Batch {
             through: latest,
             due: now + COALESCE,
             expires: now + MAX_AGE,
@@ -357,10 +396,19 @@ impl Delivery {
             batch.attempts = 0;
         }
         let alert = journal
-            .unread_events_since(through, batch.through)?
+            .unread_events_since(effective_through, batch.through)?
             .into_iter()
             .filter_map(|serialized| Event::from_journal(&serialized).ok())
             .find_map(|event| Alert::from_event(event, settings));
+        // All journal reads succeeded; commit any replacement or expiry reset now.
+        self.journal_replaced = false;
+        if reset {
+            self.through = Some(0);
+            self.batch = None;
+        } else if expired {
+            self.through = Some(effective_through);
+            self.batch = None;
+        }
         let Some(alert) = alert else {
             self.through = Some(batch.through);
             self.batch = None;

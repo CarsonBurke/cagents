@@ -711,7 +711,7 @@ fn start_runtime_collection(
     let mut closed_session_attention = notifications::orphaned::Scan::default();
     let mut ended_actors = chat::retained_actor::EndedActorCollection::default();
     let mut model = None;
-    runtime_collector(host, RUNTIME_COLLECT_INTERVAL, move |host, first| {
+    runtime_collector(host, RUNTIME_COLLECT_INTERVAL, move |host, _| {
         if model.is_none() {
             let writer = host.services().workspace_registry();
             if let Some(writer) = writer {
@@ -778,7 +778,6 @@ fn start_runtime_collection(
             model.as_ref(),
             &mut closed_session_attention,
             &mut ended_actors,
-            first,
         )
     })
     .map(drop)
@@ -809,11 +808,8 @@ fn collect_runtime_directory(
     model: Option<&model::Registry>,
     closed_session_attention: &mut notifications::orphaned::Scan,
     ended_actors: &mut chat::retained_actor::EndedActorCollection,
-    first: bool,
 ) {
-    if !first {
-        collect_transcript_caches(root);
-    }
+    collect_transcript_caches(root);
     match service::attempt("retired actor receipt compaction", || {
         chat::retained_actor::compact_retired_receipts(&host)
     }) {
@@ -1307,6 +1303,7 @@ fn look_for_damage() {
                 unfinished::FILE_NAME,
                 work::FILE_NAME,
                 notifications::FILE_NAME,
+                crate::chat::runtime::Deliveries::FILE_NAME,
             ] {
                 if let Err(error) = damaged::look(&directories.data_dir().join(store)) {
                     tracing::warn!(%error, store, "a database could not be checked for damage");
@@ -1559,7 +1556,6 @@ fn initialize_serving_host(
             None
         }
     };
-    collect_transcript_caches(&paths.directory);
     look_for_damage();
     // There can be thousands, and nothing waits for them.
     let swept = std::thread::Builder::new()

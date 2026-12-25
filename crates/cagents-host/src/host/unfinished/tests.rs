@@ -875,3 +875,172 @@ fn a_damaged_record_opens_with_what_can_be_read() {
         assert_eq!((halted, latest), expected, "{part}");
     });
 }
+
+#[test]
+fn synchronous_mutations_are_durable_on_disk_before_returning() {
+    use rusqlite::OptionalExtension as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(FILE_NAME);
+    let (handle, _writer) = Handle::at(&path).unwrap();
+    let reader = rusqlite::Connection::open(&path).unwrap();
+    let host = crate::host::service::test_host();
+
+    let halted_row = |id: TerminalId| -> Option<bool> {
+        reader
+            .query_row(
+                "SELECT by_owner FROM halted WHERE session = ?1",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap()
+    };
+    let unfinished_state = |id: TerminalId| -> Option<String> {
+        reader
+            .query_row(
+                "SELECT state FROM unfinished WHERE session = ?1",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap()
+    };
+
+    // `halt` and `not_halted` flush before returning without dropping `Writer`.
+    let halted_chat = session(None);
+    handle.halt(halted_chat.id, Who::Person);
+    assert_eq!(halted_row(halted_chat.id), Some(false));
+    handle.not_halted(&[halted_chat.id].into(), Who::Person, handle.stops());
+    assert_eq!(halted_row(halted_chat.id), None);
+
+    // `stop` flushes the removal of a stopped underway row immediately.
+    let stopped_chat = session(None);
+    let _ = handle.observe(&stopped_chat, Some(true), None);
+    handle.flush();
+    assert_eq!(
+        unfinished_state(stopped_chat.id).as_deref(),
+        Some("underway")
+    );
+    assert!(handle.stop(stopped_chat.id, 1));
+    assert_eq!(unfinished_state(stopped_chat.id), None);
+
+    // `serve(Request::Settle)` flushes immediately.
+    let settled_by_request = session(None);
+    let _ = handle.observe(&settled_by_request, Some(true), None);
+    assert!(handle.ended(settled_by_request.id, false, None));
+    let _ = handle.serve(&host, Request::Settle(vec![settled_by_request.id]));
+    assert_eq!(
+        unfinished_state(settled_by_request.id).as_deref(),
+        Some("settled")
+    );
+
+    // `settle` (by Seen) flushes immediately.
+    let settled_by_seen = session(None);
+    let _ = handle.observe(&settled_by_seen, Some(true), None);
+    assert!(handle.failed(&settled_by_seen));
+    let _ = handle.observe(&settled_by_seen, Some(false), None);
+    let seen: Vec<_> = handle
+        .chats(&host)
+        .into_iter()
+        .filter(|chat| chat.session == settled_by_seen.id)
+        .map(|chat| Seen {
+            session: chat.session,
+            kind: chat.fact.kind,
+            at_ms: chat.fact.at_ms,
+        })
+        .collect();
+    assert_eq!(seen.len(), 1);
+    let _ = handle.settle(&host, &seen);
+    assert_eq!(
+        unfinished_state(settled_by_seen.id).as_deref(),
+        Some("settled")
+    );
+
+    // `completed` flushes immediately.
+    let completed_chat = session(Some("completed-conv"));
+    let _ = handle.observe(&completed_chat, Some(true), None);
+    assert!(handle.ended(completed_chat.id, false, None));
+    handle.completed(&host, &completed_chat);
+    assert_eq!(
+        unfinished_state(completed_chat.id).as_deref(),
+        Some("settled")
+    );
+
+    // `exit_confirmed` flushes both its own removals and any prior async change
+    // even when called again with no new dirty rows.
+    let active_chat = session(None);
+    let _ = handle.observe(&active_chat, Some(true), None);
+    handle.flush();
+    assert_eq!(
+        unfinished_state(active_chat.id).as_deref(),
+        Some("underway")
+    );
+    handle.exit_confirmed();
+    assert_eq!(unfinished_state(active_chat.id), None);
+    // Calling again with no new dirty rows returns cleanly after flushing.
+    let latest_chat = session(None).id;
+    handle.latest(
+        latest_chat,
+        &crate::chat::latest::Latest {
+            asked: "status".into(),
+            said: "done".into(),
+            ..Default::default()
+        },
+    );
+    handle.exit_confirmed();
+    let latest_count: i64 = reader
+        .query_row(
+            "SELECT count(*) FROM latest WHERE session = ?1",
+            [latest_chat.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(latest_count, 1);
+}
+
+#[test]
+fn synchronous_flush_does_not_hang_on_write_error_and_retries_in_background() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(FILE_NAME);
+    let (handle, _writer) = Handle::at(&path).unwrap();
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    other
+        .execute_batch(
+            "CREATE TRIGGER refused_halt BEFORE INSERT ON halted
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )
+        .unwrap();
+
+    let chat = session(None);
+    let started = std::time::Instant::now();
+    handle.halt(chat.id, Who::Person);
+    handle.exit_confirmed();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "synchronous flush hung after a SQLite write error"
+    );
+    let written = || -> i64 {
+        other
+            .query_row(
+                "SELECT count(*) FROM halted WHERE session = ?1",
+                [chat.id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(written(), 0);
+
+    other.execute_batch("DROP TRIGGER refused_halt;").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while written() == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "failed halt was never committed by background retry"
+        );
+        std::thread::sleep(WRITE_AGAIN);
+    }
+}

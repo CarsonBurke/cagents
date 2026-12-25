@@ -200,9 +200,11 @@ impl ReportedLimits {
             .permissions(std::fs::Permissions::from_mode(0o600))
             .tempfile_in(directory)?;
         temporary.write_all(&serde_json::to_vec(&self)?)?;
+        temporary.as_file().sync_all()?;
         temporary
             .persist(path(directory))
             .map_err(|error| error.error)?;
+        std::fs::File::open(directory)?.sync_all()?;
         Ok(())
     }
 

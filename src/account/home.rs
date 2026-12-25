@@ -187,7 +187,8 @@ impl Homes {
     pub fn mark_released(&self, provider: Provider, key: Uuid) -> io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
 
-        crate::secure_file::prepare_private_directory(&self.provider_directory(provider))?;
+        let directory = self.provider_directory(provider);
+        crate::secure_file::prepare_private_directory(&directory)?;
         let marker = self.released_marker(provider, key);
         match fs::OpenOptions::new()
             .write(true)
@@ -196,7 +197,11 @@ impl Homes {
             .mode(0o600)
             .open(&marker)
         {
-            Ok(_) => Ok(()),
+            Ok(file) => {
+                file.sync_all()?;
+                fs::File::open(&directory)?.sync_all()?;
+                Ok(())
+            }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                 if fs::symlink_metadata(&marker)?.is_file() {
                     Ok(())

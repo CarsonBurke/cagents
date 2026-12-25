@@ -609,6 +609,7 @@ impl Record {
 struct Shared {
     inner: Mutex<Inner>,
     changed: Condvar,
+    flushed: Condvar,
 }
 
 #[derive(Default)]
@@ -617,7 +618,10 @@ struct Inner {
     latest: latest::Exchanges,
     /// Something changed since the writer last looked.
     pending: bool,
+    dirty_gen: u64,
+    attempted_gen: u64,
     closed: bool,
+    stopped: bool,
     /// A chat last read as left unfinished has a coordinator, whose own work
     /// decides whether it shows.
     delegated: bool,
@@ -712,6 +716,7 @@ impl Handle {
                 ..Inner::default()
             }),
             changed: Condvar::new(),
+            flushed: Condvar::new(),
         }));
         let writes = handle.clone();
         let thread = std::thread::Builder::new()
@@ -755,7 +760,7 @@ impl Handle {
         // The last write failed, and what it held is still to be written.
         let mut failing = false;
         loop {
-            let (changes, halts, latest, closed) = {
+            let (changes, halts, latest, batch_gen, closed) = {
                 let idle = |inner: &mut Inner| !inner.pending && !inner.closed;
                 let changed = &self.0.changed;
                 let mut inner = if failing {
@@ -768,6 +773,7 @@ impl Handle {
                         .wait_while(self.lock(), idle)
                         .unwrap_or_else(PoisonError::into_inner)
                 };
+                let batch_gen = inner.dirty_gen;
                 inner.pending = false;
                 let record = &mut inner.record;
                 let changes: Vec<_> = std::mem::take(&mut record.unwritten)
@@ -782,7 +788,7 @@ impl Handle {
                     .map(|id| (id, record.halted.get(&id).map(|halt| halt.who)))
                     .collect();
                 let latest = inner.latest.take_unwritten();
-                (changes, halts, latest, inner.closed)
+                (changes, halts, latest, batch_gen, inner.closed)
             };
             let written = if changes.is_empty() && halts.is_empty() && latest.is_empty() {
                 Ok(())
@@ -790,28 +796,53 @@ impl Handle {
                 store.write(&changes, &halts, &latest, now())
             };
             let failed_before = std::mem::replace(&mut failing, written.is_err());
-            if let Err(error) = written {
-                if !failed_before {
-                    tracing::warn!(%error, "could not remember what chats are doing");
-                }
-                // Tried again with the next change, or after WRITE_AGAIN.
-                let mut inner = self.lock();
-                inner
-                    .record
-                    .unwritten
-                    .extend(changes.into_iter().map(|(id, _)| id));
-                inner
-                    .record
-                    .unwritten_halts
-                    .extend(halts.into_iter().map(|(id, _)| id));
-                inner
-                    .latest
-                    .write_again(latest.into_iter().map(|(id, _)| id));
+            if let Err(error) = &written
+                && !failed_before
+            {
+                tracing::warn!(%error, "could not remember what chats are doing");
             }
+            {
+                let mut inner = self.lock();
+                if written.is_err() {
+                    // Tried again with the next change, or after WRITE_AGAIN.
+                    inner
+                        .record
+                        .unwritten
+                        .extend(changes.into_iter().map(|(id, _)| id));
+                    inner
+                        .record
+                        .unwritten_halts
+                        .extend(halts.into_iter().map(|(id, _)| id));
+                    inner
+                        .latest
+                        .write_again(latest.into_iter().map(|(id, _)| id));
+                }
+                inner.attempted_gen = batch_gen;
+                if closed {
+                    inner.stopped = true;
+                }
+            }
+            self.0.flushed.notify_all();
             if closed {
                 return;
             }
         }
+    }
+
+    pub(super) fn flush(&self) {
+        let target = self.lock().dirty_gen;
+        self.wait_for(target);
+    }
+
+    fn wait_for(&self, target: u64) {
+        let inner = self.lock();
+        let _ = self
+            .0
+            .flushed
+            .wait_while(inner, |inner| {
+                inner.attempted_gen < target && !inner.stopped
+            })
+            .unwrap_or_else(PoisonError::into_inner);
     }
 
     fn change<T>(&self, change: impl FnOnce(&mut Record) -> T) -> T {
@@ -819,8 +850,31 @@ impl Handle {
         let changed = change(&mut inner.record);
         if !(inner.record.unwritten.is_empty() && inner.record.unwritten_halts.is_empty()) {
             inner.pending = true;
+            inner.dirty_gen += 1;
             drop(inner);
             self.0.changed.notify_one();
+        }
+        changed
+    }
+
+    fn change_and_flush<T>(&self, change: impl FnOnce(&mut Record) -> T) -> T {
+        let (changed, target) = {
+            let mut inner = self.lock();
+            let changed = change(&mut inner.record);
+            let target = if !(inner.record.unwritten.is_empty()
+                && inner.record.unwritten_halts.is_empty())
+            {
+                inner.pending = true;
+                inner.dirty_gen += 1;
+                Some(inner.dirty_gen)
+            } else {
+                None
+            };
+            (changed, target)
+        };
+        if let Some(target) = target {
+            self.0.changed.notify_one();
+            self.wait_for(target);
         }
         changed
     }
@@ -855,7 +909,7 @@ impl Handle {
     /// Someone asked the chat to stop what it is doing. Says whether that is
     /// news, which [`Self::not_stopping`] takes back if the stop fails.
     pub(super) fn stop(&self, id: TerminalId, turn: u64) -> bool {
-        self.change(|record| record.stop(id, turn))
+        self.change_and_flush(|record| record.stop(id, turn))
     }
 
     /// Whether any of `sessions`, those of one conversation, was interrupted,
@@ -881,7 +935,7 @@ impl Handle {
 
     /// `who` interrupted the chat.
     fn halt(&self, id: TerminalId, who: Who) {
-        self.change(|record| record.halt(id, who));
+        self.change_and_flush(|record| record.halt(id, who));
     }
 
     fn stops(&self) -> Stops {
@@ -891,7 +945,7 @@ impl Handle {
     /// `who` gave the conversation of `sessions` something to do, after the
     /// Stops of `before`.
     fn not_halted(&self, sessions: &BTreeSet<TerminalId>, who: Who, before: Stops) {
-        self.change(|record| {
+        self.change_and_flush(|record| {
             for &id in sessions {
                 record.not_halted(id, who, before);
             }
@@ -921,6 +975,7 @@ impl Handle {
         change(&mut inner.latest);
         if inner.latest.has_unwritten() {
             inner.pending = true;
+            inner.dirty_gen += 1;
             drop(inner);
             self.0.changed.notify_one();
         }
@@ -967,6 +1022,7 @@ impl Handle {
     /// replaces it, and with it the end of what its chats are doing.
     pub(super) fn exit_confirmed(&self) {
         self.change(Record::exit_confirmed);
+        self.flush();
     }
 
     /// The daemon is on its way out; see [`Record::exiting`].
@@ -1070,7 +1126,7 @@ impl Handle {
 
     pub(super) fn serve(&self, host: &SharedHost, request: Request) -> Reply {
         if let Request::Settle(sessions) = request
-            && self.change(|record| record.settle(&sessions))
+            && self.change_and_flush(|record| record.settle(&sessions))
         {
             host.watchers().notifications_changed();
             host.watchers().mobile_sessions_changed();
@@ -1081,7 +1137,7 @@ impl Handle {
     /// The turn the conversation of `session` was cut off in turned out to be
     /// complete.
     pub(super) fn completed(&self, host: &SharedHost, session: &Session) {
-        if self.change(|record| record.completed(session)) {
+        if self.change_and_flush(|record| record.completed(session)) {
             host.watchers().notifications_changed();
             host.watchers().mobile_sessions_changed();
         }
@@ -1089,7 +1145,7 @@ impl Handle {
 
     /// The person says the chats they saw stop left nothing to do.
     pub(super) fn settle(&self, host: &SharedHost, seen: &[Seen]) -> Reply {
-        if self.change(|record| record.settle_seen(seen)) {
+        if self.change_and_flush(|record| record.settle_seen(seen)) {
             host.watchers().notifications_changed();
             host.watchers().mobile_sessions_changed();
         }
@@ -1400,22 +1456,25 @@ pub(super) fn restored(host: &SharedHost) {
     let Some(unfinished) = host.services().unfinished() else {
         return;
     };
-    let state = host.lock().unwrap_or_else(PoisonError::into_inner);
-    // A provider that ended while no daemon ran says itself what it lost,
-    // and may have finished its work first.
-    for (&id, record) in &state.chats {
-        if let Some(at_exit) = AtExit::of(&record.handle()) {
-            let _ = unfinished.ended(id, false, Some(at_exit));
+    {
+        let state = host.lock().unwrap_or_else(PoisonError::into_inner);
+        // A provider that ended while no daemon ran says itself what it lost,
+        // and may have finished its work first.
+        for (&id, record) in &state.chats {
+            if let Some(at_exit) = AtExit::of(&record.handle()) {
+                let _ = unfinished.ended(id, false, Some(at_exit));
+            }
         }
+        unfinished.restored(|id| {
+            // A held agent only lacks its console: its provider still works.
+            state.held_agent(id).is_some()
+                || state.chats.get(&id).is_some_and(|record| {
+                    let handle = record.handle();
+                    !handle.is_ending() && !handle.is_read_only_history() && !handle.lost_helper()
+                })
+        });
     }
-    unfinished.restored(|id| {
-        // A held agent only lacks its console: its provider still works.
-        state.held_agent(id).is_some()
-            || state.chats.get(&id).is_some_and(|record| {
-                let handle = record.handle();
-                !handle.is_ending() && !handle.is_read_only_history() && !handle.lost_helper()
-            })
-    });
+    unfinished.flush();
 }
 
 #[cfg(test)]

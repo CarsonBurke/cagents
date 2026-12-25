@@ -320,13 +320,34 @@ fn sweep_at(
     proc_root: Option<&Path>,
     now: std::time::SystemTime,
 ) -> io::Result<Usage> {
-    let _gate = crate::instance::owned_file_lock(
-        private_file(&root.join("transcript-cache.lock"))?,
-        libc::LOCK_EX,
-    )?;
-    let directories = cache_directories(root)?;
+    let _sweep = match crate::instance::owned_file_lock(
+        private_file(&root.join("sweep.lock"))?,
+        libc::LOCK_EX | libc::LOCK_NB,
+    ) {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(Usage::default()),
+        Err(error) => return Err(error),
+    };
+    // Keep the creation gate held only long enough to snapshot the directory
+    // list and note whether any entry lacks a lease, so `/proc` scans and
+    // recursive removals never starve concurrent `create()` callers.
+    let (directories, has_legacy) = {
+        let _gate = match crate::instance::owned_file_lock(
+            private_file(&root.join("transcript-cache.lock"))?,
+            libc::LOCK_EX | libc::LOCK_NB,
+        ) {
+            Ok(lock) => lock,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                return Ok(Usage::default());
+            }
+            Err(error) => return Err(error),
+        };
+        let directories = cache_directories(root)?;
+        let has_legacy = directories.iter().any(|path| !path.join(LEASE).exists());
+        (directories, has_legacy)
+    };
     let legacy_open = match proc_root {
-        Some(proc_root) if directories.iter().any(|path| !path.join(LEASE).exists()) => {
+        Some(proc_root) if has_legacy => {
             // Failure is conservative: leave legacy caches for a later startup.
             legacy_open_directories(root, proc_root).ok()
         }
@@ -658,6 +679,43 @@ mod tests {
         assert_eq!(usage(root.path()).unwrap().directories.count, 0);
         assert_eq!(sweep(root.path()).unwrap().count, 0);
         assert!(unrelated.path().join("keep").exists());
+    }
+
+    #[test]
+    fn sweep_returns_immediately_when_creation_gate_is_held() {
+        let root = tempfile::tempdir().unwrap();
+        let (orphan, lease) = create(root.path()).unwrap();
+        drop(lease);
+
+        for mode in [libc::LOCK_SH, libc::LOCK_EX] {
+            let gate = crate::instance::owned_file_lock(
+                private_file(&root.path().join("transcript-cache.lock")).unwrap(),
+                mode | libc::LOCK_NB,
+            )
+            .unwrap();
+            let started = std::time::Instant::now();
+            let removed = sweep(root.path()).unwrap();
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(1),
+                "sweep blocked while creation gate was held"
+            );
+            assert_eq!((removed.count, removed.bytes), (0, 0));
+            assert!(orphan.exists());
+            drop(gate);
+        }
+
+        let sweep_lock = crate::instance::owned_file_lock(
+            private_file(&root.path().join("sweep.lock")).unwrap(),
+            libc::LOCK_EX | libc::LOCK_NB,
+        )
+        .unwrap();
+        let removed = sweep(root.path()).unwrap();
+        assert_eq!((removed.count, removed.bytes), (0, 0));
+        assert!(orphan.exists());
+        drop(sweep_lock);
+
+        assert_eq!(sweep(root.path()).unwrap().count, 1);
+        assert!(!orphan.exists());
     }
 }
 

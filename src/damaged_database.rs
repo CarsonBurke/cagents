@@ -9,7 +9,7 @@ use std::{
     ffi::OsString,
     fs::{self, File},
     io::{self, Write as _},
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -51,8 +51,15 @@ pub fn find(path: &Path) -> rusqlite::Result<Option<String>> {
 /// Has the next start [look](noted) for damage of the database at `path`,
 /// which reading only its sound pages wouldn't find.
 pub fn note(path: &Path) {
-    if let Err(error) = crate::secure_file::open_private_append_file(&note_path(path)) {
-        tracing::warn!(%error, database = %path.display(), "could not note that a database is damaged");
+    let note = note_path(path);
+    match crate::secure_file::open_private_append_file(&note) {
+        Ok(file) => {
+            let _ = file.sync_all();
+            let _ = sync_parent(&note);
+        }
+        Err(error) => {
+            tracing::warn!(%error, database = %path.display(), "could not note that a database is damaged");
+        }
     }
 }
 
@@ -104,16 +111,29 @@ pub struct Report {
     pub loss: Loss,
 }
 
+fn write_private_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    crate::secure_file::prepare_private_directory(parent)?;
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".damaged-database.")
+        .permissions(fs::Permissions::from_mode(0o600))
+        .tempfile_in(parent)?;
+    temporary.write_all(bytes)?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(path).map_err(|error| error.error)?;
+    File::open(parent)?.sync_all()
+}
+
 /// Leaves word beside the database at `path` of what the replacement about to
 /// take its place lacks. Written first, so that a stop doesn't lose it.
 fn report(path: &Path, report: &Report) {
     let path = report_path(path);
     let written = serde_json::to_vec(report)
         .map_err(io::Error::from)
-        .and_then(|report| {
-            remove_if_exists(&path)?;
-            crate::secure_file::open_private_append_file(&path)?.write_all(&report)
-        });
+        .and_then(|bytes| write_private_atomic(&path, &bytes));
     if let Err(error) = written {
         tracing::warn!(%error, "could not leave word of a damaged database");
     }
@@ -175,9 +195,7 @@ pub fn replace(path: &Path, loss: Option<Loss>) -> io::Result<PathBuf> {
     let noted = loss_path(path);
     remove_if_exists(&noted)?;
     if let Some(loss) = loss {
-        let mut file = crate::secure_file::open_private_append_file(&noted)?;
-        file.write_all(&serde_json::to_vec(&loss)?)?;
-        file.sync_all()?;
+        write_private_atomic(&noted, &serde_json::to_vec(&loss)?)?;
     }
     let kept = keep(path)?;
     swap(path, &kept)?;
@@ -313,7 +331,10 @@ fn keep_logs(path: &Path, kept: &Path) -> io::Result<()> {
 }
 
 fn sync_parent(path: &Path) -> io::Result<()> {
-    match path.parent() {
+    match path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
         Some(parent) => File::open(parent)?.sync_all(),
         None => Ok(()),
     }
@@ -352,4 +373,53 @@ fn beside(path: &Path, suffix: &str) -> PathBuf {
     let mut name = OsString::from(path);
     name.push(suffix);
     PathBuf::from(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    #[test]
+    fn take_report_never_sees_torn_or_empty_reads_during_concurrent_report() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("store.sqlite3");
+        let expected = Report {
+            kept: directory.path().join("store.sqlite3.damaged"),
+            loss: Loss::Work,
+        };
+        let done = Arc::new(AtomicBool::new(false));
+        let writer_done = Arc::clone(&done);
+        let writer_db = db.clone();
+        let writer_expected = expected.clone();
+        let writer = std::thread::spawn(move || {
+            for _ in 0..40 {
+                report(&writer_db, &writer_expected);
+            }
+            writer_done.store(true, Ordering::Release);
+        });
+
+        let report_file = report_path(&db);
+        let taken = beside(&report_file, &format!(".{}", std::process::id()));
+        while !done.load(Ordering::Acquire) {
+            if fs::rename(&report_file, &taken).is_ok() {
+                let bytes = fs::read(&taken).unwrap();
+                fs::remove_file(&taken).unwrap();
+                assert!(!bytes.is_empty(), "report file was observed empty");
+                let decoded: Report =
+                    serde_json::from_slice(&bytes).expect("report file was observed torn");
+                assert_eq!(decoded, expected);
+            }
+            std::thread::yield_now();
+        }
+        writer.join().unwrap();
+
+        report(&db, &expected);
+        assert_eq!(fs::metadata(&report_file).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(take_report(&db), Some(expected));
+        assert_eq!(take_report(&db), None);
+    }
 }

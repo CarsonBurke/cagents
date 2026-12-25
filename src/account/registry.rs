@@ -2124,6 +2124,7 @@ fn write(directory: &Path, path: &Path, registry: &Registry) -> io::Result<Writt
     // The rename replaces whatever is at `path` - a link included - rather
     // than writing through it.
     let file = temporary.persist(path).map_err(|error| error.error)?;
+    std::fs::File::open(directory)?.sync_all()?;
     Ok(Written::of(&file))
 }
 

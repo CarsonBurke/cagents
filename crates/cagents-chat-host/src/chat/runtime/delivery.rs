@@ -21,7 +21,10 @@ use crate::{
     instance::OwnedLock,
     model::TerminalId,
 };
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{
+    Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params,
+    types::ValueRef,
+};
 use std::{
     collections::{HashMap, hash_map::Entry},
     path::{Path, PathBuf},
@@ -73,7 +76,18 @@ struct Claims {
 
 struct Ledger {
     db: Connection,
+    path: Option<PathBuf>,
     _lock: Option<OwnedLock>,
+}
+
+impl Ledger {
+    fn note_if_damaged(&self, error: &rusqlite::Error) {
+        if let Some(path) = &self.path
+            && crate::damaged_database::is_damage(error)
+        {
+            crate::damaged_database::note(path);
+        }
+    }
 }
 
 pub struct Deliveries {
@@ -151,6 +165,8 @@ impl Drop for Unanswered {
 }
 
 impl Deliveries {
+    pub const FILE_NAME: &str = "chat-deliveries.sqlite3";
+
     pub fn open() -> Result<Self, String> {
         Self::at(&ledger_path()?)
     }
@@ -162,7 +178,11 @@ impl Deliveries {
     pub fn in_memory() -> Result<Self, String> {
         let db = Connection::open_in_memory().map_err(|error| error.to_string())?;
         initialize(&db).map_err(|error| error.to_string())?;
-        Ok(Self::new(Ledger { db, _lock: None }))
+        Ok(Self::new(Ledger {
+            db,
+            path: None,
+            _lock: None,
+        }))
     }
 
     fn new(ledger: Ledger) -> Self {
@@ -334,11 +354,14 @@ impl Deliveries {
             None => {}
         }
         if !refused {
-            let recorded = self
-                .ledger
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .recorded(key);
+            let recorded = {
+                let ledger = self.ledger.lock().unwrap_or_else(|p| p.into_inner());
+                let recorded = ledger.recorded(key);
+                if let Err(error) = &recorded {
+                    ledger.note_if_damaged(error);
+                }
+                recorded
+            };
             match recorded {
                 Ok(None) if sent_here => {}
                 Ok(Some(Ok(()))) => return Became::Taken,
@@ -358,11 +381,14 @@ impl Deliveries {
     }
 
     fn reserve(&self, key: Key, retry: bool) -> Option<Outcome> {
-        let reservation = self
-            .ledger
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .reserve(key, retry);
+        let reservation = {
+            let mut ledger = self.ledger.lock().unwrap_or_else(|p| p.into_inner());
+            let reservation = ledger.reserve(key, retry);
+            if let Err(error) = &reservation {
+                ledger.note_if_damaged(error);
+            }
+            reservation
+        };
         let (result, retry_settlement) = match reservation {
             Ok(Reservation::New) => return None,
             Ok(Reservation::Known(result)) => (result, false),
@@ -420,11 +446,14 @@ impl Deliveries {
     }
 
     fn finish(&self, key: Key, result: Outcome) -> Outcome {
-        let saved = self
-            .ledger
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .save_outcome(key, &result);
+        let saved = {
+            let ledger = self.ledger.lock().unwrap_or_else(|p| p.into_inner());
+            let saved = ledger.save_outcome(key, &result);
+            if let Err(error) = &saved {
+                ledger.note_if_damaged(error);
+            }
+            saved
+        };
         let mut claims = self.claims();
         match saved {
             Ok(prior) => {
@@ -448,7 +477,7 @@ impl Deliveries {
 
 fn ledger_path() -> Result<PathBuf, String> {
     let dirs = crate::instance::project_dirs().ok_or("the data directory is unavailable")?;
-    Ok(dirs.data_dir().join("chat-deliveries.sqlite3"))
+    Ok(dirs.data_dir().join(Deliveries::FILE_NAME))
 }
 
 fn initialize(db: &Connection) -> rusqlite::Result<()> {
@@ -482,6 +511,191 @@ enum Reservation {
     Full,
 }
 
+fn open_ledger_db(path: &Path) -> Result<Connection, String> {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        crate::secure_file::migrate_existing_private_file(Path::new(&sidecar))
+            .map_err(|error| error.to_string())?;
+    }
+    drop(crate::secure_file::open_private_append_file(path).map_err(|error| error.to_string())?);
+    let db = Connection::open_with_flags(
+        crate::secure_file::sqlite_path(path),
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|error| error.to_string())?;
+    db.busy_timeout(Duration::ZERO)
+        .map_err(|error| error.to_string())?;
+    let version: u32 = db
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|error| error.to_string())?;
+    if version > SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported message delivery ledger schema {version}"
+        ));
+    }
+    let mode: String = db
+        .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
+        .map_err(|error| error.to_string())?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(format!(
+            "message delivery ledger requires WAL, found {mode}"
+        ));
+    }
+    // WAL with FULL ensures every reserved delivery key and final
+    // acknowledgement survives sudden power loss as well as a daemon crash.
+    db.pragma_update(None, "synchronous", "FULL")
+        .map_err(|error| error.to_string())?;
+    if version < SCHEMA_VERSION {
+        initialize(&db).map_err(|error| error.to_string())?;
+    }
+    // Reservations left by the previous daemon did not receive a
+    // durable final acknowledgement.
+    db.execute(
+        "UPDATE chat_deliveries SET settled=1, error=?1 WHERE settled=0",
+        [LOST_DELIVERY_OUTCOME],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(db)
+}
+
+fn repair_ledger(path: &Path) -> Result<bool, String> {
+    let Some(damage) = crate::damaged_database::find(path).map_err(|error| error.to_string())?
+    else {
+        return Ok(false);
+    };
+    tracing::error!(
+        %damage,
+        database = %path.display(),
+        "the message delivery ledger is damaged; copying what can be read of it"
+    );
+    let replacement = crate::damaged_database::replacement(path);
+    let create = || -> Result<(), String> {
+        crate::damaged_database::remove(&replacement)
+            .and_then(|()| crate::secure_file::prepare_private_sqlite_file(&replacement))
+            .map_err(|error| error.to_string())
+    };
+    create()?;
+    match salvage_ledger(path, &replacement) {
+        Ok(()) => {}
+        Err(error) if crate::damaged_database::is_damage(&error) => {
+            tracing::error!(
+                %error,
+                database = %path.display(),
+                "nothing of the message delivery ledger can be read; starting empty"
+            );
+            create()?;
+            let db = Connection::open_with_flags(
+                crate::secure_file::sqlite_path(&replacement),
+                OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                    | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )
+            .map_err(|error| error.to_string())?;
+            initialize(&db).map_err(|error| error.to_string())?;
+            db.close().map_err(|(_, error)| error.to_string())?;
+        }
+        Err(error) => return Err(error.to_string()),
+    }
+    let kept = crate::damaged_database::replace(path, None).map_err(|error| error.to_string())?;
+    tracing::warn!(kept = %kept.display(), "replaced a damaged message delivery ledger");
+    Ok(true)
+}
+
+fn salvage_ledger(from: &Path, into: &Path) -> rusqlite::Result<()> {
+    let from = crate::damaged_database::open_read_only(from)?;
+    let has_table = from
+        .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'chat_deliveries'")?
+        .exists([])?;
+    let mut into = Connection::open_with_flags(
+        crate::secure_file::sqlite_path(into),
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    initialize(&into)?;
+    if !has_table {
+        return into.close().map_err(|(_, error)| error);
+    }
+    let tx = into.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    {
+        let mut insert = tx.prepare(
+            "INSERT OR IGNORE INTO chat_deliveries(ordinal, chat, key, settled, error)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for direction in ["ASC", "DESC"] {
+            let sql = format!(
+                "SELECT ordinal, chat, key, settled, error
+                 FROM chat_deliveries NOT INDEXED ORDER BY ordinal {direction}"
+            );
+            let mut select = match from.prepare(&sql) {
+                Ok(select) => select,
+                Err(error) if crate::damaged_database::is_damage(&error) => break,
+                Err(error) => return Err(error),
+            };
+            let mut rows = select.query([])?;
+            let completed = loop {
+                let row = match rows.next() {
+                    Ok(Some(row)) => row,
+                    Ok(None) => break true,
+                    Err(error) if crate::damaged_database::is_damage(&error) => break false,
+                    Err(error) => return Err(error),
+                };
+                let Some((ordinal, chat, key, settled, error)) = readable_delivery_row(row)? else {
+                    continue;
+                };
+                match insert.execute(params![ordinal, chat, key, settled, error]) {
+                    Ok(_) => {}
+                    Err(error)
+                        if error.sqlite_error_code() == Some(ErrorCode::ConstraintViolation) => {}
+                    Err(error) => return Err(error),
+                }
+            };
+            if completed {
+                break;
+            }
+        }
+    }
+    tx.commit()?;
+    into.close().map_err(|(_, error)| error)
+}
+
+fn readable_text(value: ValueRef<'_>) -> Option<String> {
+    match value {
+        ValueRef::Text(bytes) if !bytes.contains(&0) => {
+            std::str::from_utf8(bytes).ok().map(str::to_owned)
+        }
+        _ => None,
+    }
+}
+
+fn readable_delivery_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Option<(i64, String, String, i64, Option<String>)>> {
+    let ValueRef::Integer(ordinal) = row.get_ref(0)? else {
+        return Ok(None);
+    };
+    let Some(chat) = readable_text(row.get_ref(1)?) else {
+        return Ok(None);
+    };
+    let Some(key) = readable_text(row.get_ref(2)?) else {
+        return Ok(None);
+    };
+    let ValueRef::Integer(settled @ (0 | 1)) = row.get_ref(3)? else {
+        return Ok(None);
+    };
+    let error = match row.get_ref(4)? {
+        ValueRef::Null => None,
+        value => match readable_text(value) {
+            Some(text) => Some(text),
+            None => return Ok(None),
+        },
+    };
+    Ok(Some((ordinal, chat, key, settled, error)))
+}
+
 impl Ledger {
     fn at(path: &Path) -> Result<Self, String> {
         crate::secure_file::prepare_private_directory(path.parent().expect("ledger directory"))
@@ -493,57 +707,36 @@ impl Ledger {
             libc::LOCK_EX | libc::LOCK_NB,
         )
         .map_err(|error| error.to_string())?;
-        for suffix in ["-wal", "-shm", "-journal"] {
-            let mut sidecar = path.as_os_str().to_os_string();
-            sidecar.push(suffix);
-            crate::secure_file::migrate_existing_private_file(Path::new(&sidecar))
-                .map_err(|error| error.to_string())?;
+        crate::damaged_database::finish(path).map_err(|error| error.to_string())?;
+        if crate::damaged_database::noted(path).is_some()
+            && let Err(error) = repair_ledger(path)
+        {
+            tracing::error!(
+                %error,
+                database = %path.display(),
+                "a damaged message delivery ledger could not be replaced"
+            );
+            crate::damaged_database::finish(path).map_err(|error| error.to_string())?;
         }
-        drop(
-            crate::secure_file::open_private_append_file(path)
-                .map_err(|error| error.to_string())?,
-        );
-        let db = Connection::open_with_flags(
-            crate::secure_file::sqlite_path(path),
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )
-        .map_err(|error| error.to_string())?;
-        db.busy_timeout(Duration::ZERO)
-            .map_err(|error| error.to_string())?;
-        let version: u32 = db
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .map_err(|error| error.to_string())?;
-        if version > SCHEMA_VERSION {
-            return Err(format!(
-                "unsupported message delivery ledger schema {version}"
-            ));
-        }
-        let mode: String = db
-            .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
-            .map_err(|error| error.to_string())?;
-        if !mode.eq_ignore_ascii_case("wal") {
-            return Err(format!(
-                "message delivery ledger requires WAL, found {mode}"
-            ));
-        }
-        // WAL with NORMAL survives a daemon crash without forcing a disk
-        // sync for every send. Clients keep delivery keys only in memory.
-        db.pragma_update(None, "synchronous", "NORMAL")
-            .map_err(|error| error.to_string())?;
-        if version < SCHEMA_VERSION {
-            initialize(&db).map_err(|error| error.to_string())?;
-        }
-        // Reservations left by the previous daemon did not receive a
-        // durable final acknowledgement.
-        db.execute(
-            "UPDATE chat_deliveries SET settled=1, error=?1 WHERE settled=0",
-            [LOST_DELIVERY_OUTCOME],
-        )
-        .map_err(|error| error.to_string())?;
+        let db = open_ledger_db(path).or_else(|error| {
+            let repaired = path.exists()
+                && repair_ledger(path).unwrap_or_else(|repair| {
+                    tracing::error!(
+                        error = %repair,
+                        database = %path.display(),
+                        "a message delivery ledger that cannot be opened could not be checked or replaced"
+                    );
+                    false
+                });
+            if repaired {
+                open_ledger_db(path)
+            } else {
+                Err(error)
+            }
+        })?;
         Ok(Self {
             db,
+            path: Some(path.to_owned()),
             _lock: Some(lock),
         })
     }
@@ -1172,7 +1365,7 @@ mod tests {
     }
 
     #[test]
-    fn disk_ledger_uses_versioned_schema_and_wal_with_normal_sync() {
+    fn disk_ledger_uses_versioned_schema_and_wal_with_full_sync() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("deliveries.sqlite3");
         let deliveries = Arc::new(Deliveries::at(&path).unwrap());
@@ -1188,7 +1381,7 @@ mod tests {
             let version: u32 = db
                 .pragma_query_value(None, "user_version", |row| row.get(0))
                 .unwrap();
-            assert_eq!((mode.as_str(), sync, version), ("wal", 1, SCHEMA_VERSION));
+            assert_eq!((mode.as_str(), sync, version), ("wal", 2, SCHEMA_VERSION));
             db.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
                 .unwrap();
         }
@@ -1254,6 +1447,152 @@ mod tests {
         assert_eq!(
             deliveries.deliver(TerminalId::new(), accepted, WAIT, unknown, admit),
             Ok(())
+        );
+    }
+
+    #[test]
+    fn corrupt_header_is_repaired_keeps_damaged_copy_and_persists_new_keys() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(Deliveries::FILE_NAME);
+        let corrupt = b"not a sqlite database header at all";
+        std::fs::write(&path, corrupt).unwrap();
+
+        let deliveries = Arc::new(Deliveries::at(&path).unwrap());
+        let mut kept = path.as_os_str().to_os_string();
+        kept.push(".damaged");
+        assert_eq!(std::fs::read(&kept).unwrap(), corrupt);
+        assert_eq!(crate::damaged_database::find(&path).unwrap(), None);
+
+        let chat = TerminalId::new();
+        let key = DeliveryKey::new_v4();
+        let (acknowledge, admit) = admitted();
+        acknowledge.send(Ok(())).unwrap();
+        assert_eq!(deliveries.deliver(chat, key, WAIT, unknown, admit), Ok(()));
+        drop(deliveries);
+
+        let reopened = Deliveries::at(&path).unwrap();
+        assert_eq!(reopened.became(key, false), Became::Taken);
+    }
+
+    #[test]
+    fn corrupt_mid_table_and_noted_damage_salvage_surviving_rows() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(Deliveries::FILE_NAME);
+        let first_key = DeliveryKey::new_v4();
+        let unsettled_key = DeliveryKey::new_v4();
+        let last_key = DeliveryKey::new_v4();
+        let first_chat = TerminalId::new();
+        let last_chat = TerminalId::new();
+        let marker = "middle-damaged-row-marker-0123456789";
+
+        {
+            let deliveries = Arc::new(Deliveries::at(&path).unwrap());
+            let (acknowledge, admit) = admitted();
+            acknowledge.send(Ok(())).unwrap();
+            assert_eq!(
+                deliveries.deliver(first_chat, first_key, WAIT, unknown, admit),
+                Ok(())
+            );
+            let (_unanswered, admit) = admitted();
+            assert_eq!(
+                deliveries.deliver(first_chat, unsettled_key, Duration::ZERO, unknown, admit),
+                Err(unknown())
+            );
+            // Write enough multi-hundred-byte rows across chats to span multiple
+            // 4 KiB SQLite pages so corrupting a middle page leaves head and tail intact.
+            for index in 0..80 {
+                let chat = TerminalId::new();
+                let key = DeliveryKey::new_v4();
+                let error = if index == 40 {
+                    format!("{marker}-{}", "x".repeat(400))
+                } else {
+                    format!("row-{index:03}-{}", "y".repeat(400))
+                };
+                let (acknowledge, admit) = admitted();
+                acknowledge
+                    .send(Err(Rejection::Unacknowledged(error.clone())))
+                    .unwrap();
+                assert_eq!(
+                    deliveries.deliver(chat, key, WAIT, unknown, admit),
+                    Err(Rejection::Unacknowledged(error))
+                );
+            }
+            let (acknowledge, admit) = admitted();
+            acknowledge.send(Ok(())).unwrap();
+            assert_eq!(
+                deliveries.deliver(last_chat, last_key, WAIT, unknown, admit),
+                Ok(())
+            );
+            deliveries
+                .ledger
+                .lock()
+                .unwrap()
+                .db
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+                .unwrap();
+        }
+
+        let mut bytes = std::fs::read(&path).unwrap();
+        let page_size = usize::from(u16::from_be_bytes([bytes[16], bytes[17]]));
+        let offset = bytes
+            .windows(marker.len())
+            .position(|window| window == marker.as_bytes())
+            .expect("marker row should reside in the main database file");
+        let page = (offset / page_size) * page_size;
+        bytes[page..page + 512].fill(0xff);
+        std::fs::write(&path, &bytes).unwrap();
+        crate::damaged_database::note(&path);
+
+        let repaired = Arc::new(Deliveries::at(&path).unwrap());
+        assert_eq!(crate::damaged_database::find(&path).unwrap(), None);
+        let mut kept = path.as_os_str().to_os_string();
+        kept.push(".damaged");
+        assert_eq!(std::fs::read(&kept).unwrap(), bytes);
+
+        assert_eq!(repaired.became(first_key, false), Became::Taken);
+        assert_eq!(repaired.became(last_key, false), Became::Taken);
+        let do_not_send = || panic!("unsettled salvaged reservation must not replay");
+        assert_eq!(
+            repaired.deliver(first_chat, unsettled_key, WAIT, unknown, do_not_send),
+            Err(Rejection::Unacknowledged(LOST_DELIVERY_OUTCOME.into()))
+        );
+    }
+
+    #[test]
+    fn restore_persistence_repairs_corrupt_disk_file_and_imports_memory_keys() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(Deliveries::FILE_NAME);
+        let corrupt = b"corrupt delivery ledger on disk";
+        std::fs::write(&path, corrupt).unwrap();
+
+        let fallback = Arc::new(Deliveries::in_memory().unwrap());
+        let chat = TerminalId::new();
+        let settled_key = DeliveryKey::new_v4();
+        let in_flight_key = DeliveryKey::new_v4();
+        let (acknowledge, admit) = admitted();
+        acknowledge.send(Ok(())).unwrap();
+        assert_eq!(
+            fallback.deliver(chat, settled_key, WAIT, unknown, admit),
+            Ok(())
+        );
+        let (_pending, admit) = admitted();
+        assert_eq!(
+            fallback.deliver(chat, in_flight_key, Duration::ZERO, unknown, admit),
+            Err(unknown())
+        );
+
+        fallback.restore_at(&path).unwrap();
+        let mut kept = path.as_os_str().to_os_string();
+        kept.push(".damaged");
+        assert_eq!(std::fs::read(&kept).unwrap(), corrupt);
+        drop(fallback);
+
+        let reopened = Arc::new(Deliveries::at(&path).unwrap());
+        assert_eq!(reopened.became(settled_key, false), Became::Taken);
+        let do_not_send = || panic!("imported in-flight key must not replay");
+        assert_eq!(
+            reopened.deliver(chat, in_flight_key, WAIT, unknown, do_not_send),
+            Err(Rejection::Unacknowledged(LOST_DELIVERY_OUTCOME.into()))
         );
     }
 }

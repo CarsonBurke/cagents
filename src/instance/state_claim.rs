@@ -104,9 +104,29 @@ impl Record {
 }
 
 const FORMAT: u64 = 1;
+const JOURNAL_FORMAT: u8 = 1;
 // The runtime path appears in both `guard` and `runtime`. Budget for
 // two full Linux PATH_MAX values with JSON escaping, plus the header.
 const MAX_RECORD_BYTES: u64 = 64 * 1024;
+// Two full records (`previous` and `next`), plus anchor metadata and framing.
+const MAX_JOURNAL_BYTES: u64 = 2 * MAX_RECORD_BYTES + 4096;
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct JournalAnchor {
+    device: u64,
+    inode: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct ClaimJournal {
+    format: u8,
+    anchor: JournalAnchor,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous: Option<Record>,
+    next: Record,
+}
 /// Room for a record with ordinary paths, so that most replace each other
 /// without changing the file's length.
 const RECORD_ROOM: usize = 2048;
@@ -302,6 +322,7 @@ pub enum BootComputer {
 #[derive(Debug)]
 pub struct StateClaim {
     lock: OwnedLock,
+    path: PathBuf,
     /// Who served the data before this claim.
     earlier: Option<Earlier>,
     /// What the claim records once its holder serves, if that differs.
@@ -335,6 +356,8 @@ impl StateClaim {
         let Some(record) = &self.serving else {
             return Ok(());
         };
+        let previous = read(&self.lock).ok();
+        publish_journal(&self.path, &self.lock, previous.as_ref(), record)?;
         write(&self.lock, record)
     }
 }
@@ -510,7 +533,7 @@ pub(crate) fn served_elsewhere(claim: &Path, lock: &Path) -> io::Result<Option<S
     let recorded = match read_path(claim) {
         Ok(Some(recorded)) => recorded,
         Ok(None) => return Ok(None),
-        Err(_) => return verified_unreadable(claim),
+        Err(_) => return verified_unreadable(claim, lock),
     };
     let boot = local_boot();
     let foreign = other_boot(&recorded, boot.as_deref());
@@ -521,7 +544,7 @@ pub(crate) fn served_elsewhere(claim: &Path, lock: &Path) -> io::Result<Option<S
             Ok(held) => {
                 held || recorded.guard != canonical_guard(lock) && guard_held(&recorded.guard)
             }
-            Err(_) => return verified_unreadable(claim),
+            Err(_) => return verified_unreadable(claim, lock),
         }
     } else {
         recorded.guard != canonical_guard(lock) && guard_held(&recorded.guard)
@@ -553,7 +576,7 @@ pub(super) fn prepare_claim_directory(path: &Path, claimant: Claimant) -> io::Re
     })
 }
 
-fn verified_unreadable(path: &Path) -> io::Result<Option<StateInUse>> {
+fn verified_unreadable(path: &Path, runtime_lock: &Path) -> io::Result<Option<StateInUse>> {
     let file = match open_claim(path, false) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -565,9 +588,37 @@ fn verified_unreadable(path: &Path) -> io::Result<Option<StateInUse>> {
         Err(_) => return Ok(Some(unreadable_claim(Claimant::Daemon, path))),
     };
     match same_named_claim(path, &lock) {
-        Ok(false) => Ok(None),
-        Ok(true) if read(&lock).is_ok() => Ok(None),
-        _ => Ok(Some(unreadable_claim(Claimant::Daemon, path))),
+        Ok(false) => return Ok(None),
+        Ok(true) => {}
+        Err(_) => return Ok(Some(unreadable_claim(Claimant::Daemon, path))),
+    }
+    match read(&lock) {
+        Ok(_) => Ok(None),
+        Err(error)
+            if error.kind() == io::ErrorKind::InvalidData
+                && lock
+                    .metadata()
+                    .is_ok_and(|meta| meta.len() <= MAX_RECORD_BYTES) =>
+        {
+            let Ok(Some(journal)) = read_journal(path, &lock) else {
+                return Ok(Some(unreadable_claim(Claimant::Daemon, path)));
+            };
+            let ours = canonical_guard(runtime_lock);
+            let boot = local_boot();
+            for candidate in std::iter::once(&journal.next).chain(journal.previous.as_ref()) {
+                if candidate.guard != ours && guard_held(&candidate.guard) {
+                    let foreign = other_boot(candidate, boot.as_deref());
+                    return Ok(Some(claim_refusal(
+                        path,
+                        Claimant::Daemon,
+                        Some(candidate),
+                        foreign,
+                    )));
+                }
+            }
+            Ok(None)
+        }
+        Err(_) => Ok(Some(unreadable_claim(Claimant::Daemon, path))),
     }
 }
 
@@ -700,6 +751,7 @@ fn acquire(
 ) -> io::Result<StateClaim> {
     let mut earlier = None;
     let lock = acquire_with(path, &ours, claimant, patience, true, |file, last, _| {
+        let previous = last.clone();
         // Nothing asks who had a window's layout before.
         if claimant != Claimant::Window {
             earlier = last.into_earlier(&ours);
@@ -708,10 +760,13 @@ fn acquire(
             earlier: earlier.clone(),
             ..ours.clone()
         };
-        write(file, &claimed).map_err(|error| storage_unavailable(claimant, &error))
+        publish_journal(path, file, Some(&previous), &claimed)
+            .and_then(|()| write(file, &claimed))
+            .map_err(|error| storage_unavailable(claimant, &error))
     })?;
     Ok(StateClaim {
         lock,
+        path: path.to_owned(),
         serving: earlier.is_some().then_some(ours),
         earlier,
     })
@@ -767,17 +822,49 @@ fn acquire_with(
                 }
                 // The last holder may have released the claim but left the
                 // runtime lease in use by an updater or store maintenance.
-                let bytes = read_record_bytes(&lock).map_err(|_| unreadable())?;
-                let last = decode_record(&bytes).map_err(|_| unreadable())?;
-                if allow_takeover && last.guard != ours.guard && taken_within(&last.guard, HANDOFF)
-                {
-                    let foreign = other_boot(&last, ours.boot.as_deref());
-                    return Err(io::Error::other(claim_refusal(
-                        path,
-                        claimant,
-                        Some(&last),
-                        foreign,
-                    )));
+                let bytes = match read_record_bytes(&lock) {
+                    Ok(bytes) => bytes,
+                    Err(error)
+                        if allow_takeover
+                            && error.kind() == io::ErrorKind::InvalidData
+                            && lock
+                                .metadata()
+                                .is_ok_and(|meta| meta.len() <= MAX_RECORD_BYTES) =>
+                    {
+                        Vec::new()
+                    }
+                    Err(_) => return Err(unreadable()),
+                };
+                let (last, previous) = match decode_record(&bytes) {
+                    Ok(last) => (last, None),
+                    Err(_) if allow_takeover => {
+                        let Some(journal) = read_journal(path, &lock).map_err(|_| unreadable())?
+                        else {
+                            return Err(unreadable());
+                        };
+                        (journal.next, journal.previous)
+                    }
+                    Err(_) => return Err(unreadable()),
+                };
+                if allow_takeover {
+                    let mut checked: Option<&Path> = None;
+                    for candidate in std::iter::once(&last).chain(previous.as_ref()) {
+                        if candidate.guard == ours.guard
+                            || checked == Some(candidate.guard.as_path())
+                        {
+                            continue;
+                        }
+                        checked = Some(candidate.guard.as_path());
+                        if taken_within(&candidate.guard, HANDOFF) {
+                            let foreign = other_boot(candidate, ours.boot.as_deref());
+                            return Err(io::Error::other(claim_refusal(
+                                path,
+                                claimant,
+                                Some(candidate),
+                                foreign,
+                            )));
+                        }
+                    }
                 }
                 publish_owner(lock.file_mut(), last, &bytes)?;
                 return Ok(lock);
@@ -932,6 +1019,10 @@ fn read_record_bytes(file: &File) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn valid_record(record: &Record) -> bool {
+    record.guard.is_absolute() && record.guard.parent() == Some(&record.runtime)
+}
+
 fn decode_record(bytes: &[u8]) -> io::Result<Record> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid saved-data claim");
     // Future formats can add fields while retaining this ownership header.
@@ -942,10 +1033,127 @@ fn decode_record(bytes: &[u8]) -> io::Result<Record> {
         .rposition(|&byte| byte != 0)
         .map_or(0, |last| last + 1);
     let record: Record = serde_json::from_slice(&bytes[..end]).map_err(|_| invalid())?;
-    if !record.guard.is_absolute() || record.guard.parent() != Some(&record.runtime) {
+    if !valid_record(&record) {
         return Err(invalid());
     }
     Ok(record)
+}
+
+fn open_claim_directory(path: &Path) -> io::Result<crate::fs_safety::Root> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("claim has no directory"))?;
+    crate::secure_file::reject_symlink_components(parent)?;
+    let directory = crate::fs_safety::Root::open_local(parent)?;
+    let metadata = directory.metadata()?;
+    if metadata.uid() != current_uid() || metadata.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "saved-data claim directory is not private",
+        ));
+    }
+    Ok(directory)
+}
+
+fn journal_name(path: &Path) -> io::Result<std::ffi::OsString> {
+    let stem = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix(".lock"))
+        .filter(|stem| !stem.is_empty())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid claim file name"))?;
+    Ok(std::ffi::OsString::from(format!("{stem}.journal.json")))
+}
+
+fn publish_journal(
+    path: &Path,
+    file: &File,
+    previous: Option<&Record>,
+    next: &Record,
+) -> io::Result<()> {
+    let next_bytes = serde_json::to_vec(next).map_err(io::Error::other)?;
+    if next_bytes.len() as u64 > MAX_RECORD_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "saved-data claim exceeds its record size limit",
+        ));
+    }
+    let directory = open_claim_directory(path)?;
+    let name = journal_name(path)?;
+    let metadata = file.metadata()?;
+    let journal = ClaimJournal {
+        format: JOURNAL_FORMAT,
+        anchor: JournalAnchor {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        },
+        previous: previous.cloned(),
+        next: next.clone(),
+    };
+    let bytes = serde_json::to_vec(&journal).map_err(io::Error::other)?;
+    if bytes.len() as u64 > MAX_JOURNAL_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "saved-data claim journal exceeds its size limit",
+        ));
+    }
+    let (mut temporary_file, temporary) =
+        crate::fs_safety::create_temporary_in(&directory, PRIVATE_FILE_MODE)
+            .map_err(io::Error::other)?;
+    let published = (|| {
+        temporary_file.set_permissions(fs::Permissions::from_mode(PRIVATE_FILE_MODE))?;
+        temporary_file.write_all(&bytes)?;
+        temporary_file.sync_all()?;
+        crate::fs_safety::rename_within_or_errno(&directory, &temporary, &name)
+    })();
+    if published.is_err() {
+        let _ = crate::fs_safety::unlink_within(&directory, &temporary);
+    }
+    published?;
+    crate::fs_safety::sync_directory(&directory)
+}
+
+fn read_journal(path: &Path, lock: &File) -> io::Result<Option<ClaimJournal>> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid saved-data claim journal",
+        )
+    };
+    let directory = open_claim_directory(path)?;
+    let name = journal_name(path)?;
+    let mut file = match crate::fs_safety::open_beneath(&directory, Path::new(&name)) {
+        Ok(file) => file,
+        Err(error) if error.is_not_found() => return Ok(None),
+        Err(error) => return Err(io::Error::other(error)),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.uid() != current_uid()
+        || metadata.mode() & 0o077 != 0
+        || metadata.nlink() != 1
+    {
+        return Err(invalid());
+    }
+    let bytes = crate::fs_safety::read_bounded(&mut file, MAX_JOURNAL_BYTES)?;
+    if bytes.len() as u64 > MAX_JOURNAL_BYTES {
+        return Err(invalid());
+    }
+    let journal: ClaimJournal = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    if journal.format != JOURNAL_FORMAT
+        || !valid_record(&journal.next)
+        || journal
+            .previous
+            .as_ref()
+            .is_some_and(|record| !valid_record(record))
+    {
+        return Err(invalid());
+    }
+    let lock_meta = lock.metadata()?;
+    if (journal.anchor.device, journal.anchor.inode) != (lock_meta.dev(), lock_meta.ino()) {
+        return Ok(None);
+    }
+    Ok(Some(journal))
 }
 
 fn read_path(path: &Path) -> io::Result<Option<Record>> {
@@ -961,9 +1169,19 @@ fn read_path(path: &Path) -> io::Result<Option<Record>> {
 ///
 /// A record cut short refuses every later start, so one replaces another in
 /// place with a single write that keeps the file's length. Blanks fill it,
-/// which the readers of every version skip. That leaves no moment at which the
-/// file is short, but a power cut can still tear the write itself.
+/// which the readers of every version skip. An inode-bound sidecar journal
+/// published before each in-place rewrite lets a later reader recover if a
+/// power cut tears the rewrite itself.
 fn write(file: &File, record: &Record) -> io::Result<()> {
+    write_with(file, record, FileExt::write_all_at, File::sync_data)
+}
+
+fn write_with(
+    file: &File,
+    record: &Record,
+    mut write_at: impl FnMut(&File, &[u8], u64) -> io::Result<()>,
+    mut sync_data: impl FnMut(&File) -> io::Result<()>,
+) -> io::Result<()> {
     let mut bytes = serde_json::to_vec(record).map_err(io::Error::other)?;
     if bytes.len() as u64 > MAX_RECORD_BYTES {
         return Err(io::Error::new(
@@ -978,25 +1196,31 @@ fn write(file: &File, record: &Record) -> io::Result<()> {
     if present > 0 && present < bytes.len() {
         // Make room first, which leaves the present record readable.
         let room = vec![b' '; bytes.len() - present];
-        match file.write_all_at(&room, present as u64) {
-            Ok(()) => sync(file),
-            // A full disk may still take a record that needs no room.
-            Err(error) => {
+        match write_at(file, &room, present as u64) {
+            Ok(()) => sync_data(file)?,
+            Err(error) if needed <= present => {
+                // A full disk may still take a record that needs no room.
                 tracing::debug!(%error, "could not make room in the saved-data claim");
-                bytes.truncate(needed.max(present));
+                bytes.truncate(present);
+            }
+            Err(error) => {
+                // Only optional RECORD_ROOM padding may be skipped; minimum
+                // growth `present..needed` must succeed before overwriting
+                // `0..present`.
+                if bytes.len() > needed {
+                    let minimum = vec![b' '; needed - present];
+                    write_at(file, &minimum, present as u64)?;
+                    sync_data(file)?;
+                    bytes.truncate(needed);
+                } else {
+                    return Err(error);
+                }
             }
         }
     }
-    file.write_all_at(&bytes, 0)?;
-    sync(file);
+    write_at(file, &bytes, 0)?;
+    sync_data(file)?;
     Ok(())
-}
-
-/// The record is written either way, and every process here reads it.
-fn sync(file: &File) {
-    if let Err(error) = file.sync_data() {
-        tracing::debug!(%error, "could not sync the saved-data claim");
-    }
 }
 
 #[cfg(test)]
@@ -1347,6 +1571,8 @@ mod tests {
         zeros.resize(RECORD_ROOM, 0);
         fs::write(&path, zeros).unwrap();
         drop(claim().unwrap());
+        // Without an inode-bound sidecar, an all-zero claim is still refused.
+        let _ = fs::remove_file(claims.path().join("daemon.journal.json"));
         fs::write(&path, [0; RECORD_ROOM]).unwrap();
         refusal_of(claim());
     }
@@ -1846,5 +2072,283 @@ mod tests {
         ));
         assert!(started.elapsed() >= Duration::from_millis(100));
         assert_eq!(refusal.pid(), None);
+    }
+
+    #[test]
+    fn enospc_during_growth_leaves_previous_claim_intact() {
+        let (_claims, path, runtime) = claim_fixture();
+        let initial = record(&runtime.lock, Some("initial")).unwrap();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(PRIVATE_FILE_MODE)
+            .open(&path)
+            .unwrap();
+        write(&file, &initial).unwrap();
+        assert_eq!(read(&file).unwrap(), initial);
+
+        // Growth beyond RECORD_ROOM fails with ENOSPC before touching 0..present.
+        let mut larger = initial.clone();
+        larger.host_session = Some("s".repeat(RECORD_ROOM));
+        let mut overwrote_start = false;
+        let error = write_with(
+            &file,
+            &larger,
+            |file, bytes, offset| {
+                if offset > 0 {
+                    return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+                }
+                overwrote_start = true;
+                file.write_all_at(bytes, offset)
+            },
+            File::sync_data,
+        )
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+        assert!(
+            !overwrote_start,
+            "must not overwrite 0..present when growth fails"
+        );
+        assert_eq!(read(&file).unwrap(), initial);
+
+        // A short legacy file (present < needed < RECORD_ROOM) also stays intact
+        // when minimum growth fails with ENOSPC.
+        let short_bytes = serde_json::to_vec(&initial).unwrap();
+        file.set_len(short_bytes.len() as u64).unwrap();
+        file.write_all_at(&short_bytes, 0).unwrap();
+        let mut medium = initial.clone();
+        medium.host_session = Some("longer-session-identifier".into());
+        assert!(serde_json::to_vec(&medium).unwrap().len() > short_bytes.len());
+        let mut overwrote_short = false;
+        let error = write_with(
+            &file,
+            &medium,
+            |file, bytes, offset| {
+                if offset > 0 {
+                    return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+                }
+                overwrote_short = true;
+                file.write_all_at(bytes, offset)
+            },
+            File::sync_data,
+        )
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+        assert!(!overwrote_short);
+        assert_eq!(read(&file).unwrap(), initial);
+
+        // When needed <= present < RECORD_ROOM, optional padding may be skipped.
+        let mut fits = initial.clone();
+        fits.host_session = Some("fit".into());
+        assert!(serde_json::to_vec(&fits).unwrap().len() <= short_bytes.len());
+        write_with(
+            &file,
+            &fits,
+            |file, bytes, offset| {
+                if offset > 0 {
+                    return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+                }
+                file.write_all_at(bytes, offset)
+            },
+            File::sync_data,
+        )
+        .unwrap();
+        assert_eq!(read(&file).unwrap(), fits);
+        assert_eq!(file.metadata().unwrap().len(), short_bytes.len() as u64);
+
+        // sync_data errors must be propagated rather than swallowed.
+        let error = write_with(&file, &fits, FileExt::write_all_at, |_| {
+            Err(io::Error::from_raw_os_error(libc::EIO))
+        })
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EIO));
+    }
+
+    #[test]
+    fn torn_daemon_lock_recovers_from_inode_bound_sidecar_and_honors_both_guards() {
+        let (claims, path, runtime_a) = claim_fixture();
+        let runtime_b = Runtime::new();
+        let runtime_c = Runtime::new();
+
+        // Runtime A establishes an earlier serving boot.
+        let lease_a = runtime_a.hold();
+        let record_a = Record {
+            boot: Some("boot-a".into()),
+            computer: Some(Computer::from_identity("comp-a")),
+            ..record(&runtime_a.lock, Some("session-a")).unwrap()
+        };
+        drop(acquire(&path, record_a, Claimant::Daemon, Duration::ZERO).unwrap());
+        drop(lease_a);
+
+        // Runtime B takes over, writing `daemon.journal.json` with previous=A and next=B.
+        let lease_b = runtime_b.hold();
+        let record_b = Record {
+            boot: Some("boot-b".into()),
+            computer: Some(Computer::from_identity("comp-a")),
+            ..record(&runtime_b.lock, Some("session-b")).unwrap()
+        };
+        let claim_b = acquire(&path, record_b, Claimant::Daemon, Duration::ZERO).unwrap();
+        assert!(shows(&claim_b, "comp-a", "boot-a"));
+        drop(claim_b);
+        drop(lease_b);
+
+        // Tear `daemon.lock` in place (preserving the exact same inode).
+        let inode_before = fs::metadata(&path).unwrap().ino();
+        {
+            let file = OpenOptions::new().write(true).open(&path).unwrap();
+            file.write_all_at(b"{\"format\":1,\"torn", 0).unwrap();
+            file.set_len(17).unwrap();
+        }
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode_before);
+        assert!(read_path(&path).is_err());
+
+        // While runtime A's lease is held (`previous` guard), runtime B sees
+        // `served_elsewhere() == true`, NOT `unreadable`.
+        let lease_a = runtime_a.hold();
+        let refusal = served_elsewhere(&path, &runtime_b.lock).unwrap().unwrap();
+        assert!(refusal.served_elsewhere(), "{refusal}");
+        assert_eq!(
+            refusal.runtime(),
+            Some(
+                fs::canonicalize(runtime_a.lock.parent().unwrap())
+                    .unwrap()
+                    .as_path()
+            )
+        );
+        let _lease_c = runtime_c.hold();
+        let refusal = refusal_of(claim_daemon_state_in(
+            claims.path(),
+            &runtime_c.lock,
+            Some("session-c"),
+            Claimant::Daemon,
+        ));
+        assert!(refusal.served_elsewhere(), "{refusal}");
+        drop(lease_a);
+
+        // While runtime B's lease is held (`next` guard), runtime C sees
+        // `served_elsewhere() == true`, NOT `unreadable`.
+        let lease_b = runtime_b.hold();
+        let refusal = served_elsewhere(&path, &runtime_c.lock).unwrap().unwrap();
+        assert!(refusal.served_elsewhere(), "{refusal}");
+        assert_eq!(
+            refusal.runtime(),
+            Some(
+                fs::canonicalize(runtime_b.lock.parent().unwrap())
+                    .unwrap()
+                    .as_path()
+            )
+        );
+        drop(lease_b);
+
+        // Once both leases are dropped, runtime C recovers cleanly, rewrites
+        // `daemon.lock`, and preserves `earlier` from the sidecar.
+        assert_eq!(served_elsewhere(&path, &runtime_c.lock).unwrap(), None);
+        let record_c = Record {
+            boot: Some("boot-c".into()),
+            computer: Some(Computer::from_identity("comp-a")),
+            ..record(&runtime_c.lock, Some("session-c")).unwrap()
+        };
+        let claim_c = acquire(&path, record_c, Claimant::Daemon, Duration::ZERO).unwrap();
+        assert!(shows(&claim_c, "comp-a", "boot-a"));
+        let rewritten = read_path(&path).unwrap().unwrap();
+        assert_eq!(rewritten.host_session.as_deref(), Some("session-c"));
+        assert_eq!(
+            rewritten.earlier.as_ref().map(|e| e.boot.as_str()),
+            Some("boot-a")
+        );
+    }
+
+    #[test]
+    fn sidecar_on_different_inode_never_overrides_unreadable_claim() {
+        let (claims, path, runtime) = claim_fixture();
+        let _lease = runtime.hold();
+        let claim = || {
+            claim_daemon_state_in(
+                claims.path(),
+                &runtime.lock,
+                Some("session"),
+                Claimant::Daemon,
+            )
+        };
+        // Two claims publish `daemon.journal.json` bound to the original inode.
+        drop(claim().unwrap());
+        drop(claim().unwrap());
+        assert!(claims.path().join("daemon.journal.json").exists());
+        let old_inode = fs::metadata(&path).unwrap().ino();
+
+        // Replace `daemon.lock` with a fresh inode holding unreadable bytes.
+        let aside = claims.path().join("previous.lock");
+        fs::rename(&path, &aside).unwrap();
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(PRIVATE_FILE_MODE)
+            .open(&path)
+            .unwrap();
+        file.write_all_at(b"{corrupt", 0).unwrap();
+        drop(file);
+        assert_ne!(fs::metadata(&path).unwrap().ino(), old_inode);
+
+        let refusal = served_elsewhere(&path, &runtime.lock).unwrap().unwrap();
+        assert!(!refusal.served_elsewhere(), "{refusal}");
+        assert!(refusal.to_string().contains("unreadable"), "{refusal}");
+
+        let refusal = refusal_of(claim());
+        assert!(!refusal.served_elsewhere(), "{refusal}");
+        assert!(refusal.to_string().contains("unreadable"), "{refusal}");
+        assert_eq!(fs::read(&path).unwrap(), b"{corrupt");
+    }
+
+    #[test]
+    fn version_0_2_19_overwrite_supersedes_stale_sidecar() {
+        let (claims, path, runtime_a) = claim_fixture();
+        let runtime_b = Runtime::new();
+        let lease_a = runtime_a.hold();
+        let first = Record {
+            boot: Some("boot-modern".into()),
+            computer: Some(Computer::from_identity("comp-a")),
+            ..record(&runtime_a.lock, Some("modern")).unwrap()
+        };
+        drop(acquire(&path, first.clone(), Claimant::Daemon, Duration::ZERO).unwrap());
+        drop(acquire(&path, first, Claimant::Daemon, Duration::ZERO).unwrap());
+        assert!(claims.path().join("daemon.journal.json").exists());
+        drop(lease_a);
+
+        // v0.2.19 overwrites `daemon.lock` cleanly without touching the sidecar.
+        let lease_b = runtime_b.hold();
+        let guard_b = canonical_guard(&runtime_b.lock);
+        let old = Record0219 {
+            format: FORMAT,
+            runtime: guard_b.parent().unwrap().to_owned(),
+            guard: guard_b,
+            pid: process::id(),
+            host_session: Some("v0219".into()),
+            boot: Some("boot-0219".into()),
+            hostname: crate::mobile::host_name(),
+        };
+        old.write(&path);
+
+        assert_eq!(
+            read_path(&path).unwrap().unwrap().host_session.as_deref(),
+            Some("v0219")
+        );
+        let refusal = served_elsewhere(&path, &runtime_a.lock).unwrap().unwrap();
+        assert!(refusal.served_elsewhere(), "{refusal}");
+        assert_eq!(refusal.runtime(), Some(old.runtime.as_path()));
+        drop(lease_b);
+
+        // Next takeover sees v0.2.19's boot as `earlier`, not the stale sidecar's.
+        let _lease_a = runtime_a.hold();
+        let next = Record {
+            boot: Some("boot-next".into()),
+            computer: Some(Computer::from_identity("comp-a")),
+            ..record(&runtime_a.lock, Some("next")).unwrap()
+        };
+        let claimed = acquire(&path, next, Claimant::Daemon, Duration::ZERO).unwrap();
+        assert_eq!(
+            claimed.earlier.as_ref().map(|e| e.boot.as_str()),
+            Some("boot-0219")
+        );
     }
 }
