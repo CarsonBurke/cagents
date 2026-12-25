@@ -1542,6 +1542,7 @@ impl Cagents {
     pub(in crate::app) fn held_edit_due(&mut self) -> Option<Task<Message>> {
         let held = (self.input_focus.held_edit.as_ref()).filter(|held| !held.released)?;
         if self.workspace.focused() != held.focused
+            || self.window_exit.update_prepared
             || self.workspace_inputs_blocked()
             || self.input_focus.input_trace.pressed_since(held.since)
             || self.input_focus.input_trace.scrolled_since(held.since)
@@ -1570,7 +1571,12 @@ impl Cagents {
         else {
             return Task::none();
         };
-        if self.workspace_inputs_blocked() || self.refuse_in_deleting_worktree(&path) {
+        // An update may have been prepared since the wait ended, and it holds
+        // only what a reader presses.
+        if self.window_exit.update_prepared
+            || self.workspace_inputs_blocked()
+            || self.refuse_in_deleting_worktree(&path)
+        {
             return Task::none();
         }
         if let Some(task) = self.try_open_worktree_diff(target.card, &path, line) {
