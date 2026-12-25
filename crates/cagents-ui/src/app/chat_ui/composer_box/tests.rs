@@ -863,6 +863,7 @@ fn a_chat_refused_for_want_of_an_account_comes_back_to_the_box() {
     drop(app.update(Message::ChatUi(Action::PermissionMode(
         target,
         "readOnly".into(),
+        true,
     ))));
     assert!(shown(&app).draft_mode_chosen);
     let (card, _) = send(&mut app);

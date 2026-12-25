@@ -4037,6 +4037,9 @@ impl Cagents {
                 runtime
                     .continuing
                     .set(self.chat_ui.continuing_on.contains_key(&card));
+                runtime
+                    .read_only_is_default
+                    .set(self.read_only_is_default(runtime));
                 let in_use = self.card_holds_keyboard(card);
                 runtime.has_keyboard.set(in_use);
                 runtime.called.replace(

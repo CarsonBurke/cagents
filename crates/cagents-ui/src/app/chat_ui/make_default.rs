@@ -121,6 +121,17 @@ impl Cagents {
         }
     }
 
+    /// Whether the person made "Read only" the default for new chats of
+    /// `runtime`'s agent, Codex.
+    pub(super) fn read_only_is_default(&self, runtime: &Runtime) -> bool {
+        let provider = runtime.session.launch.provider;
+        provider == Provider::Codex && {
+            let defaults = self.new_chat_defaults();
+            defaults.sets_permission_mode(provider)
+                && defaults.chosen_permission_mode(provider) == Some("readOnly")
+        }
+    }
+
     fn default_model_footer(&self, runtime: &Runtime) -> Option<DefaultFooter> {
         let part = DefaultPart::Model;
         let defaults = self.new_chat_defaults();
