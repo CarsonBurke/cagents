@@ -975,6 +975,53 @@ impl Registry {
             })
     }
 
+    /// Saves what a provider called the conversation that `ended` with a service
+    /// which may have kept the name to itself. Neither its agent nor its pane
+    /// can be opened again without it. False where the agent has one, or a
+    /// helper that saves it.
+    #[cfg(target_os = "linux")]
+    pub(in crate::host) fn name_ended_conversation(
+        &mut self,
+        ended: &crate::update::EndedName,
+    ) -> Result<bool, String> {
+        let Some(agent) = self.agent_for_session(ended.chat)? else {
+            return Ok(false);
+        };
+        let Some(HostedSession::Chat(unnamed)) = agent.session.filter(|_| !agent.closed) else {
+            return Ok(false);
+        };
+        if unnamed.launch.provider != ended.provider
+            || unnamed.launch.session_id.is_some()
+            || unnamed.native_continuity.retains_provider()
+        {
+            return Ok(false);
+        }
+        let mut named = unnamed.clone();
+        named.launch.session_id = Some(ended.conversation.clone());
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let is_named = Self::adopt_authenticated_agent_session_in(
+            &tx,
+            &[HostedSession::Chat(unnamed.clone())],
+            &HostedSession::Chat(named.clone()),
+            None,
+        )?;
+        super::views::switch_agent_pane(
+            &tx,
+            agent.id,
+            |shown| {
+                matches!(shown, CardKind::Chat(shown)
+                    if shown.launch.session_id != named.launch.session_id
+                        && crate::agent_execution::same_chat_process(shown, &unnamed))
+            },
+            CardKind::Chat(named.clone()),
+        )?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(is_named)
+    }
+
     /// Withdraws [`Self::mark_update_suspension`]'s mark when the provider
     /// refused to stop the run's turn, which goes on as before.
     pub(in crate::host) fn clear_update_suspension(&mut self, run: RunId) -> Result<(), String> {

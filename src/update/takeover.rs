@@ -115,6 +115,9 @@ pub struct Hosted {
     /// The permission mode of each conversation that ended with it, also of
     /// one at rest.
     pub modes: Vec<EndedMode>,
+    /// The conversations that ended with it by the names their providers gave
+    /// them, which it may have kept to itself.
+    pub names: Vec<EndedName>,
     /// Whether the update's record has the windows offer to resume them.
     pub offered: bool,
 }
@@ -140,6 +143,14 @@ pub struct EndedMode {
     /// Whether it was launched in this mode, which its next process then has
     /// anyway.
     pub as_launched: bool,
+}
+
+/// What a provider calls the conversation of a chat. It is opened again by that.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct EndedName {
+    pub chat: TerminalId,
+    pub provider: Provider,
+    pub conversation: String,
 }
 
 impl EndedChat {
@@ -175,7 +186,8 @@ impl Hosted {
             self.sessions = Some(impact.sessions.len().try_into().unwrap_or(u32::MAX));
         }
         let listed = service.list_chats()?;
-        // The ones whose conversations keep their modes.
+        // The ones whose conversations have the mode they show, or one that no
+        // other chat can tell.
         let mut keep = Vec::new();
         // Their modes count also where the impact can't be had.
         for chat in &listed {
@@ -197,7 +209,12 @@ impl Hosted {
                         keep.push(chat.clone());
                     }
                 }
-                None => eprintln!("The service didn't say what one of its chats is doing"),
+                None => {
+                    self.names.extend(EndedName::observe(chat, None));
+                    // An earlier chat of its conversation can't speak for it.
+                    keep.push(chat.clone());
+                    eprintln!("The service didn't say what one of its chats is doing");
+                }
             }
         }
         // It leaves out the ones whose provider it stopped while they were
@@ -238,6 +255,7 @@ impl Hosted {
     ) -> bool {
         self.ended
             .extend(title.and_then(|title| EndedChat::observe(title, chat, snapshot)));
+        self.names.extend(EndedName::observe(chat, Some(snapshot)));
         let mode = EndedMode::observe(chat, snapshot);
         let is_shown = mode.is_some();
         self.modes.extend(mode);
@@ -316,15 +334,41 @@ impl EndedMode {
             PermissionPreview::Known(Some(launched)) => same_mode(provider, &launched, mode),
             _ => false,
         };
-        let conversation = chat.launch.session_id.as_ref();
         Some(Self {
             chat: chat.id,
             provider,
-            conversation: conversation.or(snapshot.session_id.as_ref()).cloned(),
+            conversation: name_of(chat, Some(snapshot)).cloned(),
             mode: mode.to_owned(),
             as_launched,
         })
     }
+}
+
+impl EndedName {
+    fn observe(
+        chat: &crate::chat::Session,
+        snapshot: Option<&crate::chat::Snapshot>,
+    ) -> Option<Self> {
+        // A helper saves the name itself.
+        if chat.native_continuity.retains_provider() {
+            return None;
+        }
+        Some(Self {
+            chat: chat.id,
+            provider: chat.launch.provider,
+            conversation: name_of(chat, snapshot)?.clone(),
+        })
+    }
+}
+
+/// The provider's name for the conversation of `chat`, if the service or its
+/// `snapshot` has one.
+fn name_of<'a>(
+    chat: &'a crate::chat::Session,
+    snapshot: Option<&'a crate::chat::Snapshot>,
+) -> Option<&'a String> {
+    let shown = snapshot.and_then(|snapshot| snapshot.session_id.as_ref());
+    chat.launch.session_id.as_ref().or(shown)
 }
 
 impl EndedChat {
@@ -1518,5 +1562,53 @@ mod tests {
         chat.launch.session_id = None;
         let unnamed = noted(&chat, at_rest(Some("readOnly")));
         assert_eq!(unnamed, [mode_of(&chat, "readOnly", false)]);
+    }
+
+    /// Oh My Pi has no permission mode to note, and the service may tell the
+    /// name in either place.
+    #[test]
+    fn a_chat_is_noted_with_what_its_provider_calls_the_conversation() {
+        let mut chat: crate::chat::Session = serde_json::from_value(serde_json::json!({
+            "id": TerminalId::new(),
+            "launch": {
+                "provider": "Omp",
+                "recipe": {
+                    "program": "omp",
+                    "arguments": [],
+                    "working_directory": "/repo",
+                    "environment": {},
+                },
+                "session_id": null,
+            },
+        }))
+        .unwrap();
+        let shown = |name: Option<&str>| crate::chat::Snapshot {
+            ready: true,
+            session_id: name.map(str::to_owned),
+            ..Default::default()
+        };
+        let noted = |chat: &crate::chat::Session, name| {
+            let mut hosted = Hosted::default();
+            hosted.note(None, chat, &shown(name));
+            assert!(hosted.modes.is_empty());
+            let note = serde_json::to_vec(&hosted).unwrap();
+            serde_json::from_slice::<Hosted>(&note).unwrap().names
+        };
+        let named = |conversation: &str| EndedName {
+            chat: chat.id,
+            provider: Provider::Omp,
+            conversation: conversation.into(),
+        };
+        let (shown, listed) = (named("shown"), named("listed"));
+        assert!(noted(&chat, None).is_empty());
+        assert_eq!(noted(&chat, Some("shown")), [shown]);
+        chat.launch.session_id = Some("listed".into());
+        assert_eq!(noted(&chat, None), [listed]);
+        let unseen = EndedName::observe(&chat, None).unwrap();
+        assert_eq!(unseen.conversation, "listed");
+        chat.native_continuity = crate::chat::NativeContinuity::Durable {
+            provider_version: "1.0.0".into(),
+        };
+        assert_eq!(EndedName::observe(&chat, None), None);
     }
 }
