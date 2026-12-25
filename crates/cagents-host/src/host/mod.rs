@@ -2127,6 +2127,19 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         ) {
             tracing::warn!(%error, "runtime directory caches will be reclaimed only at startup");
         }
+        if saved_state_claim.is_some() {
+            let creations = host.services().worktree_creations();
+            if let Err(error) = thread::Builder::new()
+                .name("cagents-worktree-creations-settle".into())
+                .spawn(move || {
+                    if let Err(error) = creations.settle_existing() {
+                        tracing::warn!(%error, "could not settle worktree creations journal at startup");
+                    }
+                })
+            {
+                tracing::warn!(%error, "could not start worktree creations settlement thread");
+            }
+        }
     }
     #[cfg(all(test, target_os = "linux"))]
     observe_fixture_startup("starting automation broker", None);

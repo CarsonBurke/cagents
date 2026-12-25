@@ -1796,6 +1796,10 @@ fn remove_worktree_command(
     git_command(root)
         .args([
             "-c",
+            "maintenance.auto=false",
+            "-c",
+            "gc.auto=0",
+            "-c",
             "status.showUntrackedFiles=all",
             "worktree",
             "remove",
@@ -2112,8 +2116,10 @@ impl PreparedWorktreeRemoval {
         // would not protect. Fence that ref before counting unique commits.
         self.ensure_directories_current()?;
         let cancellation = CancellationToken::new();
+        crate::git_lock::recover_git_locks(self.common.path());
+        let lock_journal = crate::git_lock::GitLockJournal::open(self.common.path())?;
         let prepared = service
-            .lock_worktree_head(path, &self.admin, &cancellation)
+            .lock_worktree_head(&lock_journal, path, &self.admin, &cancellation)
             .and_then(|head| check_removable_worktree(&self.root, path).map(|found| (head, found)));
         if prepared.is_err() {
             self.ensure_current()?;
@@ -2123,7 +2129,11 @@ impl PreparedWorktreeRemoval {
         let too_late = "The worktree removal took too long to start. Retry to remove it.";
         let run = |command: crate::process::CommandSpec| {
             // Deleting a large worktree's files can take most of the request.
-            let command = command.timeout(time_left());
+            let command = lock_journal
+                .lease()
+                .attach(command)
+                .map_err(|error| error.to_string())?
+                .timeout(time_left());
             service
                 .executor()
                 .execute(&command, &cancellation)
@@ -2143,6 +2153,7 @@ impl PreparedWorktreeRemoval {
                 &self.root,
                 oid,
                 budget.min(DEVICE_GIT_TIMEOUT),
+                Some(&lock_journal.lease()),
                 &cancellation,
             )?;
         }

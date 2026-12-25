@@ -1166,4 +1166,64 @@ exec /usr/bin/git "$@"
         assert_eq!(git(&checkout, &["rev-parse", "refs/heads/topic"]), oid);
         assert_eq!(git(&checkout, &["symbolic-ref", "HEAD"]), "refs/heads/main");
     }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn registered_heads_crash_across_linked_worktrees_recovers_all_locks() {
+        const CRASH_REPO: &str = "CAGENTS_REGISTERED_HEADS_CRASH_REPO";
+        if let Ok(repo) = std::env::var(CRASH_REPO) {
+            let service = crate::repository::RepositoryService::system("git");
+            let cancel = CancellationToken::new();
+            let mut guards =
+                registered_heads::RegisteredHeads::capture(&service, Path::new(&repo), &cancel)
+                    .unwrap();
+            guards.acquire().unwrap();
+            // Exit immediately without running destructors to simulate SIGKILL
+            // while holding every registered HEAD.lock and the lock journal.
+            std::process::exit(0);
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let (repository, y, z, oid) = registration_fixture(directory.path());
+        let common = std::path::PathBuf::from(git(
+            &repository,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        ))
+        .canonicalize()
+        .unwrap();
+        let admin_y = std::path::PathBuf::from(git(&y, &["rev-parse", "--absolute-git-dir"]));
+        let admin_z = std::path::PathBuf::from(git(&z, &["rev-parse", "--absolute-git-dir"]));
+
+        let test = exact_test("registered_heads_crash_across_linked_worktrees_recovers_all_locks");
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture"])
+            .env(CRASH_REPO, &repository)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+
+        assert!(common.join("HEAD.lock").is_file());
+        assert!(admin_y.join("HEAD.lock").is_file());
+        assert!(admin_z.join("HEAD.lock").is_file());
+
+        crate::git_lock::recover_git_locks(&common);
+
+        assert!(!common.join("HEAD.lock").exists());
+        assert!(!admin_y.join("HEAD.lock").exists());
+        assert!(!admin_z.join("HEAD.lock").exists());
+        assert!(
+            fs::read_dir(common.join("cagents/locks"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        delete_branch_checked_at(
+            &repository,
+            "topic",
+            true,
+            Some(&oid),
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        assert!(git(&repository, &["branch", "--list", "topic"]).is_empty());
+    }
 }

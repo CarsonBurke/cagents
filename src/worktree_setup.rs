@@ -7,7 +7,7 @@
 use crate::digest::sha256_hex;
 use crate::{
     fs_safety,
-    git_lock::{self, GitFileLock},
+    git_lock::{self, GitLockJournal, GitLockLease},
     process::{CancellationToken, ProcessExecutor, SystemProcessExecutor},
 };
 use serde::{Deserialize, Serialize};
@@ -249,16 +249,27 @@ impl SetupCheckout {
     fn tracked(
         &self,
         index: &SetupIndex,
+        lease: &GitLockLease,
         args: Vec<OsString>,
         cancel: &CancellationToken,
     ) -> Result<crate::process::ProcessOutput, SetupError> {
         self.check()?;
         index.check(&self.admin)?;
         check_cancel(cancel)?;
-        let spec = self
-            .git(index)?
-            .args(["-c", "core.hooksPath=/dev/null"])
-            .args(args);
+        let spec = lease
+            .attach(
+                self.git(index)?
+                    .args([
+                        "-c",
+                        "core.hooksPath=/dev/null",
+                        "-c",
+                        "maintenance.auto=false",
+                        "-c",
+                        "gc.auto=0",
+                    ])
+                    .args(args),
+            )
+            .map_err(error)?;
         let result = SystemProcessExecutor
             .execute(&spec, cancel)
             .map_err(error)?;
@@ -748,8 +759,11 @@ fn prepare_with_checkpoints(
         }
     }
     checkout.check()?;
-    let index_lock =
-        GitFileLock::acquire_at(&checkout.admin, std::ffi::OsStr::new("index")).map_err(error)?;
+    git_lock::recover_git_locks(&common);
+    let lock_journal = GitLockJournal::open(&common).map_err(error)?;
+    let index_lock = lock_journal
+        .acquire_at(&checkout.admin, std::ffi::OsStr::new("index"))
+        .map_err(error)?;
     let index = SetupIndex::capture(&checkout.admin)?;
     let mut tracked = HashSet::new();
     // ls-files has no stdin pathspec support. Bound argv and output to the
@@ -770,7 +784,7 @@ fn prepare_with_checkpoints(
             size += length;
             pending.next();
         }
-        let output = checkout.tracked(&index, args, cancel)?;
+        let output = checkout.tracked(&index, &lock_journal.lease(), args, cancel)?;
         if !output.success {
             return Err(error("could not read destination tracked files"));
         }
@@ -1309,12 +1323,15 @@ mod tests {
         let cancel = CancellationToken::new();
         let common = git_lock::common_dir(&fixture.primary, &cancel).unwrap();
         let checkout = SetupCheckout::capture(&fixture.destination, &common).unwrap();
-        let _lock =
-            GitFileLock::acquire_at(&checkout.admin, std::ffi::OsStr::new("index")).unwrap();
+        let journal = GitLockJournal::open(&common).unwrap();
+        let _lock = journal
+            .acquire_at(&checkout.admin, std::ffi::OsStr::new("index"))
+            .unwrap();
         let index = SetupIndex::capture(&checkout.admin).unwrap();
         let output = checkout
             .tracked(
                 &index,
+                &journal.lease(),
                 ["ls-files", "--cached", "-z", "--", "tracked"]
                     .map(OsString::from)
                     .into(),
@@ -1332,7 +1349,7 @@ mod tests {
         fs::write(checkout.admin.path().join("index"), original_index).unwrap();
         assert!(
             checkout
-                .tracked(&index, vec!["ls-files".into()], &cancel)
+                .tracked(&index, &journal.lease(), vec!["ls-files".into()], &cancel)
                 .unwrap_err()
                 .to_string()
                 .contains("index changed")

@@ -28,7 +28,7 @@ const APPLY_TIME: std::time::Duration = std::time::Duration::from_secs(3 * 60);
 /// would stand in its way. The changes also came from this very repository, so
 /// nothing about them needs correcting. Hooks set in Git's configuration don't
 /// heed the first; see [`populate`].
-const UNCHANGED: [&str; 6] = [
+const UNCHANGED: [&str; 10] = [
     "-c",
     "core.hooksPath=/dev/null",
     "-c",
@@ -36,6 +36,11 @@ const UNCHANGED: [&str; 6] = [
     // Git can't reset a submodule that isn't there yet, and would stop.
     "-c",
     "submodule.recurse=false",
+    // Keep detached maintenance from holding the inherited record lease.
+    "-c",
+    "maintenance.auto=false",
+    "-c",
+    "gc.auto=0",
 ];
 
 /// What a snapshot says of the worktree it was taken from.
@@ -448,22 +453,31 @@ fn populate(
     folder: &Path,
     origin: &Origin,
     snapshot: &str,
+    lease: &crate::worktree_cleanup::RecordLease,
     cancellation: &CancellationToken,
 ) -> Result<(), String> {
     let head = read(folder, &["rev-parse", "--verify", "HEAD"], cancellation)?;
     if head != origin.head {
         return Err("its branch moved on meanwhile".into());
     }
-    let checkout = git_command(folder)
-        .timeout(CHECKOUT_TIME)
-        .args(UNCHANGED)
-        .args(["reset", "--hard", "--quiet"]);
+    let checkout = lease
+        .attach(
+            git_command(folder)
+                .timeout(CHECKOUT_TIME)
+                .args(UNCHANGED)
+                .args(["reset", "--hard", "--quiet"]),
+        )
+        .map_err(|error| error.to_string())?;
     run(checkout, cancellation)?;
     // `--index` also brings back which changes were staged.
-    let apply = git_command(folder)
-        .timeout(APPLY_TIME)
-        .args(UNCHANGED)
-        .args(["stash", "apply", "--index", "--quiet", snapshot]);
+    let apply = lease
+        .attach(
+            git_command(folder)
+                .timeout(APPLY_TIME)
+                .args(UNCHANGED)
+                .args(["stash", "apply", "--index", "--quiet", snapshot]),
+        )
+        .map_err(|error| error.to_string())?;
     run(apply, cancellation).map(drop)
 }
 
@@ -486,7 +500,7 @@ pub(in crate::host) fn restore(
     crate::worktree_cleanup::make_whole(
         repository,
         &origin.path,
-        |lock| {
+        |lock, lease| {
             let add = git_command(repository).args(UNCHANGED).args([
                 "worktree",
                 "add",
@@ -518,11 +532,12 @@ pub(in crate::host) fn restore(
                     OsStr::new(&origin.head),
                 ]),
             };
+            let add = lease.attach(add).map_err(|error| error.to_string())?;
             run(add, cancellation)
                 .map(drop)
                 .map_err(|error| format!("Git could not make the worktree again: {error}"))
         },
-        |folder| populate(folder, &origin, &request.snapshot, cancellation),
+        |folder, lease| populate(folder, &origin, &request.snapshot, lease, cancellation),
     )
     .map_err(|error| {
         format!(

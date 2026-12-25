@@ -115,7 +115,7 @@ pub mod editor_file;
 mod fetch_tests;
 mod request;
 mod review;
-pub use crate::git_lock::GitFileLock;
+pub use crate::git_lock::{GitFileLock, GitLockJournal, GitLockLease, recover_git_locks};
 pub use request::{
     Discarded, GitHubRead, RepositoryReply, RepositoryRequest, SavedDiscard, Stash,
     UNREADABLE_REQUEST, predates_request,

@@ -3,8 +3,8 @@ use crate::{
     fs_safety::{self, Root},
     process::shell_quote,
     repository::{
-        CancellationToken, CommandSpec, GitFileLock, ProcessExecutor, RepositoryService,
-        WorktreeRecord,
+        CancellationToken, CommandSpec, GitFileLock, GitLockJournal, ProcessExecutor,
+        RepositoryService, WorktreeRecord, recover_git_locks,
     },
 };
 use std::{
@@ -157,7 +157,10 @@ pub(crate) struct RegisteredHeads {
     roots: Vec<NamedRoot>,
     files: Vec<MetadataFile>,
     heads: Vec<usize>,
+    // Drop locks before the journal so every HEAD.lock is released while its
+    // journal entry still holds LOCK_EX.
     locks: Vec<GitFileLock>,
+    journal: Option<GitLockJournal>,
     lock_ids: Vec<(u64, u64)>,
     namespace: Option<usize>,
     names: Vec<OsString>,
@@ -186,6 +189,7 @@ impl RegisteredHeads {
             files: vec![],
             heads: vec![0],
             locks: vec![],
+            journal: None,
             lock_ids: vec![],
             namespace: None,
             names: vec![],
@@ -390,10 +394,16 @@ impl RegisteredHeads {
     /// RegisteredHeads owns all referenced descriptors through command return.
     pub(crate) fn scope(&self, mut command: CommandSpec) -> Result<CommandSpec, String> {
         self.check()?;
-        let mut arguments = vec![OsString::from(format!(
-            "--git-dir={}",
-            anchor(&self.roots[self.source_admin].root).display()
-        ))];
+        let mut arguments = vec![
+            OsString::from("-c"),
+            OsString::from("maintenance.auto=false"),
+            OsString::from("-c"),
+            OsString::from("gc.auto=0"),
+            OsString::from(format!(
+                "--git-dir={}",
+                anchor(&self.roots[self.source_admin].root).display()
+            )),
+        ];
         if let Some(index) = self.source_checkout {
             arguments.push(OsString::from(format!(
                 "--work-tree={}",
@@ -401,13 +411,25 @@ impl RegisteredHeads {
             )));
         }
         command.arguments.splice(0..0, arguments);
-        Ok(command.env("GIT_COMMON_DIR", anchor(&self.roots[0].root)))
+        let mut command = command.env("GIT_COMMON_DIR", anchor(&self.roots[0].root));
+        if let Some(journal) = &self.journal {
+            command = journal.lease().attach(command).map_err(io)?;
+        }
+        Ok(command)
     }
 
     pub(crate) fn acquire(&mut self) -> Result<(), String> {
         self.check()?;
+        let common = self.roots[0].root.path();
+        recover_git_locks(common);
+        let journal = GitLockJournal::open(common)?;
+        self.journal = Some(journal);
         for index in &self.heads {
-            let lock = GitFileLock::acquire_beneath(&self.roots[*index].root, OsStr::new("HEAD"))?;
+            let lock = self
+                .journal
+                .as_ref()
+                .expect("lock journal opened")
+                .acquire_beneath(&self.roots[*index].root, OsStr::new("HEAD"))?;
             self.lock_ids.push(lock.retained_identity()?);
             self.locks.push(lock);
         }

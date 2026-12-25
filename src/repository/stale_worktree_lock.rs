@@ -203,7 +203,11 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 PendingOperationStatus::Pending | PendingOperationStatus::NeedsReconciliation
             ) && journal.state != WorktreeOperationState::ReconcileRequired;
             if unresolved {
-                self.settle_worktree_journal(&mut journal, Duration::ZERO);
+                self.settle_worktree_journal_with_created_at(
+                    &mut journal,
+                    Some(operation.created_at_unix_ms),
+                    Duration::ZERO,
+                );
                 if matches!(
                     journal.state,
                     WorktreeOperationState::Created | WorktreeOperationState::NotCreated

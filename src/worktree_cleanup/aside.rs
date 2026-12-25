@@ -25,7 +25,7 @@ use std::{
         },
     },
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -140,15 +140,56 @@ impl Lock {
     /// means that it may still be there.
     fn release(&self) -> io::Result<()> {
         let path = Path::new(OsStr::from_bytes(&self.path));
-        if path.extension() != Some(OsStr::new("lock")) {
+        if !path.is_absolute() || path.extension() != Some(OsStr::new("lock")) {
             return Ok(());
         }
-        let removed = fs::symlink_metadata(path).and_then(|metadata| {
-            let ours = metadata.is_file()
-                && metadata.ino() == self.inode
-                && (metadata.ctime(), metadata.ctime_nsec()) == self.changed;
-            if ours { fs::remove_file(path) } else { Ok(()) }
-        });
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Ok(());
+        };
+        let removed = (|| -> io::Result<()> {
+            let parent = match Root::open(parent) {
+                Ok(root) => root,
+                Err(error) if is_absent(&error) || fs_safety::names_no_directory(&error) => {
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+            let file = match fs_safety::open_beneath(&parent, Path::new(name)) {
+                Ok(file) => file,
+                Err(error) if error.is_not_found() => return Ok(()),
+                Err(fs_safety::ResolveError::Escaped { .. }) => return Ok(()),
+                Err(error) => return Err(io::Error::other(error)),
+            };
+            if !try_lock(&file)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "the lock file is held",
+                ));
+            }
+            let named = match fs_safety::metadata_beneath(&parent, Path::new(name)) {
+                Ok(metadata) => metadata,
+                Err(error) if error.is_not_found() => return Ok(()),
+                Err(fs_safety::ResolveError::Escaped { .. }) => return Ok(()),
+                Err(error) => return Err(io::Error::other(error)),
+            };
+            let ours = fs_safety::FileRevision::of(&file)?
+                == fs_safety::FileRevision::from_metadata(&named)
+                && parent.is_current()
+                && named.is_file()
+                && named.nlink() == 1
+                && named.uid() == crate::daemon::current_uid()
+                && named.ino() == self.inode
+                && (named.ctime(), named.ctime_nsec()) == self.changed;
+            if ours {
+                match fs_safety::unlink_within(&parent, name) {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.is_not_found() => Ok(()),
+                    Err(error) => Err(io::Error::other(error)),
+                }
+            } else {
+                Ok(())
+            }
+        })();
         match removed {
             Err(error) if !is_absent(&error) => {
                 tracing::warn!(path = %path.display(), %error, "the lock of an interrupted worktree removal was kept");
@@ -159,13 +200,27 @@ impl Lock {
     }
 }
 
+/// Inheritable handle to an active removal or restore record's exclusive flock,
+/// attached to spawned Git children so recovery waits until every child exits.
+#[derive(Clone)]
+pub struct RecordLease(Arc<File>);
+
+impl RecordLease {
+    pub fn attach(
+        &self,
+        command: crate::process::CommandSpec,
+    ) -> io::Result<crate::process::CommandSpec> {
+        command.inherit_file(Arc::clone(&self.0))
+    }
+}
+
 /// The removal of one worktree's folder. Dropping it before
 /// [`Self::set_aside`] leaves everything as it was.
 pub(super) struct Removal {
     id: uuid::Uuid,
     record: Record,
     /// Open and locked for as long as the removal runs.
-    file: File,
+    file: Arc<File>,
     /// Where the record without its decision ends.
     undecided: u64,
     /// Whether the record ends in [`UNCHECKED`].
@@ -357,7 +412,7 @@ impl Removal {
         let removal = Self {
             id,
             record,
-            file,
+            file: Arc::new(file),
             undecided,
             unchecked: decision == UNCHECKED,
             decided: false,
@@ -368,6 +423,10 @@ impl Removal {
         };
         sync_directory(&Root::open(&directory)?)?;
         Ok(removal)
+    }
+
+    pub(super) fn lease(&self) -> RecordLease {
+        RecordLease(Arc::clone(&self.file))
     }
 
     fn write_record(path: &Path, line: &[u8], being_made: bool) -> io::Result<File> {
@@ -633,8 +692,8 @@ impl Removal {
         // Where the folder is has to be known for as long as its files go.
         sync_directory(&self.parent)?;
         self.decided = true;
-        self.file.seek(io::SeekFrom::Start(self.undecided))?;
-        self.file.write_all(DECIDED)?;
+        (&*self.file).seek(io::SeekFrom::Start(self.undecided))?;
+        (&*self.file).write_all(DECIDED)?;
         synced(self.file.sync_all())?;
         self.unchecked = false;
         Ok(())
@@ -1018,8 +1077,8 @@ fn is_empty_worktree(path: &Path) -> io::Result<bool> {
 pub fn make_whole(
     project: &Path,
     path: &Path,
-    make: impl FnOnce(&str) -> Result<(), String>,
-    fill: impl FnOnce(&Path) -> Result<(), String>,
+    make: impl FnOnce(&str, &RecordLease) -> Result<(), String>,
+    fill: impl FnOnce(&Path, &RecordLease) -> Result<(), String>,
 ) -> Result<(), String> {
     let text = |error: io::Error| error.to_string();
     let common = crate::project_location::common_directory(project)
@@ -1042,7 +1101,8 @@ pub fn make_whole(
     // would leave some behind.
     removal.adopt().map_err(text)?;
     removal.keep = true;
-    let taken = make(removal.reason().trim_end())
+    let lease = removal.lease();
+    let taken = make(removal.reason().trim_end(), &lease)
         .and_then(|()| removal.adopt().map_err(text))
         .and_then(|()| removal.take_unused(path).map_err(text))
         .and_then(|()| {
@@ -1057,7 +1117,7 @@ pub fn make_whole(
     if let Err(error) = taken {
         return Err(removal.give_up(path, error));
     }
-    let whole = fill(&removal.aside())
+    let whole = fill(&removal.aside(), &lease)
         // Its index is with the repository, which can be on another disk.
         .and_then(|()| sync_file_system(&removal.common).map_err(text))
         .and_then(|()| sync_file_system(removal.parent.path()).map_err(text))
@@ -1156,6 +1216,7 @@ fn recover_those(project: &Path, due: impl Fn(uuid::Uuid) -> bool) {
     let Some(common) = crate::project_location::common_directory(project) else {
         return;
     };
+    crate::git_lock::recover_git_locks(&common);
     let Ok(entries) = fs::read_dir(records(&common)) else {
         return;
     };
@@ -1209,7 +1270,7 @@ fn resume(common: &Path, id: uuid::Uuid) -> io::Result<()> {
     let removal = Removal {
         id,
         record,
-        file,
+        file: Arc::new(file),
         undecided: end as u64 + 1,
         unchecked: decision == UNCHECKED,
         decided: !decision.is_empty() && decision != UNCHECKED,
@@ -1401,7 +1462,8 @@ impl Removal {
             }
             if is_free(path) {
                 let service = crate::repository::RepositoryService::system("git");
-                super::retire(&service, &self.common, path).map_err(io::Error::other)?;
+                super::retire(&service, &self.common, path, Some(&self.lease()), None)
+                    .map_err(io::Error::other)?;
             } else if !self.is_back(path)?
                 // A later worktree's record can have the same inode.
                 && crate::workspace_model::names_checkout(self.admin(), path)

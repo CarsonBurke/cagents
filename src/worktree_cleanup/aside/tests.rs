@@ -552,11 +552,11 @@ fn a_worktree_someone_already_uses_stays_as_it_is() {
     let error = make_whole(
         &fixture.repository,
         &made,
-        |lock| {
+        |lock, _| {
             fixture.make(lock);
             fs::write(made.join("mine"), "mine").map_err(|error| error.to_string())
         },
-        |_| panic!("nothing is written in there"),
+        |_, _| panic!("nothing is written in there"),
     )
     .unwrap_err();
     assert!(error.contains("Something wrote"), "{error}");
@@ -587,11 +587,11 @@ fn a_worktree_git_could_not_finish_making_leaves_nothing() {
         let error = make_whole(
             &fixture.repository,
             &made,
-            |lock| {
+            |lock, _| {
                 cut_short(lock, missing);
                 Err("stopped".into())
             },
-            |_| panic!("there is nothing to fill"),
+            |_, _| panic!("there is nothing to fill"),
         );
         assert_eq!(error, Err("stopped".into()));
         fixture.recover();
@@ -999,11 +999,58 @@ fn a_lock_that_cannot_be_read_is_named_and_leaves_no_records() {
         let error = make_whole(
             &fixture.repository,
             &made,
-            |_| panic!("it couldn't be told apart"),
-            |_| panic!("there is nothing to fill"),
+            |_, _| panic!("it couldn't be told apart"),
+            |_, _| panic!("there is nothing to fill"),
         )
         .unwrap_err();
         assert!(error.contains(mark.to_str().unwrap()), "{error}");
         assert!(!made.exists() && fixture.settled());
     }
+}
+
+#[test]
+fn child_holding_record_lease_blocks_underway_and_recovery_until_exit() {
+    isolated!("child_holding_record_lease_blocks_underway_and_recovery_until_exit");
+    let fixture = Fixture::new();
+    let made = fixture.repository.join("made");
+    let mut removal = fixture.attempt(&made);
+    let reason = removal.reason();
+    fixture.make(reason.trim_end());
+    removal.adopt().unwrap();
+    let lease = removal.lease();
+
+    let spec = lease
+        .attach(crate::process::CommandSpec::new("/bin/sh").args(["-c", "read line"]))
+        .unwrap();
+    let mut child_command = spec.to_command();
+    child_command.stdin(std::process::Stdio::piped());
+    let mut child = child_command.spawn().unwrap();
+
+    // Parent drops both its lease clone and the Removal record (simulating a
+    // crashed daemon while its Git child is still alive).
+    drop(lease);
+    drop(removal);
+
+    assert_eq!(
+        underway(&fixture.repository, &made, &reason),
+        Some(Progress::Running)
+    );
+    recover_now(&fixture.repository);
+    assert!(
+        fixture.common.join("worktrees/made").exists(),
+        "recovery must not withdraw an active child's worktree"
+    );
+    assert!(!fixture.settled());
+
+    child.stdin.take().unwrap().write_all(b"exit\n").unwrap();
+    assert!(child.wait().unwrap().success());
+
+    assert!(matches!(
+        underway(&fixture.repository, &made, &reason),
+        Some(Progress::Unmade(_))
+    ));
+    fixture.recover();
+    assert!(!made.exists());
+    assert!(!fixture.common.join("worktrees/made").exists());
+    assert!(fixture.settled());
 }

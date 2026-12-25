@@ -3684,3 +3684,116 @@ fn child_lease_outlives_owner_but_not_an_unrelated_pre_exec_fork() {
     );
     assert!(after_intended_exits.is_ok(), "{after_intended_exits:?}");
 }
+
+#[test]
+fn outcome_unknown_retry_succeeds_immediately_after_partial_cleanup_without_restart() {
+    let fixture = Fixture::new();
+    let (mut journal, payload) = fixture.prepare();
+    let lease = worktree_lease(&journal.lease_path, true).unwrap();
+    journal.lease_identity = Some(lease_file_identity(&lease).unwrap());
+    journal.state = WorktreeOperationState::Running;
+    journal.effects_started = true;
+    journal.base_oid = Some(fixture.git(&["rev-parse", "HEAD"]));
+    journal.persist(&fixture.store, &payload).unwrap();
+    // Simulate a partial checkout that created both a branch and an unregistered
+    // destination directory before crashing.
+    fixture.git(&["branch", "feature"]);
+    fs::create_dir_all(&fixture.request.destination).unwrap();
+    fs::write(fixture.request.destination.join("partial.txt"), "halfway").unwrap();
+    drop(lease);
+
+    let report = fixture
+        .service
+        .rehydrate_worktree_operations(&fixture.store)
+        .unwrap()
+        .remove(0);
+    assert_eq!(report.state, WorktreeOperationState::OutcomeUnknown);
+
+    // While the partial directory exists, retrying with a fresh operation ID
+    // must still refuse with LeaseConflict.
+    let mut retry = fixture.request.clone();
+    retry.operation_id = OperationId::new();
+    let (sender, _) = async_channel::bounded(8);
+    let refused = fixture.service.create_worktree_journaled(
+        &fixture.store,
+        &retry,
+        7,
+        &CancellationToken::new(),
+        &sender,
+    );
+    assert_eq!(refused.state, WorktreeOperationState::LeaseConflict);
+
+    // Once the user cleans up the partial directory and branch, retrying
+    // immediately against the same store succeeds without a restart.
+    fs::remove_dir_all(&fixture.request.destination).unwrap();
+    fixture.git(&["branch", "-D", "feature"]);
+    let mut second_retry = fixture.request.clone();
+    second_retry.operation_id = OperationId::new();
+    let created = fixture.service.create_worktree_journaled(
+        &fixture.store,
+        &second_retry,
+        7,
+        &CancellationToken::new(),
+        &sender,
+    );
+    assert_eq!(
+        created.state,
+        WorktreeOperationState::Created,
+        "{created:?}"
+    );
+    assert!(fixture.request.destination.join("tracked.txt").is_file());
+}
+
+#[test]
+fn missing_lease_file_predating_current_boot_settles_without_wedging() {
+    let setup = |created_at_unix_ms: i64| {
+        let fixture = Fixture::new();
+        let mut journal = fixture
+            .service
+            .prepare_worktree_journal(&fixture.request, 7, &CancellationToken::new())
+            .unwrap();
+        let lease = worktree_lease(&journal.lease_path, true).unwrap();
+        journal.lease_identity = Some(lease_file_identity(&lease).unwrap());
+        journal.state = WorktreeOperationState::Running;
+        journal.effects_started = true;
+        journal.base_oid = Some(fixture.git(&["rev-parse", "HEAD"]));
+        let payload = serde_json::to_value(&journal).unwrap();
+        fixture
+            .store
+            .begin_operation(&PendingOperation {
+                id: fixture.request.operation_id,
+                entity_kind: "worktree_creation".into(),
+                entity_id: journal_identity(&journal.common_dir, &journal.request),
+                action: "create".into(),
+                base_generation: 7,
+                payload,
+                status: PendingOperationStatus::Pending,
+                created_at_unix_ms,
+                updated_at_unix_ms: created_at_unix_ms,
+            })
+            .unwrap();
+        drop(lease);
+        fs::remove_file(&journal.lease_path).unwrap();
+        fixture
+            .service
+            .rehydrate_worktree_operations(&fixture.store)
+            .unwrap()
+            .remove(0)
+    };
+
+    // A missing lease from the current boot stays OutcomeUnknown.
+    let current_boot_ms = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    assert_eq!(
+        setup(current_boot_ms).state,
+        WorktreeOperationState::OutcomeUnknown
+    );
+
+    // A missing lease from before this boot settles cleanly instead of wedging.
+    assert_eq!(setup(1).state, WorktreeOperationState::NotCreated);
+}

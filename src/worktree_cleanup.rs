@@ -11,7 +11,8 @@ pub use crate::worktree_protection::fixture_protection;
 pub use crate::worktree_protection::protect_root_operation;
 #[cfg(feature = "host")]
 pub use aside::{
-    Progress, Survey, make_whole, recover, recover_now, survey, survey_unless, underway,
+    Progress, RecordLease, Survey, make_whole, recover, recover_now, survey, survey_unless,
+    underway,
 };
 #[cfg(any(feature = "host", feature = "ui", not(test)))]
 pub(crate) use cagents_repository::worktree_cleanup::protect_operation;
@@ -158,7 +159,14 @@ fn cleanup_status_command(path: &Path) -> crate::process::CommandSpec {
     crate::repository::RepositoryService::system("git")
         .git_base(path, false)
         // Its configuration may hide them.
-        .args(["-c", "status.showUntrackedFiles=all"])
+        .args([
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "status.showUntrackedFiles=all",
+        ])
         .env("GIT_OPTIONAL_LOCKS", "0")
         .args(["status", "--porcelain", "--ignore-submodules=none"])
 }
@@ -170,7 +178,14 @@ fn cleanup_status_command(path: &Path) -> crate::process::CommandSpec {
 fn cleanup_retire_command(repository: &Path, path: &Path) -> crate::process::CommandSpec {
     crate::repository::RepositoryService::system("git")
         .git_base(repository, false)
-        .args(["-c", "status.showUntrackedFiles=all"])
+        .args([
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "status.showUntrackedFiles=all",
+        ])
         .args(["worktree", "remove", "--"])
         .arg(path.as_os_str())
         .output_limits(64 * 1024, 64 * 1024)
@@ -197,18 +212,32 @@ fn retire(
     service: &crate::repository::RepositoryService<impl crate::process::ProcessExecutor>,
     repository: &Path,
     path: &Path,
+    lease: Option<&aside::RecordLease>,
+    lock_lease: Option<&crate::git_lock::GitLockLease>,
 ) -> Result<(), String> {
+    let attach = |mut command: crate::process::CommandSpec| -> Result<_, String> {
+        if let Some(lease) = lease {
+            command = lease.attach(command).map_err(|error| error.to_string())?;
+        }
+        if let Some(lock_lease) = lock_lease {
+            command = lock_lease
+                .attach(command)
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(command)
+    };
     let cancellation = crate::process::CancellationToken::new();
     let registered = || {
+        let command = attach(service.worktree_list_command(repository))?;
         service
-            .list_worktrees(repository, &cancellation)
+            .list_worktrees_with_command(&command, &cancellation)
             .map(|records| record_at(&records, path).map(|record| record.path.clone()))
             .map_err(|error| error.to_string())
     };
     let Some(known) = registered()? else {
         return Ok(());
     };
-    let command = cleanup_retire_command(repository, &known);
+    let command = attach(cleanup_retire_command(repository, &known))?;
     let result = service
         .executor()
         .execute(&command, &cancellation)
@@ -363,11 +392,11 @@ fn remove_fenced_checkout(
     let path = target.checkout.path();
     target.ensure_directories_current()?;
     // Git's own metadata locks prevent checkout, commit, and packed-ref
-    // maintenance from changing the confirmed head during removal.
-    let mut head = crate::repository::GitFileLock::acquire_beneath(
-        &target.admin,
-        std::ffi::OsStr::new("HEAD"),
-    )?;
+    // maintenance from changing the confirmed head during removal. Declare the
+    // journal before every lock so locals drop locks first and the journal last.
+    crate::git_lock::recover_git_locks(&target.common_dir);
+    let lock_journal = crate::git_lock::GitLockJournal::open(&target.common_dir)?;
+    let mut head = lock_journal.acquire_beneath(&target.admin, std::ffi::OsStr::new("HEAD"))?;
     let branch = target
         .branch
         .as_ref()
@@ -384,7 +413,7 @@ fn remove_fenced_checkout(
             if let Some(parent) = loose.parent() {
                 std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
             }
-            crate::repository::GitFileLock::acquire(&loose)
+            lock_journal.acquire(&loose)
         })
         .transpose()?;
     head.check()?;
@@ -415,7 +444,8 @@ fn remove_fenced_checkout(
     // is in flight as the removal commits, then go: the HEAD and branch locks
     // alone fix the confirmed head.
     for name in ["packed-refs", "config"] {
-        crate::repository::GitFileLock::acquire(&target.common_dir.join(name))
+        lock_journal
+            .acquire(&target.common_dir.join(name))
             .and_then(|lock| lock.check())
             .map_err(|error| {
                 format!(
@@ -423,8 +453,13 @@ fn remove_fenced_checkout(
                 )
             })?;
     }
+    let list_command = removal
+        .lease()
+        .attach(service.worktree_list_command(&target.repository))
+        .and_then(|command| lock_journal.lease().attach(command))
+        .map_err(|error| error.to_string())?;
     let records = service
-        .list_worktrees(&target.repository, &cancellation)
+        .list_worktrees_with_command(&list_command, &cancellation)
         .map_err(|error| error.to_string())?;
     crate::repository::refuse_nested_worktrees(path, &records)?;
     // Git's registration can still name the path after a checkout swap.
@@ -441,7 +476,11 @@ fn remove_fenced_checkout(
         });
     }
     if !force {
-        let command = cleanup_status_command(path);
+        let command = removal
+            .lease()
+            .attach(cleanup_status_command(path))
+            .and_then(|command| lock_journal.lease().attach(command))
+            .map_err(|error| error.to_string())?;
         let changes = service
             .executor()
             .execute(&command, &cancellation)
@@ -478,7 +517,13 @@ fn remove_fenced_checkout(
             removal.let_go().map_err(|error| {
                 format!("Git's lock on the worktree couldn't be removed: {error}. Nothing was deleted.")
             })?;
-            retire(service, &target.repository, path)
+            retire(
+                service,
+                &target.repository,
+                path,
+                Some(&removal.lease()),
+                Some(&lock_journal.lease()),
+            )
         });
     if let Err(reason) = settled {
         return Err(removal.put_back(&reason));

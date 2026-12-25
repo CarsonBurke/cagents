@@ -632,6 +632,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     /// Hold the checkout's HEAD writer lock through the final removal check.
     pub fn lock_worktree_head(
         &self,
+        journal: &crate::git_lock::GitLockJournal,
         worktree: &Path,
         admin: &fs_safety::Root,
         cancellation: &CancellationToken,
@@ -640,13 +641,13 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             .uses_files_ref_storage(worktree, cancellation)
             .map_err(|error| error.to_string())?
         {
-            GitFileLock::acquire_beneath(admin, OsStr::new("HEAD"))?
+            journal.acquire_beneath(admin, OsStr::new("HEAD"))?
         } else {
             // The linked worktree's reftable stack owns its HEAD. Git locks
             // the stack list, while the HEAD file is only a placeholder.
             let stack = fs_safety::open_directory_beneath(admin, Path::new("reftable"))
                 .map_err(|error| error.to_string())?;
-            GitFileLock::acquire_beneath(&stack, OsStr::new("tables.list"))?
+            journal.acquire_beneath(&stack, OsStr::new("tables.list"))?
         };
         Ok(WorktreeHeadLock(lock))
     }
@@ -658,16 +659,21 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         repository: &Path,
         head: &str,
         timeout: Duration,
+        lease: Option<&crate::git_lock::GitLockLease>,
         cancellation: &CancellationToken,
     ) -> Result<(), String> {
         if !is_hex_oid(head) {
             return Err("Git reported an invalid detached worktree HEAD.".into());
         }
         let reference = format!("{REMOVED_WORKTREE_HEADS}{head}");
-        let command = self
+        let mut command = self
             .git_mutation(
                 repository,
                 [
+                    "-c",
+                    "maintenance.auto=false",
+                    "-c",
+                    "gc.auto=0",
                     "update-ref",
                     "--no-deref",
                     "-m",
@@ -677,6 +683,9 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 ],
             )
             .timeout(timeout);
+        if let Some(lease) = lease {
+            command = lease.attach(command).map_err(|error| error.to_string())?;
+        }
         self.run_checked(&command, cancellation)
             .map(|_| ())
             .map_err(|error| error.reported_detail())
@@ -846,8 +855,15 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         repository: &Path,
         cancellation: &CancellationToken,
     ) -> Result<Vec<WorktreeRecord>, RepositoryError> {
-        let command = self.worktree_list_command(repository);
-        let output = self.run_checked(&command, cancellation)?;
+        self.list_worktrees_with_command(&self.worktree_list_command(repository), cancellation)
+    }
+
+    pub(crate) fn list_worktrees_with_command(
+        &self,
+        command: &CommandSpec,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<WorktreeRecord>, RepositoryError> {
+        let output = self.run_checked(command, cancellation)?;
         let parsed = parse_worktree_list(&output.stdout);
         match parsed {
             Ok(mut worktrees) => {
