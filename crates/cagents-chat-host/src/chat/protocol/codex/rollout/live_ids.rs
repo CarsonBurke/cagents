@@ -497,7 +497,10 @@ mod tests {
         let records = [
             started("t"),
             call.clone(),
-            recorded("t", json!({"type":"Extension","id":"call","kind":"plan"})),
+            recorded(
+                "t",
+                json!({"type":"CommandExecution","id":"call","command":["make"],"status":"completed"}),
+            ),
             call.clone(),
             started("later"),
             call,
