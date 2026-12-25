@@ -45,8 +45,8 @@ parses a single key, such as `work::stale_after_days`: it never sees
    - `key`: a stable `snake_case` name written to `settings.toml`. Never
      reuse a retired key for something else: files that still hold it would
      turn the new experiment on.
-   - `title`: what the switch says, in the person's terms, such as "Show
-     several computers in one window".
+   - `title`: what the switch says, in the person's terms, such as
+     "Worktrees in the sidebar".
    - `description`: one sentence on what changes when it is on. Describe what
      the person sees and does, not the implementation.
    - `requires_restart`: `false` if the change applies as soon as the switch
@@ -58,6 +58,10 @@ parses a single key, such as `work::stale_after_days`: it never sees
 Nothing else is required. Settings lists every experiment in `ALL` with a
 switch, and the settings file keeps the choice. The tests in `src/settings.rs`
 check that keys are unique and descriptions are sentences.
+
+An experiment that doesn't yet do what its title says stays out of `ALL`.
+Settings then doesn't offer it, and a settings file that turns it on still
+does, for whoever is building it. `MultiDeviceWindow` is one.
 
 ## Retiring an experiment
 
