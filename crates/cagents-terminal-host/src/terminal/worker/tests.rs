@@ -6549,7 +6549,18 @@ fn a_shell_starts_again_in_the_folder_it_was_in_last() {
     assert_eq!(prior_output::last_directory(&again), None);
     again.launch.arguments.clear();
     assert_eq!(prior_output::last_directory(&again), Some(last.join("")));
-    fs::remove_dir(&last).unwrap();
+    // One another user owns, as after `sudo -s`, would not start at all.
+    if unsafe { libc::geteuid() } != 0 {
+        fs::set_permissions(&last, fs::Permissions::from_mode(0)).unwrap();
+        assert_eq!(prior_output::last_directory(&again), None);
+    }
+    // What it printed itself since is newer.
+    crate::secure_file::open_private_append_file(again.transcript_path.as_ref().unwrap())
+        .unwrap()
+        .write_all(format!("\x1b]7;{}\x07$ ", url(&first)).as_bytes())
+        .unwrap();
+    assert_eq!(prior_output::last_directory(&again), Some(first.join("")));
+    fs::remove_dir(&first).unwrap();
     assert_eq!(prior_output::last_directory(&again), None);
 }
 

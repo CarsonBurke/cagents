@@ -45,17 +45,26 @@ impl PriorOutput {
     }
 }
 
-/// The folder the shell that `session` takes the place of was in last, as far
-/// as it said so and it is still there. `None` for a command or an agent,
-/// which runs again where it ran.
+/// The folder the shell of `session`, or of the terminal it takes the place
+/// of, was in last, as far as it said so and it can still be entered. `None`
+/// for a command or an agent, which runs again where it ran.
 pub(super) fn last_directory(session: &TerminalSession) -> Option<PathBuf> {
     if !session.launch.is_interactive_shell() {
         return None;
     }
     let own = session.transcript_path.as_deref()?;
-    let other = own.with_file_name(format!("{}.log", session.predecessor?));
-    let (_, printed) = recorded(&other).ok()?;
-    // Newest first: a shell on another computer says where it is there.
+    let other = session
+        .predecessor
+        .map(|other| own.with_file_name(format!("{other}.log")));
+    std::iter::once(own.to_path_buf())
+        .chain(other)
+        .find_map(|path| reported_directory(&recorded(&path).ok()?.1))
+        // Looking inside takes the permission that entering it does.
+        .filter(|directory| directory.join(".").is_dir())
+}
+
+/// The last folder on this computer that `printed` says the shell went to.
+fn reported_directory(printed: &[u8]) -> Option<PathBuf> {
     printed
         .split(|&byte| byte == b'\x1b')
         .rev()
@@ -67,7 +76,6 @@ pub(super) fn last_directory(session: &TerminalSession) -> Option<PathBuf> {
                 crate::file_url::host_name,
             )
         })
-        .filter(|directory| directory.is_dir())
 }
 
 /// The end of the transcript at `path`, and whether that lacks its start.
