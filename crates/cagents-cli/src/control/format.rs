@@ -248,7 +248,7 @@ pub(super) fn location(path: &Path, root: Option<&Path>) -> String {
 /// The project whose registry key is `repository`, by its checkout's path,
 /// which every command taking a project accepts.
 pub(super) fn project_location(repository: &Path) -> String {
-    location(cagents::workspace_model::primary_checkout(repository), None)
+    location(&cagents::project_location::project_folder(repository), None)
 }
 
 fn location_in(path: &Path, root: Option<&Path>, home: Option<&Path>) -> String {

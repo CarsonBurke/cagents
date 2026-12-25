@@ -3676,7 +3676,7 @@ fn remove_project(
 fn project_line(project: &ModelProject) -> String {
     format!(
         "{}\t{}",
-        cagents::workspace_model::primary_checkout(&project.repository).display(),
+        cagents::project_location::project_folder(&project.repository).display(),
         project.name
     )
 }
@@ -4052,7 +4052,7 @@ fn channel_line(channel: &ModelChannel) -> String {
     format!(
         "{}\t{}\t{}",
         channel.id,
-        cagents::workspace_model::primary_checkout(&channel.repository).display(),
+        cagents::project_location::project_folder(&channel.repository).display(),
         channel.title,
     )
 }
