@@ -110,6 +110,8 @@ impl Fixture {
                 .pending
                 .get_or_insert_with(Default::default)
                 .merge(super::super::full_change());
+            // The watcher may not have told of the test's last change yet.
+            tracked.full = true;
             tracked.urgent = true;
             tracked.scans_started + 1
         };
