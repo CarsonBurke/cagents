@@ -49,6 +49,7 @@ fn selection_and_find_preserve_markdown_strikes_and_span_underlines() {
                 .into();
             let mut selectable = Selectable {
                 inlines: None,
+                display_room: None,
                 find_enabled: true,
                 plain: plain.clone(),
                 spans,
@@ -130,6 +131,7 @@ fn selection_and_find_paint_only_the_hit_testable_part_of_a_ligature() {
             let mut renderer = crate::app::tests::headless_renderer();
             let mut selectable = Selectable {
                 inlines: None,
+                display_room: None,
                 find_enabled: true,
                 plain: source.into(),
                 spans: vec![Span::new(source)].into(),
@@ -223,6 +225,7 @@ fn assert_bidirectional_paint(find: bool) {
     let source = "hello שלום world";
     let mut selectable = Selectable {
         inlines: None,
+        display_room: None,
         find_enabled: true,
         plain: source.into(),
         spans: vec![Span::new(source)].into(),
@@ -349,6 +352,7 @@ fn shaped_hit_testing_keeps_multiline_offsets_and_outside_drag_direction() {
     let spans: Arc<[Span<'static, markdown::Uri>]> = vec![Span::new("α first\nβ second")].into();
     let selectable = Selectable {
         inlines: None,
+        display_room: None,
         find_enabled: true,
         logical: None,
         flow: None,
@@ -621,6 +625,7 @@ fn long_tokens_wrap_with_accessible_glyphs_and_matching_hit_geometry() {
         vec![Span::new(source.clone()).link(markdown::Uri::from("https://example.com"))].into();
     let mut selectable = Selectable {
         inlines: None,
+        display_room: None,
         find_enabled: true,
         plain: source.clone().into(),
         spans,
@@ -691,6 +696,7 @@ fn hover_anchor_spans_full_link_and_line_so_card_never_overlaps_hovered_line() {
     let plain = "See \u{2007}\u{2007}#17539, the job that lists accounts.";
     let mut selectable = Selectable {
         inlines: None,
+        display_room: None,
         find_enabled: false,
         plain: plain.into(),
         spans,
@@ -762,6 +768,7 @@ fn a_selection_dragged_from_other_text_opens_no_pull_request_card() {
     let linked = inlines.tips[0].0.clone();
     let mut selectable = Selectable {
         inlines: Some(inlines),
+        display_room: None,
         find_enabled: false,
         plain: text.plain(),
         spans: text.spans(markdown::Style::from(iced::Theme::Light)),
@@ -893,6 +900,7 @@ fn selection_preserves_links_fonts_and_unicode_across_span_boundaries() {
     .into();
     let selectable = Selectable {
         inlines: None,
+        display_room: None,
         find_enabled: true,
         logical: None,
         flow: None,
@@ -940,6 +948,7 @@ fn selection_preserves_links_fonts_and_unicode_across_span_boundaries() {
 fn unicode_find_highlights_original_text_across_syntax_spans() {
     let selectable = Selectable {
         inlines: None,
+        display_room: None,
         find_enabled: true,
         logical: None,
         flow: None,
@@ -969,6 +978,7 @@ fn unicode_find_highlights_original_text_across_syntax_spans() {
 fn find_marks_only_the_matching_text() {
     let selectable = Selectable {
         inlines: None,
+        display_room: None,
         find_enabled: true,
         logical: None,
         flow: None,
@@ -1113,6 +1123,7 @@ fn inline_code_chip_reaches_the_frame_inside_its_line_on_both_themes() {
         let mut renderer = crate::app::tests::headless_renderer();
         let mut selectable = Selectable {
             inlines: None,
+            display_room: None,
             find_enabled: false,
             plain: spans
                 .iter()

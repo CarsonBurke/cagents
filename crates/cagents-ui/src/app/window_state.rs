@@ -17,7 +17,7 @@ use crate::sidebar::{self, ActiveWorktreeKey};
 
 use super::{
     DIALOG_TRANSITION_DURATION, SaveHealthState, SettingsCategory, WindowFrame, context_sections,
-    pane_inspector, pull_request_ui, slots,
+    pane_inspector, pull_request_branch::BranchState, pull_request_ui, slots,
 };
 
 /// Per-project GitHub availability with a monotonic revision counter so
@@ -133,6 +133,16 @@ impl Startup {
     pub fn placed(&self, settings: iced::window::Settings) -> iced::window::Settings {
         WindowFrame::of(self.window_view.as_ref()).placed(settings)
     }
+
+    /// Holds database writes until the taking-over window presents its first
+    /// frame, so a withdrawn or failed hand-over leaves the lent store
+    /// untouched.
+    pub fn hold_session_writes(&self) -> Option<cagents_window_store::session::WriteHold> {
+        self.bootstrap
+            .session
+            .as_ref()
+            .map(SessionRuntime::hold_writes)
+    }
 }
 
 impl Startup {
@@ -207,6 +217,9 @@ pub struct PullRequestDialog {
     pub(super) candidate: Option<crate::candidates::CandidateId>,
     /// Whether the person changed it, now or before it was put back.
     pub(super) edited: bool,
+    /// The branch as Git has it; `None` without a worktree on one, and where
+    /// the device is too old to be asked.
+    pub(super) reading: Option<Box<BranchState>>,
 }
 
 impl PullRequestDialog {
@@ -215,6 +228,7 @@ impl PullRequestDialog {
             && !self.head.trim().is_empty()
             && !self.base.trim().is_empty()
             && self.retry_confirmation != Some(false)
+            && !self.held()
     }
 }
 

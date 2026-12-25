@@ -1052,8 +1052,15 @@ fn open(
                 // verified; it cannot autostart another one on a lost socket.
                 let socket = cagents::terminal_ipc::daemon_socket_path()?;
                 cagents::control::ControlClient::connect(&socket)?;
-            } else {
+            } else if takes_over {
+                // The earlier program's window is still on the screen.
                 cagents::terminal::ensure_daemon_ready()?;
+            } else {
+                with_wait_notice(
+                    StartupWaitKind::Daemon,
+                    cagents::terminal::ensure_daemon_ready,
+                )
+                .ok_or("starting the background service panicked")??;
             }
         }
         cagents_ui_kit::ui_trace::startup("daemon ready");
@@ -1119,6 +1126,11 @@ fn open(
     // Outlives the application, which writes to the window's stores as it ends.
     let hold = std::sync::Arc::new(hold);
     let host = words.as_ref().map(|words| words.speaker.clone());
+    let release_writes = std::cell::RefCell::new(if takes_over && host.is_some() {
+        restored.hold_session_writes()
+    } else {
+        None
+    });
     if cagents_ui::app::window_of(&facts).is_some_and(|window| !window.focused) {
         iced::window::open_in_background();
     }
@@ -1196,10 +1208,16 @@ fn open(
                 iced::window::Mode::Windowed
             };
             let (window, open) = iced::window::open(window_settings);
+            let release_writes = release_writes.borrow_mut().take();
             if let Some(host) = host.clone() {
                 iced::runtime::frame::after_next(window, move || {
                     let _ = host.say(Word::Show);
+                    if let Some(release) = release_writes {
+                        release.release();
+                    }
                 });
+            } else if let Some(release) = release_writes {
+                release.release();
             }
             let open = if takes_over {
                 open.then(move |window| {

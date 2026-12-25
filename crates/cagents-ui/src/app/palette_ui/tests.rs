@@ -504,7 +504,7 @@ fn empty_palette_enter_restores_retained_settings_input_like_escape() {
 }
 
 fn palette_shortcut(character: &str, shift: bool) -> Message {
-    let mut modifiers = keyboard::Modifiers::CTRL;
+    let mut modifiers = keyboard::Modifiers::COMMAND;
     if shift {
         modifiers |= keyboard::Modifiers::SHIFT;
     }
@@ -642,7 +642,7 @@ fn the_palette_shortcut_closes_its_own_page_and_switches_from_another() {
             super::super::tests::KeyPress::character("p")
                 .modified("P")
                 .code(keyboard::key::Code::KeyP)
-                .modifiers(keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT)
+                .modifiers(keyboard::Modifiers::COMMAND | keyboard::Modifiers::SHIFT)
                 .repeat(true)
                 .message(false),
         ),
@@ -2209,6 +2209,8 @@ fn move_picker_ranks_destinations_and_keeps_category_prefixes_literal() {
         (Some('#'), "release")
     );
     assert_eq!(palette_mode_query("#release", true), (None, "#release"));
+    // The palette opened on "/", with "/triage" typed after it.
+    assert_eq!(palette_mode_query("//triage", false), (Some('/'), "triage"));
     app.palette.move_pane = None;
     app.palette.query = Some(">move".into());
     let entries = app.filter_palette_entries(vec![entry("refactor", exact)]);
@@ -3130,8 +3132,6 @@ fn recent_ranks_match_entry_key_for_every_entry_kind() {
         Message::ResumeConversation(resume_ui::Action::Open),
         Message::Sidebar(SidebarAction::OpenWork),
         Message::Palette(Action::SavedCommand(command_run::Action::Choose(saved))),
-        Message::Palette(Action::SavedCommand(command_run::Action::New)),
-        Message::Palette(Action::SavedCommand(command_run::Action::Manage)),
         Message::ContextSection(context_sections::Action::Commit(card)),
         Message::AccountUi(account_ui::Action::OpenPane),
         Message::Palette(Action::OpenSettingsPage(SettingsCategory::Keyboard)),

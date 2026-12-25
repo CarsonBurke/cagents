@@ -359,7 +359,7 @@ impl Operation for crate::workspace_model::arrange::Arrangement {
 /// clears. It only reads, as `work::Request::RemovalPlan` does.
 impl Operation for crate::work::PlanClearing {
     const CAPABILITY: Capability = Capability::WorktreeClearing;
-    type Reply = crate::work::ClearingPlan;
+    type Reply = Recorded<crate::work::ClearingPlan, BEFORE_REMOVAL_PLAN_BLOCKERS>;
 
     fn asked(&self) -> Asked {
         Asked::Again
@@ -450,7 +450,7 @@ impl Operation for AutomationWithVisibility {
 #[derive(Serialize, Deserialize)]
 pub struct AutomationJson {
     pub authority: crate::agent_execution::Authority,
-    #[serde(with = "automation_reply_json")]
+    #[serde(with = "automation_request_json")]
     pub operation: crate::automations::Request,
 }
 
@@ -550,6 +550,10 @@ impl<'de, T: Deserialize<'de>, const PROTOCOL: u16> Deserialize<'de> for Recorde
 /// sessions the first revision of each listing sends.
 const BEFORE_BACKGROUND_WORK: u16 = super::BACKGROUND_WORK - 1;
 
+/// The protocol before removal plans carried their occupancy blocker message,
+/// whose clearing plan `worktree.clearing.v1` recorded.
+const BEFORE_REMOVAL_PLAN_BLOCKERS: u16 = super::REMOVAL_PLAN_BLOCKERS - 1;
+
 /// A value holding a pane, in the shape a capability recorded before
 /// [`AGENT_NAMES`](crate::terminal_ipc::AGENT_NAMES) added fields to a pane.
 /// A named capability's payload never changes shape, and either side may be
@@ -590,6 +594,63 @@ mod automation_reply_json {
     ) -> Result<T, D::Error> {
         let json = String::deserialize(deserializer)?;
         serde_json::from_str(&json).map_err(de::Error::custom)
+    }
+}
+
+/// [`automation_reply_json`] for a request, with the ID to create an
+/// automation under, which the positional layout has no place for.
+mod automation_request_json {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+    use uuid::Uuid;
+
+    use crate::automations::{Definition, Request};
+
+    #[derive(Serialize)]
+    enum WithId<'a> {
+        Create {
+            id: Uuid,
+            definition: &'a Definition,
+        },
+    }
+
+    #[derive(Deserialize)]
+    enum IdOf {
+        Create {
+            #[serde(default)]
+            id: Option<Uuid>,
+        },
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        request: &Request,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match request {
+            Request::Create {
+                id: Some(id),
+                definition,
+            } => super::automation_reply_json::serialize(
+                &WithId::Create {
+                    id: *id,
+                    definition,
+                },
+                serializer,
+            ),
+            _ => super::automation_reply_json::serialize(request, serializer),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Request, D::Error> {
+        let json = String::deserialize(deserializer)?;
+        let mut request: Request = serde_json::from_str(&json).map_err(de::Error::custom)?;
+        if let Request::Create { id, .. } = &mut request {
+            let IdOf::Create { id: sent } =
+                serde_json::from_str(&json).map_err(de::Error::custom)?;
+            *id = sent;
+        }
+        Ok(request)
     }
 }
 
@@ -916,6 +977,11 @@ pub struct AgentLost {
     pub why: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// How its provider ended, where its last run failed by that, as a
+    /// [`crate::agent_execution::ProviderExit`] shows it. An older daemon
+    /// doesn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<String>,
 }
 
 impl Operation for AgentsLost {
@@ -3583,6 +3649,47 @@ mod tests {
         }
     }
 
+    /// Either side may be the older one, which neither sends nor reads the ID.
+    #[test]
+    fn an_automation_is_created_under_the_id_sent_with_it() {
+        use crate::automations::{Request, builtin};
+
+        let definition = builtin::default_at(
+            builtin::PERMISSION_REVIEWER,
+            1,
+            crate::agent_execution::Target {
+                repository: "/repo".into(),
+                directory: "/repo".into(),
+                placement: None,
+            },
+        )
+        .unwrap();
+        for id in [None, Some(uuid::Uuid::from_u128(7))] {
+            let operation = Request::Create {
+                id,
+                definition: definition.clone(),
+            };
+            let sent = postcard::to_stdvec(&AutomationJson {
+                authority: crate::agent_execution::Authority::default(),
+                operation: operation.clone(),
+            })
+            .unwrap();
+            let read: AutomationJson = postcard::from_bytes(&sent).unwrap();
+            assert_eq!(read.operation, operation);
+
+            let (_, json): (crate::agent_execution::Authority, String) =
+                postcard::from_bytes(&sent).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Request>(&json).unwrap(),
+                Request::Create {
+                    id: None,
+                    definition: definition.clone(),
+                },
+                "an older daemon still creates it"
+            );
+        }
+    }
+
     #[test]
     fn automation_json_frames_match_the_recording() {
         use crate::automations::{
@@ -3613,7 +3720,10 @@ mod tests {
             },
         )
         .unwrap();
-        let operation = Request::Create { definition };
+        let operation = Request::Create {
+            id: None,
+            definition,
+        };
         let request = NamedEnvelope::new(
             305,
             41,
@@ -4893,6 +5003,7 @@ mod tests {
             agent: crate::model::AgentId::from_uuid(uuid::Uuid::from_u128(1)),
             why: "cut off; 1 command was still running: Build".into(),
             name: None,
+            exit: None,
         }]);
         let response = NamedEnvelope::new(319, 47, proof, feature, &reply).unwrap();
         assert_eq!(response.decode_payload::<AgentsLostReply>().unwrap(), reply);
@@ -6787,13 +6898,21 @@ mod tests {
                     token: Some("token".into()),
                 },
                 merged_pull_request: Some(12),
+                blocker: None,
             },
             stays: Some("kept".into()),
         };
         let feature = PlanClearing::CAPABILITY;
         assert_eq!(fixture["feature"], feature.name());
         let request = NamedEnvelope::new(319, 47, proof.clone(), feature, request).unwrap();
-        let response = NamedEnvelope::new(319, 47, proof, feature, reply).unwrap();
+        let response = NamedEnvelope::new(
+            319,
+            47,
+            proof,
+            feature,
+            Recorded::<_, BEFORE_REMOVAL_PLAN_BLOCKERS>(reply),
+        )
+        .unwrap();
         for (name, envelope) in [("request", request), ("response", response)] {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();

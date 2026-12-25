@@ -2486,6 +2486,28 @@ fn an_omp_session_without_a_mode_works_in_its_settings_mode() {
         Ceiling::launched(&recipe(&unreadable, &[])).tier(),
         Tier::Ask
     );
+
+    // A terminal's is read as it starts, and an agent that then edits the
+    // settings has no more for it, whichever daemon holds the terminal.
+    let edited = project("edited", &[("mode", "write")]);
+    let terminal = recipe(&edited, &[]);
+    let launched = Ceiling::terminal_launch_snapshot(&terminal).unwrap();
+    assert_eq!(launched.tier(), Tier::AutoEdit);
+    std::fs::write(edited.join("mode"), "yolo").unwrap();
+    assert_eq!(Ceiling::launched(&terminal).tier(), Tier::Full);
+    let held = LaunchedCeiling::from(&launched);
+    assert_eq!(
+        Ceiling::terminal_taken_up(&terminal, Some(held)),
+        Some(launched)
+    );
+    // One whose settings couldn't be read as it started asks.
+    let unread = Ceiling::terminal_launch_snapshot(&recipe(&unreadable, &[]));
+    assert_eq!(unread.unwrap().tier(), Tier::Ask);
+    // So does one that an earlier version started, which noted nothing.
+    assert_eq!(
+        Ceiling::terminal_taken_up(&terminal, None).unwrap().tier(),
+        Tier::Ask
+    );
 }
 
 /// Oh My Pi's `write` approves edits, so a lead in it starts what
@@ -2601,7 +2623,7 @@ fn a_ceiling_keeps_to_a_sandbox_through_any_provider() {
 
 #[cfg(feature = "host")]
 #[test]
-fn terminal_launch_snapshot_captures_file_settings_and_skips_lazy_providers() {
+fn terminal_launch_snapshot_captures_file_settings() {
     let home = tempfile::tempdir().unwrap();
     let agy_dir = home.path().join(".gemini/antigravity-cli");
     std::fs::create_dir_all(&agy_dir).unwrap();
@@ -2623,7 +2645,7 @@ fn terminal_launch_snapshot_captures_file_settings_and_skips_lazy_providers() {
     assert_eq!(current.tier(), Tier::Full);
     assert_eq!(snapshot.within(current).tier(), Tier::Ask);
 
-    // Non-provider terminals and Oh My Pi (which reads lazily) return None.
+    // A program that is no agent has none.
     let shell = crate::model::LaunchRecipe {
         program: "/bin/sh".into(),
         arguments: Vec::new(),
@@ -2632,11 +2654,6 @@ fn terminal_launch_snapshot_captures_file_settings_and_skips_lazy_providers() {
         unset_environment: Default::default(),
     };
     assert_eq!(Ceiling::terminal_launch_snapshot(&shell), None);
-    let omp = crate::model::LaunchRecipe {
-        program: "omp".into(),
-        ..shell
-    };
-    assert_eq!(Ceiling::terminal_launch_snapshot(&omp), None);
 }
 
 #[test]

@@ -70,6 +70,7 @@ fn daemon(directory: &Path) -> ! {
                 execution_environment: None,
                 execution_recipe: None,
                 archived_history: None,
+                launched_ceiling: None,
             },
             None,
         )
@@ -242,11 +243,11 @@ impl Drop for Daemon {
 }
 
 /// Ends the holder and its program however the test ends.
-struct Holders(PathBuf);
+pub(super) struct Holders(PathBuf);
 
 impl Holders {
     /// Those of a daemon whose runtime directory is `directory`.
-    fn under(directory: &Path) -> Self {
+    pub(super) fn under(directory: &Path) -> Self {
         let runtime = directory.join(crate::instance::runtime_subdirectory());
         Self(runtime.join("holders"))
     }

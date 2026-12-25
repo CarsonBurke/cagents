@@ -23,7 +23,7 @@ use crate::{
     agent::Provider,
     agent_execution::{
         Accepted, Agent, Authority, Destination, HostedSession, Lineage, Origin, Placement,
-        ResultSummary, Run, State, Submit, Update, WAITS_FOR_SLOT,
+        ProviderExit, ResultSummary, Run, State, Submit, Update, WAITS_FOR_SLOT,
     },
     model::{
         AgentId, BootId, CardKind, ChannelId, HostIncarnation, HostSessionId, HostSessionProof,
@@ -38,6 +38,14 @@ use uuid::Uuid;
 /// Prefixes the key of the run that sends an agent's first prompt again after
 /// its provider asked it to sign in; the first run's ID follows.
 pub(in crate::host) const RESUMED_SIGN_IN_KEY: &str = "resume-sign-in:";
+/// What the key of a run begins with whose Codex turn has no name. When it was
+/// asked for follows, a colon, and when the service that asked for it ended,
+/// both in Unix milliseconds.
+pub(in crate::host) const UNNAMED_CODEX_TURN: &str = "codex-asked:";
+/// What the key begins with of a run whose Codex turn its conversation can't be
+/// asked for by.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const EARLIER_CODEX_KEY: &str = "codex-request:";
 
 /// How the diagnostic begins of a run that another agent than its owner
 /// stopped; that agent's session follows.
@@ -650,7 +658,12 @@ fn keep_stop_over_update(db: &Connection, run: RunId) -> rusqlite::Result<()> {
     db.execute(
         "INSERT OR IGNORE INTO agent_run_update_forgone(run)
          SELECT id FROM agent_runs r
-         WHERE id = ?1 AND state IN ('running', 'waiting') AND stop_asked = 1
+         WHERE id = ?1
+           AND (r.state IN ('running', 'waiting')
+                OR (r.state = 'accepted'
+                    AND EXISTS(SELECT 1 FROM agent_dispatches d
+                               WHERE d.run = r.id)))
+           AND stop_asked = 1
            AND NOT EXISTS(SELECT 1 FROM agent_run_update_suspensions s
                           WHERE s.run = r.id AND s.stopped = 1)",
         [run.to_string()],
@@ -694,6 +707,21 @@ fn continues_after_update(db: &Connection, run: &Run) -> Result<bool, ExecutionE
         [agent.id.to_string()],
         |row| row.get(0),
     )?)
+}
+
+/// How `run` ends whose provider's process failed under it: as whatever had
+/// set out to stop it, where something had. The turn an update stopped goes on
+/// after the update however its process ended.
+fn state_after_exit(db: &Connection, run: RunId) -> Result<State, ExecutionError> {
+    Ok(
+        if update_suspension(db, run)? == Some(UpdateSuspension::Stopped) {
+            State::Interrupted
+        } else if limits::stop_asked(db, run)? {
+            State::Cancelled
+        } else {
+            State::Failed
+        },
+    )
 }
 
 /// Takes `run`, whose turn a confirmed update stopped, back into its agent's
@@ -971,7 +999,7 @@ impl Registry {
     /// Has the run under way in `chat` go on, although an update killed the
     /// service its provider ended with, and its agent keep the permission
     /// `mode` it had there.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(in crate::host) fn continue_ended_agent(
         &mut self,
         chat: crate::model::TerminalId,
@@ -992,6 +1020,109 @@ impl Registry {
                 self.clear_update_suspension(run)?;
                 Err(error)
             })
+    }
+
+    /// Has the run under way in `chat` go on, although an update killed the
+    /// service that asked for it: its Codex process outlived that, and nobody
+    /// was seen asking it to stop. That service kept neither this nor a name for
+    /// the turn that Codex saves too, so the turn is known by when it was asked
+    /// for and when that service ended. Its agent keeps the permission `mode` it
+    /// had.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(in crate::host) fn follow_codex_that_stayed(
+        &mut self,
+        chat: crate::model::TerminalId,
+        mode: Option<&str>,
+        service_ended_ms: u64,
+    ) -> Result<(), String> {
+        let Some(agent) = self.agent_for_session(chat)? else {
+            return Ok(());
+        };
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let Some(run) = active_run(&tx, agent.id)? else {
+            return Ok(());
+        };
+        let mut run = read_agent_run(&tx, run)?;
+        if !matches!(run.state, State::Running | State::Waiting)
+            || !run
+                .provider_key
+                .as_ref()
+                .is_some_and(|key| key.starts_with(EARLIER_CODEX_KEY))
+        {
+            return Ok(());
+        }
+        let Some(asked_ms) = run.started_ms else {
+            return Ok(());
+        };
+        run.provider_key = Some(format!("{UNNAMED_CODEX_TURN}{asked_ms}:{service_ended_ms}"));
+        run.revision = run
+            .revision
+            .checked_add(1)
+            .ok_or("Agent run revision exhausted")?;
+        tx.execute(
+            "UPDATE agent_runs SET revision = ?2, record = ?3 WHERE id = ?1",
+            params![
+                run.id.to_string(),
+                run.revision,
+                run_over_stored(&tx, &run)?
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+        limits::nobody_asked_to_stop(&tx, run.id)?;
+        if mode.is_some() {
+            limits::choose_mode(&tx, agent.id, mode)?;
+        }
+        tx.commit().map_err(|error| error.to_string())
+    }
+
+    /// Saves what a provider called the conversation that `ended` with a service
+    /// which may have kept the name to itself. Neither its agent nor its pane
+    /// can be opened again without it. False where the agent has one, or a
+    /// helper that saves it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(in crate::host) fn name_ended_conversation(
+        &mut self,
+        ended: &crate::update::EndedName,
+    ) -> Result<bool, String> {
+        let Some(agent) = self.agent_for_session(ended.chat)? else {
+            return Ok(false);
+        };
+        let Some(HostedSession::Chat(unnamed)) = agent.session.filter(|_| !agent.closed) else {
+            return Ok(false);
+        };
+        if unnamed.launch.provider != ended.provider
+            || unnamed.launch.session_id.is_some()
+            || unnamed.native_continuity.retains_provider()
+        {
+            return Ok(false);
+        }
+        let mut named = unnamed.clone();
+        named.launch.session_id = Some(ended.conversation.clone());
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let is_named = Self::adopt_authenticated_agent_session_in(
+            &tx,
+            &[HostedSession::Chat(unnamed.clone())],
+            &HostedSession::Chat(named.clone()),
+            None,
+        )?;
+        super::views::switch_agent_pane(
+            &tx,
+            agent.id,
+            |shown| {
+                matches!(shown, CardKind::Chat(shown)
+                    if shown.launch.session_id != named.launch.session_id
+                        && crate::agent_execution::same_chat_process(shown, &unnamed))
+            },
+            CardKind::Chat(named.clone()),
+        )?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(is_named)
     }
 
     /// Withdraws [`Self::mark_update_suspension`]'s mark when the provider
@@ -1426,6 +1557,21 @@ impl Registry {
         Ok(changed)
     }
 
+    /// [`Self::adopt_authenticated_agent_session`] for a terminal that went on
+    /// under this daemon. A power cut that undoes it ends the terminal too, so
+    /// a start, which does this for one after another, doesn't wait for the
+    /// disk here.
+    pub(in crate::host) fn adopt_carried_terminal(
+        &mut self,
+        retained: &[HostedSession],
+        successor: crate::model::TerminalSession,
+    ) -> Result<bool, String> {
+        let successor = HostedSession::Terminal(successor);
+        self.commit_without_sync(|tx| {
+            Self::adopt_authenticated_agent_session_in(tx, retained, &successor, None)
+        })
+    }
+
     /// Adopt an authenticated retained native actor's durable agent/authority
     /// binding (and any released or replaced console) together with its
     /// `Installed` census ownership in one `BEGIN IMMEDIATE` transaction.
@@ -1589,6 +1735,10 @@ impl Registry {
                 } else {
                     super::views::adopt_authenticated_agent_pane(tx, agent.id, retained, &adopted)?
                 };
+                // Rewriting the record drops that the process before ended.
+                if process_ended(tx, agent.id)? {
+                    note_interrupted_process_gone_in(tx, agent.id)?;
+                }
                 tx.execute(
                     "UPDATE agents SET record = ?2 WHERE id = ?1",
                     params![agent.id.to_string(), agent_over_stored(tx, &agent)?],
@@ -3382,20 +3532,22 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
+        let id = run.to_string();
         let deleted = tx
             .execute(
                 "DELETE FROM agent_dispatches WHERE run = ?1
                  AND EXISTS(SELECT 1 FROM agent_runs WHERE id = ?1 AND state = 'accepted')",
-                [run.to_string()],
+                [&id],
             )
             .map_err(|error| error.to_string())?
             == 1;
         if deleted {
             tx.execute(
                 "UPDATE agent_runs
-                 SET request = CASE WHEN json_valid(request) THEN json_remove(request, '$.pre_launch_claim') ELSE request END
+                 SET stop_asked = 0,
+                     request = CASE WHEN json_valid(request) THEN json_remove(request, '$.pre_launch_claim') ELSE request END
                  WHERE id = ?1",
-                [run.to_string()],
+                [&id],
             )
             .map_err(|error| error.to_string())?;
         }
@@ -3414,6 +3566,7 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
+        let id = run.to_string();
         if let Some(claim) = expected_claim {
             if !claim_matches_in(&tx, run, claim, claim.stage)? {
                 return Ok(false);
@@ -3426,7 +3579,7 @@ impl Registry {
                           OR CASE WHEN json_valid(request)
                                   THEN json_type(request, '$.pre_launch_claim') IS NULL
                                   ELSE 0 END))",
-                    [run.to_string()],
+                    [&id],
                     |row| row.get(0),
                 )
                 .map_err(|error| error.to_string())?;
@@ -3438,16 +3591,17 @@ impl Registry {
             .execute(
                 "DELETE FROM agent_dispatches WHERE run = ?1
                  AND EXISTS(SELECT 1 FROM agent_runs WHERE id = ?1 AND state = 'accepted')",
-                [run.to_string()],
+                [&id],
             )
             .map_err(|error| error.to_string())?
             == 1;
         if deleted {
             tx.execute(
                 "UPDATE agent_runs
-                 SET request = CASE WHEN json_valid(request) THEN json_remove(request, '$.pre_launch_claim') ELSE request END
+                 SET stop_asked = 0,
+                     request = CASE WHEN json_valid(request) THEN json_remove(request, '$.pre_launch_claim') ELSE request END
                  WHERE id = ?1",
-                [run.to_string()],
+                [&id],
             )
             .map_err(|error| error.to_string())?;
         }
@@ -3657,6 +3811,25 @@ impl Registry {
         decode(&record)
     }
 
+    /// Whether the provider also exited in the middle of the run its agent was
+    /// sent before `run`.
+    pub(crate) fn provider_exited_before(&self, run: &Run) -> Result<bool, String> {
+        let before: Option<String> = self
+            .db
+            .query_row(
+                "SELECT record FROM agent_runs
+                 WHERE agent = ?1 AND rowid < (SELECT rowid FROM agent_runs WHERE id = ?2)
+                   AND json_extract(record, '$.started_ms') IS NOT NULL
+                 ORDER BY rowid DESC LIMIT 1",
+                [run.agent.to_string(), run.id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        let before = before.map(|record| decode::<Run>(&record)).transpose()?;
+        Ok(before.is_some_and(|run| run.provider_exit().is_some()))
+    }
+
     /// The ID and state of the agent's latest run, without its record, or
     /// `None` for an agent that has no run. One that is over in a state this
     /// version has no word for is none either, since a listing asks for that of
@@ -3843,8 +4016,9 @@ impl Registry {
 
     /// Presentation identities come from each agent's first accepted task,
     /// even when its provider has never been attached by a window, or from the
-    /// saved conversation it went on with. Later runs and provider titles do
-    /// not rename the original delegated task.
+    /// saved conversation it went on with or the saved command that started it.
+    /// Later runs and provider titles do not rename the original delegated
+    /// task.
     #[cfg(test)]
     pub(crate) fn agent_labels(&self) -> Result<Vec<(AgentId, String)>, String> {
         self.agent_labels_for_schema(super::SCHEMA_VERSION)
@@ -3858,9 +4032,10 @@ impl Registry {
         let mut query = self
             .db
             .prepare_cached(&format!(
-                "SELECT a.id, a.record, r.id, r.request FROM {source} a LEFT JOIN agent_runs r
+                "SELECT a.id, a.record, r.id, r.request, {title} FROM {source} a LEFT JOIN agent_runs r
                  ON r.rowid=(SELECT min(first.rowid) FROM agent_runs first WHERE first.agent=a.id)
              ORDER BY a.rowid DESC LIMIT 1024",
+                title = super::command_runs::run_title_column(version),
             ))
             .map_err(|error| error.to_string())?;
         let rows = query
@@ -3870,15 +4045,20 @@ impl Registry {
                     row.get::<_, String>(1)?,
                     row.get::<_, Option<String>>(2)?,
                     row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
                 ))
             })
             .map_err(|error| error.to_string())?;
         let mut labels = Vec::new();
         for row in rows {
-            let (id, agent, run, request) = row.map_err(|error| error.to_string())?;
+            let (id, agent, run, request, command) = row.map_err(|error| error.to_string())?;
             let Some(agent) = readable("agents", &id, decode::<Agent>(&agent)) else {
                 continue;
             };
+            if let Some(title) = command.as_deref().and_then(super::command_runs::run_title) {
+                labels.push((agent.id, title));
+                continue;
+            }
             let request = run.zip(request).and_then(|(run, request)| {
                 readable("agent_runs", &run, decode::<Submit>(&request))
             });
@@ -4600,7 +4780,7 @@ impl Registry {
         {
             return Err("The agent's original process has not settled for the view switch".into());
         }
-        note_interrupted_process_gone_in(&tx, agent.id)?;
+        let _ = note_interrupted_process_gone_in(&tx, agent.id)?;
         if source.id() != successor.id() && process_agent(&tx, successor)?.is_some() {
             return Err("The replacement already belongs to another agent".into());
         }
@@ -4955,7 +5135,7 @@ impl Registry {
         if !earlier_boot && !stopped {
             return Err("The predecessor may still be running; stop it first".into());
         }
-        note_interrupted_process_gone_in(&tx, agent.id)?;
+        let _ = note_interrupted_process_gone_in(&tx, agent.id)?;
         // Any authority left from an earlier boot is stale. Rewriting the
         // record below also drops the predecessor's stop marker.
         if in_place {
@@ -5124,7 +5304,7 @@ impl Registry {
         {
             return Ok(false);
         }
-        note_interrupted_process_gone_in(&tx, id)?;
+        let _ = note_interrupted_process_gone_in(&tx, id)?;
         tx.execute(
             "UPDATE agents SET record = json_remove(record, '$.process_end') WHERE id = ?1",
             [id.to_string()],
@@ -5969,6 +6149,7 @@ impl Registry {
     /// Record a daemon-local observation under the same writer transaction
     /// that checks its binding. A retired or superseded observation is safe
     /// to acknowledge. A failed transaction is left with the caller to retry.
+    #[cfg(test)]
     pub(in crate::host) fn record_native_agent_run(
         &mut self,
         source: &crate::chat::Session,
@@ -5976,6 +6157,23 @@ impl Registry {
         update: &Update,
         now_ms: u64,
     ) -> Result<bool, ExecutionError> {
+        self.record_native_agent_run_with_provider_end(source, id, update, now_ms, false)
+            .map(|(recorded, _)| recorded)
+    }
+
+    /// Record a daemon-local observation under the same writer transaction
+    /// that checks its binding, and when `provider_ended` is true also mark
+    /// any unacknowledged interruption of the agent's exact bound process as
+    /// having no remaining provider process in the same transaction. Returns
+    /// `(run_recorded, interrupted_slot_freed)`.
+    pub(in crate::host) fn record_native_agent_run_with_provider_end(
+        &mut self,
+        source: &crate::chat::Session,
+        id: RunId,
+        update: &Update,
+        now_ms: u64,
+        provider_ended: bool,
+    ) -> Result<(bool, bool), ExecutionError> {
         let stopping = self.stopping;
         let tx = self
             .db
@@ -5987,22 +6185,57 @@ impl Registry {
                 "Stored agent execution IDs disagree".into(),
             ));
         }
-        if run.state.is_terminal()
-            || agent.closed
+        if agent.closed
             || !matches!(&agent.session, Some(HostedSession::Chat(bound))
                 if crate::agent_execution::same_chat_process(bound, source))
-            || waits_to_go_on(&tx, id)?
+        {
+            return Ok((false, false));
+        }
+        let mut recorded = false;
+        if !run.state.is_terminal() && !waits_to_go_on(&tx, id)? {
+            if let Err(reason) = validate_run_update(&run, update) {
+                tracing::warn!(%id, reason, "provider observation does not match the run");
+            } else {
+                let settler = Settler::Provider { stopping };
+                apply_run_update(&tx, run, update.clone(), now_ms, settler)?;
+                recorded = true;
+            }
+        }
+        let freed_slot = provider_ended && note_interrupted_process_gone_sql(&tx, agent.id)?;
+        if recorded || freed_slot {
+            tx.commit()?;
+        }
+        Ok((recorded, freed_slot))
+    }
+
+    /// Marks any unacknowledged interruption of the open agent bound to
+    /// `source` as having no remaining provider process, freeing its
+    /// concurrency slot without recording full attachment teardown
+    /// (`process_end`). Returns whether a slot was newly marked free.
+    pub(in crate::host) fn note_interrupted_process_gone(
+        &mut self,
+        source: &HostedSession,
+    ) -> Result<bool, String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let Some(agent) = process_agent(&tx, source)? else {
+            return Ok(false);
+        };
+        if agent.closed
+            || !agent
+                .session
+                .as_ref()
+                .is_some_and(|bound| bound.same_process(source))
         {
             return Ok(false);
         }
-        if let Err(reason) = validate_run_update(&run, update) {
-            tracing::warn!(%id, reason, "provider observation does not match the run");
-            return Ok(false);
+        let freed = note_interrupted_process_gone_in(&tx, agent.id)?;
+        if freed {
+            tx.commit().map_err(|error| error.to_string())?;
         }
-        let settler = Settler::Provider { stopping };
-        apply_run_update(&tx, run, update.clone(), now_ms, settler)?;
-        tx.commit()?;
-        Ok(true)
+        Ok(freed)
     }
 
     /// Notes on the unfinished `run` that `by`, an agent that doesn't own it,
@@ -6334,6 +6567,17 @@ fn apply_run_update(
                 .filter(|said| said.starts_with(STOPPED_BY_ANOTHER));
             // One that waited for an agent slot starts no more.
             result.diagnostic.take_if(|said| said == WAITS_FOR_SLOT);
+            let state = if matches!(settler, Settler::Provider { .. })
+                && state == State::Failed
+                && result
+                    .diagnostic
+                    .as_deref()
+                    .is_some_and(|said| ProviderExit::said_in(said).is_some())
+            {
+                state_after_exit(tx, id)?
+            } else {
+                state
+            };
             // The turn a usage limit stopped may go on under another account.
             if matches!(settler, Settler::Provider { .. }) && state == State::Failed {
                 if let Some(held) = limits::hold(tx, &run, &result, now_ms)? {
@@ -6678,7 +6922,10 @@ fn agent_hold(db: &Connection, agent: &Agent) -> Result<Option<Hold>, String> {
 }
 
 /// The open agent bound to this exact process, or launching it.
-fn process_agent(tx: &Transaction<'_>, source: &HostedSession) -> Result<Option<Agent>, String> {
+pub(super) fn process_agent(
+    tx: &Transaction<'_>,
+    source: &HostedSession,
+) -> Result<Option<Agent>, String> {
     tx.query_row(
         "SELECT a.record FROM live_agents a LEFT JOIN agent_launches p ON p.agent = a.id WHERE a.session_id = ?1 OR p.session_id = ?1",
         [source.id().to_string()],
@@ -6925,12 +7172,14 @@ pub(super) fn agent_is_interactive_in(db: &Connection, id: AgentId) -> Result<bo
 
 /// Whether nothing is left of the process that `run` of `agent` was sent to
 /// before it was interrupted, so what it did is over, however it ended. True
-/// where the agent has neither a process nor a launch, where a stop recorded
-/// that its process ended, where all it has comes from before the computer
-/// last started, and where another process has taken over since. A process
-/// this can't tell about may still run. A stop is also recorded of a provider
-/// that outlived its daemon with nobody left to reach it: it may finish the
-/// step it was in, but gets no new work.
+/// where the agent has neither a process nor a launch, where a stop or
+/// provider exit recorded that its process ended, where a terminal has an
+/// observed end (`Exited`, `RelaunchAvailable` with `last_exit`, or `Failed`),
+/// where all it has comes from before the computer last started, and where
+/// another process has taken over since. A process this can't tell about may
+/// still run. A stop is also recorded of a provider that outlived its daemon
+/// with nobody left to reach it: it may finish the step it was in, but gets no
+/// new work.
 fn interrupted_process_gone(db: &Connection, agent: AgentId, run: RunId) -> Result<bool, String> {
     let (record, launch, succeeded): (String, Option<String>, bool) = db
         .query_row(
@@ -6945,7 +7194,8 @@ fn interrupted_process_gone(db: &Connection, agent: AgentId, run: RunId) -> Resu
     let launch = launch
         .map(|source| decode::<HostedSession>(&source))
         .transpose()?;
-    let bound = decode::<Agent>(&record)?
+    let decoded: Agent = decode(&record)?;
+    let bound = decoded
         .session
         .filter(|_| !succeeded)
         .map(|session| process_ended(db, agent).map(|ended| (!ended).then_some(session)))
@@ -6955,28 +7205,102 @@ fn interrupted_process_gone(db: &Connection, agent: AgentId, run: RunId) -> Resu
     if left.peek().is_none() {
         return Ok(true);
     }
-    let Ok(boot) = crate::model::current_boot_id() else {
-        return Ok(false);
-    };
-    Ok(left.all(|session| {
-        session.has_complete_proof() && session.proof().is_some_and(|proof| proof.boot_id != boot)
-    }))
+    let current_boot = crate::model::current_boot_id().ok();
+    let console = decoded.console.as_ref();
+    Ok(left.all(|session| hosted_session_gone(session, console, current_boot.as_ref())))
+}
+
+/// Whether `terminal` has no live process left in `current_boot`.
+/// `Exited`, `RelaunchAvailable` with an observed `last_exit`, and `Failed`
+/// are proved gone even without a boot ID. `RelaunchAvailable` without a
+/// `last_exit` carries neither exit proof nor a boot ID and fails closed
+/// (`false`), while `Live` and `DetachedSameBoot` require a complete proof
+/// from an earlier boot.
+fn terminal_session_gone(
+    terminal: &crate::model::TerminalSession,
+    current_boot: Option<&crate::model::BootId>,
+) -> bool {
+    use crate::model::TerminalContinuity;
+    match &terminal.continuity {
+        TerminalContinuity::Exited { .. }
+        | TerminalContinuity::RelaunchAvailable {
+            last_exit: Some(_), ..
+        }
+        | TerminalContinuity::Failed { .. } => true,
+        TerminalContinuity::RelaunchAvailable {
+            last_exit: None, ..
+        } => false,
+        TerminalContinuity::Live { .. } | TerminalContinuity::DetachedSameBoot { .. } => {
+            terminal.continuity.live_proof().is_some_and(|proof| {
+                proof.is_complete() && current_boot.is_some_and(|boot| &proof.boot_id != boot)
+            })
+        }
+    }
+}
+
+/// Whether `session` is proven to have no running provider process left.
+/// Any missing, incomplete, or unreadable evidence fails closed (`false`).
+fn hosted_session_gone(
+    session: &HostedSession,
+    console: Option<&crate::model::TerminalSession>,
+    current_boot: Option<&crate::model::BootId>,
+) -> bool {
+    match session {
+        HostedSession::Terminal(terminal) => terminal_session_gone(terminal, current_boot),
+        HostedSession::Chat(chat) => {
+            let Some(proof) = chat.proof.as_ref().filter(|proof| proof.is_complete()) else {
+                return false;
+            };
+            let Some(boot) = current_boot else {
+                return false;
+            };
+            if &proof.boot_id == boot {
+                return false;
+            }
+            let terminal_in_boot = chat.terminal.as_deref().is_some_and(|terminal| {
+                !terminal_session_gone(terminal, Some(boot))
+                    && !matches!(
+                        terminal.continuity,
+                        crate::model::TerminalContinuity::RelaunchAvailable {
+                            last_exit: None,
+                            ..
+                        }
+                    )
+            });
+            let console_in_boot =
+                console.is_some_and(|terminal| !terminal_session_gone(terminal, Some(boot)));
+            let listener_in_boot = chat.owned_codex_listener.as_ref().is_some_and(|listener| {
+                !listener.allocator.is_complete() || &listener.allocator.boot_id == boot
+            });
+            !(terminal_in_boot || console_in_boot || listener_in_boot)
+        }
+    }
+}
+
+fn note_interrupted_process_gone_sql(
+    tx: &Transaction<'_>,
+    agent: AgentId,
+) -> rusqlite::Result<bool> {
+    Ok(tx.execute(
+        &format!(
+            "UPDATE agent_runs AS r SET request = json_set(request, '$.process_gone', json('true'))
+             WHERE r.agent = ?1 AND {UNACKNOWLEDGED_INTERRUPTION}
+               AND json_extract(r.request, '$.process_gone') IS NULL"
+        ),
+        [agent.to_string()],
+    )? > 0)
 }
 
 /// Remembers, for an interruption of `agent` that nobody has acknowledged,
 /// that the process it was in is proved gone, before another takes its place
-/// in the agent's record. It is kept beside the request, where older
-/// builds ignore it.
-fn note_interrupted_process_gone_in(tx: &Transaction<'_>, agent: AgentId) -> Result<(), String> {
-    tx.execute(
-        &format!(
-            "UPDATE agent_runs AS r SET request = json_set(request, '$.process_gone', json('true'))
-             WHERE r.agent = ?1 AND {UNACKNOWLEDGED_INTERRUPTION}"
-        ),
-        [agent.to_string()],
-    )
-    .map(drop)
-    .map_err(|error| error.to_string())
+/// in the agent's record or once its provider exits or retires. Kept beside
+/// the request, where older builds ignore it. Returns whether a run was newly
+/// marked.
+pub(super) fn note_interrupted_process_gone_in(
+    tx: &Transaction<'_>,
+    agent: AgentId,
+) -> Result<bool, String> {
+    note_interrupted_process_gone_sql(tx, agent).map_err(|error| error.to_string())
 }
 
 /// The same interruption blocks acceptance and determines standing. It holds

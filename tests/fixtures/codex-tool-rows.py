@@ -102,7 +102,8 @@ A mode set with thread/settings/update that names "permissions" instead of a
 sandbox puts the thread in that profile, a workspace-write sandbox with the
 account's own rules. Either setting may also be set alone, and the other stays.
 CODEX_HOME/fixture-mode-updates may say that the server leaves each of those
-"unanswered", or that it has them "refused". Neither changes the mode.
+"unanswered", or that it has them "refused", or "refused late", some time after
+the thread was opened. None of these changes the mode.
 Optional "tokenUsage" publishes the turn's prompt and context counts in the
 app-server's thread/tokenUsage/updated notification.
 With CODEX_HOME/fixture-elicitation.json present, each prompt instead asks
@@ -680,6 +681,16 @@ class Scenario:
             return [latest, *reversed(self.earlier)]
         return [latest]
 
+    @staticmethod
+    def _page(turns, asked):
+        """As many of `turns`, newest first, as `asked` has room for, after
+        the one its cursor names: Codex never sends a whole thread at once."""
+        cursor, limit = asked.get("cursor"), asked.get("limit")
+        begin = next((at for at, turn in enumerate(turns, 1) if turn["id"] == cursor), 0) if cursor else 0
+        page = turns[begin:begin + limit if limit else None]
+        more = begin + len(page) < len(turns)
+        return {"data": page, "nextCursor": page[-1]["id"] if more else None}
+
     def _child_state(self, item):
         """A parent tool's history cannot overwrite its child's actual outcome."""
         item = copy.deepcopy(item)
@@ -1164,8 +1175,9 @@ class Scenario:
             result = {"thread": self.metadata(thread), "model": self.model,
                       "reasoningEffort": self.reasoning,
                       "approvalPolicy": "on-request", "sandbox": {"type": "readOnly"},
-                      "initialTurnsPage": {"data": self._main_turns(codex_home, latest) if thread == self.thread
-                                           else [latest] if latest else [], "nextCursor": None}}
+                      "initialTurnsPage": self._page(
+                          self._main_turns(codex_home, latest) if thread == self.thread
+                          else [latest] if latest else [], params.get("initialTurnsPage") or {})}
             if adopted_idle:
                 self._store(thread, {**latest, "status": "completed"})
                 after = [{"method": "thread/status/changed", "params": {
@@ -1234,11 +1246,13 @@ class Scenario:
             fault = updates.read_text().strip() if updates.is_file() else ""
             if fault == "unanswered":
                 return []
-            if fault == "refused":
+            if fault == "refused late":
+                time.sleep(0.2)
+            if fault in ("refused", "refused late"):
                 return [{"id": identifier, "error": {
                     "code": -32600, "message": "Fixture Codex refuses this permission mode"}}]
             if fault:
-                raise ValueError('fixture-mode-updates must be "unanswered" or "refused"')
+                raise ValueError('fixture-mode-updates must be "unanswered", "refused" or "refused late"')
             # Either may be set alone, and the other stays.
             if "approvalPolicy" in params:
                 self.permissions["approvalPolicy"] = params["approvalPolicy"]
@@ -1308,7 +1322,7 @@ class Scenario:
             turns = list(reversed(self.child_turns.get(thread, []))) or (
                 self._main_turns(codex_home, latest) if thread == self.thread
                 else [latest] if latest else [])
-            result = {"data": turns, "nextCursor": None}
+            result = self._page(turns, params)
         elif method == "thread/prediction/request":
             # Prediction is optional; a successful request can produce no next
             # prompt. Keep the response and its notification on the real wire.

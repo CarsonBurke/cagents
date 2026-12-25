@@ -137,6 +137,13 @@ pub enum Message {
         terminal: TerminalId,
         result: Result<Box<StartedTerminal>, String>,
     },
+    /// Automatic recovery proved this terminal already closed on this boot, so
+    /// the pane offers relaunch with its saved transcript instead of spawning.
+    TerminalAlreadyClosed {
+        card: CardId,
+        terminal: TerminalId,
+        directory: saved_terminal::Directory,
+    },
     /// The final screen of a restored ended terminal, or `None` when the
     /// daemon no longer holds one.
     RetainedTerminalAttached {
@@ -216,7 +223,7 @@ pub enum Message {
     /// What a device's gh read of a project's GitHub came to.
     DeviceGitHubRead {
         project_id: ProjectId,
-        result: Result<crate::repository::GitHubRead, String>,
+        result: Result<crate::repository::GitHubRead, crate::device_service::ReaderError>,
     },
     /// The changes and commits a device's checkouts of a project hold.
     DeviceStatusesRead {
@@ -796,11 +803,19 @@ pub enum Message {
     PullRequestDictationDownload,
     PullRequestDictationDismiss,
     SubmitPullRequest,
+    /// What the open create pull request dialog's branch would send, or why
+    /// it couldn't be read.
+    PullRequestBranchRead {
+        read_id: u64,
+        result: Result<Box<cagents_source_control::PullRequestBranch>, String>,
+    },
     PullRequestCreated {
         dialog: Box<PullRequestDialog>,
         /// Whose [`NoticeKey::PullRequestCreation`] this answers.
         submission: uuid::Uuid,
         generation: u64,
+        /// Whether its branch was pushed for it first.
+        published: bool,
         result: Result<PullRequestCreationOutcome, PullRequestNotSent>,
     },
     /// Opens the page of a pull request that was just created, once no dialog
@@ -866,6 +881,7 @@ pub enum Message {
         field: SettingsField,
         value: String,
     },
+    SettingsFontPicker(cagents_ui_settings::FontPickerAction),
     SettingsAutosave {
         field: SettingsField,
         generation: u64,

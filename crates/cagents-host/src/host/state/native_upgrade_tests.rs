@@ -250,7 +250,7 @@ fn codex_server_fixture(mode: &str) {
     let _picks = (mode == "server-ends-with-a-picked-mode").then(|| {
         let record = root.join("chats.sqlite3");
         let (chats, writer) = crate::host::unfinished::Handle::at(&record).unwrap();
-        chats.pick_mode(THREAD, "yolo");
+        chats.pick_mode(chat_id, THREAD, "yolo");
         host.services().set_unfinished(Some(chats));
         writer
     });
