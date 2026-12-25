@@ -2644,9 +2644,7 @@ impl Runtime {
     /// Text currently displayed in the Find input: the latest debounced draft
     /// while typing, or the active search query once settled.
     pub(super) fn find_input_text(&self) -> Option<&str> {
-        if self.find.is_none() {
-            return None;
-        }
+        self.find.as_ref()?;
         self.find_navigation
             .draft
             .as_deref()
