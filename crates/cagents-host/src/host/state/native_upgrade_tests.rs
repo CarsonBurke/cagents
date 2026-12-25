@@ -427,6 +427,11 @@ fn codex_server_fixture(mode: &str) {
             | "server-ends-with-its-mode-unknown"
     );
     if blocks {
+        // Until its worker notices the end, the chat goes on as before.
+        wait_until(
+            || handle.worker_stopped(),
+            "the chat did not notice that its server ended",
+        );
         wait_until(
             || {
                 let review = update_review(&host, chat_id);
