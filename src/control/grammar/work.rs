@@ -125,14 +125,16 @@ pub enum WorkCommentsCommand {
     },
     /// Change what a comment that waits says.
     Edit {
-        /// The comment's ID, or the start of it, from `cagents work comments`.
+        /// The comment's ID, or at least four characters of it, from
+        /// `cagents work comments`.
         id: String,
         #[command(flatten)]
         message: super::messages::MessageArgs,
     },
     /// Remove a comment that waits.
     Remove {
-        /// The comment's ID, or the start of it, from `cagents work comments`.
+        /// The comment's ID, or at least four characters of it, from
+        /// `cagents work comments`.
         id: String,
     },
 }

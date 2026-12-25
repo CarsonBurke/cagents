@@ -269,6 +269,13 @@ fn upgrade_is_never_handed_to_an_older_owner_cli() {
         .concat();
         assert!(!routed(&abandon));
     }
+    assert!(!routed(&[
+        "cagents",
+        "daemon",
+        "settle-interrupted-update",
+        "--prefix",
+        "/installation",
+    ]));
     assert!(routed(&["cagents", "daemon", "start"]));
     // The installer asks the replacement it names, never a staged owner.
     assert!(!routed(&["cagents", "daemon", "store-schema"]));

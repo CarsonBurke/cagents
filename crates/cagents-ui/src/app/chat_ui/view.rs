@@ -1736,6 +1736,12 @@ enum QueueTiming {
     AfterUpdate,
     /// Held here until the conversation is on an account with usage.
     WithUsage,
+    /// Another's, which the daemon holds until an agent slot is free.
+    ForSlot,
+    /// Another's, held until the agent's account or model takes work again.
+    ForAccess,
+    /// Another's, which lets what the reader has queued go first.
+    AfterReader,
     /// Held here until the conversation's provider, which stopped, runs
     /// again.
     OnceRunning,
@@ -1811,6 +1817,15 @@ impl QueueTiming {
                 Some(Icon::Pending),
                 "Sent once this chat's account has usage, or it moves to one that has",
             ),
+            Self::ForSlot => (Some(Icon::Pending), "Sent once an agent slot is free"),
+            Self::ForAccess => (
+                Some(Icon::Pending),
+                "The agent can't take work now. Sent once it can",
+            ),
+            Self::AfterReader => (
+                Some(Icon::Pending),
+                "Sent once the messages you queued have gone",
+            ),
             Self::OnceRunning => (
                 Some(Icon::Pending),
                 "Sent once this chat's agent is running again",
@@ -1847,6 +1862,9 @@ impl QueueTiming {
             Self::NextTurn => "Next turn",
             Self::AfterUpdate => "After the update",
             Self::WithUsage => "Waiting for usage",
+            Self::ForSlot => "Waiting for an agent slot",
+            Self::ForAccess => "Waiting",
+            Self::AfterReader => "After your messages",
             Self::OnceRunning => "Once the agent runs again",
             Self::Held | Self::Check => "Waiting for you",
             Self::AfterStop => "Goes after the stop",
@@ -1871,6 +1889,9 @@ impl QueueTiming {
             Self::NextTurn
             | Self::AfterUpdate
             | Self::WithUsage
+            | Self::ForSlot
+            | Self::ForAccess
+            | Self::AfterReader
             | Self::OnceRunning
             | Self::Held
             | Self::AfterStop

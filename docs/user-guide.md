@@ -2517,6 +2517,12 @@ after the stop** while it stops and **Waiting for you** once it has. **Send
 now** sends them then, and so does the next message you send, also one written
 while the turn is stopping. A command such as `/compact` leaves them waiting. A
 turn that ends by itself sends the queue as usual.
+What another agent or the command line queued for this chat's agent is listed
+there too, with who sent it and what it waits for, and stays queued after
+**Stop**. **Remove from the queue** drops it before the agent gets it, and
+whoever sent it can see that you did. Messages cagents has yet to hand to the
+agent aren't listed, nor is anything for agents in terminals or chats on another
+device.
 
 If Oh My Pi moves to another conversation before it has read a message, the chat
 says so and offers the message again. An empty message box takes it. If it isn't
