@@ -1325,17 +1325,7 @@ impl Cagents {
                     focus
                 }
             }
-            Action::CopyPath(id) => match self.cards.get(&id) {
-                Some(CardRuntime::Repository(runtime)) => runtime
-                    .selected_path()
-                    .map(|path| runtime.descriptor.worktree.join(path))
-                    .or_else(|| Some(runtime.descriptor.worktree.clone())),
-                _ => self
-                    .card_state(id)
-                    .and_then(super::worktree_ui::card_directory)
-                    .map(Path::to_path_buf),
-            }
-            .map_or_else(Task::none, |path| {
+            Action::CopyPath(id) => self.pane_path(id).map_or_else(Task::none, |path| {
                 chat_ui::invalidate_copy_intent();
                 iced::clipboard::write(path.display().to_string())
             }),
@@ -3552,6 +3542,24 @@ impl Cagents {
                 self.pane_menu_entries(id),
             )
         })
+    }
+
+    /// What Copy path copies for pane `id`: the file it shows, or else the
+    /// folder it works in.
+    pub(super) fn pane_path(&self, id: CardId) -> Option<PathBuf> {
+        match self.cards.get(&id) {
+            Some(CardRuntime::Repository(runtime)) => {
+                let worktree = &runtime.descriptor.worktree;
+                Some(match runtime.selected_path() {
+                    Some(path) => worktree.join(path),
+                    None => worktree.clone(),
+                })
+            }
+            _ => self
+                .card_state(id)
+                .and_then(super::worktree_ui::card_directory)
+                .map(Path::to_path_buf),
+        }
     }
 
     /// The tab menu of pane `id`.
