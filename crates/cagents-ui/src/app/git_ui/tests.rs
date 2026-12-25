@@ -3965,10 +3965,15 @@ fn source_control_untracked_status_survives_membership_read_after_leaving_panel(
         }));
     };
     deliver_panel(&mut app, &panel);
-    let row = |app: &Cagents| &app.sidebar_model.project(project).unwrap().worktrees[0];
-    assert_eq!(sidebar::worktree_indicators(row(&app)).dirty_count, Some(1));
+    fn row(app: &Cagents, project: ProjectId) -> &SidebarWorktree {
+        &app.sidebar_model.project(project).unwrap().worktrees[0]
+    }
     assert_eq!(
-        sidebar::worktree_indicators(row(&app)).dirty,
+        sidebar::worktree_indicators(row(&app, project)).dirty_count,
+        Some(1)
+    );
+    assert_eq!(
+        sidebar::worktree_indicators(row(&app, project)).dirty,
         Some("1 change")
     );
 
@@ -3995,9 +4000,12 @@ fn source_control_untracked_status_survives_membership_read_after_leaving_panel(
         generation: 1,
         result: Ok(Box::new((membership_snapshot, None).into())),
     })));
-    assert_eq!(sidebar::worktree_indicators(row(&app)).dirty_count, Some(1));
     assert_eq!(
-        sidebar::worktree_indicators(row(&app)).dirty,
+        sidebar::worktree_indicators(row(&app, project)).dirty_count,
+        Some(1)
+    );
+    assert_eq!(
+        sidebar::worktree_indicators(row(&app, project)).dirty,
         Some("1 change")
     );
 
@@ -4012,13 +4020,19 @@ fn source_control_untracked_status_survives_membership_read_after_leaving_panel(
         .cancellation = Some(CancellationToken::default());
     panel.status = StatusSnapshot::default();
     deliver_panel(&mut app, &panel);
-    assert_eq!(sidebar::worktree_indicators(row(&app)).dirty_count, None);
+    assert_eq!(
+        sidebar::worktree_indicators(row(&app, project)).dirty_count,
+        None
+    );
 
     drop(app.update(Message::GitUi(Action::Read {
         project,
         generation: 1,
         result: Ok(Box::new((inflight_snapshot, None).into())),
     })));
-    assert_eq!(sidebar::worktree_indicators(row(&app)).dirty_count, None);
-    assert_eq!(sidebar::worktree_indicators(row(&app)).dirty, None);
+    assert_eq!(
+        sidebar::worktree_indicators(row(&app, project)).dirty_count,
+        None
+    );
+    assert_eq!(sidebar::worktree_indicators(row(&app, project)).dirty, None);
 }
