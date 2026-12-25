@@ -2448,6 +2448,7 @@ impl Runtime {
             history_estimate: Default::default(),
             sought: None,
             kept_place: None,
+            prepared_kept_rows: false,
             own_message: None,
             own_message_said: Default::default(),
             window_held: false,
@@ -4755,8 +4756,22 @@ impl Runtime {
                     .collect(),
             );
         let aliases_changed = resume.is_none() && (had_aliases || !aliases.is_empty());
+        let mut read_anew = context_changed;
+        if is_parent && resume.is_none() {
+            if self.kept_place.is_some() {
+                self.prepared_kept_rows = true;
+            } else if self.prepared_kept_rows {
+                let current: HashSet<_> = items.iter().map(Arc::as_ptr).collect();
+                let replaced = cache
+                    .values()
+                    .filter_map(|cached| cached.item.as_ref())
+                    .any(|item| !current.contains(&Arc::as_ptr(item)));
+                self.prepared_kept_rows = !replaced;
+                read_anew |= replaced;
+            }
+        }
         let mut carried = HashSet::new();
-        if (context_changed || aliases_changed) && !cache.is_empty() {
+        if (read_anew || aliases_changed) && !cache.is_empty() {
             if is_parent {
                 dirty_parent_all = true;
             }
@@ -4766,7 +4781,7 @@ impl Runtime {
             // A new connection reads what was on screen again, and a message
             // that says the same goes on as it was prepared.
             let current: HashSet<_> = items.iter().map(Arc::as_ptr).collect();
-            let read_again: HashMap<&str, &Arc<chat::Item>> = if context_changed {
+            let read_again: HashMap<&str, &Arc<chat::Item>> = if read_anew {
                 items
                     .iter()
                     .map(|item| (row_cache_key(aliases, item), item))
@@ -4779,8 +4794,7 @@ impl Runtime {
                     .item
                     .as_ref()
                     .is_some_and(|item| current.contains(&Arc::as_ptr(item)));
-                if context_changed
-                    && !listed
+                if !listed
                     && cached.reader_context == context
                     && let Some(&read) = read_again.get(key.as_str())
                     && !failure::diagnostic_item(provider, read)
@@ -4797,7 +4811,7 @@ impl Runtime {
                 })
             });
         }
-        presentation_changed |= context_changed;
+        presentation_changed |= read_anew;
         let newest = items.len().wrapping_sub(1);
         let start = resume.unwrap_or(0).min(items.len());
         let end = resume.map_or(items.len(), |_| start.saturating_add(128).min(items.len()));

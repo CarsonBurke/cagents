@@ -5001,6 +5001,9 @@ pub(super) struct Runtime {
     sought: Option<u64>,
     /// The rows a reader far back keeps while a new connection loads them.
     kept_place: Option<kept_place::KeptPlace>,
+    /// Whether the rows prepared last were those of a [`Self::kept_place`],
+    /// so that the connection's own reading of them is still to come.
+    prepared_kept_rows: bool,
     /// The message of their own the reader is on the way to.
     own_message: Option<own_messages::Going>,
     /// What is said of the one they last came to, and how many they came to:
