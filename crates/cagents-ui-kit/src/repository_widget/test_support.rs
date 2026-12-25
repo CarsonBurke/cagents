@@ -173,6 +173,21 @@ pub fn load_state(runtime: &RepositoryRuntime) -> String {
 /// whole test takes about 0.1 s on its own.
 pub const SETTLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Runs `task` and all it leads to, as the save that follows other files,
+/// which [`finish`] leaves out.
+pub async fn finish_all(runtime: &mut RepositoryRuntime, task: Task<RepositoryAction>) {
+    let mut tasks = vec![task];
+    while let Some(task) = tasks.pop() {
+        if let Some(mut stream) = iced::runtime::task::into_stream(task) {
+            while let Some(action) = stream.next().await {
+                if let iced::runtime::Action::Output(action) = action {
+                    tasks.push(runtime.update(action));
+                }
+            }
+        }
+    }
+}
+
 pub async fn finish(runtime: &mut RepositoryRuntime, task: Task<RepositoryAction>) -> TaskTrace {
     let mut trace = TaskTrace::default();
     let settled = tokio::time::timeout(SETTLE_LIMIT, async {
