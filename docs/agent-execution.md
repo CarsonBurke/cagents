@@ -528,6 +528,28 @@ the log doesn't name that change. A linked computer's session keeps the
 lineage rule whatever its permission, since it does not run as this computer's
 user.
 
+It also reviews and settles candidates and changes the steward queue as the
+person may. What it does there is its own:
+
+- Its feedback is stored with its lineage and session. The author gets it as a
+  message from that agent, not as the person's prompt, and the timeline shows
+  it as that session's comment. Feedback for a new session starts an agent of
+  its own, within its permission mode. It can't send feedback to itself.
+- Its comments on Work items, and the items it queues, carry its session. What
+  leaves no record of its author is in the daemon log, by ID and with what came
+  of it: editing, promoting or discarding another's candidate, opening its
+  channel, rewording another's comment, removing or giving comments, and moving
+  or removing items in the queue. The log has none of their text.
+- A channel it opens for a candidate has an agent's name, which the person's
+  own replaces.
+- Nothing it does marks a candidate or an item as seen by the person. Only the
+  person's window and phone do that.
+- A run the queue starts has its automation's permissions, whoever queued the
+  item.
+
+A session with limited approvals comments on, updates or promotes only a
+candidate it wrote or whose channel it is in, and discards only its own.
+
 Some requests stay the person's even for a session with Full permission. They
 are consent guardrails, not security boundaries: an unsandboxed agent could
 reach the same effect another way, and the refusal keeps a well-behaved one
@@ -552,9 +574,9 @@ from taking the person's decision or voice. They are:
   resume` and `cagents terminal spawn` replace these; renaming, moving and
   closing panes stays open);
 - reporting where the person is watching or what they have seen, such as
-  notification presence and acknowledgement, which decides whether a request
-  for their decision reaches them, and sending them test notifications;
-- reviewing a candidate and giving the go-ahead to land it.
+  notification presence and acknowledgement or having viewed a candidate,
+  which decides whether a request for their decision reaches them, and
+  sending them test notifications.
 
 Each refusal says which, and what to do instead. Browser panes keep their own
 rules: an agent moves one only while its lineage controls it. It closes one,

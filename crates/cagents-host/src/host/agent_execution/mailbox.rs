@@ -1390,7 +1390,7 @@ fn leave_as(
 
 /// The session of `to` whose Stop a message `from` a caller of `origin` can
 /// lift, and as whom: the person, or the agent that started the one it is for.
-fn writes(
+pub(super) fn writes(
     registry: &crate::host::model::Registry,
     origin: &Origin,
     from: &Party,

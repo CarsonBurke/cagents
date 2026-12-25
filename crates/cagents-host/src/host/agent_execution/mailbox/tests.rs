@@ -1386,7 +1386,8 @@ fn candidate_feedback_follows_the_resumed_author_as_user_text_once() {
     let id = uuid::Uuid::new_v4();
     let text = "Please simplify this.\n\nCandidate d5823; src/lib.rs:4";
     let feedback = FeedbackText::plain(text);
-    let send = || super::super::candidates::deliver_author(&fixture.host, &author, id, &feedback);
+    let send =
+        || super::super::candidates::deliver_author(&fixture.host, &author, None, id, &feedback);
     let message = MessageId::from_uuid(id);
     assert_eq!(send().unwrap(), FeedbackDelivery::Sent { message });
     // The author's conversation resumes in a new session, as a daemon
@@ -1424,6 +1425,7 @@ fn candidate_feedback_follows_the_resumed_author_as_user_text_once() {
     let new_feedback = super::super::candidates::deliver_author(
         &fixture.host,
         &author,
+        None,
         uuid::Uuid::new_v4(),
         &FeedbackText::plain("Another comment"),
     );
