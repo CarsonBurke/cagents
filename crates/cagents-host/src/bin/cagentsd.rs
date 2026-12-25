@@ -28,6 +28,14 @@ fn command() -> clap::Command {
                 .value_parser(clap::value_parser!(u32)),
         )
         .arg(
+            // How a version tries itself on copies of what is saved here.
+            clap::Arg::new("start-in")
+                .long("start-in")
+                .value_name("DIR")
+                .value_parser(clap::value_parser!(std::path::PathBuf))
+                .hide(true),
+        )
+        .arg(
             clap::Arg::new("ceditor-notifications")
                 .long(cagents::instance::CEDITOR_NOTIFICATION_ARGUMENT.trim_start_matches("--"))
                 .hide(true)
@@ -107,6 +115,17 @@ fn main() -> std::process::ExitCode {
             Err(error) => {
                 eprintln!("cagentsd: {error}");
                 std::process::ExitCode::FAILURE
+            }
+        };
+    }
+    // Before anything looks for a directory of the person's or asks their
+    // shell: it keeps to the copies and to itself.
+    if let Some(directory) = matches.get_one::<std::path::PathBuf>("start-in") {
+        return match cagents_host::host::start_in(directory) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("cagentsd: {error}");
+                error.exit_code().into()
             }
         };
     }

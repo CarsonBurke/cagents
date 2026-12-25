@@ -40,6 +40,7 @@ mod lifecycle;
 mod lock;
 mod model;
 mod notifications;
+mod on_copies;
 mod phone_access;
 mod private_store;
 #[cfg(all(test, target_os = "linux"))]
@@ -312,6 +313,8 @@ impl From<PlatformError> for HostError {
         Self::Platform(error.to_string())
     }
 }
+
+pub use on_copies::start_in;
 
 /// Private retained-provider owner mode. Invoke before ordinary daemon setup;
 /// its captured account context and cleanup status belong to the launch owner.

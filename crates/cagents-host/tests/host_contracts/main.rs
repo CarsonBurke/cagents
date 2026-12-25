@@ -36,6 +36,7 @@ mod device_close_contract;
 mod older_client_contract;
 mod person_device_shell_contract;
 mod person_shell_contract;
+mod start_in_contract;
 mod startup_environment_contract;
 mod state_exclusion_contract;
 mod store_maintenance_contract;
