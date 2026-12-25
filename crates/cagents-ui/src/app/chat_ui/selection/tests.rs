@@ -1443,6 +1443,7 @@ fn rendered_empty_tables_and_many_tables_keep_structure() {
         request: None,
         requested: std::cell::Cell::new(false),
         bookmark: None,
+        menu_link: None,
         context: None,
         click_clock: iced::time::Instant::now,
     });
@@ -1918,6 +1919,7 @@ fn click_units_shift_extension_and_returned_link_drags_use_the_shared_selection(
         request: None,
         requested: std::cell::Cell::new(false),
         bookmark: None,
+        menu_link: None,
         content,
         context: None,
         click_clock: next_click_time,
