@@ -562,6 +562,8 @@ pub enum Action {
     /// Stop for a command left running, or its menu, took the keyboard or
     /// lost it.
     CommandStopKeyboard(Target, bool),
+    /// The line whose menu of commands to stop was open left the view.
+    CommandStopsOutOfSight(Target),
     /// Runs a job or wakeup that came due while the agent had exited, as
     /// soon as the conversation can take it.
     RunMissed(Target, view::ScheduleStop),
@@ -1205,6 +1207,7 @@ impl Action {
             Self::CommandStopOverdue(..) => "CommandStopOverdue",
             Self::CommandStopsMenu(..) => "CommandStopsMenu",
             Self::CommandStopKeyboard(..) => "CommandStopKeyboard",
+            Self::CommandStopsOutOfSight(..) => "CommandStopsOutOfSight",
             Self::RunMissed(..) => "RunMissed",
             Self::ScheduleShown(..) => "ScheduleShown",
             Self::ChangesPicker(..) => "ChangesPicker",
@@ -1454,6 +1457,7 @@ impl Action {
                 | Self::CommandStopOverdue(..)
                 | Self::CommandStopsMenu(_, false)
                 | Self::CommandStopKeyboard(..)
+                | Self::CommandStopsOutOfSight(..)
                 | Self::Files(..)
                 | Self::Tick
                 | Self::AccountPicker(_, false)

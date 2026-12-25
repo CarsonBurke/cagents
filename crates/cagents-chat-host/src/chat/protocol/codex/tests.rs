@@ -13357,6 +13357,49 @@ fn codex_leaving_a_command_running_is_said_and_no_error() {
     assert_eq!(codex.snapshot.error, None);
 }
 
+/// Codex says that it has no such method as it says that a request is no good.
+#[test]
+fn a_codex_that_knows_no_stop_is_told_from_one_that_refuses_it() {
+    let mut codex = Backgrounds::with_left(&["server"]);
+    let listed = json!({"data":[{"itemId":"server","processId":"7","command":"npm run dev","cwd":"/tmp"}],"nextCursor":null});
+    let asked = codex.stop("server").unwrap();
+    let ends = codex.answer(&asked[0], "result", listed.clone());
+    let refused = json!({"code":-32600,"message":"thread not found"});
+    codex.answer(&ends[0], "error", refused);
+    assert_eq!(codex.refusal(), Some("thread not found"));
+    assert!(codex.adapter.capabilities().stops_background);
+
+    let asked = codex.stop("server").unwrap();
+    let ends = codex.answer(&asked[0], "result", listed);
+    let unknown = json!({"code":-32600,"message":"Invalid request: unknown variant `thread/backgroundTerminals/terminate`, expected one of `initialize`, `thread/start`"});
+    codex.answer(&ends[0], "error", unknown);
+    assert_eq!(
+        codex.refusal(),
+        Some("This version of Codex can't stop one")
+    );
+    assert!(!codex.snapshot.capabilities.stops_background);
+}
+
+/// Codex may never answer, and a press made once Stop is offered again has to
+/// ask it anew.
+#[test]
+fn a_stop_codex_never_answers_can_be_asked_for_again() {
+    let mut codex = Backgrounds::with_left(&["server"]);
+    assert_eq!(codex.stop("server").unwrap().len(), 1);
+    assert_eq!(codex.stop("server"), Ok(Vec::new()));
+    for pending in codex.adapter.pending.values_mut() {
+        if let Pending::FindTerminal { asked, .. } = pending {
+            *asked = asked
+                .checked_sub(std::time::Duration::from_secs(30))
+                .unwrap();
+        }
+    }
+    let again = codex.stop("server").unwrap();
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0]["method"], "thread/backgroundTerminals/list");
+    assert_eq!(codex.stop("server"), Ok(Vec::new()));
+}
+
 /// A command whose end was never reported stops with its turn once Codex
 /// no longer lists it, whether that turn was stopped or not.
 #[test]

@@ -6,7 +6,11 @@
 
 use super::*;
 use crate::agent::background::Task as LeftRunning;
-use std::time::{Duration, Instant};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 /// Longer than a provider takes to end a command that has to be made to.
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -28,6 +32,31 @@ pub(super) struct CommandStops {
     pub(super) menu: bool,
     /// Whether Stop, or its open menu, has the keyboard.
     pub(super) keyboard: bool,
+    pub(super) line: Rc<MenuLine>,
+}
+
+/// Whether the closing line is in view with its menu open. A row out of view
+/// hears of no frame, so the transcript's column is what tells that it went.
+#[derive(Debug, Default)]
+pub(super) struct MenuLine {
+    /// Seen since the column last asked.
+    seen: Cell<bool>,
+    was_seen: Cell<bool>,
+}
+
+impl MenuLine {
+    /// Tells once, after a frame in which the line was no longer seen. A menu
+    /// closed otherwise is told of too, with nothing left to do.
+    pub(super) fn report_gone(
+        &self,
+        target: Target,
+        shell: &mut iced::advanced::Shell<'_, Message>,
+    ) {
+        let seen = self.seen.take();
+        if self.was_seen.replace(seen) && !seen {
+            shell.publish(action(Action::CommandStopsOutOfSight(target)));
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -150,11 +179,12 @@ impl Runtime {
     fn stop_menu(&self, commands: &[(&str, &LeftRunning)]) -> Element<'static, Message> {
         let rows: Vec<Element<'static, Message>> = commands
             .iter()
-            .map(|(item, task)| self.stop_choice(item, task))
+            .map(|(item, task)| crate::interaction::keyboard_list_row(self.stop_choice(item, task)))
             .collect();
         let rows = widget::column::with_children(rows)
             .spacing(space::XXS)
             .width(design::MODEL_POPUP_WIDTH);
+        let rows = crate::interaction::keyboard_list(rows, true);
         let rows = widget::container(crate::ui_controls::pointer_moves_focus(rows))
             .id(card_control_id(self.target.card, MENU));
         self.notes_stop_keyboard(rows, true)
@@ -207,7 +237,12 @@ impl Runtime {
     ) -> Element<'static, Message> {
         let target = self.target;
         let known = self.command_stops.keyboard;
+        let line = Rc::clone(&self.command_stops.line);
         crate::interaction::focus_reported(controls, move |focused| {
+            // The button is asked in every frame its line is in view.
+            if !heard {
+                line.seen.set(true);
+            }
             let held = focused.is_some();
             (heard && held != known).then(|| action(Action::CommandStopKeyboard(target, held)))
         })
@@ -390,6 +425,20 @@ impl Cagents {
             .map(cosmic::Action::App)
     }
 
+    /// Closes the menu whose line left the view: Escape would go to a menu
+    /// nobody sees, and back to a Stop that isn't drawn. The keyboard, if the
+    /// menu had it, goes to the message box.
+    pub(super) fn command_stops_out_of_sight(&mut self, target: Target) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        let stops = &mut runtime.command_stops;
+        if !std::mem::take(&mut stops.menu) || !std::mem::take(&mut stops.keyboard) {
+            return Task::none();
+        }
+        self.key_goes_to_composer(target.card)
+    }
+
     /// Keeps the keyboard in reach once a command ended and took the control
     /// it was on: it goes to what is left in the menu, or to Stop, or once
     /// nothing is left to stop to the message box. The pointer, and a reader
@@ -465,9 +514,21 @@ mod tests {
     /// A finished chat whose agent left each of `commands` running, on the
     /// row of the same id, and then replied.
     fn left_running(commands: &[(&str, &str)]) -> (Cagents, Target, Arc<ClientHandle>) {
-        let rows: Vec<_> = commands
-            .iter()
-            .map(|(id, command)| command_row(id, command))
+        left_running_after(Vec::new(), commands)
+    }
+
+    /// The same, in a conversation that began with `earlier`.
+    fn left_running_after(
+        earlier: Vec<chat::Item>,
+        commands: &[(&str, &str)],
+    ) -> (Cagents, Target, Arc<ClientHandle>) {
+        let rows: Vec<_> = earlier
+            .into_iter()
+            .chain(
+                commands
+                    .iter()
+                    .map(|(id, command)| command_row(id, command)),
+            )
             .chain([said("reply", chat::Role::Assistant, "It is up.")])
             .collect();
         let (mut app, target, handle) = mounted_chat(&rows);
@@ -604,7 +665,10 @@ mod tests {
 
     impl Pane {
         fn left_running(commands: &[(&str, &str)]) -> Self {
-            let (mut app, target, handle) = left_running(commands);
+            Self::new(left_running(commands))
+        }
+
+        fn new((mut app, target, handle): (Cagents, Target, Arc<ClientHandle>)) -> Self {
             app.workspace.resize_viewport(1280.0);
             assert!(app.card_holds_keyboard(target.card));
             Self {
@@ -624,6 +688,16 @@ mod tests {
         /// Draws the pane, moves the keyboard as `task` does, and then has it
         /// hear `key`. What that does is the task for the next frame.
         fn frame(&mut self, task: Task<Message>, key: Option<keyboard::Event>) -> Task<Message> {
+            let key = key.map(iced::Event::Keyboard);
+            self.frame_with(task, key, iced::mouse::Cursor::Unavailable)
+        }
+
+        fn frame_with(
+            &mut self,
+            task: Task<Message>,
+            event: Option<iced::Event>,
+            cursor: iced::mouse::Cursor,
+        ) -> Task<Message> {
             let mut renderer = crate::app::tests::headless_renderer();
             let mut ui = UserInterface::build(
                 self.app.chat_view(self.target.card),
@@ -646,15 +720,15 @@ mod tests {
                     }
                 }
             }
-            // A frame says where the keyboard is before a key is pressed.
+            // A frame says where the keyboard is before the event.
             let redraw = iced::window::Event::RedrawRequested(Instant::now());
             let events: Vec<_> = std::iter::once(iced::Event::Window(redraw))
-                .chain(key.map(iced::Event::Keyboard))
+                .chain(event)
                 .collect();
             let mut messages = Vec::new();
             let _ = ui.update(
                 &events,
-                iced::mouse::Cursor::Unavailable,
+                cursor,
                 &mut renderer,
                 &mut iced::advanced::clipboard::Null,
                 &mut messages,
@@ -690,6 +764,18 @@ mod tests {
         fn enter(&mut self) -> Task<Message> {
             let key = coded_key(keyboard::key::Named::Enter, keyboard::key::Code::Enter);
             self.frame(Task::none(), Some(key))
+        }
+
+        /// Turns the wheel over the conversation, up to its start.
+        fn wheel_to_start(&mut self) {
+            let wheel = iced::mouse::Event::WheelScrolled {
+                delta: iced::mouse::ScrollDelta::Pixels {
+                    x: 0.0,
+                    y: 100_000.0,
+                },
+            };
+            let over = iced::mouse::Cursor::Available(iced::Point::new(450.0, 200.0));
+            drop(self.frame_with(Task::none(), Some(iced::Event::Mouse(wheel)), over));
         }
 
         /// The commands of these rows are all that still runs, as the app
@@ -782,6 +868,50 @@ mod tests {
         drop(pane.frame(closed, None));
         pane.shows(&[("Stop a command", true)]);
         assert_eq!(pane.focused.as_ref(), Some(&stop));
+    }
+
+    #[test]
+    fn the_arrow_keys_move_through_the_menu() {
+        use keyboard::key::{Code, Named};
+        let mut pane = Pane::left_running(&[("server", "npm run dev"), ("watch", "cargo watch")]);
+        pane.focus(pane.control(STOP_CONTROL));
+        let opened = pane.enter();
+        drop(pane.frame(opened, None));
+        for (key, code, on) in [
+            (Named::ArrowDown, Code::ArrowDown, "watch"),
+            (Named::ArrowUp, Code::ArrowUp, "server"),
+            (Named::End, Code::End, "watch"),
+        ] {
+            drop(pane.frame(Task::none(), Some(coded_key(key, code))));
+            let command = pane.control(&stop_choice_control(on));
+            assert_eq!(pane.focused, Some(command), "{key:?}");
+        }
+    }
+
+    /// Escape would otherwise go to a menu that nobody sees.
+    #[test]
+    fn the_menu_closes_once_its_line_is_scrolled_out_of_view() {
+        let earlier = (0..60)
+            .map(|nth| match nth % 2 {
+                0 => said(&format!("ask-{nth}"), chat::Role::User, "Go on"),
+                _ => said(&format!("say-{nth}"), chat::Role::Assistant, "Done"),
+            })
+            .collect();
+        let commands = [("server", "npm run dev"), ("watch", "cargo watch")];
+        let mut pane = Pane::new(left_running_after(earlier, &commands));
+        pane.focus(pane.control(STOP_CONTROL));
+        let opened = pane.enter();
+        drop(pane.frame(opened, None));
+        assert_eq!(pane.stops.len(), 3, "the menu is open");
+        drop(pane.frame(Task::none(), None));
+        assert!(chat_runtime(&pane.app, pane.target.card).has_open_menu());
+
+        pane.wheel_to_start();
+        let gone = pane.frame(Task::none(), None);
+        assert!(!chat_runtime(&pane.app, pane.target.card).has_open_menu());
+        drop(pane.frame(gone, None));
+        pane.shows(&[]);
+        assert_eq!(pane.focused, Some(pane.control("chat-composer")));
     }
 
     /// Only what can be stopped counts, so the one command beside a monitor

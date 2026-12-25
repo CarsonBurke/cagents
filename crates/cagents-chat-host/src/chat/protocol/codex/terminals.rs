@@ -7,7 +7,11 @@
 
 use super::*;
 use crate::agent::background::{Task, Tasks};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, time::Duration};
+
+/// How long a request to stop a command is taken to be under way. The window
+/// offers Stop again after 30 seconds, and that press has to ask anew.
+const UNDER_WAY: Duration = Duration::from_secs(20);
 
 #[derive(Default)]
 pub(super) struct Terminals {
@@ -50,6 +54,19 @@ impl Terminals {
         self.running
             .iter()
             .any(|(_, task)| task.item.as_deref() == Some(row))
+    }
+}
+
+/// Whether `error` says that this server doesn't know the request. Codex
+/// answers a method it doesn't have as an invalid request, as it does much
+/// else, so there only the words tell.
+fn unknown_request(error: &Value) -> bool {
+    match error["code"].as_i64() {
+        Some(-32601) => true,
+        Some(-32600) => error["message"].as_str().is_some_and(|message| {
+            message.contains("unknown variant `thread/backgroundTerminals/")
+        }),
+        _ => false,
     }
 }
 
@@ -184,17 +201,23 @@ impl Codex {
         if !self.terminals.runs(&row) {
             return Err(chat::NOT_RUNNING.into());
         }
-        let asked = self.pending.values().any(|pending| {
-            matches!(pending, Pending::FindTerminal(asked) | Pending::EndTerminal(asked) if *asked == row)
+        let under_way = self.pending.values().any(|pending| match pending {
+            Pending::FindTerminal { row: of, asked } | Pending::EndTerminal { row: of, asked } => {
+                *of == row && asked.elapsed() < UNDER_WAY
+            }
+            _ => false,
         });
-        if asked {
+        if under_way {
             return Ok(());
         }
         self.call(
             step,
             "thread/backgroundTerminals/list",
             json!({"threadId":self.thread,"limit":100}),
-            Pending::FindTerminal(row),
+            Pending::FindTerminal {
+                row,
+                asked: Instant::now(),
+            },
         )
     }
 
@@ -203,6 +226,7 @@ impl Codex {
     pub(super) fn end_terminal(
         &mut self,
         row: String,
+        asked: Instant,
         listed: &Value,
         step: &mut Step,
     ) -> Result<(), String> {
@@ -223,7 +247,7 @@ impl Codex {
             step,
             "thread/backgroundTerminals/terminate",
             json!({"threadId":self.thread,"processId":process}),
-            Pending::EndTerminal(row),
+            Pending::EndTerminal { row, asked },
         )
     }
 
@@ -247,7 +271,7 @@ impl Codex {
         error: &Value,
         step: &mut Step,
     ) -> Result<(), String> {
-        if error["code"].as_i64() == Some(-32601) {
+        if unknown_request(error) {
             self.terminals.no_end = true;
             step.events.push(Event::Capabilities(self.capabilities()));
             return self.terminal_unstopped(row, "This version of Codex can't stop one", step);

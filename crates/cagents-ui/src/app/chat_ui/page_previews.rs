@@ -498,6 +498,7 @@ impl Runtime {
             Some(selectable_prose::prepare_nearby),
             |shell| {
                 self.page_previews.report_sight(self.target, shell);
+                self.command_stops.line.report_gone(self.target, shell);
                 flow_layout::publish_nearby(shell);
             },
         )
@@ -544,6 +545,7 @@ impl Runtime {
     ) -> Element<'a, Message> {
         let sight_before = self.page_previews.sight.clone();
         let sight_after = self.page_previews.sight.clone();
+        let stop_line = Rc::clone(&self.command_stops.line);
         let target = self.target;
         virtualized::observed_retained_shared_column(
             descriptors,
@@ -557,6 +559,7 @@ impl Runtime {
             Some(selectable_prose::prepare_nearby),
             move |shell| {
                 PagePreviews::report_sight_from(&sight_after, target, shell);
+                stop_line.report_gone(target, shell);
                 flow_layout::publish_nearby(shell);
             },
         )
@@ -572,6 +575,7 @@ impl Runtime {
     ) -> Element<'static, Message> {
         let sight_before = self.page_previews.sight.clone();
         let sight_after = self.page_previews.sight.clone();
+        let stop_line = Rc::clone(&self.command_stops.line);
         let target = self.target;
         virtualized::observed_passive_shared_column(
             descriptors,
@@ -584,6 +588,7 @@ impl Runtime {
             Some(selectable_prose::prepare_nearby),
             move |shell| {
                 PagePreviews::report_sight_from(&sight_after, target, shell);
+                stop_line.report_gone(target, shell);
                 flow_layout::publish_nearby(shell);
             },
         )

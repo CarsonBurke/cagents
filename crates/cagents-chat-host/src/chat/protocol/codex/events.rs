@@ -269,7 +269,9 @@ impl Codex {
                     self.terminals_listed(None, &mut step)?;
                     return Ok(step);
                 }
-                if let Pending::FindTerminal(row) | Pending::EndTerminal(row) = pending {
+                if let Pending::FindTerminal { row, .. } | Pending::EndTerminal { row, .. } =
+                    pending
+                {
                     self.terminal_stop_refused(row, error, &mut step)?;
                     return Ok(step);
                 }
@@ -1257,8 +1259,10 @@ impl Codex {
                 // The child's own turn completion reports how it ended.
                 Pending::ChildUnsubscribe(_) | Pending::StopChild(_) | Pending::Prediction => {}
                 Pending::Terminals => self.terminals_listed(Some(result), &mut step)?,
-                Pending::FindTerminal(row) => self.end_terminal(row, result, &mut step)?,
-                Pending::EndTerminal(row) => {
+                Pending::FindTerminal { row, asked } => {
+                    self.end_terminal(row, asked, result, &mut step)?;
+                }
+                Pending::EndTerminal { row, .. } => {
                     self.terminal_stop_answered(row, result, &mut step)?;
                 }
                 Pending::SideQuestion { id, .. } => {

@@ -2495,6 +2495,9 @@ impl Cagents {
             Action::CommandStopsMenu(target, open) => {
                 return self.show_command_stops(target, open);
             }
+            Action::CommandStopsOutOfSight(target) => {
+                return self.command_stops_out_of_sight(target);
+            }
             Action::CommandStopKeyboard(target, held) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.command_stops.keyboard = held;

@@ -22,6 +22,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     ffi::OsString,
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 mod adapter;
@@ -1044,10 +1045,16 @@ enum Pending {
     QueueList,
     /// The commands still running past their turns.
     Terminals,
-    /// The same list, read to stop the command of the row named.
-    FindTerminal(String),
-    /// Stopping the command of the row named.
-    EndTerminal(String),
+    /// The same list, read to stop the command of `row`, as `asked` then.
+    FindTerminal {
+        row: String,
+        asked: Instant,
+    },
+    /// Stopping the command of `row`, as `asked` then.
+    EndTerminal {
+        row: String,
+        asked: Instant,
+    },
     ChildResume(String),
     ChildUnsubscribe(String),
     ChildRpc {
