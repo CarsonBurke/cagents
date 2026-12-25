@@ -320,9 +320,11 @@ if "$FILE_LISTS" || { { "$DRAFT" || [[ -n $ON_GITHUB ]]; } && ! version_after 0.
     METADATA_CHECK_OPTIONS=(--require-assets desktop)
 fi
 
+# Only versions: the release `update-status` holds what installed builds ask, and
+# may change while this runs.
 published_candidates() {
     jq -rs '
-        .[][] | select(.draft == false) | .tag_name as $tag |
+        .[][] | select(.draft == false and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))) | .tag_name as $tag |
         ($tag | ltrimstr("v")) as $version |
         [$tag, any(.assets[]?; .name == "cagents-\($version)-aarch64-apple-darwin.tar.gz"), .prerelease != true] | @tsv
     ' | sort -uV
@@ -729,8 +731,8 @@ check_file_lists() {
     mkdir "$scripts"
     checkout_git archive "$SOURCE_COMMIT" scripts | tar -xf - -C "$scripts" \
         || fail "cannot read the scripts of $TAG"
-    "$scripts/scripts/release-files" check --source-commit "$SOURCE_COMMIT" --protocol "$protocol" \
-        --files "$directory" "${archives[@]}" \
+    "$scripts/scripts/release-files" check --repository "$ROOT_DIR" --source-commit "$SOURCE_COMMIT" \
+        --protocol "$protocol" --files "$directory" "${archives[@]}" \
         || fail 'the file lists and pieces do not match the archives'
 }
 
@@ -961,9 +963,8 @@ sha256sum --check --strict --ignore-missing SHA256SUMS &&
 CAGENTS_ARCHIVE="\$PWD/$FULL_ARCHIVE" CAGENTS_CHECKSUMS="\$PWD/SHA256SUMS" sh ./install.sh --version $VERSION
 \`\`\`
 
-If you are updating while cagents runs, your chats and terminals keep running
-and the background service stays on the earlier version. Run
-\`cagents daemon upgrade\` to update it too; it shows what that affects and asks first.
+If cagents is running, its windows close and open again. Your chats, agents and
+terminals carry on.
 
 EOF
     if ((BUNDLED_EDITOR)); then

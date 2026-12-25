@@ -858,7 +858,8 @@ pub(super) fn save_card(
         timestamp,
     ])?;
     if let CardKind::Terminal(terminal) = &card.kind
-        && is_own_console(card.id, &terminal.launch)
+        && (is_own_console(card.id, &terminal.launch)
+            || restarts_stored_terminal(transaction, card.id, terminal)?)
     {
         release_prior_terminal(transaction, card.id, terminal.id)?;
     }
@@ -1102,6 +1103,33 @@ fn holds_own_console(transaction: &Transaction<'_>, card: CardId) -> Result<bool
         .is_some_and(|launch| is_own_console(card, &launch)))
 }
 
+/// Whether `terminal` was started in place of the one stored for `card`, by
+/// one restart or several.
+///
+/// The window where somebody restarts a terminal records that itself. Any
+/// other window only finds the new terminal in the pane, and that one names
+/// the first of them all and the one it replaced.
+fn restarts_stored_terminal(
+    transaction: &Transaction<'_>,
+    card: CardId,
+    terminal: &TerminalSession,
+) -> Result<bool> {
+    let Some(origin) = terminal.recovery_origin else {
+        return Ok(false);
+    };
+    Ok(transaction
+        .prepare_cached(
+            "SELECT 1 FROM terminal_recipes
+             WHERE card_id = ?1 AND coalesce(recovery_origin, terminal_id) = ?2
+               AND predecessor IS NOT ?3",
+        )?
+        .exists(params![
+            card.to_string(),
+            origin.to_string(),
+            terminal.id.to_string()
+        ])?)
+}
+
 /// Kind changes are restricted to an exact conversation handoff, within the
 /// same workspace/card CAS transaction as the following payload write. Only an
 /// agent's own console and the agent's chat take each other's place freely.
@@ -1212,6 +1240,9 @@ fn validate_card_conversion(
             if terminal.id != session.id {
                 rekey_terminal_handoff(transaction, card.id, session.id, terminal.id)?;
             }
+            // Once the chat has gone on under another ID, the row the card
+            // still has is that of a terminal from before.
+            release_prior_terminal(transaction, card.id, terminal.id)?;
         }
         _ => return Err(invalid()),
     }
@@ -1328,10 +1359,8 @@ fn rekey_terminal_handoff(
             "UPDATE transcript_metadata SET terminal_id = ?1 WHERE terminal_id = ?2",
             params![destination.to_string(), source.to_string()],
         )?;
-        return Ok(());
     }
-    // The chat was resumed under another ID since the card held a terminal.
-    release_prior_terminal(transaction, card, destination)
+    Ok(())
 }
 
 /// Frees the terminal row of `card` for `next`, unless it is already that

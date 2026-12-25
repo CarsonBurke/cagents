@@ -5,7 +5,10 @@
 use crate::{host_fixture::PrivateHostFixture, private_cli_capture::DEFAULT_CLI_ENVIRONMENT};
 use cagents::{
     control::{ControlClient, connect_control_socket},
-    daemon::{HostLease, peer_credentials, supervision::SUPERVISOR_ENV},
+    daemon::{
+        HostLease, RuntimePaths, for_good::kill_for_good, peer_credentials,
+        supervision::SUPERVISOR_ENV,
+    },
     pinned_process::PinnedProcess,
 };
 use std::{
@@ -130,11 +133,31 @@ impl Service {
         record["pid"].as_u64()?.try_into().ok()
     }
 
+    /// Ends `daemon` as an update does that doesn't ask it.
+    fn kill_for_good(&mut self, daemon: u32) {
+        let socket = self.socket();
+        let paths = RuntimePaths {
+            lock: socket.with_file_name("cagentsd.lock"),
+            directory: socket.parent().unwrap().to_owned(),
+            socket,
+        };
+        let daemon = PinnedProcess::open(daemon).unwrap();
+        assert!(kill_for_good(&paths, &daemon, SOON).unwrap());
+        self.wait_until_none_is_left();
+        assert!(!HostLease::is_held_at(&paths.socket).unwrap());
+    }
+
     fn log(&self) -> String {
         fs::read_to_string(self.fixture.root.path().join("daemon.log")).unwrap_or_default()
     }
 
     fn assert_stays_away(&mut self) {
+        self.wait_until_none_is_left();
+        assert!(!self.socket().exists());
+        assert!(!HostLease::is_held_at(&self.socket()).unwrap());
+    }
+
+    fn wait_until_none_is_left(&mut self) {
         let deadline = Instant::now() + SOON;
         loop {
             // The first daemon is this process's child, which has to reap it.
@@ -150,8 +173,6 @@ impl Service {
             );
             thread::sleep(Duration::from_millis(10));
         }
-        assert!(!self.socket().exists());
-        assert!(!HostLease::is_held_at(&self.socket()).unwrap());
     }
 }
 
@@ -279,6 +300,21 @@ fn a_daemon_that_is_killed_right_after_it_was_asked_to_stop_stays_away() {
     }
     let _ = service.first.wait();
     assert_eq!(service.processes(), []);
+}
+
+#[test]
+fn an_update_can_end_a_daemon_that_would_come_back() {
+    let mut service = Service::start();
+    service.kill_for_good(service.first.id());
+
+    // Its place is free. The next one ends the same way once its supervisor
+    // has started it, instead of the other way round.
+    service.first = Service::daemon(&service.fixture).spawn().unwrap();
+    let next = service.served_by_another_than(0);
+    service.supervisor();
+    kill_and_see_it_gone(next);
+    let again = service.served_by_another_than(next);
+    service.kill_for_good(again);
 }
 
 #[test]

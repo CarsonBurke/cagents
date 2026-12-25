@@ -246,10 +246,11 @@ fn a_message_is_in_the_composer_or_sent_and_never_both() {
                     window.save(&mut app);
                 }
                 let (composer, sent) = shown(&app, card);
+                // One the provider took can still be lost until its
+                // conversation shows it.
                 let known = match (step, &answer) {
                     (1, _) | (3, Err(_)) => ("do this", 0),
-                    (2, _) => ("", 1),
-                    _ => ("", 0),
+                    _ => ("", 1),
                 };
                 assert_eq!((composer.trim(), sent.len()), known, "at {step}");
                 // And after a kill of the one that took it over.

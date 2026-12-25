@@ -23936,7 +23936,7 @@ fn sending_a_parked_chat_resumes_with_the_composer_intact() {
     assert_eq!(
         runtime.idle_resume,
         Some((
-            attempt.target,
+            Some(attempt.target),
             IdleResumeAction::Submit {
                 revision,
                 mode: PromptMode::Send,
@@ -23974,7 +23974,7 @@ fn a_send_refused_during_idle_retirement_resumes_the_original_draft() {
     assert_eq!(
         runtime.idle_resume,
         Some((
-            attempt.target,
+            Some(attempt.target),
             IdleResumeAction::Submit {
                 revision: runtime.revision,
                 mode: PromptMode::Send,
@@ -24403,6 +24403,7 @@ fn non_parked_stopped_auth_disconnected_and_saved_history_keep_recovery_controls
         target,
         Wake::Disconnected("Connection closed".into()),
     )));
+    app.chat_loss_shows_for_test(card);
     assert!(!chat_runtime(&app, card).silently_parked());
     let labels = visible_text(&app, card);
     assert!(

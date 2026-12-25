@@ -34,6 +34,7 @@ use super::{
         ClientId, DescriptorProjection, HostState, SharedHost, resolve_current_transcript,
         send_error, spawn_terminal,
     },
+    taking_up::Needs,
 };
 
 pub(super) mod older_clients;
@@ -498,6 +499,8 @@ fn serve_connection_inner<R: Into<Answer>>(
     let mut older = None;
     let mut negotiated = Capabilities::default();
     let mut person_shell = false;
+    // Whether the client's program may run in a session that isn't there yet.
+    let mut unplaced = false;
     let mut pending_transcript = None;
     #[cfg(feature = "development")]
     let mut fixture_peer = None;
@@ -559,6 +562,7 @@ fn serve_connection_inner<R: Into<Answer>>(
             (envelope, capabilities, device_id, turn)
         };
         if protocol.is_none() {
+            let starting = !host.lifecycle().taking_up().is_open();
             let peer = record_peer(
                 &host,
                 client_id,
@@ -567,6 +571,7 @@ fn serve_connection_inner<R: Into<Answer>>(
                 &fixture_user,
             );
             person_shell = peer.person_shell;
+            unplaced = starting && (peer.requires_session_authority || peer.person_shell);
             #[cfg(feature = "development")]
             {
                 fixture_peer = peer.pid;
@@ -622,6 +627,27 @@ fn serve_connection_inner<R: Into<Answer>>(
                 let _ = push_error(&delivery, &host, envelope.request_id, error);
                 break;
             }
+            let taking_up = host.lifecycle().taking_up();
+            let admitted = if unplaced {
+                taking_up.wait_for(&host, Needs::Everything)
+            } else {
+                taking_up.admit_resume(&host, &resume)
+            };
+            if let Err(error) = admitted {
+                let _ = push_error(&delivery, &host, envelope.request_id, error);
+                break;
+            }
+            if unplaced {
+                // What it may do goes by the session it runs in.
+                person_shell = record_peer(
+                    &host,
+                    client_id,
+                    &reader,
+                    #[cfg(test)]
+                    &fixture_user,
+                )
+                .person_shell;
+            }
             // An earlier turn counted these events, and this one's start over.
             if positions_from.is_some_and(|turn| Some(turn) != host.turn()) {
                 for cursor in &mut resume {
@@ -629,8 +655,9 @@ fn serve_connection_inner<R: Into<Answer>>(
                 }
             }
             // A client that resumes is answered only what it goes on with.
-            let resumable =
-                Capabilities::only(Capability::DeviceIdentity).with(Capability::DaemonLeaving);
+            let resumable = Capabilities::only(Capability::DeviceIdentity)
+                .with(Capability::DaemonLeaving)
+                .with(Capability::TerminalTyping);
             let capabilities = if resume.is_empty() {
                 let Ok(offer) = offer else {
                     let _ = push_error(
@@ -750,6 +777,13 @@ fn serve_connection_inner<R: Into<Answer>>(
         if let Err(error) = validate_proof(envelope.proof.as_ref(), &current_proof(&host)) {
             let _ = push_error(&delivery, &host, envelope.request_id, error);
             break;
+        }
+
+        if let Err(error) = host.lifecycle().taking_up().admit(&host, &envelope.request) {
+            if push_error(&delivery, &host, envelope.request_id, error).is_err() {
+                break;
+            }
+            continue;
         }
 
         let request_id = envelope.request_id;
@@ -1897,6 +1931,44 @@ fn admit_shared_request_after_sandbox_approval(
     super::worktree_removal::admit(host, request)
 }
 
+/// Admits `request`, which holds `shared`, after asking the person where a
+/// sandboxed session needs their go-ahead. What that session opens stays
+/// admitted by the token this returns.
+fn admit_shared_request_or_ask<'gate>(
+    host: &SharedHost,
+    client_id: ClientId,
+    gate: &'gate ControlGate,
+    shared: &mut Option<Shared<'gate>>,
+    request: &ClientRequest,
+    stream: Option<&UnixStream>,
+) -> Result<Option<uuid::Uuid>, WireFailure> {
+    use super::agent_execution::terminals::AdmissionOutcome;
+    match admit_shared_request_or_challenge(host, client_id, request)? {
+        AdmissionOutcome::Admitted => Ok(None),
+        // The calling process was proved unconfined outside its provider's
+        // sandbox (for example, after provider-side escalation). Mint a
+        // single-connection approval token so a browser CDP endpoint
+        // stays admitted across the 1-second recheck while the session lives.
+        AdmissionOutcome::AdmittedOutsideSandbox => Ok(Some(uuid::Uuid::new_v4())),
+        AdmissionOutcome::NeedsSandboxApproval(challenge) => {
+            // Release control admission while waiting on the person so shutdown,
+            // updates, and unrelated requests proceed unimpeded.
+            drop(shared.take());
+            await_sandbox_approval(host, client_id, stream, challenge)?;
+            *shared = Some(if terminal_io_request(request) {
+                gate.terminal_io()
+            } else {
+                gate.shared()
+            });
+            if stream.is_some_and(|stream| request_abandoned(stream, false)) {
+                return Err(WireFailure::Abandoned);
+            }
+            admit_shared_request_after_sandbox_approval(host, client_id, request)?;
+            Ok(Some(uuid::Uuid::new_v4()))
+        }
+    }
+}
+
 const SANDBOX_APPROVAL_POLL: Duration = Duration::from_millis(100);
 
 /// Presents `challenge` on the session's native chat pane and waits without
@@ -2220,33 +2292,8 @@ fn answer_wire_request(
         }
         None => (None, Some(gate.shared())),
     };
-    let mut sandbox_approval = None;
-    match admit_shared_request_or_challenge(host, client_id, &request)? {
-        super::agent_execution::terminals::AdmissionOutcome::Admitted => {}
-        super::agent_execution::terminals::AdmissionOutcome::AdmittedOutsideSandbox => {
-            // The calling process was proved unconfined outside its provider's
-            // sandbox (for example, after provider-side escalation). Mint a
-            // single-connection approval token so a browser CDP endpoint
-            // stays admitted across the 1-second recheck while the session lives.
-            sandbox_approval = Some(uuid::Uuid::new_v4());
-        }
-        super::agent_execution::terminals::AdmissionOutcome::NeedsSandboxApproval(challenge) => {
-            // Release control admission while waiting on the person so shutdown,
-            // updates, and unrelated requests proceed unimpeded.
-            drop(shared.take());
-            await_sandbox_approval(host, client_id, stream, challenge)?;
-            shared = Some(if terminal_io_request(&request) {
-                gate.terminal_io()
-            } else {
-                gate.shared()
-            });
-            if stream.is_some_and(|stream| request_abandoned(stream, false)) {
-                return Err(WireFailure::Abandoned);
-            }
-            admit_shared_request_after_sandbox_approval(host, client_id, &request)?;
-            sandbox_approval = Some(uuid::Uuid::new_v4());
-        }
-    }
+    let sandbox_approval =
+        admit_shared_request_or_ask(host, client_id, &gate, &mut shared, &request, stream)?;
     if let ClientRequest::Agent {
         authority,
         operation: crate::agent_execution::Operation::Submit(submit),

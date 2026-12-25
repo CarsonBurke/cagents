@@ -24,6 +24,8 @@ pub enum Purpose {
     Release,
     /// Which releases are offered to whom, and which were taken back.
     Status,
+    /// Which key signs that for now.
+    StatusKey,
 }
 
 impl Purpose {
@@ -31,6 +33,7 @@ impl Purpose {
         match self {
             Self::Release => "cagents-release",
             Self::Status => "cagents-status",
+            Self::StatusKey => "cagents-status-key",
         }
     }
 }
@@ -67,6 +70,14 @@ impl TrustedKey {
             return Err(invalid("release signing key type does not match its key"));
         }
         Ok(Self(blob))
+    }
+
+    /// The line [`Self::parse`] reads.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn line(&self) -> String {
+        let kind = PublicKey::parse(&self.0).unwrap().kind();
+        let kind = std::str::from_utf8(kind).unwrap();
+        format!("{kind} {}", STANDARD.encode(&self.0))
     }
 }
 

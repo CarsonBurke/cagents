@@ -17,7 +17,6 @@ pub(super) use spawn::{
     spawn_terminal_view_owned, validate_launch, validate_spawn_options,
 };
 pub(crate) use spawn::{send_error, spawn_terminal};
-pub(in crate::host) use upgrade::adopt_prepared_terminal;
 #[cfg(target_os = "linux")]
 pub(super) use upgrade::reconcile_reopened_terminal_authority;
 #[cfg(all(test, target_os = "linux"))]
@@ -31,6 +30,7 @@ pub(super) use upgrade::{
     retire_recovered_upgrade_chat, retire_stopped_upgrade_chat, retire_unattached_upgrade_chat,
     stopped_upgrade_reason, terminal_checkpoint, terminal_input_busy, unresolved_checkpoint,
 };
+pub(in crate::host) use upgrade::{adopt_orphaned_holder, adopt_prepared_terminal};
 #[cfg(target_os = "macos")]
 pub(super) use upgrade::{
     finish_installed_carried_terminals, parked_native_roster_matches,
@@ -83,7 +83,10 @@ use crate::{
     workspace_model::{ModelEdit, views::CapturedTerminalSource},
 };
 
-use super::delivery::{DEFAULT_CLIENT_QUEUE_CAPACITY, DeliveryQueue, Outbound};
+use super::{
+    delivery::{DEFAULT_CLIENT_QUEUE_CAPACITY, DeliveryQueue, Outbound},
+    taking_up::TakingUp,
+};
 pub(super) mod update;
 
 const EVENT_REPLAY_CAPACITY: usize = 256;
@@ -311,6 +314,7 @@ struct SharedLifecycleInner {
     /// `u64::MAX` means `None`; otherwise `Some(promotions.len() as u64)`.
     parked_update_promotions: AtomicU64,
     startup_recovery: Mutex<Option<String>>,
+    taking_up: TakingUp,
 }
 
 impl Default for SharedLifecycle {
@@ -323,6 +327,7 @@ impl Default for SharedLifecycle {
             #[cfg(target_os = "macos")]
             parked_update_promotions: AtomicU64::new(u64::MAX),
             startup_recovery: Mutex::new(None),
+            taking_up: TakingUp::default(),
         }))
     }
 }
@@ -522,8 +527,19 @@ impl SharedLifecycle {
         }
     }
 
+    /// How far a start that already answers clients has come with the sessions
+    /// it takes up.
+    pub(in crate::host) fn taking_up(&self) -> &TakingUp {
+        &self.0.taking_up
+    }
+
     pub(in crate::host) fn startup_state(&self) -> StartupState {
         let state = self.startup_state_before_publication();
+        if !matches!(state, StartupState::Retained { .. })
+            && let Some(awaiting) = self.taking_up().awaiting()
+        {
+            return StartupState::Restoring { awaiting };
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if self.publishing_startup() && state == StartupState::Ready {
             return StartupState::Restoring { awaiting: 0 };
@@ -531,12 +547,32 @@ impl SharedLifecycle {
         state
     }
 
+    /// [`Self::startup_state`], as clients are told it. "Ready" says there that
+    /// the services were tried too, so that whoever judges this version can ask
+    /// what it goes without. They start with every session settled, and go by
+    /// that.
+    pub(in crate::host) fn startup_state_for_clients(&self) -> StartupState {
+        match self.startup_state() {
+            StartupState::Ready if !self.taking_up().is_open() => {
+                StartupState::Restoring { awaiting: 0 }
+            }
+            state => state,
+        }
+    }
+
     pub(in crate::host) fn startup_state_before_publication(&self) -> StartupState {
         #[cfg(debug_assertions)]
-        if let Some(held) = super::fixture_startup_recovery::held() {
+        if let Some(held) = self.fixture_recovery() {
             return held.state();
         }
         self.startup_ownership_state()
+    }
+
+    /// The startup recovery that a development fixture has this daemon report
+    /// once it has started. The start itself doesn't go by it.
+    #[cfg(debug_assertions)]
+    fn fixture_recovery(&self) -> Option<super::fixture_startup_recovery::Held> {
+        super::fixture_startup_recovery::held().filter(|_| self.taking_up().is_open())
     }
 
     pub(in crate::host) fn startup_ready_from_state(&self) -> bool {
@@ -544,7 +580,8 @@ impl SharedLifecycle {
         if self.publishing_startup() {
             return false;
         }
-        self.startup_ownership_state() == StartupState::Ready
+        self.taking_up().awaiting().is_none()
+            && self.startup_ownership_state() == StartupState::Ready
     }
 
     pub(in crate::host) fn startup_ownership_state(&self) -> StartupState {
@@ -2307,6 +2344,7 @@ impl HostState {
     pub(super) fn chat_added(&mut self, id: TerminalId) {
         self.stopped_automation_chats.remove(&id);
         self.services.sandbox_approvals().remove_chat(id);
+        self.native_actor_outcomes.forget(id);
         self.sync_claude_settings_watch(id);
         if let (Some(work), Some(record)) = (self.services.work(), self.chats.get(&id)) {
             work.chat_added(id, record.session().launch.provider);
@@ -2759,6 +2797,7 @@ impl HostState {
         let record = self.chats.remove(&id)?;
         self.services.sandbox_approvals().remove_chat(id);
         self.claude_settings.unwatch(id);
+        self.native_actor_outcomes.forget(id);
         self.chat_work_instances.remove(&id);
         self.execution.remove_console_run_read(id);
         self.stopped_automation_chats.remove(&id);
@@ -4490,10 +4529,18 @@ impl HostState {
     /// being adopted, since each one's outcome is its own.
     pub(super) fn failed_recovery(&self) -> Option<&str> {
         #[cfg(debug_assertions)]
-        if let Some(held) = super::fixture_startup_recovery::held() {
+        if let Some(held) = self.lifecycle.fixture_recovery() {
             return Some(held.detail());
         }
         self.startup_recovery.as_deref()
+    }
+
+    /// Whether the session `id` was taken up, though others still are being. A
+    /// recovery that failed as a whole holds that one too.
+    pub(super) fn is_back(&self, id: TerminalId) -> bool {
+        self.failed_recovery().is_none()
+            && (self.terminals.contains_key(&id) || self.chats.contains_key(&id))
+            && !self.startup_custody_contains(id)
     }
 
     /// Whether a terminal this daemon was asked to start runs, or may yet.

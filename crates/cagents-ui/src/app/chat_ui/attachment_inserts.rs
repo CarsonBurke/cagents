@@ -4059,6 +4059,34 @@ pub(super) mod tests {
         assert_eq!(runtime.composer_note(), Some(note.as_str()));
     }
 
+    /// Sent again while the first files are still on their way, the message
+    /// waits for them once more, so nothing goes on asking for that.
+    #[test]
+    fn sending_again_before_the_attachments_land_ends_the_request_to() {
+        let _admission = attachment_draft::test_admission();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_for_provider(&mut app, Provider::Claude, Some("sent-again"));
+        let target = chat_runtime(&app, card).target;
+        let (worker, lease) = attachment_draft::admit_drop().unwrap();
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        Arc::make_mut(&mut runtime.snapshot)
+            .capabilities
+            .attachments = true;
+        let _loading = runtime.begin_dropped_attachments(worker, lease);
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.note_drop("Left out third.txt.".into(), true, false, None);
+        runtime.settle_composer_note();
+        let note = format!("Left out third.txt. {SEND_AGAIN}");
+        assert_eq!(runtime.composer_note(), Some(note.as_str()));
+        assert!(!runtime.attachment_inserts.admission.has_pending_send());
+
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.attachment_inserts.admission.has_pending_send());
+        assert_eq!(runtime.composer_note(), None);
+    }
+
     #[test]
     fn a_failed_drop_worker_keeps_paths_and_urls_in_the_draft() {
         let _admission = attachment_draft::test_admission();

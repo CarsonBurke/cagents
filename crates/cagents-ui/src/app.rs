@@ -2068,6 +2068,7 @@ impl Application for Cagents {
         app.refresh_sidebar_channels();
         let worktree_owners = app.refresh_sidebar_worktree_panes();
         app.start_notifications();
+        app.follow_updates();
         let mut tasks = vec![
             scope,
             worktree_owners,
