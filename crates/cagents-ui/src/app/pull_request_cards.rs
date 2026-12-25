@@ -358,6 +358,7 @@ impl Cagents {
             action
         };
         let narrow = narrow_review(self.pull_request_card_width(card));
+        let holds_keyboard = self.card_holds_keyboard(card);
         let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) else {
             return Task::none();
         };
@@ -416,6 +417,15 @@ impl Cagents {
                 .map(cosmic::Action::App),
         ];
         tasks.extend(applied.repository_tasks.into_iter().map(repository_task));
+        // Someone typing in another pane goes on there.
+        if holds_keyboard {
+            tasks.push(
+                applied
+                    .focus
+                    .map(move |action| Message::PullRequestReview { card, action })
+                    .map(cosmic::Action::App),
+            );
+        }
         let selection = applied
             .selection_changed
             .or_else(|| dismissed_pending.then_some(None));
