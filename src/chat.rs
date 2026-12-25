@@ -556,10 +556,17 @@ impl StartFailure {
     /// from the daemon before it. An attach-only attempt adds its own words
     /// after the daemon's.
     pub fn is_ownership_changing(&self) -> bool {
+        self.is_taking_over()
+            || self.recovery == Recovery::Retry && self.message.starts_with(OWNERSHIP_CHANGING)
+    }
+
+    /// Whether the daemon refused this only because it has yet to take the
+    /// chat over from the daemon before it.
+    pub fn is_taking_over(&self) -> bool {
         self.recovery == Recovery::Retry
-            && [OWNERSHIP_CHANGING, crate::terminal_ipc::DAEMON_TAKING_OVER]
-                .iter()
-                .any(|refusal| self.message.starts_with(refusal))
+            && self
+                .message
+                .starts_with(crate::terminal_ipc::DAEMON_TAKING_OVER)
     }
 
     pub fn retry(message: impl Into<String>) -> Self {

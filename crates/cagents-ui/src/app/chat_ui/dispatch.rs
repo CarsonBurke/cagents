@@ -190,7 +190,7 @@ impl Cagents {
                     result
                         .as_ref()
                         .and_then(|result| result.as_ref().err())
-                        .map(|failure| failure.recovery)
+                        .cloned()
                 }),
                 self.chat_ui
                     .attempt(target.card)

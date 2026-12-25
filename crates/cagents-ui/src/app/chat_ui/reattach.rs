@@ -99,6 +99,8 @@ enum Step {
 struct Lost {
     /// Attempts made since the connection last held.
     attempts: usize,
+    /// When the connection was lost, or its daemon last answered again.
+    since: Instant,
     step: Step,
     /// A due reconnect may use only the same registry and pane generation
     /// that waited for the shared writer.
@@ -342,6 +344,7 @@ impl Cagents {
                     .is_ok_and(|endpoint| !endpoint.is_remote()));
         let lost = self.chat_ui.reattach.chats.entry(card).or_insert(Lost {
             attempts: 0,
+            since: now,
             step: Step::Held(now),
             waiting_for_workspace: None,
             attach_only: false,
@@ -360,6 +363,7 @@ impl Cagents {
             // The attempt to come answers this loss.
             Step::Waiting(_) | Step::GaveUp { .. } => {}
             Step::Held(since) => {
+                lost.since = now;
                 lost.returning = false;
                 lost.coming_up = coming_up;
                 lost.quiet_until = quiet.then(|| now + UNMENTIONED);
@@ -602,6 +606,7 @@ impl Cagents {
             }
             let lost = self.chat_ui.reattach.chats.entry(card).or_insert(Lost {
                 attempts: 0,
+                since: now,
                 step: Step::GaveUp { again: true },
                 waiting_for_workspace: None,
                 attach_only: false,
@@ -613,6 +618,7 @@ impl Cagents {
             });
             // Whatever it waited on answers again; its next attempt says
             // whether it still does.
+            lost.since = now;
             lost.away = false;
             lost.stopped = false;
             match lost.step {
@@ -681,10 +687,14 @@ impl Cagents {
     pub(super) fn reattach_answered(
         &mut self,
         target: Target,
-        refused: Option<chat::Recovery>,
+        refused: Option<chat::StartFailure>,
         current: bool,
         now: Instant,
     ) -> Task<Message> {
+        let taking_over = refused
+            .as_ref()
+            .is_some_and(chat::StartFailure::is_taking_over);
+        let refused = refused.map(|failure| failure.recovery);
         let card = target.card;
         // A start that waits on a receipt of its own answers again later, and
         // so does the one an attempt was handed on to, as when its card's
@@ -773,6 +783,13 @@ impl Cagents {
                 // reader's to do. Should something else start it, the daemon
                 // answering again asks once more.
                 lost.step = Step::GaveUp { again: true };
+            } else if taking_over && now.saturating_duration_since(lost.since) < UNMENTIONED {
+                // The daemon held the attempt for as long as it could and
+                // takes up one chat after another, so any moment may be this
+                // one's. Longer and longer delays would find it back late, so
+                // the attempt counts for none of them.
+                lost.attempts = lost.attempts.saturating_sub(1);
+                lost.step = Step::Waiting(now + DELAYS[0]);
             } else if let Some(delay) = DELAYS.get(lost.attempts).filter(|_| again) {
                 lost.step = Step::Waiting(now + *delay);
             } else if again && away {
@@ -1691,6 +1708,49 @@ pub(super) mod tests {
         answer_start(&mut app, target, Ok(handle));
         let runtime = chat_runtime(&app, card);
         assert!(!runtime.disconnected && !runtime.rejoin.follows());
+    }
+
+    /// A daemon that takes chats over holds an attempt for a while, then says to
+    /// ask again. Any moment may be the chat's, so the next attempt follows soon
+    /// however often that was the answer, and other refusals still find all their
+    /// delays. One that goes on saying so is asked less and less often.
+    #[test]
+    fn a_chat_still_being_taken_over_is_asked_for_again_soon() {
+        let taking_over = format!(
+            "{} fixture: only attaches",
+            crate::terminal_ipc::DAEMON_TAKING_OVER
+        );
+        for shown_before in [true, false] {
+            let mut app = test_app();
+            let card = if shown_before {
+                let card = live_chat_for_provider(&mut app, Provider::Claude, Some(THREAD));
+                lose_quietly(&mut app, card, Instant::now());
+                card
+            } else {
+                first_attach_refused(&mut app, &taking_over)
+            };
+            let still = |app: &mut Cagents, delay: Duration| {
+                make_attempt(app, card);
+                let target = attempt(app, card).expect("an attempt is out");
+                let refused = Instant::now();
+                let refusal = chat::StartFailure::retry(taking_over.as_str());
+                answer_start(app, target, Err(refusal));
+                let due = app.chat_ui.reattach.due(card).expect("another attempt");
+                assert!(due >= refused + delay && due <= Instant::now() + delay);
+            };
+            for _ in 0..=DELAYS.len() {
+                still(&mut app, DELAYS[0]);
+            }
+            assert_eq!(app.chat_ui.reattach.attempts(card), Some(0));
+            make_attempt(&mut app, card);
+            refuse_then_wait(&mut app, card, DELAYS[1]);
+            still(&mut app, DELAYS[0]);
+
+            let lost = app.chat_ui.reattach.chats.get_mut(&card);
+            lost.expect("a chat on its way back").since =
+                Instant::now().checked_sub(UNMENTIONED).unwrap();
+            still(&mut app, DELAYS[2]);
+        }
     }
 
     /// Its attempts end as those of any chat do, and none of them may start
