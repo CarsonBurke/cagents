@@ -97,6 +97,23 @@ pub enum Request {
     },
 }
 
+impl Request {
+    /// Whether asking twice does no more than asking once.
+    pub fn only_reads(&self) -> bool {
+        matches!(
+            self,
+            Self::List { .. }
+                | Self::Show { .. }
+                | Self::History { .. }
+                | Self::Proposals { .. }
+                | Self::Proposal { .. }
+                | Self::ShowRun { .. }
+                | Self::Find { .. }
+                | Self::PendingRunConfirmations { .. }
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Response {
     Listed(#[serde(with = "versioned")] Vec<Summary>),
