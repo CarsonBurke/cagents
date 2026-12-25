@@ -2589,7 +2589,7 @@ if os.environ['CAGENTS_TEST_RECOVERY_FAILURE']=='start-nonzero-with-service': sy
     ) {
         assert!(settled.is_ok(), "{settled:?}");
         assert!(matches!(settled, Ok(Handoff::NoDaemon)), "{settled:?}");
-        assert!(job.message.contains("will start at graphical login"));
+        assert_eq!(job.message, NO_DAEMON_INSTALLED);
         assert!(!root.path().join("start-attempts").exists());
         let receipt: recovery::Receipt = serde_json::from_slice(
             &fs::read(recovery::outcome_path(root.path(), &job.id)).unwrap(),
@@ -2639,7 +2639,7 @@ if os.environ['CAGENTS_TEST_RECOVERY_FAILURE']=='start-nonzero-with-service': sy
     if let Some((path, bytes)) = prepared {
         if failure == "absent-source-with-prepared-checkpoint" {
             assert!(settled.is_err());
-            assert!(!job.message.contains("will start at graphical login"));
+            assert_ne!(job.message, NO_DAEMON_INSTALLED);
             assert!(!root.path().join("start-attempts").exists());
             assert_eq!(fs::read(path).unwrap(), bytes);
             return;

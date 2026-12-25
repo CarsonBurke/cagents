@@ -144,7 +144,7 @@ impl ManagerNamespace {
         })
     }
 
-    fn enroll(&self, pid: u32, divide: bool) -> io::Result<Enrolled> {
+    fn enroll(&self, pid: u32, scope: Scope) -> io::Result<Enrolled> {
         #[cfg(any(test, feature = "test-support"))]
         let _fixture_admission = {
             let admission = fixture_enrollment_admission(
@@ -158,7 +158,7 @@ impl ManagerNamespace {
             }
             admission
         };
-        enroll_proven_process(pid, divide, || self.procfs.cgroup(pid))
+        enroll_proven_process(pid, scope, || self.procfs.cgroup(pid))
     }
 }
 
@@ -388,15 +388,15 @@ impl HostedScope {
         }
     }
 
-    fn enroll(self, pid: u32, divide: bool) -> io::Result<Enrolled> {
-        with_verified_manager(Ok(self.0), |manager| manager.enroll(pid, divide))
+    fn enroll(self, pid: u32, scope: Scope) -> io::Result<Enrolled> {
+        with_verified_manager(Ok(self.0), |manager| manager.enroll(pid, scope))
     }
 
     /// Enroll a holder or the trusted stage of a direct provider. Splitting
     /// the scope is for OOM isolation. It can fail as long as the process
     /// still belongs to the confirmed session scope.
     pub fn enroll_divided(self, pid: u32) -> io::Result<(String, Option<ProviderScope>)> {
-        let enrolled = self.enroll(pid, true)?;
+        let enrolled = self.enroll(pid, Scope::DividedSession)?;
         let scope = &enrolled.membership;
         let divided = if enrolled.delegated {
             ProviderScope::divide(scope, pid)
@@ -427,7 +427,7 @@ impl HostedScope {
 
 pub fn enroll_hosted_holder() -> io::Result<()> {
     if let Some(scope) = HostedScope::for_launch()? {
-        scope.enroll(std::process::id(), false)?;
+        scope.enroll(std::process::id(), Scope::Session)?;
     }
     Ok(())
 }
@@ -437,10 +437,43 @@ pub fn enroll_current_process() -> io::Result<()> {
     if !manager_available() {
         return Ok(());
     }
-    let pid = std::process::id();
+    enroll_daemon(std::process::id())
+}
+
+fn enroll_daemon(pid: u32) -> io::Result<()> {
     with_verified_manager(ManagerNamespace::connect(), |manager| {
-        manager.enroll(pid, false).map(drop)
+        manager.enroll(pid, Scope::Daemon).map(drop)
     })
+}
+
+/// What a scope is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scope {
+    /// The background service.
+    Daemon,
+    Session,
+    /// A session whose provider and commands get leaves of their own.
+    DividedSession,
+}
+
+impl Scope {
+    /// Whatever is in a session's scope counts as part of that session (see
+    /// [`in_session_scope`]). The service must not be in one: the updates it
+    /// starts stay in its scope, and act for the person.
+    fn unit(self) -> String {
+        let holds = match self {
+            Self::Daemon => "cagentsd",
+            Self::Session | Self::DividedSession => "cagents-session",
+        };
+        format!("{holds}-{}.scope", uuid::Uuid::new_v4())
+    }
+
+    fn requests(self) -> &'static [&'static [&'static str]] {
+        match self {
+            Self::Daemon | Self::Session => WHOLE_SCOPE,
+            Self::DividedSession => DIVIDED_SCOPE,
+        }
+    }
 }
 
 /// A confirmed scope membership, and whether systemd delegated the scope.
@@ -486,12 +519,11 @@ const WHOLE_SCOPE: &[&[&str]] = &[&["OOMPolicy", "s", "continue"], &[]];
 /// forms older systemd accepts too, down to the undelegated scope.
 fn enroll_proven_process(
     pid: u32,
-    divide: bool,
+    scope: Scope,
     membership: impl Fn() -> io::Result<String>,
 ) -> io::Result<Enrolled> {
-    let requests: &[&[&str]] = if divide { DIVIDED_SCOPE } else { WHOLE_SCOPE };
-    first_accepted(requests, |properties| {
-        let unit = format!("cagents-session-{}.scope", uuid::Uuid::new_v4());
+    first_accepted(scope.requests(), |properties| {
+        let unit = scope.unit();
         #[cfg(test)]
         tests::requested(&unit);
         match enroll_with(
@@ -928,7 +960,7 @@ mod tests {
                         .spawn()
                         .unwrap();
                     let enrolled = with_verified_manager(ManagerNamespace::connect(), |manager| {
-                        enroll_proven_process(child.id(), false, || {
+                        enroll_proven_process(child.id(), Scope::Session, || {
                             manager.procfs.cgroup(child.id())
                         })
                         .map(drop)
@@ -991,9 +1023,9 @@ mod tests {
             thread::sleep(POLL);
         }
         REQUESTED.with(|requested| requested.borrow_mut().clear());
-        for divide in [false, true] {
+        for scope in [Scope::Daemon, Scope::Session, Scope::DividedSession] {
             let enrolled = with_verified_manager(ManagerNamespace::connect(), |manager| {
-                enroll_proven_process(pid, divide, || manager.procfs.cgroup(pid)).map(drop)
+                enroll_proven_process(pid, scope, || manager.procfs.cgroup(pid)).map(drop)
             });
             assert!(enrolled.is_err(), "an exited process was enrolled");
         }
@@ -1012,6 +1044,32 @@ mod tests {
             );
         }
     }
+
+    /// What the service starts, such as an update, is in its scope too, and
+    /// must not count as something a chat or terminal runs.
+    #[test]
+    fn what_the_service_starts_is_not_part_of_a_session() {
+        assert!(manager::is_session_scope(&Scope::Session.unit()));
+        assert!(manager::is_session_scope(&Scope::DividedSession.unit()));
+        assert!(!manager::is_session_scope(&Scope::Daemon.unit()));
+        if !manager_available() {
+            eprintln!("service scope unqualified: OS user manager unavailable");
+            return;
+        }
+        let mut service = Command::new("sleep").arg("60").spawn().unwrap();
+        let pid = service.id();
+        let enrolled = enroll_daemon(pid).and_then(|()| cgroup(pid));
+        let session = in_session_scope(pid);
+        service.kill().unwrap();
+        service.wait().unwrap();
+        let scope = enrolled.unwrap();
+        assert!(
+            scope.rsplit('/').next().unwrap().starts_with("cagentsd-"),
+            "{scope}"
+        );
+        assert!(!session.unwrap(), "{scope}");
+    }
+
     #[test]
     fn unproved_manager_never_attempts_numeric_pid_enrollment() {
         for error in [libc::ENOPROTOOPT, libc::EPERM, libc::EACCES, libc::ENOENT] {
