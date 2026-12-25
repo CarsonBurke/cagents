@@ -49,9 +49,12 @@ fn every_released_helper_is_read_whole() {
             assert!(!snapshot.items.is_empty());
         }
         let resident: Resident = whole(version, &waiting["state"]);
-        assert!(resident.waiting);
-        assert_eq!(resident.requests[0].kind, RequestKind::Plan);
-        assert_eq!(resident.requests[0].actions.len(), 3);
+        let [asked] = resident.requests.as_slice() else {
+            panic!("the plan of {version} waits for its approval")
+        };
+        assert_eq!(asked.kind, RequestKind::Plan);
+        assert_eq!(asked.actions.len(), 3);
+        assert_eq!(resident.request_readings[&asked.id].answers.len(), 2);
         let outcomes: Vec<OutboxEntry> = whole(version, &finished["outbox_unacked"]);
         assert!(outcomes.iter().any(|entry| matches!(
             entry.update,
@@ -137,15 +140,15 @@ fn a_request_read_in_part_says_so_and_waits_for_a_person() {
         "answers": {"allow": "Allow", "deny": "Refuse"},
     });
     let read = |request: &Value| {
-        let mut told = waiting_snapshot();
+        let mut told = answers(RELEASED[0].1, "asks")["state"].clone();
         told["requests"] = json!([request]);
         told["request_readings"] = json!({"toolu_1": reading});
-        super::read::<Snapshot>(told).unwrap()
+        super::read::<Resident>(told).unwrap()
     };
     let asked: Request = serde_json::from_value(known.clone()).unwrap();
     let whole = read(&known);
     assert_eq!(whole.requests, [asked.clone()]);
-    let quick = |read: &Snapshot| {
+    let quick = |read: &Resident| {
         read.requests[0]
             .summary(None, read.request_readings.get("toolu_1"))
             .unwrap()
