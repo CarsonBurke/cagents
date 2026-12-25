@@ -1781,13 +1781,14 @@ thing its agent said, or why the run failed.
 
 Answer a run's question in its chat, or with `cagents agent requests` and `cagents
 agent answer`; other items go on meanwhile, with at most 8 runs open. An item waits
-while another agent is working in its worktree or needs you there, and while
-subagents of the run before it are still at work. A row that waits for more than its
-turn says that it is held up, or that it waits for an automation to be on, and
-hovering over it says why. While an item waits you can move it or take it off the
-queue; while an agent works on it, choose **Stop its run** first. The queue is kept
-when cagents restarts. An item whose pull request merged or closed before its turn
-is marked finished without a run. Finished items stay listed for 30 days.
+while another agent is working in its worktree or needs you there, while one a usage
+limit stopped there is to go on by itself, and while subagents of the run before it
+are still at work. A row that waits for more than its turn says that it is held up, or
+that it waits for an automation to be on, and hovering over it says why. While an item
+waits you can move it or take it off the queue; while an agent works on it, choose
+**Stop its run** first. The queue is kept when cagents restarts. An item whose pull
+request merged or closed before its turn is marked finished without a run. Finished
+items stay listed for 30 days.
 
 Turning the automation off, or changing it, leaves what waits in the queue. Like
 others that something starts, it can't be run by hand, and only you can set one
@@ -2293,9 +2294,10 @@ it.
 Opening an image shows it over the chat. An outline shows that a key brought the
 keyboard to it, and the line below the image says which keys act there. **Left**
 and **Right** go through the images beside it, or through all the pictures of
-the answer it is in, and **Tab** goes on to the commands above it. **Escape**
-closes it, from the message box too. Closed with a key, it returns the keyboard
-to the thumbnail a key opened it from, and brings that back into view.
+the answer it is in, with any that arrive while it is open, and **Tab** goes on
+to the commands above it. **Escape** closes it, from the message box too. Closed
+with a key, it returns the keyboard to the thumbnail a key opened it from, and
+brings that back into view.
 
 cagents keeps the images you attach, up to 4096 of them and 2 GiB on each computer.
 When that is full, new ones are refused; none is deleted by itself. To make room,
