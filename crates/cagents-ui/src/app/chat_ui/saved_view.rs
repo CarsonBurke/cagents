@@ -1195,6 +1195,7 @@ mod tests {
         };
         let handle = saved(&app, card, page(200..328));
         answer(&mut app, view, Ok(handle));
+        preparation::drain_fixture(chat_runtime_mut(&mut app, card));
         chat_runtime(&app, card)
             .scroll_memory
             .save_window(None, &[&id(205), &id(206)]);
@@ -1244,6 +1245,9 @@ mod tests {
         let runtime = chat_runtime(&app, card);
         assert!(runtime.kept_place.is_none());
         assert_eq!(runtime.snapshot.items[0].id, id(173));
+        for index in [205, 206] {
+            assert!(!runtime.cache[&id(index)].placeholder, "it stays drawn");
+        }
         assert_eq!(
             runtime.scroll_memory.reading_rows(None),
             HashSet::from([id(205), id(206)])
@@ -2263,6 +2267,9 @@ mod tests {
         let runtime = chat_runtime(&app, card);
         assert!(runtime.kept_place.is_none());
         assert_eq!(runtime.snapshot.items.len(), 3);
+        for id in ["ask", "answer"] {
+            assert!(!runtime.cache[id].placeholder, "{id} stays drawn");
+        }
         assert!(runtime.scroll_memory.follows_end());
     }
 
