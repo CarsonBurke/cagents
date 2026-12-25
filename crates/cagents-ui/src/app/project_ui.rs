@@ -119,8 +119,10 @@ pub struct State {
     pub(super) acknowledged_merged_worktree_notices: BTreeMap<WorktreeId, String>,
     /// What the daemon says deleting each worktree would lose.
     deletion_checks: Checks,
-    /// Where finished deletions saved unsaved work, for the notice that
-    /// reports them, since the last time none was running.
+    /// The finished deletions, for the notice that reports them, since the
+    /// last time none was running.
+    pub(super) deleted: Vec<worktree_deletion::Gone>,
+    /// Where they saved what they held.
     pub(super) saved_work: Vec<worktree_restore::Deleted>,
     pub(super) restorable: worktree_restore::Offers,
     editors: Vec<crate::external_editor::Editor>,
@@ -327,9 +329,20 @@ impl State {
         target
     }
 
-    /// Answers the question about `worktree`, as the daemon would.
+    /// Lets the open question about a deletion have been up for long enough to
+    /// be answered.
+    #[cfg(test)]
+    pub(super) fn let_deletion_question_be_read(&mut self) {
+        if let Some(dialog) = &mut self.dialog {
+            dialog.opened -= super::branch_ui::DOUBLE_PRESS;
+        }
+    }
+
+    /// Answers the question about `worktree`, as the daemon would, for a person
+    /// who then reads it.
     #[cfg(test)]
     pub(super) fn answer_deletion_check(&mut self, worktree: WorktreeId, answer: Answer) {
+        self.let_deletion_question_be_read();
         let check = self.deletion_checks.ask(worktree);
         self.deletion_checks.answered(worktree, check, answer);
     }
@@ -466,9 +479,23 @@ struct Dialog {
     /// give one, or when the worktree is on another branch now, the review's
     /// default stands.
     delete_branch: Option<(String, bool)>,
+    /// The number of the check that was still under way when Delete was
+    /// pressed. Its answer, and no other's, carries the deletion out, and only
+    /// if there is nothing to show first; see
+    /// [`Cagents::settle_deletion_press`].
+    delete_when_answered: Option<u64>,
+    /// When the question came up, or last answered an early press with something
+    /// to read.
+    opened: Instant,
 }
 
 impl Dialog {
+    /// Whether a press now can still belong to the double click, or the two
+    /// quick Enters, that opened the question, which nobody has read yet.
+    fn just_opened(&self) -> bool {
+        self.opened.elapsed() < super::branch_ui::DOUBLE_PRESS
+    }
+
     /// `project` knows the pull requests that would lose the branch they merge
     /// into here, so such a branch goes only when the person says so.
     fn deletes_branch(
@@ -1594,7 +1621,7 @@ impl Cagents {
                         return self.run_worktree_deletion(target, capture);
                     }
                     if running.started_at.elapsed() > Duration::from_secs(45) {
-                        let reason = "A terminal or chat did not finish starting; close or retry its card, then retry deletion.".to_owned();
+                        let reason = "A terminal or chat in it didn't finish starting. Close its pane or start it again, then delete the worktree again.".to_owned();
                         let failure = Failure::retry(reason);
                         self.status = Some(deletion_notice(&target, &failure));
                         if let Some(id) = target.worktree
@@ -2075,7 +2102,7 @@ impl Cagents {
                     .deletion_checks
                     .answered(worktree, check, answer)
                 {
-                    return self.yield_deletion_focus();
+                    return self.settle_deletion_press(worktree, check);
                 }
             }
             Action::CheckDeletionAgain => {
@@ -2109,6 +2136,9 @@ impl Cagents {
                 let Some(dialog) = &self.project_ui.dialog else {
                     return Task::none();
                 };
+                if dialog.just_opened() {
+                    return Task::none();
+                }
                 let target = dialog.target.clone();
                 // Git here would remove this computer's checkout at that path.
                 if self.refuse_project_elsewhere(target.project) {
@@ -2133,6 +2163,10 @@ impl Cagents {
                     answer.consent(delete_branch)
                 });
                 let Some(consent) = consent else {
+                    let pending = self.pending_deletion_check();
+                    if let Some(dialog) = &mut self.project_ui.dialog {
+                        dialog.delete_when_answered = pending;
+                    }
                     return Task::none();
                 };
                 // Confirmed is registered: the row reports the deletion from
@@ -2339,6 +2373,7 @@ impl Cagents {
                                 }
                             };
                         self.persist();
+                        let snapshot = done.saved.as_ref().and_then(|saved| saved.refname.clone());
                         self.project_ui.saved_work.extend(done.saved.map(|saved| {
                             worktree_restore::Deleted {
                                 project: target.project,
@@ -2347,12 +2382,23 @@ impl Cagents {
                                 saved,
                             }
                         }));
-                        let deleted = self.project_ui.saved_work.clone();
+                        let latest = worktree_deletion::Gone {
+                            project: target.project,
+                            label: target.label.clone(),
+                            branch: done.branch,
+                            snapshot,
+                        };
+                        let saved = self.project_ui.saved_work.clone();
                         let notice = worktree_deletion::report(
-                            &worktree_restore::saved(&deleted),
-                            &done.branch,
+                            &self.project_ui.deleted,
+                            &latest,
+                            &worktree_restore::saved(&saved),
                         );
-                        self.status = Some(self.offer_worktree_restore(notice, deleted));
+                        self.project_ui.deleted.push(latest);
+                        if notice.severity == NoticeSeverity::Success {
+                            self.resolve_notice(NoticeKey::WorktreesDeleted);
+                        }
+                        self.status = Some(self.offer_worktree_restore(notice, saved));
                         if kept {
                             self.report_kept_chat_work();
                         }
@@ -2431,6 +2477,8 @@ impl Cagents {
             failure,
             changed,
             delete_branch,
+            delete_when_answered: None,
+            opened: Instant::now(),
         });
         let focus =
             iced::widget::operation::focus(self.project_dialog_focus()).map(cosmic::Action::App);
@@ -2454,6 +2502,7 @@ impl Cagents {
         self.resolve_notice(NoticeKey::WorktreeDelete(id));
         let capture = self.capture_worktree_removal(&target);
         if !self.project_ui.deletion_running() {
+            self.project_ui.deleted.clear();
             self.project_ui.saved_work.clear();
         }
         self.project_ui.deletions.insert(
@@ -3157,7 +3206,8 @@ impl Cagents {
 
     /// Whether a question about deleting `worktrees` may keep the keyboard on
     /// Delete: nothing would be lost that whoever asked may not know of. So it
-    /// may until every review is in, as Delete can't be pressed before.
+    /// may until every review is in: Delete pressed before that goes ahead only
+    /// if there is nothing to show.
     pub(super) fn worktree_deletion_expected(&self, worktrees: &[(WorktreeId, &Path)]) -> bool {
         !self.worktree_deletion_refused(worktrees.iter().map(|(id, _)| *id))
             && self
@@ -3171,6 +3221,71 @@ impl Cagents {
         mut worktrees: impl Iterator<Item = WorktreeId>,
     ) -> bool {
         worktrees.any(|worktree| self.project_ui.deletion_checks.answer(worktree).is_none())
+    }
+
+    /// The check the open question waits for, if Delete may be pressed before
+    /// its answer. Not on a second look at a worktree that changed: that one is
+    /// for reading.
+    fn pending_deletion_check(&self) -> Option<u64> {
+        let dialog = self.project_ui.dialog.as_ref()?;
+        if dialog.changed || dialog.blocker.is_some() {
+            return None;
+        }
+        self.project_ui
+            .deletion_checks
+            .pending(dialog.target.worktree?)
+    }
+
+    /// Carries out a Delete that was pressed while `check` was under way, now
+    /// that it is answered. This deletes someone's folder, so it goes ahead
+    /// only if the answer holds nothing they haven't been shown. Otherwise the
+    /// question shows what it found and waits to be pressed again.
+    fn settle_deletion_press(&mut self, worktree: WorktreeId, check: u64) -> Task<Message> {
+        let pressed = self
+            .project_ui
+            .dialog
+            .as_mut()
+            .filter(|dialog| dialog.target.worktree == Some(worktree))
+            .and_then(|dialog| dialog.delete_when_answered.take());
+        if pressed != Some(check) {
+            return self.yield_deletion_focus();
+        }
+        if self.deletion_has_nothing_to_show() {
+            // It looks at every precondition again.
+            return self.handle_project_action(Action::ConfirmDelete);
+        }
+        // Another press on its way was made before this could be read.
+        if let Some(dialog) = &mut self.project_ui.dialog {
+            dialog.opened = Instant::now();
+        }
+        self.yield_deletion_focus()
+    }
+
+    /// Whether the finished question would tell the person nothing that they
+    /// need to know or decide: neither the daemon's answer nor this window has
+    /// something that is lost, stopped or refused.
+    fn deletion_has_nothing_to_show(&self) -> bool {
+        let Some(dialog) = &self.project_ui.dialog else {
+            return false;
+        };
+        let Some(worktree) = dialog.target.worktree else {
+            return false;
+        };
+        let telling = worktree_deletion::Telling::Alone {
+            branch_offered: false,
+        };
+        !dialog.changed
+            && dialog.blocker.is_none()
+            && self
+                .project_ui
+                .deletion_checks
+                .answer(worktree)
+                .is_some_and(worktree_deletion::nothing_to_show)
+            && self
+                .worktree_deletion_costs(&[(worktree, &dialog.target.path)], telling)
+                .is_some_and(|costs| {
+                    costs.reviewed.lost.is_empty() && costs.lost.is_empty() && !costs.terminals
+                })
     }
 
     /// Takes the keyboard from the open question's Delete to its Cancel once a
@@ -3252,17 +3367,15 @@ impl Cagents {
             let mut rows = vec![
                 design::title("Remove project from cagents?").into(),
                 super::notice_body(&removal.name),
-                super::notice_detail(
+                super::notice_detail(super::display_path(
                     removal
                         .project
                         .and_then(|id| self.sidebar_model.project(id))
                         .map_or_else(
                             || crate::workspace_model::primary_checkout(&removal.repository),
                             |project| project.folder(),
-                        )
-                        .display()
-                        .to_string(),
-                ),
+                        ),
+                )),
                 super::notice_body(removal_note(1, count)),
                 super::notice_detail(self.project_removal_kept(removal)),
             ];
@@ -3294,11 +3407,13 @@ impl Cagents {
         let mut rows: Vec<Element<'_, Message>> = vec![
             design::title("Delete worktree?").into(),
             super::notice_body(&target.label),
-            super::notice_detail(target.path.display().to_string()),
+            super::notice_detail(super::display_path(&target.path)),
         ];
         let answer = target
             .worktree
             .and_then(|worktree| self.project_ui.deletion_checks.answer(worktree));
+        let pending = self.pending_deletion_check();
+        let waiting = pending.is_some() && dialog.delete_when_answered == pending;
         // What a deletion would lose says nothing while it cannot run.
         let refusal = dialog
             .blocker
@@ -3314,6 +3429,10 @@ impl Cagents {
             rows.push(check_again_control(Message::ProjectUi(
                 Action::CheckDeletionAgain,
             )));
+        } else if waiting {
+            rows.push(super::notice_detail(
+                "Checking what would be lost. The worktree is deleted if there is nothing to tell you.",
+            ));
         } else if let Some(worktree) = target.worktree {
             let offered = answer
                 .and_then(Answer::review)
@@ -3334,7 +3453,12 @@ impl Cagents {
         }
         // `ConfirmDelete` checks every precondition again first.
         let deletable = workspace_hold.is_none() && dialog.blocker.is_none();
-        let ready = deletable && answer.is_some_and(|answer| answer.consent(false).is_some());
+        // Pressed during the check, Delete waits for the answer.
+        let ready = deletable
+            && match answer {
+                Some(answer) => answer.consent(false).is_some(),
+                None => pending.is_some() && !waiting,
+            };
         let confirm = crate::ui_controls::button::destructive("Delete worktree")
             .instead(
                 "Delete permanently",

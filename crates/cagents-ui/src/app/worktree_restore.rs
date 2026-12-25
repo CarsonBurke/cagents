@@ -88,6 +88,15 @@ fn report(results: &[(Deleted, Result<Restored, Unrestored>)]) -> TransientNotic
                 back.push(deleted.clone());
                 let note = restored.note.as_ref();
                 notes.extend(note.map(|note| format!("{}: {note}.", deleted.label)));
+                // Said of one that is alone in the message itself.
+                if results.len() > 1
+                    && let Some(ignored) = &deleted.saved.ignored
+                {
+                    notes.push(format!(
+                        "{}: its ignored files didn't come back: {ignored}.",
+                        deleted.label
+                    ));
+                }
                 continue;
             }
             Err(Unrestored::Unanswered(error)) => {
@@ -101,14 +110,34 @@ fn report(results: &[(Deleted, Result<Restored, Unrestored>)]) -> TransientNotic
         }
     }
     if reasons.is_empty() {
-        let notice = TransientNotice::success(
+        // No snapshot has them, so they are to be made or copied again.
+        let left_out = match &back[..] {
+            [one] => one
+                .saved
+                .ignored
+                .as_ref()
+                .map(|ignored| format!(", but not its ignored files: {ignored}")),
+            several => several
+                .iter()
+                .any(|deleted| deleted.saved.ignored.is_some())
+                .then(|| ", but not their ignored files".to_owned()),
+        };
+        let mut notice = TransientNotice::success(
             Raised::Asked,
-            format!("Restored {}{}.", named(&back), with_work(&back)),
+            format!(
+                "Restored {}{}{}.",
+                named(&back),
+                with_work(&back),
+                left_out.as_deref().unwrap_or_default()
+            ),
         );
+        if left_out.is_some() || !notes.is_empty() {
+            notice = notice.until_dismissed();
+        }
         return if notes.is_empty() {
             notice
         } else {
-            notice.with_details(notes.join("\n")).until_dismissed()
+            notice.with_details(notes.join("\n"))
         };
     }
     let mut message = match (&back[..], &failed[..]) {
@@ -201,6 +230,13 @@ impl Cagents {
                 self.project_ui
                     .saved_work
                     .retain(|saved| !deleted.contains(saved));
+                self.project_ui.deleted.retain(|gone| {
+                    !deleted.iter().any(|deleted| {
+                        deleted.project == gone.project
+                            && deleted.label == gone.label
+                            && deleted.saved.refname == gone.snapshot
+                    })
+                });
                 self.status = Some(TransientNotice::progress(
                     Raised::Asked,
                     NoticeKey::WorktreeRestore(offer),

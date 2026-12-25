@@ -1,5 +1,8 @@
 use super::*;
 
+/// What a creation's journal says until Git's work is looked at.
+const GIT_FINISHED: &str = "Git finished";
+
 /// These states map to the generic journal: Prepared/Running => Pending,
 /// Created => Applied, NotCreated => RolledBack, all unresolved recovery
 /// states => NeedsReconciliation. Unknown never releases the identity lease.
@@ -732,19 +735,24 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         };
         if let Err(error) = admission {
             emit(WorktreeProgressStage::Finished);
-            let state = if error.to_string().contains("lease is occupied") {
-                WorktreeOperationState::LeaseConflict
+            return if error.to_string().contains("lease is occupied") {
+                failure_report(
+                    WorktreeOperationState::LeaseConflict,
+                    "An earlier creation of the same worktree hasn't ended".into(),
+                )
             } else {
-                WorktreeOperationState::JournalWriteFailed
+                failure_report(
+                    WorktreeOperationState::JournalWriteFailed,
+                    record_unsaved(error),
+                )
             };
-            return failure_report(state, error.to_string());
         }
         // From this commit onward every effect is recoverable through this row.
         let lease = match worktree_lease(&journal.lease_path, true) {
             Ok(lease) => lease,
             Err(error) => {
                 journal.state = WorktreeOperationState::OutcomeUnknown;
-                journal.detail = format!("Cannot establish process lease: {error}");
+                journal.detail = format!("cagents couldn't mark it as under way: {error}");
                 return finish_worktree_journal(store, &journal, &payload, created_at, &emit);
             }
         };
@@ -763,7 +771,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             emit(WorktreeProgressStage::Finished);
             return failure_report(
                 WorktreeOperationState::JournalWriteFailed,
-                error.to_string(),
+                record_unsaved(error),
             );
         }
         emit(WorktreeProgressStage::ResolvingBase);
@@ -829,7 +837,12 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 .map(|next| payload = next)
                 .map_err(|error| {
                     journal_write_failed = true;
-                    ValidationError::Io(format!("journal write failed: {error}"))
+                    process_failure(
+                        &CommandSpec::new(&self.git),
+                        ProcessFailureKind::Refused,
+                        &record_unsaved(error),
+                        false,
+                    )
                 })?;
             if let Some(consent) = &journal.pr_checkout {
                 self.fetch_reviewed_pr_creation_head(&journal.request, consent, cancellation)?;
@@ -944,7 +957,12 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 .map(|next| payload = next)
                 .map_err(|error| {
                     journal_write_failed = true;
-                    ValidationError::Io(format!("journal write failed: {error}"))
+                    process_failure(
+                        &CommandSpec::new(&self.git),
+                        ProcessFailureKind::Refused,
+                        &record_unsaved(error),
+                        false,
+                    )
                 })?;
             if cancellation.is_cancelled() {
                 return Err(process_failure(
@@ -958,8 +976,11 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             if git_locks_present(&journal.common_dir)
                 .map_err(|e| ValidationError::Io(e.to_string()))?
             {
-                return Err(ValidationError::Io(
-                    "Git lock contention; no mutation launched".into(),
+                return Err(process_failure(
+                    &resolve,
+                    ProcessFailureKind::Refused,
+                    "Another Git command is using the repository. Try again once it has finished",
+                    false,
                 )
                 .into());
             }
@@ -1031,7 +1052,12 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 .map(|next| payload = next)
                 .map_err(|error| {
                     journal_write_failed = true;
-                    ValidationError::Io(format!("journal write failed: {error}"))
+                    process_failure(
+                        &CommandSpec::new(&self.git),
+                        ProcessFailureKind::Refused,
+                        &record_unsaved(error),
+                        false,
+                    )
                 })?;
             if journal.request.track && !cancellation.is_cancelled() {
                 if let Some(consent) = &journal.pr_checkout {
@@ -1069,8 +1095,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             Ok(())
         })();
         journal.detail = match attempt {
-            Ok(()) => remote_refresh_warning
-                .unwrap_or_else(|| "Git exited; reconciling durable outcome".into()),
+            Ok(()) => remote_refresh_warning.unwrap_or_else(|| GIT_FINISHED.into()),
             Err(error) => {
                 let detail = error.to_string();
                 journal.warnings.push(repository_warning(&self.git, error));
@@ -1087,7 +1112,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             emit(WorktreeProgressStage::Finished);
             return failure_report(
                 WorktreeOperationState::JournalWriteFailed,
-                error.to_string(),
+                record_unsaved(error),
             );
         }
         // Closing our reference allows a fresh independent flock to prove that
@@ -1100,7 +1125,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 emit(WorktreeProgressStage::Finished);
                 return failure_report(
                     WorktreeOperationState::JournalWriteFailed,
-                    error.to_string(),
+                    record_unsaved(error),
                 );
             }
             self.unlock_created_worktree(&mut journal);
@@ -1162,7 +1187,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             admin_dir: None,
             outcome: None,
             warnings,
-            detail: "Prepared durable worktree request".into(),
+            detail: "It was interrupted before it was finished".into(),
         })
     }
 
@@ -1179,8 +1204,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                     && lease_file_identity(&lease).ok() != journal.lease_identity
                 {
                     journal.state = WorktreeOperationState::OutcomeUnknown;
-                    journal.detail =
-                        "Process lease identity changed; a prior child may still be live".into();
+                    journal.detail = "A Git command it started may still be running".into();
                     return;
                 }
                 Some(lease)
@@ -1190,9 +1214,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             }
             Err(error) => {
                 journal.state = WorktreeOperationState::OutcomeUnknown;
-                journal.detail = format!(
-                    "A live/orphaned child or unavailable lease prevents settlement: {error}"
-                );
+                journal.detail = format!("A Git command it started may still be running: {error}");
                 return;
             }
         };
@@ -1203,9 +1225,14 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     pub(super) fn reconcile_quiescent_worktree_journal(&self, journal: &mut WorktreeJournal) {
         match git_locks_present(&journal.common_dir) {
             Ok(false) => {}
-            result => {
+            Ok(true) => {
                 journal.state = WorktreeOperationState::OutcomeUnknown;
-                journal.detail = format!("Git lock evidence prevents settlement: {result:?}");
+                journal.detail = "Another Git command is using the repository".into();
+                return;
+            }
+            Err(error) => {
+                journal.state = WorktreeOperationState::OutcomeUnknown;
+                journal.detail = format!("The repository couldn't be read: {error}");
                 return;
             }
         }
@@ -1225,10 +1252,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 .and_then(|path| fs::canonicalize(path).ok()),
             Err(failure) => {
                 journal.state = WorktreeOperationState::OutcomeUnknown;
-                journal.detail = format!(
-                    "Could not read the repository's common directory; settlement will be \
-                     retried: {failure}"
-                );
+                journal.detail = format!("The repository couldn't be read: {failure}");
                 return;
             }
         };
@@ -1244,8 +1268,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         {
             journal.state = WorktreeOperationState::OutcomeUnknown;
             journal.detail =
-                "Canonical repository or destination identity changed; no mutation performed"
-                    .into();
+                "The repository or the worktree's folder was moved or replaced meanwhile".into();
             return;
         }
         let failure = process_failure(
@@ -1258,7 +1281,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             Ok(residual) => residual,
             Err(error) => {
                 journal.state = WorktreeOperationState::OutcomeUnknown;
-                journal.detail = format!("Read-only reconciliation failed: {error}");
+                journal.detail = format!("The repository couldn't be read: {error}");
                 return;
             }
         };
@@ -1295,7 +1318,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 if let Err(error) = source {
                     journal.state = WorktreeOperationState::OutcomeUnknown;
                     journal.detail = format!(
-                        "PR checkout source changed before settlement: {error}; inspect the retained worktree"
+                        "The pull request's branch or its settings changed meanwhile: {error}. The worktree is there; look at it before you use it"
                     );
                     journal.outcome =
                         Some(WorktreeCreationOutcome::OutcomeUnknown { failure, residual });
@@ -1309,7 +1332,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 warnings: journal.warnings.clone(),
             });
             journal.detail = if journal.warnings.is_empty() {
-                "Created; branch, registration, destination and process lease reconciled".into()
+                "Its branch and folder are there".into()
             } else {
                 format!("Created with warning: {}", journal.detail)
             };
@@ -1328,6 +1351,9 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             && residual.destination == DestinationResidualState::Absent
         {
             journal.state = WorktreeOperationState::NotCreated;
+            if journal.detail == GIT_FINISHED {
+                journal.detail = "Git finished, but the worktree isn't there".into();
+            }
             journal.outcome = Some(WorktreeCreationOutcome::NotCreated { failure });
         } else {
             journal.state = WorktreeOperationState::OutcomeUnknown;
@@ -1453,9 +1479,12 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         for operation in store.journaled_worktree_operations()? {
             let Some(mut journal) = WorktreeJournal::decode(&operation) else {
                 reports.push(WorktreeOperationReport {
-                    operation_id: operation.id, generation: operation.base_generation, request: None,
-                    state: WorktreeOperationState::MalformedPayload, outcome: None,
-                    detail: "Unsupported, malformed or identity-mismatched worktree journal; no mutation performed".into(),
+                    operation_id: operation.id,
+                    generation: operation.base_generation,
+                    request: None,
+                    state: WorktreeOperationState::MalformedPayload,
+                    outcome: None,
+                    detail: "cagents can't read its record of this creation".into(),
                     created_at_unix_ms: operation.created_at_unix_ms,
                 });
                 continue;
@@ -1490,6 +1519,11 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     }
 }
 
+/// The journal couldn't take what became of a creation, as a person reads it.
+fn record_unsaved(error: impl std::fmt::Display) -> String {
+    format!("cagents couldn't save how far this creation got: {error}")
+}
+
 fn finish_worktree_journal(
     store: &impl WorktreeOperationStore,
     journal: &WorktreeJournal,
@@ -1501,7 +1535,7 @@ fn finish_worktree_journal(
     if let Err(error) = journal.persist(store, prior) {
         report.state = WorktreeOperationState::JournalWriteFailed;
         report.outcome = None;
-        report.detail = format!("Journal settlement failed; durable recovery is required: {error}");
+        report.detail = record_unsaved(error);
     }
     emit(WorktreeProgressStage::Finished);
     report

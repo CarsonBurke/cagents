@@ -1751,7 +1751,7 @@ fn live_lease_and_orphaned_child_prevent_false_not_created() {
     assert!(
         reports[0]
             .detail
-            .starts_with("A live/orphaned child or unavailable lease prevents settlement"),
+            .starts_with("A Git command it started may still be running: "),
         "the child's inherited lease is what stops settlement, not {:?}",
         reports[0].detail
     );
