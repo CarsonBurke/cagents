@@ -273,11 +273,6 @@ pub struct Pipeline {
     format: wgpu::TextureFormat,
     cache: cryoglyph::Cache,
     atlas: Arc<RwLock<cryoglyph::TextAtlas>>,
-    /// How many times the shared atlas has been trimmed. A trim lets the
-    /// next prepare of any renderer evict glyphs no renderer has prepared
-    /// since, including those of layers another renderer is presenting
-    /// again without preparing them.
-    trims: Arc<AtomicU64>,
 }
 
 impl Pipeline {
@@ -295,7 +290,6 @@ impl Pipeline {
             format,
             cache,
             atlas: Arc::new(RwLock::new(atlas)),
-            trims: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -305,12 +299,13 @@ impl Pipeline {
 
     pub fn trim(&self) {
         self.atlas.write().expect("Write text atlas").trim();
-        let _ = self.trims.fetch_add(1, atomic::Ordering::Relaxed);
     }
 
-    /// Returns how many times the shared atlas has been trimmed.
-    pub fn trims(&self) -> u64 {
-        self.trims.load(atomic::Ordering::Relaxed)
+    /// Returns how many glyphs the shared atlas has evicted. Once a renderer
+    /// has trimmed, the next prepare of any other may evict glyphs that the
+    /// first is presenting again without preparing them.
+    pub fn evictions(&self) -> u64 {
+        self.atlas.read().expect("Read text atlas").evictions()
     }
 }
 
@@ -814,4 +809,125 @@ fn prepare(
             &mut cryoglyph::SwashCache::new(),
         )
         .map(|()| cached)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::core::alignment;
+    use crate::core::text::{
+        Alignment, Ellipsize, LineHeight, Renderer as _, Shaping, Wrapping,
+    };
+    use crate::core::{
+        Color, Font, Pixels, Point, Rectangle, Renderer as _, Size, Text,
+    };
+    use crate::graphics::{Shell, Viewport};
+    use crate::{Engine, Renderer};
+
+    use std::future::Future;
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
+    const SIZE: u32 = 128;
+
+    /// Native wgpu resolves these futures when they are first polled.
+    fn ready<T>(future: impl Future<Output = T>) -> T {
+        let mut future = pin!(future);
+        let mut context = Context::from_waker(Waker::noop());
+
+        loop {
+            if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
+                return value;
+            }
+        }
+    }
+
+    /// The renderers of a window and of a dialog over it, which share an
+    /// engine, or `None` without an adapter.
+    fn window_and_dialog() -> Option<[Renderer; 2]> {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::from_env()
+                .unwrap_or(wgpu::Backends::PRIMARY | wgpu::Backends::GL),
+            ..Default::default()
+        });
+        let adapter = ready(
+            instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+        )
+        .ok()?;
+        let (device, queue) =
+            ready(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .ok()?;
+        let engine = Engine::new(
+            &adapter,
+            device,
+            queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            None,
+            Shell::headless(),
+        );
+
+        Some(
+            [engine.clone(), engine].map(|engine| {
+                Renderer::new(engine, Font::DEFAULT, Pixels(16.0))
+            }),
+        )
+    }
+
+    fn write(renderer: &mut Renderer, content: &str, size: f32) {
+        let bounds = Rectangle::with_size(Size::new(SIZE as f32, SIZE as f32));
+
+        renderer.reset(bounds);
+        renderer.fill_text(
+            Text {
+                content: content.to_owned(),
+                bounds: bounds.size(),
+                size: Pixels(size),
+                line_height: LineHeight::default(),
+                font: Font::DEFAULT,
+                align_x: Alignment::Left,
+                align_y: alignment::Vertical::Top,
+                shaping: Shaping::Advanced,
+                wrapping: Wrapping::None,
+                ellipsize: Ellipsize::None,
+            },
+            Point::ORIGIN,
+            Color::WHITE,
+            bounds,
+        );
+    }
+
+    #[test]
+    fn a_window_and_its_dialog_both_present_unchanged_layers_again() {
+        let Some([mut window, mut dialog]) = window_and_dialog() else {
+            eprintln!("skipped: no wgpu adapter to render with");
+            return;
+        };
+        let viewport = Viewport::with_physical_size(Size::new(SIZE, SIZE), 1.0);
+
+        write(&mut window, "Working", 16.0);
+        write(&mut dialog, "Checking", 16.0);
+        let shown = window.screenshot(&viewport, Color::BLACK);
+        let _ = dialog.screenshot(&viewport, Color::BLACK);
+        assert!(shown.chunks(4).any(|pixel| pixel[0] > 0), "no text drawn");
+
+        // As both do while each turns a spinner. A frame prepared in full
+        // would note what had changed since the last.
+        let prepared = [window.prepared, dialog.prepared];
+        for _ in 0..2 {
+            let _ = window.screenshot(&viewport, Color::BLACK);
+            let _ = dialog.screenshot(&viewport, Color::BLACK);
+        }
+        assert_eq!([window.prepared, dialog.prepared], prepared);
+
+        // Text that takes the place of the window's in the atlas has the
+        // window prepare its own again.
+        for size in 40..60 {
+            write(&mut dialog, "abcdefghijklmnopqrstuvwxyz", size as f32);
+            let _ = dialog.screenshot(&viewport, Color::BLACK);
+        }
+        assert!(
+            window.screenshot(&viewport, Color::BLACK) == shown,
+            "the window's text is drawn from glyphs that are gone"
+        );
+        assert_ne!(window.prepared, prepared[0], "nothing was evicted");
+    }
 }

@@ -54,8 +54,8 @@ its widgets.
 
 `Renderer::draw` remembers what it last prepared its layers for: the physical
 size, the scale factor, the layer `Stack::revision`
-(vendor/iced-graphics/README.cagents.md), how many times the text atlas,
-which every window's renderer shares, had been trimmed, and how many background
+(vendor/iced-graphics/README.cagents.md), how many glyphs the text atlas,
+which every window's renderer shares, had evicted, and how many background
 raster-image uploads had landed in this renderer's image cache before the frame
 prepared (`image::Cache::completed_uploads`). When a window presents
 the same layers again for the same target, as it does for a frame that only
@@ -66,9 +66,10 @@ text and every other image layer render from what they uploaded last time.
 Nothing is trimmed, since a trim would release glyphs and atlas entries the
 retained layers still draw. Image layers therefore keep their instances
 through a trim, clearing each one when it is next prepared, and clear the
-layers a frame left unused. Another window's trim lets its next prepare evict
-glyphs this window's layers draw, so it makes this window prepare in full on
-its next frame. Meshes are projected onto the multisampled targets every
+layers a frame left unused. Another window may evict glyphs this window's
+layers draw, so any eviction makes this window prepare in full on its next
+frame. The atlas growing does not: every glyph keeps its place. Meshes are
+projected onto the multisampled targets every
 window shares, so a window prepares in full too once another has grown them.
 A finished background raster upload (> 2 MiB) increments the renderer's upload
 count, so a retained present that previously skipped the uploading image
@@ -76,10 +77,13 @@ prepares again and draws it (#3518).
 
 `layer_revision` in `crates/iced-contracts` covers the revision, and
 `large_raster_upload_notifies_and_renders_on_retained_present` in
-`vendor/iced-wgpu` covers the background upload path:
+`vendor/iced-wgpu` covers the background upload path.
+`a_window_and_its_dialog_both_present_unchanged_layers_again` covers two
+renderers sharing the atlas. Both are skipped without a graphics adapter:
 
 ```sh
 scripts/cargo-gate test --manifest-path vendor/iced-wgpu/Cargo.toml --features image image::cache::tests
+scripts/cargo-gate test --manifest-path vendor/iced-wgpu/Cargo.toml text::tests
 ```
 
 Native traces of a window with spinners over long transcripts cover the rest.

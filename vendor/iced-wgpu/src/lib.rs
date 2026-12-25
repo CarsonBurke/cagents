@@ -109,9 +109,9 @@ struct Prepared {
     physical_size: Size<u32>,
     scale_factor: f64,
     revision: u64,
-    /// The shared text atlas's trim count once this renderer had trimmed.
-    /// Another renderer's trim may let glyphs these layers draw be evicted.
-    text_atlas_trims: u64,
+    /// How many glyphs the shared text atlas had evicted. Any evicted since,
+    /// for another renderer's text, may be one these layers draw.
+    text_atlas_evictions: u64,
     /// The size of the multisampled targets every window shares, which
     /// meshes were projected onto. Another window may grow them.
     msaa_size: Option<Size<u32>>,
@@ -185,7 +185,7 @@ impl Renderer {
             physical_size: viewport.physical_size(),
             scale_factor: viewport.scale_factor(),
             revision: self.layers.revision(),
-            text_atlas_trims: self.engine.text_pipeline.trims(),
+            text_atlas_evictions: self.engine.text_pipeline.evictions(),
             msaa_size: self.engine.triangle_pipeline.msaa_size(),
             #[cfg(any(feature = "svg", feature = "image"))]
             image_uploads,
@@ -225,11 +225,11 @@ impl Renderer {
         }
         graphics::present::lap(graphics::present::Stage::Trim);
 
-        // Merging and trimming leave the revision alone; the trim count is
-        // taken once this renderer's own trim has counted, and the targets'
-        // size once preparing has grown them for this frame.
+        // Merging and trimming leave the revision alone; the evictions are
+        // counted once this renderer has made its own, and the targets' size
+        // once preparing has grown them for this frame.
         self.prepared = Some(Prepared {
-            text_atlas_trims: self.engine.text_pipeline.trims(),
+            text_atlas_evictions: self.engine.text_pipeline.evictions(),
             msaa_size: self.engine.triangle_pipeline.msaa_size(),
             ..prepared
         });
