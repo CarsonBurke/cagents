@@ -538,6 +538,8 @@ JOBS = (
                        "tests/fixtures/omp-child-errors.py"),
               reads=("src/chat.rs",)),
         Suite("update proof computers", "tests/computers_ssh.py", sources=("tests/fixtures/computers-ssh.py",)),
+        Suite("update proof network", "tests/prove_network.py",
+              sources=("scripts/prove-network", "scripts/script_loader.py")),
     )),
 )
 

@@ -1073,7 +1073,6 @@ impl Registry {
 
     /// Settles a message as given to `session`. False when it was already
     /// settled, by another delivery or by its recipient reading it.
-    #[cfg(test)]
     pub(crate) fn deliver_message(
         &mut self,
         id: MessageId,

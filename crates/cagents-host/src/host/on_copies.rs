@@ -18,8 +18,8 @@ use std::{
 };
 
 use super::{
-    ClientCapacity, HostError, MAX_ACTIVE_CLIENTS, model, open_chat_deliveries, open_workspace,
-    reserve_serving_listener,
+    ClientCapacity, HostError, MAX_ACTIVE_CLIENTS, UnopenedWorkspace, model, open_chat_deliveries,
+    open_workspace, reserve_serving_listener,
     state::{HostLock, HostState, SharedHost},
     taking_up,
 };
@@ -59,7 +59,7 @@ pub fn start_in(directory: &Path) -> Result<(), HostError> {
     host.services().set_chat_deliveries(deliveries);
     // Without its projects and agents cagents would look emptied, so an update
     // doesn't go on without them. Nor is a damaged copy repaired here.
-    let (workspace, _) = open_workspace(false, true)?;
+    let (workspace, _) = open_workspace(false, true, UnopenedWorkspace::Left)?;
     host.lock()
         .unwrap_or_else(|p| p.into_inner())
         .install_workspace(workspace);

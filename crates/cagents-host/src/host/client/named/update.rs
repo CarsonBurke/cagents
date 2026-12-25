@@ -2,7 +2,10 @@
 
 use super::*;
 use crate::{
-    host::agent_execution::terminals::{Act, Outcome, admit_person_or_full},
+    host::{
+        agent_execution::terminals::{Act, Outcome, admit_person_or_full},
+        network,
+    },
     update::direct::{self, Answer},
 };
 
@@ -32,13 +35,15 @@ pub(super) fn start(
     };
     let act = Act::begin(host, client_id, "start_update", subject.to_owned());
     let answer = if request.back {
-        // No version is kept to go back to yet, which is also why no window
-        // offers it: `Here::back` names none.
-        Answer::Failed("There is no earlier version on this computer to go back to".into())
+        network::back(host, request.version.as_deref())
     } else {
-        Answer::of(abandonment::while_connected(stream, |hung_up| {
-            direct::start(request.version.as_deref(), || hung_up.is_cancelled())
-        }))
+        let version = request.version.as_deref();
+        let agent = host.client_standing().acting_for(client_id).is_some();
+        abandonment::while_connected(stream, |hung_up| {
+            let given_up = || hung_up.is_cancelled();
+            network::press(host, version, agent, given_up)
+                .unwrap_or_else(|| Answer::of(direct::start(version, given_up)))
+        })
     };
     act.end(match &answer {
         Answer::Started(_) | Answer::Switching(_) | Answer::Newest => Outcome::Done,
@@ -58,6 +63,7 @@ pub(super) fn status(
     ensure_open(host, None)?;
     let UpdateStatus(question) = payload::<UpdateStatus>(frame)?;
     admit_person_or_full(host, client_id)?;
+    crate::host::parting::owes_nothing();
     let board = host.services().update_board();
     let status = abandonment::while_connected(stream, |cancel| board.answer(&question, cancel));
     reply::<UpdateStatus>(frame, proof, UpdateStatusReply(status), Vec::new())

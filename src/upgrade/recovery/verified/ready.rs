@@ -516,6 +516,10 @@ pub fn publish(
     if bytes.len() as u64 > LIMIT {
         return Err("Ready stopped-pane publication exceeds its size limit".into());
     }
+    // Readers in this boot need no flush, and a power cut ends every session a
+    // record without stopped panes could speak of. Flushing the folder can wait
+    // seconds for a whole file system, with every client waiting too.
+    let outlives_boot = !publication.partitions.is_empty();
     let path = store.path.with_file_name(FILE);
     let temporary = path.with_file_name(format!(".ready-outcome-{}", uuid::Uuid::new_v4()));
     #[cfg(all(
@@ -532,10 +536,14 @@ pub fn publish(
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&temporary)
             .map_err(|e| e.to_string())?;
-        file.write_all(&bytes)
-            .and_then(|_| file.sync_all())
-            .map_err(|e| e.to_string())?;
+        file.write_all(&bytes).map_err(|e| e.to_string())?;
+        if outlives_boot {
+            file.sync_all().map_err(|e| e.to_string())?;
+        }
         fs::rename(&temporary, &path).map_err(|e| e.to_string())?;
+        if !outlives_boot {
+            return Ok(());
+        }
         File::open(path.parent().ok_or("Ready publication has no directory")?)
             .and_then(|directory| directory.sync_all())
             .map_err(|e| e.to_string())

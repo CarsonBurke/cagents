@@ -50,12 +50,15 @@ pub use list_navigation::{
     track_scroll_y_changes_with_user_scroll,
 };
 mod window_places;
-pub use window_places::{OwedPlaces, Places, Scrolled, window_places};
+pub use window_places::{OwedPlaces, Places, Scrolled, watch_places_input, window_places};
 mod list_step;
 pub use list_step::{Ends, ListStep};
 mod reveal_focus;
 pub(crate) use reveal_focus::revealing_focused;
-pub use reveal_focus::{focus_group, focus_if_free, holds_place, reveal_focus, reveal_focused};
+pub use reveal_focus::{
+    focus_group, focus_if_free, holds_place, named_focus_group, reveal_focus, reveal_focused,
+    reveal_group, reveal_group_in_view,
+};
 mod row_focus;
 pub use row_focus::retain_row_focus;
 pub(crate) use row_focus::{

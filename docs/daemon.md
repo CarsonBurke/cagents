@@ -309,7 +309,7 @@ By default, `install.sh` verifies the staged CLI against the running daemon
 before switching the `current` symlink. Compatible upgrades keep the daemon PID,
 session proof, and PTYs. An incompatible default upgrade stages the new matched
 set and keeps the running daemon and its matching UI alive. Finish the update
-from the application's update notice or with `cagents update`. The
+with the button in the app or with `cagents update`. The
 coordinator retains the running daemon's own CLI, including across successive
 staged installs, so a protocol change does not require manually composing shell
 commands. Unknown ownership refuses the switch. If publishing launchers fails, the installer
@@ -502,12 +502,17 @@ encoding, not meaning, and not JSON carried as text inside a message.
 
 A full upgrade replaces the daemon without ending its terminals: each one is
 carried across, processes, screen and scrollback intact. Native chats, and
-terminals a chat owns, are resumed in new processes. The in-app **Update** action coordinates saving and closing windows
-automatically, and `cagents update` does the same from the command line
-(see [Updating](installation.md#updating)). The verified installer's
-`--restart-daemon` replaces the daemon at once, without that review.
+terminals a chat owns, are resumed in new processes. `cagents daemon upgrade` works this
+way, and saves and closes the windows first. The verified installer's `--restart-daemon`
+does it at once, without a review.
 
-Given that option, the installer first checks, before switching any executable,
+The app's button and `cagents update` normally go another way: they start the new version
+beside the daemon that runs, and terminals and chats go on in the processes they have (see
+[Updating](installation.md#updating)). `cagents update` still replaces the daemon as
+described here from a version the installer put beside the running one, or if the daemon
+can't be replaced while it runs.
+
+Given `--restart-daemon`, the installer first checks, before switching any executable,
 that the old installed CLI advertises `daemon prepare-upgrade`, calls it with
 `--json daemon prepare-upgrade --yes`, and waits for the old daemon to report
 that it has stopped. Preparation is daemon-owned: it validates recovery
@@ -659,12 +664,36 @@ copies of its listening socket and its lease. They outlast the daemon, so
 clients that connect meanwhile wait for the next daemon instead of being
 refused, and no other daemon can take the place. The supervisor starts the same
 program again, waiting longer each time daemons in a row end within a minute of
-their start. It gives up after three in a row that ended before they served, and
-whoever starts the next daemon then learns why it fails. Between two daemons the
+their start, up to a minute, or five seconds once a client waits. From the third
+in a row, the next daemon says so in its answer to `status`. The supervisor gives
+up after three in a row that ended before their start was finished, though they
+may have answered clients by then, and whoever starts the next daemon then learns
+why it fails. Between two daemons the
 lease names the supervisor, so `SIGTERM` to the process it names and `cagents
 daemon stop-for-rebuild` then stop the supervisor instead, and none comes back.
 `cagents daemon stop` asks a daemon that serves, so it works again with the next
 one. If the supervisor ends while a daemon serves, the daemon starts another.
+
+The supervisor also puts another version in the place of a running daemon, when
+a client sends it the `update` question with that version's folder. It starts the
+new version beside the old one, which goes on serving until the new one is
+ready, then answers the requests it has in hand, lets go and ends. Before the new
+one says that it is ready, it asks for at most two seconds whether its release was
+taken back since it was offered. If so, the old one goes on, and `update_failed`
+says why; without an answer the update goes on. The new one is
+on trial for a minute: everything the old one had in hand has to go on, and every
+window that still runs has to connect again. Only then does the installation
+select it. If it ends, or something doesn't go on, the supervisor starts the old
+version again, and `status` says why in `update_failed`. If the old version can't
+go on either, the new one does after all, and `status` says so in `trouble`. With
+a store that only the new one can use, the installation selects it once it has
+run for a minute. If the old one just ended three times during its start, the
+next ordinary start tries it again.
+
+While an installation or another update is at work, no daemon takes another's
+place. `update` then answers that it can be asked again, and an update that was
+already preparing is dropped: the old daemon goes on, `updating` and
+`update_failed` are both empty, and nothing is held against that version.
 
 A daemon that is meant to stop says so to its supervisor first: from the signal
 handler on `SIGTERM`, `SIGINT` and `SIGHUP`, before an update takes over, and
@@ -771,11 +800,18 @@ runs could go on after it, is found out on copies before an update is offered:
 
 1. The new version's `cagentsd --try-out DIR` copies the databases, opens the
    copies as a start would, and reads what a start and the windows read. It also
-   saves a copy of the accounts. The daemon that runs goes on; its files are only
-   read.
+   saves a copy of the accounts. Then a daemon of that version starts on the
+   copies, twice, and has to serve a window each time. The daemon that runs goes
+   on; its files are only read.
 2. The installed version's `cagentsd --try-out DIR --back` then opens what the
-   new one left there, reads it, and tries its own changes on further copies of
-   it.
+   new one left there, reads it, tries its own changes on further copies of it,
+   and starts on it in the same way.
+
+A daemon on the copies is `cagentsd --start-in DIR`. The copies name helpers,
+schedules, mail and computers that are real, so it takes no notice of them: what
+would act on them isn't built there. It is killed as soon as it has served. If
+the path of its socket would be too long, it isn't started, which counts against
+no version.
 
 Three databases in the data directory aren't tried:
 `pull-request-memory.sqlite3`, `update-resume.sqlite3`, and the
@@ -787,7 +823,7 @@ the room the databases take, and apart from the data directory. It holds:
 | Path | What |
 |------|------|
 | `DIR/data` | The copies, laid out as in the data directory, and `accounts.toml` from the settings as the version that tried it last saves it. That file is missing if the new version can't read the accounts |
-| `DIR/run` | Reserved for the runtime directory of a start on the copies |
+| `DIR/run` | The runtime directory of a daemon on the copies |
 | `DIR/try-out.json` | Empty until the new version has tried the copies to the end; then its version, the databases it copied (`stores`), those of them it can't open (`unopened`), and the rows its lists leave out because it can't read them, by table and id (`left_out`) |
 
 `--back` needs that file complete and every database it lists. It refuses a new
@@ -1154,18 +1190,21 @@ holds.
 
 ## Debian packages
 
-Debian upgrades never send signals to daemons. The package records its protocol
-and keeps root-private executable-digest evidence under
-`/var/lib/cagents-package-protocols/`, allowing an older compatible executable
-to keep running across repeated upgrades. A running incompatible or unknown
-executable makes `preinst` fail visibly; the administrator must arrange an
-explicit user-owned shutdown before retrying. Removal similarly refuses while
-that package owns a running daemon, even an empty one. Package scripts do not
-connect to user IPC as root or inspect terminal contents.
+APT leaves the running daemon and windows as they are. The first window opened
+afterwards, or the first `cagents` command that talks to the daemon, finds that a
+newer version took the place of their programs. A process of its own then has the
+windows save themselves and close, kills the daemon, starts the new one and opens
+the windows again. Terminals and chats go on as in an update from the app. If a
+window can't close, as with an unsaved file in it, nothing changes and cagents says
+why. A command that an agent runs never does this.
 
-An already-installed legacy package's outgoing maintainer scripts cannot be
-changed by the incoming package; stop its daemon explicitly before the first
-transition to this policy.
+There is no way back to the earlier version by itself, since APT has removed it. If
+the new daemon doesn't start, cagents says where it keeps a copy of what the earlier
+one had saved. Whatever stopped it, the next window or command goes on from there.
+A daemon older than 0.2.19, or newer than the package, is left running.
+
+APT removes the package only once no daemon runs from it. Stop it first with
+`cagents daemon stop`.
 
 The upgrade policies are covered by repeatable checks described in
 [Development](development.md#installer-and-package-checks).

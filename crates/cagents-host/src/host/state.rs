@@ -562,10 +562,17 @@ impl SharedLifecycle {
 
     pub(in crate::host) fn startup_state_before_publication(&self) -> StartupState {
         #[cfg(debug_assertions)]
-        if let Some(held) = super::fixture_startup_recovery::held() {
+        if let Some(held) = self.fixture_recovery() {
             return held.state();
         }
         self.startup_ownership_state()
+    }
+
+    /// The startup recovery that a development fixture has this daemon report
+    /// once it has started. The start itself doesn't go by it.
+    #[cfg(debug_assertions)]
+    fn fixture_recovery(&self) -> Option<super::fixture_startup_recovery::Held> {
+        super::fixture_startup_recovery::held().filter(|_| self.taking_up().is_open())
     }
 
     pub(in crate::host) fn startup_ready_from_state(&self) -> bool {
@@ -745,6 +752,32 @@ impl StartupCustody {
 
     pub(super) fn contains(&self, id: &TerminalId) -> bool {
         self.ids.contains(id)
+    }
+
+    /// Whether `id` is held individually after its own restore failed.
+    pub(super) fn holds_original(&self, id: &TerminalId) -> bool {
+        self.held.contains_key(id)
+    }
+
+    /// Whether `id` is the console or paired terminal of a held agent whose
+    /// provider still runs in its helper.
+    pub(super) fn holds_agent_terminal(&self, id: &TerminalId) -> bool {
+        self.agents.contains_key(id)
+            || self.agents.values().any(|held| {
+                held.sources.iter().any(|source| {
+                    source.id == *id
+                        || source
+                            .terminal
+                            .as_ref()
+                            .is_some_and(|terminal| terminal.id == *id)
+                })
+            })
+    }
+
+    /// Whether startup custody, an individual original hold, or a held agent
+    /// protects `id` from automatic retirement or pane deletion.
+    pub(super) fn protects_terminal(&self, id: &TerminalId) -> bool {
+        self.contains(id) || self.holds_original(id) || self.holds_agent_terminal(id)
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -1777,6 +1810,8 @@ pub(in crate::host) struct ClientPeer {
     unconfined: bool,
     /// What the daemon saw of the peer's process inside a terminal.
     presenter: Option<std::sync::Arc<crate::agent_execution::Presenter>>,
+    /// Its greeting was answered with a connection, not refused.
+    admitted: bool,
 }
 
 #[derive(Default)]
@@ -1838,8 +1873,16 @@ impl SharedClientStanding {
                 requires_session_authority,
                 unconfined,
                 presenter,
+                admitted: false,
             },
         );
+    }
+
+    /// The client's greeting is answered with a connection.
+    pub(in crate::host) fn admit(&self, client: ClientId) {
+        if let Some(peer) = self.lock().peers.get_mut(&client) {
+            peer.admitted = true;
+        }
     }
 
     pub(in crate::host) fn disconnect(&self, client: ClientId) {
@@ -1881,6 +1924,16 @@ impl SharedClientStanding {
         self.lock().peers.get(&client).and_then(|peer| peer.pid)
     }
 
+    /// The processes that are connected. One that is refused at each try isn't.
+    pub(in crate::host) fn connected_pids(&self) -> BTreeSet<u32> {
+        self.lock()
+            .peers
+            .values()
+            .filter(|peer| peer.admitted)
+            .filter_map(|peer| peer.pid)
+            .collect()
+    }
+
     pub(in crate::host) fn peer_process(
         &self,
         client: ClientId,
@@ -1919,6 +1972,7 @@ impl SharedClientStanding {
                     requires_session_authority: false,
                     unconfined,
                     presenter: None,
+                    admitted: false,
                 },
             );
         }
@@ -2583,6 +2637,11 @@ impl HostState {
             // The existing writer closes both stream directions when this
             // already-closed queue drains; its reader cannot hang final join.
             delivery.close_after_drain();
+            return delivery;
+        }
+        // Whoever comes too late for this daemon asks the next one.
+        if self.control_gate.is_closed() {
+            delivery.part(self.proof());
             return delivery;
         }
         self.clients.insert(client_id, Arc::clone(&delivery));
@@ -4532,10 +4591,18 @@ impl HostState {
     /// being adopted, since each one's outcome is its own.
     pub(super) fn failed_recovery(&self) -> Option<&str> {
         #[cfg(debug_assertions)]
-        if let Some(held) = super::fixture_startup_recovery::held() {
+        if let Some(held) = self.lifecycle.fixture_recovery() {
             return Some(held.detail());
         }
         self.startup_recovery.as_deref()
+    }
+
+    /// Whether the session `id` was taken up, though others still are being. A
+    /// recovery that failed as a whole holds that one too.
+    pub(super) fn is_back(&self, id: TerminalId) -> bool {
+        self.failed_recovery().is_none()
+            && (self.terminals.contains_key(&id) || self.chats.contains_key(&id))
+            && !self.startup_custody_contains(id)
     }
 
     /// Whether a terminal this daemon was asked to start runs, or may yet.

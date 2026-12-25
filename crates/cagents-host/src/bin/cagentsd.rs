@@ -18,6 +18,13 @@ fn command() -> clap::Command {
                 .action(clap::ArgAction::SetTrue),
         )
         .arg(
+            clap::Arg::new("beside-another")
+                .long(supervisor::BESIDE_ANOTHER.trim_start_matches("--"))
+                .hide(true)
+                .requires("supervised")
+                .action(clap::ArgAction::SetTrue),
+        )
+        .arg(
             clap::Arg::new("stored-schema")
                 .long("stored-schema")
                 .help(
@@ -40,6 +47,13 @@ fn command() -> clap::Command {
             // The service starts this by itself; see `host::next_version`.
             clap::Arg::new("prepare-update")
                 .long(cagents_host::host::next_version::PREPARE.trim_start_matches("--"))
+                .hide(true)
+                .action(clap::ArgAction::SetTrue),
+        )
+        .arg(
+            // A service that is about to take over asks this.
+            clap::Arg::new("taken-back")
+                .long(cagents_host::host::next_version::TAKEN_BACK.trim_start_matches("--"))
                 .hide(true)
                 .action(clap::ArgAction::SetTrue),
         )
@@ -201,6 +215,12 @@ fn main() -> std::process::ExitCode {
             matches.get_one::<String>("first").map(String::as_str),
         );
     }
+    if matches.get_flag("taken-back") {
+        if let Some(why) = cagents_host::host::next_version::taken_back() {
+            println!("{}", why.replace('\n', " "));
+        }
+        return std::process::ExitCode::SUCCESS;
+    }
     if let Some(directory) = matches.get_one::<std::path::PathBuf>("try-out") {
         let outcome = if matches.get_flag("back") {
             cagents_host::host::try_back(directory)
@@ -264,7 +284,7 @@ fn main() -> std::process::ExitCode {
         None
     };
     let supervision = if matches.get_flag("supervised") {
-        match supervisor::Supervision::from_supervisor() {
+        match supervisor::Supervision::from_supervisor(matches.get_flag("beside-another")) {
             Ok(supervision) => supervision,
             Err(error) => {
                 eprintln!("cagentsd: go on after the daemon that ended: {error}");
@@ -314,6 +334,9 @@ fn main() -> std::process::ExitCode {
     tracing::info!(version = cagents::version(), "starting cagentsd");
     // The work board polls every active worktree's status.
     cagents::repository::PrivateIndexes::enable();
+    // The background service's sessions to devices go through SSH connections
+    // it shares with windows and commands, and it may start them.
+    cagents::device::lead_shared_ssh_masters();
     match cagents_host::host::run(admission) {
         Ok(()) => {
             cagents::diagnostics::record(cagents::diagnostics::Event::Exit { success: true });
@@ -360,6 +383,22 @@ mod tests {
         for serving in [&options[..2], &options[2..4], &options[4..]] {
             assert!(parse(serving).is_err());
         }
+    }
+
+    #[test]
+    fn only_a_supervisor_starts_a_service_beside_another() {
+        let parse = |arguments: &[&str]| {
+            super::command().try_get_matches_from([&["cagentsd"][..], arguments].concat())
+        };
+        let (supervised, beside) = (
+            crate::supervisor::SUPERVISED,
+            crate::supervisor::BESIDE_ANOTHER,
+        );
+        assert!(parse(&[beside]).is_err());
+        assert!(!parse(&[supervised]).unwrap().get_flag("beside-another"));
+        let editor = cagents::instance::CEDITOR_NOTIFICATION_ARGUMENT;
+        let matches = parse(&[supervised, beside, editor]).unwrap();
+        assert!(matches.get_flag("supervised") && matches.get_flag("beside-another"));
     }
 
     #[test]

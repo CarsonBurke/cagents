@@ -427,8 +427,16 @@ fn sent_run(fixture: &Fixture, source: &Session) -> crate::model::RunId {
     use crate::agent_execution::{
         Destination, HostedSession, Origin, Spec, Submit, Surface, Target, Update,
     };
+    let project = fixture.root.join("project");
     let registry = crate::host::agent_execution::registry(fixture.host()).unwrap();
     let mut registry = registry.lock().unwrap();
+    registry
+        .apply(&crate::workspace_model::ModelEdit::OpenProject {
+            repository: project.clone(),
+            name: "Fixture".into(),
+            kind: crate::model::ProjectKind::Folder,
+        })
+        .unwrap();
     let accepted = registry
         .submit_agent(
             &Origin::User,
@@ -438,8 +446,8 @@ fn sent_run(fixture: &Fixture, source: &Session) -> crate::model::RunId {
                     provider: Provider::Claude,
                     account: None,
                     target: Target {
-                        repository: fixture.root.join("project"),
-                        directory: fixture.root.join("project"),
+                        repository: project.clone(),
+                        directory: project,
                         placement: None,
                     },
                     surface: Surface::Chat,
@@ -474,6 +482,7 @@ fn sent_run(fixture: &Fixture, source: &Session) -> crate::model::RunId {
     ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
 )]
 fn a_chat_left_with_its_helper_keeps_its_run_and_comes_back() {
+    use crate::agent_execution::State;
     if crate::retained_fixture::run_isolated() {
         return;
     }
@@ -503,25 +512,30 @@ fn a_chat_left_with_its_helper_keeps_its_run_and_comes_back() {
     assert!(silent.signal(libc::SIGSTOP).unwrap());
     restore_orphaned_native(fixture.host(), &[]).unwrap();
     assert!(fixture.host().lock().unwrap().chats.is_empty());
-    assert!(!settle(&fixture).is_terminal());
+    assert_eq!(settle(&fixture), State::Running);
     let taking_up = fixture.host().lifecycle().taking_up();
     let refused = taking_up.admit(fixture.host(), &attach).unwrap_err();
     assert_eq!(refused.code, ProtocolErrorCode::TerminalUnavailable);
     assert!(refused.retryable);
     // Asked again too early, it is only left once more.
-    use crate::host::{service::Next, taking_up::again};
-    assert_eq!(again::ask(fixture.host()), Next::Continue);
-    assert!(!settle(&fixture).is_terminal());
+    use crate::host::{service::Next, taking_up::again::LeftAlone};
+    let left = LeftAlone::of(fixture.host());
+    assert_eq!(left.ask(fixture.host()), Next::Continue);
+    assert_eq!(settle(&fixture), State::Running);
 
     assert!(silent.signal(libc::SIGCONT).unwrap());
-    assert_eq!(again::ask(fixture.host()), Next::Stop);
+    assert_eq!(left.ask(fixture.host()), Next::Stop);
     taking_up.admit(fixture.host(), &attach).unwrap();
     let state = fixture.host().lock().unwrap();
     let handle = state.chats[&source.id].handle();
     assert_eq!(handle.actor_identity().as_ref(), Some(&fixture.owners[0]));
     drop(state);
-    // Its helper answers for its runs now, and doesn't know this one.
-    assert!(settle(&fixture).is_terminal());
+    // Its helper answers for its runs now, and doesn't know this one. Its
+    // provider had it, so it was cut off and goes on in this conversation.
+    let registry = crate::host::agent_execution::registry(fixture.host()).unwrap();
+    let registry = registry.lock().unwrap();
+    assert_eq!(registry.agent_run(run).unwrap().state, State::Accepted);
+    assert!(registry.agent_run_was_cut_off(run).unwrap());
 }
 
 /// The time that other helpers' silence took isn't taken from one that only

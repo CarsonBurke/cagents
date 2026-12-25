@@ -63,7 +63,8 @@ mod execution_deltas;
 pub(crate) mod fixture_seed;
 pub(super) mod floor;
 pub(super) use execution::{
-    AuthorityError, ExecutionError, ResidentRelease, Retained, same_authenticated_terminal,
+    AdoptedChat, AuthorityError, ClaimCas, ExecutionError, PreLaunchClaim, ResidentRelease,
+    Retained, same_authenticated_terminal,
 };
 mod late_sync;
 mod limit_waits;
@@ -71,11 +72,13 @@ mod lineage;
 mod mailbox;
 mod main_channel_names;
 pub(super) use execution::{
-    AgentRunUpdateRisk, Cause, CutRun, EARLIER_MESSAGES, Forgone, HeldRun, RESUMED_SIGN_IN_KEY,
-    Selection, UNVERIFIED_BEHIND, UpdateSuspension,
+    AgentRunUpdateRisk, Cause, CutRun, EARLIER_MESSAGES, Forgone, HeldRun, PromptAtRisk,
+    RESUMED_SIGN_IN_KEY, Selection, UNVERIFIED_BEHIND, UpdateSuspension,
 };
 pub(in crate::host) use late_sync::LateSync;
-pub(super) use limit_waits::{AutomationWait, KeptSettings, LimitWait, WaitPhase, WaitsFor};
+pub(super) use limit_waits::{
+    AutomationWait, KeptSettings, LimitWait, Moved, Unsaid, WaitPhase, WaitsFor,
+};
 pub(super) use mailbox::{ClaimOutcome, ConversationClaim, MESSAGE_RUN_KEY, MessageHandoff};
 pub(crate) use mailbox::{DeliveredFrames, MailPosted};
 pub(in crate::host) use mailbox::{

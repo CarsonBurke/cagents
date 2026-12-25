@@ -3,8 +3,8 @@
 //! `prompt_answering`, `merge_automations`, `browser_cdp`, `mobile_relay`, `prompt_cache`,
 //! `owed_modes`, `chat_deliveries`, `background_chat_closes`, `delivered_frames`,
 //! `channel_titles`, `workspace_registry`, `execution_registry`, `mailbox`,
-//! `mailbox_seal`, `notifications`, `worktree_creations`, `checkout_watches` and
-//! `update_board`).
+//! `mailbox_seal`, `notifications`, `worktree_creations`, `checkout_watches`,
+//! `update_board`, `network` and `supervisor`).
 //!
 //! # Lock order
 //!
@@ -50,6 +50,8 @@ struct Inner {
     worktree_creations: Arc<super::super::worktree_creation::Creations>,
     checkout_watches: Arc<super::super::checkout_watch::CheckoutWatches>,
     update_board: Arc<super::super::update_board::UpdateBoard>,
+    network: super::super::network::Access,
+    supervisor: Arc<crate::supervisor::Line>,
 }
 
 impl Default for Inner {
@@ -88,11 +90,24 @@ impl Default for Inner {
             worktree_creations: Arc::default(),
             checkout_watches: Arc::default(),
             update_board: Arc::default(),
+            network: Default::default(),
+            supervisor: Arc::default(),
         }
     }
 }
 
 impl ServiceHandles {
+    /// What this daemon says to its supervisor.
+    pub(in crate::host) fn supervisor(&self) -> Arc<crate::supervisor::Line> {
+        Arc::clone(
+            &self
+                .0
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .supervisor,
+        )
+    }
+
     pub(in crate::host) fn work(&self) -> Option<super::super::work::Handle> {
         self.0
             .read()
@@ -216,6 +231,23 @@ impl ServiceHandles {
                 .unwrap_or_else(PoisonError::into_inner)
                 .update_board,
         )
+    }
+
+    /// Brings this computer and the linked ones to new versions. It leads
+    /// nowhere where cagents doesn't update itself.
+    pub(in crate::host) fn network(&self) -> super::super::network::Access {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .network
+            .clone()
+    }
+
+    pub(in crate::host) fn set_network(&self, network: super::super::network::Access) {
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .network = network;
     }
 
     pub(in crate::host) fn clear_schedules_if(

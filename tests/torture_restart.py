@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 sys.dont_write_bytecode = True
 
@@ -468,6 +469,48 @@ class TortureProviderHookTests(unittest.TestCase):
                 reqs, "req-bash-missing-", "missing-token"
             )
         )
+
+
+class SetupTests(unittest.TestCase):
+    def curl_after_setup(self, prepared):
+        with tempfile.TemporaryDirectory(prefix="tr", dir="/var/tmp") as directory:
+            root = Path(directory)
+            for program in ("cagents", "cagentsd"):
+                (root / program).write_text("#!/bin/sh\n")
+                (root / program).chmod(0o755)
+            (root / "bin").mkdir()
+            (root / "bin/curl").write_text("reads a release feed\n")
+            options = torture.build_parser().parse_args(["run", "--binaries", directory, "--root", directory])
+            with unittest.mock.patch.object(torture.TortureRun, "root_is_prepared", True):
+                run = torture.TortureRun(options)
+            run.root_is_prepared = prepared
+            with unittest.mock.patch.object(run, "start_daemon", return_value=0):
+                run.setup()
+            return (root / "bin/curl").read_text()
+
+    def test_only_an_installed_release_keeps_a_curl_that_reads_its_feed(self):
+        self.assertEqual(self.curl_after_setup(prepared=True), "reads a release feed\n")
+        self.assertIn("no network access", self.curl_after_setup(prepared=False))
+
+
+class EndingProcessesTests(unittest.TestCase):
+    def signals(self, *searches):
+        with (
+            unittest.mock.patch.object(torture, "discover_root_processes", side_effect=searches),
+            unittest.mock.patch.object(torture, "signal_owned_process") as sent,
+            unittest.mock.patch.object(torture.time, "sleep"),
+        ):
+            torture.end_root_processes(Path("/var/tmp/tr12345678"))
+        return [(call.args[0], call.args[1].name) for call in sent.call_args_list]
+
+    def test_a_process_started_by_one_that_is_ending_is_ended_too(self):
+        self.assertEqual(
+            self.signals(["service"], ["service", "helper"], ["provider"], []),
+            [("service", "SIGTERM"), ("service", "SIGKILL"), ("helper", "SIGKILL"), ("provider", "SIGKILL")],
+        )
+
+    def test_nothing_is_signalled_where_nothing_runs(self):
+        self.assertEqual(self.signals([]), [])
 
 
 if __name__ == "__main__":

@@ -463,19 +463,37 @@ pub(super) fn settle_reopened_model(
     settle_in_registry(registry, &boot, &retained)
 }
 
-/// Has the agents whose turns ended with the service an update killed go on
-/// with them, in the permission mode each had there. That service can't have
-/// noted either. `ended` is where the update did.
+/// Has every chat of the service an update killed keep the permission mode it
+/// had there, its agents open again in their conversations, and those whose
+/// turns ended with it go on with them. `note` is where the update wrote it all
+/// down. Nothing has opened a chat again yet, or sent it anything. Chats that
+/// nothing else has the windows offer to resume are shown as cut off.
 #[cfg(target_os = "linux")]
-pub(super) fn continue_ended(host: &SharedHost, ended: &std::path::Path) -> Result<(), String> {
-    let ended = crate::update::EndedChat::read(ended).map_err(|error| error.to_string())?;
-    if ended.is_empty() {
+pub(super) fn continue_ended(host: &SharedHost, note: &std::path::Path) -> Result<(), String> {
+    let hosted = crate::update::Hosted::read(note)
+        .map_err(|error| format!("cannot read what the update noted of its chats: {error}"))?;
+    if let Err(error) = agent_execution::continuation::owe_modes_had(host, &hosted.modes) {
+        tracing::warn!(%error, "cannot save the permission modes chats had before the update");
+    }
+    if hosted.ended.is_empty() && hosted.names.is_empty() {
         return Ok(());
+    }
+    if !hosted.offered
+        && let Some(unfinished) = host.services().unfinished()
+    {
+        for chat in &hosted.ended {
+            unfinished.was_at_work(chat.id(), chat.provider, chat.conversation.clone());
+        }
     }
     let registry = agent_execution::registry(host)?;
     let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    for ended in &hosted.names {
+        if let Err(error) = registry.name_ended_conversation(ended) {
+            tracing::warn!(%error, chat = %ended.chat, "an agent that ended with the service before may not open again");
+        }
+    }
     let now_ms = crate::chat::now_ms().unwrap_or(0);
-    for chat in ended {
+    for chat in hosted.ended {
         if let Err(error) = registry.continue_ended_agent(chat.id(), chat.permission_mode(), now_ms)
         {
             tracing::warn!(%error, chat = %chat.id(), "an agent that ended with the service before won't go on by itself");

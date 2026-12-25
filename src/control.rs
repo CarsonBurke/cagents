@@ -59,6 +59,8 @@ use handshake::HandshakePolicy;
 pub use launch::tell_desktop;
 #[cfg(all(feature = "ui", target_os = "linux"))]
 pub(crate) use launch::ui_recovery_deadline;
+#[cfg(feature = "ui")]
+pub(crate) use launch::window_program;
 pub use launch::{
     MAX_UI_LAUNCH_HANDSHAKE_BYTES, spawn_ui_process, staged_editor_executable, staged_ui_executable,
 };
@@ -352,6 +354,26 @@ impl ControlError {
                         && message == crate::terminal_ipc::DAEMON_TAKING_OVER
             }
             _ => self.is_connection_closed(),
+        }
+    }
+
+    /// Whether the connection to the daemon or remote device was lost, timed
+    /// out, or reached a daemon that is stopping or updating before answering.
+    pub fn is_transport_loss(&self) -> bool {
+        match self {
+            Self::Connect(_)
+            | Self::Configure(_)
+            | Self::ConnectionClosed
+            | Self::ConnectionRejected { .. }
+            | Self::Frame(FrameError::Io(_))
+            | Self::Remote {
+                code: ProtocolErrorCode::StartupRecoveryHeld,
+                ..
+            } => true,
+            Self::NotSent(inner) | Self::Unacknowledged(inner) => inner.is_transport_loss(),
+            #[cfg(feature = "ui")]
+            Self::DeviceReadTimeout => true,
+            _ => self.is_daemon_changing() || is_timeout_error(self),
         }
     }
 
@@ -2290,6 +2312,7 @@ impl ControlClient {
 
     /// Capture a listed chat's transcript immediately before acting on it.
     /// This can recover source history, so it must never be used for polling.
+    /// The answer names a conversation that `session` doesn't.
     pub fn capture_chat_snapshot(
         &mut self,
         session: crate::chat::Session,
@@ -2302,7 +2325,7 @@ impl ControlClient {
             Ok(ServerResponse::ChatAttached {
                 session: attached,
                 snapshot,
-            }) if attached == session => Ok(snapshot),
+            }) if is_asked_chat(&attached, &session) => Ok(snapshot),
             Ok(response) => Err(unexpected_response(
                 "the reviewed chat's history",
                 &response,
@@ -4811,6 +4834,17 @@ pub fn is_timeout_error(error: &ControlError) -> bool {
         ),
         _ => false,
     }
+}
+
+/// Whether `attached` is the chat that was `asked` for. Its service can know
+/// what the conversation is called where the request didn't.
+fn is_asked_chat(attached: &crate::chat::Session, asked: &crate::chat::Session) -> bool {
+    if asked.launch.session_id.is_some() {
+        return attached == asked;
+    }
+    let mut unnamed = attached.clone();
+    unnamed.launch.session_id = None;
+    &unnamed == asked
 }
 
 fn terminal_attachment_timed_out(error: &ControlError, deadline: Instant) -> bool {

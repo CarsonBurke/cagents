@@ -529,8 +529,12 @@ mod tests {
             unsafe {
                 child.pre_exec(move || {
                     if libc::setsid() == -1
-                        || slave
-                            .is_some_and(|slave| libc::ioctl(slave, libc::TIOCSCTTY as _, 0) == -1)
+                        || slave.is_some_and(|slave| {
+                            // The copy stays open in the child: its session
+                            // would lose the terminal with the last one.
+                            libc::ioctl(slave, libc::TIOCSCTTY as _, 0) == -1
+                                || libc::dup(slave) == -1
+                        })
                     {
                         return Err(io::Error::last_os_error());
                     }
@@ -538,8 +542,9 @@ mod tests {
                 });
             }
             let child = child.spawn().unwrap();
-            // Held until the child ends, as closing it would hang up on it.
-            let _terminal = terminal.map(|(typed, (mut master, slave))| {
+            if let Some((typed, (mut master, slave))) = terminal {
+                // The terminal ends with the child from here on.
+                drop(slave);
                 let mut asked = Vec::new();
                 while !asked.ends_with(b"Go on? ") {
                     let mut byte = [0];
@@ -547,8 +552,11 @@ mod tests {
                     asked.push(byte[0]);
                 }
                 master.write_all(typed).unwrap();
-                (master, slave)
-            });
+                // Read on to the end, as a terminal app does. Left unread and
+                // held open here, the child never ended on macOS. Linux ends
+                // the reading with an error.
+                let _ = io::copy(&mut master, &mut io::sink());
+            }
             let output = child.wait_with_output().unwrap();
             assert!(output.status.success());
             String::from_utf8(output.stdout).unwrap()
@@ -566,6 +574,7 @@ mod tests {
         }
     }
 
+    /// A terminal's two ends, which no program started here inherits.
     fn pseudoterminal() -> (File, File) {
         let (mut master, mut slave) = (-1, -1);
         // SAFETY: writable descriptors and optional defaults for a private PTY.
@@ -582,7 +591,12 @@ mod tests {
         };
         assert_eq!(opened, 0);
         // SAFETY: successful openpty returned two new owned descriptors.
-        unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) }
+        unsafe {
+            for end in [master, slave] {
+                assert_eq!(libc::fcntl(end, libc::F_SETFD, libc::FD_CLOEXEC), 0);
+            }
+            (File::from_raw_fd(master), File::from_raw_fd(slave))
+        }
     }
 
     #[test]

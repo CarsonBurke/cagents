@@ -260,11 +260,11 @@ impl TakingUp {
     /// The start is done with a session that it expected: it was taken up, or
     /// it was left with its helper because of `otherwise`.
     pub(super) fn settled(&self, host: &SharedHost, kind: Kind, id: TerminalId, otherwise: Left) {
-        let taken_up = is_here(
-            &host.lock().unwrap_or_else(PoisonError::into_inner),
-            kind,
-            id,
-        );
+        let (taken_up, held) = {
+            let state = host.lock().unwrap_or_else(PoisonError::into_inner);
+            (is_here(&state, kind, id), is_held(&state, kind, id))
+        };
+        let otherwise = if held { Left::Refused } else { otherwise };
         let mut progress = self.lock();
         if taken_up {
             progress.taken_up.insert((kind, id));
@@ -326,6 +326,12 @@ impl TakingUp {
         self.is(Phase::Open)
     }
 
+    /// Whether nothing has to wait, whatever it is about. Takes no lock, so it
+    /// costs a request nothing to ask.
+    pub(super) fn has_everything(&self) -> bool {
+        self.is_open() && self.returning.load(Ordering::Acquire) == 0
+    }
+
     /// How many sessions are still to come, until all are settled.
     pub(super) fn awaiting(&self) -> Option<u64> {
         self.is(Phase::Adopting)
@@ -376,7 +382,7 @@ impl TakingUp {
         host: &SharedHost,
         request: &ClientRequest,
     ) -> Result<(), ProtocolError> {
-        if self.is_open() && self.returning.load(Ordering::Acquire) == 0 {
+        if self.has_everything() {
             return Ok(());
         }
         let needs = Needs::of(request);
@@ -508,6 +514,12 @@ pub(super) fn is_here(state: &HostState, kind: Kind, id: TerminalId) -> bool {
             .get(&id)
             .is_some_and(|record| !record.handle().is_read_only_history()),
     }
+}
+
+/// Whether this daemon keeps the agent in the session without its console. What
+/// is about it has answers of its own.
+fn is_held(state: &HostState, kind: Kind, id: TerminalId) -> bool {
+    kind == Kind::Native && state.held_agent(id).is_some()
 }
 
 /// Lets clients in until `stopped`, which a [`daemon::wake`] has it look at, or

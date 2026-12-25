@@ -348,10 +348,17 @@ impl Runtime {
         }
         if unresumable {
             return Stopped {
-                guidance: format!(
-                    "The saved chat did not load. {}",
-                    blocked_recovery::RETRY_OR_FRESH
-                ),
+                guidance: if snapshot.items.is_empty() {
+                    format!(
+                        "The saved chat did not load. {}",
+                        blocked_recovery::RETRY_OR_FRESH
+                    )
+                } else {
+                    format!(
+                        "{provider} couldn't continue this chat. {}",
+                        blocked_recovery::RETRY_OR_FRESH
+                    )
+                },
                 primary: Some(("Try again", Press::Reconnect, enabled)),
                 secondary: Some(("Start a new chat", Press::StartFresh, enabled)),
                 primary_labels: &[],
@@ -399,10 +406,12 @@ impl Runtime {
     }
 
     /// Whether the notice over the composer says that the window is bringing
-    /// this chat back, so its connecting isn't said again above it.
+    /// this chat back, so its connecting isn't said again above it. There is
+    /// no notice while it comes back quietly.
     pub(super) fn says_reconnecting(&self) -> bool {
         self.disconnected
             && self.rejoin.follows()
+            && !self.reconnects_quietly()
             && self.start_blocked.is_none()
             && !self.resumes_in_place()
             && !self.shows_failed_connection()
@@ -565,6 +574,20 @@ impl Runtime {
                     .into(),
             ));
         }
+        if fresh_available && self.disconnected {
+            return Some((
+                SendRefusal::ConversationUnavailable,
+                if self.snapshot.items.is_empty() {
+                    "The saved chat did not load, so it can't take messages. Start a new chat above to take your message along."
+                        .into()
+                } else {
+                    format!(
+                        "{} couldn't continue this chat, so it can't take messages. Start a new chat above to take your message along.",
+                        self.session.launch.provider.label()
+                    )
+                },
+            ));
+        }
         if self.can_send_after_idle_resume()
             || self.sends_by_reconnecting()
             || self.sends_by_resuming_saved()
@@ -622,7 +645,11 @@ impl Runtime {
             && self.snapshot.read_only_reason.is_none()
             && self.session.launch.session_id.is_some()
             && self.queued.is_none()
-            && self.followups.is_empty()
+            // Those written while it connects go with the next one.
+            && self
+                .followups
+                .iter()
+                .all(|followup| followup.until_connected)
             // Reading further back in the saved conversation holds up nothing.
             && self.commands.only_reads_history()
     }
@@ -889,12 +916,32 @@ impl Runtime {
     /// Controls shown above the composer when starting this chat failed
     /// because its agent CLI wasn't found: never claims the chat "isn't
     /// connected" or offers a looping Reconnect.
+    ///
+    /// While `waiting_for_account_home` is true, account recovery above the
+    /// pane stays the primary action and `Try again` is withheld so the error
+    /// and install/accounts action remain visible without offering a blocked
+    /// retry. While `waiting_for_workspace` is true, `Try again` yields to
+    /// [`WAITING_FOR_WORKSPACE`] while keeping the error and install/accounts
+    /// action visible.
     pub(super) fn missing_cli_controls(
         &self,
         provider: Provider,
         transitioning: bool,
         install_action: MissingCliAction,
+        waiting_for_account_home: bool,
+        waiting_for_workspace: bool,
     ) -> Element<'_, Message> {
+        fn action_button(
+            label: &'static str,
+            primary: bool,
+        ) -> crate::ui_controls::button::Button<'static, Message> {
+            if primary {
+                crate::ui_controls::button::primary(label)
+            } else {
+                crate::ui_controls::button::secondary(label)
+            }
+        }
+
         let guidance = self.error.clone().unwrap_or_else(|| {
             format!(
                 "{} isn't installed. Install it, then try again.",
@@ -902,27 +949,41 @@ impl Runtime {
             )
         });
         let target = self.target;
-        let retry_enabled = if self.is_draft() {
-            !transitioning
-                && self.commands.is_idle()
-                && !self.choosing_attachments()
-                && self.attachment_inserts.count() == 0
-                && (!self.composer.text().trim().is_empty() || !self.attachments.is_empty())
-        } else {
-            self.reconnect_enabled(transitioning)
-        };
-        let retry_message = retry_enabled.then(|| {
-            action(if self.is_draft() {
-                self.submit_action(PromptMode::Send, false)
+        let retry_control = |primary: bool| -> Option<Element<'static, Message>> {
+            if waiting_for_workspace {
+                return Some(design::caption(WAITING_FOR_WORKSPACE).into());
+            }
+            if waiting_for_account_home {
+                return None;
+            }
+            let retry_enabled = if self.is_draft() {
+                !transitioning
+                    && self.commands.is_idle()
+                    && !self.choosing_attachments()
+                    && self.attachment_inserts.count() == 0
+                    && (!self.composer.text().trim().is_empty() || !self.attachments.is_empty())
             } else {
-                Action::Reconnect(target)
-            })
-        });
+                self.reconnect_enabled(transitioning)
+            };
+            let retry_message = retry_enabled.then(|| {
+                action(if self.is_draft() {
+                    self.submit_action(PromptMode::Send, false)
+                } else {
+                    Action::Reconnect(target)
+                })
+            });
+            Some(
+                action_button("Try again", primary)
+                    .on_press_maybe(retry_message)
+                    .into(),
+            )
+        };
         let action_enabled = !transitioning;
-        let mut controls: Vec<Element<'_, Message>> = Vec::new();
+        let primary_action = !waiting_for_account_home;
+        let mut controls: Vec<Element<'static, Message>> = Vec::new();
         match install_action {
             MissingCliAction::Install { installing } => {
-                let button = crate::ui_controls::button::primary(install_provider_label(provider))
+                let button = action_button(install_provider_label(provider), primary_action)
                     .instead("Installing…", installing)
                     .id(card_control_id(target.card, "chat-missing-cli-action"))
                     .on_press_maybe(action_enabled.then(|| {
@@ -936,15 +997,11 @@ impl Runtime {
                         format!("Runs {}", crate::account::install::command(provider)),
                     )
                 });
-                controls.push(
-                    crate::ui_controls::button::secondary("Try again")
-                        .on_press_maybe(retry_message)
-                        .into(),
-                );
+                controls.extend(retry_control(false));
             }
             MissingCliAction::OpenAccounts => {
                 controls.push(
-                    crate::ui_controls::button::primary("Open Accounts")
+                    action_button("Open Accounts", primary_action)
                         .id(card_control_id(target.card, "chat-missing-cli-action"))
                         .on_press_maybe(
                             action_enabled.then(|| {
@@ -953,18 +1010,10 @@ impl Runtime {
                         )
                         .into(),
                 );
-                controls.push(
-                    crate::ui_controls::button::secondary("Try again")
-                        .on_press_maybe(retry_message)
-                        .into(),
-                );
+                controls.extend(retry_control(false));
             }
             MissingCliAction::Installed => {
-                controls.push(
-                    crate::ui_controls::button::primary("Try again")
-                        .on_press_maybe(retry_message)
-                        .into(),
-                );
+                controls.extend(retry_control(true));
                 controls.push(
                     crate::ui_controls::button::secondary("Open Accounts")
                         .id(card_control_id(target.card, "chat-missing-cli-action"))

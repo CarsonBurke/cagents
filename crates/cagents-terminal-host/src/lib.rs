@@ -37,6 +37,7 @@ pub mod terminal {
         inspect_until as inspect_holder_until,
     };
     pub use worker::recover_orphaned_freezes_in_runtime;
+    pub use worker::stop_reading_output;
     pub use worker::sweep_stale_report_sockets;
     pub use worker::{ADOPT_TERMINAL_BEFORE_COMMIT, set_torture_fault_hook};
     pub use worker::{Claimed, InputClaim, InputNumber};

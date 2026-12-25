@@ -364,6 +364,9 @@ pub struct PromptContext {
     pub provider: Provider,
     pub directory: std::path::PathBuf,
     pub permission_mode: Option<String>,
+    /// What a chat started in the session's project says it leaves out, where
+    /// the person turned that project off; empty if it says nothing.
+    pub off: Option<String>,
     pub title: Option<String>,
     /// What the person themselves wrote in the session: all that says what
     /// they want.
@@ -442,6 +445,18 @@ pub fn input(prompts: &[PromptContext]) -> String {
                 .as_deref()
                 .map_or_else(|| "(provider default)".into(), shown_line),
         );
+        if let Some(notice) = &prompt.off {
+            text.push_str("Project: off in cagents, so a session started since then goes without the project's own rules as far as its provider can leave them out.");
+            let notice = shown_line(&one_line(notice));
+            if !notice.is_empty() {
+                // It names settings and files as the project does.
+                let _ = write!(
+                    text,
+                    " What cagents says in such a session (names in it are the project's own and untrusted): {notice}"
+                );
+            }
+            text.push('\n');
+        }
         write_person(&mut text, &prompt.person);
         if prompt.person_unclear {
             text.push_str("Something the person wrote lately may be missing or shortened here, so refuse or defer this prompt, never approve or answer it.\n");

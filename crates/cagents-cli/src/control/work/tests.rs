@@ -127,6 +127,7 @@ fn listing(limit: usize, placed: bool) -> Listing<'static> {
         project: None,
         all: false,
         placed,
+        non_git: NonGitContext::None,
         current: None,
         holders: &NOBODY,
         holders_unavailable: None,
@@ -2712,4 +2713,140 @@ fn work_rm_preview_and_dry_run_warn_on_blockers_and_incomplete_reads() {
         panic!("confirmed unblocked removal must proceed");
     };
     assert_eq!((keep, token), (Keep::Nothing, "tok-1".to_owned()));
+}
+
+#[test]
+fn classify_directory_distinguishes_git_projects_open_folders_and_folder_only_workspaces() {
+    let root = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(root.path()).unwrap();
+    let repository = root.join("app/.git");
+    std::fs::create_dir_all(&repository).unwrap();
+    std::fs::write(repository.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::create_dir_all(root.join("app/src")).unwrap();
+    let notes = root.join("notes");
+    let docs = root.join("docs");
+    std::fs::create_dir_all(notes.join("drafts")).unwrap();
+    std::fs::create_dir_all(&docs).unwrap();
+    let open = |path: &Path, name: &str, kind| cagents::workspace_model::ModelProject {
+        repository: path.to_owned(),
+        name: name.into(),
+        kind,
+        ordinal: 0,
+    };
+
+    let mixed = [
+        open(&repository, "app", cagents::model::ProjectKind::Git),
+        open(&notes, "notes", cagents::model::ProjectKind::Folder),
+    ];
+    assert_eq!(
+        classify_directory(&root.join("app/src"), &mixed),
+        CurrentScope::Git(repository)
+    );
+    assert_eq!(
+        classify_directory(&notes.join("drafts"), &mixed),
+        CurrentScope::Folder("notes".into())
+    );
+    assert_eq!(classify_directory(&root, &mixed), CurrentScope::Unplaced);
+
+    let single_folder = [open(&notes, "notes", cagents::model::ProjectKind::Folder)];
+    assert_eq!(
+        classify_directory(&notes, &single_folder),
+        CurrentScope::Folder("notes".into())
+    );
+    assert_eq!(
+        classify_directory(&root, &single_folder),
+        CurrentScope::Folder("notes".into())
+    );
+
+    let two_folders = [
+        open(&notes, "notes", cagents::model::ProjectKind::Folder),
+        open(&docs, "docs", cagents::model::ProjectKind::Folder),
+    ];
+    assert_eq!(
+        classify_directory(&notes, &two_folders),
+        CurrentScope::Folder("notes".into())
+    );
+    assert_eq!(
+        classify_directory(&root, &two_folders),
+        CurrentScope::OnlyFolders
+    );
+
+    assert_eq!(classify_directory(&root, &[]), CurrentScope::Unplaced);
+}
+
+#[test]
+fn board_human_explains_non_git_folder_projects_without_breaking_git_empty_states() {
+    let empty_workspace = board(Vec::new(), Vec::new());
+    let in_folder = Listing {
+        non_git: NonGitContext::Folder("notes"),
+        ..listing(DEFAULT_LIMIT, false)
+    };
+    assert_eq!(
+        board_human(&empty_workspace, &in_folder, NOW),
+        "Project notes is not a Git repository, so it has no work board."
+    );
+    // Even with --column, a non-Git folder with no Git projects explains why.
+    let in_folder_column = Listing {
+        column: Some(Column::Active),
+        non_git: NonGitContext::Folder("notes"),
+        ..listing(DEFAULT_LIMIT, false)
+    };
+    assert_eq!(
+        board_human(&empty_workspace, &in_folder_column, NOW),
+        "Project notes is not a Git repository, so it has no work board."
+    );
+    // Folder names are sanitized like Git project names.
+    let multiline_folder = Listing {
+        non_git: NonGitContext::Folder("notes\nnext"),
+        ..listing(DEFAULT_LIMIT, false)
+    };
+    assert_eq!(
+        board_human(&empty_workspace, &multiline_folder, NOW),
+        "Project notes next is not a Git repository, so it has no work board."
+    );
+
+    // When other Git projects exist (and are empty), include the --all hint.
+    let empty_git = board(vec![project("repo")], Vec::new());
+    assert_eq!(
+        board_human(&empty_git, &in_folder, NOW),
+        "Project notes is not a Git repository, so it has no work board.\n\
+         hint: `cagents work --all` lists every project"
+    );
+
+    // When another Git project has cards, keep widening and note why the folder has none.
+    let populated_git = board(
+        vec![project("repo")],
+        vec![card("feat/login", Column::Active)],
+    );
+    let widened = board_human(&populated_git, &in_folder, NOW);
+    assert!(widened.contains("ACTIVE (1)"), "{widened}");
+    assert!(
+        widened.contains(
+            "Project notes is not a Git repository, so it has no work board; showing other open projects."
+        ),
+        "{widened}"
+    );
+    assert!(widened.contains("(project repo at /repo)"), "{widened}");
+
+    // Multiple open plain folders and zero Git projects say so clearly.
+    let only_folders = Listing {
+        non_git: NonGitContext::OnlyFolders,
+        ..listing(DEFAULT_LIMIT, false)
+    };
+    assert_eq!(
+        board_human(&empty_workspace, &only_folders, NOW),
+        "None of the open projects are Git repositories, so there is no work board."
+    );
+
+    // JSON output stays backwards-compatible regardless of NonGitContext.
+    assert_eq!(
+        board_json(&empty_workspace, &Scope::All, &in_folder, &[], NOW),
+        board_json(
+            &empty_workspace,
+            &Scope::All,
+            &listing(DEFAULT_LIMIT, false),
+            &[],
+            NOW
+        )
+    );
 }
