@@ -562,6 +562,8 @@ struct InnerPayload {
     upgrade_recovery: Option<UpgradeRecovery>,
     /// The stranded card this handle's daemon-prepared successor replaces.
     resumed_from: Option<Session>,
+    /// See [`ClientHandle::provider_ended`].
+    provider_ended: bool,
     proof: HostSessionProof,
     wire: Arc<Mutex<Wire>>,
     cancel: UnixStream,
@@ -1147,6 +1149,7 @@ impl ClientHandle {
                     session,
                     upgrade_recovery: None,
                     resumed_from: None,
+                    provider_ended: false,
                     proof,
                     wire: Arc::new(Mutex::new(Wire {
                         stream,
@@ -1223,6 +1226,7 @@ impl ClientHandle {
         let inner = Arc::get_mut(&mut handle.inner).unwrap();
         inner.proof = proof;
         inner.resumed_from = Some(source);
+        inner.provider_ended = true;
         handle
     }
 
@@ -2107,6 +2111,7 @@ impl ClientHandle {
         let mut attach_request = 2;
         let mut upgrade_recovery = None;
         let mut resumed_from = None;
+        let mut provider_ended = false;
         let direct_resume = (intent == Intent::Resume && !retained_resume).then(|| session.clone());
         let exact_session = exact_attachment.then(|| session.clone());
         let expected_history = open_history.then(|| {
@@ -2204,6 +2209,7 @@ impl ClientHandle {
                     session,
                     &mut upgrade_recovery,
                     &mut resumed_from,
+                    &mut provider_ended,
                     Intent::Restore,
                     capabilities,
                     resume_origin,
@@ -2310,6 +2316,7 @@ impl ClientHandle {
                 session,
                 &mut upgrade_recovery,
                 &mut resumed_from,
+                &mut provider_ended,
                 intent,
                 capabilities,
                 resume_origin,
@@ -2655,6 +2662,7 @@ impl ClientHandle {
                 id,
                 session,
                 upgrade_recovery,
+                provider_ended: provider_ended || resumed_from.is_some(),
                 resumed_from,
                 proof: proof.clone(),
                 wire: wire.clone(),
@@ -3183,6 +3191,11 @@ impl ClientHandle {
     /// when the daemon proved that owner gone and prepared a resume.
     pub fn resumed_from(&self) -> Option<&Session> {
         self.inner.resumed_from.as_ref()
+    }
+    /// Whether the daemon proved that the provider this conversation last ran
+    /// in has ended, and started another.
+    pub fn provider_ended(&self) -> bool {
+        self.inner.provider_ended
     }
     pub fn authenticated_upgrade_recovery(&self) -> Option<&UpgradeRecovery> {
         self.inner.upgrade_recovery.as_ref()
