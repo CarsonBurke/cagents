@@ -509,6 +509,12 @@ impl Cagents {
         card: CardId,
         terminal: &TerminalSession,
     ) {
+        // A message on its way back is kept with the queue that lists it. One
+        // the provider has let go of is only here.
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
+            let last = runtime.latest_snapshot();
+            runtime.settle_recalls(&last);
+        }
         // A message written in a draft goes with the conversation that was
         // started from it, though this window never saw it as a chat.
         let started = self
@@ -3245,13 +3251,17 @@ mod tests {
         assert!(says(&app, "are no longer kept"));
 
         // A chat closed with only words speaks only for itself.
-        const SAVED: &str = "kept in this window. Use Reopen closed pane";
-        assert!(!says(&app, SAVED));
+        let speaks_of_words_alone = |app: &Cagents| {
+            app.notices.recent().any(|entry| {
+                entry.notice.message == "Your unsent message is kept. Find it in Resume chat."
+            })
+        };
+        assert!(!speaks_of_words_alone(&app));
         let words = draft_chat_in(&mut app, Provider::Claude, project.path());
         write(&mut app, words, "Only words");
         close(&mut app, words);
         assert!(app.chat_ui.kept_attachments.contains_key(&newer));
-        assert!(says(&app, SAVED));
+        assert!(speaks_of_words_alone(&app));
     }
 
     /// Confirming the close of a chat still sending its first message

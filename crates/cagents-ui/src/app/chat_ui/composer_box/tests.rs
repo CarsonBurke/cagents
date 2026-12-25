@@ -336,6 +336,37 @@ fn a_clipboard_picture_is_put_in_once() {
     });
 }
 
+/// A message sent while an earlier one still waits for the clipboard leaves
+/// that one its picture, and its start.
+#[test]
+fn a_second_message_leaves_the_first_its_wait_for_the_clipboard() {
+    let _admission = attachment_draft::test_admission();
+    let storage = tempfile::tempdir().unwrap();
+    chat::attachment_assets::with_test_image(|_| {
+        let (mut app, [_, shop], _) = in_a_chat();
+        open_session_at(&mut app, storage.path().join("box.sqlite3"), "box-test");
+        let before = chats_in(&app, shop).len();
+        let [first, second] = ["Fix the checkout", "Another"].map(|words| {
+            drop(app.open_quick_chat());
+            let target = shown(&app).target;
+            chat_runtime_mut(&mut app, target.card)
+                .replace_draft(text_editor::Content::with_text(words));
+            drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+            assert!(!app.quick_chat.is_shown());
+            target
+        });
+        assert_eq!(chats_in(&app, shop).len(), before + 2);
+        let waiting = app.quick_chat.reading.as_ref().unwrap();
+        let waiting = waiting.send.as_ref().unwrap().submission_target();
+        assert_eq!(waiting, Some(first), "the second went at once");
+
+        settle_clipboard(&mut app, Some(picture("first")));
+        assert!(app.quick_chat.reading.is_none());
+        let pictures = |card| chat_runtime(&app, card).attachment_inserts.count();
+        assert_eq!((pictures(first.card), pictures(second.card)), (1, 0));
+    });
+}
+
 fn staged_picture() -> Attachment {
     numbered_picture(1)
 }
@@ -412,6 +443,30 @@ fn pictures_stand_above_the_message_in_the_box_and_in_it_in_a_pane() {
     assert_eq!(prompt.attachments, [numbered_picture(2)]);
     // An agent is sent only the images its message names.
     assert_eq!(prompt.text().trim_end(), "[Image 2]\nIn the box");
+}
+
+/// The key that closed a dialog over the box, pressed twice, sends nothing
+/// from it.
+#[test]
+fn a_key_that_closes_a_dialog_over_the_box_twice_sends_no_draft() {
+    let storage = tempfile::tempdir().unwrap();
+    let (mut app, _, card) = in_a_chat();
+    open_session_at(&mut app, storage.path().join("box.sqlite3"), "box-test");
+    let origin = app.card_keyboard_focus(card);
+    let mut window = Window::new(&mut app);
+    window.focus(&origin);
+    press(&mut window, [shortcut()]);
+    settle_clipboard(window.app, None);
+    write(&mut window, "Half a message");
+    let back = window.app.focus_after_dialog();
+    window.run(back);
+    assert_eq!(window.focused(), Some(composer(window.app)));
+    press(&mut window, [named(Named::Enter)]);
+    assert_eq!(text(window.app), "Half a message");
+
+    shown(window.app).composer_rests.set(None);
+    press(&mut window, [named(Named::Enter)]);
+    assert!(!window.app.quick_chat.is_shown(), "it is sent");
 }
 
 #[test]
