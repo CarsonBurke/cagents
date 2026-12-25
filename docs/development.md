@@ -1172,6 +1172,19 @@ share one budget for those tails, at most 5,000 characters each, so the body
 stays under GitHub's limit when many lanes fail together; room a short tail
 doesn't use goes to the longer ones.
 
+A check whose status isn't Cargo's 0 or 101, such as the disk guard's refusal or
+a kill, says nothing about the code. The same goes for an isolation check that
+ends with anything but 0 or 1. The other lanes still run, and those that fail
+are reported. The tick then ends, before the tests, and opens the watcher error
+issue described below, which names each such lane and its status. Later ticks
+keep the answers they have and check only those lanes again, or a newer commit
+once there is one: what stopped them may be the commit's own scripts. A
+bisection then checks the lane at a commit it had an answer for. If that one
+answers, it passes over the stopped commit and tries another; its comment names those
+passed over where one of them may be the first to fail. If neither answers,
+as when the disk is full, it waits up to four hours, once for all of its lanes,
+before it passes over any.
+
 Once the newest checked commit compiles, the sentinel starts its release
 prebuild. The watcher starts another automatic test run at least an hour
 after its last reported run finished. During that hour it still checks the
@@ -1229,8 +1242,8 @@ set starts a new count. Other outside-code stops preserve the count.
 
 The sentinel also reads GitHub's own runs on `main`, which test what landed but
 tell nobody when they fail. For each of the Rust, Rust compile, Script contracts,
-Script contracts, more, Mobile app and Deploy website to GitHub Pages workflows whose
-newest finished run failed, it keeps an issue titled **Main GitHub sentinel:
+Script contracts, more, Mobile app, Deploy website to GitHub Pages and macOS behavior
+workflows whose newest finished run failed, it keeps an issue titled **Main GitHub sentinel:
 WORKFLOW failed**, with a link to the run, the commits since the last run that
 passed, the jobs and steps that failed, and their failed tests or errors. Under
 `Likely (changed a file or test named below):` come first up to five of those
@@ -4859,7 +4872,9 @@ to be verified on a real Mac.
 The "macOS behavior" workflow runs `scripts/test-macos` on one of GitHub's
 standard Apple Silicon runners, which are free for a public repository, each
 night on `main` and by hand:
-`gh workflow run macos.yml --ref BRANCH`. It runs the libraries' tests, moves
+`gh workflow run macos.yml --ref BRANCH`. When the newest run on `main` failed,
+[an issue](#watching-main-after-merges) says so until one there passes, a run by hand
+included. It runs the libraries' tests, moves
 files to the Trash, detaches and reattaches a volume, and opens the window. The
 account can run five macOS jobs at once and releases need them, so don't start
 it for every pull request. The same script runs on any Mac:
