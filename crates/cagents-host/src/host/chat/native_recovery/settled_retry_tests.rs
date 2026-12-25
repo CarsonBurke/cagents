@@ -738,7 +738,7 @@ fn preserved_retry_authenticates_original_native_owner_without_reopening_paused_
     );
     assert_eq!(
         published["partitions"].as_array().unwrap().is_empty(),
-        published["target_hash"].is_null(),
+        published["target_hash"].as_str().unwrap().is_empty(),
         "only stopped panes are bound to the serving program"
     );
     let authenticated =
@@ -1269,7 +1269,7 @@ fn cold_host_hop(root: PathBuf, incarnation: &str) {
         );
         assert_eq!(
             publication["partitions"].as_array().unwrap().is_empty(),
-            publication["target_hash"].is_null(),
+            publication["target_hash"].as_str().unwrap().is_empty(),
             "only stopped panes are bound to the serving program"
         );
     }

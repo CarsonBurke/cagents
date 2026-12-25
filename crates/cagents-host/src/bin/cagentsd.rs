@@ -66,6 +66,14 @@ fn command() -> clap::Command {
                 .action(clap::ArgAction::SetTrue),
         )
         .arg(
+            // How a version tries itself on copies of what is saved here.
+            clap::Arg::new("start-in")
+                .long("start-in")
+                .value_name("DIR")
+                .value_parser(clap::value_parser!(std::path::PathBuf))
+                .hide(true),
+        )
+        .arg(
             clap::Arg::new("try-out")
                 .long("try-out")
                 .value_name("DIR")
@@ -82,14 +90,6 @@ fn command() -> clap::Command {
                 .requires("try-out")
                 .action(clap::ArgAction::SetTrue)
                 .help("Try the copies in DIR as another version left them there"),
-        )
-        .arg(
-            // How a version tries itself on copies of what is saved here.
-            clap::Arg::new("start-in")
-                .long("start-in")
-                .value_name("DIR")
-                .value_parser(clap::value_parser!(std::path::PathBuf))
-                .hide(true),
         )
         .arg(
             clap::Arg::new("ceditor-notifications")
@@ -156,20 +156,6 @@ fn main() -> std::process::ExitCode {
             }
         };
     }
-    // Before anything looks for a directory of the person's or asks their
-    // shell: it keeps to the copies and to itself.
-    if let Some(directory) = matches.get_one::<std::path::PathBuf>("start-in") {
-        return match cagents_host::host::start_in(directory) {
-            Ok(()) => std::process::ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("cagentsd: {error}");
-                error.exit_code().into()
-            }
-        };
-    }
-    // A rate limit the daemon meets pauses the windows and the agents on
-    // the account too, and theirs pause the daemon.
-    cagents::github::polling::share_cooldowns();
     // Informational flags exit before opening runtime state or taking its
     // daemon lease; the store maintenance flags below hold the lease only for
     // maintenance and never serve. Internal precheck owners keep their
@@ -188,6 +174,20 @@ fn main() -> std::process::ExitCode {
             }
         };
     }
+    // Before anything looks for a directory of the person's or asks their
+    // shell: it keeps to the copies and to itself.
+    if let Some(directory) = matches.get_one::<std::path::PathBuf>("start-in") {
+        return match cagents_host::host::start_in(directory) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("cagentsd: {error}");
+                error.exit_code().into()
+            }
+        };
+    }
+    // A rate limit the daemon meets pauses the windows and the agents on
+    // the account too, and theirs pause the daemon.
+    cagents::github::polling::share_cooldowns();
     if matches.get_flag("prepare-update") {
         // The service started it, and has nobody to read what it prints. A
         // panic hook would also record the start of a service.

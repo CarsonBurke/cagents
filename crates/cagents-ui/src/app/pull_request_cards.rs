@@ -196,7 +196,8 @@ impl Cagents {
         }
         self.set_presence(card_id, Exposure::Visible, Residency::Hot);
         self.register_channel_card(card_id);
-        let pane = self.pull_request_pane(&view);
+        let mut pane = self.pull_request_pane(&view);
+        pane.review.name_lists_after_pane(card_name(card_id));
         self.cards
             .insert(card_id, CardRuntime::PullRequests(Box::new(pane)));
         let update = self
@@ -688,7 +689,8 @@ impl Cagents {
         card: CardId,
         view: crate::model::PullRequestView,
     ) -> Task<Message> {
-        let pane = self.pull_request_pane(&view);
+        let mut pane = self.pull_request_pane(&view);
+        pane.review.name_lists_after_pane(card_name(card));
         self.cards
             .insert(card, CardRuntime::PullRequests(Box::new(pane)));
         self.resolve_notice(NoticeKey::PaneFailure(card));
