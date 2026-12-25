@@ -413,16 +413,25 @@ fn background_work_holds_the_switch_until_claude_has_answered_for_it() {
     );
     assert!(adapter.take_restart().is_none());
 
-    // The one notice keeps to what still runs.
-    let fewer = background(
+    // The one notice keeps to what runs.
+    let more = background(
         &mut adapter,
         json!([
             {"task_id":"b1","task_type":"local_bash","description":"Dev server"},
             {"task_id":"b2","task_type":"local_bash","description":"Test run"},
         ]),
     );
-    assert!(notice_bodies(&fewer.events)[0].contains("Still running: Dev server and Test run."));
-    assert_eq!(notices(&fewer), [waits]);
+    assert!(notice_bodies(&more.events)[0].contains("Still running: Dev server and Test run."));
+    assert_eq!(notices(&more), [waits]);
+
+    // As it does when Claude stops some of it, asked to, in a turn.
+    adapter.activity.set_reserved(true);
+    let shell = json!([{"task_id":"b1","task_type":"local_bash","description":"Dev server"}]);
+    let during = background(&mut adapter, shell);
+    assert!(notices(&during).is_empty(), "the turn holds the switch now");
+    let ended = end_turn(&mut adapter);
+    assert!(notice_bodies(&ended.events)[0].contains("Still running: Dev server."));
+    assert!(adapter.take_restart().is_none());
 
     background(&mut adapter, json!([]));
     assert!(

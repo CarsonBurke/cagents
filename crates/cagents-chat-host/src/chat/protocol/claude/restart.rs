@@ -255,24 +255,22 @@ impl Claude {
             // A conversation at rest shows its background work rather than
             // its status, so the transcript says it too, and keeps to what
             // still runs.
-            if self.restart_notice.is_none() || self.level_tasks_due {
-                let id = self
-                    .restart_notice
-                    .get_or_insert_with(|| format!("restart-wait:{}", uuid::Uuid::new_v4()))
-                    .clone();
-                let running = self
-                    .restart_holder_names()
-                    .map(|names| format!("Still running: {names}.\n\n"))
-                    .unwrap_or_default();
-                step.events.push(Event::Item(notice_item(
-                    id,
-                    &wait,
-                    format!(
-                        "Claude Code takes this mode only in a new process, and what runs in the background would end with this one.\n\n{running}To switch sooner, ask Claude to stop it. To stay in the mode shown, choose any mode other than {}.",
-                        mode_label()
-                    ),
-                )));
-            }
+            let id = self
+                .restart_notice
+                .get_or_insert_with(|| format!("restart-wait:{}", uuid::Uuid::new_v4()))
+                .clone();
+            let running = self
+                .restart_holder_names()
+                .map(|names| format!("Still running: {names}.\n\n"))
+                .unwrap_or_default();
+            step.events.push(Event::Item(notice_item(
+                id,
+                &wait,
+                format!(
+                    "Claude Code takes this mode only in a new process, and what runs in the background would end with this one.\n\n{running}To switch sooner, ask Claude to stop it. To stay in the mode shown, choose any mode other than {}.",
+                    mode_label()
+                ),
+            )));
         }
         if self.held.is_empty()
             || !self.held_for_restart
