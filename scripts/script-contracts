@@ -167,6 +167,10 @@ JOBS = (
         Suite("waiting-agent scene", "tests/waiting_agent_scene.py",
               sources=(*FIXTURE_HOME_HELPERS, "tests/fixtures/waiting-agent-scene.sh"),
               syntax=(("bash", "tests/fixtures/waiting-agent-scene.sh"),)),
+        Suite("capture gallery", "tests/capture_gallery.py",
+              sources=("scripts/capture-gallery", "scripts/git-ancestry.sh",
+                       "tests/fixtures/lib/fixture-home.sh"),
+              syntax=(("bash", "scripts/capture-gallery"),)),
     )),
     Job("build offload", suites=(
         Suite("build offload", "tests/cargo_offload.py",

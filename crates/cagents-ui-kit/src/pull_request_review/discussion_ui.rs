@@ -1240,11 +1240,13 @@ impl State {
                 }
                 self.discussion.busy = false;
                 self.discussion.confirmation = None;
+                let applied = outcome == Outcome::Applied;
                 // A comment that wasn't posted is still there to be written.
-                let returns_to = self.discussion.returns_to.take().filter(|_| {
-                    outcome == Outcome::Applied
-                        || self.discussion.sent != Some(cache::Sent::Composer)
-                });
+                let returns_to = self
+                    .discussion
+                    .returns_to
+                    .take()
+                    .filter(|_| applied || self.discussion.sent != Some(cache::Sent::Composer));
                 if let Some(saved) = self.discussion.receipt.take()
                     && !matches!(outcome, Outcome::Unsent(_))
                 {
@@ -1346,13 +1348,16 @@ impl State {
                 }
                 if self.target.as_ref().is_some_and(|target| {
                     self.api
-                        .polling_ready(&target.repository.authority(), false)
+                        .polling_ready(&target.repository.authority(), applied)
                 }) {
                     self.refreshing = true;
                     let load = self.start_load();
                     self.notice_survives_load = Some(self.load_generation);
                     self.discussion.returns_to = returns_to;
                     return load;
+                }
+                if applied && self.target.is_some() {
+                    self.arm_review_catch_up(Instant::now());
                 }
                 // No read follows to give it back.
                 self.effects.extend(returns_to);

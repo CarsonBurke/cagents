@@ -714,8 +714,7 @@ impl Cagents {
                 self.device_github_read(project_id, result)
             }
             Message::DeviceStatusesRead { project_id, result } => {
-                self.device_statuses_read(project_id, result);
-                Task::none()
+                self.device_statuses_read(project_id, result)
             }
             Message::RepositoryIdentified {
                 project_id,
@@ -3535,8 +3534,17 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
+                let device_load = self.device_load_daemon_health_changed(answered_again);
                 let release = self.check_device_release();
-                Task::batch([inspection, confirmation, reattach, rejoin, panes, release])
+                Task::batch([
+                    inspection,
+                    confirmation,
+                    reattach,
+                    rejoin,
+                    panes,
+                    device_load,
+                    release,
+                ])
             }
             Message::AcknowledgeSessionRecovery => {
                 if let Some(health) = &mut self.save_health {
