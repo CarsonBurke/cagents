@@ -496,6 +496,7 @@ impl Cagents {
             // once that is drawn.
             None => match self.composing_card() {
                 Some(card) if self.quick_chat.shown_card() == Some(card) => {
+                    self.rest_composer_of(card);
                     Some(card_control_id(card, "chat-composer"))
                 }
                 Some(card) => {
