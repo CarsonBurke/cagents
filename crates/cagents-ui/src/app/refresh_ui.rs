@@ -1314,7 +1314,14 @@ impl Cagents {
         let shown = std::mem::replace(&mut self.refresh_ui.shown_diffs, diffs);
         (self.refresh_ui.shown_diffs.iter())
             .any(|card| !shown.contains(card))
-            .then(|| self.sync_inspector_sources())
+            .then(|| {
+                let sources = self.sync_inspector_sources();
+                if crate::device::is_remote() {
+                    Task::batch([sources, self.schedule_device_source_read()])
+                } else {
+                    sources
+                }
+            })
     }
 
     /// Catches up pull request panes after computer sleep or device reconnect:

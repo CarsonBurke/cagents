@@ -338,6 +338,8 @@ impl Cagents {
         if !self.any_source_on_screen() {
             self.reset_device_source_poll();
             self.refresh_ui.source_reload.forget();
+            // Nothing says what changes from here on.
+            self.refresh_ui.source_missed = true;
             self.refresh_ui.device_source_watch.release();
             return Task::none();
         }

@@ -215,4 +215,17 @@ fn a_device_change_opens_in_a_pane_and_an_unread_device_is_read_again() {
         sidebar::SidebarDataState::Ready,
         "over the rows it had"
     );
+
+    // Coming into view, a diff has its worktree read with the panel closed.
+    for card in app.workspace.order().collect::<Vec<_>>() {
+        drop(app.set_pane_inspector_open(card, false));
+    }
+    app.settle_pane_inspectors();
+    drop(app.workspace.hide_card(pane));
+    drop(app.catch_up_shown_changes());
+    drop(app.schedule_device_source_read());
+    assert_eq!(app.refresh_ui.source_reload.due(), None);
+    drop(app.workspace.show_card(pane));
+    assert!(app.catch_up_shown_changes().is_some());
+    assert!(app.refresh_ui.source_reload.due().is_some());
 }
