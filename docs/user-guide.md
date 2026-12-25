@@ -1425,10 +1425,13 @@ It never discards unsaved work. A worktree stays if:
 - its work landed in a branch other than the default one, such as that of
   another pull request
 - its clone has remotes for more than one repository, such as a project and your
-  fork of it, and its pull request merged into a fork, or it isn't known yet
-  whether it did. With one repository this isn't asked
+  fork of it, unless its pull request on GitHub merged into the one that isn't a
+  fork. Work that landed there without a pull request, or on another service,
+  always stays. With one remote this isn't asked, even if that is a fork
 - changes were stashed on its branch. Git keeps the stash when a worktree goes,
-  but you would no longer have the worktree to restore it in
+  but you would no longer have the worktree to restore it in. A stash whose
+  branch no worktree has checked out, or that names none, counts too if the
+  worktree was once at the commit it was made at
 - it was worked in within the last 3 hours, since an agent may still be using
   it from another directory. Such an agent shows only through its last commit
   and its uncommitted files, not through what it reads
@@ -1447,8 +1450,8 @@ It is off until you turn it on, and applies to every project on that computer.
 A worktree goes only if all of this holds:
 
 - its branch counts as **Landed** on the Work board, everything in it is in the
-  project's default branch, not only in that of a fork, and you haven't pinned
-  its card
+  default branch, and you haven't pinned its card. With remotes for both a
+  project and a fork of it, the project's default branch is meant
 - for a day, nothing was committed or staged, its pull request didn't change,
   and no file or folder anywhere in it did, not even in an ignored folder such
   as `node_modules`. A tool that updates Git's index there, as `git status` can,
@@ -1472,7 +1475,8 @@ in folders that tools recreate, such as `node_modules`, `build` or `dist`, are
 not kept. If a project's build folders keep its worktrees and you never put
 anything of your own there, set
 [its list of such folders](configuration.md#merged-worktree-notices-and-ignored-files):
-the folders you list go by their name alone.
+the folders you list go by their name alone. Your list replaces the whole
+default one, so name `node_modules` and the others you want in it too.
 
 The daemon looks every 10 minutes and deletes one worktree at a time, with a
 rest after each. One that changed lately isn't read again until its day is up.
