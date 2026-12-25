@@ -5,7 +5,10 @@
 use crate::{host_fixture::PrivateHostFixture, private_cli_capture::DEFAULT_CLI_ENVIRONMENT};
 use cagents::{
     control::{ControlClient, connect_control_socket},
-    daemon::{HostLease, peer_credentials, supervision::SUPERVISOR_ENV},
+    daemon::{
+        HostLease, RuntimePaths, for_good::kill_for_good, peer_credentials,
+        supervision::SUPERVISOR_ENV,
+    },
     pinned_process::PinnedProcess,
 };
 use std::{
@@ -128,6 +131,27 @@ impl Service {
         let record = fs::read(self.socket().with_file_name("cagentsd.lock")).ok()?;
         let record: serde_json::Value = serde_json::from_slice(&record).ok()?;
         record["pid"].as_u64()?.try_into().ok()
+    }
+
+    /// Ends `daemon` as an update does that doesn't ask it.
+    fn kill_for_good(&mut self, daemon: u32) {
+        let socket = self.socket();
+        let paths = RuntimePaths {
+            lock: socket.with_file_name("cagentsd.lock"),
+            directory: socket.parent().unwrap().to_owned(),
+            socket,
+        };
+        let daemon = PinnedProcess::open(daemon).unwrap();
+        assert!(kill_for_good(&paths, &daemon, SOON).unwrap());
+        let _ = self.first.wait();
+        let left = self.processes();
+        assert!(
+            left.iter()
+                .all(|(_, name)| name != "cagentsd" && name != "cagents-keeper"),
+            "still there: {left:?}: {}",
+            self.log()
+        );
+        assert!(!HostLease::is_held_at(&paths.socket).unwrap());
     }
 
     fn log(&self) -> String {
@@ -279,6 +303,21 @@ fn a_daemon_that_is_killed_right_after_it_was_asked_to_stop_stays_away() {
     }
     let _ = service.first.wait();
     assert_eq!(service.processes(), []);
+}
+
+#[test]
+fn an_update_can_end_a_daemon_that_would_come_back() {
+    let mut service = Service::start();
+    service.kill_for_good(service.first.id());
+
+    // Its place is free. The next one ends the same way once its supervisor
+    // has started it, instead of the other way round.
+    service.first = Service::daemon(&service.fixture).spawn().unwrap();
+    let next = service.served_by_another_than(0);
+    service.supervisor();
+    kill_and_see_it_gone(next);
+    let again = service.served_by_another_than(next);
+    service.kill_for_good(again);
 }
 
 #[test]
