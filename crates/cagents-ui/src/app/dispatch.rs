@@ -1556,13 +1556,18 @@ impl Cagents {
                         return Task::none();
                     }
                     // The update restarts every window from what is on disk.
-                    self.update_ui.confirmation = None;
+                    let keyboard = if self.update_ui.confirmation.take().is_some() {
+                        self.focus_after_dialog()
+                    } else {
+                        Task::none()
+                    };
                     let drafts = self.flush_settings_drafts();
                     self.persist();
                     let save = self.capture_workspace_save();
                     let generation = self.window_exit.begin_update_prepare();
                     self.status = Some(TransientNotice::warning(Raised::Background, "Saving windows for update…"));
                     Task::batch([
+                        keyboard,
                         drafts,
                         cosmic::task::future(async move {
                             let (saved, result) = flush_workspace(save).await;
@@ -1844,13 +1849,16 @@ impl Cagents {
                     self.give_up_unsent_changes(LeavingBy::Close);
                     return cosmic::task::message(Message::WindowCloseRequested(window));
                 };
+                // The window stays open while the update is fetched, and for
+                // good if that fails.
+                let keyboard = self.focus_after_dialog();
                 // Something may have begun since the question was asked.
                 if let Some(reason) = self.window_update_blocker() {
                     self.status = Some(TransientNotice::warning(Raised::Asked, reason));
-                    return self.focus_after_dialog();
+                    return keyboard;
                 }
                 self.give_up_unsent_changes(LeavingBy::Update);
-                self.update_update_ui(update)
+                keyboard.chain(self.update_update_ui(update))
             }
             Message::ReturnToDeviceBeforeClose => {
                 if self.dialogs.transient_work_close.is_none() || !self.device_ui.dirty() {

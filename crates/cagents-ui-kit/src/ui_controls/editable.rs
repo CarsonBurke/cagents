@@ -546,9 +546,6 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextInput<'_
                 return;
             }
         }
-        if crate::input_trace::resizes_beside(event, layout.bounds(), cursor) {
-            return;
-        }
         if self.fresh_enter
             && !shell.is_event_captured()
             && is_repeated_enter(event)
@@ -558,6 +555,9 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextInput<'_
                 .is_focused()
         {
             shell.capture_event();
+            return;
+        }
+        if crate::input_trace::resizes_beside(event, layout.bounds(), cursor) {
             return;
         }
         self.inner.update(
