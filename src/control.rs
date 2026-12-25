@@ -88,6 +88,9 @@ const AGENT_SUBMIT_TIMEOUT: Duration = Duration::from_secs(30);
 // A prompt or message for an agent whose process stopped first reopens its
 // conversation, which waits for the provider to confirm it, then submits.
 const AGENT_RESUME_TIMEOUT: Duration = Duration::from_secs(90);
+// A page of a conversation's transcript can need its whole file read, which for
+// one of hundreds of megabytes takes longer than an ordinary reply.
+const TRANSCRIPT_TIMEOUT: Duration = Duration::from_secs(60);
 // Close is acknowledged only after interruption and process teardown. Allow
 // those grace periods plus time to schedule the worker and deliver its reply.
 const CHAT_CLOSE_TIMEOUT: Duration = crate::chat::INTERRUPT_TIMEOUT
@@ -268,7 +271,7 @@ impl<E> ChatCloseError<E> {
 
 /// Whether a refusal is a stopping daemon's, which refuses nearly everything
 /// until its chats and terminals have closed.
-pub(crate) fn is_daemon_stopping(code: ProtocolErrorCode, message: &str) -> bool {
+pub fn is_daemon_stopping(code: ProtocolErrorCode, message: &str) -> bool {
     code == ProtocolErrorCode::TerminalUnavailable
         && message.starts_with(crate::terminal_ipc::DAEMON_STOPPING)
 }
@@ -2178,7 +2181,7 @@ impl ControlClient {
 
     /// Capture a listed chat's transcript immediately before acting on it.
     /// This can recover source history, so it must never be used for polling.
-    pub(crate) fn capture_chat_snapshot(
+    pub fn capture_chat_snapshot(
         &mut self,
         session: crate::chat::Session,
     ) -> Result<crate::chat::Snapshot, ControlError> {
@@ -3749,6 +3752,11 @@ impl ControlClient {
             ServerResponse::DeviceProof { peer, claim, proof } => (peer, claim, proof),
             response => return Err(unexpected_response("a device proof", &response)),
         };
+        // This computer may have linked the name to another one while this
+        // connection stood. Checked once signed, since a link is made only
+        // after its device is saved, so no later link's proof goes out here.
+        crate::device::verify_selected()
+            .map_err(|error| ControlError::DeviceAccess(error.to_string()))?;
         match self
             .device_proof_request(
                 ClientRequest::PeerAuthenticate { peer, claim, proof },

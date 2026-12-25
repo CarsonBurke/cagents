@@ -781,6 +781,9 @@ struct CapacityRoute {
     revision: u64,
     launch: chat::Launch,
     settings: SendSettings,
+    /// The skills the draft offered, which the chosen account's were
+    /// compared with.
+    skills: Vec<chat::Skill>,
     cancel: RouteCancel,
 }
 
@@ -1641,7 +1644,7 @@ impl State {
     /// is gone, so this holds nothing the reader is looking at; only work that
     /// replaces the daemon or the process hearing its answer waits for it.
     /// A stop parked while its computer is away waits for nothing here: it
-    /// is saved, and the next window resumes it.
+    /// is saved, and the next window offers it again.
     pub(super) fn closing_in_background(&self) -> bool {
         self.background_closes
             .values()
@@ -5133,7 +5136,7 @@ fn succession_root(session: &chat::Session) -> TerminalId {
 }
 
 fn return_terminal(session: &chat::Session) -> Result<TerminalSession, String> {
-    session.launch.session_id.as_ref().ok_or_else(|| "This chat can't go back to a terminal yet: its agent hasn't said which chat to resume. Try again in a moment.".to_owned())?;
+    session.launch.session_id.as_ref().ok_or_else(|| "This chat can't open in a terminal yet: its agent hasn't said which chat to resume. Try again in a moment.".to_owned())?;
     if session.launch.provider == Provider::Codex
         && let Some(source) = &session.terminal
         && source.continuity.live_proof().is_some()
@@ -5143,7 +5146,7 @@ fn return_terminal(session: &chat::Session) -> Result<TerminalSession, String> {
     let recipe = session
         .launch
         .terminal_recipe()
-        .ok_or_else(|| "Can't return this chat to a terminal: cagents couldn't build a command that resumes exactly this chat.".to_owned())?;
+        .ok_or_else(|| "Can't open this chat in a terminal: cagents couldn't build a command that resumes exactly this chat.".to_owned())?;
     let id = TerminalId::new();
     let mut terminal = session
         .terminal
@@ -5390,7 +5393,7 @@ fn local_return_launch(
             recipe.arguments = interactive;
         }
         let mut recipe = crate::model::agent_recovery::fresh_recipe(&recipe)
-            .ok_or_else(|| "Can't return this chat to a terminal: cagents couldn't build a command that starts the agent's CLI.".to_owned())?;
+            .ok_or_else(|| "Can't open this chat in a terminal: cagents couldn't build a command that starts the agent's CLI.".to_owned())?;
         chat::apply_terminal_permission_mode(&mut recipe, session.launch.provider, mode)?;
         return Ok(recipe);
     }
@@ -5486,4 +5489,12 @@ thread_local! { static REPORT_COLLAPSE_VISITS: std::cell::Cell<usize> = const { 
 #[cfg(test)]
 pub(super) fn report_collapse_visits() -> usize {
     REPORT_COLLAPSE_VISITS.with(std::cell::Cell::get)
+}
+#[cfg(test)]
+thread_local! { static TRANSCRIPT_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+/// How many times chats on this thread passed over their whole transcript to
+/// prepare its messages.
+#[cfg(test)]
+fn transcript_passes() -> usize {
+    TRANSCRIPT_PASSES.with(std::cell::Cell::get)
 }
