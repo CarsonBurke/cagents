@@ -1679,7 +1679,7 @@ impl PublishedStart {
                 ..CloseTarget::capture(&state, record)?
             }
         };
-        close_captured_with_startup(host, target, self.admission.take()).map(|_| ())
+        close_captured_with_startup(host, target, self.admission.take(), false).map(|_| ())
     }
 }
 
@@ -3143,7 +3143,9 @@ impl RetainedStart {
             pending.failed_close = Some(target.clone());
             target
         };
-        if let Err(cleanup) = close_captured_with_startup(host, target, self.admission.take()) {
+        if let Err(cleanup) =
+            close_captured_with_startup(host, target, self.admission.take(), false)
+        {
             return Err(retryable_unavailable(format!(
                 "{message}. The exact startup cleanup owner is retained: {}. Retry finishes its normal close before another launch.",
                 cleanup.message
@@ -3836,13 +3838,24 @@ pub(super) fn close_captured(
     host: &SharedHost,
     target: CloseTarget,
 ) -> Result<ServerResponse, ProtocolError> {
-    close_captured_with_startup(host, target, None)
+    close_captured_with_startup(host, target, None, false)
+}
+
+/// As [`close_captured`], on the word of someone who wants the chat gone. An
+/// agent that is at work there doesn't go on in a daemon that starts before
+/// this has closed it, as its provider can end long before.
+pub(super) fn close_for_good(
+    host: &SharedHost,
+    target: CloseTarget,
+) -> Result<ServerResponse, ProtocolError> {
+    close_captured_with_startup(host, target, None, true)
 }
 
 fn close_captured_with_startup(
     host: &SharedHost,
     target: CloseTarget,
     mut startup: Option<capacity::Reservation>,
+    for_good: bool,
 ) -> Result<ServerResponse, ProtocolError> {
     let chat_id = target.source.id;
     let handle = target.handle.clone();
@@ -3880,8 +3893,16 @@ fn close_captured_with_startup(
     // Before its provider ends, or a daemon lost meanwhile would leave it to the
     // next one as cut off.
     super::unfinished::closing(host, chat_id, true);
+    if for_good {
+        super::unfinished::ask_agent_to_stop(host, chat_id, true);
+    }
+    // Only a provider that stays takes this back: past its end, whatever else
+    // of the close fails, there is nothing to go on.
     if let Err(error) = handle.close_for_resume() {
         super::unfinished::closing(host, chat_id, false);
+        if for_good {
+            super::unfinished::ask_agent_to_stop(host, chat_id, false);
+        }
         // Its Release failed. When that is because the helper died while the
         // provider runs on, say what holds the conversation; the pane offers
         // to end it.

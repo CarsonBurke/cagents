@@ -952,6 +952,11 @@ impl Handle {
         self.change(|record| record.halt(id, who));
     }
 
+    /// As [`Self::halt`], written with the change that follows it.
+    fn halt_with_next(&self, id: TerminalId, who: Who) {
+        self.lock().record.halt(id, who);
+    }
+
     fn stops(&self) -> Stops {
         self.lock().record.stops
     }
@@ -1338,6 +1343,14 @@ pub(super) fn interrupted(host: &HostLock, chat: TerminalId, who: Who) {
     }
 }
 
+/// As [`interrupted`], for a caller that goes on to [stop](stopping) what the
+/// chat does whatever happens in between: that waits once, for both.
+pub(super) fn interrupting(host: &HostLock, chat: TerminalId, who: Who) {
+    if let Some(unfinished) = host.services().unfinished() {
+        unfinished.halt_with_next(chat, who);
+    }
+}
+
 /// The Stops so far, to read before what someone wrote is handed on, for
 /// [`wrote`].
 pub(super) fn stops(host: &HostLock) -> Stops {
@@ -1471,9 +1484,11 @@ pub(super) fn hosted(state: &HostState, id: TerminalId) {
     else {
         return;
     };
-    // Turns are counted anew by whatever drives the chat from here.
+    // Turns are counted anew by whatever drives the chat from here, and a close
+    // that failed once its provider had ended is over.
     unfinished.change(|record| {
         record.stopped.remove(&id);
+        record.set_closing(id, false);
     });
     let handle = record.handle();
     unfinished.latest(id, &handle.latest());

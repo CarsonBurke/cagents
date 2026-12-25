@@ -932,6 +932,27 @@ fn what_someone_says_of_a_chat_is_on_disk_when_it_is_answered() {
     });
 }
 
+/// A Stop on the thread that reads a connection waits for one write.
+#[test]
+fn a_stop_is_written_together_with_what_it_ends() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(FILE_NAME);
+    let (handle, _writer) = Handle::at(&path).unwrap();
+    let host = crate::host::service::test_host();
+    host.services().set_unfinished(Some(handle.clone()));
+    let chat = session(None);
+    let _ = handle.observe(&chat, Some(true), None);
+    handle.keep();
+    let writes = handle.lock().taken;
+    interrupting(&host, chat.id, Who::Person);
+    assert!(!handle.lock().pending, "it waits for the turn's stop");
+    assert!(handle.stop(chat.id, 1));
+    handle.keep();
+    assert_eq!(handle.lock().taken, writes + 1);
+    assert_eq!(on_disk(&path, "halted"), 1);
+    assert_eq!(on_disk(&path, "unfinished"), 0);
+}
+
 /// Nobody waits for a record that is written no more.
 #[test]
 fn nothing_waits_once_the_writer_is_gone() {

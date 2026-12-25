@@ -25,17 +25,23 @@ pub(super) fn reads_chat_cache(command: &chat::Command) -> bool {
     command.queries_file_changes() || matches!(command, chat::Command::ReadTextCopy { .. })
 }
 
-/// Closes the process of `chat_id`, which `client` is attached to.
+/// Closes the process of `chat_id`, which `client` is attached to, `for_good`
+/// or for it to be resumed.
 pub(super) fn close_attached(
     host: &SharedHost,
     client: ClientId,
     chat_id: crate::model::TerminalId,
+    for_good: bool,
 ) -> Result<ServerResponse, ProtocolError> {
     let target = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         attached(&state, client, chat_id).and_then(|record| CloseTarget::capture(&state, record))
     }?;
-    close_captured(host, target)
+    if for_good {
+        close_for_good(host, target)
+    } else {
+        close_captured(host, target)
+    }
 }
 
 /// Finds text in the conversation of a chat `client` has attached and shown.
@@ -153,7 +159,9 @@ pub(super) fn begin_chat_command(
         host.chat_presentation()
             .command_target(client, chat_id, reads_cache)?;
     if matches!(command, chat::Command::Interrupt) {
-        super::super::agent_execution::continuation::interrupted(host, chat_id);
+        // This runs on its connection's thread, so it waits for the disk once:
+        // `stopping` follows whatever happens in between.
+        super::super::agent_execution::continuation::interrupting(host, chat_id);
     }
     if matches!(
         command,
@@ -1319,7 +1327,13 @@ pub(super) fn process_inner(
                 .chat_presentation()
                 .handle(chat_id)
                 .is_none_or(|handle| handle.is_completed() || handle.is_read_only_history());
-            let closed = match (close_attached(host, client, chat_id), elsewhere) {
+            // What the reader closes for good takes its schedule with it. An
+            // update closes chats for the reader to resume later, and says so,
+            // so those keep theirs. One from before it said so can't be told
+            // apart from a reader, so what a chat was asked and said stays
+            // either way.
+            let for_good = !host.client_standing().is_reopening(client, chat_id);
+            let closed = match (close_attached(host, client, chat_id, for_good), elsewhere) {
                 // It still runs, until the move ends.
                 (closed, Elsewhere::ClosesThere) if left || closed.is_err() => {
                     Err(ProtocolError::new(
@@ -1335,12 +1349,7 @@ pub(super) fn process_inner(
                 }),
                 (closed, _) => closed,
             }?;
-            // What the reader closes for good takes its schedule with it. An
-            // update closes chats for the reader to resume later, and says so,
-            // so those keep theirs. One from before it said so can't be told
-            // apart from a reader, so what a chat was asked and said stays
-            // either way.
-            if !host.client_standing().is_reopening(client, chat_id) {
+            if for_good {
                 super::super::schedules::closed(host, chat_id);
             }
             Ok(closed)
