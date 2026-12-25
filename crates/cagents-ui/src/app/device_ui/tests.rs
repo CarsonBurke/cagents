@@ -388,6 +388,64 @@ fn choosing_a_device_again_names_the_window_already_open_there() {
     }
 }
 
+/// The device's window opens while this one asks whether to close although it
+/// couldn't be saved. The switch leaves that question up, and the banner has
+/// its own once the person keeps the window.
+#[test]
+fn a_switch_waits_for_the_question_about_a_window_that_could_not_be_saved() {
+    for changes in [false, true] {
+        // It has a pane, and nowhere to save it.
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let (publisher, _requests) = super::super::workspace_model_sync::test_model_channel();
+        app.workspace_model_tx = publisher;
+        let window = window::Id::unique();
+        app.core.set_main_window_id(Some(window));
+        drop(app.update(Message::WindowCloseRequested(window)));
+        assert!(app.dialogs.close_save_error.is_some());
+
+        if changes {
+            app.daemon_health_ui.health = super::super::tests::DAEMON_OUTAGE;
+            assert!(
+                app.publish_model_edit(crate::workspace_model::ModelEdit::RetitleChannel {
+                    id: crate::model::ChannelId::new(),
+                    title: "Lexer".into(),
+                })
+            );
+        }
+        let (opened, slot) = OpenedSwitch::fixture("fixture-device");
+        drop(app.update(Message::Device(Action::DeviceOpened {
+            device: "fixture-device".into(),
+            result: Ok(Some(opened)),
+            replace: true,
+            source_token: None,
+        })));
+        assert!(app.window_exit.exit.is_none(), "changes: {changes}");
+        assert_eq!(app.dialogs.transient_work_close, Some(window));
+        assert!(app.dialogs.close_save_error.is_some());
+
+        // Kept, it can still be left for the device, by the person's word.
+        drop(app.update(Message::CancelTransientWorkClose));
+        assert!(app.dialogs.transient_work_close.is_none());
+        assert!(app.window_exit.exit.is_none());
+        assert_eq!(app.device_ui.ready_switch.as_ref().unwrap().slot, slot);
+        assert_eq!(app.device_switch_blocker(), None);
+        assert_eq!(app.changes_lost_by_switch().is_some(), changes);
+        drop(app.update(Message::Device(if changes {
+            Action::SwitchAnyway
+        } else {
+            Action::FinishSwitch
+        })));
+        drop(
+            app.update(Message::Device(Action::SwitchDestinationChecked {
+                slot,
+                result: Ok(true),
+                source_token: None,
+            })),
+        );
+        assert!(app.window_exit.exit.is_some(), "changes: {changes}");
+    }
+}
+
 #[test]
 fn an_edit_during_switch_keeps_the_source_open_until_finish_uses_the_same_window() {
     use super::super::tests::{editing_repository_app, repository_runtime};
