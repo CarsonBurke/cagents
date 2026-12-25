@@ -408,6 +408,7 @@ mod tests {
             path: Arc::new(attachment.path.clone()),
             attachment,
             wait: Some(pressure),
+            again: false,
             bound: CHIP,
             elsewhere: None,
         };
