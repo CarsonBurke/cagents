@@ -5004,10 +5004,22 @@ fn actor_publishes_completion_only_after_the_entire_frame_and_late_children() {
     handle.close().unwrap();
 }
 
-#[test]
-fn reading_the_newest_messages_leaves_readers_their_window_and_its_updates() {
-    use crate::chat::{Item, ItemContent, Role};
-    use crate::terminal_ipc::ServerResponse;
+fn numbered_message(n: usize) -> crate::chat::Item {
+    crate::chat::Item {
+        id: format!("message-{n}"),
+        role: crate::chat::Role::Assistant,
+        content: crate::chat::ItemContent::Text {
+            text: format!("Message {n}"),
+            thinking: false,
+            phase: Default::default(),
+        },
+        started_at: None,
+        at: None,
+    }
+}
+
+/// A chat of 300 messages whose provider does nothing.
+fn idle_chat_of_300_messages() -> LocalHandle {
     struct Idle;
     impl Adapter for Idle {
         fn initialize(&mut self) -> Result<Step, String> {
@@ -5020,17 +5032,6 @@ fn reading_the_newest_messages_leaves_readers_their_window_and_its_updates() {
             Ok(Step::default())
         }
     }
-    let message = |n: usize| Item {
-        id: format!("message-{n}"),
-        role: Role::Assistant,
-        content: ItemContent::Text {
-            text: format!("Message {n}"),
-            thinking: false,
-            phase: Default::default(),
-        },
-        started_at: None,
-        at: None,
-    };
     let spec = ProcessSpec {
         stdout_noise: None,
         followed: false,
@@ -5046,7 +5047,7 @@ fn reading_the_newest_messages_leaves_readers_their_window_and_its_updates() {
     let mut initial = Step {
         events: vec![
             Event::History {
-                items: (0..300).map(message).collect(),
+                items: (0..300).map(numbered_message).collect(),
                 has_earlier: false,
                 unfetched: None,
             },
@@ -5059,6 +5060,13 @@ fn reading_the_newest_messages_leaves_readers_their_window_and_its_updates() {
     until(&handle, |snapshot| {
         snapshot.ready && snapshot.items.len() == store::WINDOW_ITEMS
     });
+    handle
+}
+
+#[test]
+fn reading_the_newest_messages_leaves_readers_their_window_and_its_updates() {
+    use crate::terminal_ipc::ServerResponse;
+    let handle = idle_chat_of_300_messages();
     let chat = crate::model::TerminalId::new();
     handle.command(Command::Seek { index: 50 }).unwrap();
     let Some(ServerResponse::ChatSnapshot {
@@ -5085,7 +5093,7 @@ fn reading_the_newest_messages_leaves_readers_their_window_and_its_updates() {
         .store
         .lock()
         .unwrap()
-        .apply(Event::Item(message(300)))
+        .apply(Event::Item(numbered_message(300)))
         .unwrap();
     handle.0.state.lock().unwrap().generation += 1;
     let newest = handle.newest().unwrap();
@@ -5104,6 +5112,103 @@ fn reading_the_newest_messages_leaves_readers_their_window_and_its_updates() {
             .map(|item| item.id.clone())
             .collect::<Vec<_>>()
     );
+    handle.close().unwrap();
+}
+
+/// A phone reads the shared window while that follows the newest messages,
+/// and one of its own while a desktop has it elsewhere. What it is sent as a
+/// change is always based on what it was last sent of the shared window.
+#[test]
+fn a_reader_between_the_shared_window_and_its_own_is_never_sent_a_change_to_the_other() {
+    use crate::chat::{
+        find::Earlier,
+        own_window::{Ask, Scope},
+    };
+    use crate::terminal_ipc::ServerResponse;
+    let handle = idle_chat_of_300_messages();
+    let chat = crate::model::TerminalId::new();
+    let ask = |after, rows| Ask {
+        chat,
+        rows,
+        from: None,
+        before: None,
+        after,
+        more: false,
+    };
+    let arrives = |n| {
+        handle
+            .0
+            .store
+            .lock()
+            .unwrap()
+            .apply(Event::Item(numbered_message(n)))
+            .unwrap();
+        handle.0.state.lock().unwrap().generation += 1;
+    };
+    let whole = |response| match response {
+        ServerResponse::ChatSnapshot {
+            snapshot: Some(snapshot),
+            ..
+        } => snapshot,
+        _ => panic!("a whole window"),
+    };
+    let last = |snapshot: &crate::chat::Snapshot| snapshot.items.last().unwrap().id.clone();
+    const OWN: Scope = Scope::Own {
+        full: false,
+        earlier: Earlier::None,
+    };
+
+    let (scope, response) = handle.own_window(&ask(None, 128)).unwrap();
+    assert_eq!(scope, Scope::Shared);
+    let held = whole(response);
+    assert_eq!(last(&held), "message-299");
+    arrives(300);
+    let (scope, response) = handle.own_window(&ask(Some(held.generation), 128)).unwrap();
+    assert_eq!(scope, Scope::Shared);
+    let ServerResponse::ChatUpdate { update, .. } = response else {
+        panic!("only what changed");
+    };
+    let held = update.apply(&held).unwrap();
+    assert_eq!(last(&held), "message-300");
+    let (scope, response) = handle.own_window(&ask(Some(held.generation), 128)).unwrap();
+    assert_eq!(scope, Scope::Shared);
+    assert!(matches!(
+        response,
+        ServerResponse::ChatSnapshot { snapshot: None, .. }
+    ));
+
+    // More rows than the shared window holds come from one of its own.
+    let (scope, response) = handle.own_window(&ask(Some(held.generation), 256)).unwrap();
+    assert_eq!(scope, OWN);
+    assert_eq!(whole(response).items.len(), 256);
+
+    // A desktop goes elsewhere, and is sent changes to what it shows.
+    handle.command(Command::Seek { index: 50 }).unwrap();
+    let desktop = whole(handle.presentation(chat, None).unwrap());
+    assert!(desktop.has_later);
+    arrives(301);
+    let (scope, response) = handle
+        .own_window(&ask(Some(desktop.generation), 128))
+        .unwrap();
+    assert_eq!(scope, OWN);
+    let own = whole(response);
+    assert_eq!(last(&own), "message-301");
+    assert_eq!(own.items.len(), store::WINDOW_ITEMS);
+    let Some(ServerResponse::ChatUpdate { update, .. }) =
+        handle.presentation(chat, Some(desktop.generation))
+    else {
+        panic!("the desktop is still sent only what changed");
+    };
+    assert!(update.metadata.has_later);
+
+    // Back at the newest messages, the shared window is read whole first by
+    // a reader who holds one of its own.
+    handle.0.store.lock().unwrap().latest();
+    handle.0.state.lock().unwrap().generation += 1;
+    arrives(302);
+    let (scope, response) = handle.own_window(&ask(None, 128)).unwrap();
+    assert_eq!(scope, Scope::Shared);
+    assert_eq!(last(&whole(response)), "message-302");
     handle.close().unwrap();
 }
 

@@ -308,6 +308,68 @@ pub(super) struct Window {
     pub has_earlier: bool,
     pub has_later: bool,
     pub history: crate::chat::HistoryExtent,
+    /// Whether it can hold no more, however much history there is.
+    full: bool,
+}
+
+/// How much of the conversation a window holds.
+#[derive(Clone, Copy)]
+struct Extent {
+    rows: usize,
+    /// A row it goes on to past `rows`, while `most` allows.
+    from: Option<Cursor>,
+    most: usize,
+    bytes: usize,
+}
+impl Extent {
+    /// What the window readers share holds.
+    const SHARED: Self = Self {
+        rows: WINDOW_ITEMS,
+        from: None,
+        most: WINDOW_ITEMS,
+        bytes: WINDOW_BYTES,
+    };
+    /// Whether a window of `count` rows ends rather than take in `next`.
+    fn ends(&self, count: usize, next: Cursor) -> bool {
+        count >= self.most || (count >= self.rows && self.from.is_none_or(|from| next < from))
+    }
+    /// The most items it can take rows from, one more to tell whether
+    /// anything is left.
+    fn items(&self) -> i64 {
+        let rows = if self.from.is_some() {
+            self.most
+        } else {
+            self.rows
+        };
+        rows as i64 + 1
+    }
+}
+
+/// The most rows and bytes a window of one reader's own holds. A reply
+/// carries one whole, along with the rest of the conversation's state.
+const OWN_WINDOW_ITEMS: usize = 1024;
+const OWN_WINDOW_BYTES: usize = 4 * 1024 * 1024;
+
+/// Everything about the window readers share that building one reads or
+/// changes. A window built for one reader sets all of it aside, so a field
+/// of [`Store`] that a build uses belongs here too.
+struct SharedWindow {
+    dirty: bool,
+    end: Option<Cursor>,
+    first: Option<Cursor>,
+    newest: Option<Cursor>,
+    reaches_end: bool,
+    middle: Option<Cursor>,
+    forward: Option<Cursor>,
+    slide: Option<Slide>,
+    paging: bool,
+    reading: Reading,
+    cached_earlier: bool,
+    room: bool,
+    window_rank: HistoryRank,
+    changed: Option<HashSet<String>>,
+    copy_projection: Vec<Option<crate::chat::TextCopySource>>,
+    presented_cursors: Vec<Cursor>,
 }
 
 /// Where the earlier page that [`Store::fill`] asks for, which no reader
@@ -405,6 +467,9 @@ pub struct Store {
     room: bool,
     /// The earlier page [`Store::fill`] asked for, if any.
     fill: Fill,
+    /// A reader's own window ([`Store::own_into`]) ran out of cached history,
+    /// and no page was asked for since.
+    own_short: bool,
     latest_boundary: Option<LatestBoundary>,
     /// The end of the opening history page, even if that row is retracted.
     opening_history_end: Option<(String, i64)>,
@@ -919,6 +984,7 @@ impl Store {
                 pending_pivot: None,
                 room: false,
                 fill: Fill::Idle,
+                own_short: false,
                 latest_boundary: None,
                 opening_history_end: None,
                 startup_receipt_retries: HashSet::new(),
@@ -2663,6 +2729,7 @@ impl Store {
             return false;
         }
         self.fill = Fill::Requested;
+        self.own_short = false;
         true
     }
     /// Hands the page [`Store::fill`] asked for, still on its way, to a
@@ -2686,10 +2753,9 @@ impl Store {
     }
     /// Whether [`Store::fill`] would ask for a page now.
     pub(super) fn wants_fill(&self) -> bool {
-        (self.room || self.finding())
+        (self.own_short || ((self.room || self.finding()) && !self.dirty))
             && self.provider_earlier
             && self.fill == Fill::Idle
-            && !self.dirty
             && self.pending_earlier.is_none()
     }
     /// End the next window at `pivot`, or at `first` when the window has no
@@ -3007,30 +3073,134 @@ impl Store {
         &mut self,
         snapshot: &mut crate::chat::Snapshot,
     ) -> Result<(), String> {
+        self.apart(snapshot, None, Extent::SHARED).map(|_| ())
+    }
+    /// Fills `snapshot` with a window of one reader's own, which leaves the
+    /// one readers share as [`Self::newest_into`] does. It ends with the
+    /// conversation, or right before the row `ask.before` names, and holds
+    /// at least `ask.rows` rows and everything from `ask.from` on, as far as
+    /// it can. Returns whether it can hold no more, and what the provider
+    /// has before it when the cached history ran out first. Then
+    /// [`Store::fill`] asks for one more page.
+    pub(super) fn own_into(
+        &mut self,
+        snapshot: &mut crate::chat::Snapshot,
+        ask: &crate::chat::own_window::Ask,
+        live: bool,
+    ) -> Result<(bool, crate::chat::find::Earlier), String> {
+        use crate::chat::find::Earlier;
         self.flush_append()?;
-        let dirty = self.dirty;
-        let end = self.end.take();
-        let first = self.first.take();
-        let newest = self.newest.take();
-        let reaches_end = std::mem::take(&mut self.reaches_end);
-        let middle = self.middle.take();
-        let forward = self.forward.take();
-        let slide = self.slide.take();
-        let paging = std::mem::take(&mut self.paging);
-        let reading = std::mem::replace(&mut self.reading, Reading::Newest);
-        let cached_earlier = std::mem::take(&mut self.cached_earlier);
-        let room = std::mem::take(&mut self.room);
-        let window_rank = std::mem::take(&mut self.window_rank);
-        let changed = self.changed.take();
-        let copy_projection = std::mem::take(&mut self.copy_projection);
-        let presented_cursors = std::mem::take(&mut self.presented_cursors);
-        let read = self.window_reusing(&mut Vec::new()).map(|window| {
+        let place = |row: &Option<String>| match row {
+            Some(row) => self.place(row).map_err(String::from),
+            None => Ok(None),
+        };
+        let extent = Extent {
+            rows: (ask.rows as usize).clamp(1, OWN_WINDOW_ITEMS),
+            from: place(&ask.from)?,
+            most: OWN_WINDOW_ITEMS,
+            bytes: OWN_WINDOW_BYTES,
+        };
+        // A row that is gone leaves the reader the newest messages.
+        let before = place(&ask.before)?;
+        let (full, all) = self.apart(snapshot, before, extent)?;
+        let short = !full && all && snapshot.items.len() < extent.rows;
+        let earlier = if !short || !self.provider_earlier {
+            Earlier::None
+        } else if !live {
+            Earlier::NeedsResume
+        } else if self.fill == Fill::Unanswered && !ask.more {
+            Earlier::Failed
+        } else {
+            if ask.more && matches!(self.fill, Fill::Unanswered | Fill::Ended) {
+                self.fill = Fill::Idle;
+            }
+            self.own_short = true;
+            Earlier::Loading
+        };
+        Ok((full, earlier))
+    }
+    /// Whether the window readers share is the one at the conversation's end,
+    /// following it, so that a reader who wants the newest can have that.
+    pub(super) fn follows_newest(&self) -> bool {
+        self.reading == Reading::Newest && self.end.is_none() && self.forward.is_none()
+    }
+    /// Where a row that was presented is now.
+    fn place(&self, row: &str) -> Result<Option<Cursor>, StoreError> {
+        if let Some(ordinal) = self.ordinal(row)? {
+            return Ok(Some((ordinal, 0)));
+        }
+        match crate::chat::TranscriptPart::parse(row) {
+            Some(part) => Ok(self
+                .ordinal(part.item)?
+                .map(|ordinal| (ordinal, part.index))),
+            None => Ok(None),
+        }
+    }
+    /// Fills `snapshot` with a window that ends right before `before`, or
+    /// with the conversation, with the shared one set aside meanwhile.
+    /// Returns whether it can hold no more, and whether it starts where the
+    /// cached history does.
+    fn apart(
+        &mut self,
+        snapshot: &mut crate::chat::Snapshot,
+        before: Option<Cursor>,
+        extent: Extent,
+    ) -> Result<(bool, bool), String> {
+        self.flush_append()?;
+        let shared = self.set_window_aside();
+        self.end = before;
+        let read = self.window_within(&mut Vec::new(), extent).map(|window| {
             self.publish_copy_sources(snapshot);
             snapshot.items = window.items;
             snapshot.has_earlier = window.has_earlier;
             snapshot.has_later = window.has_later;
             snapshot.history = window.history;
+            (window.full, !self.cached_earlier)
         });
+        self.put_window_back(shared);
+        read
+    }
+    /// Leaves the state of a window that follows the conversation's end and
+    /// was never built.
+    fn set_window_aside(&mut self) -> SharedWindow {
+        SharedWindow {
+            dirty: self.dirty,
+            end: self.end.take(),
+            first: self.first.take(),
+            newest: self.newest.take(),
+            reaches_end: std::mem::take(&mut self.reaches_end),
+            middle: self.middle.take(),
+            forward: self.forward.take(),
+            slide: self.slide.take(),
+            paging: std::mem::take(&mut self.paging),
+            reading: std::mem::replace(&mut self.reading, Reading::Newest),
+            cached_earlier: std::mem::take(&mut self.cached_earlier),
+            room: std::mem::take(&mut self.room),
+            window_rank: std::mem::take(&mut self.window_rank),
+            changed: self.changed.take(),
+            copy_projection: std::mem::take(&mut self.copy_projection),
+            presented_cursors: std::mem::take(&mut self.presented_cursors),
+        }
+    }
+    fn put_window_back(&mut self, shared: SharedWindow) {
+        let SharedWindow {
+            dirty,
+            end,
+            first,
+            newest,
+            reaches_end,
+            middle,
+            forward,
+            slide,
+            paging,
+            reading,
+            cached_earlier,
+            room,
+            window_rank,
+            changed,
+            copy_projection,
+            presented_cursors,
+        } = shared;
         self.dirty = dirty;
         self.end = end;
         self.first = first;
@@ -3047,11 +3217,17 @@ impl Store {
         self.changed = changed;
         self.copy_projection = copy_projection;
         self.presented_cursors = presented_cursors;
-        read
     }
     pub(super) fn window_reusing(
         &mut self,
         previous: &mut Vec<std::sync::Arc<Item>>,
+    ) -> Result<Window, String> {
+        self.window_within(previous, Extent::SHARED)
+    }
+    fn window_within(
+        &mut self,
+        previous: &mut Vec<std::sync::Arc<Item>>,
+        extent: Extent,
     ) -> Result<Window, String> {
         self.flush_append()?;
         let mut copy_projection = Vec::new();
@@ -3066,17 +3242,19 @@ impl Store {
         let mut reused = std::collections::HashSet::new();
         let records = {
             let query = if self.forward.is_some() {
-                "SELECT id,ordinal,metadata,len0,len1,len2,spans FROM items WHERE ordinal>=?1 ORDER BY ordinal ASC LIMIT 129"
+                "SELECT id,ordinal,metadata,len0,len1,len2,spans FROM items WHERE ordinal>=?1 ORDER BY ordinal ASC LIMIT ?2"
             } else {
-                "SELECT id,ordinal,metadata,len0,len1,len2,spans FROM items WHERE ordinal<=?1 ORDER BY ordinal DESC LIMIT 129"
+                "SELECT id,ordinal,metadata,len0,len1,len2,spans FROM items WHERE ordinal<=?1 ORDER BY ordinal DESC LIMIT ?2"
             };
             let mut statement = self.db.prepare(query).map_err(|e| e.to_string())?;
             let rows = statement
                 .query_map(
-                    [self
-                        .forward
-                        .or(self.end)
-                        .map_or(i64::MAX, |cursor| cursor.0)],
+                    [
+                        self.forward
+                            .or(self.end)
+                            .map_or(i64::MAX, |cursor| cursor.0),
+                        extent.items(),
+                    ],
                     |row| {
                         Ok((
                             row.get::<_, String>(0)?,
@@ -3103,6 +3281,8 @@ impl Store {
         let mut newest_parts = 0;
         // Whether the budget, rather than the cached history, ended the window.
         let mut full = false;
+        // Whether that was the budget for bytes, which more rows don't help.
+        let mut heavy = false;
         'records: for (id, ordinal, metadata, len0, len1, len2, spans) in records {
             let base: Item = postcard::from_bytes(&metadata).map_err(|e| e.to_string())?;
             let spans: Vec<usize> = postcard::from_bytes(&spans).map_err(|e| e.to_string())?;
@@ -3184,9 +3364,11 @@ impl Store {
                     0
                 };
                 let size = metadata.len() + shown + 128 + attached;
-                if !items.is_empty() && (bytes + size > WINDOW_BYTES || items.len() == WINDOW_ITEMS)
+                if !items.is_empty()
+                    && (bytes + size > extent.bytes || extent.ends(items.len(), (ordinal, part)))
                 {
                     full = true;
+                    heavy = bytes + size > extent.bytes;
                     break 'records;
                 }
                 let copy_source = if text_copy::copy_field(&base).is_some() {
@@ -3298,9 +3480,11 @@ impl Store {
                     }
                 }
                 let size = metadata.len() + shown + 128 + attached;
-                if !items.is_empty() && (bytes + size > WINDOW_BYTES || items.len() == WINDOW_ITEMS)
+                if !items.is_empty()
+                    && (bytes + size > extent.bytes || extent.ends(items.len(), (ordinal, part)))
                 {
                     full = true;
+                    heavy = bytes + size > extent.bytes;
                     break 'records;
                 }
                 if size > WINDOW_BYTES {
@@ -3329,7 +3513,7 @@ impl Store {
                 && newest == Some(cursor)
             {
                 self.forward = Some((cursor.0, cursor.1 + 1));
-                return self.window_reusing(previous);
+                return self.window_within(previous, extent);
             }
             if self.forward.is_none()
                 && let Some(cursor) = self.first
@@ -3337,7 +3521,7 @@ impl Store {
                 && self.end == Some((cursor.0, cursor.1 + 1))
             {
                 self.end = Some(cursor);
-                return self.window_reusing(previous);
+                return self.window_within(previous, extent);
             }
         }
         // A slide keeps half of what was displayed. When the history past
@@ -3352,7 +3536,7 @@ impl Store {
                         && self.end != Some((from.0, from.1 + 1)) =>
                 {
                     self.end = Some((from.0, from.1 + 1));
-                    return self.window_reusing(previous);
+                    return self.window_within(previous, extent);
                 }
                 Some(Slide::Later { from })
                     if self.forward.is_some()
@@ -3360,7 +3544,7 @@ impl Store {
                         && self.forward != Some(from) =>
                 {
                     self.forward = Some(from);
-                    return self.window_reusing(previous);
+                    return self.window_within(previous, extent);
                 }
                 _ => {}
             }
@@ -3373,13 +3557,13 @@ impl Store {
             && first.is_some_and(|first| first > from)
         {
             self.forward = Some(from);
-            return self.window_reusing(previous);
+            return self.window_within(previous, extent);
         }
         // A deleted tail can leave a forward window beyond every remaining
         // row. Recover the newest page before publishing an empty transcript.
         if items.is_empty() && self.forward.is_some() && self.item_count != 0 {
             self.latest();
-            return self.window_reusing(previous);
+            return self.window_within(previous, extent);
         }
         if self.forward.is_none() {
             items.reverse();
@@ -3389,7 +3573,7 @@ impl Store {
         // The UI measures the kept halves around the item at the same index
         // of the window (`scroll::Pivot`), so the two must agree.
         self.middle = cursors.get(cursors.len() / 2).copied();
-        self.room = !full && items.len() < WINDOW_ITEMS && self.forward.is_none();
+        self.room = !full && items.len() < extent.rows && self.forward.is_none();
         self.cached_earlier = match first {
             Some((ordinal, part)) => {
                 part > 0
@@ -3487,6 +3671,7 @@ impl Store {
         self.slide = None;
         self.changed = Some(Default::default());
         Ok(Window {
+            full: heavy || items.len() >= extent.most,
             items,
             changes,
             has_earlier: self.cached_earlier || self.provider_earlier,

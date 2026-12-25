@@ -1483,6 +1483,12 @@ impl LocalHandle {
     ) -> Result<Option<super::super::FileChangeReply>, String> {
         self.0.cache_reader.file_query(command)
     }
+    /// Whether a provider is still there to give earlier messages.
+    fn live(&self) -> bool {
+        !self.0.history_only
+            && !self.0.completed.load(Ordering::Acquire)
+            && !self.0.stop.load(Ordering::Acquire)
+    }
     /// Finds text in the cached conversation, off the actor and its store.
     /// A search that comes to the oldest cached item has the provider's
     /// earlier pages read for the next one.
@@ -1499,10 +1505,7 @@ impl LocalHandle {
             None => matches!(request.from, Start::After(_)),
         };
         if found.done && !later {
-            let live = !self.0.history_only
-                && !self.0.completed.load(Ordering::Acquire)
-                && !self.0.stop.load(Ordering::Acquire);
-            found.earlier = store().earlier_for_find(live, request.retry);
+            found.earlier = store().earlier_for_find(self.live(), request.retry);
             // The last of them may have arrived behind this search.
             if had_earlier && found.earlier == Earlier::None {
                 found.earlier = Earlier::Loading;
@@ -1687,6 +1690,14 @@ impl LocalHandle {
     /// of it stay as they are.
     pub(crate) fn newest(&self) -> Result<Snapshot, String> {
         let mut store = self.0.store.lock().unwrap_or_else(|p| p.into_inner());
+        let mut snapshot = self.unwindowed(&mut store);
+        store.newest_into(&mut snapshot)?;
+        snapshot.sampled_at = observed_at();
+        Ok(snapshot)
+    }
+    /// The conversation's state, for a window that is not the shared one to
+    /// be read into.
+    fn unwindowed(&self, store: &mut Store) -> Snapshot {
         let mut snapshot = self
             .0
             .state
@@ -1696,9 +1707,50 @@ impl LocalHandle {
         if let Err(error) = store.publish_files(&mut snapshot) {
             snapshot.error = Some(format!("Cannot read reported edits: {error}"));
         }
-        store.newest_into(&mut snapshot)?;
+        snapshot
+    }
+    /// What `ask` wants to be shown. The shared window answers while it shows
+    /// just that, with only what changed where it can. Any other window is
+    /// built for this read and is whole, so what the reader holds of one is
+    /// never the base of a change to the other.
+    pub(crate) fn own_window(
+        &self,
+        ask: &crate::chat::own_window::Ask,
+    ) -> Result<
+        (
+            crate::chat::own_window::Scope,
+            crate::terminal_ipc::ServerResponse,
+        ),
+        String,
+    > {
+        use crate::{
+            chat::{find::Earlier, own_window::Scope},
+            terminal_ipc::ServerResponse,
+        };
+        let mut store = self.0.store.lock().unwrap_or_else(|p| p.into_inner());
+        if ask.opening() && store.follows_newest() {
+            let response = self
+                .presentation_locked(ask.chat, ask.after, store, |_| {})
+                .unwrap_or(ServerResponse::ChatSnapshot {
+                    chat_id: ask.chat,
+                    snapshot: None,
+                });
+            return Ok((Scope::Shared, response));
+        }
+        let mut snapshot = self.unwindowed(&mut store);
+        let (full, earlier) = store.own_into(&mut snapshot, ask, self.live())?;
+        drop(store);
+        if earlier == Earlier::Loading {
+            self.wake();
+        }
         snapshot.sampled_at = observed_at();
-        Ok(snapshot)
+        Ok((
+            Scope::Own { full, earlier },
+            ServerResponse::ChatSnapshot {
+                chat_id: ask.chat,
+                snapshot: Some(snapshot),
+            },
+        ))
     }
     /// The last publication is retained for other readers of the same revision.
     /// Readers that missed it receive the authoritative full snapshot instead.
