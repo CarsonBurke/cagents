@@ -374,6 +374,7 @@ fn unsearched(why: Unsearched) -> api::Unsearched {
         Unsearched::Latest => api::Unsearched::Latest,
         Unsearched::Partly => api::Unsearched::Partly,
         Unsearched::Failed => api::Unsearched::Failed,
+        Unsearched::Unknown => api::Unsearched::Unknown,
     }
 }
 

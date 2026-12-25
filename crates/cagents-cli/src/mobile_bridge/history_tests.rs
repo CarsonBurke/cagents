@@ -220,6 +220,11 @@ fn a_search_says_why_what_was_said_was_not_all_looked_through() {
         (Some(Unsearched::Latest), Some(api::Unsearched::Latest)),
         (Some(Unsearched::Partly), Some(api::Unsearched::Partly)),
         (Some(Unsearched::Failed), Some(api::Unsearched::Failed)),
+        // One this version doesn't know doesn't fail the search.
+        (
+            Some(serde_json::from_value(json!("Elsewhere")).unwrap()),
+            Some(api::Unsearched::Unknown),
+        ),
     ] {
         computer.histories = vec![Found {
             unsearched: why,

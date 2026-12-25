@@ -179,8 +179,9 @@ internal fun LazyListScope.savedConversations(
     val unsearched = unsearchedNote(
         found.filter { it.on.link.live && it.results.answers != null && it.results.failure == null }.map { it.results.unsearched },
     )
-    if (unsearched != null) item(key = "unsearched", contentType = "note") { FindNote(unsearched) }
     items(shown.chats, key = { "saved/${it.key}" }, contentType = { "conversation" }) { ConversationRow(it.chat, place(it), now) { _ -> onChoose(it) } }
+    // Beneath the chats, which it doesn't move as it comes and goes.
+    if (unsearched != null) item(key = "unsearched", contentType = "note") { FindNote(unsearched) }
     historyProblems(found.filter { it.results.failedMore }, several = found.size > 1)
     if (shown.waitsFor != null) {
         moreConversations()

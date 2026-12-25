@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
@@ -99,15 +100,23 @@ class HistorySearch(
      * results are on screen. What shows stays until there is a better answer.
      */
     suspend fun keepLooking() {
+        // Kept while more is read of the same search, which interrupts this:
+        // what is found meanwhile can have more read each time.
+        var paced: HistoryQuery? = null
+        var pause: Duration? = null
         _results.map { it.unfinished }.distinctUntilChanged().collectLatest { query ->
             if (query == null) return@collectLatest
-            var pause = SOON
+            if (query != paced) {
+                paced = query
+                pause = null
+            }
             while (true) {
-                when (_results.value.unsearched) {
+                when (val why = _results.value.unsearched) {
                     Unsearched.Partly, Unsearched.Unknown -> delay(LATER)
                     else -> {
-                        delay(pause)
-                        pause = (pause * 2).coerceAtMost(LONGEST)
+                        val wait = pause ?: if (why == Unsearched.Latest) MOMENT else SOON
+                        delay(wait)
+                        pause = (wait * 2).coerceAtMost(LONGEST)
                     }
                 }
                 val answer = try {
@@ -138,7 +147,8 @@ class HistorySearch(
         return HistoryResults(
             answers = query,
             conversations = answer.conversations + rest,
-            more = if (rest.isEmpty()) answer.more else more,
+            // Even past the end of what was read before: more may match by now.
+            more = answer.more,
             reading = answer.reading,
             unsearched = answer.unsearched,
         )
@@ -196,12 +206,16 @@ class HistorySearch(
 
         /**
          * How soon what wasn't all looked through is looked for again, then
-         * twice as late each time up to [LONGEST]. That is less than the 20
-         * seconds after which a computer looks for new messages on being
-         * asked: past it, every answer would say that some are to be read.
+         * twice as late each time up to [LONGEST]. With the seconds an answer
+         * can take, that stays below the 20 after which a computer looks for
+         * new messages on being asked: past it, every answer would say that
+         * some are to be read.
          */
         val SOON = 3.seconds
-        val LONGEST = 15.seconds
+        val LONGEST = 10.seconds
+
+        /** [SOON] when only the latest messages are to be read, as on the first search in a while. */
+        val MOMENT = 1.seconds
 
         /** The same when some of it couldn't be: the computer tries that again after a minute. */
         val LATER = 60.seconds

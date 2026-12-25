@@ -143,7 +143,40 @@ class HistorySearchTest {
         asked[3].answer.complete(found("newer", "better", more = true))
         runCurrent()
         assertEquals(listOf("newer", "better", "first", "last"), search.shown())
+        assertTrue(search.results.value.more)
+    }
+
+    @Test
+    fun listsWhatMatchesOnceTheEndWasReachedWithoutAskingFaster() = runTest {
+        val search = search()
+        backgroundScope.launch { search.keepLooking() }
+        search.ask(HistoryQuery("invoice"))
+        runCurrent()
+        asked[0].answer.complete(found("a", "b", more = true, unsearched = Unsearched.Reading))
+        runCurrent()
+        search.more()
+        runCurrent()
+        asked[1].answer.complete(found("c"))
+        runCurrent()
+        assertEquals(listOf("a", "b", "c"), search.shown())
         assertFalse(search.results.value.more)
+
+        pass(4.seconds)
+        assertEquals(3, asked.size)
+        assertEquals(0, asked[2].request.from)
+        asked[2].answer.complete(found("a", "b", more = true, unsearched = Unsearched.Reading))
+        runCurrent()
+        assertTrue(search.results.value.more)
+        search.more()
+        runCurrent()
+        assertEquals(3, asked[3].request.from)
+        asked[3].answer.complete(found("d"))
+        pass(5.seconds)
+        assertEquals(listOf("a", "b", "c", "d"), search.shown())
+        // It waits twice as long as before, though more was read in between.
+        assertEquals(4, asked.size)
+        pass(2.seconds)
+        assertEquals(5, asked.size)
     }
 
     @Test
@@ -192,7 +225,8 @@ class HistorySearchTest {
         pass(1.minutes)
         assertEquals(listOf("marmalade", "clause"), asked.map { it.request.query })
         asked[1].answer.complete(found(unsearched = Unsearched.Latest))
-        pass(4.seconds)
+        // The latest takes a moment to read.
+        pass(2.seconds)
         assertEquals(listOf("marmalade", "clause", "clause"), asked.map { it.request.query })
 
         screen.cancel()

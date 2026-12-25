@@ -97,6 +97,9 @@ pub enum Unsearched {
     Partly,
     /// None of it could be searched.
     Failed,
+    /// A reason from a newer daemon.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
