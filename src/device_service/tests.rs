@@ -976,6 +976,91 @@ fn worktree_creation_uses_the_exact_device_branch_tip() {
     assert_eq!(git(&["branch", "--show-current"]), "main\n");
 }
 
+/// The files the project's setup names are copied as a window's New worktree
+/// copies them. Its commands need a terminal, so they aren't run.
+#[cfg(feature = "host")]
+#[test]
+fn a_worktree_made_for_a_phone_or_device_gets_the_setup_files() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(_git_fixture) = crate::repository::isolated_git_test(concat!(
+        module_path!(),
+        "::a_worktree_made_for_a_phone_or_device_gets_the_setup_files"
+    )) else {
+        return;
+    };
+    let directory = crate::repository::retained_managed_fixture_directory();
+    let root = directory.path().canonicalize().unwrap();
+    git_output(&root, &["init", "-q", "-b", "main"]);
+    git_output(&root, &["config", "user.name", "Test"]);
+    git_output(&root, &["config", "user.email", "test@example.invalid"]);
+    std::fs::write(root.join("tracked"), "committed\n").unwrap();
+    git_output(&root, &["add", "tracked"]);
+    git_output(&root, &["commit", "-m", "initial"]);
+    std::fs::write(root.join("tracked"), "being edited\n").unwrap();
+    std::fs::write(root.join(".env"), "KEY=value\n").unwrap();
+    std::fs::set_permissions(root.join(".env"), PermissionsExt::from_mode(0o600)).unwrap();
+    std::fs::create_dir(root.join(".cagents")).unwrap();
+    let config = root.join(".cagents/worktree.toml");
+    std::fs::write(
+        &config,
+        "copy = [\".env\", \"tracked\"]\nsetup = \"touch ran\"\n",
+    )
+    .unwrap();
+    let make = |name: &str| {
+        execute(Operation::Git {
+            root: root.clone(),
+            operation: GitOperation::CreateWorktree {
+                name: name.into(),
+                branch: name.into(),
+            },
+        })
+    };
+    let from_branch = execute(Operation::Git {
+        root: root.clone(),
+        operation: GitOperation::CreateWorktreeFromBranch {
+            repository: root.join(".git"),
+            name: "window".into(),
+            branch: "window".into(),
+            base: "main".into(),
+        },
+    });
+    let window = root.join(".worktrees/window");
+    assert_eq!(
+        from_branch,
+        Ok(Reply::WorktreeCreated {
+            path: window.clone()
+        })
+    );
+    let Ok(Reply::Text(told)) = make("phone") else {
+        panic!("a worktree");
+    };
+    assert!(told.contains("setup commands weren't run"), "{told}");
+    for worktree in [&window, &root.join(".worktrees/phone")] {
+        let copy = worktree.join(".env");
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "KEY=value\n");
+        let mode = std::fs::metadata(&copy).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(
+            std::fs::read_to_string(worktree.join("tracked")).unwrap(),
+            "committed\n"
+        );
+        assert!(!worktree.join("ran").exists());
+    }
+
+    // Out of time, or with a setup that can't be read, the worktree stays.
+    std::fs::remove_file(window.join(".env")).unwrap();
+    let late = copy_setup_files(&root, &window, std::time::Instant::now()).unwrap();
+    assert!(late.contains("took too long"), "{late}");
+    assert!(!window.join(".env").exists());
+    std::fs::write(&config, "copy = 1\n").unwrap();
+    let Ok(Reply::Text(told)) = make("unreadable") else {
+        panic!("a worktree");
+    };
+    assert!(told.contains("weren't all copied"), "{told}");
+    assert!(root.join(".worktrees/unreadable/tracked").is_file());
+}
+
 /// A hook or a filter can start a watcher or a server that holds Git's output
 /// open. These fixtures run no hooks, so a filter does it here.
 #[cfg(feature = "host")]

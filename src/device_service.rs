@@ -1025,7 +1025,7 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
     let deadline = std::time::Instant::now() + CHECKOUT_BUDGET;
     let root = std::fs::canonicalize(root).map_err(|error| error.to_string())?;
     let lock = mutation_lock(root.clone());
-    let _guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+    let guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
     let mut command = git_command(&root);
     let staging = matches!(&operation, GitOperation::Stage { .. });
     let mut created = None;
@@ -1143,13 +1143,84 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
     if !output.success {
         return Err(String::from_utf8_lossy(&output.stderr).into_owned());
     }
+    // Other changes to the repository needn't wait for the copies.
+    drop(guard);
+    let setup = created
+        .as_deref()
+        .or(made.as_deref())
+        .and_then(|path| copy_setup_files(&root, path, deadline));
     if let Some(path) = created {
         return Ok(Reply::WorktreeCreated { path });
     }
-    String::from_utf8(output.stdout)
-        .map(Reply::Text)
-        .map_err(|_| "Git output is not UTF-8".into())
+    let mut text =
+        String::from_utf8(output.stdout).map_err(|_| "Git output is not UTF-8".to_owned())?;
+    if let Some(setup) = setup {
+        text.push_str(&setup);
+        text.push('\n');
+    }
+    Ok(Reply::Text(text))
 }
+
+/// Copies what the project's setup names into the worktree just made at
+/// `path`, until `deadline`, and answers what is missing from that setup. The
+/// worktree is there whatever becomes of it. Its commands need a terminal to
+/// run in, which nobody has here.
+#[cfg(feature = "host")]
+fn copy_setup_files(
+    root: &std::path::Path,
+    path: &std::path::Path,
+    deadline: std::time::Instant,
+) -> Option<String> {
+    use crate::process::CancellationToken;
+    use crate::worktree_setup::{SetupError, SetupPlan, load, prepare, primary_checkout};
+    use std::sync::mpsc;
+    let cancel = CancellationToken::new();
+    let time_left = deadline.saturating_duration_since(std::time::Instant::now());
+    if time_left.is_zero() {
+        cancel.cancel();
+    }
+    let copied = std::thread::scope(|scope| -> Result<Option<SetupPlan>, SetupError> {
+        // Dropped with this closure, which ends the wait.
+        let (_copying, done) = mpsc::channel::<()>();
+        let late = cancel.clone();
+        std::thread::Builder::new()
+            .name("worktree-setup-limit".into())
+            .spawn_scoped(scope, move || {
+                if done.recv_timeout(time_left) == Err(mpsc::RecvTimeoutError::Timeout) {
+                    late.cancel();
+                }
+            })
+            .map_err(|error| SetupError::Invalid(error.to_string()))?;
+        let primary = match primary_checkout(root, &cancel) {
+            Ok(primary) => primary,
+            Err(_) if cancel.is_cancelled() => return Err(SetupError::Cancelled),
+            // A bare repository has no main checkout to set up from.
+            Err(error) => {
+                tracing::debug!(%error, "found no main checkout to set a worktree up from");
+                return Ok(None);
+            }
+        };
+        let Some(plan) = load(&primary)? else {
+            return Ok(None);
+        };
+        prepare(&primary, path, &plan, false, &cancel)?;
+        Ok(Some(plan))
+    });
+    match copied {
+        Ok(plan) => plan
+            .is_some_and(|plan| !plan.commands.is_empty())
+            .then(|| "The project's setup commands weren't run.".into()),
+        Err(error) => {
+            tracing::warn!(%error, worktree = %path.display(), "could not copy a worktree's setup files");
+            Some(if cancel.is_cancelled() {
+                "Copying the project's setup files took too long, so some are missing.".into()
+            } else {
+                format!("The project's setup files weren't all copied. {error}")
+            })
+        }
+    }
+}
+
 #[cfg(feature = "host")]
 fn create_worktree_command(
     command: crate::process::CommandSpec,

@@ -1451,6 +1451,11 @@ as it is. Git may still refuse a name, or any other branch that already
 exists, with `bad_request`. A repository with no main checkout, such as a
 bare one, can't have one made from the phone.
 
+The files that the project's [worktree setup](worktree-setup.md) copies are
+copied before the answer. Its commands are not run, as they need a terminal,
+and the answer doesn't say so. A copy that fails or takes too long leaves the
+worktree without those files and isn't an error.
+
 `channel.create` adds a channel whose `channel` ID the phone chooses, a
 random UUID: repeating the request with the same ID and `worktree` changes
 nothing and answers `ok`, even once that worktree is gone. A `title` of at
