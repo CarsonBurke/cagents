@@ -2215,7 +2215,7 @@ impl Cagents {
                         design::scrollbar(),
                     ))
                     .height(Length::Shrink),
-                    design::component_base,
+                    design::floating_fill,
                 ),
             ])
             .spacing(space::S),

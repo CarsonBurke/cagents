@@ -2300,3 +2300,23 @@ fn a_press_on_what_covers_a_scrolled_anchor_closes_its_popover() {
         assert_eq!(messages, expected, "press at {at:?}, chip: {chip}");
     }
 }
+
+#[test]
+fn popover_surface_style_matches_elevated_without_shadow() {
+    use cosmic::iced::widget::container::Catalog;
+    for theme in [
+        cosmic::Theme::dark(),
+        cosmic::Theme::light(),
+        cosmic::Theme::dark_hc(),
+        cosmic::Theme::light_hc(),
+    ] {
+        let surface = popover_surface_style(&theme);
+        let elevated = theme.style(&design::elevated());
+        assert_eq!(surface.background, elevated.background);
+        assert_eq!(surface.text_color, elevated.text_color);
+        assert_eq!(surface.icon_color, elevated.icon_color);
+        assert_eq!(surface.border, elevated.border);
+        assert_eq!(surface.border.color, design::elevated_border(&theme));
+        assert_eq!(surface.shadow, iced::Shadow::default());
+    }
+}
