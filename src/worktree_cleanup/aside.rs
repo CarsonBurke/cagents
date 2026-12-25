@@ -32,6 +32,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+mod missing;
+
+pub use missing::MissingRecord;
+
 use super::progress::{DECIDED, HELD, MADE, RECORD_LIMIT, hidden, records};
 use crate::{
     fs_safety::{self, Root},
@@ -287,6 +291,58 @@ fn sync_file_system(directory: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Writes `line` to the record `name` in the repository, locked for as long as
+/// the file is open.
+fn publish(
+    common: &Path,
+    id: uuid::Uuid,
+    name: &str,
+    line: &[u8],
+    being_made: bool,
+) -> io::Result<File> {
+    let directory = records(common);
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&directory)?;
+    // Under this name nobody takes it for the record of a stopped daemon
+    // before it is locked and written.
+    let unfinished = directory.join(format!("{id}.new"));
+    write_record(&unfinished, line, being_made)
+        .and_then(|file| {
+            fs::rename(&unfinished, directory.join(name))?;
+            Ok(file)
+        })
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&unfinished);
+        })
+}
+
+fn write_record(path: &Path, line: &[u8], being_made: bool) -> io::Result<File> {
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    match try_lock(&file) {
+        Ok(true) => {}
+        Ok(false) => return Err(io::Error::other("its record is in use")),
+        // Another daemon would take a running one for one cut short.
+        Err(error) if is_unsupported(&error) || error.raw_os_error() == Some(libc::ENOLCK) => {
+            return Err(io::Error::other(if being_made {
+                "cagents can't restore worktrees safely on this file system"
+            } else {
+                "cagents can't delete worktrees safely on this file system, and saved nothing of this one. Before you use `git worktree remove`, put commits that are on no branch on one with `git branch NAME COMMIT`, and move ignored files that you need elsewhere, as Git deletes those too"
+            }));
+        }
+        Err(error) => return Err(error),
+    }
+    file.write_all(line)?;
+    synced(file.sync_all())?;
+    Ok(file)
+}
+
 impl Removal {
     /// Records that `checkout` is about to be removed under `locks`.
     pub(super) fn begin(
@@ -320,23 +376,8 @@ impl Removal {
         line.push(b'\n');
         let undecided = line.len() as u64;
         line.extend_from_slice(decision);
-        let directory = records(common);
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&directory)?;
         let id = uuid::Uuid::new_v4();
-        // Under this name nobody takes it for the record of a stopped daemon
-        // before it is locked and written.
-        let unfinished = directory.join(format!("{id}.new"));
-        let file = Self::write_record(&unfinished, &line, record.being_made)
-            .and_then(|file| {
-                fs::rename(&unfinished, directory.join(id.to_string()))?;
-                Ok(file)
-            })
-            .inspect_err(|_| {
-                let _ = fs::remove_file(&unfinished);
-            })?;
+        let file = publish(common, id, &id.to_string(), &line, record.being_made)?;
         let removal = Self {
             id,
             record,
@@ -349,33 +390,8 @@ impl Removal {
             name,
             keep: false,
         };
-        sync_directory(&Root::open(&directory)?)?;
+        sync_directory(&Root::open(&records(common))?)?;
         Ok(removal)
-    }
-
-    fn write_record(path: &Path, line: &[u8], being_made: bool) -> io::Result<File> {
-        let mut file = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)?;
-        match try_lock(&file) {
-            Ok(true) => {}
-            Ok(false) => return Err(io::Error::other("its record is in use")),
-            // Another daemon would take a running one for one cut short.
-            Err(error) if is_unsupported(&error) || error.raw_os_error() == Some(libc::ENOLCK) => {
-                return Err(io::Error::other(if being_made {
-                    "cagents can't restore worktrees safely on this file system"
-                } else {
-                    "cagents can't delete worktrees safely on this file system, and saved nothing of this one. Before you use `git worktree remove`, put commits that are on no branch on one with `git branch NAME COMMIT`, and move ignored files that you need elsewhere, as Git deletes those too"
-                }));
-            }
-            Err(error) => return Err(error),
-        }
-        file.write_all(line)?;
-        synced(file.sync_all())?;
-        Ok(file)
     }
 
     /// Where the folder is while it is set aside.
@@ -708,66 +724,6 @@ impl Removal {
         }
         self.keep = false;
     }
-}
-
-/// Removes Git's record of the worktree at `path`, whose folder is gone, and
-/// nothing else. `git worktree remove` would delete a clean folder that is back
-/// by then, with its ignored files. `common` is the repository's Git directory.
-///
-/// The caller has checked what the record holds.
-pub fn forget_missing(common: &Path, path: &Path) -> Result<(), String> {
-    let kept = |error: &dyn std::fmt::Display| {
-        format!(
-            "Git's record of the worktree at {} was kept: {error}",
-            path.display()
-        )
-    };
-    // A folder that comes back finds either its whole record or none.
-    let ensure_missing = || {
-        if is_free(path) {
-            Ok(())
-        } else {
-            Err(kept(&"its folder is back"))
-        }
-    };
-    let made = |admin: &Path| fs::symlink_metadata(admin).map(|metadata| Made::of(&metadata));
-    ensure_missing()?;
-    let admin = crate::workspace_model::registered_linked_worktree(common, path)
-        .ok_or_else(|| kept(&"it can't be found or read"))?;
-    let meant = made(&admin).map_err(|error| kept(&error))?;
-    // The name could have gone to another worktree in between.
-    if !crate::workspace_model::names_checkout(&admin, path) {
-        return Err(kept(&"it changed"));
-    }
-    let directory = records(common);
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&directory)
-        .map_err(|error| kept(&error))?;
-    let taken = directory.join(format!("{}.admin", uuid::Uuid::new_v4()));
-    fs::rename(&admin, &taken).map_err(|error| kept(&error))?;
-    let checked = match made(&taken) {
-        Ok(taken) if taken != meant => Err(kept(&"it changed")),
-        Err(error) => Err(kept(&error)),
-        Ok(_) if !is_free(&taken.join("locked")) => Err(kept(&"it has been locked")),
-        Ok(_) => ensure_missing(),
-    };
-    if let Err(refusal) = checked {
-        // This replaces nothing but an empty directory.
-        return Err(match fs::rename(&taken, &admin) {
-            Ok(()) => refusal,
-            Err(error) => format!(
-                "{refusal}. But it couldn't be put back: {error}. Move {} to {}",
-                taken.display(),
-                admin.display()
-            ),
-        });
-    }
-    if let Err(error) = remove_tree(&taken) {
-        tracing::warn!(path = %taken.display(), %error, "the rest of Git's record of a missing worktree is left");
-    }
-    Ok(())
 }
 
 /// What is at `path`, if anything. An error leaves that open.
@@ -1139,57 +1095,82 @@ fn recover_those(project: &Path, due: impl Fn(uuid::Uuid) -> bool) {
         return;
     };
     for entry in entries.flatten() {
-        let Some(id) = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| uuid::Uuid::try_parse(name).ok())
-        else {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let note = name.strip_suffix(missing::NOTE);
+        let Ok(id) = uuid::Uuid::try_parse(note.unwrap_or(name)) else {
             continue;
         };
         if !due(id) {
             continue;
         }
-        if let Err(error) = resume(&common, id) {
+        let ended = if note.is_some() {
+            missing::resume(&common, id)
+        } else {
+            resume(&common, id)
+        };
+        if let Err(error) = ended {
             leave(id);
             tracing::warn!(record = %entry.path().display(), %error, "an interrupted worktree removal was left as it is; the daemon tries again later");
         }
     }
 }
 
-fn resume(common: &Path, id: uuid::Uuid) -> io::Result<()> {
-    let name = records(common).join(id.to_string());
+/// Opens the record at `name` and reads it, unless whoever wrote it still holds
+/// it or has just finished.
+fn open_left(name: &Path) -> io::Result<Option<(File, Vec<u8>)>> {
     let mut file = fs::OpenOptions::new()
         .read(true)
         .write(true)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(&name)?;
+        .open(name)?;
     if !try_lock(&file)? {
-        return Ok(());
+        return Ok(None);
     }
     // Whoever held it may have finished just now.
-    if !fs::symlink_metadata(&name).is_ok_and(|named| {
+    if !fs::symlink_metadata(name).is_ok_and(|named| {
         file.metadata()
             .is_ok_and(|open| (open.dev(), open.ino()) == (named.dev(), named.ino()))
     }) {
-        return Ok(());
+        return Ok(None);
     }
     let mut text = Vec::new();
     (&mut file).take(RECORD_LIMIT).read_to_end(&mut text)?;
-    let Some(end) = text.iter().position(|byte| *byte == b'\n') else {
-        return Err(io::Error::other("it can't be read"));
-    };
-    let record: Record = serde_json::from_slice(&text[..end])?;
-    if record.version != VERSION {
-        return Err(io::Error::other("it is from another version of cagents"));
+    Ok(Some((file, text)))
+}
+
+/// The first line of a record, and what was decided after it.
+fn split(text: &[u8]) -> io::Result<(&[u8], &[u8])> {
+    let end = text.iter().position(|byte| *byte == b'\n');
+    let end = end.ok_or_else(|| io::Error::other("it can't be read"))?;
+    Ok((&text[..end], &text[end + 1..]))
+}
+
+fn ensure_version(version: u32) -> io::Result<()> {
+    if version == VERSION {
+        Ok(())
+    } else {
+        Err(io::Error::other("it is from another version of cagents"))
     }
+}
+
+fn resume(common: &Path, id: uuid::Uuid) -> io::Result<()> {
+    let name = records(common).join(id.to_string());
+    let Some((file, text)) = open_left(&name)? else {
+        return Ok(());
+    };
+    let (line, decision) = split(&text)?;
+    let record: Record = serde_json::from_slice(line)?;
+    ensure_version(record.version)?;
     let path = PathBuf::from(OsString::from_vec(record.path.clone()));
     let (parent, place) = place(&path)?;
-    let decision = &text[end + 1..];
     let removal = Removal {
         id,
         record,
         file,
-        undecided: end as u64 + 1,
+        undecided: line.len() as u64 + 1,
         unchecked: decision == UNCHECKED,
         decided: !decision.is_empty() && decision != UNCHECKED,
         common: common.to_owned(),

@@ -1299,9 +1299,8 @@ fn recreate_worktree_command(
     // such as another worktree rebasing it. Without --force, Git keeps a
     // folder that has appeared there since.
     if replaces_missing {
-        let kept = keep_missing(service, &root, repository, path)?;
-        crate::worktree_cleanup::forget_missing(repository, path)
-            .map_err(|error| kept.after_failure(error))?;
+        let (record, kept) = keep_missing(service, &root, repository, path)?;
+        record.forget().map_err(|error| kept.after_failure(error))?;
         kept.after_removal(path);
     }
     Ok(command
@@ -1311,14 +1310,15 @@ fn recreate_worktree_command(
 }
 
 /// Saves the commits that go with the record of the missing worktree at
-/// `path`, or refuses while it holds what can't be saved.
+/// `path`, or refuses while it holds what can't be saved. The record is the
+/// very one that was looked at.
 #[cfg(feature = "host")]
 fn keep_missing(
     service: &crate::repository::RepositoryService,
     root: &std::path::Path,
     common: &std::path::Path,
     path: &std::path::Path,
-) -> Result<KeptCommits, String> {
+) -> Result<(crate::worktree_cleanup::MissingRecord, KeptCommits), String> {
     let cancellation = crate::process::CancellationToken::new();
     let records = service
         .list_worktrees(root, &cancellation)
@@ -1327,15 +1327,19 @@ fn keep_missing(
         .iter()
         .find(|record| record.path == path)
         .ok_or("Git no longer records a worktree there. Try again.")?;
-    crate::repository::MissingWorktree::check(
+    let found = crate::worktree_cleanup::MissingRecord::find(common, path);
+    let missing = crate::repository::MissingWorktree::check(
         service,
         root,
         common,
         record,
         "To leave it as it is, make the new worktree in a folder with another name.",
         &cancellation,
-    )?
-    .save()
+    )?;
+    let found = found
+        .filter(|found| found.admin() == missing.admin())
+        .ok_or("Git's record of the worktree there changed. Try again.")?;
+    Ok((found, missing.save()?))
 }
 
 /// Why a worktree stays whose abandoned commits can't be kept, and the way out.

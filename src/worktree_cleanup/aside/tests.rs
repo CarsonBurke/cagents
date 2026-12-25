@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    missing::{Taken, carry},
+    *,
+};
 use crate::worktree_cleanup::{
     FencedTarget, Progress, WRITTEN_MEANWHILE, progress::HIDDEN, remove_fenced_checkout,
     tests::fixture_git, underway,
@@ -74,6 +77,21 @@ impl Fixture {
         head.active = false;
         branch.active = false;
         removal.aside()
+    }
+
+    fn missing(&self) -> MissingRecord {
+        MissingRecord::find(&self.common, &self.worktree).unwrap()
+    }
+
+    /// Takes Git's record of the worktree away, and stops there as a killed
+    /// daemon does, `after` some steps. Returns where the record is.
+    fn taken(&self, after: impl FnOnce(&mut Taken)) -> PathBuf {
+        let record = self.missing();
+        let mut taken = Taken::begin(&record).unwrap();
+        carry(record.admin(), &taken.stored()).unwrap();
+        taken.keep = true;
+        after(&mut taken);
+        taken.stored()
     }
 
     /// Records that a worktree is about to be made at `made`.
@@ -700,7 +718,7 @@ fn forgetting_a_missing_worktree_keeps_a_folder_that_is_back() {
     let ignored = fixture.worktree.join("kept/ignored.txt");
     let admin = fixture.common.join("worktrees/linked");
     assert_eq!(fixture.git(&["-C", "linked", "status", "--porcelain"]), "");
-    let forget = || forget_missing(&fixture.common, &fixture.worktree);
+    let forget = || fixture.missing().forget();
     let error = forget().unwrap_err();
     assert!(error.contains("its folder is back"), "{error}");
     assert_eq!(fs::read_to_string(&ignored).unwrap(), "mine");
@@ -726,6 +744,124 @@ fn forgetting_a_missing_worktree_keeps_a_folder_that_is_back() {
         fs::read_to_string(away.join("kept/ignored.txt")).unwrap(),
         "mine"
     );
+}
+
+#[test]
+fn a_record_whose_removal_was_interrupted_goes_back() {
+    isolated!("a_record_whose_removal_was_interrupted_goes_back");
+    let fixture = Fixture::new();
+    let away = fixture.repository.join("away");
+    let worktrees = fixture.common.join("worktrees");
+    let notes = || fs::read_dir(records(&fixture.common)).unwrap().count();
+    let listed = || fixture.git(&["worktree", "list"]).contains("/linked ");
+    for back in [false, true] {
+        fs::rename(&fixture.worktree, &away).unwrap();
+        fixture.taken(|_| {});
+        assert!(!listed());
+        // As Git does with the last one in it.
+        fs::remove_dir(&worktrees).unwrap();
+        if back {
+            fs::rename(&away, &fixture.worktree).unwrap();
+        }
+        recover_now(&fixture.common);
+        assert!(listed());
+        assert_eq!(notes(), 0);
+        if !back {
+            fs::rename(&away, &fixture.worktree).unwrap();
+        }
+        fixture.assert_whole();
+    }
+
+    // Nothing at its place is replaced, whatever it is.
+    let admin = worktrees.join("linked");
+    let stored = fixture.taken(|_| {});
+    fs::create_dir(&admin).unwrap();
+    recover_now(&fixture.common);
+    assert!(stored.join("HEAD").exists() && is_free(&admin.join("HEAD")));
+    fs::remove_dir(&admin).unwrap();
+    // Nor is there ever a second record for one path.
+    let later = worktrees.join("later");
+    fs::create_dir(&later).unwrap();
+    fs::copy(stored.join("gitdir"), later.join("gitdir")).unwrap();
+    recover_now(&fixture.common);
+    assert!(stored.join("HEAD").exists() && is_free(&admin));
+    fs::remove_dir_all(&later).unwrap();
+    recover_now(&fixture.common);
+    fixture.assert_whole();
+}
+
+#[test]
+fn a_record_that_was_to_go_is_deleted_only_while_the_folder_is_gone() {
+    isolated!("a_record_that_was_to_go_is_deleted_only_while_the_folder_is_gone");
+    let fixture = Fixture::new();
+    let away = fixture.repository.join("away");
+    fs::rename(&fixture.worktree, &away).unwrap();
+    let stored = fixture.taken(|taken| {
+        // Another one that looks now leaves it alone.
+        recover_now(&fixture.common);
+        assert!(taken.stored().exists());
+        taken.decide().unwrap();
+    });
+    // Some of it is gone by then.
+    fs::remove_file(stored.join("HEAD")).unwrap();
+    fs::rename(&away, &fixture.worktree).unwrap();
+    recover_now(&fixture.common);
+    assert!(stored.join("gitdir").exists());
+    fs::rename(&fixture.worktree, &away).unwrap();
+    recover_now(&fixture.common);
+    assert!(!stored.exists());
+    assert_eq!(fs::read_dir(records(&fixture.common)).unwrap().count(), 0);
+}
+
+/// Whoever looked at what a record holds means that very one.
+#[test]
+fn only_the_record_that_was_looked_at_is_removed() {
+    isolated!("only_the_record_that_was_looked_at_is_removed");
+    let fixture = Fixture::new();
+    fs::rename(&fixture.worktree, fixture.repository.join("away")).unwrap();
+    let record = fixture.missing();
+    let admin = record.admin().to_owned();
+    // Kept, so that the later one can't get its inode.
+    let first = fixture.common.join("first");
+    fs::rename(&admin, &first).unwrap();
+    let error = record.forget().unwrap_err();
+    assert!(error.contains("already gone"), "{error}");
+    assert!(!error.contains("was kept"), "{error}");
+
+    fs::create_dir(&admin).unwrap();
+    for file in ["HEAD", "commondir", "gitdir"] {
+        fs::copy(first.join(file), admin.join(file)).unwrap();
+    }
+    assert!(!record.is_there());
+    let error = record.forget().unwrap_err();
+    assert!(error.contains("was kept: it changed"), "{error}");
+    assert!(admin.join("HEAD").exists());
+    fixture.missing().forget().unwrap();
+    assert!(!admin.exists());
+}
+
+/// The person hears where it is, rather than that nothing was done.
+#[test]
+fn a_record_that_cannot_be_put_back_is_named() {
+    isolated!("a_record_that_cannot_be_put_back_is_named");
+    let fixture = Fixture::new();
+    let record = fixture.missing();
+    let admin = record.admin();
+    let mut told = String::new();
+    let stored = fixture.taken(|taken| {
+        fs::create_dir(admin).unwrap();
+        told = taken.put_back("its folder is back").unwrap_err();
+    });
+    let advice = format!("Move {} to {}", stored.display(), admin.display());
+    assert!(told.contains(&advice), "{told}");
+    assert!(!told.contains("was kept"), "{told}");
+    assert!(!record.is_there());
+
+    // The daemon tries again.
+    fs::remove_dir(admin).unwrap();
+    recover_now(&fixture.common);
+    assert!(record.is_there());
+    fixture.assert_whole();
 }
 
 #[test]
