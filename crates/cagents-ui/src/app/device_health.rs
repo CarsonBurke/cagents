@@ -80,7 +80,10 @@ impl Cagents {
                 // One that was stopping comes back as another service.
                 None
                 | Some(
-                    State::Unreachable { .. } | State::Incompatible { .. } | State::Stopping { .. },
+                    State::Away { .. }
+                    | State::Unreachable { .. }
+                    | State::Incompatible { .. }
+                    | State::Stopping { .. },
                 ) => Some((*device, true)),
                 Some(State::Unresponsive { .. }) => Some((*device, false)),
                 Some(State::Responsive) => None,

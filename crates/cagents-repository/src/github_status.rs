@@ -7,7 +7,7 @@ use crate::{
         SystemProcessExecutor,
     },
 };
-use cagents_os::digest::hex;
+use cagents_os::{digest::hex, instance_identity};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
@@ -560,7 +560,29 @@ pub fn read(key: &PullRequestKey, cancellation: &CancellationToken) -> Result<Re
     )
 }
 
+#[cfg(test)]
+pub(crate) fn read_with_gh(
+    root: &Path,
+    credentials: &str,
+    key: &PullRequestKey,
+    gh: &Path,
+    cancellation: &CancellationToken,
+) -> Result<Report, String> {
+    read_with(
+        root,
+        credentials,
+        key,
+        &StatusService::system(gh),
+        cancellation,
+        || Ok(()),
+    )
+}
+
 pub fn state_root() -> Result<PathBuf, String> {
+    const DIRECTORY: &str = "github-status";
+    if let Some(kept_to) = instance_identity::kept_to() {
+        return Ok(kept_to.join(instance_identity::COPIED_DATA).join(DIRECTORY));
+    }
     let base = std::env::var_os("XDG_STATE_HOME")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
@@ -572,7 +594,7 @@ pub fn state_root() -> Result<PathBuf, String> {
                 .map(|home| home.join(".local/state"))
         })
         .ok_or("Cannot locate the private GitHub status cache")?;
-    Ok(base.join("cagents/github-status"))
+    Ok(base.join("cagents").join(DIRECTORY))
 }
 
 /// Scope cached private data to gh's credential context, without probing the

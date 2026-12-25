@@ -50,6 +50,10 @@ pub(super) enum BranchDeleteFailure {
 pub(super) fn git_command(repository: &std::path::Path) -> crate::repository::CommandSpec {
     crate::repository::RepositoryService::system("git")
         .git_base(repository, false)
+        .args([
+            "-c",
+            crate::repository::git_read::bare_repositories(repository),
+        ])
         .timeout(std::time::Duration::from_secs(30))
 }
 
@@ -1070,6 +1074,93 @@ exec /usr/bin/git "$@"
                 "{mode}: child did not execute its owning regression: {output:?}"
             );
         }
+    }
+
+    /// The daemon is killed while Git waits for a hook of the repository, with
+    /// every lock taken. Nobody has to do anything to go on.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_daemon_killed_during_a_forced_deletion_leaves_no_locks() {
+        use std::{
+            os::unix::{fs::PermissionsExt, process::ExitStatusExt},
+            process::Stdio,
+            time::{Duration, Instant},
+        };
+        const ROOT: &str = "CAGENTS_KILLED_DELETION_ROOT";
+        let delete = |repository: &Path, oid: &str| {
+            delete_branch_checked_at(
+                repository,
+                "topic",
+                true,
+                Some(oid),
+                &CancellationToken::new(),
+            )
+        };
+        if let Some(root) = std::env::var_os(ROOT) {
+            let root = std::path::PathBuf::from(root);
+            let oid = fs::read_to_string(root.join("oid")).unwrap();
+            fs::write(root.join("daemon"), std::process::id().to_string()).unwrap();
+            panic!("not killed: {:?}", delete(&root.join("repo"), &oid));
+        }
+        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        let root = directory.path();
+        let (repository, _, _, oid) = registration_fixture(root);
+        fs::write(root.join("oid"), &oid).unwrap();
+        let hook = repository.join(".git/hooks/reference-transaction");
+        fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        fs::write(
+            &hook,
+            r##"#!/bin/sh
+/bin/cat >/dev/null
+[ "$1" = prepared ] || exit 0
+daemon=$(/bin/cat "$CAGENTS_KILLED_DELETION_ROOT/daemon")
+kill -9 "$daemon"
+# Its directories go with it, which the hook that called this one looks at.
+tries=0
+while [ -e "/proc/$daemon/fd/0" ] && [ "$tries" -lt 500 ]; do
+  tries=$((tries + 1))
+  /bin/sleep 0.02
+done
+"##,
+        )
+        .unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
+        let test = exact_test("a_daemon_killed_during_a_forced_deletion_leaves_no_locks");
+        // Git outlives it, and would keep a pipe open.
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture"])
+            .env(ROOT, root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert_eq!(status.signal(), Some(9), "{status:?}");
+
+        let common = repository.join(".git");
+        let locks = [
+            "HEAD.lock",
+            "worktrees/Y/HEAD.lock",
+            "worktrees/Z/HEAD.lock",
+            "refs/heads/topic.lock",
+        ]
+        .map(|lock| common.join(lock));
+        let held = crate::host::work::dead_locks::Held::default();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            held.clear(&repository, false);
+            let left = locks.iter().filter(|lock| lock.exists());
+            let left = left.collect::<Vec<_>>();
+            if left.is_empty() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{left:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        fs::remove_file(hook).unwrap();
+        delete(&repository, &oid).unwrap();
+        assert!(git(&repository, &["branch", "--list", "topic"]).is_empty());
     }
 
     #[test]

@@ -391,7 +391,10 @@ impl Store {
 
     pub(super) fn use_flat_publication(&self, flat: bool) -> Result<(), String> {
         self.0
-            .execute("UPDATE publication_format SET flat = ?1", [flat])
+            .execute(
+                "UPDATE publication_format SET flat = ?1 WHERE flat IS NOT ?1",
+                [flat],
+            )
             .map_err(message)?;
         Ok(())
     }

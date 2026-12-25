@@ -74,7 +74,6 @@ pub struct WorktreeOperationReport {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct WorktreeJournal {
     pub(super) version: u32,
     pub(super) request: CreateWorktreeRequest,
@@ -736,10 +735,12 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             created_at_unix_ms: created_at,
             updated_at_unix_ms: created_at,
         };
-        // What this creation replaces is let go only once this one can be
-        // recorded.
+        // Re-settle any prior OutcomeUnknown row for this identity before
+        // taking the lease: if the user already cleaned up what it left behind,
+        // the retry can proceed immediately without restarting.
         let admission = self
-            .replaced_worktree_creations(store, &journal, cancellation)
+            .settle_conflicting_worktree_creations(store, &operation)
+            .and_then(|()| self.replaced_worktree_creations(store, &journal, cancellation))
             .and_then(|creations| {
                 store.begin_operation_replacing_worktree_creations(&operation, &creations)
             });
@@ -1189,7 +1190,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         // no inherited child/escaped hook reference is still live, or that it
         // outlived its Git.
         drop(lease);
-        self.settle_worktree_journal(&mut journal, CLEANUP_GRACE);
+        self.settle_worktree_journal(&mut journal, Some(created_at), CLEANUP_GRACE);
         if journal.state == WorktreeOperationState::Created {
             // Never discard the ownership marker before success is durable.
             if let Err(error) = journal.persist(store, &payload).map(|next| payload = next) {
@@ -1203,6 +1204,45 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         }
         let report = finish_worktree_journal(store, &journal, &payload, created_at, &emit);
         self.guard_created_pr_checkout_report(&journal, report)
+    }
+
+    /// Re-evaluates prior `OutcomeUnknown` rows for the same worktree identity
+    /// before checking the identity lease. If the user already cleaned up what
+    /// an earlier interrupted creation left behind (or its child finished),
+    /// settling moves the prior row to `RolledBack` or `Applied` so the retry
+    /// can proceed without restarting.
+    fn settle_conflicting_worktree_creations<S: WorktreeOperationStore>(
+        &self,
+        store: &S,
+        operation: &PendingOperation,
+    ) -> Result<(), S::Error> {
+        for prior_op in store.journaled_worktree_operations()? {
+            if prior_op.entity_id != operation.entity_id
+                || prior_op.id == operation.id
+                || prior_op.status != PendingOperationStatus::NeedsReconciliation
+            {
+                continue;
+            }
+            let Some(mut prior) = WorktreeJournal::decode(&prior_op) else {
+                continue;
+            };
+            if prior.state != WorktreeOperationState::OutcomeUnknown {
+                continue;
+            }
+            self.settle_worktree_journal(
+                &mut prior,
+                Some(prior_op.created_at_unix_ms),
+                Duration::ZERO,
+            );
+            if matches!(
+                prior.state,
+                WorktreeOperationState::NotCreated | WorktreeOperationState::Created
+            ) {
+                // Ignore CAS conflicts: another caller already updated this row.
+                let _ = prior.persist(store, &prior_op.payload);
+            }
+        }
+        Ok(())
     }
 
     /// The applied creations that `journal` replaces. Recreating a missing
@@ -1320,6 +1360,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     pub(super) fn settle_worktree_journal(
         &self,
         journal: &mut WorktreeJournal,
+        created_at_unix_ms: Option<i64>,
         lease_grace: Duration,
     ) {
         journal.outcome = None;
@@ -1335,7 +1376,11 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 }
                 (Some(lease), alone)
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound && !journal.effects_started => {
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    && (!journal.effects_started
+                        || created_at_unix_ms.is_some_and(predates_current_boot)) =>
+            {
                 (None, true)
             }
             Err(error) => {
@@ -1767,46 +1812,90 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     ) -> Result<Vec<WorktreeOperationReport>, S::Error> {
         let mut reports = Vec::new();
         for operation in store.journaled_worktree_operations()? {
-            let Some(mut journal) = WorktreeJournal::decode(&operation) else {
-                reports.push(WorktreeOperationReport {
-                    operation_id: operation.id,
-                    generation: operation.base_generation,
-                    request: None,
-                    state: WorktreeOperationState::MalformedPayload,
-                    outcome: None,
-                    detail: "cagents can't read its record of this creation".into(),
-                    created_at_unix_ms: operation.created_at_unix_ms,
-                });
-                continue;
-            };
-            if matches!(
-                operation.status,
-                PendingOperationStatus::Pending | PendingOperationStatus::NeedsReconciliation
-            ) {
-                // Settlement at launch races every process the daemon is
-                // starting - restored terminals, status polls - and each of
-                // those briefly holds a copy of this lease between fork and
-                // exec. Read without grace, that copy was "a live child" and
-                // an operation that had in fact settled was handed to the
-                // user to reconcile by hand. The grace is the same bound the
-                // in-process path accepts, and costs nothing uncontended.
-                self.settle_worktree_journal(&mut journal, CLEANUP_GRACE);
-                reports.push(finish_worktree_journal(
-                    store,
-                    &journal,
-                    &operation.payload,
-                    operation.created_at_unix_ms,
-                    &|_| {},
-                ));
-            } else {
-                reports.push(self.guard_created_pr_checkout_report(
-                    &journal,
-                    journal.report(operation.created_at_unix_ms),
-                ));
-            }
+            reports.push(self.settle_worktree_operation(store, &operation));
         }
         Ok(reports)
     }
+
+    /// [`Self::rehydrate_worktree_operations`] for one creation, or `None` if
+    /// `store` has none of that identity. It must not be under way here.
+    pub fn rehydrate_worktree_operation<S: WorktreeOperationStore>(
+        &self,
+        store: &S,
+        id: OperationId,
+    ) -> Result<Option<WorktreeOperationReport>, S::Error> {
+        let operation = store.journaled_worktree_operation(id)?;
+        Ok(operation.map(|operation| self.settle_worktree_operation(store, &operation)))
+    }
+
+    fn settle_worktree_operation(
+        &self,
+        store: &impl WorktreeOperationStore,
+        operation: &PendingOperation,
+    ) -> WorktreeOperationReport {
+        let Some(mut journal) = WorktreeJournal::decode(operation) else {
+            return WorktreeOperationReport {
+                operation_id: operation.id,
+                generation: operation.base_generation,
+                request: None,
+                state: WorktreeOperationState::MalformedPayload,
+                outcome: None,
+                detail: "cagents can't read its record of this creation".into(),
+                created_at_unix_ms: operation.created_at_unix_ms,
+            };
+        };
+        if !matches!(
+            operation.status,
+            PendingOperationStatus::Pending | PendingOperationStatus::NeedsReconciliation
+        ) {
+            return self.guard_created_pr_checkout_report(
+                &journal,
+                journal.report(operation.created_at_unix_ms),
+            );
+        }
+        // Settlement at launch races every process the daemon is starting -
+        // restored terminals, status polls - and each of those briefly holds a
+        // copy of this lease between fork and exec. Read without grace, that
+        // copy was "a live child" and an operation that had in fact settled was
+        // handed to the user to reconcile by hand. The grace is the same bound
+        // the in-process path accepts, and costs nothing uncontended.
+        self.settle_worktree_journal(
+            &mut journal,
+            Some(operation.created_at_unix_ms),
+            CLEANUP_GRACE,
+        );
+        finish_worktree_journal(
+            store,
+            &journal,
+            &operation.payload,
+            operation.created_at_unix_ms,
+            &|_| {},
+        )
+    }
+}
+
+/// Whether a row timestamp (in Unix milliseconds) predates this boot by at
+/// least two seconds, so no process from that creation can still run.
+fn predates_current_boot(created_at_unix_ms: i64) -> bool {
+    let Ok(created_ms) = u128::try_from(created_at_unix_ms) else {
+        return false;
+    };
+    if created_ms == 0 {
+        return false;
+    }
+    let Ok(uptime) = crate::process::clock::since_boot() else {
+        return false;
+    };
+    let Some(boot_time) = std::time::SystemTime::now().checked_sub(uptime) else {
+        return false;
+    };
+    let Some(limit) = boot_time.checked_sub(Duration::from_secs(2)) else {
+        return false;
+    };
+    let Ok(limit) = limit.duration_since(std::time::UNIX_EPOCH) else {
+        return false;
+    };
+    created_ms < limit.as_millis()
 }
 
 /// The journal couldn't take what became of a creation, as a person reads it.

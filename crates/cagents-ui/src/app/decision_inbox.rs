@@ -143,7 +143,8 @@ pub(super) struct DecisionQueue {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct ToLookAt {
     queue: DecisionQueue,
-    /// A pane of each conversation stopped by a usage limit and not in `queue`.
+    /// A pane of each conversation stopped by a usage limit (unread, or not
+    /// continuing by itself) and not in `queue`.
     limited: Vec<CardId>,
     /// A pane of each conversation with an unread run of unknown outcome and
     /// not in `queue` or `limited`.
@@ -464,7 +465,7 @@ pub(super) fn none_waiting_notice() -> TransientNotice {
 pub(super) fn none_to_look_at_notice() -> TransientNotice {
     TransientNotice::success(
         Raised::Asked,
-        "No agent is waiting, failed, out of usage or unread",
+        "No agent is waiting, failed or out of usage, has an unknown outcome or is unread",
     )
 }
 
@@ -617,7 +618,10 @@ impl Cagents {
                     .sidebar_state
                     .card_activity(card.id)
                     .is_some_and(|activity| is_structured_decision_state(activity.state));
+            // A web page's question has its tab's and its channel's mark, but
+            // these are the agents that wait.
             if attention.waits_on_user()
+                && attention.pages == 0
                 && !answerable
                 && conversation(card).is_none_or(|session| waiting.insert(session))
             {
@@ -637,8 +641,9 @@ impl Cagents {
     }
 
     /// Every agent to look at: those of [`Self::decision_queue`], those
-    /// stopped by a usage limit, those with an unread run of unknown outcome,
-    /// and those with something unread.
+    /// stopped by a usage limit that are unread or won't continue by
+    /// themselves, those with an unread run of unknown outcome, and those
+    /// with something unread.
     pub(super) fn agents_to_look_at(&self) -> ToLookAt {
         let open = self.ordered_open_current_host_cards();
         let queue = self.decision_queue_of(&open);
@@ -669,7 +674,10 @@ impl Cagents {
         let mut unconfirmed = Vec::new();
         let mut unread = Vec::new();
         for &(card, summary) in &attention {
-            if summary.limited != 0 && claim(card) {
+            if summary.limited != 0
+                && (summary.unread != 0 || !self.card_goes_on_after_limit(card))
+                && claim(card)
+            {
                 limited.push(card.id);
             }
         }
@@ -705,6 +713,19 @@ impl Cagents {
     /// The conversation the pane `card` shows.
     fn shown_in(&self, card: CardId) -> Option<TerminalId> {
         self.card_state(card).and_then(conversation)
+    }
+
+    /// Whether the daemon will continue `card`'s conversation by itself once
+    /// usage returns, so reading its limit leaves nothing for the person to do.
+    fn card_goes_on_after_limit(&self, card: &CardState) -> bool {
+        if matches!(
+            self.cards.get(&card.id),
+            Some(CardRuntime::Chat(runtime)) if runtime.goes_on_after_limit()
+        ) {
+            return true;
+        }
+        self.card_device(card.id) == crate::device::DeviceKey::Primary
+            && conversation(card).is_some_and(|session| self.daemon_continues_after_limit(session))
     }
 
     fn project_decision_entry(
@@ -806,12 +827,19 @@ impl Cagents {
             } else {
                 return None;
             }
-        } else if let Some((activity, count)) = disconnected_requests {
-            (DecisionStatus::NeedsRefresh, activity, count)
-        } else if let Some(activity) = self.decision_inbox.disconnected_activity(session) {
-            (DecisionStatus::NeedsRefresh, activity, 0)
         } else {
-            return None;
+            // It waits as it did while its connection is only a moment gone.
+            let status = if cards.iter().any(|card| self.chat_reconnects_quietly(*card)) {
+                DecisionStatus::Pending
+            } else {
+                DecisionStatus::NeedsRefresh
+            };
+            if let Some((activity, count)) = disconnected_requests {
+                (status, activity, count)
+            } else {
+                let activity = self.decision_inbox.disconnected_activity(session)?;
+                (status, activity, 0)
+            }
         };
 
         let card = self.representative_decision_card(&cards, focused, any_connected)?;
@@ -2006,7 +2034,8 @@ mod tests {
         assert_eq!(app.workspace.focused(), Some(idle));
         assert_eq!(app.decision_inbox.titled, 0, "the title drops the count");
         assert!(app.notices.recent().any(|logged| {
-            logged.notice.message == "No agent is waiting, failed, out of usage or unread"
+            logged.notice.message
+                == "No agent is waiting, failed or out of usage, has an unknown outcome or is unread"
         }));
     }
 
@@ -2559,7 +2588,9 @@ mod tests {
         assert_eq!(app.workspace.focused(), Some(limited));
         assert!(app.notices.is_empty());
 
-        // A persisted daemon usage wait with no unread update is visited too.
+        // A read daemon usage wait that continues by itself is skipped, so it
+        // does not sit ahead of unread chats for hours; once unread it is
+        // visited and clears when read.
         let (usage_wait, _, usage_wait_session) = add_live_chat(&mut app, "usage-wait");
         app.limit_waits_told(vec![LimitWaitView {
             chat: usage_wait_session,
@@ -2572,11 +2603,67 @@ mod tests {
         let wait_attention = app.sidebar_state.card_attention(usage_wait);
         assert_eq!(wait_attention.unread, 0);
         assert_eq!(wait_attention.limited, 1);
-        assert_eq!(app.agents_to_look_at().stop_count(), 2);
+        assert_eq!(app.agents_to_look_at().limited, [limited]);
+        assert_eq!(app.agents_to_look_at().stop_count(), 1);
 
+        // A read pane whose runtime says it goes on by itself is skipped too.
+        let (pane_wait, _, _) = add_live_chat(&mut app, "pane-wait");
+        app.sidebar_state.set_card_activity(
+            pane_wait,
+            crate::agent::Activity::new(Provider::Claude, ActivityState::Idle),
+        );
+        app.sidebar_state.set_card_limited(pane_wait, true);
+        if let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&pane_wait) {
+            runtime.wait_for_usage_for_test(super::super::chat_ui::limit_wait::SaidOut::Own);
+        }
+        assert_eq!(app.agents_to_look_at().limited, [limited]);
+        assert_eq!(app.agents_to_look_at().stop_count(), 1);
+
+        // An unread daemon-waiting chat is visited until read.
+        app.sidebar_state.observe_card_update(usage_wait);
+        assert_eq!(app.agents_to_look_at().limited, [limited, usage_wait]);
         drop(app.focus_workspace_card(idle));
         assert_eq!(walk(&mut app, Way::Next), limited);
         assert_eq!(walk(&mut app, Way::Next), usage_wait);
+        assert_eq!(app.agents_to_look_at().limited, [limited]);
+
+        // A read chat whose limit wait ended or is unsure needs the person to
+        // act, so it stays in the walk.
+        let (ended, _, ended_session) = add_live_chat(&mut app, "limit-ended");
+        app.sidebar_state.set_card_activity(
+            ended,
+            crate::agent::Activity::new(Provider::Claude, ActivityState::Idle),
+        );
+        app.sidebar_state.set_card_limited(ended, true);
+        app.limit_wait_told(
+            ended_session,
+            Some(LimitWaitView {
+                chat: ended_session,
+                state: LimitWaitState::Ended,
+                until_ms: None,
+                back: false,
+                own: true,
+                account: None,
+            }),
+        );
+        let (unsure, _, unsure_session) = add_live_chat(&mut app, "limit-unsure");
+        app.sidebar_state.set_card_activity(
+            unsure,
+            crate::agent::Activity::new(Provider::Claude, ActivityState::Idle),
+        );
+        app.sidebar_state.set_card_limited(unsure, true);
+        app.limit_wait_told(
+            unsure_session,
+            Some(LimitWaitView {
+                chat: unsure_session,
+                state: LimitWaitState::Unsure,
+                until_ms: None,
+                back: false,
+                own: true,
+                account: None,
+            }),
+        );
+        assert_eq!(app.agents_to_look_at().limited, [limited, ended, unsure]);
     }
 
     /// An interrupted run whose outcome is unknown ranks ahead of routine
@@ -2616,6 +2703,13 @@ mod tests {
         assert_eq!(walk(&mut app, Way::Next), outcome_unknown);
         assert!(!app.sidebar_state.has_card_update(outcome_unknown));
         assert_eq!(walk(&mut app, Way::Next), routine_unread);
+        assert!(!app.sidebar_state.has_card_update(routine_unread));
+        assert!(app.notices.is_empty());
+        assert_eq!(walk(&mut app, Way::Next), routine_unread);
+        assert!(app.notices.recent().any(|logged| {
+            logged.notice.message
+                == "No agent is waiting, failed or out of usage, has an unknown outcome or is unread"
+        }));
 
         // An unconfirmed stop with no unread entry is still visited.
         let unconfirmed_only = CardId::new();
@@ -2911,6 +3005,29 @@ mod tests {
             app.chat_runtime(target).unwrap().next_command_for_test(),
             before_commands + 1
         );
+    }
+
+    /// A daemon that is replaced takes its chats' connections with it for a
+    /// moment. A decision goes on waiting through it, and needs a look only
+    /// once the chat isn't back.
+    #[test]
+    fn a_decision_waits_on_while_its_daemon_is_replaced() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let (card, target, _) = add_live_chat(&mut app, "asking");
+        drop(app.focus_workspace_card(card));
+        let approval = sample_request(RequestKind::Approval, "appr", "Allow Bash", "Run build");
+        publish_requests(&mut app, card, vec![approval]);
+        let handle = app.chat_runtime(target).unwrap().handle().cloned().unwrap();
+        handle.disconnect_for_test();
+        drop(app.update(Message::ChatUi(ChatAction::Wake(
+            target,
+            crate::chat::client::Wake::Disconnected("fixture: replaced".into()),
+        ))));
+        let decisions = app.sidebar_state.decisions();
+        assert_eq!((decisions.pending, decisions.needs_refresh), (1, 0));
+        app.chat_loss_shows_for_test(card);
+        let decisions = app.sidebar_state.decisions();
+        assert_eq!((decisions.pending, decisions.needs_refresh), (0, 1));
     }
 
     #[test]

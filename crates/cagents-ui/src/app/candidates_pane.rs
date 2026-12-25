@@ -93,6 +93,11 @@ impl Cagents {
             Action::Page(PageAction::Shown(_, Ok(_)))
                 | Action::Answer(_, PageAction::Shown(_, Ok(_)))
         );
+        let channel_ready = matches!(
+            &action,
+            Action::Page(PageAction::ChannelReady(_))
+                | Action::Answer(_, PageAction::ChannelReady(_))
+        );
         // A page colours its diffs in the window's syntax theme, whichever
         // it was when the page opened.
         let mut effects = self.candidates_ui.set_theme(self.settings.syntax_theme());
@@ -109,8 +114,16 @@ impl Cagents {
             // without a word from the chat.
             self.refresh_candidate_halts();
         }
+        // A late ChannelReady must not pull the person away if the Work pane
+        // is no longer visibly showing Candidates (for example, they switched
+        // layouts or moved to another pane that scrolled Work off-screen).
+        let open_channel_allowed =
+            !channel_ready || (self.work_ui.shows_candidates() && self.work_pane_visible());
         let mut tasks = effects
             .into_iter()
+            .filter(|effect| {
+                open_channel_allowed || !matches!(effect, Effect::Page(PageEffect::OpenChannel(_)))
+            })
             .map(|effect| self.candidates_effect(effect))
             .collect::<Vec<_>>();
         let needs_follow_up = (list_succeeded && self.candidates_ui.list_owed())
@@ -513,7 +526,7 @@ impl Cagents {
                 .workspace
                 .focused()
                 .filter(|list| self.candidates_row_for_keys(*list).is_some());
-            return self.review_candidate(list, project, card, number);
+            return self.review_candidate(list, project, card, number, list.is_some());
         }
         match destination {
             Some(destination) => {
@@ -540,8 +553,13 @@ impl Cagents {
         project: ProjectId,
         card: CardRef,
         number: u64,
+        stay_in_channel: bool,
     ) -> Task<Message> {
-        let opened = self.review_pull_request_from(list, project, number, false);
+        let opened = if stay_in_channel {
+            self.review_pull_request_in_current_strip(list, project, number, false)
+        } else {
+            self.review_pull_request_from(list, project, number, false)
+        };
         // It stays on another whose comment is being sent.
         if let Some(pane) = self.pull_requests_card_for(&card.project, number)
             && let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&pane)
@@ -583,7 +601,7 @@ impl Cagents {
                 format!("Pull request #{number} can’t be opened yet. {why}")
             }
             Some((project, card, number)) => {
-                return Some(self.review_candidate(None, project, card, number));
+                return Some(self.review_candidate(None, project, card, number, true));
             }
             None if forward && self.candidates_ui.folds_pull_requests() => {
                 "That’s the last pull request in Candidates, but for the older ones folded away."
@@ -808,11 +826,92 @@ impl Cagents {
             }
             PageEffect::RevealTurn { session, item } => self.open_filed_turn(session, item),
             PageEffect::CreatePullRequest(candidate) => self.candidate_pull_request(*candidate),
+            PageEffect::OpenPullRequest {
+                project,
+                number,
+                url,
+            } => self.open_candidate_pull_request(project, number, url),
             PageEffect::OpenUrl(url) => match Url::parse(&url) {
                 Ok(url) if matches!(url.scheme(), "https" | "http") => self.open_clicked_link(url),
                 _ => Task::none(),
             },
         }
+    }
+
+    /// Opens a pull request linked from a candidate's page in the native
+    /// review pane when its project reviews it here, or on GitHub otherwise,
+    /// recording the read look in Candidates either way.
+    fn open_candidate_pull_request(
+        &mut self,
+        project: Option<PathBuf>,
+        number: Option<u64>,
+        url: String,
+    ) -> Task<Message> {
+        let Ok(url) = Url::parse(&url) else {
+            return Task::none();
+        };
+        if !matches!(url.scheme(), "https" | "http") {
+            return Task::none();
+        }
+        let parsed = crate::github_identity::PullRequestKey::from_url(url.as_str()).ok();
+        let number = number.or_else(|| parsed.as_ref().map(|key| key.number));
+        if let Some(number) = number
+            && let Some(project_id) =
+                self.candidate_pull_request_project(project.as_deref(), number, parsed.as_ref())
+        {
+            let card = self
+                .sidebar_model
+                .project(project_id)
+                .map(|project| project.repository.as_path())
+                .and_then(|repository| {
+                    self.work_ui.board().and_then(|board| {
+                        board
+                            .items
+                            .iter()
+                            .find(|item| {
+                                item.project == repository
+                                    && item.pull_request.as_ref().is_some_and(|pull_request| {
+                                        pull_request.state == crate::work::PullRequestState::Open
+                                            && pull_request.number == number
+                                    })
+                            })
+                            .map(CardRef::of)
+                    })
+                });
+            return match card {
+                Some(card) => self.review_candidate(None, project_id, card, number, false),
+                None => self.review_pull_request(project_id, number, false),
+            };
+        }
+        self.open_pull_request_on_github(url)
+    }
+
+    /// The open project whose review pane opens pull request `number` linked
+    /// from a candidate page, matching `parsed`'s repository identity when
+    /// known so a URL for another repository never opens this project's PR.
+    fn candidate_pull_request_project(
+        &self,
+        repository: Option<&Path>,
+        number: u64,
+        parsed: Option<&crate::github_identity::PullRequestKey>,
+    ) -> Option<ProjectId> {
+        let matches_key = |project: ProjectId, key: &crate::github_identity::PullRequestKey| {
+            self.pull_request_target(project, number)
+                .is_some_and(|target| target.repository.same_repository(&key.repository))
+        };
+        repository
+            .and_then(|repository| self.reviewed_here(repository, number))
+            .filter(|project| parsed.is_none_or(|key| matches_key(*project, key)))
+            .or_else(|| {
+                let key = parsed?;
+                self.sidebar_model
+                    .projects
+                    .iter()
+                    .map(|project| project.id)
+                    .find(|project| {
+                        self.reviews_pull_request(*project, number) && matches_key(*project, key)
+                    })
+            })
     }
 
     /// Opens the pull request dialog on the candidate's worktree, its title
@@ -1271,11 +1370,13 @@ mod tests {
             generation,
             crate::work_ui::Watch::Board {
                 version: crate::work_ui::BoardVersion {
-                    daemon: Arc::new(crate::model::HostSessionProof {
-                        host_session_id: crate::model::HostSessionId::new("host"),
-                        boot_id: crate::model::BootId::new("boot"),
-                        host_incarnation: crate::model::HostIncarnation::new("one"),
-                    }),
+                    daemon: Arc::new(crate::model::DaemonRun::from(
+                        crate::model::HostSessionProof {
+                            host_session_id: crate::model::HostSessionId::new("host"),
+                            boot_id: crate::model::BootId::new("boot"),
+                            host_incarnation: crate::model::HostIncarnation::new("one"),
+                        },
+                    )),
                     revision: 1,
                 },
                 board: Arc::new(crate::work::Board {
@@ -1470,5 +1571,330 @@ mod tests {
         // Older daemon returning `None` always triggers a full read.
         assert_eq!(changed_since_revision(None, Some(r1)), Some(None));
         assert_eq!(changed_since_revision(None, None), Some(None));
+    }
+
+    fn candidate_page_with_pr_board(app: &mut Cagents, project_path: &str, number: u64, url: &str) {
+        app.settings.candidates_enabled = true;
+        drop(app.open_candidates(None));
+        let filed = wire::Candidate {
+            id: CandidateId::from(uuid::Uuid::from_u128(42)),
+            title: "Ship the change".into(),
+            description: String::new(),
+            project: project_path.into(),
+            worktree: project_path.into(),
+            branch: "feature".into(),
+            base_branch: "refs/heads/main".into(),
+            author: None,
+            created_ms: 100,
+            updated_ms: 100,
+            state: wire::State::Promoted {
+                pull_request: url.to_owned(),
+            },
+            channel: None,
+            last_viewed_ms: Some(100),
+            worktree_gone: false,
+            session_ended: false,
+        };
+        let id = filed.id;
+        let item = crate::work::Item {
+            project: project_path.into(),
+            project_name: "project".into(),
+            key: crate::work::ItemKey::Branch("feature".into()),
+            branch: Some("feature".into()),
+            worktree: None,
+            head: None,
+            comparison: None,
+            dirty: None,
+            pull_request: Some(crate::work::PullRequest {
+                number,
+                title: format!("Change {number}"),
+                url: url.to_owned(),
+                state: crate::work::PullRequestState::Open,
+                draft: false,
+                head_oid: "a".repeat(40),
+                contains_local_head: true,
+                checks: None,
+                review: None,
+                updated_at: "2026-01-01T00:00:00Z".into(),
+                read: None,
+                size: None,
+                created_at: None,
+                mergeable: None,
+            }),
+            linear: None,
+            sessions: Vec::new(),
+            last_activity: None,
+            error: None,
+            column: crate::work::Column::InProgress,
+            derived: crate::work::Column::InProgress,
+            pinned: false,
+            head_comparison: None,
+            subject: None,
+            summary: None,
+            size: None,
+        };
+        let generation = app.work_ui.watch_generation();
+        drop(app.update_work_ui(crate::work_ui::Action::Watched(
+            generation,
+            crate::work_ui::Watch::Board {
+                version: crate::work_ui::BoardVersion {
+                    daemon: Arc::new(crate::model::DaemonRun::from(
+                        crate::model::HostSessionProof {
+                            host_session_id: crate::model::HostSessionId::new("host"),
+                            boot_id: crate::model::BootId::new("boot"),
+                            host_incarnation: crate::model::HostIncarnation::new("one"),
+                        },
+                    )),
+                    revision: 1,
+                },
+                board: Arc::new(crate::work::Board {
+                    generated_at_unix_ms: 1_000,
+                    stale_after_days: 7,
+                    projects: vec![crate::work::Project {
+                        repository: project_path.into(),
+                        name: "project".into(),
+                        root: Some(project_path.into()),
+                        base: Some("origin/main".into()),
+                        scanned_at_unix_ms: Some(1_000),
+                        scan_error: None,
+                        forge: crate::work::Forge::Synced {
+                            at_unix_ms: 1_000,
+                            error: None,
+                        },
+                    }],
+                    items: vec![item],
+                    linear_unavailable: None,
+                }),
+                first: true,
+            },
+        )));
+        let pr_ref = ItemRef::of_pull_request(url.to_owned(), "feature");
+        let ticket = app.candidates_ui.reading_ticket().expect("a read");
+        let looks = HashMap::from([(pr_ref.clone(), None)]);
+        drop(app.update_candidates_ui(Action::Listed(
+            ticket,
+            Ok(Some(
+                Listed::new(vec![filed], Vec::new(), None).with_looks(Some(looks)),
+            )),
+        )));
+        assert!(
+            app.candidates_ui.items().contains(&pr_ref),
+            "PR row is listed in Candidates"
+        );
+        drop(app.open_candidates(Some(id)));
+        assert_eq!(app.candidates_ui.page().map(|page| page.id()), Some(id));
+        assert!(
+            app.candidates_ui
+                .page()
+                .and_then(|page| page.candidate())
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn candidate_page_view_pull_request_opens_native_review_pane_when_project_is_open() {
+        let url = "https://github.com/o/r/pull/7";
+        for number in [Some(7), None] {
+            let (mut app, _) = crate::app::tests::pull_request_test_app(&[7]);
+            app.settings.pull_request_open_target = PullRequestOpenTarget::Review;
+            candidate_page_with_pr_board(&mut app, "/repo", 7, url);
+
+            drop(
+                app.update_candidates_ui(Action::Page(PageAction::ViewPullRequest {
+                    number,
+                    url: url.to_owned(),
+                })),
+            );
+
+            let pane = app
+                .pull_requests_card(Path::new("/repo"))
+                .and_then(|card| match app.cards.get(&card) {
+                    Some(CardRuntime::PullRequests(pane)) => Some(pane),
+                    _ => None,
+                })
+                .expect("native PR review pane opens for open project");
+            assert!(pane.review.is_on(7));
+            assert_eq!(pane.from_candidates, Some(7));
+        }
+    }
+
+    #[test]
+    fn candidate_page_view_pull_request_falls_back_to_github_and_marks_read() {
+        let url = "https://github.com/o/r/pull/7";
+
+        // Browser preference: skips the native review pane and marks the PR read.
+        let (mut app, _) = crate::app::tests::pull_request_test_app(&[7]);
+        app.settings.pull_request_open_target = PullRequestOpenTarget::Link;
+        candidate_page_with_pr_board(&mut app, "/repo", 7, url);
+
+        drop(
+            app.update_candidates_ui(Action::Page(PageAction::ViewPullRequest {
+                number: Some(7),
+                url: url.to_owned(),
+            })),
+        );
+
+        assert!(app.pull_requests_card(Path::new("/repo")).is_none());
+        assert_eq!(
+            app.candidates_ui.opened_on_github(url),
+            None,
+            "opening on GitHub already recorded the read look"
+        );
+
+        // Closed project: skips the native review pane and marks the PR read.
+        let mut closed = crate::app::tests::context_inspector_test_app(false);
+        closed.settings.pull_request_open_target = PullRequestOpenTarget::Review;
+        candidate_page_with_pr_board(&mut closed, "/repo", 7, url);
+
+        drop(
+            closed.update_candidates_ui(Action::Page(PageAction::ViewPullRequest {
+                number: None,
+                url: url.to_owned(),
+            })),
+        );
+
+        assert!(closed.pull_requests_card(Path::new("/repo")).is_none());
+        assert_eq!(
+            closed.candidates_ui.opened_on_github(url),
+            None,
+            "fallback for a closed project still records the read look"
+        );
+
+        // Different repository with the same PR number does not open `/repo`'s PR #7.
+        let (mut other, _) = crate::app::tests::pull_request_test_app(&[7]);
+        other.settings.pull_request_open_target = PullRequestOpenTarget::Review;
+        candidate_page_with_pr_board(&mut other, "/repo", 7, url);
+
+        drop(
+            other.update_candidates_ui(Action::Page(PageAction::ViewPullRequest {
+                number: None,
+                url: "https://github.com/other/repo/pull/7".to_owned(),
+            })),
+        );
+
+        assert!(other.pull_requests_card(Path::new("/repo")).is_none());
+    }
+
+    #[test]
+    fn late_channel_ready_does_not_pull_focus_after_leaving_candidate_page() {
+        let setup = || {
+            let (mut app, first_channel, second_channel, _conversation) =
+                crate::app::channel_ui::tests::channel_with_a_conversation();
+            app.settings.candidates_enabled = true;
+            drop(app.select_channel(first_channel));
+            drop(app.open_candidates(None));
+            app.workspace.resize_viewport(1200.0);
+            assert!(app.work_pane_visible());
+            assert!(app.work_ui.shows_candidates());
+
+            let filed = wire::Candidate {
+                id: CandidateId::from(uuid::Uuid::from_u128(77)),
+                title: "Close the seam".into(),
+                description: String::new(),
+                project: "/repo/.git".into(),
+                worktree: "/repo".into(),
+                branch: "fix/seam".into(),
+                base_branch: "refs/heads/main".into(),
+                author: None,
+                created_ms: 100,
+                updated_ms: 100,
+                state: wire::State::Open,
+                channel: None,
+                last_viewed_ms: None,
+                worktree_gone: false,
+                session_ended: false,
+            };
+            let ticket = app.candidates_ui.reading_ticket().expect("a read");
+            drop(app.update_candidates_ui(Action::Listed(
+                ticket,
+                Ok(Some(Listed::new(vec![filed.clone()], Vec::new(), None))),
+            )));
+            drop(app.open_candidates(Some(filed.id)));
+            let visit = app.candidates_ui.page_visit().expect("a page is open");
+            assert_eq!(app.durable.active_channel, Some(first_channel));
+            (app, first_channel, second_channel, filed, visit)
+        };
+
+        // After Back, a late ChannelReady records the channel on the candidate
+        // without switching away from the active channel.
+        let (mut app, first_channel, second_channel, mut filed, visit) = setup();
+        let id = filed.id;
+        filed.channel = Some(second_channel);
+        drop(app.update_candidates_ui(Action::Back));
+        drop(app.update_candidates_ui(Action::Answer(
+            visit,
+            PageAction::ChannelReady(Ok(Box::new(filed))),
+        )));
+        assert_eq!(app.durable.active_channel, Some(first_channel));
+        assert_eq!(
+            app.candidates_ui
+                .candidates()
+                .iter()
+                .find(|c| c.id == id)
+                .and_then(|c| c.channel),
+            Some(second_channel)
+        );
+
+        // Switching the Work pane away from Candidates also suppresses opening
+        // the channel from a late ChannelReady while keeping candidate state fresh.
+        let (mut app, first_channel, second_channel, mut filed, visit) = setup();
+        let id = filed.id;
+        filed.channel = Some(second_channel);
+        drop(app.update_work_ui(crate::work_ui::Action::Layout(
+            crate::work_ui::Layout::Worktrees,
+        )));
+        drop(app.update_candidates_ui(Action::Answer(
+            visit,
+            PageAction::ChannelReady(Ok(Box::new(filed))),
+        )));
+        assert_eq!(app.durable.active_channel, Some(first_channel));
+        assert_eq!(
+            app.candidates_ui
+                .candidates()
+                .iter()
+                .find(|c| c.id == id)
+                .and_then(|c| c.channel),
+            Some(second_channel)
+        );
+
+        // Moving to another channel so the Work pane is off-screen suppresses
+        // pulling the user back when the late ChannelReady arrives.
+        let (mut app, first_channel, second_channel, mut filed, visit) = setup();
+        let id = filed.id;
+        filed.channel = Some(first_channel);
+        drop(app.select_channel(second_channel));
+        assert_eq!(app.durable.active_channel, Some(second_channel));
+        assert!(!app.work_pane_visible());
+        drop(app.update_candidates_ui(Action::Answer(
+            visit,
+            PageAction::ChannelReady(Ok(Box::new(filed))),
+        )));
+        assert_eq!(app.durable.active_channel, Some(second_channel));
+        assert_eq!(
+            app.candidates_ui
+                .candidates()
+                .iter()
+                .find(|c| c.id == id)
+                .and_then(|c| c.channel),
+            Some(first_channel)
+        );
+
+        // Staying on the visible candidate page still opens the channel as expected.
+        let (mut app, _first_channel, second_channel, mut filed, visit) = setup();
+        let id = filed.id;
+        filed.channel = Some(second_channel);
+        drop(app.update_candidates_ui(Action::Answer(
+            visit,
+            PageAction::ChannelReady(Ok(Box::new(filed))),
+        )));
+        assert_eq!(app.durable.active_channel, Some(second_channel));
+        assert_eq!(
+            app.candidates_ui
+                .candidates()
+                .iter()
+                .find(|c| c.id == id)
+                .and_then(|c| c.channel),
+            Some(second_channel)
+        );
     }
 }

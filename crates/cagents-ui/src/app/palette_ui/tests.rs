@@ -844,6 +844,18 @@ fn a_label_mutes_its_verb_and_place_around_the_matches() {
             (" · cagents", false)
         ]
     );
+    assert_eq!(
+        text(label, "Focus pane: Build", true),
+        [
+            ("Focus pane: ", false),
+            ("Build", true),
+            (" · cagents", false)
+        ]
+    );
+    assert_eq!(
+        text("Settings: Keyboard", "Settings:Keyboard", false),
+        [("Settings: ", false), ("Keyboard", true)]
+    );
     // A command has no place to mute, and its matches stand alone.
     assert_eq!(text("New terminal", "term", false), [("term", true)]);
 }
@@ -1257,6 +1269,10 @@ fn what_is_typed_finds_what_it_means_first() {
         ("next workspace", "Next channel or worktree"),
         ("previous workspace", "Previous channel or worktree"),
         ("fix login", "Open channel: Fix the login page · cagents"),
+        ("new worktree", "New worktree…"),
+        ("worktree", "New worktree…"),
+        ("browser", super::super::start_ui::NEW_BROWSER),
+        ("copy path", "Copy path"),
         ("onboard", "Open channel: New onboarding · cagents"),
         ("fix-sidebar", "Open worktree: fix-sidebar · cagents"),
     ] {
@@ -1271,6 +1287,155 @@ fn what_is_typed_finds_what_it_means_first() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Typing an entry's displayed label verbatim (including its kind prefix and
+/// colon, with or without the following space) finds that entry first and runs
+/// it on Enter, without breaking literal colons or Go to line mode.
+#[test]
+fn typing_displayed_labels_with_kind_prefixes_finds_their_entries_first() {
+    let (mut app, _directory) = ranked_app();
+    let project = app.sidebar_model.projects[0].id;
+    app.sidebar_model.projects.push(
+        SidebarProject::new(
+            ProjectId::new(),
+            RepositoryId::new(),
+            "acme".into(),
+            PathBuf::from("/palette-acme-folder"),
+            Vec::new(),
+            Vec::new(),
+        )
+        .with_kind(ProjectKind::Folder),
+    );
+    app.sidebar_model.projects[0]
+        .worktrees
+        .push(SidebarWorktree::from_durable(
+            crate::model::WorktreeId::new(),
+            PathBuf::from("/palette-feat-worktree"),
+            Some("feat".into()),
+        ));
+    let mut notes = super::super::tests::terminal_card_state();
+    notes.title = "notes".into();
+    let mut local = super::super::tests::terminal_card_state();
+    local.title = "localhost:3000".into();
+    let durable = Arc::make_mut(&mut app.durable);
+    durable.cards.push(notes.clone());
+    durable.cards.push(local.clone());
+    durable.channels.push(crate::model::ProjectChannel {
+        title_source: Default::default(),
+        id: crate::model::ChannelId::new(),
+        project_id: project,
+        title: "main".into(),
+        ordinal: 99,
+        shared: false,
+        cards: vec![notes.id, local.id],
+        focused: None,
+        checkout: None,
+    });
+    app.index_cards();
+    app.refresh_sidebar_channels();
+    app.refresh_palette();
+
+    let mut wrong = Vec::new();
+    for (query, expected) in [
+        ("Settings: Keyboard", "Settings: Keyboard"),
+        ("Settings:Keyboard", "Settings: Keyboard"),
+        ("Settings: key", "Settings: Keyboard"),
+        (
+            "Settings: Closing & restarting",
+            "Settings: Closing & restarting",
+        ),
+        ("keyboard", "Settings: Keyboard"),
+        ("settings keyboard", "Settings: Keyboard"),
+        ("Open project: acme", "Open project: acme"),
+        ("Open project:acme", "Open project: acme"),
+        ("Open channel: main", "Open channel: main · cagents"),
+        (
+            "Open channel: main · cagents",
+            "Open channel: main · cagents",
+        ),
+        ("Open worktree: main", "Open worktree: main · cagents"),
+        ("Open worktree: feat", "Open worktree: feat · cagents"),
+        (
+            "Open worktree: feat · cagents",
+            "Open worktree: feat · cagents",
+        ),
+        ("Focus pane: notes", "Focus pane: notes · main · cagents"),
+        (
+            "Focus pane: notes · main · cagents",
+            "Focus pane: notes · main · cagents",
+        ),
+        (
+            "localhost:3000",
+            "Focus pane: localhost:3000 · main · cagents",
+        ),
+        (
+            "Focus pane: localhost:3000",
+            "Focus pane: localhost:3000 · main · cagents",
+        ),
+    ] {
+        drop(app.update_palette(Action::Query(query.into())));
+        let found = app
+            .palette
+            .results()
+            .next()
+            .map(|entry| entry.label.clone());
+        if found.as_deref() != Some(expected) {
+            wrong.push(format!("{query:?} found {found:?}, not {expected:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+
+    for (prefix_query, expected_prefix) in [
+        ("Settings:", "Settings: "),
+        ("Open project:", "Open project: "),
+        ("Open channel:", "Open channel: "),
+        ("Open worktree:", "Open worktree: "),
+        ("Focus pane:", "Focus pane: "),
+    ] {
+        drop(app.update_palette(Action::Query(prefix_query.into())));
+        let labels: Vec<_> = app
+            .palette
+            .results()
+            .map(|entry| entry.label.as_str())
+            .collect();
+        assert!(!labels.is_empty(), "{prefix_query} must list its entries");
+        assert!(
+            labels
+                .iter()
+                .all(|label| label.starts_with(expected_prefix)),
+            "{prefix_query} matched unrelated entries: {labels:?}"
+        );
+    }
+
+    // Pressing Enter after typing the exact displayed label runs that entry.
+    drop(app.update_palette(Action::Query("Settings: Keyboard".into())));
+    drop(app.update(Message::Palette(Action::Submit)));
+    assert!(!app.palette.is_open());
+    let front = app.workspace.focused().unwrap();
+    assert!(matches!(app.cards.get(&front), Some(CardRuntime::Settings)));
+    assert_eq!(app.settings_ui.category, SettingsCategory::Keyboard);
+
+    // Leading `:` stays Go to line mode.
+    let (mut editor_app, editor_card) = diagnostic_palette_fixture();
+    let lines = "line\n".repeat(50);
+    let (runtime, _) =
+        repository_widget::RepositoryRuntime::open_fixture(editor_card, "notes.txt", &lines);
+    editor_app.card_state_mut(editor_card).unwrap().kind =
+        CardKind::Repository(runtime.descriptor.clone());
+    editor_app
+        .cards
+        .insert(editor_card, CardRuntime::Repository(Box::new(runtime)));
+    drop(editor_app.update_palette(Action::Open));
+    drop(editor_app.update_palette(Action::Query(":42".into())));
+    assert_eq!(
+        editor_app
+            .palette
+            .results()
+            .map(|entry| entry.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Go to line 42"]
+    );
 }
 
 /// The mode Claude Code calls Don't ask is found by that name and by the one
@@ -1353,6 +1518,7 @@ fn a_command_is_offered_only_while_it_would_do_something() {
         "Reopen closed pane",
         "Next agent to look at",
         "Previous agent to look at",
+        "Next failed chat",
         "Mark all as read",
         "Choose chat model",
         "Choose chat account",
@@ -1400,11 +1566,146 @@ fn a_command_is_offered_only_while_it_would_do_something() {
         "Cycle pane width",
         "Commit changes",
         "Next channel or worktree",
+        "Next failed chat",
         "Show projects needing attention",
     ] {
         assert!(!offers(&empty, idle), "{idle}: nothing is open");
     }
     assert!(offers(&empty, "Open project folder"));
+}
+
+/// What a button or a tab's menu does is offered as well, only where that
+/// would do something for the pane or the project in front (#1110).
+#[test]
+fn a_menu_s_command_is_offered_only_where_it_applies() {
+    use super::super::{
+        chat_ui::tests::{draft_chat, set_forkable},
+        start_ui::NEW_BROWSER,
+        tests::context_inspector_test_app,
+    };
+    let detail = |app: &Cagents, wanted: &str| {
+        app.palette_entries()
+            .into_iter()
+            .find(|(label, ..)| label.as_str() == wanted)
+            .map(|(_, detail, _)| detail)
+    };
+    let offers = |app: &Cagents, wanted: &str| detail(app, wanted).is_some();
+
+    let empty = context_inspector_test_app(false);
+    assert!(offers(&empty, NEW_BROWSER), "a page needs nothing open");
+    for idle in [
+        "New worktree…",
+        "Copy path",
+        "Close other panes",
+        "Fork chat…",
+    ] {
+        assert!(!offers(&empty, idle), "{idle}: nothing is open");
+    }
+
+    let (mut app, _directory) = ranked_app();
+    assert!(offers(&app, "Copy path"));
+    assert!(!offers(&app, "Close other panes"), "it is the only one");
+    let project = app.sidebar_model.projects[0].clone();
+    let (_, _, message) = app
+        .palette_entries()
+        .into_iter()
+        .find(|(label, ..)| label.as_str() == "New worktree…")
+        .unwrap();
+    assert!(matches!(
+        message,
+        Message::Sidebar(SidebarAction::NewWorktree { project_id, repository })
+            if project_id == project.id && repository == project.repository
+    ));
+    app.sidebar_model.projects[0].kind = ProjectKind::Folder;
+    assert!(!offers(&app, "New worktree…"), "a folder has no worktrees");
+    // An application page works in no folder.
+    drop(app.open_utility_card(CardKind::Settings));
+    assert!(!offers(&app, "Copy path"));
+
+    let (mut four, ids) = super::super::tests::four_terminals();
+    assert_eq!(
+        detail(&four, "Close other panes").as_deref(),
+        Some("3 panes")
+    );
+    // The workspace's other slots belong to other places.
+    four.slots_ui.slots.open(ids[0], None);
+    four.slots_ui.installed = true;
+    assert!(!offers(&four, "Close other panes"));
+
+    let mut chat = context_inspector_test_app(false);
+    let card = draft_chat(&mut chat);
+    assert!(!offers(&chat, "Fork chat…"), "nothing was said yet");
+    set_forkable(&mut chat, card, false);
+    assert!(offers(&chat, "Fork chat…"));
+    set_forkable(&mut chat, card, true);
+    assert!(!offers(&chat, "Fork chat…"), "a turn is under way");
+}
+
+#[test]
+fn palette_hides_worktrees_toggle_without_git_projects_and_next_failed_without_failures() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    super::super::tests::offer_sidebar_checkouts(&mut app);
+
+    let offers = |app: &Cagents, wanted: &str| {
+        app.palette_entries()
+            .iter()
+            .any(|(label, ..)| label.as_str() == wanted)
+    };
+
+    // Fresh launch with 0 projects and 0 failed chats.
+    assert!(!offers(&app, "Show or hide worktrees"));
+    assert!(!offers(&app, "Next failed chat"));
+    let initial_worktrees_mode = app.settings.sidebar_worktrees;
+    drop(app.update(Message::RunCommand(Command::ToggleCheckouts)));
+    assert_eq!(app.settings.sidebar_worktrees, initial_worktrees_mode);
+
+    // Non-Git folder project only: attention filter applies, worktree toggle does not.
+    app.sidebar_model.projects.push(
+        SidebarProject::new(
+            ProjectId::new(),
+            RepositoryId::new(),
+            "Notes".into(),
+            PathBuf::from("/tmp/palette-folder-only"),
+            Vec::new(),
+            Vec::new(),
+        )
+        .with_kind(ProjectKind::Folder),
+    );
+    assert!(offers(&app, "Show projects needing attention"));
+    assert!(!offers(&app, "Show or hide worktrees"));
+    drop(app.update(Message::RunCommand(Command::ToggleCheckouts)));
+    assert_eq!(app.settings.sidebar_worktrees, initial_worktrees_mode);
+
+    // Adding a Git project enables the worktree toggle.
+    app.sidebar_model.projects.push(SidebarProject::new(
+        ProjectId::new(),
+        RepositoryId::new(),
+        "Repo".into(),
+        PathBuf::from("/tmp/palette-git-project"),
+        Vec::new(),
+        Vec::new(),
+    ));
+    assert!(offers(&app, "Show or hide worktrees"));
+
+    // Next failed chat appears only while at least one chat has failed.
+    app.sidebar_state.set_decisions(sidebar::DecisionSummary {
+        pending: 0,
+        needs_refresh: 0,
+        failed: 1,
+    });
+    assert!(
+        app.palette_entries()
+            .iter()
+            .any(|(label, detail, message)| {
+                label == "Next failed chat"
+                    && detail == "1 chat failed"
+                    && matches!(message, Message::Sidebar(SidebarAction::NextFailed))
+            })
+    );
+
+    app.sidebar_state
+        .set_decisions(sidebar::DecisionSummary::default());
+    assert!(!offers(&app, "Next failed chat"));
 }
 
 /// A page of Settings opens on the page, whichever was shown last.
@@ -2834,6 +3135,20 @@ fn recent_ranks_match_entry_key_for_every_entry_kind() {
         Message::ContextSection(context_sections::Action::Commit(card)),
         Message::AccountUi(account_ui::Action::OpenPane),
         Message::Palette(Action::OpenSettingsPage(SettingsCategory::Keyboard)),
+        Message::Sidebar(SidebarAction::NewWorktree {
+            project_id: project,
+            repository: PathBuf::from("/tmp/recent-ranks-repo"),
+        }),
+        Message::NewBrowser,
+        Message::ChromeUi(chrome_ui::Action::CopyPath(card)),
+        Message::ChromeUi(chrome_ui::Action::CloseOthers(card)),
+        Message::ChatUi(chat_ui::Action::BranchPicker(
+            chat_ui::Target {
+                card,
+                generation: 1,
+            },
+            true,
+        )),
     ];
     let recents: Vec<String> = messages.iter().filter_map(entry_key).collect();
     let ranks = RecentRanks::from_recents(&recents);

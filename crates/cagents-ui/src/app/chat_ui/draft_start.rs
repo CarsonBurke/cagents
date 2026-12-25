@@ -1855,12 +1855,9 @@ impl Cagents {
             stopped::Press::Reconnect => self.handle_chat_ui(Action::Reconnect(target)),
             stopped::Press::ResumeSaved => self.handle_chat_ui(Action::ResumeSaved(target)),
             stopped::Press::Reopen => self.reopen_stopped(target.card),
-            stopped::Press::StartFresh
-            | stopped::Press::SendAgain
-            | stopped::Press::TryDraftAgain
-            | stopped::Press::Install(_)
-            | stopped::Press::OpenAccounts
-            | stopped::Press::Close => Task::none(),
+            stopped::Press::StartFresh | stopped::Press::SendAgain | stopped::Press::Close => {
+                Task::none()
+            }
         }
     }
 
@@ -2409,9 +2406,15 @@ impl Cagents {
         if let Some(error) = error
             && chat::failure::DeliveryOutcome::parse(&error).is_none()
         {
-            runtime.note(format!(
-                "The first message arrived, but its sending reported: {error}"
-            ));
+            runtime.note(
+                if chat::failure::internal_failure(provider, &error).is_some() {
+                    format!(
+                        "The first message arrived, but something went wrong while sending it.\n\n{error}"
+                    )
+                } else {
+                    format!("The first message arrived, but its sending reported: {error}")
+                },
+            );
         }
         if let Some((text, attachments)) = text {
             runtime.remember_with_attachments(text, attachments);
@@ -2905,7 +2908,7 @@ impl Cagents {
             // page that arrives is followed by the next until it reaches the
             // reader, who waits in the space standing for it.
             view::Sought::Unfetched => {
-                if !runtime.snapshot.has_earlier || runtime.earlier_page_failed {
+                if !runtime.snapshot.has_earlier || runtime.earlier_page_failed.is_some() {
                     return Task::none();
                 }
                 runtime.scroll_memory.release(scroll::Edge::Latest);
@@ -3021,8 +3024,14 @@ impl Cagents {
         target: Target,
         pending: IdleResumeAction,
     ) -> Task<Message> {
-        if self.chat_start_pending(target.card) {
+        let rejoins = self.chat_rejoins_quietly(target.card);
+        if !rejoins
+            && (self.chat_start_pending(target.card) || self.waits_for_chat_return(target.card))
+        {
             return Task::none();
+        }
+        if rejoins || self.chat_reconnects_quietly(target.card) {
+            return self.run_once_returned(target, pending, Instant::now());
         }
         let reconnects = self
             .chat_runtime(target)
@@ -3061,7 +3070,7 @@ impl Cagents {
         {
             let attempted = attempt.target;
             if let Some(runtime) = self.chat_runtime_mut(target) {
-                runtime.idle_resume = Some((attempted, pending));
+                runtime.idle_resume = Some((Some(attempted), pending));
                 let _ = runtime.present();
             }
         } else {
@@ -3334,7 +3343,7 @@ impl Cagents {
             runtime.page_request = Some((page, runtime.snapshot.generation));
             match page {
                 view::Page::Earlier => {
-                    runtime.earlier_page_failed = false;
+                    runtime.earlier_page_failed = None;
                     runtime.earlier_asked = Some(runtime.parent_scroll().content())
                 }
                 view::Page::Newer | view::Page::Latest => {
@@ -3490,8 +3499,8 @@ impl Cagents {
         if forget_evicted_position && (runtime.presentation_evicted || handle.is_none()) {
             runtime.commands.forget_draft_position(dispatch.id);
         }
-        if let Some(service) = handle.as_ref().and_then(|handle| handle.proof()) {
-            runtime.commands.goes_to(dispatch.id, service);
+        if let Some(handle) = &handle {
+            runtime.commands.goes_to(dispatch.id, handle.run());
         }
         let carries_held = runtime
             .commands
@@ -3514,7 +3523,7 @@ impl Cagents {
         {
             self.save_snapshot();
         }
-        run_chat_command(target, dispatch, handle, saved)
+        run_chat_command(target, dispatch, handle, saved, self.carried.barrier())
     }
 
     /// Saves follow-ups on their way from `target` as such, where storage has
@@ -3844,7 +3853,7 @@ impl Cagents {
     pub(super) fn open_chat_url(&mut self, source: Option<CardId>, raw: &str) -> Task<Message> {
         match Url::parse(raw) {
             Ok(url) if matches!(url.scheme(), "https" | "http" | "file") => {
-                self.open_clicked_link_from(source, url)
+                self.open_clicked_pull_request_or_link(source, url)
             }
             _ => {
                 self.status = Some(TransientNotice::error(

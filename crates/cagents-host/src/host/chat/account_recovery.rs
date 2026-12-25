@@ -429,6 +429,11 @@ fn require_movable(
     chosen: bool,
 ) -> Result<(), ProtocolError> {
     require_recoverable(host, source, replacement, true)?;
+    crate::host::agent_execution::holds::admit(
+        host,
+        [source.id],
+        source.launch.session_id.as_deref(),
+    )?;
     crate::host::account_lifecycle::ensure_idle(host)?;
     crate::host::worktree_removal::ensure_outside(host, &source.launch.recipe.working_directory)?;
     // An account the registry no longer lists is the replacement's, not the
@@ -665,7 +670,7 @@ fn start_successor(
     if let Err(failure) = response {
         // Another client may have closed it while it was starting. This isn't
         // the person's close of the conversation, which stays theirs to resume.
-        if let Err(close) = commands::close_attached(host, client, id)
+        if let Err(close) = commands::close_attached(host, client, id, false)
             && !handle.is_completed()
         {
             return Err(unavailable(format!(
@@ -794,6 +799,7 @@ pub(in crate::host) fn resume_direct(
         None,
         None,
         Some((&ended, &resume, retry_origin)),
+        None,
     )?
     .into_response(host)?;
     drop(published);
@@ -947,6 +953,11 @@ pub(in crate::host) fn reopened_unnamed_login(
     id: TerminalId,
 ) -> Option<Session> {
     stopped_login::reopened_unnamed(&host.lock().unwrap_or_else(|p| p.into_inner()), id)
+}
+
+/// Whether [`reopened_unnamed_login`] can still find this chat.
+pub(in crate::host) fn may_be_named(host: &SharedHost, id: TerminalId) -> bool {
+    stopped_login::may_be_named(&host.lock().unwrap_or_else(|p| p.into_inner()), id)
 }
 
 /// Park only when a normal Codex resume can rebuild the same physical home

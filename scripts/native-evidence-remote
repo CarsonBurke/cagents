@@ -693,7 +693,7 @@ $(app_settings)"'
 # a session may wait for.
 app_settings() {
     local name
-    for name in WGPU_BACKEND CAGENTS_BROWSER_FRAMES CAGENTS_BROWSER_FRAME_STATS CAGENTS_BROWSER_SANDBOX CAGENTS_EVIDENCE_NATIVE_SLOTS; do
+    for name in WGPU_BACKEND CAGENTS_BROWSER_FRAMES CAGENTS_BROWSER_FRAME_STATS CAGENTS_BROWSER_SANDBOX CAGENTS_KEEPER CAGENTS_EVIDENCE_NATIVE_SLOTS; do
         [ -z "${!name+x}" ] || printf 'export %s=%q\n' "$name" "${!name}"
     done
 }

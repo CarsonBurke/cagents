@@ -24,12 +24,14 @@ pub enum WorkCommand {
         /// project containing the current directory.
         #[arg(long)]
         project: Option<PathBuf>,
+        #[arg(long, value_name = "N", help = super::LIMIT_HELP)]
+        limit: Option<usize>,
     },
     /// Pin a card to a column, overriding the column its state implies.
     Pin {
         /// The card's branch, or its worktree's path.
         item: String,
-        /// active, in-progress, in-review, landed or stale.
+        /// active, started (or in-progress), in-review, landed or stale.
         column: Column,
         /// The open project the card belongs to, by name or path. The
         /// default is the project containing the current directory.
@@ -93,7 +95,7 @@ pub enum WorkCommand {
     #[command(
         after_help = "Alone, `cagents work comments` lists every branch and pull request with \
             comments that no agent was given yet, also once it is finished and off the board. A \
-            comment goes to no agent on its own, and not to GitHub. Only you can add, edit or remove one; agents can read them."
+            comment goes to no agent on its own, and not to GitHub. You and agents with Full approvals can add, edit or remove one; other agents can read them."
     )]
     Comments {
         #[command(subcommand)]
@@ -103,7 +105,7 @@ pub enum WorkCommand {
     #[command(
         after_help = "Alone, `cagents work steward` lists the queue. An automation of yours that starts \
             on the steward queue takes one item per run, in its worktree and with your own \
-            prompt. Only you can change the queue; agents can read it."
+            prompt. You and agents with Full approvals can change the queue; other agents can read it."
     )]
     Steward {
         #[command(subcommand)]
@@ -287,7 +289,7 @@ pub struct RemoveArgs {
     pub item: Option<String>,
     /// Every worktree of the project whose work landed and which holds
     /// nothing else, instead of one card's.
-    #[arg(long, conflicts_with_all = ["item", "snapshot", "discard", "fetch", "token"])]
+    #[arg(long, conflicts_with_all = ["item", "snapshot", "discard", "token"])]
     pub landed: bool,
     /// The open project the card belongs to, by name or path. The default
     /// is the project containing the current directory.
@@ -328,8 +330,8 @@ pub struct WorkListArgs {
     /// Every open project's cards.
     #[arg(long, conflicts_with = "project")]
     pub all: bool,
-    /// Only cards in this column: active, in-progress, in-review, landed or
-    /// stale.
+    /// Only cards in this column: active, started (or in-progress), in-review,
+    /// landed or stale.
     #[arg(long)]
     pub column: Option<Column>,
     /// Rescan the projects and poll GitHub first instead of reading the

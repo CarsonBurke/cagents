@@ -1,0 +1,88 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::ChatOwnWindow"
+  },
+  "server": {
+    "Container": "cagents::chat::own_window::Reply"
+  },
+  "containers": {
+    "cagents::chat::find::Earlier": {
+      "Enum": [
+        [
+          "None",
+          "Unit"
+        ],
+        [
+          "Loading",
+          "Unit"
+        ],
+        [
+          "Failed",
+          "Unit"
+        ],
+        [
+          "NeedsResume",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::chat::own_window::Reply": {
+      "Struct": [
+        [
+          "scope",
+          {
+            "Container": "cagents::chat::own_window::Scope"
+          }
+        ],
+        [
+          "response",
+          "Bytes"
+        ]
+      ]
+    },
+    "cagents::chat::own_window::Scope": {
+      "Enum": [
+        [
+          "Shared",
+          "Unit"
+        ],
+        [
+          "SharedOnly",
+          "Unit"
+        ],
+        [
+          "Own",
+          {
+            "Struct": [
+              [
+                "full",
+                "Bool"
+              ],
+              [
+                "earlier",
+                {
+                  "Container": "cagents::chat::find::Earlier"
+                }
+              ],
+              [
+                "rows",
+                "U64"
+              ]
+            ]
+          }
+        ],
+        [
+          "Kept",
+          "Unit"
+        ],
+        [
+          "Ended",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::ChatOwnWindow": {
+      "Newtype": "Str"
+    }
+  }
+}

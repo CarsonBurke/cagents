@@ -2237,10 +2237,13 @@ impl Cagents {
             }
             outcome => {
                 let source_changed = matches!(&outcome, CloseOutcome::SourceChanged);
+                let abandoned = intent.abandon_exited;
                 // `Stale` and a mismatched identity both mean the request was
                 // never applied to the card's terminal, so nothing is left
-                // outstanding for the fence to hold.
-                if !matches!(outcome, CloseOutcome::Unreachable(_)) {
+                // outstanding for the fence to hold. A rejected abandon_exited
+                // attempt likewise reports its refusal cleanly without leaving
+                // the pane's attempt fence wedged.
+                if !matches!(outcome, CloseOutcome::Unreachable(_)) || abandoned {
                     self.terminal_close_state.attempts.remove(&terminal);
                 }
                 self.bring_back_closing_pane(card);

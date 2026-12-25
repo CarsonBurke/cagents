@@ -52,7 +52,9 @@ pub enum Section {
 }
 
 /// What the workspace section shows of the active worktree.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum WorkspaceView {
     /// Source control: what is uncommitted, what the branch changes, and its
     /// history.
@@ -152,7 +154,7 @@ impl Section {
 /// workspace section's when that follows it, and holds the inspector's
 /// toggle, which stays where the closed inspector's toggle floats rather than
 /// moving or scrolling away.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Order([Section; Section::ALL.len()]);
 
 impl Default for Order {
@@ -268,7 +270,7 @@ impl<'de> serde::Deserialize<'de> for Order {
 /// Which sections are expanded, the order they stack in, and the workspace
 /// section's view. Kept with the window, so the inspector reopens as it was
 /// left.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct Sections {
     /// Whether the Environment section lists the project, folder and
@@ -2082,18 +2084,6 @@ impl Cagents {
                     .map(|(icon, label)| (icon, label.into_owned()))
             })
             .flatten();
-        if !open
-            && view == WorkspaceView::SourceControl
-            && count
-                .as_ref()
-                .is_some_and(|(_, tone)| matches!(tone, CountTone::Danger | CountTone::Warning))
-            && let Some(attention) = description.as_deref()
-        {
-            tip = Some(match tip {
-                Some(existing) => format!("{existing}\n{attention}"),
-                None => attention.to_owned(),
-            });
-        }
         let body = match body {
             Some(body) => Some(body),
             None => open.then(|| match scope {
@@ -2383,8 +2373,9 @@ impl Cagents {
 }
 
 /// The collapsed Source Control section header's badge and accessible
-/// description: unresolved conflicts and in-progress Git operations take
-/// warning/danger styling so they never masquerade as routine edits.
+/// description: keeps the numeric change count in the badge, colors it by
+/// severity for unresolved conflicts or in-progress Git operations, and
+/// carries the conflict and operation words in the accessible description.
 fn source_control_header_count(
     indicators: Option<sidebar::WorktreeIndicators<'_>>,
     source: Option<&sidebar::SourceControlModel>,
@@ -2400,37 +2391,33 @@ fn source_control_header_count(
     let dirty_count = indicators.and_then(|indicators| indicators.dirty_count);
 
     if conflicts > 0 {
-        let label = match conflicts {
-            1 => "1 conflict".to_owned(),
-            count => format!("{count} conflicts"),
-        };
+        let total = dirty_count.map_or(conflicts, |count| count.max(conflicts));
         let mut parts = Vec::with_capacity(3);
         if let Some(kind) = operation {
-            parts.push(operation_in_progress_label(kind).to_owned());
+            parts.push(kind.in_progress().to_owned());
         }
-        parts.push(label.clone());
+        if let Some(label) = sidebar::conflicts_label(conflicts) {
+            parts.push(label);
+        }
         if let Some(dirty) = dirty
-            && dirty_count.is_some_and(|total| total > conflicts)
+            && dirty_count.is_some_and(|count| count > conflicts)
         {
             parts.push(dirty.to_owned());
         }
-        return (Some((label, CountTone::Danger)), Some(parts.join(", ")));
+        return (
+            Some((total.to_string(), CountTone::Danger)),
+            Some(parts.join(", ")),
+        );
     }
 
     if let Some(kind) = operation {
-        let badge = match kind {
-            crate::repository::OperationKind::Merge => "Merge",
-            crate::repository::OperationKind::Rebase => "Rebase",
-            crate::repository::OperationKind::CherryPick => "Cherry-pick",
-            crate::repository::OperationKind::Revert => "Revert",
-        };
-        let mut description = operation_in_progress_label(kind).to_owned();
+        let mut description = kind.in_progress().to_owned();
         if let Some(dirty) = dirty {
             description.push_str(", ");
             description.push_str(dirty);
         }
         return (
-            Some((badge.to_owned(), CountTone::Warning)),
+            Some((dirty_count.unwrap_or(0).to_string(), CountTone::Warning)),
             Some(description),
         );
     }
@@ -2441,15 +2428,6 @@ fn source_control_header_count(
             Some(dirty.to_owned()),
         ),
         _ => (None, None),
-    }
-}
-
-const fn operation_in_progress_label(kind: crate::repository::OperationKind) -> &'static str {
-    match kind {
-        crate::repository::OperationKind::Merge => "Merge in progress",
-        crate::repository::OperationKind::Rebase => "Rebase in progress",
-        crate::repository::OperationKind::CherryPick => "Cherry-pick in progress",
-        crate::repository::OperationKind::Revert => "Revert in progress",
     }
 }
 
@@ -3318,17 +3296,84 @@ pub(super) mod tests {
         app.open_pane_inspector_now(card);
         app.pane_inspectors.set_workspace_folded(card, true);
 
-        // 1. Active merge conflict (MERGE_HEAD + UU app.py): danger badge and
-        // accessible announcement of the merge + conflict.
-        let mut merge_conflict = test_support::snapshot();
-        merge_conflict.status.dirty = DirtyState {
+        // 1. Active merge with 2 conflicts and 5 other changes (7 total): keeps
+        // the numeric change count in the badge with Danger tone, announces
+        // operation + conflicts + total in the accessible label, and does not
+        // append attention text to the hover tooltip.
+        let mut merge_conflicts = test_support::snapshot();
+        merge_conflicts.status.dirty = DirtyState {
+            staged: 2,
+            unstaged: 3,
+            untracked: 0,
+            conflicted: 2,
+            submodule: 0,
+        };
+        merge_conflicts.status.entries = vec![
+            ChangedPath {
+                conflict: Some(ConflictKind::BothModified),
+                ..test_support::changed(
+                    test_support::repo_path("app.py"),
+                    ChangeArea::Conflict,
+                    ChangeKind::Unmerged,
+                    None,
+                )
+            },
+            ChangedPath {
+                conflict: Some(ConflictKind::BothModified),
+                ..test_support::changed(
+                    test_support::repo_path("lib.py"),
+                    ChangeArea::Conflict,
+                    ChangeKind::Unmerged,
+                    None,
+                )
+            },
+        ];
+        merge_conflicts.operation = Some(InProgressOperation {
+            kind: OperationKind::Merge,
+            pending_commit: true,
+            sequence: false,
+            subject: None,
+            progress: None,
+            message: Some("Merge branch 'main'".into()),
+        });
+        app.sidebar_model.projects[0].worktrees[0].apply_status(&merge_conflicts.status);
+        app.sidebar_model.source_control = Some(SourceControlModel::ready(
+            test_support::main_key(),
+            &merge_conflicts,
+        ));
+        let pane = app.workspace_pane(card, pull_request_ui::WorkScope::Focus, true);
+        assert_eq!(pane.count, Some(("7".into(), CountTone::Danger)));
+        assert_eq!(
+            pane.description.as_deref(),
+            Some("Merge in progress, 2 conflicts, 7 changes")
+        );
+        assert!(
+            pane.tip
+                .as_deref()
+                .is_none_or(|tip| !tip.contains("Merge in progress") && !tip.contains("conflict")),
+            "header hover tooltip must not repeat conflict/operation text: {:?}",
+            pane.tip
+        );
+        drop(pane);
+        let names = card_names(&app, card);
+        assert!(
+            names
+                .iter()
+                .any(|name| name.contains("collapsed, Merge in progress, 2 conflicts, 7 changes")),
+            "collapsed section toggle must announce active merge conflict: {names:?}"
+        );
+
+        // 2. Active merge where every dirty file is conflicted (1 total):
+        // keeps numeric "1" in Danger tone and omits redundant ", 1 change".
+        let mut single_conflict = test_support::snapshot();
+        single_conflict.status.dirty = DirtyState {
             staged: 0,
             unstaged: 0,
             untracked: 0,
             conflicted: 1,
             submodule: 0,
         };
-        merge_conflict.status.entries = vec![ChangedPath {
+        single_conflict.status.entries = vec![ChangedPath {
             conflict: Some(ConflictKind::BothModified),
             ..test_support::changed(
                 test_support::repo_path("app.py"),
@@ -3337,7 +3382,7 @@ pub(super) mod tests {
                 None,
             )
         }];
-        merge_conflict.operation = Some(InProgressOperation {
+        single_conflict.operation = Some(InProgressOperation {
             kind: OperationKind::Merge,
             pending_commit: true,
             sequence: false,
@@ -3345,27 +3390,22 @@ pub(super) mod tests {
             progress: None,
             message: Some("Merge branch 'main'".into()),
         });
-        app.sidebar_model.projects[0].worktrees[0].apply_status(&merge_conflict.status);
+        app.sidebar_model.projects[0].worktrees[0].apply_status(&single_conflict.status);
         app.sidebar_model.source_control = Some(SourceControlModel::ready(
             test_support::main_key(),
-            &merge_conflict,
+            &single_conflict,
         ));
         let pane = app.workspace_pane(card, pull_request_ui::WorkScope::Focus, true);
-        assert_eq!(pane.count, Some(("1 conflict".into(), CountTone::Danger)));
+        assert_eq!(pane.count, Some(("1".into(), CountTone::Danger)));
         assert_eq!(
             pane.description.as_deref(),
             Some("Merge in progress, 1 conflict")
         );
-        let names = card_names(&app, card);
-        assert!(
-            names
-                .iter()
-                .any(|name| name.contains("collapsed, Merge in progress, 1 conflict")),
-            "collapsed section toggle must announce active merge conflict: {names:?}"
-        );
+        drop(pane);
 
-        // 2. In-progress rebase with 0 remaining conflicts (ready to continue):
-        // warning badge and accessible announcement of the rebase.
+        // 3. In-progress rebase with 0 remaining conflicts and 0 dirty files
+        // (ready to continue): numeric warning badge and accessible
+        // announcement of the rebase, without repeating it in the tooltip.
         let mut rebase_ready = test_support::snapshot();
         rebase_ready.status.dirty = DirtyState::default();
         rebase_ready.status.entries.clear();
@@ -3383,10 +3423,70 @@ pub(super) mod tests {
             &rebase_ready,
         ));
         let pane = app.workspace_pane(card, pull_request_ui::WorkScope::Focus, true);
-        assert_eq!(pane.count, Some(("Rebase".into(), CountTone::Warning)));
+        assert_eq!(pane.count, Some(("0".into(), CountTone::Warning)));
         assert_eq!(pane.description.as_deref(), Some("Rebase in progress"));
+        assert!(
+            pane.tip
+                .as_deref()
+                .is_none_or(|tip| !tip.contains("Rebase in progress")),
+            "header hover tooltip must not repeat operation text: {:?}",
+            pane.tip
+        );
+        drop(pane);
+        let names = card_names(&app, card);
+        assert!(
+            names
+                .iter()
+                .any(|name| name.contains("collapsed, Rebase in progress")),
+            "collapsed section toggle must announce in-progress rebase: {names:?}"
+        );
 
-        // 3. Ordinary single-file edit with no conflicts and no operation keeps
+        // 4. In-progress rebase with 0 conflicts and 2 dirty files: keeps
+        // numeric "2" in Warning tone.
+        let mut rebase_dirty = test_support::snapshot();
+        rebase_dirty.status.dirty = DirtyState {
+            staged: 1,
+            unstaged: 1,
+            untracked: 0,
+            conflicted: 0,
+            submodule: 0,
+        };
+        rebase_dirty.status.entries = vec![
+            test_support::changed(
+                test_support::repo_path("a.py"),
+                ChangeArea::Staged,
+                ChangeKind::Modified,
+                Some((1, 0)),
+            ),
+            test_support::changed(
+                test_support::repo_path("b.py"),
+                ChangeArea::Unstaged,
+                ChangeKind::Modified,
+                Some((2, 0)),
+            ),
+        ];
+        rebase_dirty.operation = Some(InProgressOperation {
+            kind: OperationKind::Rebase,
+            pending_commit: false,
+            sequence: true,
+            subject: Some("main".into()),
+            progress: Some((1, 2)),
+            message: None,
+        });
+        app.sidebar_model.projects[0].worktrees[0].apply_status(&rebase_dirty.status);
+        app.sidebar_model.source_control = Some(SourceControlModel::ready(
+            test_support::main_key(),
+            &rebase_dirty,
+        ));
+        let pane = app.workspace_pane(card, pull_request_ui::WorkScope::Focus, true);
+        assert_eq!(pane.count, Some(("2".into(), CountTone::Warning)));
+        assert_eq!(
+            pane.description.as_deref(),
+            Some("Rebase in progress, 2 changes")
+        );
+        drop(pane);
+
+        // 5. Ordinary single-file edit with no conflicts and no operation keeps
         // the exact neutral count badge and change label.
         let mut ordinary = test_support::snapshot();
         ordinary.status.dirty = DirtyState {
@@ -3411,5 +3511,191 @@ pub(super) mod tests {
         let pane = app.workspace_pane(card, pull_request_ui::WorkScope::Focus, true);
         assert_eq!(pane.count, Some(("1".into(), CountTone::Neutral)));
         assert_eq!(pane.description.as_deref(), Some("1 change"));
+        drop(pane);
+
+        // 6. Conflict pluralization in the header description shares the
+        // grouped-thousands formatter used by the summary caption.
+        let (count, description) = source_control_header_count(
+            Some(sidebar::WorktreeIndicators {
+                dirty: Some("1000 changes"),
+                dirty_count: Some(1_000),
+                conflicted: 1_000,
+                pull_request: None,
+                pending_checks: false,
+            }),
+            None,
+        );
+        assert_eq!(count, Some(("1000".into(), CountTone::Danger)));
+        assert_eq!(description.as_deref(), Some("1,000 conflicts"));
+    }
+
+    /// Forward `Tab` and reverse `Shift+Tab` walk every focusable control in
+    /// the inspector card (both when Workspace heads the card and when it sits
+    /// inside a hover-revealed section header) and continue into the status
+    /// bar beneath with zero empty focus steps.
+    #[test]
+    fn inspector_tab_traversal_reaches_every_control_without_dropping_focus() {
+        use crate::sidebar::{SourceControlModel, test_support};
+        use crate::ui_controls::accessibility_probe::headless_renderer;
+        use iced::{
+            Size,
+            advanced::{
+                Layout, layout,
+                widget::{
+                    Operation, Tree,
+                    operation::{self, Outcome, focusable},
+                },
+            },
+            mouse,
+        };
+        use iced_accessibility::{A11yId, IdEq};
+        use std::sync::{Arc, Mutex};
+
+        let renderer = headless_renderer();
+        let limits = layout::Limits::new(
+            Size::ZERO,
+            Size::new(design::INSPECTOR_DEFAULT_WIDTH, 800.0),
+        );
+        let run = |view: &mut Element<'_, Message>,
+                   tree: &mut Tree,
+                   mut operation: Box<dyn Operation>| {
+            let node = view.as_widget_mut().layout(tree, &renderer, &limits);
+            loop {
+                view.as_widget_mut().operate(
+                    tree,
+                    Layout::new(&node),
+                    &renderer,
+                    operation.as_mut(),
+                );
+                match operation.finish() {
+                    Outcome::Chain(next) => operation = next,
+                    _ => break,
+                }
+            }
+        };
+        let focused = |view: &mut Element<'_, Message>, tree: &mut Tree| {
+            let found: Arc<Mutex<Option<widget::Id>>> = Arc::default();
+            let sink = Arc::clone(&found);
+            run(
+                view,
+                tree,
+                Box::new(operation::map(focusable::find_focused(), move |id| {
+                    *sink.lock().unwrap() = Some(id);
+                })),
+            );
+            found.lock().unwrap().clone()
+        };
+        let walk_case = |app: &Cagents, card: CardId, label: &str| {
+            let mut view: Element<'_, Message> = widget::column::with_children(vec![
+                app.context_card_view(card, app.pane_inspector_toggle(card, true)),
+                app.status_bar().expect("status bar enabled"),
+            ])
+            .width(Length::Fill)
+            .into();
+            let mut tree = Tree::new(&view);
+            let node = view.as_widget_mut().layout(&mut tree, &renderer, &limits);
+            let mut count = focusable::count();
+            view.as_widget_mut().operate(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &mut operation::black_box(&mut count),
+            );
+            let total = match count.finish() {
+                Outcome::Some(count) => count.total,
+                _ => panic!("{label}: focus count unavailable"),
+            };
+            assert!(total >= 6, "{label}: expected inspector + status bar stops");
+
+            let accessible =
+                view.as_widget()
+                    .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+            let name_of = |id: &widget::Id| -> Option<String> {
+                let target = A11yId::from(id.clone());
+                accessible
+                    .root()
+                    .iter()
+                    .chain(accessible.children())
+                    .find(|node| IdEq::eq(node.id(), &target))
+                    .and_then(|node| node.node().label().map(ToOwned::to_owned))
+            };
+
+            let mut forward_ids = Vec::with_capacity(total);
+            for step in 0..total {
+                run(&mut view, &mut tree, Box::new(focusable::focus_next()));
+                let id = focused(&mut view, &mut tree)
+                    .unwrap_or_else(|| panic!("{label}: forward Tab step {step} dropped focus"));
+                forward_ids.push(id);
+            }
+            // One more Tab wraps cleanly back to the first control.
+            run(&mut view, &mut tree, Box::new(focusable::focus_next()));
+            assert_eq!(
+                focused(&mut view, &mut tree),
+                Some(forward_ids[0].clone()),
+                "{label}: forward Tab did not wrap cleanly after visiting all {total} stops"
+            );
+
+            // Reverse Shift+Tab walks every control in exact reverse order.
+            let mut reverse_ids = Vec::with_capacity(total);
+            for step in 0..total {
+                run(&mut view, &mut tree, Box::new(focusable::focus_previous()));
+                let id = focused(&mut view, &mut tree).unwrap_or_else(|| {
+                    panic!("{label}: reverse Shift+Tab step {step} dropped focus")
+                });
+                reverse_ids.push(id);
+            }
+            let expected_reverse: Vec<_> = forward_ids.iter().rev().cloned().collect();
+            assert_eq!(
+                reverse_ids, expected_reverse,
+                "{label}: Shift+Tab order diverged from reverse Tab order"
+            );
+
+            let labels: Vec<String> = forward_ids.iter().filter_map(name_of).collect();
+            let pos = |needle: &str| {
+                labels
+                    .iter()
+                    .position(|name| name.contains(needle))
+                    .unwrap_or_else(|| panic!("{label}: missing {needle:?} in {labels:?}"))
+            };
+            let sc = pos("Show source control");
+            let files = pos("Show files");
+            let search = pos("Show search");
+            let history = pos("Commit history");
+            let phone = pos("Phone");
+            assert!(
+                sc < files && files < search && search < history && history < phone,
+                "{label}: unexpected focus order: {labels:?}"
+            );
+        };
+
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        app.sidebar_model = test_support::panel_model();
+        app.sidebar_state = test_support::panel_state(&app.sidebar_model);
+        app.sidebar_model.source_control = Some(SourceControlModel::ready(
+            test_support::main_key(),
+            &test_support::snapshot(),
+        ));
+        app.settings.show_status_bar = true;
+        let card = app.workspace.focused().unwrap();
+        {
+            let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
+                unreachable!("the test app's pane is a terminal")
+            };
+            session.launch.working_directory = "/repo/main".into();
+        }
+        app.open_pane_inspector_now(card);
+        assert!(app.context_panes(card).1);
+        walk_case(&app, card, "workspace_head");
+
+        // Also exercise the hover-revealed `section_header_in` path where
+        // Environment heads the inspector card and Workspace sits below it.
+        {
+            let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
+                unreachable!("the test app's pane is a terminal")
+            };
+            session.launch.working_directory = "/elsewhere/scratch".into();
+        }
+        assert!(!app.context_panes(card).1);
+        walk_case(&app, card, "section_header_in");
     }
 }

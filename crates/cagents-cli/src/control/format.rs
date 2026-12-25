@@ -1,5 +1,10 @@
 //! Plain tables for interactive CLI output; JSON uses explicit command DTOs.
-use std::{borrow::Cow, path::Path};
+use std::{
+    borrow::Cow,
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 use serde_json::Value;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -179,6 +184,51 @@ pub(super) fn abbreviation<'a>(ids: impl IntoIterator<Item = &'a str>) -> usize 
     length
 }
 
+/// The shortest prefix length, at least [`MIN_ABBREVIATION`], that tells
+/// every one of `shown` apart from every other ID in `known` (whether or not
+/// `known` already contains `shown`). Collisions only between unlisted IDs in
+/// `known` do not lengthen the displayed prefixes. One length serves a whole
+/// listing, so its ID column stays aligned. A prefix never ends at a UUID's
+/// hyphen.
+pub(super) fn abbreviation_among<'a>(
+    shown: impl IntoIterator<Item = &'a str>,
+    known: impl IntoIterator<Item = &'a str>,
+) -> usize {
+    let mut shown: Vec<&str> = shown.into_iter().collect();
+    shown.sort_unstable();
+    shown.dedup();
+    if shown.is_empty() {
+        return MIN_ABBREVIATION;
+    }
+    let mut universe: Vec<&str> = shown.iter().copied().chain(known).collect();
+    universe.sort_unstable();
+    universe.dedup();
+    let neighbors: Vec<(&str, &str)> = shown
+        .iter()
+        .flat_map(|&id| {
+            let index = universe
+                .binary_search(&id)
+                .expect("every shown ID is in the universe");
+            let prev = index.checked_sub(1).map(|i| (universe[i], id));
+            let next = universe.get(index + 1).map(|&other| (id, other));
+            prev.into_iter().chain(next)
+        })
+        .collect();
+    let longest = shown.iter().map(|id| id.chars().count()).max().unwrap_or(0);
+    let mut length = MIN_ABBREVIATION;
+    while length < longest
+        && (neighbors
+            .iter()
+            .any(|&(a, b)| prefix(a, length) == prefix(b, length))
+            || shown
+                .iter()
+                .any(|id| length < id.chars().count() && prefix(id, length).ends_with('-')))
+    {
+        length += 1;
+    }
+    length
+}
+
 /// `id` cut to `length` characters, whole when it is no longer.
 pub(super) fn prefix(id: &str, length: usize) -> &str {
     id.char_indices()
@@ -248,7 +298,19 @@ pub(super) fn location(path: &Path, root: Option<&Path>) -> String {
 /// The project whose registry key is `repository`, by its checkout's path,
 /// which every command taking a project accepts.
 pub(super) fn project_location(repository: &Path) -> String {
-    location(cagents::workspace_model::primary_checkout(repository), None)
+    location(&project_folder(repository), None)
+}
+
+/// [`cagents::project_location::project_folder`], which may have to ask Git,
+/// once for each project however many rows of a listing name it.
+pub(super) fn project_folder(repository: &Path) -> PathBuf {
+    static FOUND: Mutex<BTreeMap<PathBuf, PathBuf>> = Mutex::new(BTreeMap::new());
+    FOUND
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(repository.to_path_buf())
+        .or_insert_with(|| cagents::project_location::project_folder(repository))
+        .clone()
 }
 
 fn location_in(path: &Path, root: Option<&Path>, home: Option<&Path>) -> String {
@@ -395,7 +457,8 @@ fn capacity_hint_start(message: &str) -> Option<usize> {
     (!detail.contains('`') && detail.ends_with("don't count.")).then_some(heading.len())
 }
 
-/// `word` quoted for a POSIX shell when it needs to be.
+/// `word` quoted for a shell when it needs to be, which a `~` that shortens
+/// a path doesn't.
 pub(super) fn shell_word(word: &str) -> String {
     if !word.is_empty()
         && word
@@ -404,7 +467,7 @@ pub(super) fn shell_word(word: &str) -> String {
     {
         word.to_owned()
     } else {
-        format!("'{}'", word.replace('\'', r"'\''"))
+        cagents::process::shell_quote(word)
     }
 }
 
@@ -657,6 +720,31 @@ mod tests {
         assert_eq!(abbreviation(std::iter::empty()), MIN_ABBREVIATION);
         assert_eq!(prefix("system", MIN_ABBREVIATION), "system");
         assert_eq!(prefix("界界界", 2), "界界");
+    }
+
+    #[test]
+    fn listed_ids_disambiguate_against_unlisted_known_ids_without_unrelated_inflation() {
+        let a = "9f005968-f150-4c49-b1aa-c5431bab72f8";
+        let b = "9f005968-f1aa-4000-8000-000000000000";
+        let c = "9f005968-0000-4000-8000-000000000000";
+        let d = "a669dbd8-ae3c-496e-96c8-0a9e2dca8d16";
+        let unlisted_1 = "00000000-0000-4000-8000-000000000001";
+        let unlisted_2 = "00000000-0000-4000-8000-000000000002";
+
+        // Unlisted collisions with a displayed ID expand its prefix past the shared run.
+        assert_eq!(prefix(a, abbreviation_among([a], [a, b])), "9f005968-f15");
+        assert_eq!(prefix(a, abbreviation_among([a], [c])), "9f005968-f");
+        // Collisions only between unlisted IDs do not inflate displayed prefixes.
+        assert_eq!(
+            abbreviation_among([d], [unlisted_1, unlisted_2]),
+            MIN_ABBREVIATION
+        );
+        // Duplicates and empty inputs behave like abbreviation().
+        assert_eq!(abbreviation_among([a, a], [a]), MIN_ABBREVIATION);
+        assert_eq!(
+            abbreviation_among(std::iter::empty(), [a, b]),
+            MIN_ABBREVIATION
+        );
     }
 
     #[test]

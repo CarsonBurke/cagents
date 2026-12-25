@@ -24,6 +24,12 @@
 //! stop. A turn anything else starts there changes nothing about that. An
 //! update that suspends one is no such interruption.
 //!
+//! What people say is on disk before anything is done or answered on it: a
+//! Stop, a close, that they settled something, or wrote to a chat they had
+//! stopped. Whoever carries it out waits for that with [`Handle::keep`]. What
+//! chats report by themselves is written soon after, and nothing waits for it:
+//! a daemon killed in between asks the helpers that outlived it.
+//!
 //! # Lock order
 //!
 //! The record's mutex is a leaf: it is taken under `HostMutex<HostState>` or
@@ -38,6 +44,7 @@ use std::{
     path::Path,
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     thread::JoinHandle,
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -51,6 +58,7 @@ use crate::{
             still_running,
         },
     },
+    daemon::holder_registry::Kind,
     model::TerminalId,
 };
 
@@ -207,6 +215,9 @@ struct Record {
     /// nothing may set it to work by itself.
     halted: BTreeMap<TerminalId, Halt>,
     stops: Stops,
+    /// Chats that are being closed on someone's word. On disk they do nothing
+    /// any more, so a daemon lost before they are gone cut nothing off.
+    closing: BTreeSet<TerminalId>,
     /// Chats whose place in `halted` is to be written.
     unwritten_halts: BTreeSet<TerminalId>,
     /// When this computer started, by the wall clock. Read once: read again
@@ -448,13 +459,40 @@ impl Record {
         }
     }
 
-    /// `who` gave the chat something to do, after the Stops of `before`.
-    fn not_halted(&mut self, id: TerminalId, who: Who, before: Stops) {
+    /// `who` gave the chat something to do, after the Stops of `before`. Says
+    /// whether that lifted one.
+    fn not_halted(&mut self, id: TerminalId, who: Who, before: Stops) -> bool {
         let is_over = |halt: &Halt| halt.who <= who && halt.stop <= before;
-        if self.halted.get(&id).is_some_and(is_over) {
+        let lifted = self.halted.get(&id).is_some_and(is_over);
+        if lifted {
             self.halted.remove(&id);
             self.unwritten_halts.insert(id);
         }
+        lifted
+    }
+
+    /// Someone has the chat closed, or `closing` it failed and it goes on.
+    fn set_closing(&mut self, id: TerminalId, closing: bool) {
+        let changed = if closing {
+            !self.exiting && self.closing.insert(id)
+        } else {
+            self.closing.remove(&id)
+        };
+        if changed && self.entries.get(&id).is_some_and(Entry::has_work) {
+            self.unwritten.insert(id);
+        }
+    }
+
+    /// What the next daemon is to find of the chat, if anything.
+    fn on_disk(&self, id: TerminalId) -> Option<Entry> {
+        let mut entry = self.entries.get(&id)?.clone();
+        if self.closing.contains(&id)
+            && let State::Underway { working, stopping } = &mut entry.state
+        {
+            (*working, *stopping) = (false, false);
+            entry.commands.clear();
+        }
+        entry.remembered().then_some(entry)
     }
 
     /// Someone asked the chat to stop what it is doing, in `turn`. Says
@@ -517,6 +555,7 @@ impl Record {
     /// The chat left the daemon's list. What it had left stays.
     fn removed(&mut self, id: TerminalId) {
         self.stopped.remove(&id);
+        self.closing.remove(&id);
         if !self.exiting {
             self.rest(id);
         }
@@ -612,6 +651,8 @@ impl Record {
 struct Shared {
     inner: Mutex<Inner>,
     changed: Condvar,
+    /// The writer is done with a batch.
+    written: Condvar,
 }
 
 #[derive(Default)]
@@ -620,6 +661,10 @@ struct Inner {
     latest: latest::Exchanges,
     /// Something changed since the writer last looked.
     pending: bool,
+    /// How many batches of changes the writer took, and how many of them it
+    /// wrote or failed to.
+    taken: u64,
+    tried: u64,
     closed: bool,
     /// A chat last read as left unfinished has a coordinator, whose own work
     /// decides whether it shows.
@@ -646,11 +691,15 @@ pub(super) struct Handle(Arc<Shared>);
 /// How long after a write that failed, such as on a full disk, the record is
 /// written again when nothing changes: chats at rest may change nothing for
 /// hours, and what they were doing would be lost with the daemon.
-const WRITE_AGAIN: std::time::Duration = if cfg!(test) {
-    std::time::Duration::from_millis(20)
+const WRITE_AGAIN: Duration = if cfg!(test) {
+    Duration::from_millis(20)
 } else {
-    std::time::Duration::from_secs(10)
+    Duration::from_secs(10)
 };
+
+/// How long someone's word waits to be on disk before it is acted on anyway: a
+/// Stop has to work on a disk that hangs, too.
+const KEEP_WAIT: Duration = Duration::from_secs(2);
 
 /// Writes the record until dropped, which waits for the last change.
 pub(super) struct Writer {
@@ -678,6 +727,61 @@ fn booted_at() -> Option<u64> {
 }
 
 pub(super) const FILE_NAME: &str = "chats.sqlite3";
+
+/// Opens the copy at `path` and reads what a start does.
+pub(super) fn try_out(path: &Path) -> Result<(), String> {
+    let mut store = store::Store::open(path)?;
+    store.load(now())?;
+    store.load_halted()?;
+    store.load_latest(now())?;
+    Ok(())
+}
+
+/// Writes to the copy at `path` as the record's writer does.
+pub(super) fn try_writing(path: &Path) -> Result<(), String> {
+    let mut store = store::Store::open(path)?;
+    let sessions = [TerminalId::new(), TerminalId::new()];
+    let now = now();
+    for (working, who) in [(true, Who::Person), (false, Who::Owner)] {
+        let entry = Entry {
+            provider: Provider::Claude,
+            conversation: None,
+            state: State::Underway {
+                working,
+                stopping: false,
+            },
+            failed: false,
+            settled: !working,
+            commands: Vec::new(),
+            changed_at: now,
+        };
+        let latest = crate::chat::latest::Latest {
+            finished_at: (!working).then_some(now),
+            ..Default::default()
+        };
+        store.write(
+            &sessions.map(|session| (session, Some(entry.clone()))),
+            &sessions.map(|session| (session, Some(who))),
+            &sessions.map(|session| (session, Some(latest.clone()))),
+            now,
+        )?;
+        let (entries, halted) = (store.load(now)?, store.load_halted()?);
+        let latests: BTreeMap<_, _> = store.load_latest(now)?.into_iter().collect();
+        if sessions.iter().any(|session| {
+            entries.get(session) != Some(&entry)
+                || halted.get(session) != Some(&who)
+                || latests.get(session) != Some(&latest)
+        }) {
+            return Err("a chat isn't kept as it was saved".into());
+        }
+    }
+    store.write(
+        &sessions.map(|session| (session, None)),
+        &sessions.map(|session| (session, None)),
+        &sessions.map(|session| (session, None)),
+        now,
+    )
+}
 
 impl Handle {
     pub(super) fn open() -> Result<(Self, Writer), String> {
@@ -717,6 +821,7 @@ impl Handle {
                 ..Inner::default()
             }),
             changed: Condvar::new(),
+            written: Condvar::new(),
         }));
         let writes = handle.clone();
         let thread = std::thread::Builder::new()
@@ -774,13 +879,11 @@ impl Handle {
                         .unwrap_or_else(PoisonError::into_inner)
                 };
                 inner.pending = false;
+                inner.taken += 1;
                 let record = &mut inner.record;
                 let changes: Vec<_> = std::mem::take(&mut record.unwritten)
                     .into_iter()
-                    .map(|id| {
-                        let entry = record.entries.get(&id).filter(|entry| entry.remembered());
-                        (id, entry.cloned())
-                    })
+                    .map(|id| (id, record.on_disk(id)))
                     .collect();
                 let halts: Vec<_> = std::mem::take(&mut record.unwritten_halts)
                     .into_iter()
@@ -795,12 +898,13 @@ impl Handle {
                 store.write(&changes, &halts, &latest, now())
             };
             let failed_before = std::mem::replace(&mut failing, written.is_err());
+            let mut inner = self.lock();
+            inner.tried = inner.taken;
             if let Err(error) = written {
                 if !failed_before {
                     tracing::warn!(%error, "could not remember what chats are doing");
                 }
                 // Tried again with the next change, or after WRITE_AGAIN.
-                let mut inner = self.lock();
                 inner
                     .record
                     .unwritten
@@ -813,10 +917,38 @@ impl Handle {
                     .latest
                     .write_again(latest.into_iter().map(|(id, _)| id));
             }
+            drop(inner);
+            self.0.written.notify_all();
             if closed {
                 return;
             }
         }
+    }
+
+    /// Returns once what changed so far is on disk, or couldn't be written. The
+    /// writer takes all there is at once, so however many wait, each waits for
+    /// two writes at most. The caller doesn't hold the host.
+    pub(super) fn keep(&self) {
+        if !self.written_by(Instant::now() + KEEP_WAIT) {
+            tracing::warn!("what someone said of a chat is not on disk yet");
+        }
+    }
+
+    /// [`Self::keep`], but only until `deadline`. Whether it was in time.
+    pub(super) fn written_by(&self, deadline: Instant) -> bool {
+        let inner = self.lock();
+        let batch = inner.taken + u64::from(inner.pending);
+        !self
+            .0
+            .written
+            .wait_timeout_while(
+                inner,
+                deadline.saturating_duration_since(Instant::now()),
+                |inner| inner.tried < batch && !inner.closed,
+            )
+            .unwrap_or_else(PoisonError::into_inner)
+            .1
+            .timed_out()
     }
 
     fn change<T>(&self, change: impl FnOnce(&mut Record) -> T) -> T {
@@ -889,18 +1021,25 @@ impl Handle {
         self.change(|record| record.halt(id, who));
     }
 
+    /// As [`Self::halt`], written with the change that follows it.
+    fn halt_with_next(&self, id: TerminalId, who: Who) {
+        self.lock().record.halt(id, who);
+    }
+
     fn stops(&self) -> Stops {
         self.lock().record.stops
     }
 
     /// `who` gave the conversation of `sessions` something to do, after the
-    /// Stops of `before`.
-    fn not_halted(&self, sessions: &BTreeSet<TerminalId>, who: Who, before: Stops) {
+    /// Stops of `before`. Says whether that lifted one.
+    fn not_halted(&self, sessions: &BTreeSet<TerminalId>, who: Who, before: Stops) -> bool {
         self.change(|record| {
+            let mut lifted = false;
             for &id in sessions {
-                record.not_halted(id, who, before);
+                lifted |= record.not_halted(id, who, before);
             }
-        });
+            lifted
+        })
     }
 
     /// The chat's last turn failed.
@@ -981,6 +1120,35 @@ impl Handle {
 
     fn restored(&self, hosted: impl Fn(TerminalId) -> bool) {
         self.change(|record| record.restored(hosted));
+    }
+
+    /// The chat was at work when a daemon ended that kept no record of it.
+    /// [`Self::restored`] settles whether it survived.
+    #[cfg(target_os = "linux")]
+    pub(super) fn was_at_work(
+        &self,
+        id: TerminalId,
+        provider: Provider,
+        conversation: Option<String>,
+    ) {
+        let entry = Entry {
+            provider,
+            conversation,
+            state: State::Underway {
+                working: true,
+                stopping: false,
+            },
+            failed: false,
+            settled: false,
+            commands: Vec::new(),
+            changed_at: now(),
+        };
+        self.change(|record| {
+            // One that did knows better.
+            if !record.entries.contains_key(&id) {
+                record.put(id, entry);
+            }
+        });
     }
 
     /// The chat's provider is gone, and `asked` says whether that was meant.
@@ -1121,6 +1289,7 @@ impl Handle {
         if let Request::Settle(sessions) = request
             && self.change(|record| record.settle(&sessions))
         {
+            self.keep();
             host.watchers().notifications_changed();
             host.watchers().mobile_sessions_changed();
         }
@@ -1148,6 +1317,7 @@ impl Handle {
     /// The person says the chats they saw stop left nothing to do.
     pub(super) fn settle(&self, host: &SharedHost, seen: &[Seen]) -> Reply {
         if self.change(|record| record.settle_seen(seen)) {
+            self.keep();
             host.watchers().notifications_changed();
             host.watchers().mobile_sessions_changed();
         }
@@ -1159,6 +1329,11 @@ impl Handle {
         Reply {
             chats: self.chats_beside(host, &sessions(&going_on)),
             waiting: self.waiting(&going_on),
+            waiting_for_newer: going_on
+                .iter()
+                .filter(|cut| cut.waits && cut.waits_for_newer)
+                .filter_map(|cut| Some(cut.chat()?.id))
+                .collect(),
             unchecked: Vec::new(),
             settled: self
                 .lock()
@@ -1322,10 +1497,20 @@ pub(super) fn named(host: &HostLock, id: TerminalId, conversation: Option<String
 }
 
 /// `who` interrupts `chat`, whether it is at work or waits to go on. cagents
-/// sets it to work no more by itself until they [write](wrote) to it.
+/// sets it to work no more by itself until they [write](wrote) to it, nor does
+/// a daemon that starts after this returned. The caller doesn't hold the host.
 pub(super) fn interrupted(host: &HostLock, chat: TerminalId, who: Who) {
     if let Some(unfinished) = host.services().unfinished() {
         unfinished.halt(chat, who);
+        unfinished.keep();
+    }
+}
+
+/// As [`interrupted`], for a caller that goes on to [stop](stopping) what the
+/// chat does whatever happens in between: that waits once, for both.
+pub(super) fn interrupting(host: &HostLock, chat: TerminalId, who: Who) {
+    if let Some(unfinished) = host.services().unfinished() {
+        unfinished.halt_with_next(chat, who);
     }
 }
 
@@ -1340,12 +1525,23 @@ pub(super) fn stops(host: &HostLock) -> Stops {
 
 /// `who` gave `chat` something to do, so a Stop of theirs stands no more, unless
 /// it came after `before` was read: the provider can take a while to accept what
-/// they wrote, and a Stop pressed meanwhile is for that too. The caller doesn't
-/// hold the registry.
+/// they wrote, and a Stop pressed meanwhile is for that too. The caller holds
+/// neither the host nor the registry.
 pub(super) fn wrote(host: &HostLock, chat: TerminalId, who: Who, before: Stops) {
-    let Some(unfinished) = host.services().unfinished() else {
-        return;
-    };
+    if let Some(record) = lift_stop(host, chat, who, before) {
+        record.keep();
+    }
+}
+
+/// As [`wrote`], for a caller that can't wait for the disk: it is given the
+/// record where a Stop was lifted, to [keep](Handle::keep) before it answers.
+pub(super) fn lift_stop(
+    host: &HostLock,
+    chat: TerminalId,
+    who: Who,
+    before: Stops,
+) -> Option<Handle> {
+    let unfinished = host.services().unfinished()?;
     let earlier = host.services().execution_registry().map(|registry| {
         registry
             .lock()
@@ -1361,7 +1557,9 @@ pub(super) fn wrote(host: &HostLock, chat: TerminalId, who: Who, before: Stops) 
         }
     };
     sessions.insert(chat);
-    unfinished.not_halted(&sessions, who, before);
+    unfinished
+        .not_halted(&sessions, who, before)
+        .then_some(unfinished)
 }
 
 /// Whether the conversation `session` carries on was interrupted, and whoever
@@ -1380,10 +1578,20 @@ pub(super) fn is_halted(
     Ok(Some(unfinished.is_halted(&sessions)))
 }
 
+/// `chat` is about to be closed on someone's word, or `closing` it failed and
+/// it goes on. The caller doesn't hold the host.
+pub(super) fn closing(host: &HostLock, chat: TerminalId, closing: bool) {
+    if let Some(unfinished) = host.services().unfinished() {
+        unfinished.change(|record| record.set_closing(chat, closing));
+        unfinished.keep();
+    }
+}
+
 /// Someone asks `chat`, which `handle` drives, to stop what it is doing, by
 /// `interrupt`. The chat is
-/// told of it first, since its provider may end with its turn. A stop that was
-/// refused was none; one that went unanswered may still end the provider.
+/// told of it first, and the disk, since its provider may end with its turn. A
+/// stop that was refused was none; one that went unanswered may still end the
+/// provider. The caller doesn't hold the host.
 pub(super) fn stopping(
     host: &HostLock,
     chat: Option<TerminalId>,
@@ -1399,6 +1607,9 @@ pub(super) fn stopping(
     }
     if let Some(chat) = chat {
         ask_agent_to_stop(host, chat, true);
+    }
+    if let Some(unfinished) = &unfinished {
+        unfinished.keep();
     }
     let interrupted = interrupt();
     if matches!(interrupted, Err(Rejection::Refused(_))) {
@@ -1436,9 +1647,11 @@ pub(super) fn hosted(state: &HostState, id: TerminalId) {
     else {
         return;
     };
-    // Turns are counted anew by whatever drives the chat from here.
+    // Turns are counted anew by whatever drives the chat from here, and a close
+    // that failed once its provider had ended is over.
     unfinished.change(|record| {
         record.stopped.remove(&id);
+        record.set_closing(id, false);
     });
     let handle = record.handle();
     unfinished.latest(id, &handle.latest());
@@ -1465,6 +1678,7 @@ pub(super) fn restored(host: &SharedHost) {
     let Some(unfinished) = host.services().unfinished() else {
         return;
     };
+    let returning = host.lifecycle().taking_up().still_returning(host);
     let state = host.lock().unwrap_or_else(PoisonError::into_inner);
     // A provider that ended while no daemon ran says itself what it lost,
     // and may have finished its work first.
@@ -1474,8 +1688,10 @@ pub(super) fn restored(host: &SharedHost) {
         }
     }
     unfinished.restored(|id| {
-        // A held agent only lacks its console: its provider still works.
+        // A held agent only lacks its console: its provider still works. So
+        // may one whose helper hasn't answered yet.
         state.held_agent(id).is_some()
+            || returning.contains(&(Kind::Native, id))
             || state.chats.get(&id).is_some_and(|record| {
                 let handle = record.handle();
                 !handle.is_ending() && !handle.is_read_only_history() && !handle.lost_helper()
@@ -1484,4 +1700,4 @@ pub(super) fn restored(host: &SharedHost) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

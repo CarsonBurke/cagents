@@ -266,6 +266,11 @@ struct Work {
     /// that waited across the restart unsettled is still its own. Also set
     /// when what was settled before the restart can't be read.
     looked: bool,
+    /// Whether settled prompts from before startup have been restored under
+    /// the same registry lock as `prompt_answerers` on the first tick.
+    restored: bool,
+    /// The last external settled-prompt generation synced from the registry.
+    settled_generation: u64,
     /// The run each automation has in flight, and when it last made progress.
     watches: BTreeMap<Uuid, Watch>,
     /// Whether every built-in automation was added, as it is once a project
@@ -468,36 +473,6 @@ impl Handle {
     }
 
     fn run(&self) {
-        let restored = now().and_then(|now| {
-            let host = self.0.host.upgrade().ok_or("The daemon is stopping")?;
-            let registry = agent_execution::registry(&host)?;
-            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            if let Err(error) = registry.forget_settled_prompts(now, RESTORED_RETENTION_MS) {
-                tracing::warn!(%error, "cannot forget the permission prompts settled long ago");
-            }
-            let (settled, complete) = registry.settled_prompts(now, RESTORED_RETENTION_MS)?;
-            Ok((settled, complete, now))
-        });
-        match restored {
-            Ok((settled, complete, now)) => {
-                let mut work = self.work();
-                let settled = settled.into_iter().map(|prompt| {
-                    (
-                        (prompt.session, prompt.request_id),
-                        prompt.request,
-                        prompt.at_ms,
-                    )
-                });
-                work.ledger.restore(settled, now);
-                // Without all of them it can't tell which waiting prompts
-                // were left for the person, so all of them stay theirs.
-                work.looked = !complete;
-            }
-            Err(error) => {
-                tracing::warn!(%error, "cannot read the permission prompts already settled");
-                self.work().looked = true;
-            }
-        }
         loop {
             let Some(observed) = self.0.wake.generation() else {
                 return;
@@ -593,14 +568,40 @@ impl Handle {
             Default::default()
         });
         self.work().note_moves(&moves);
-        let (answerers, opt_outs) = {
+        let (needs_restore, seen_settled) = {
+            let work = self.work();
+            (!work.restored, work.settled_generation)
+        };
+        let (answerers, opt_outs, restored, synced_settled, settled_generation) = {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            (registry.prompt_answerers()?, registry.prompt_opt_outs()?)
+            let settled_generation = registry.prompt_settled_generation();
+            let restored = if needs_restore {
+                if let Err(error) = registry.forget_settled_prompts(now, RESTORED_RETENTION_MS) {
+                    tracing::warn!(%error, "cannot forget the permission prompts settled long ago");
+                }
+                Some(registry.settled_prompts(now, RESTORED_RETENTION_MS))
+            } else {
+                None
+            };
+            let synced_settled = if !needs_restore && settled_generation != seen_settled {
+                Some(registry.settled_prompts(now, RESTORED_RETENTION_MS)?)
+            } else {
+                None
+            };
+            (
+                registry.prompt_answerers()?,
+                registry.prompt_opt_outs()?,
+                restored,
+                synced_settled,
+                settled_generation,
+            )
         };
         let broker = host.services().automations();
         let mut work = self.work();
         // One turned off, edited or removed since the last look stops; what
-        // it was deciding is the person's.
+        // it was deciding is the person's. Run before adopting external
+        // settled rows so in-flight turns record `Outcome::Withdrawn` rather
+        // than `Outcome::Superseded`.
         let stale: Vec<Uuid> = work
             .armed
             .iter()
@@ -614,6 +615,41 @@ impl Handle {
         for id in stale {
             self.withdraw(&registry, broker.as_ref(), &mut work, id, now);
             work.armed.remove(&id);
+        }
+        if let Some(restored) = restored {
+            work.restored = true;
+            work.settled_generation = settled_generation;
+            match restored {
+                Ok((settled, complete)) => {
+                    let settled = settled.into_iter().map(|prompt| {
+                        (
+                            (prompt.session, prompt.request_id),
+                            prompt.request,
+                            prompt.at_ms,
+                        )
+                    });
+                    work.ledger.restore(settled, now);
+                    // Without all of them it can't tell which waiting prompts
+                    // were left for the person, so all of them stay theirs.
+                    if !complete {
+                        work.looked = true;
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "cannot read the permission prompts already settled");
+                    work.looked = true;
+                }
+            }
+        } else if let Some((settled, _)) = synced_settled {
+            work.settled_generation = settled_generation;
+            let settled = settled.into_iter().map(|prompt| {
+                (
+                    (prompt.session, prompt.request_id),
+                    prompt.request,
+                    prompt.at_ms,
+                )
+            });
+            work.ledger.adopt_settled(settled);
         }
         self.0
             .watching
@@ -1421,14 +1457,23 @@ pub(in crate::host) fn process(host: &SharedHost, request: Request) -> Result<Re
     match request {
         Request::PromptAnswering => {}
         Request::SetSessionPrompts { session, answered } => {
-            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            // Keyed by the session's lineage, so the choice holds for the
-            // sessions that resume it.
-            let lineage = registry
-                .session_lineage(session)?
-                .map_or(session, |lineage| lineage.0);
-            registry.set_prompt_opt_out(lineage, !answered)?;
-            drop(registry);
+            if answered {
+                let now = now()?;
+                let waiting: Vec<(TerminalId, Vec<chat::Request>)> = waiting_prompts(host)
+                    .into_iter()
+                    .map(|(session, _, requests)| (session, requests))
+                    .collect();
+                let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+                registry.opt_in_session_prompts(session, &waiting, now)?;
+            } else {
+                let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+                // Keyed by the session's lineage, so the choice holds for the
+                // sessions that resume it.
+                let lineage = registry
+                    .session_lineage(session)?
+                    .map_or(session, |lineage| lineage.0);
+                registry.set_prompt_opt_out(lineage, true)?;
+            }
             automations_changed(host);
         }
         Request::PromptDecisions {
@@ -1740,16 +1785,11 @@ impl Places {
     }
 }
 
-/// Every prompt live sessions wait on that an automation covers, other than
-/// those of the automations' own sessions: those it may answer, each with
-/// the automation it goes to, and those left for the person: every prompt of
-/// a session answering is turned off for, and any that only a person answers.
-fn scan(
+/// Live answerable sessions that currently show waiting prompts, read outside
+/// both host and registry locks.
+pub(super) fn waiting_prompts(
     host: &SharedHost,
-    registry: &agent_execution::SharedRegistry,
-    answerers: &[Answerer],
-    opt_outs: &[TerminalId],
-) -> Result<(Vec<Routed>, Vec<(TerminalId, chat::Request)>), String> {
+) -> Vec<(TerminalId, std::path::PathBuf, Vec<chat::Request>)> {
     // Read the actors outside the host lock: an actor publishing an update
     // takes it.
     let candidates: Vec<(TerminalId, std::path::PathBuf, chat::runtime::Handle)> = {
@@ -1767,13 +1807,26 @@ fn scan(
             })
             .collect()
     };
-    let waiting: Vec<(TerminalId, std::path::PathBuf, Vec<chat::Request>)> = candidates
+    candidates
         .into_iter()
         .filter_map(|(session, directory, handle)| {
             let requests = handle.requests();
             (!requests.is_empty()).then_some((session, directory, requests))
         })
-        .collect();
+        .collect()
+}
+
+/// Every prompt live sessions wait on that an automation covers, other than
+/// those of the automations' own sessions: those it may answer, each with
+/// the automation it goes to, and those left for the person: every prompt of
+/// a session answering is turned off for, and any that only a person answers.
+fn scan(
+    host: &SharedHost,
+    registry: &agent_execution::SharedRegistry,
+    answerers: &[Answerer],
+    opt_outs: &[TerminalId],
+) -> Result<(Vec<Routed>, Vec<(TerminalId, chat::Request)>), String> {
+    let waiting = waiting_prompts(host);
     if waiting.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
@@ -2452,6 +2505,18 @@ mod tests {
                         ..message(id, chat::Role::User, String::new())
                     })];
                 }
+                "ask" => {
+                    let mut request = approval(text);
+                    request.title = format!("Approve {text}");
+                    request.actions = [("allow", "Allow once"), ("deny", "Deny")]
+                        .map(|(id, label)| chat::Choice {
+                            id: id.into(),
+                            label: label.into(),
+                            description: String::new(),
+                        })
+                        .into();
+                    return vec![chat::Event::Request(request)];
+                }
                 _ => {
                     let item = message(id, chat::Role::User, text.into());
                     return vec![chat::Event::Item(item)];
@@ -2496,7 +2561,7 @@ mod tests {
             Ok(Step::default())
         }
         fn answer_lasts(&self, request_id: &str, _: &str) -> Option<bool> {
-            (request_id == "r1").then_some(false)
+            request_id.starts_with('r').then_some(false)
         }
         fn unread_prompts(&self) -> chat::UnreadPrompts {
             self.unread.clone()
@@ -2994,7 +3059,7 @@ mod tests {
                 ),
             ),
         ] {
-            let body = crate::host::candidates::feedback_text(&candidate, &feedback)
+            let body = crate::host::candidates::feedback_text(&candidate, None, &feedback)
                 .unwrap()
                 .text;
             assert!(body.contains("The person approves this"));
@@ -3487,5 +3552,930 @@ mod tests {
         assert_eq!(work.armed.get(&other), Some(&7));
         assert_eq!(work.armed.get(&stuck), None);
         assert!(work.move_failures.is_empty());
+    }
+
+    #[test]
+    fn pre_existing_waiting_prompts_stay_the_persons_after_crash_on_enable() {
+        let directory = tempfile::tempdir().unwrap();
+        let repository = directory.path().canonicalize().unwrap();
+        let model_path = directory.path().join("model.sqlite3");
+        let mut registry = crate::host::model::Registry::at(&model_path).unwrap();
+        registry
+            .apply(&crate::workspace_model::ModelEdit::OpenProject {
+                repository: repository.clone(),
+                name: "Prompts".into(),
+                kind: crate::model::ProjectKind::Folder,
+            })
+            .unwrap();
+        let identity = crate::host::automations::target::Identity::capture(
+            &std::fs::File::open(&repository).unwrap(),
+        )
+        .unwrap();
+        let target = crate::agent_execution::Target {
+            repository: repository.clone(),
+            directory: repository.clone(),
+            placement: None,
+        };
+        let created = registry
+            .add_builtin(
+                PERMISSION_REVIEWER_ID,
+                builtin::default(PERMISSION_REVIEWER, target).unwrap(),
+                identity,
+                crate::host::model::automation_prompts::Legacy::default(),
+                100,
+            )
+            .unwrap();
+        assert!(!created.enabled);
+
+        let host = crate::host::service::test_host();
+        host.services()
+            .set_execution_registry(Some(Arc::new(Mutex::new(registry))));
+        let mut request = approval("r1");
+        request.actions = [("allow", "Allow once"), ("deny", "Deny")]
+            .map(|(id, label)| chat::Choice {
+                id: id.into(),
+                label: label.into(),
+                description: String::new(),
+            })
+            .into();
+        let answers = Arc::default();
+        let handle = read_back(
+            vec![request],
+            &answers,
+            chat::UnreadPrompts::Known(Vec::new()),
+        );
+        let session = TerminalId::new();
+        let mut session_recipe = recipe();
+        session_recipe.working_directory = repository.clone();
+        let chat_session = chat::Session {
+            id: session,
+            proof: None,
+            terminal: None,
+            native_continuity: Default::default(),
+            owned_codex_listener: None,
+            launch: chat::Launch {
+                provider: Provider::Claude,
+                recipe: session_recipe,
+                session_id: None,
+                draft_model: None,
+            },
+        };
+        let stream = crate::host::chat::presentation::ChatStream::shared(
+            handle.clone(),
+            Uuid::new_v4(),
+            &chat_session,
+            Default::default(),
+            Default::default(),
+        );
+        host.lock().unwrap().chats.insert(
+            session,
+            crate::host::chat::Record {
+                console_recipe: None,
+                paired_terminal: None,
+                source_process: None,
+                completion_observed: false,
+                stream,
+            },
+        );
+
+        // User turns on the automation while `r1` is already waiting.
+        // Simulate SIGKILL right after `service::enabled` commits, before
+        // `prompts::Handle` ever ticks.
+        let enabled =
+            super::super::service::enabled(&host, created.id, created.revision, true, true)
+                .unwrap();
+        assert!(enabled.enabled);
+
+        // Restart: reopen the SQLite registry and restore a fresh `Work`.
+        let reopened = Arc::new(Mutex::new(
+            crate::host::model::Registry::at(&model_path).unwrap(),
+        ));
+        host.services()
+            .set_execution_registry(Some(Arc::clone(&reopened)));
+        let now_ms = super::now().unwrap();
+        let (settled, complete) = reopened
+            .lock()
+            .unwrap()
+            .settled_prompts(now_ms, super::RESTORED_RETENTION_MS)
+            .unwrap();
+        assert!(complete);
+        let mut work = Work::default();
+        work.ledger.restore(
+            settled.into_iter().map(|prompt| {
+                (
+                    (prompt.session, prompt.request_id),
+                    prompt.request,
+                    prompt.at_ms,
+                )
+            }),
+            now_ms,
+        );
+        let (answerers, opt_outs) = {
+            let store = reopened.lock().unwrap();
+            (
+                store.prompt_answerers().unwrap(),
+                store.prompt_opt_outs().unwrap(),
+            )
+        };
+        let (pending, withheld) = scan(&host, &reopened, &answerers, &opt_outs).unwrap();
+        let armed = work.arm(&answerers, &pending, now_ms);
+        super::keep_settled(&reopened, &armed, now_ms);
+        let observed = work.ledger.observe(pending, withheld, now_ms);
+        super::keep_settled(&reopened, &observed, now_ms);
+        assert!(
+            work.ledger.due(now_ms).is_empty(),
+            "a prompt that was already waiting before enabling must stay the person's after a crash and restart"
+        );
+        handle.close().unwrap();
+    }
+
+    fn open_project(
+        registry: &mut crate::host::model::Registry,
+        repository: &std::path::Path,
+        name: &str,
+    ) {
+        registry
+            .apply(&crate::workspace_model::ModelEdit::OpenProject {
+                repository: repository.to_path_buf(),
+                name: name.into(),
+                kind: crate::model::ProjectKind::Folder,
+            })
+            .unwrap();
+    }
+
+    fn prompt_request(id: &str, title: &str) -> chat::Request {
+        let mut request = approval(id);
+        request.title = title.into();
+        request.actions = [("allow", "Allow once"), ("deny", "Deny")]
+            .map(|(id, label)| chat::Choice {
+                id: id.into(),
+                label: label.into(),
+                description: String::new(),
+            })
+            .into();
+        request
+    }
+
+    fn hosted_in(
+        host: &SharedHost,
+        handle: &Handle,
+        provider: Provider,
+        directory: &std::path::Path,
+    ) -> TerminalId {
+        let id = TerminalId::new();
+        let mut session_recipe = recipe();
+        session_recipe.working_directory = directory.to_path_buf();
+        let session = chat::Session {
+            id,
+            proof: None,
+            terminal: None,
+            native_continuity: Default::default(),
+            owned_codex_listener: None,
+            launch: chat::Launch {
+                provider,
+                recipe: session_recipe,
+                session_id: None,
+                draft_model: None,
+            },
+        };
+        let stream = crate::host::chat::presentation::ChatStream::shared(
+            handle.clone(),
+            Uuid::new_v4(),
+            &session,
+            Default::default(),
+            Default::default(),
+        );
+        host.lock().unwrap().chats.insert(
+            id,
+            crate::host::chat::Record {
+                console_recipe: None,
+                paired_terminal: None,
+                source_process: None,
+                completion_observed: false,
+                stream,
+            },
+        );
+        id
+    }
+
+    fn prompt_automation(
+        registry: &mut crate::host::model::Registry,
+        repository: &std::path::Path,
+        name: &str,
+        scope: crate::automations::PromptScope,
+        created_ms: u64,
+    ) -> crate::automations::Automation {
+        let identity = crate::host::automations::target::Identity::capture(
+            &std::fs::File::open(repository).unwrap(),
+        )
+        .unwrap();
+        let target = crate::agent_execution::Target {
+            repository: repository.to_path_buf(),
+            directory: repository.to_path_buf(),
+            placement: None,
+        };
+        let mut definition = builtin::default(PERMISSION_REVIEWER, target).unwrap();
+        definition.name = name.into();
+        definition.builtin = None;
+        definition.when = crate::automations::When::PermissionPrompt { scope };
+        registry
+            .create_automation(definition, created_ms, identity)
+            .unwrap()
+    }
+
+    fn restart_and_tick(host: &SharedHost, model_path: &std::path::Path) -> super::Handle {
+        let reopened = Arc::new(Mutex::new(
+            crate::host::model::Registry::at(model_path).unwrap(),
+        ));
+        host.services().set_execution_registry(Some(reopened));
+        let handle = answering(host, 0);
+        handle.work().seeded = true;
+        handle.tick(host).unwrap();
+        handle
+    }
+
+    fn answer_due(
+        host: &SharedHost,
+        registry: &agent_execution::SharedRegistry,
+        answering: &super::Handle,
+        answerer: &Answerer,
+        action: &str,
+    ) {
+        let now_ms = now().unwrap();
+        let due = answering
+            .work()
+            .ledger
+            .due(now_ms)
+            .remove(&answerer.id)
+            .unwrap();
+        let [(key, request)] = <[_; 1]>::try_from(due).unwrap();
+        let before = answering.work().ledger.shown(&key);
+        let (_, shown) = context(
+            host,
+            registry,
+            key.0,
+            &request,
+            before.as_ref(),
+            "P1".into(),
+        )
+        .unwrap();
+        let turn = Turn {
+            firing: Uuid::new_v4(),
+            shown: [(key.clone(), shown)].into(),
+            prompts: vec![("P1".into(), key, request)],
+        };
+        answering
+            .work()
+            .ledger
+            .begin(answerer.id, turn.clone(), now_ms);
+        let agent = AgentId::new();
+        let run = Run {
+            id: RunId::new(),
+            agent,
+            state: State::Succeeded,
+            revision: 1,
+            accepted_ms: now_ms,
+            started_ms: None,
+            finished_ms: None,
+            provider_key: None,
+            result: ResultSummary {
+                text: format!(
+                    r#"{{"prompts": [{{"ref": "P1", "decision": "answer", "action": "{action}", "reason": "Matches the task."}}]}}"#
+                ),
+                ..Default::default()
+            },
+        };
+        let firing = Firing {
+            id: turn.firing,
+            automation: answerer.id,
+            name: answerer.name.clone(),
+            revision: answerer.revision,
+            trigger: Trigger::PermissionPrompts {
+                request: Uuid::new_v4(),
+                prompts: 1,
+            },
+            state: FiringState::Succeeded,
+            release_pending: false,
+            cancel_requested: false,
+            created_ms: now_ms,
+            started_ms: None,
+            finished_ms: None,
+            agent: Some(agent),
+            run: Some(run.id),
+            skip: None,
+            diagnostic: None,
+            skipped_occurrences: None,
+            account: None,
+            said: None,
+            stopped_by: None,
+        };
+        let answers = {
+            let mut work = answering.work();
+            work.ledger.end_turn(answerer.id);
+            answering.finish(registry, &mut work, answerer, &turn, &firing, &run, now_ms)
+        };
+        for answer in answers {
+            answering.answer(host, registry, answer, &mut Default::default());
+        }
+    }
+
+    #[test]
+    fn prompt_arriving_after_enable_is_still_due_and_answered_after_crash_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let repository = directory.path().canonicalize().unwrap();
+        let model_path = directory.path().join("model.sqlite3");
+        let mut registry = crate::host::model::Registry::at(&model_path).unwrap();
+        open_project(&mut registry, &repository, "Prompts");
+        let created = prompt_automation(
+            &mut registry,
+            &repository,
+            "Reviewer",
+            crate::automations::PromptScope::Everywhere,
+            100,
+        );
+
+        let host = crate::host::service::test_host();
+        host.services()
+            .set_execution_registry(Some(Arc::new(Mutex::new(registry))));
+        let answers = Arc::default();
+        let handle = read_back(
+            vec![prompt_request("r1", "Before enable")],
+            &answers,
+            chat::UnreadPrompts::Known(Vec::new()),
+        );
+        let [before_enable] = <[_; 1]>::try_from(handle.requests()).unwrap();
+        let session = hosted_in(&host, &handle, Provider::Codex, &repository);
+
+        super::super::service::enabled(&host, created.id, created.revision, true, true).unwrap();
+
+        // A new prompt arrives after enabling, before any tick or crash.
+        say(&handle, "ask: r2");
+        let after_enable = handle
+            .requests()
+            .into_iter()
+            .find(|request| request.id != before_enable.id)
+            .unwrap();
+        assert!(!after_enable.only_a_person_answers());
+
+        let restarted = restart_and_tick(&host, &model_path);
+        let due = restarted.work().ledger.due(now().unwrap());
+        let [((due_session, due_id), due_request)] =
+            <[_; 1]>::try_from(due.get(&created.id).cloned().unwrap_or_default()).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due_session, session);
+        assert_eq!(due_id, after_enable.id);
+        assert_eq!(due_request, after_enable);
+
+        let reopened = agent_execution::registry(&host).unwrap();
+        let answerer = reopened
+            .lock()
+            .unwrap()
+            .prompt_answerers()
+            .unwrap()
+            .remove(0);
+        answer_due(&host, &reopened, &restarted, &answerer, "allow");
+        assert_eq!(answers.lock().unwrap().as_slice(), ["allow"]);
+        assert_eq!(handle.requests(), [before_enable]);
+        let decisions = reopened
+            .lock()
+            .unwrap()
+            .prompt_decisions(None, Some(session), 10)
+            .unwrap();
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].outcome, Outcome::Approved);
+
+        host.services().set_prompt_answering(None);
+        handle.close().unwrap();
+    }
+
+    #[test]
+    fn live_enable_before_first_tick_keeps_pre_existing_prompt_for_the_person() {
+        let directory = tempfile::tempdir().unwrap();
+        let repository = directory.path().canonicalize().unwrap();
+        let model_path = directory.path().join("model.sqlite3");
+        let mut registry = crate::host::model::Registry::at(&model_path).unwrap();
+        open_project(&mut registry, &repository, "Prompts");
+        let created = prompt_automation(
+            &mut registry,
+            &repository,
+            "Reviewer",
+            crate::automations::PromptScope::Everywhere,
+            100,
+        );
+
+        let host = crate::host::service::test_host();
+        host.services()
+            .set_execution_registry(Some(Arc::new(Mutex::new(registry))));
+        let answers = Arc::default();
+        let handle = read_back(
+            vec![prompt_request("r1", "Before enable")],
+            &answers,
+            chat::UnreadPrompts::Known(Vec::new()),
+        );
+        let [before_enable] = <[_; 1]>::try_from(handle.requests()).unwrap();
+        let session = hosted_in(&host, &handle, Provider::Claude, &repository);
+
+        // Live handle exists before its first tick (`restored == false`, `looked == false`).
+        let answering = answering(&host, 0);
+        answering.work().seeded = true;
+
+        super::super::service::enabled(&host, created.id, created.revision, true, true).unwrap();
+        answering.tick(&host).unwrap();
+        assert!(
+            answering.work().ledger.due(now().unwrap()).is_empty(),
+            "live enable before the first tick must not grab a pre-existing waiting prompt"
+        );
+
+        // A prompt arriving after enable is still due on the next tick.
+        say(&handle, "ask: r2");
+        let after_enable = handle
+            .requests()
+            .into_iter()
+            .find(|request| request.id != before_enable.id)
+            .unwrap();
+        answering.tick(&host).unwrap();
+        let due = answering.work().ledger.due(now().unwrap());
+        let [((due_session, due_id), _)] =
+            <[_; 1]>::try_from(due.get(&created.id).cloned().unwrap_or_default()).unwrap();
+        assert_eq!((due_session, due_id), (session, after_enable.id));
+
+        host.services().set_prompt_answering(None);
+        handle.close().unwrap();
+    }
+
+    #[test]
+    fn project_scoped_enable_isolates_other_projects_and_does_not_clobber_everywhere() {
+        // Scope isolation: enabling a Project automation settles only its own project's prompts.
+        {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path().canonicalize().unwrap();
+            let project_a = root.join("project-a");
+            let project_b = root.join("project-b");
+            std::fs::create_dir(&project_a).unwrap();
+            std::fs::create_dir(&project_b).unwrap();
+            let model_path = root.join("model.sqlite3");
+            let mut registry = crate::host::model::Registry::at(&model_path).unwrap();
+            open_project(&mut registry, &project_a, "Project A");
+            open_project(&mut registry, &project_b, "Project B");
+            let auto_a = prompt_automation(
+                &mut registry,
+                &project_a,
+                "Project A reviewer",
+                crate::automations::PromptScope::Project,
+                100,
+            );
+
+            let host = crate::host::service::test_host();
+            let shared_registry = Arc::new(Mutex::new(registry));
+            host.services()
+                .set_execution_registry(Some(Arc::clone(&shared_registry)));
+            let answers = Arc::default();
+            let handle_a = read_back(
+                vec![prompt_request("r1", "In project A")],
+                &answers,
+                chat::UnreadPrompts::Known(Vec::new()),
+            );
+            let handle_b = read_back(
+                vec![prompt_request("r2", "In project B")],
+                &answers,
+                chat::UnreadPrompts::Known(Vec::new()),
+            );
+            let [req_a] = <[_; 1]>::try_from(handle_a.requests()).unwrap();
+            let session_a = hosted_in(&host, &handle_a, Provider::Claude, &project_a);
+            let _session_b = hosted_in(&host, &handle_b, Provider::Claude, &project_b);
+
+            super::super::service::enabled(&host, auto_a.id, auto_a.revision, true, true).unwrap();
+
+            let (settled, complete) = shared_registry
+                .lock()
+                .unwrap()
+                .settled_prompts(now().unwrap(), super::SETTLED_RETENTION_MS)
+                .unwrap();
+            assert!(complete);
+            assert_eq!(settled.len(), 1);
+            assert_eq!(
+                (settled[0].session, settled[0].request_id.as_str()),
+                (session_a, req_a.id.as_str())
+            );
+
+            let restarted = restart_and_tick(&host, &model_path);
+            assert!(restarted.work().ledger.due(now().unwrap()).is_empty());
+
+            host.services().set_prompt_answering(None);
+            handle_a.close().unwrap();
+            handle_b.close().unwrap();
+        }
+
+        // Non-interference: enabling a Project automation does not settle prompts already
+        // covered by an enabled Everywhere automation.
+        {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path().canonicalize().unwrap();
+            let project_a = root.join("project-a");
+            let project_b = root.join("project-b");
+            std::fs::create_dir(&project_a).unwrap();
+            std::fs::create_dir(&project_b).unwrap();
+            let model_path = root.join("model.sqlite3");
+            let mut registry = crate::host::model::Registry::at(&model_path).unwrap();
+            open_project(&mut registry, &project_a, "Project A");
+            open_project(&mut registry, &project_b, "Project B");
+            let everywhere_auto = prompt_automation(
+                &mut registry,
+                &project_a,
+                "Everywhere reviewer",
+                crate::automations::PromptScope::Everywhere,
+                100,
+            );
+            let auto_a = prompt_automation(
+                &mut registry,
+                &project_a,
+                "Project A reviewer",
+                crate::automations::PromptScope::Project,
+                200,
+            );
+
+            let host = crate::host::service::test_host();
+            let shared_registry = Arc::new(Mutex::new(registry));
+            host.services()
+                .set_execution_registry(Some(Arc::clone(&shared_registry)));
+            super::super::service::enabled(
+                &host,
+                everywhere_auto.id,
+                everywhere_auto.revision,
+                true,
+                true,
+            )
+            .unwrap();
+
+            let answers = Arc::default();
+            let handle_a = read_back(
+                vec![prompt_request("r1", "In project A")],
+                &answers,
+                chat::UnreadPrompts::Known(Vec::new()),
+            );
+            let handle_b = read_back(
+                vec![prompt_request("r2", "In project B")],
+                &answers,
+                chat::UnreadPrompts::Known(Vec::new()),
+            );
+            let [req_a] = <[_; 1]>::try_from(handle_a.requests()).unwrap();
+            let [req_b] = <[_; 1]>::try_from(handle_b.requests()).unwrap();
+            let session_a = hosted_in(&host, &handle_a, Provider::Claude, &project_a);
+            let session_b = hosted_in(&host, &handle_b, Provider::Claude, &project_b);
+
+            let answering = answering(&host, 0);
+            answering.work().seeded = true;
+            answering.tick(&host).unwrap();
+            assert_eq!(
+                answering
+                    .work()
+                    .ledger
+                    .due(now().unwrap())
+                    .get(&everywhere_auto.id)
+                    .map(Vec::len),
+                Some(2)
+            );
+
+            super::super::service::enabled(&host, auto_a.id, auto_a.revision, true, true).unwrap();
+            let (settled, _) = shared_registry
+                .lock()
+                .unwrap()
+                .settled_prompts(now().unwrap(), super::SETTLED_RETENTION_MS)
+                .unwrap();
+            assert!(
+                settled.is_empty(),
+                "enabling a Project automation must not settle prompts already covered by Everywhere"
+            );
+
+            // Live tick keeps both prompts tracked under Everywhere.
+            answering.tick(&host).unwrap();
+            let live_due = answering.work().ledger.due(now().unwrap());
+            let mut live_keys: Vec<_> = live_due
+                .get(&everywhere_auto.id)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect();
+            live_keys.sort();
+            let mut expected = vec![(session_a, req_a.id.clone()), (session_b, req_b.id.clone())];
+            expected.sort();
+            assert_eq!(live_keys, expected);
+
+            // Across restart, neither prompt was settled.
+            let restarted = restart_and_tick(&host, &model_path);
+            let due = restarted.work().ledger.due(now().unwrap());
+            assert_eq!(
+                due.get(&auto_a.id).map(|entries| entries
+                    .iter()
+                    .map(|(key, _)| key.clone())
+                    .collect::<Vec<_>>()),
+                Some(vec![(session_a, req_a.id)])
+            );
+            assert_eq!(
+                due.get(&everywhere_auto.id).map(|entries| entries
+                    .iter()
+                    .map(|(key, _)| key.clone())
+                    .collect::<Vec<_>>()),
+                Some(vec![(session_b, req_b.id)])
+            );
+
+            host.services().set_prompt_answering(None);
+            handle_a.close().unwrap();
+            handle_b.close().unwrap();
+        }
+    }
+
+    #[test]
+    fn opting_session_back_in_keeps_waiting_prompts_for_the_person() {
+        let directory = tempfile::tempdir().unwrap();
+        let repository = directory.path().canonicalize().unwrap();
+        let model_path = directory.path().join("model.sqlite3");
+        let mut registry = crate::host::model::Registry::at(&model_path).unwrap();
+        open_project(&mut registry, &repository, "Prompts");
+        let created = prompt_automation(
+            &mut registry,
+            &repository,
+            "Reviewer",
+            crate::automations::PromptScope::Everywhere,
+            100,
+        );
+
+        let host = crate::host::service::test_host();
+        let shared_registry = Arc::new(Mutex::new(registry));
+        host.services()
+            .set_execution_registry(Some(Arc::clone(&shared_registry)));
+        super::super::service::enabled(&host, created.id, created.revision, true, true).unwrap();
+
+        let answers = Arc::default();
+        let handle = read_back(Vec::new(), &answers, chat::UnreadPrompts::Known(Vec::new()));
+        let other_handle = read_back(Vec::new(), &answers, chat::UnreadPrompts::Known(Vec::new()));
+        let session = hosted_in(&host, &handle, Provider::Claude, &repository);
+        let other_session = hosted_in(&host, &other_handle, Provider::Claude, &repository);
+
+        // First tick arms the automation and completes startup restore.
+        let answering = answering(&host, 0);
+        answering.work().seeded = true;
+        answering.tick(&host).unwrap();
+
+        super::process(
+            &host,
+            super::Request::SetSessionPrompts {
+                session,
+                answered: false,
+            },
+        )
+        .unwrap();
+
+        // Prompts arrive before the next tick runs while `session` is opted out.
+        say(&handle, "ask: r1");
+        say(&other_handle, "ask: r2");
+        let [opted_out_prompt] = <[_; 1]>::try_from(handle.requests()).unwrap();
+        let [other_prompt] = <[_; 1]>::try_from(other_handle.requests()).unwrap();
+
+        // Re-enable before any tick observed `opted_out_prompt`.
+        super::process(
+            &host,
+            super::Request::SetSessionPrompts {
+                session,
+                answered: true,
+            },
+        )
+        .unwrap();
+
+        // Persisted atomically in the opt-in transaction before any tick runs.
+        let (settled, complete) = shared_registry
+            .lock()
+            .unwrap()
+            .settled_prompts(now().unwrap(), super::SETTLED_RETENTION_MS)
+            .unwrap();
+        assert!(complete);
+        assert_eq!(settled.len(), 1);
+        assert_eq!(
+            (settled[0].session, settled[0].request_id.as_str()),
+            (session, opted_out_prompt.id.as_str())
+        );
+
+        // Live next tick: `opted_out_prompt` stays the person's; `other_prompt` is due.
+        answering.tick(&host).unwrap();
+        let due = answering.work().ledger.due(now().unwrap());
+        assert_eq!(
+            due.get(&created.id).map(|entries| entries
+                .iter()
+                .map(|(key, _)| key.clone())
+                .collect::<Vec<_>>()),
+            Some(vec![(other_session, other_prompt.id.clone())])
+        );
+
+        // Across restart: `opted_out_prompt` still stays the person's.
+        let restarted = restart_and_tick(&host, &model_path);
+        let due = restarted.work().ledger.due(now().unwrap());
+        assert_eq!(
+            due.get(&created.id).map(|entries| entries
+                .iter()
+                .map(|(key, _)| key.clone())
+                .collect::<Vec<_>>()),
+            Some(vec![(other_session, other_prompt.id.clone())])
+        );
+
+        // A prompt arriving after re-enabling is due for `session`.
+        say(&handle, "ask: r3");
+        let after_opt_in = handle
+            .requests()
+            .into_iter()
+            .find(|request| request.id != opted_out_prompt.id)
+            .unwrap();
+        restarted.tick(&host).unwrap();
+        let due = restarted.work().ledger.due(now().unwrap());
+        let mut due_keys: Vec<_> = due
+            .get(&created.id)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+        due_keys.sort();
+        let mut expected = vec![(session, after_opt_in.id), (other_session, other_prompt.id)];
+        expected.sort();
+        assert_eq!(due_keys, expected);
+
+        host.services().set_prompt_answering(None);
+        handle.close().unwrap();
+        other_handle.close().unwrap();
+    }
+
+    #[test]
+    fn crash_on_disable_of_project_automation_prevents_everywhere_from_stealing_prompt() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let project_a = root.join("project-a");
+        let project_b = root.join("project-b");
+        std::fs::create_dir(&project_a).unwrap();
+        std::fs::create_dir(&project_b).unwrap();
+        let model_path = root.join("model.sqlite3");
+        let mut registry = crate::host::model::Registry::at(&model_path).unwrap();
+        open_project(&mut registry, &project_a, "Project A");
+        open_project(&mut registry, &project_b, "Project B");
+        let everywhere_auto = prompt_automation(
+            &mut registry,
+            &project_a,
+            "Everywhere reviewer",
+            crate::automations::PromptScope::Everywhere,
+            100,
+        );
+        let project_a_auto = prompt_automation(
+            &mut registry,
+            &project_a,
+            "Project A reviewer",
+            crate::automations::PromptScope::Project,
+            200,
+        );
+
+        let host = crate::host::service::test_host();
+        host.services()
+            .set_execution_registry(Some(Arc::new(Mutex::new(registry))));
+        let everywhere_on = super::super::service::enabled(
+            &host,
+            everywhere_auto.id,
+            everywhere_auto.revision,
+            true,
+            true,
+        )
+        .unwrap();
+        let project_a_on = super::super::service::enabled(
+            &host,
+            project_a_auto.id,
+            project_a_auto.revision,
+            true,
+            true,
+        )
+        .unwrap();
+
+        let answers = Arc::default();
+        let handle_a = read_back(
+            vec![prompt_request("r1", "In project A")],
+            &answers,
+            chat::UnreadPrompts::Known(Vec::new()),
+        );
+        let handle_b = read_back(
+            vec![prompt_request("r2", "In project B")],
+            &answers,
+            chat::UnreadPrompts::Known(Vec::new()),
+        );
+        let [req_a] = <[_; 1]>::try_from(handle_a.requests()).unwrap();
+        let [req_b] = <[_; 1]>::try_from(handle_b.requests()).unwrap();
+        let session_a = hosted_in(&host, &handle_a, Provider::Claude, &project_a);
+        let session_b = hosted_in(&host, &handle_b, Provider::Claude, &project_b);
+
+        // Disable the Project automation and simulate a crash before `withdraw` runs.
+        let disabled = super::super::service::enabled(
+            &host,
+            project_a_on.id,
+            project_a_on.revision,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(!disabled.enabled);
+
+        let restarted = restart_and_tick(&host, &model_path);
+        let due = restarted.work().ledger.due(now().unwrap());
+        assert_eq!(
+            due.get(&everywhere_on.id).map(|entries| entries
+                .iter()
+                .map(|(key, _)| key.clone())
+                .collect::<Vec<_>>()),
+            Some(vec![(session_b, req_b.id.clone())]),
+            "Everywhere must not steal a prompt that was waiting under a disabled Project automation"
+        );
+        assert!(!due.contains_key(&project_a_on.id));
+
+        // A new prompt arriving in Project A after disable now falls back to Everywhere.
+        say(&handle_a, "ask: r3");
+        let after_disable = handle_a
+            .requests()
+            .into_iter()
+            .find(|request| request.id != req_a.id)
+            .unwrap();
+        restarted.tick(&host).unwrap();
+        let due = restarted.work().ledger.due(now().unwrap());
+        let mut due_keys: Vec<_> = due
+            .get(&everywhere_on.id)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+        due_keys.sort();
+        let mut expected = vec![(session_a, after_disable.id), (session_b, req_b.id)];
+        expected.sort();
+        assert_eq!(due_keys, expected);
+
+        host.services().set_prompt_answering(None);
+        handle_a.close().unwrap();
+        handle_b.close().unwrap();
+    }
+
+    #[test]
+    fn disabling_live_automation_with_in_flight_turn_records_withdrawn() {
+        let directory = tempfile::tempdir().unwrap();
+        let repository = directory.path().canonicalize().unwrap();
+        let model_path = directory.path().join("model.sqlite3");
+        let mut registry = crate::host::model::Registry::at(&model_path).unwrap();
+        open_project(&mut registry, &repository, "Prompts");
+        let created = prompt_automation(
+            &mut registry,
+            &repository,
+            "Reviewer",
+            crate::automations::PromptScope::Everywhere,
+            100,
+        );
+
+        let host = crate::host::service::test_host();
+        let shared_registry = Arc::new(Mutex::new(registry));
+        host.services()
+            .set_execution_registry(Some(Arc::clone(&shared_registry)));
+        let enabled =
+            super::super::service::enabled(&host, created.id, created.revision, true, true)
+                .unwrap();
+
+        let answers = Arc::default();
+        let handle = read_back(
+            vec![prompt_request("r1", "In flight")],
+            &answers,
+            chat::UnreadPrompts::Known(Vec::new()),
+        );
+        let [req] = <[_; 1]>::try_from(handle.requests()).unwrap();
+        let session = hosted_in(&host, &handle, Provider::Claude, &repository);
+
+        let answering = answering(&host, 0);
+        answering.work().seeded = true;
+        answering.tick(&host).unwrap();
+
+        let key = (session, req.id.clone());
+        let turn = Turn {
+            firing: Uuid::new_v4(),
+            shown: Default::default(),
+            prompts: vec![("P1".into(), key, req)],
+        };
+        answering
+            .work()
+            .ledger
+            .begin(enabled.id, turn, now().unwrap());
+
+        super::super::service::enabled(&host, enabled.id, enabled.revision, false, false).unwrap();
+        answering.tick(&host).unwrap();
+
+        let decisions = shared_registry
+            .lock()
+            .unwrap()
+            .prompt_decisions(Some(enabled.id), Some(session), 10)
+            .unwrap();
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(decisions[0].outcome, Outcome::Withdrawn);
+        assert!(answering.work().ledger.due(now().unwrap()).is_empty());
+
+        host.services().set_prompt_answering(None);
+        handle.close().unwrap();
     }
 }

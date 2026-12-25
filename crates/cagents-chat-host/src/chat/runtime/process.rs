@@ -526,12 +526,29 @@ pub(super) fn next_newline(bytes: &[u8], scanned: &mut usize) -> Option<usize> {
     }
 }
 
-/// One serialized frame waiting for the provider's stdin.
+/// A command whose acknowledgement waits until its staged write reaches the
+/// provider transport.
+pub(super) enum FlushedCommand {
+    Acknowledge {
+        /// Declared before `hold_written` so dropping an unflushed command
+        /// disconnects `reply` before releasing the courier caller's `written`
+        /// signal, preserving the ordering expected by `begin_courier_prompt`.
+        reply: super::CommandReply,
+        /// Boxed so `FlushedCommand` stays compact for ordinary writes.
+        review_note: Option<Box<super::Item>>,
+        hold_written: Option<crossbeam_channel::Sender<()>>,
+    },
+    /// Notifies a deferred courier steer caller once its write has flushed.
+    NotifyWritten(crossbeam_channel::Sender<()>),
+}
+
+/// One serialized frame waiting for the provider's stdin or WebSocket.
 pub(super) struct QueuedWrite {
     pub(super) bytes: Vec<u8>,
     /// See [`super::super::protocol::Adapter::expendable_write`].
     pub(super) expendable: bool,
     pub(super) queued_turn: Option<QueuedPromptWrite>,
+    pub(super) on_flush: Vec<FlushedCommand>,
 }
 
 pub(super) struct QueuedPromptWrite {

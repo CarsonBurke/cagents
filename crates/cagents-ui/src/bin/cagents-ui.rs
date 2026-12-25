@@ -7,6 +7,8 @@ use cagents::instance::{
     STARTUP_ERROR_MODE as STARTUP_ERROR, STARTUP_UPDATE_MODE as STARTUP_UPDATE,
     STARTUP_WAIT_MODE as STARTUP_WAIT,
 };
+use cagents::window_words::{Facts, Inherited, Program, Word};
+use cagents_ui::take_over::{self, Hold, Succession, Words};
 use cagents_ui_kit::design::space;
 use cosmic::{Core, app::cosmic::Cosmic, iced};
 
@@ -31,6 +33,8 @@ enum StartupTrouble {
     OpenElsewhere,
     /// The disk had no room for what opening it writes.
     DiskFull,
+    /// Only a newer release can use what is saved here.
+    NewerStore,
     /// An update stopped partway, and no daemon starts until it is abandoned.
     UpdateInterrupted,
     /// The same of an update from before a restart, unless another computer
@@ -39,11 +43,12 @@ enum StartupTrouble {
 }
 
 impl StartupTrouble {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Failed,
         Self::StillStarting,
         Self::OpenElsewhere,
         Self::DiskFull,
+        Self::NewerStore,
         Self::UpdateInterrupted,
         Self::UpdateFromAnotherBoot,
     ];
@@ -55,7 +60,7 @@ impl StartupTrouble {
             .is_some_and(cagents::instance::state_claim::StateInUse::served_elsewhere)
         {
             Self::OpenElsewhere
-        } else if let Some(trouble) = Self::of_update(error) {
+        } else if let Some(trouble) = Self::of_start(error) {
             trouble
         } else if cagents::instance::is_daemon_still_starting(error) {
             Self::StillStarting
@@ -64,10 +69,13 @@ impl StartupTrouble {
         }
     }
 
-    fn of_update(error: &(dyn std::error::Error + 'static)) -> Option<Self> {
+    /// The trouble that kept the background service from starting, if it was
+    /// named.
+    fn of_start(error: &(dyn std::error::Error + 'static)) -> Option<Self> {
         use cagents::terminal::HostedTerminalStartError;
         std::iter::successors(Some(error), |&error| error.source()).find_map(|error| {
             match error.downcast_ref::<HostedTerminalStartError>()? {
+                HostedTerminalStartError::NewerStore => Some(Self::NewerStore),
                 HostedTerminalStartError::UpdateInterrupted => Some(Self::UpdateInterrupted),
                 HostedTerminalStartError::UpdateFromAnotherBoot => {
                     Some(Self::UpdateFromAnotherBoot)
@@ -84,6 +92,7 @@ impl StartupTrouble {
             Self::StillStarting => "--still-starting",
             Self::OpenElsewhere => "--open-elsewhere",
             Self::DiskFull => "--disk-full",
+            Self::NewerStore => "--newer-store",
             Self::UpdateInterrupted => "--update-interrupted",
             Self::UpdateFromAnotherBoot => "--update-from-another-boot",
         }
@@ -131,6 +140,11 @@ impl StartupTrouble {
                 vec![
                     "Everything saved so far is kept, and opens again once there is space.",
                 ],
+            ),
+            Self::NewerStore => (
+                "cagents has to be updated to open",
+                "A newer version of cagents saved your projects and chats, and this version can't open them. Nothing was changed.".to_owned(),
+                vec!["Install the latest version of cagents, then choose Retry."],
             ),
             Self::UpdateInterrupted => (
                 "An update was interrupted",
@@ -182,7 +196,11 @@ pub(crate) fn main() -> std::process::ExitCode {
 pub(crate) fn main_with_before_start(
     before_start: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
 ) -> std::process::ExitCode {
+    // Before anything else opens a descriptor that could have the number of
+    // one that was handed over.
     // SAFETY: first statements of main, before any thread exists.
+    let inherited = unsafe { Inherited::take() };
+    // SAFETY: as above.
     unsafe {
         cagents::account::detach_inherited_selections();
         cagents::agent::detach_session_environment();
@@ -218,6 +236,11 @@ pub(crate) fn main_with_before_start(
             || argument == STARTUP_WAIT
             || argument == COMPONENT_GALLERY
     });
+    if arguments.first().map(String::as_str) == Some(cagents::instance::WATCH_WINDOW_MODE) {
+        cagents::instance::install_panic_hook(PRODUCT);
+        cagents::instance::install_tracing(PRODUCT, DEFAULT_LOG_FILTER);
+        return report(watch_window(inherited, &arguments[1..]));
+    }
     if standalone {
         cagents::instance::install_panic_hook(PRODUCT);
         cagents::instance::install_tracing(PRODUCT, DEFAULT_LOG_FILTER);
@@ -257,6 +280,11 @@ pub(crate) fn main_with_before_start(
         Ok(None) => return std::process::ExitCode::SUCCESS,
         Err(error) => return report(Err(error)),
     };
+    #[cfg(target_os = "linux")]
+    if inherited.wayland.is_none() && inherited.words.is_none() {
+        // SAFETY: no thread has been started yet.
+        unsafe { cagents_ui::window_keeper::become_keeper(&arguments, &inherited) };
+    }
     #[cfg(target_os = "macos")]
     if let Err(error) = cagents::instance::connect_ui_launcher() {
         return report(Err(error.into()));
@@ -304,7 +332,7 @@ pub(crate) fn main_with_before_start(
     }));
 
     #[cfg(target_os = "linux")]
-    let _browser_cleanup = cagents_ui::browser::ProcessShutdown;
+    let browser_cleanup = cagents_ui::browser::ProcessShutdown;
     let send_diagnostics = cagents::diagnostics::start_chat_send_writer()
         .inspect_err(|_| eprintln!("{PRODUCT}: chat send diagnostics are unavailable"))
         .ok();
@@ -312,10 +340,23 @@ pub(crate) fn main_with_before_start(
         std::thread::spawn(ask);
     }
     let caller_reports_startup_failure = options.caller_reports_startup_failure;
-    let result = run(options, false);
+    let result = run(options, inherited, false);
     drop(send_diagnostics);
+    if let Err(error) = &result
+        && error.is::<take_over::Told>()
+    {
+        tracing::warn!(%error, "this program can't have the window");
+        return std::process::ExitCode::FAILURE;
+    }
     // Whatever ended startup explains itself from here; the wait is over.
     cagents::instance::dismiss_startup_wait_notice();
+    #[cfg(target_os = "linux")]
+    if result.is_err() && cagents_ui::window_keeper::is_gone() {
+        tracing::error!("the window's keeper ended; opening the window without one");
+        drop(browser_cleanup);
+        let error = cagents_ui::window_keeper::go_on_alone(&arguments);
+        tracing::error!(%error, "could not open the window again");
+    }
     match &result {
         Err(error) if cagents::instance::is_update_in_progress(error.as_ref()) => {
             // Expected coordinator ownership is not a crash. Preserve the
@@ -710,10 +751,31 @@ fn prepare_device(caller_reports_startup_failure: bool) -> std::io::Result<()> {
     if caller_reports_startup_failure {
         return cagents::device::prepare();
     }
+    with_wait_notice(
+        StartupWaitKind::Device(device.name.clone()),
+        cagents::device::prepare,
+    )
+    .unwrap_or_else(|| Err(std::io::Error::other("connecting to the device panicked")))
+}
+
+/// Replaces a version that a package manager put this one over, whose service
+/// and windows may still be running.
+fn finish_package_upgrade() -> Result<(), Box<dyn std::error::Error>> {
+    with_wait_notice(
+        StartupWaitKind::Update,
+        cagents::update::finish_package_upgrade,
+    )
+    .ok_or("switching to the installed version panicked")??;
+    Ok(())
+}
+
+/// What `work` returns, or `None` if it panicked. If it takes a while, a
+/// notice says what the window waits for.
+fn with_wait_notice<T: Send>(kind: StartupWaitKind, work: impl FnOnce() -> T + Send) -> Option<T> {
     std::thread::scope(|scope| {
         let (done, finished) = std::sync::mpsc::channel();
-        let connecting = scope.spawn(move || {
-            let result = cagents::device::prepare();
+        let working = scope.spawn(move || {
+            let result = work();
             let _ = done.send(());
             result
         });
@@ -722,11 +784,9 @@ fn prepare_device(caller_reports_startup_failure: bool) -> std::io::Result<()> {
         {
             // Shown from this thread, which outlives startup: the notice
             // ends with the thread that started it.
-            show_startup_wait_notice(StartupWaitKind::Device(device.name.clone()));
+            show_startup_wait_notice(kind);
         }
-        connecting
-            .join()
-            .unwrap_or_else(|_| Err(std::io::Error::other("connecting to the device panicked")))
+        working.join().ok()
     })
 }
 
@@ -745,11 +805,55 @@ fn probe_first_frame() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(i32::from(written.is_err()));
     });
     let options = parse(&[])?.expect("default window options");
-    run(options, true)?;
+    run(options, Inherited::default(), true)?;
     Err("UI exited before presenting its first frame".into())
 }
 
-fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std::error::Error>> {
+/// Sees to the next program of the window that `arguments` open.
+fn watch_window(
+    inherited: Inherited,
+    arguments: &[String],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let words = inherited.words.ok_or("no window to watch")?;
+    let again = Program {
+        program: cagents::process::current_executable()?,
+        arguments: arguments.to_vec(),
+    };
+    cagents::window_host::watch(words, &again, inherited.tried);
+    Ok(())
+}
+
+fn run(
+    options: Options<'_>,
+    inherited: Inherited,
+    first_frame_probe: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let host = match &inherited.words {
+        Some(words) => Some(cagents::window_words::on(words.try_clone()?)?.0),
+        None => None,
+    };
+    let takes_over = options.take_over;
+    open(options, inherited, first_frame_probe).map_err(|error| {
+        // A keeper has no window yet that would go on without its first
+        // program, so the person has to hear of that one.
+        let host = host.filter(|_| takes_over);
+        let told = error.is::<take_over::NotOurs>()
+            || host.is_some_and(|host| host.say(Word::Cant(error.to_string())).is_ok());
+        if told && !cagents::instance::ui_window_opened() {
+            take_over::Told(error).into()
+        } else {
+            error
+        }
+    })
+}
+
+/// Opens the window, or takes it over from another program, and runs until it
+/// closes.
+fn open(
+    options: Options<'_>,
+    inherited: Inherited,
+    first_frame_probe: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let Options {
         new_window,
         slot,
@@ -758,6 +862,7 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
         device_window_scoped,
         restore_policy,
         caller_reports_startup_failure,
+        take_over: takes_over,
     } = options;
     cagents::instance::initialize_window_restore_policy(restore_policy)?;
     let _device_cleanup = cagents::device::Cleanup;
@@ -778,8 +883,10 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
             tracing::warn!(%error, slot, "could not mark this window's saved state as in use");
         }
     }
-    prepare_device(caller_reports_startup_failure)?;
+    // A program that takes a window over shows nothing before it has it.
+    prepare_device(caller_reports_startup_failure || takes_over)?;
     if !first_frame_probe
+        && !takes_over
         && !cagents::device::is_remote()
         && let Some(executable) = cagents::control::staged_ui_executable(
             #[cfg(target_os = "macos")]
@@ -791,7 +898,33 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
         // Preserve the original window arguments and any inherited pipe.
         let mut command = std::process::Command::new(executable);
         command.args(std::env::args_os().skip(1));
+        inherited.hand_on(&mut command);
         return Err(command.exec().into());
+    }
+    if let Some(how) = &inherited.crashed {
+        tracing::warn!(%how, "this window's program is started again");
+    }
+    // The program before it in this window ended without having been asked to,
+    // and may not be gone yet.
+    let follows_another = takes_over || inherited.crashed.is_some() || inherited.tried.is_some();
+    // A keeper speaks with every program of its window, also with one that
+    // takes nothing over.
+    let keeper = inherited.wayland.is_some();
+    let mut words = match inherited.words {
+        Some(words) if takes_over || keeper => {
+            let (speaker, listener) = cagents::window_words::on(words)?;
+            Some(Words {
+                speaker,
+                listener,
+                keeper,
+            })
+        }
+        _ if takes_over => return Err("there is no window to take over".into()),
+        _ => None,
+    };
+    #[cfg(target_os = "linux")]
+    if let Some(display) = inherited.wayland {
+        cagents_ui::window_keeper::draw_behind(display);
     }
     // An application opened from the Dock may hold 256 descriptors, and a
     // process may watch only a twelfth as many directories, which is less than
@@ -801,22 +934,17 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
     cagents::descriptor_limit::raise();
     let fixture =
         cfg!(feature = "latency-harness") && std::env::var_os("CAGENTS_LATENCY_OUTPUT").is_some();
+    // Before this window is one of those that close for it.
+    if !fixture
+        && !first_frame_probe
+        && !cagents::device::is_remote()
+        && restore_policy != cagents::instance::WindowRestorePolicy::ExistingOnly
+    {
+        finish_package_upgrade()?;
+    }
     #[cfg(target_os = "linux")]
     let gpu_wake = std::cell::RefCell::new(None);
-    let startup = (|| -> Result<_, Box<dyn std::error::Error>> {
-        let mut notice_shown = false;
-        let lease =
-            cagents::instance::WindowLease::acquire_waiting(new_window, slot, &mut |waited| {
-                if notice_shown || waited < STARTUP_WAIT_NOTICE_DELAY {
-                    return;
-                }
-                notice_shown = true;
-                show_startup_wait_notice(StartupWaitKind::Daemon);
-            })?;
-        if !first_frame_probe && let Some(dirs) = cagents::instance::project_dirs() {
-            cagents_ui_kit::editor::unsaved::keep_in(dirs.data_dir().join("unsaved-edits"));
-        }
-        // Only the process that owns the window should start renderer preparation.
+    let prepare_renderer = || {
         #[cfg(target_os = "linux")]
         if !first_frame_probe {
             *gpu_wake.borrow_mut() = cagents_ui::gpu_wake::start();
@@ -832,6 +960,37 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
         {
             tracing::debug!(%error, "Could not read the fonts ahead");
         }
+    };
+    let facts = match &mut words {
+        Some(words) if takes_over => {
+            // The window stands still for whatever is only done once it is
+            // this program's.
+            prepare_renderer();
+            let own = take_over::own_tree().ok_or("this program belongs to no version")?;
+            words.take(&own)?
+        }
+        _ => Facts::new(),
+    };
+    let startup = (|| -> Result<_, Box<dyn std::error::Error>> {
+        let lease = if let (true, Some(slot)) = (follows_another, slot) {
+            take_over::lease(slot, take_over::FAILED)?
+        } else {
+            let mut notice_shown = false;
+            cagents::instance::WindowLease::acquire_waiting(new_window, slot, &mut |waited| {
+                if notice_shown || waited < STARTUP_WAIT_NOTICE_DELAY {
+                    return;
+                }
+                notice_shown = true;
+                show_startup_wait_notice(StartupWaitKind::Daemon);
+            })?
+        };
+        if !first_frame_probe && let Some(dirs) = cagents::instance::project_dirs() {
+            cagents_ui_kit::editor::unsaved::keep_in(dirs.data_dir().join("unsaved-edits"));
+        }
+        // Otherwise only the process that owns the window starts this.
+        if !takes_over {
+            prepare_renderer();
+        }
         let device_source = if device_window_scoped && source.is_some() {
             source.map(str::to_owned)
         } else {
@@ -844,7 +1003,7 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
         )?;
         cagents_ui_kit::ui_trace::startup("window lease taken");
         let (activation_tx, activation_rx) = async_channel::unbounded();
-        let listener = cagents::instance::UiActivationListener::bind(activation_tx)?;
+        let listener = cagents::instance::UiActivationListener::bind(activation_tx.clone())?;
         if !fixture && !first_frame_probe {
             if restore_policy == cagents::instance::WindowRestorePolicy::ExistingOnly {
                 // A recovery relaunch observes the daemon the coordinator
@@ -872,8 +1031,10 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
             tracing::warn!(%error, "SIGUSR2 won't take the graphics device away");
         }
         // Where only a window that is saved already may open, as while an
-        // update is undone, its files stay as they are.
+        // update is undone, or where another program can still go on with
+        // them, its files stay as they are.
         let repair = !first_frame_probe
+            && !takes_over
             && restore_policy != cagents::instance::WindowRestorePolicy::ExistingOnly;
         let opening = (!first_frame_probe && !fixture)
             .then(cagents_ui::session::SessionRuntime::default_database_path)
@@ -901,17 +1062,31 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
         let restored = restored?;
         cagents_ui_kit::ui_trace::startup("workspace read");
         Ok((
-            lease,
-            (listener, activation_rx),
+            Hold::of(lease, listener, activation_tx),
+            activation_rx,
             restored,
             termination,
             opening,
         ))
     })();
-    let (_application_lease, activation, restored, termination, opening) = startup?;
+    let (hold, activation_rx, mut restored, termination, opening) = startup?;
+    // Outlives the application, which writes to the window's stores as it ends.
+    let hold = std::sync::Arc::new(hold);
+    let host = words.as_ref().map(|words| words.speaker.clone());
+    if cagents_ui::app::window_of(&facts).is_some_and(|window| !window.focused) {
+        iced::window::open_in_background();
+    }
+    if !first_frame_probe && !fixture {
+        restored.succession = Some(Succession::of(
+            std::sync::Arc::clone(&hold),
+            opening.clone(),
+            inherited.tried,
+            words,
+            facts,
+        )?);
+    }
     let restored = std::cell::RefCell::new(Some(restored));
     let shown = std::cell::RefCell::new(opening.clone());
-    let activation = Some(activation);
 
     // The pinned COSMIC run helper does not wire its scale_factor callback
     // into iced. Build the daemon through the public shell API so interface
@@ -933,11 +1108,10 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
         request_resize_events: false,
         ..iced::Settings::default()
     };
-    let activation_rx = activation.as_ref().map(|(_, rx)| rx.clone());
-    let _activation = activation;
     let ended = iced::daemon(
         move || {
-            let window_settings = iced::window::Settings {
+            let startup = restored.borrow_mut().take().expect("UI initialized once");
+            let window_settings = startup.placed(iced::window::Settings {
                 size: iced::Size::new(1440.0, 900.0),
                 min_size: Some(iced::Size::new(900.0, 600.0)),
                 // AppKit keeps its titlebar, transparent over the
@@ -948,6 +1122,9 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
                 transparent: cagents_ui::window_system::main_window_transparent(),
                 resize_border: cagents_ui_kit::design::WINDOW_RESIZE_BORDER as u32,
                 exit_on_close_request: false,
+                // The window it takes the place of stays in sight until this
+                // one has something to show.
+                visible: !takes_over,
                 // The startup task runs alongside window creation. Supply the
                 // icon here so no update can be dropped before the window opens.
                 icon: Some(cagents_ui::app::application_window_icon()),
@@ -965,12 +1142,28 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
                     fullsize_content_view: true,
                 },
                 ..iced::window::Settings::default()
+            });
+            let mode = if window_settings.fullscreen {
+                iced::window::Mode::Fullscreen
+            } else {
+                iced::window::Mode::Windowed
             };
             let (window, open) = iced::window::open(window_settings);
+            if let Some(host) = host.clone() {
+                iced::runtime::frame::after_next(window, move || {
+                    let _ = host.say(Word::Show);
+                });
+            }
+            let open = if takes_over {
+                open.then(move |window| {
+                    iced::window::set_mode(window, mode).chain(iced::Task::done(window))
+                })
+            } else {
+                open
+            };
             let mut core = Core::default();
             core.set_main_window_id(Some(window));
-            let startup = restored.borrow_mut().take().expect("UI initialized once");
-            let (shell, initialize) = Shell::init((core, (activation_rx.clone(), startup)));
+            let (shell, initialize) = Shell::init((core, (Some(activation_rx.clone()), startup)));
             let opened = if first_frame_probe {
                 open.discard()
             } else {
@@ -1019,6 +1212,7 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
     if let Some(opening) = opening {
         opening.over();
     }
+    drop(hold);
     Ok(ended?)
 }
 
@@ -1547,6 +1741,15 @@ mod startup_trouble_tests {
         assert_eq!(StartupTrouble::of(&daemon), StartupTrouble::DiskFull);
         let error: Box<dyn std::error::Error> = "no such file".into();
         assert_eq!(StartupTrouble::of(error.as_ref()), StartupTrouble::Failed);
+    }
+
+    #[test]
+    fn what_a_newer_version_saved_asks_for_that_version() {
+        let error: Box<dyn std::error::Error> =
+            cagents::terminal::HostedTerminalStartError::NewerStore.into();
+        let trouble = StartupTrouble::of(error.as_ref());
+        assert_eq!(trouble, StartupTrouble::NewerStore);
+        assert_eq!(trouble.action(), "Retry");
     }
 
     #[test]

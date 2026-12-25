@@ -24,11 +24,11 @@ use thiserror::Error;
 
 use crate::{
     model::{
-        BootId, BrowserRestoreFidelity, BrowserSession, CardId, CardKind, CardState, Cards,
-        ChannelId, Existence, HostSessionProof, KeptChatDraft, OperationId, ProjectChannel,
-        ProjectId, ProjectState, SavedQueue, TerminalContinuity, TerminalId, TerminalSession,
-        Tombstone, TranscriptMetadata, WorkspaceDestination, WorkspaceId, WorkspaceState,
-        WorktreeId, WorktreeState, normalize_project_channels,
+        BootId, BrowserRestoreFidelity, BrowserSession, CardId, CardKind, CardState, ChannelId,
+        Existence, HostSessionProof, KeptChatDraft, OperationId, ProjectChannel, ProjectId,
+        ProjectState, SavedQueue, TerminalContinuity, TerminalId, TerminalSession, Tombstone,
+        TranscriptMetadata, WorkspaceDestination, WorkspaceId, WorkspaceState, WorktreeId,
+        WorktreeState, normalize_project_channels,
     },
     secure_file::{
         migrate_existing_private_file, prepare_private_directory, validate_and_privatize_open_file,
@@ -38,8 +38,9 @@ use crate::{
 
 pub use crate::project_sessions::SavedSessionOwner;
 pub use crate::repository::{PendingOperation, PendingOperationStatus};
+pub use carried::{Carried, CarriedBarrier, CarriedKey, CarriedState};
 #[cfg(feature = "ui")]
-pub(crate) use damaged::{is_damaged, replace_damaged};
+pub(crate) use damaged::replace_damaged;
 pub use project_owners::{add_saved_owners, read_project_session_owners};
 #[cfg(feature = "ui")]
 pub use pull_request_memory::{PullRequestMemoryStore, RememberedList};
@@ -1114,6 +1115,38 @@ impl StateStore {
         Ok(())
     }
 
+    /// The generation `workspace` is stored at, and what the save that made it
+    /// says of [`Carried`].
+    fn carried_mark(&self, workspace: WorkspaceId) -> Result<(u64, Option<CarriedMark>)> {
+        let mut inner = self.lock_inner()?;
+        ensure_open(&inner)?;
+        // Both of the same save.
+        let transaction = inner.connection.transaction()?;
+        let workspace = workspace.to_string();
+        let generation = transaction
+            .query_row(
+                "SELECT generation FROM workspaces WHERE workspace_id = ?1",
+                [&workspace],
+                |row| row.get(0),
+            )
+            .optional()?
+            .map_or(Ok(0), |generation| {
+                i64_to_u64(generation, "stored generation")
+            })?;
+        Ok((generation, CarriedMark::read(&transaction, &workspace)?))
+    }
+
+    fn set_carried_mark(&self, workspace: WorkspaceId, mark: CarriedMark) -> Result<()> {
+        let mut inner = self.lock_inner()?;
+        ensure_open(&inner)?;
+        let transaction = inner
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        mark.write(&transaction, &workspace.to_string())?;
+        transaction.commit()?;
+        Ok(())
+    }
+
     pub fn load_window_view(&self) -> Result<Option<String>> {
         let inner = self.lock_inner()?;
         ensure_open(&inner)?;
@@ -1485,6 +1518,7 @@ impl StateStore {
         )?
         .generation;
         let generation = next_generation(base.workspace, "workspace", workspace)?;
+        CarriedMark::follow(&transaction, &workspace_id, base.workspace, generation)?;
         transaction.execute(
             "UPDATE workspaces SET generation=?1,updated_at_unix_ms=?2 WHERE workspace_id=?3",
             params![
@@ -2190,6 +2224,7 @@ impl StateStore {
         }
         set_metadata(&transaction, &receipt_key, &digest)?;
         let next = next_generation(generation, "workspace", copy.workspace)?;
+        CarriedMark::follow(&transaction, &workspace, generation, next)?;
         transaction.execute("UPDATE workspaces SET generation = ?1, updated_at_unix_ms = ?2 WHERE workspace_id = ?3", params![u64_to_i64(next, "workspace generation")?, now_unix_ms(), &workspace])?;
         let mut card_generations = existing
             .into_iter()
@@ -2701,6 +2736,7 @@ impl StateStore {
             schema_version: manifest.schema_version,
             id: manifest.id,
             generation: manifest.generation,
+            carried: None,
             existence: manifest.existence,
             cards: cards.into(),
             focused: manifest.focused,
@@ -2739,78 +2775,11 @@ impl StateStore {
             pending_chat_admissions: manifest.pending_chat_admissions,
             pending_terminal_creations: manifest.pending_terminal_creations,
         };
-        let open_chats = open_chat_sessions(&state.cards);
-        let shown_or_unrestored =
-            |id: &CardId| open_chats.contains_key(id) || unrestored.contains_key(id);
-        state.chat_draft_deliveries.retain(|id, delivery| {
-            open_chats.get(id).map_or_else(
-                || unrestored.contains_key(id),
-                |session| delivery.matches_session(session),
-            ) && state
-                .chat_drafts
-                .get(id)
-                .is_some_and(|text| delivery.matches_draft(text))
-                && state
-                    .chat_draft_attachments
-                    .get(id)
-                    .is_none_or(Vec::is_empty)
-        });
-        state.chat_drafts_sending.retain(|id, _| {
-            shown_or_unrestored(id)
-                && (state.chat_drafts.contains_key(id)
-                    || state.chat_draft_attachments.contains_key(id))
-        });
-
+        let open_chats = state.cards.open_chats();
         state
             .pending_chat_admissions
             .retain(|id, source| open_chats.get(id).is_some_and(|open| **open == *source));
-        state
-            .chat_update_held
-            .retain(|id, held| shown_or_unrestored(id) && !held.is_empty());
-        state
-            .chat_unconfirmed
-            .retain(|id, messages| shown_or_unrestored(id) && !messages.is_empty());
-        state.chat_waiting_messages.retain(|id, queue| {
-            let source = open_chats.get(id);
-            if source.is_none() && !unrestored.contains_key(id) {
-                return false;
-            }
-            queue.restored = queue
-                .restored
-                .take()
-                .filter(|receipt| source.is_none_or(|source| receipt.source == source.id));
-            !queue.is_empty()
-        });
-        // A choice applies only to the draft it was made in. A replacement
-        // committed before the snapshot that would have dropped the choice
-        // does not inherit it.
-        state.chat_draft_models.retain(|id, model| {
-            open_chats.get(id).map_or_else(
-                || unrestored.contains_key(id),
-                |session| model.applies_to(session),
-            )
-        });
-        for (origin, draft) in &mut state.kept_chat_drafts {
-            if draft
-                .confirmed_waiting
-                .as_ref()
-                .and_then(|proof| proof.receipt_key())
-                .is_some_and(|receipt| {
-                    state
-                        .returned_chat_queues
-                        .get(origin)
-                        .is_some_and(|queues| queues.contains_key(&receipt))
-                })
-            {
-                draft.confirmed_waiting = None;
-                draft.waiting.clear();
-            }
-        }
-        // A closed chat's draft waits for that chat to reopen as another card.
-        state
-            .kept_chat_drafts
-            .retain(|id, draft| !open_chats.contains_key(id) || draft.keeps_queue_at_origin());
-        crate::model::KeptChatDraft::retain_recent(&mut state.kept_chat_drafts, now_unix_ms());
+        state.settle_unsent(|card| unrestored.contains_key(card), now_unix_ms());
         if !warnings.is_empty() {
             retarget_dropped_cards(&mut state);
         }
@@ -3147,16 +3116,7 @@ impl StateStore {
     pub fn shutdown(&self) -> Result<()> {
         let mut inner = self.lock_inner()?;
         ensure_open(&inner)?;
-        let transaction = inner
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        set_metadata(&transaction, "clean_shutdown", "1")?;
-        set_metadata(
-            &transaction,
-            "last_shutdown_unix_ms",
-            &now_unix_ms().to_string(),
-        )?;
-        transaction.commit()?;
+        mark_clean_shutdown(&mut inner.connection)?;
         // Fold the WAL back into the database and reset it to zero length.
         // Without this the sidecar keeps its high-water mark forever — a 400 KB
         // database was shipping a 4 MB WAL — and a checkpoint failure is not
@@ -3400,6 +3360,16 @@ const COMPACT_TERMINAL_ARCHIVE: &str = "kind_tag = 'terminal'
         AND json_type(content_json, '$.continuity') IS NULL
     ELSE 0 END";
 
+/// Whether SQLite found the file itself damaged, rather than something wrong
+/// with what is stored in it.
+pub(crate) fn is_damaged(error: &StoreError) -> bool {
+    match error {
+        StoreError::Card { error, .. } => is_damaged(error),
+        StoreError::Sqlite(error) => crate::damaged_database::is_damage(error),
+        _ => false,
+    }
+}
+
 fn sqlite_sidecar_path(path: &Path, suffix: &str) -> PathBuf {
     let mut sidecar = path.as_os_str().to_os_string();
     sidecar.push(suffix);
@@ -3450,6 +3420,18 @@ fn prepare_private_database(path: &Path) -> io::Result<()> {
             .open(path)?;
         validate_and_privatize_open_file(path, &file)?;
     }
+    Ok(())
+}
+
+fn mark_clean_shutdown(connection: &mut Connection) -> Result<()> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    set_metadata(&transaction, "clean_shutdown", "1")?;
+    set_metadata(
+        &transaction,
+        "last_shutdown_unix_ms",
+        &now_unix_ms().to_string(),
+    )?;
+    transaction.commit()?;
     Ok(())
 }
 

@@ -21,7 +21,7 @@ use crate::digest::sha256_hex;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::OpenOptions,
-    io::{self, Read, Write},
+    io::{self, Read},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
@@ -1573,9 +1573,7 @@ impl Cache {
         Ok(())
     }
 
-    /// Replaces the file with `document`, whole: written to a private
-    /// temporary sibling and renamed over the original. The caller holds the
-    /// lock.
+    /// Replaces the file with `document`, whole. The caller holds the lock.
     fn write(&self, document: &Document) -> io::Result<()> {
         let bytes = serde_json::to_vec(document).map_err(io::Error::other)?;
         if bytes.len() as u64 > MAX_BYTES {
@@ -1584,15 +1582,7 @@ impl Cache {
                 "the account usage update is too large; the existing cache was preserved",
             ));
         }
-        let mut temporary = tempfile::Builder::new()
-            .prefix(".account-usage.")
-            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))
-            .tempfile_in(&self.directory)?;
-        temporary.write_all(&bytes)?;
-        temporary.as_file().sync_all()?;
-        temporary
-            .persist(self.path())
-            .map_err(|error| error.error)?;
+        crate::secure_file::replace_private_file(&self.path(), &bytes)?;
         Ok(())
     }
 

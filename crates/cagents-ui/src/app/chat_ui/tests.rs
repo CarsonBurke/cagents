@@ -7115,6 +7115,36 @@ fn a_seek_uses_the_history_extent_after_an_in_flight_provider_page() {
     assert!(runtime.commands.in_flight().unwrap().seeks());
 }
 
+/// Asking again can only fail again, until a message resumes the chat.
+#[test]
+fn history_a_paused_chat_lacks_says_why_instead_of_offering_a_retry() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, handle) = reader_waiting_at_the_start(&mut app);
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.exited = true;
+        snapshot.provider_parked = true;
+    });
+    let refusal = chat::failure::HISTORY_NOT_KEPT_PAUSED;
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .scroll_memory
+        .request_edge(None, scroll::Edge::Start);
+    settle(&mut app, card, Err(refusal.into()));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.failed_history_seek(), Some(view::Sought::Start));
+    assert_eq!(runtime.history_kept_back(), Some(refusal));
+    // It is said where they look, and not beneath the message box as well.
+    assert_ne!(runtime.composer_note(), Some(refusal));
+
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.exited = false;
+        snapshot.provider_parked = false;
+    });
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.failed_history_seek(), Some(view::Sought::Start));
+    assert_eq!(runtime.history_kept_back(), None);
+}
+
 #[test]
 fn a_failed_page_pauses_a_history_seek_until_the_reader_retries() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
@@ -9401,11 +9431,13 @@ fn listed_candidate() -> (Cagents, CardId, Target, crate::model::TerminalId) {
         generation,
         board::Watch::Board {
             version: board::BoardVersion {
-                daemon: Arc::new(crate::model::HostSessionProof {
-                    host_session_id: crate::model::HostSessionId::new("host"),
-                    boot_id: crate::model::BootId::new("boot"),
-                    host_incarnation: crate::model::HostIncarnation::new("one"),
-                }),
+                daemon: Arc::new(crate::model::DaemonRun::from(
+                    crate::model::HostSessionProof {
+                        host_session_id: crate::model::HostSessionId::new("host"),
+                        boot_id: crate::model::BootId::new("boot"),
+                        host_incarnation: crate::model::HostIncarnation::new("one"),
+                    },
+                )),
                 revision: 1,
             },
             board: Arc::new(crate::work::Board {
@@ -12471,7 +12503,7 @@ pub(super) fn draft_chat_in(app: &mut Cagents, provider: Provider, directory: &P
     card
 }
 
-pub(super) fn chat_runtime(app: &Cagents, card: CardId) -> &Runtime {
+pub(in crate::app) fn chat_runtime(app: &Cagents, card: CardId) -> &Runtime {
     match app.cards.get(&card) {
         Some(CardRuntime::Chat(runtime)) => runtime,
         _ => panic!("the card holds a chat"),
@@ -12484,6 +12516,15 @@ pub(in crate::app) fn chat_runtime_mut(app: &mut Cagents, card: CardId) -> &mut 
         Some(CardRuntime::Chat(runtime)) => runtime,
         _ => panic!("the card holds a chat"),
     }
+}
+
+/// Lets the chat in `card` be forked, unless a turn is under way in it, as
+/// `busy` says.
+pub(in crate::app) fn set_forkable(app: &mut Cagents, card: CardId, busy: bool) {
+    let snapshot = Arc::make_mut(&mut chat_runtime_mut(app, card).snapshot);
+    snapshot.ready = true;
+    snapshot.capabilities.branch = true;
+    snapshot.busy = busy;
 }
 
 /// A fresh test app holding the chat `open` makes, with its card and target.
@@ -16360,7 +16401,10 @@ fn enter_while_a_pane_changes_says_what_it_waits_for() {
             &connecting,
             "Connecting to this chat. Try sending in a moment; your message is kept.",
         ),
-        (&closing, "This chat is closing, so it can't take messages."),
+        (
+            &closing,
+            "This chat is closing, so it can't take messages. Your message is kept for when you open it again.",
+        ),
     ];
     for (phase, said) in cases {
         for press in ["Enter", "Send"] {
@@ -17661,9 +17705,10 @@ fn loading_device_paste(
 ) -> attachment_inserts::Work<draft_input::Image> {
     let runtime = app.chat_runtime_mut(target).unwrap();
     let job = runtime.begin_image_paste();
-    runtime
-        .attachment_inserts
-        .keep_source(job.id(), attachment_inserts::Source::Image(clipboard_png()));
+    runtime.attachment_inserts.keep_source(
+        job.id(),
+        attachment_inserts::Source::Image(clipboard_png().into()),
+    );
     let _ = app.handle_chat_ui(Action::AttachmentProgress(job.id(), 0, 4 << 20));
     job
 }
@@ -21139,11 +21184,11 @@ impl PullRequestSurfaces {
                     generation,
                     crate::work_ui::Watch::Board {
                         version: crate::work_ui::BoardVersion {
-                            daemon: Arc::new(HostSessionProof {
+                            daemon: Arc::new(crate::model::DaemonRun::from(HostSessionProof {
                                 host_session_id: crate::model::HostSessionId::new("host"),
                                 boot_id: crate::model::BootId::new("boot"),
                                 host_incarnation: crate::model::HostIncarnation::new("one"),
-                            }),
+                            })),
                             revision: self.revision,
                         },
                         board: Arc::new(crate::work::Board {
@@ -22075,7 +22120,7 @@ fn cancel_confirmation_does_not_cross_a_coalesced_turn_boundary() {
 }
 
 /// Answers the command `card` is waiting on with `result`.
-pub(super) fn settle(app: &mut Cagents, card: CardId, result: Result<(), String>) {
+pub(in crate::app) fn settle(app: &mut Cagents, card: CardId, result: Result<(), String>) {
     let runtime = chat_runtime(app, card);
     let id = runtime
         .commands
@@ -23891,7 +23936,7 @@ fn sending_a_parked_chat_resumes_with_the_composer_intact() {
     assert_eq!(
         runtime.idle_resume,
         Some((
-            attempt.target,
+            Some(attempt.target),
             IdleResumeAction::Submit {
                 revision,
                 mode: PromptMode::Send,
@@ -23929,7 +23974,7 @@ fn a_send_refused_during_idle_retirement_resumes_the_original_draft() {
     assert_eq!(
         runtime.idle_resume,
         Some((
-            attempt.target,
+            Some(attempt.target),
             IdleResumeAction::Submit {
                 revision: runtime.revision,
                 mode: PromptMode::Send,
@@ -24358,6 +24403,7 @@ fn non_parked_stopped_auth_disconnected_and_saved_history_keep_recovery_controls
         target,
         Wake::Disconnected("Connection closed".into()),
     )));
+    app.chat_loss_shows_for_test(card);
     assert!(!chat_runtime(&app, card).silently_parked());
     let labels = visible_text(&app, card);
     assert!(
@@ -25909,6 +25955,10 @@ fn stopped_and_disconnected_cards_label_an_action_that_works() {
     runtime.disconnected = false;
     Arc::make_mut(&mut runtime.snapshot).session_id = None;
     let offer = runtime.stopped(false, false);
+    assert!(
+        offer.guidance.ends_with(blocked_recovery::RETRY_OR_FRESH),
+        "{offer:?}"
+    );
     assert_eq!(
         offer.primary,
         Some(("Try again", stopped::Press::Reconnect, true))
@@ -42267,6 +42317,19 @@ pub(in crate::app) fn sent(app: &Cagents, card: CardId) -> Option<String> {
         .find_map(|pending| pending.sent.clone())
 }
 
+/// Holds what is in the composer of `card` for the turn after the one at work.
+pub(in crate::app) fn hold_for_the_next_turn(app: &mut Cagents, card: CardId) {
+    let runtime = chat_runtime(app, card);
+    let (target, handle) = (runtime.target, runtime.handle().unwrap().clone());
+    publish(app, target, &handle, |snapshot| {
+        snapshot.capabilities.queue = false;
+        snapshot.busy = true;
+        snapshot.turn_generation += 1;
+    });
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Queue))));
+    assert!(held(app, card).is_some());
+}
+
 /// What the conversation in `card` holds to send once its provider can
 /// take it.
 pub(in crate::app) fn held(app: &Cagents, card: CardId) -> Option<String> {
@@ -42358,6 +42421,10 @@ fn a_draft_whose_provider_is_missing_names_one_to_choose_instead() {
     assert_eq!(
         chat_runtime(&app, card).error.as_deref(),
         Some(report.as_str())
+    );
+    assert_eq!(
+        chat_runtime(&app, card).missing_cli_provider(),
+        Some(Provider::Codex)
     );
 }
 
@@ -42585,24 +42652,6 @@ fn missing_cli_start_failure_on_existing_chat_does_not_enter_reconnect_loop() {
         Some("Install Claude Code, press Try again above, then send.")
     );
 
-    let stopped = runtime.stopped(false, false);
-    assert_eq!(
-        stopped.guidance,
-        "Claude Code isn't installed on this computer. Install it, then try again."
-    );
-    assert_eq!(
-        stopped.primary,
-        Some((
-            "Install Claude Code",
-            stopped::Press::Install(Provider::Claude),
-            true,
-        ))
-    );
-    assert_eq!(
-        stopped.secondary,
-        Some(("Try again", stopped::Press::Reconnect, true))
-    );
-
     let labels = recovery_labels(app.card_view(card, true, false));
     assert!(
         labels.iter().any(|label| label
@@ -42623,6 +42672,19 @@ fn missing_cli_start_failure_on_existing_chat_does_not_enter_reconnect_loop() {
                 && !label.contains("didn't connect")
                 && label != "Reconnect"
         }),
+        "{labels:?}"
+    );
+
+    // Once Accounts sees the CLI installed, Try again stays available without
+    // offering Install again.
+    app.account_ui.set_cli_for_test(Provider::Claude, true);
+    let labels = recovery_labels(app.card_view(card, true, false));
+    assert!(
+        labels.iter().any(|label| label == "Try again"),
+        "{labels:?}"
+    );
+    assert!(
+        labels.iter().all(|label| label != "Install Claude Code"),
         "{labels:?}"
     );
 
@@ -47909,6 +47971,62 @@ fn stale_pagination_edge_error_from_older_daemon_clears_state_without_showing_an
         Some("Provider history request failed")
     );
     assert_eq!(runtime.page_request, None);
+}
+
+/// What a chat kept as it ended may not be all of it. Going to the rest is no
+/// failure of the chat, which shows its result all the same.
+#[test]
+fn messages_an_ended_chat_did_not_keep_leave_no_failure_on_it() {
+    let (mut app, card, target, handle) = history_app();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.has_later = true;
+        snapshot.history.after = 200;
+    });
+    let ask = |app: &mut Cagents, command, result| {
+        drop(app.chat_send(target, command, false));
+        settle(app, card, result);
+    };
+    let unmarked = |app: &Cagents| {
+        let runtime = chat_runtime(app, card);
+        assert_eq!(runtime.error, None);
+        assert!(runtime.failures.is_empty() && runtime.unplaced_failures.is_empty());
+        assert!(runtime.failure_ui.incidents.is_empty());
+        assert_eq!((runtime.page_request, runtime.sought), (None, None));
+    };
+
+    for refusal in [
+        chat::failure::HISTORY_NOT_KEPT,
+        chat::failure::HISTORY_NOT_KEPT_PAUSED,
+    ] {
+        // Scrolling through the space that stands for them.
+        for index in [200, 230] {
+            ask(&mut app, Command::Seek { index }, Err(refusal.into()));
+            unmarked(&app);
+            assert_eq!(chat_runtime(&app, card).composer_note(), None);
+        }
+        // Home and End are answered, until something else is shown.
+        for (edge, command) in [
+            (scroll::Edge::Start, Command::Seek { index: 0 }),
+            (scroll::Edge::Latest, Command::Refresh),
+        ] {
+            app.chat_runtime_mut(target)
+                .unwrap()
+                .scroll_memory
+                .request_edge(None, edge);
+            ask(&mut app, command, Err(refusal.into()));
+            unmarked(&app);
+            assert_eq!(chat_runtime(&app, card).composer_note(), Some(refusal));
+            ask(&mut app, Command::Seek { index: 300 }, Ok(()));
+            assert_eq!(chat_runtime(&app, card).composer_note(), None);
+        }
+    }
+
+    // Any other reason is a failure.
+    let failure = "The conversation can't be read";
+    ask(&mut app, Command::Seek { index: 200 }, Err(failure.into()));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.error.as_deref(), Some(failure));
+    assert_eq!(runtime.unplaced_failures, [failure]);
 }
 
 #[test]

@@ -344,6 +344,74 @@ fn a_strict_antigravity_lead_delegates_only_children_that_ask() {
     assert!(close(&host, &person, strict.agent.id).unwrap().closed);
 }
 
+/// A conversation kept in a helper reports the same mode as one kept here,
+/// so what else restricts it has to come from its helper.
+#[test]
+fn an_antigravity_lead_in_a_helper_gives_its_children_no_more_than_its_helper_says() {
+    if isolated("host::agent_execution::tests::acp_mode::an_antigravity_lead_in_a_helper_gives_its_children_no_more_than_its_helper_says").is_some() {
+        return;
+    }
+    use crate::agent_execution::permission::{Restriction, Tier};
+
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    install_fixture_scripts(root);
+    install_fixture_provider(root, "agy", "agy");
+    let auto = |id: &str| {
+        let mut request = request.clone();
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!()
+        };
+        spec.provider = Provider::Antigravity;
+        spec.permission_mode = Some("auto".into());
+        request.idempotency_key = id.to_owned();
+        request
+    };
+    let person = Authority::default();
+    let lead = submit(&host, &person, auto("lead")).unwrap();
+    assert_eq!(settled(&host, lead.run.id).state, State::Succeeded);
+    let lead_authority = agent_authority(&host, lead.agent.id);
+    let (record, _) = status(&host, &person, lead.agent.id).unwrap();
+    let Some(HostedSession::Chat(session)) = record.session else {
+        panic!("the fixture made no conversation");
+    };
+    let local = live_chat(&host, &session).unwrap();
+    let (retained, helper) = crate::chat::runtime::Handle::fixture_scripted(
+        &session,
+        Err("the fixture has no account".into()),
+    );
+    helper.script.lock().unwrap().snapshot = local.snapshot(None);
+    let keep_by = |handle: &crate::chat::runtime::Handle| {
+        let mut state = host.lock().unwrap();
+        let record = state.chats.get_mut(&session.id).unwrap();
+        record.set_handle_for_test(handle.clone());
+    };
+    keep_by(&retained);
+    let tier = || {
+        caller_ceiling(&host, &lead_authority)
+            .unwrap()
+            .unwrap()
+            .tier()
+    };
+    assert_eq!(tier(), Tier::AutoRun);
+
+    helper.script.lock().unwrap().delegation_restrictions = vec![Restriction::StrictReview];
+    assert_eq!(tier(), Tier::Ask);
+    let failure = submit(&host, &lead_authority, auto("strict-child")).unwrap_err();
+    assert!(String::from(failure).contains("runs in auto mode with strict review"));
+
+    // One that doesn't say may be restricted by anything.
+    helper.script.lock().unwrap().predates_restrictions = true;
+    assert_eq!(tier(), Tier::Ask);
+    let failure = submit(&host, &lead_authority, auto("untold-child")).unwrap_err();
+    assert!(
+        String::from(failure).contains("runs in auto mode with settings cagents couldn't read")
+    );
+
+    keep_by(&local);
+    assert!(close(&host, &person, lead.agent.id).unwrap().closed);
+}
+
 #[test]
 fn a_sandboxed_antigravity_lead_passes_sandbox_to_its_antigravity_child() {
     if isolated("host::agent_execution::tests::acp_mode::a_sandboxed_antigravity_lead_passes_sandbox_to_its_antigravity_child").is_some() {
@@ -1016,6 +1084,90 @@ done
     }
 }
 
+/// A daemon that was killed leaves no word of how its agents ended. One that
+/// it ran itself ends with it, and then takes its next prompt.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the fixture ends as the system's Python, whose environment Darwin hides"
+)]
+fn a_prompt_reopens_a_chat_once_the_killed_daemons_provider_has_ended() {
+    const NAME: &str = "host::agent_execution::tests::acp_mode::a_prompt_reopens_a_chat_once_the_killed_daemons_provider_has_ended";
+    if isolated(NAME).is_some() {
+        return;
+    }
+    let (killed, mut request, path) = fixture();
+    let root = path.parent().unwrap();
+    install_fixture_scripts(root);
+    install_fixture_provider(root, "muse", "muse");
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!()
+    };
+    spec.provider = Provider::Muse;
+    let person = Authority::default();
+    let accepted = submit(&killed, &person, request.clone()).unwrap();
+    let first = settled(&killed, accepted.run.id);
+    assert_eq!(first.state, State::Succeeded, "{first:?}");
+    let named = || {
+        let session = super::resume::session_of(&killed, accepted.agent.id);
+        session.launch.session_id.is_some().then_some(session)
+    };
+    eventually(|| named().is_some(), "the conversation got no name");
+    let chat = named().unwrap();
+    let provider = killed.lock().unwrap().chats[&chat.id].handle();
+    // Its pane is saved too, so that its record doesn't say that it stopped.
+    super::resume::pane_in_a_new_channel(
+        &killed,
+        &root.join("project"),
+        crate::model::CardId::from_uuid(accepted.agent.id.as_uuid()),
+        chat,
+    );
+
+    let (next, _, _) = fixture_after_a_restart();
+    let ask = |key: &str| {
+        let submitted = submit(
+            &next,
+            &person,
+            Submit {
+                name: None,
+                destination: Destination::Existing(accepted.agent.id),
+                prompt: "Carry on".into(),
+                idempotency_key: key.into(),
+            },
+        )
+        .unwrap();
+        settled(&next, submitted.run.id)
+    };
+    let refused = ask("while-it-runs");
+    assert_eq!(refused.state, State::Failed, "{refused:?}");
+    let why = refused.result.diagnostic.unwrap_or_default();
+    assert!(why.contains("Once it has ended"), "{why}");
+
+    // The provider ends without a daemon that could record it. A daemon that
+    // shuts down does, and takes the chat's authority back.
+    let process = provider.provider_process().unwrap();
+    assert_eq!(unsafe { libc::kill(process.pid, libc::SIGKILL) }, 0);
+    eventually(|| provider.is_completed(), "the provider never ended");
+    // A start that fails has given the chat's authority to what it tried to
+    // start. That the provider before it ended is still known.
+    let source = super::resume::session_of(&next, accepted.agent.id);
+    let store = registry(&next).unwrap();
+    let ended =
+        || crate::host::agent_execution::resume::earlier_provider_ended(&store, &source).unwrap();
+    assert!(ended());
+    let mut tried = source.clone();
+    tried.proof = Some(next.lock().unwrap().proof().clone());
+    store
+        .lock()
+        .unwrap()
+        .fresh_agent_authority(&HostedSession::Chat(tried))
+        .unwrap();
+    assert!(ended());
+    let answered = ask("once-it-ended");
+    assert_eq!(answered.state, State::Succeeded, "{answered:?}");
+    crate::host::finish_chat_shutdown(&next).unwrap();
+}
+
 #[test]
 fn cli_resume_retries_the_unnamed_acp_agents_initial_prompt_once() {
     resume_unnamed_acp_agent(
@@ -1030,6 +1182,124 @@ fn native_resume_retries_the_unnamed_acp_agents_initial_prompt_once() {
         "host::agent_execution::tests::acp_mode::native_resume_retries_the_unnamed_acp_agents_initial_prompt_once",
         true,
     );
+}
+
+/// In a helper of its own, such a chat goes on as another chat, which owes the
+/// person the same first prompt.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_resume_sends_a_held_agent_the_first_prompt_its_sign_in_refused() {
+    first_prompt_follows_the_sign_in(|host, agent, _| {
+        let resumed = crate::host::agent_execution::resume::resume(
+            host,
+            &Authority::default(),
+            &agent.to_string(),
+        )
+        .unwrap();
+        assert!(resumed.note.is_none(), "{:?}", resumed.note);
+        assert_eq!(resumed.agent, Some(agent));
+        resumed.session
+    });
+}
+
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_window_sends_a_held_agent_the_first_prompt_its_sign_in_refused() {
+    first_prompt_follows_the_sign_in(|host, _, stopped| {
+        const WINDOW: crate::host::state::ClientId = 17;
+        let _window = host.lock().unwrap().register_client(WINDOW);
+        let ServerResponse::ChatResumePrepared { session } = crate::host::chat::process(
+            host,
+            WINDOW,
+            ClientRequest::ChatPrepareResume { source: stopped },
+        )
+        .unwrap() else {
+            panic!("the window was not given a chat to start");
+        };
+        let id = session.id;
+        crate::host::chat::process(
+            host,
+            WINDOW,
+            ClientRequest::ChatStart {
+                session,
+                source: None,
+                terminate_source: false,
+                execution_environment: Default::default(),
+            },
+        )
+        .unwrap();
+        id
+    });
+}
+
+fn first_prompt_follows_the_sign_in(
+    reopen: impl FnOnce(&SharedHost, crate::model::AgentId, chat::Session) -> crate::model::TerminalId,
+) {
+    if isolated_retained() {
+        return;
+    }
+    let (host, mut request, path) = fixture();
+    let _lease = lost_helper::leased(&host);
+    let _notifications = lost_helper::notified(&host);
+    let root = path.parent().unwrap();
+    install_fixture_scripts(root);
+    let provider = install_fixture_provider(root, "agy", "agy");
+    std::fs::create_dir_all(root.join("home/.gemini")).unwrap();
+    let signed_out = provider.join("signed-out");
+    std::fs::write(&signed_out, "").unwrap();
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!()
+    };
+    spec.provider = Provider::Antigravity;
+    spec.permission_mode = Some("plan".into());
+    let person = Authority::default();
+    let accepted = submit(&host, &person, request.clone()).unwrap();
+    let refused = settled(&host, accepted.run.id);
+    assert_eq!(refused.state, State::Failed, "{refused:?}");
+    let registry = registry(&host).unwrap();
+    let bound = || {
+        let agent = registry.lock().unwrap().agent(accepted.agent.id).unwrap();
+        let Some(HostedSession::Chat(session)) = agent.session else {
+            panic!("the agent has no chat")
+        };
+        session
+    };
+    let stopped = bound();
+    assert!(stopped.launch.session_id.is_none());
+    let sent = || -> Vec<Value> {
+        frames(&provider)
+            .into_iter()
+            .filter(|frame| frame["method"] == "session/prompt")
+            .collect()
+    };
+    assert!(sent().is_empty());
+
+    std::fs::remove_file(signed_out).unwrap();
+    let reopened = reopen(&host, accepted.agent.id, stopped.clone());
+    assert_ne!(reopened, stopped.id);
+    assert_eq!(bound().id, reopened);
+    let latest = || {
+        registry
+            .lock()
+            .unwrap()
+            .latest_agent_run(accepted.agent.id)
+            .unwrap()
+    };
+    eventually(
+        || latest().id != accepted.run.id,
+        "the first prompt was not sent again",
+    );
+    let answered = settled(&host, latest().id);
+    assert_eq!(answered.state, State::Succeeded, "{answered:?}");
+    let [prompt]: [Value; 1] = sent().try_into().unwrap();
+    assert_eq!(prompt["params"]["prompt"][0]["text"], request.prompt);
+    crate::host::finish_chat_shutdown(&host).unwrap();
 }
 
 fn resume_unnamed_acp_agent(test: &str, native: bool) {

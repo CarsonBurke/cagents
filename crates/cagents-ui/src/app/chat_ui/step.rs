@@ -2308,6 +2308,16 @@ mod tests {
             hover_opens_tooltip(&mut header),
             "shortened file step row must open its full-path tooltip on hover"
         );
+        let unshortened = super::super::disclosure::Headline::Path {
+            verb: "Read".into(),
+            path: "/etc/hosts".into(),
+            full_path: Some("/etc/hosts".into()),
+        };
+        assert_eq!(
+            unshortened.tooltip(),
+            None,
+            "a path tooltip repeating the path shown says nothing"
+        );
 
         let (run_runtime, _run_handle) =
             super::super::view::prepared_runtime_for_test(std::slice::from_ref(&run_item));
@@ -2377,10 +2387,22 @@ mod tests {
             .0
         };
 
-        let (runtime, _handle) = super::super::view::prepared_runtime_for_test(&[
+        let (mut runtime, _handle) = super::super::view::prepared_runtime_for_test(&[
             builtin_read.clone(),
             shell_read.clone(),
         ]);
+        for item in [&builtin_read, &shell_read] {
+            let previous = runtime.cache.edit().remove(&item.id);
+            let opened = CachedItem::updated(
+                &item.content,
+                runtime.syntax_theme,
+                previous,
+                true,
+                false,
+                None,
+            );
+            runtime.cache.edit().insert(item.id.clone(), opened);
+        }
 
         let builtin_cached = &runtime.cache[&builtin_read.id];
         let builtin_drawn = drawn_call(&builtin_read.content, builtin_cached);

@@ -24,7 +24,7 @@ pub(in crate::host) use account_recovery::BEFORE_RETAINED_UPGRADE_CONFIRMATION;
 use account_recovery::*;
 pub(in crate::host) use account_recovery::{
     AutomaticSwitch, DirectResume, can_resume_parked_direct, can_resume_stopped_login,
-    recover_account, reopened_unnamed_login, resume_direct,
+    may_be_named, recover_account, reopened_unnamed_login, resume_direct,
 };
 #[cfg(test)]
 pub(in crate::host) use account_recovery::{REACHED, Reached};
@@ -133,7 +133,7 @@ pub(super) use native_cleanup::{NativeClose, close_retained as close_retained_na
 pub(in crate::host) use native_recovery::reconcile_reopened_authority;
 pub(super) use native_recovery::restore_orphaned_native;
 pub(super) use native_recovery::restore_orphaned_native_preserving;
-pub(super) use native_recovery::{AdoptionFailures, reconnect_held_agent};
+pub(super) use native_recovery::{AdoptionFailures, reattach_left, reconnect_held_agent};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, Weak},
@@ -1312,6 +1312,17 @@ fn current_session_snapshot(
     handle: Handle,
     execution_instance: uuid::Uuid,
 ) -> Result<ServerResponse, ProtocolError> {
+    // Whoever opens a finished run came for its result. A parked chat, which
+    // goes on when it is resumed, stays where its reader left it.
+    let finished_run = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state.chats.get(&session.id).is_some_and(|record| {
+            record.handle().same_attachment(&handle) && state.automation_chat_stopped(record)
+        })
+    };
+    if finished_run {
+        handle.show_end();
+    }
     let response =
         installed_session_snapshot(&host.services().sandbox_approvals(), &session, &handle)
             .map_err(retryable_unavailable)?;
@@ -1581,6 +1592,58 @@ pub(super) fn start_for_paired_resume(
     start(host, client, session, None, false, None, Default::default())
 }
 
+/// Start a provider replacing a completed local chat record that still owns
+/// its exit failure under `session.id`, preserving subscribers and leaving the
+/// failed record intact if restart fails.
+pub(super) fn start_replacing_completed(
+    host: &SharedHost,
+    client: ClientId,
+    session: Session,
+) -> Result<ServerResponse, ProtocolError> {
+    let session = normalize_start_session(host, session)?;
+    let id = session.id;
+    let replacing = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .chats
+            .get(&id)
+            .filter(|record| {
+                record.handle().is_completed()
+                    && record.handle().actor_identity().is_none()
+                    && !record.handle().is_read_only_history()
+                    && !record.returning_terminal()
+                    && session.proof.as_ref() == Some(state.proof())
+                    && record.session().launch.provider == session.launch.provider
+                    && record.session().launch.recipe == session.launch.recipe
+                    && record.handle().session_id() == session.launch.session_id
+            })
+            .map(CloseTarget::from_record)
+    };
+    let start = start_publishing(
+        host,
+        client,
+        session,
+        None,
+        false,
+        None,
+        Default::default(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        replacing.as_ref(),
+    )?;
+    let (response, published) = start.into_response(host)?;
+    finish_start(host, id, &response);
+    // An agent follows only a start that no longer holds its reservation.
+    drop(published);
+    if let Some(started) = host.chat_presentation().session(id) {
+        super::agent_execution::follow_restart(host, &started);
+    }
+    Ok(response)
+}
+
 /// The exact worker the boot pass launched. A named retained resume still
 /// has to authenticate its conversation before the saved pane can follow it.
 pub(super) enum BootProvider {
@@ -1609,6 +1672,7 @@ pub(super) fn start_for_boot_resume(
         false,
         None,
         Default::default(),
+        None,
         None,
         None,
         None,
@@ -1679,7 +1743,7 @@ impl PublishedStart {
                 ..CloseTarget::capture(&state, record)?
             }
         };
-        close_captured_with_startup(host, target, self.admission.take()).map(|_| ())
+        close_captured_with_startup(host, target, self.admission.take(), false).map(|_| ())
     }
 }
 
@@ -1730,9 +1794,6 @@ pub(super) fn start_execution(
 /// no launch authority. Recovery authenticates the complete issued descriptor
 /// with the holder before attaching, and never falls back to recipe execution.
 pub(super) fn has_native_owner(session: &Session) -> Result<bool, ProtocolError> {
-    if !matches!(session.launch.provider, Provider::Codex | Provider::Claude) {
-        return Ok(false);
-    }
     use crate::daemon::holder_registry::{self as registry, Kind};
     let directory = registry::directory(Kind::Native).map_err(retryable_unavailable)?;
     let socket = registry::socket(&directory, session.id);
@@ -1881,7 +1942,7 @@ fn reserve_unhosted_allocation(
 }
 
 /// What a pane's Close asks of a conversation with no resident actor. An agent
-/// lost with an earlier boot ends as an agent. A plain retained Claude
+/// lost with an earlier boot ends as an agent. A plain retained
 /// conversation an earlier boot left, with no owner, agent or launch, has
 /// nothing to close. Everything else needs its exact close receipt.
 pub(super) fn close_retained_from_pane(host: &SharedHost, session: &Session) -> Result<(), String> {
@@ -1892,7 +1953,6 @@ pub(super) fn close_retained_from_pane(host: &SharedHost, session: &Session) -> 
         return Ok(());
     }
     let plain = session.native_continuity.is_retained_actor()
-        && session.launch.provider == Provider::Claude
         && from_earlier_boot(host, session)
         // An owner or resident has something to close, through its receipt.
         && !has_native_owner(session).map_err(|error| error.message)?
@@ -2370,7 +2430,7 @@ fn publication_refusal(
     proof: &HostSessionProof,
     reservation_id: TerminalId,
     reservation: &Session,
-    replacing_login: Option<&CloseTarget>,
+    replacing_completed: Option<&CloseTarget>,
 ) -> Option<ProtocolError> {
     const MESSAGE: &str = "Native startup ownership changed before attachment publication";
     let transient = state.shutting_down()
@@ -2378,7 +2438,7 @@ fn publication_refusal(
         || state.proof() != proof
         || state.chats.get(&session.id).is_some_and(|current| {
             current.handle().owns_work()
-                && !replacing_login.is_some_and(|owner| owner.replaces_completed(current))
+                && !replacing_completed.is_some_and(|owner| owner.replaces_completed(current))
         });
     if transient {
         Some(retryable_unavailable(MESSAGE))
@@ -2666,12 +2726,7 @@ fn codex_terminal_view(
                     .shutdown()
                     .map_err(|error| unavailable(error.to_string()))?;
             }
-            let mut unpaired = session.clone();
-            unpaired.launch.session_id = handle
-                .confirmed_session_id()
-                .or_else(|| session.launch.session_id.clone());
-            chat::protocol::align_resume_identity(&mut unpaired.launch).map_err(unavailable)?;
-            unpaired.native_continuity = handle.native_continuity();
+            let mut unpaired = handle.confirmed_source(&session).map_err(unavailable)?;
             unpaired.terminal = None;
             handle
                 .update_native_source(unpaired.clone(), None, None)
@@ -3143,7 +3198,9 @@ impl RetainedStart {
             pending.failed_close = Some(target.clone());
             target
         };
-        if let Err(cleanup) = close_captured_with_startup(host, target, self.admission.take()) {
+        if let Err(cleanup) =
+            close_captured_with_startup(host, target, self.admission.take(), false)
+        {
             return Err(retryable_unavailable(format!(
                 "{message}. The exact startup cleanup owner is retained: {}. Retry finishes its normal close before another launch.",
                 cleanup.message
@@ -3419,6 +3476,71 @@ pub(super) fn read_presentation(
     after_generation: Option<u64>,
     shared: Option<Shared<'_>>,
 ) -> Result<crate::terminal_ipc::PreparedResponse, ProtocolError> {
+    read_window(
+        host,
+        client,
+        chat_id,
+        after_generation,
+        shared,
+        |handle, after| {
+            handle
+                .presentation_wire(chat_id, after)
+                .map(|response| (chat::own_window::Scope::Shared, response))
+        },
+    )
+    .map(|(_, response)| response)
+}
+
+/// What `client` wants to be shown of a chat it has attached and shown.
+pub(super) fn own_window(
+    host: &SharedHost,
+    client: ClientId,
+    ask: &chat::own_window::Ask,
+) -> Result<chat::own_window::Reply, ProtocolError> {
+    let (scope, response) =
+        read_window(host, client, ask.chat, ask.after, None, |handle, after| {
+            handle.own_window(&chat::own_window::Ask {
+                after,
+                ..ask.clone()
+            })
+        })?;
+    let response = match response {
+        crate::terminal_ipc::PreparedResponse::EncodedChat { bytes, .. } => bytes,
+        crate::terminal_ipc::PreparedResponse::Decoded(response) => postcard::to_stdvec(&response)
+            .map_err(|error| {
+                ProtocolError::new(ProtocolErrorCode::Internal, error.to_string(), false)
+            })?,
+    };
+    Ok(chat::own_window::Reply { scope, response })
+}
+
+/// Reads a window of a chat that `client` has attached and shown, with
+/// `read`, which is given the generation a change may be based on. A chat
+/// between two processes has the one window its receipt keeps, as one that
+/// ended does.
+fn read_window(
+    host: &SharedHost,
+    client: ClientId,
+    chat_id: crate::model::TerminalId,
+    after_generation: Option<u64>,
+    shared: Option<Shared<'_>>,
+    read: impl FnOnce(
+        &Handle,
+        Option<u64>,
+    ) -> Result<
+        (
+            chat::own_window::Scope,
+            crate::terminal_ipc::PreparedResponse,
+        ),
+        chat::runtime::ReadFailure,
+    >,
+) -> Result<
+    (
+        chat::own_window::Scope,
+        crate::terminal_ipc::PreparedResponse,
+    ),
+    ProtocolError,
+> {
     let handle = match host.chat_presentation().read_handle(client, chat_id) {
         Some(result) => result?,
         None => {
@@ -3430,13 +3552,13 @@ pub(super) fn read_presentation(
                         "Hidden chat has no presentation stream; make it visible before reading",
                     ));
                 }
-                return Ok(ServerResponse::ChatSnapshot {
+                let response = ServerResponse::ChatSnapshot {
                     chat_id,
                     snapshot: after_generation
                         .is_none_or(|generation| generation < receipt.generation)
                         .then(|| receipt.snapshot()),
-                }
-                .into());
+                };
+                return Ok((chat::own_window::Scope::Ended, response.into()));
             }
             let record = attached(&state, client, chat_id)?;
             if !record.stream().is_visible_to(client) {
@@ -3454,9 +3576,7 @@ pub(super) fn read_presentation(
     let plan = approvals.prepare_read(client, chat_id, after_generation);
     // The owner asks for another read after a failure it may recover from;
     // until then the reader shows the failure.
-    let response = handle
-        .presentation_wire(chat_id, plan.actor_after())
-        .map_err(read_failure)?;
+    let (scope, response) = read(&handle, plan.actor_after()).map_err(read_failure)?;
     let (response, applied) =
         super::sandbox_approvals::SandboxApprovals::apply_to_response(&plan, response);
     // A close, detach, replacement actor, or visibility change during
@@ -3471,7 +3591,7 @@ pub(super) fn read_presentation(
     if applied && let Some(overlay_gen) = plan.overlay_gen() {
         approvals.record_served(client, chat_id, overlay_gen);
     }
-    Ok(response)
+    Ok((scope, response))
 }
 
 /// Borrow the complete native transition only while its closing reservation is
@@ -3625,6 +3745,21 @@ impl CloseTarget {
     }
 }
 
+/// The page kept of a conversation whose close is proved: its newest messages,
+/// wherever its readers left the window they share. A helper that did not
+/// publish those as it ended, being older or for want of room, leaves only
+/// that window. It is kept then, and its `has_later` says what it lacks.
+/// Both are read from what the close left here, so no helper is waited for.
+fn ended_page(handle: &Handle) -> Option<chat::Snapshot> {
+    let shown = handle.snapshot(None)?;
+    if shown.has_later
+        && let Ok(newest) = handle.newest()
+    {
+        return Some(newest);
+    }
+    Some(shown)
+}
+
 /// A settled fresh run keeps its stopped conversation for the workspace or run
 /// history. Its provider and optional console no longer occupy runtime slots.
 pub(super) fn settle_fresh_automation(
@@ -3712,9 +3847,8 @@ pub(super) fn settle_fresh_automation(
     if agent.spec.surface == crate::agent_execution::Surface::Chat
         && !source.launch.provider.keeps_history_by_session_id()
     {
-        let snapshot = handle
-            .snapshot(None)
-            .ok_or("The automation's stopped transcript is unavailable")?;
+        let snapshot =
+            ended_page(handle).ok_or("The automation's stopped transcript is unavailable")?;
         let registry = super::agent_execution::registry(host)?;
         let current = registry
             .lock()
@@ -3836,13 +3970,24 @@ pub(super) fn close_captured(
     host: &SharedHost,
     target: CloseTarget,
 ) -> Result<ServerResponse, ProtocolError> {
-    close_captured_with_startup(host, target, None)
+    close_captured_with_startup(host, target, None, false)
+}
+
+/// As [`close_captured`], on the word of someone who wants the chat gone. An
+/// agent that is at work there doesn't go on in a daemon that starts before
+/// this has closed it, as its provider can end long before.
+pub(super) fn close_for_good(
+    host: &SharedHost,
+    target: CloseTarget,
+) -> Result<ServerResponse, ProtocolError> {
+    close_captured_with_startup(host, target, None, true)
 }
 
 fn close_captured_with_startup(
     host: &SharedHost,
     target: CloseTarget,
     mut startup: Option<capacity::Reservation>,
+    for_good: bool,
 ) -> Result<ServerResponse, ProtocolError> {
     let chat_id = target.source.id;
     let handle = target.handle.clone();
@@ -3877,7 +4022,19 @@ fn close_captured_with_startup(
         retained_actor::prove_local_startup_closed(host, &source, &current).map_err(unavailable)?;
     let detached = super::agent_execution::detached_work_on_close(host, source.id);
     handle.decide_detached_work(detached);
+    // Before its provider ends, or a daemon lost meanwhile would leave it to the
+    // next one as cut off.
+    super::unfinished::closing(host, chat_id, true);
+    if for_good {
+        super::unfinished::ask_agent_to_stop(host, chat_id, true);
+    }
+    // Only a provider that stays takes this back: past its end, whatever else
+    // of the close fails, there is nothing to go on.
     if let Err(error) = handle.close_for_resume() {
+        super::unfinished::closing(host, chat_id, false);
+        if for_good {
+            super::unfinished::ask_agent_to_stop(host, chat_id, false);
+        }
         // Its Release failed. When that is because the helper died while the
         // provider runs on, say what holds the conversation; the pane offers
         // to end it.
@@ -3888,7 +4045,7 @@ fn close_captured_with_startup(
         let refusal = refusal.unwrap_or_else(Some);
         return Err(unavailable(refusal.unwrap_or(error)));
     }
-    let snapshot = handle.snapshot(None).ok_or_else(|| {
+    let snapshot = ended_page(&handle).ok_or_else(|| {
         unavailable("Exact native final snapshot is unavailable; retirement remains unconfirmed")
     })?;
     target.require_current(host)?;

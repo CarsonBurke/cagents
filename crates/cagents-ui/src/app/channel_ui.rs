@@ -1613,9 +1613,10 @@ impl Cagents {
         Task::batch([scope, default])
     }
 
-    pub(super) fn new_project_channel(&mut self) -> Task<Message> {
-        let project = self
-            .durable
+    /// The project a command that names none acts on: that of the channel or
+    /// worktree in front, or the one the sidebar points at.
+    pub(super) fn project_in_front(&self) -> Option<ProjectId> {
+        self.durable
             .active_channel
             .and_then(|id| {
                 self.durable
@@ -1640,8 +1641,11 @@ impl Cagents {
                     .projects
                     .first()
                     .map(|project| project.id)
-            });
-        match project {
+            })
+    }
+
+    pub(super) fn new_project_channel(&mut self) -> Task<Message> {
+        match self.project_in_front() {
             Some(project) => self.handle_channel_ui(Action::Create(project)),
             None => cosmic::task::message(Message::OpenRepository),
         }
@@ -1807,12 +1811,25 @@ impl Cagents {
                 }
                 // Going to the channel already open goes back to the pane
                 // last chosen there, not one the pointer crossed on its way
-                // to the sidebar. Callers going to a pane of their own focus
-                // it themselves, so only this plain open does this.
+                // to the sidebar, and reveals it if it was scrolled out of
+                // view so it can mount and take the keyboard. Callers going
+                // to a pane of their own focus it themselves, so only this
+                // plain open does this.
+                let pane_visible = |workspace: &Workspace, card| {
+                    if workspace.viewport_width() > 0.0 {
+                        workspace.visibility(card) == Some(VisibilityClass::Visible)
+                    } else {
+                        workspace
+                            .visibility(card)
+                            .is_some_and(VisibilityClass::is_mounted)
+                    }
+                };
                 let back = match self.remembered_focus() {
                     Some(card)
-                        if self.durable.active_channel == Some(id)
-                            && self.workspace.focused() != Some(card) =>
+                        if shown
+                            && (self.workspace.focused() != Some(card)
+                                || (!self.workspace_inputs_blocked()
+                                    && !pane_visible(&self.workspace, card))) =>
                     {
                         self.focus_workspace_card(card)
                     }
@@ -2465,10 +2482,96 @@ impl Cagents {
     /// A work-bearing channel survives its final conversation, across windows.
     pub(super) fn close_emptied_channels(&mut self, retired: &[CardId]) -> Task<Message> {
         let emptied = self.channels_emptied_by(retired);
+        self.retire_closed_channels(&emptied)
+    }
+
+    /// Defer automatic retirement of channels emptied by retiring `retired`
+    /// cards during the deletion of `project`'s worktree at `worktree`,
+    /// together with any already-empty channel bound to that deleted worktree
+    /// (such as one whose unused default chat was discarded when leaving it).
+    pub(super) fn close_worktree_emptied_channels(
+        &mut self,
+        project: ProjectId,
+        worktree: &Path,
+        retired: &[CardId],
+        same_device: bool,
+    ) -> (Vec<ChannelId>, Task<Message>) {
+        let mut emptied = self.channels_emptied_by(retired);
+        if same_device
+            && !self.project_ui.closing.contains_key(&project)
+            && !self.project_ui.parked_channels.contains_key(&project)
+        {
+            for channel in &self.durable.channels {
+                if channel.project_id != project
+                    || emptied.contains(&channel.id)
+                    || self.channel_ui.is_deleting(channel.id)
+                    || self.channel_retiring(channel.id)
+                    || self.channel_ui.reopening.contains_key(&channel.id)
+                {
+                    continue;
+                }
+                let Some(checkout) = channel.checkout.as_deref() else {
+                    continue;
+                };
+                if !self.checkout_matches_worktree(checkout, worktree) {
+                    continue;
+                }
+                let has_remaining_content = channel.cards.iter().any(|&card| {
+                    !retired.contains(&card)
+                        && self.is_channel_content(card)
+                        && !self.chat_is_unused_default(card)
+                        && !self.shared_views.defaults.contains_key(&card)
+                        && self
+                            .card_state(card)
+                            .is_some_and(|state| state.existence.is_open())
+                });
+                let has_shared_content = self
+                    .workspace_model
+                    .views
+                    .iter()
+                    .find(|view| {
+                        view.scope == crate::workspace_model::views::Scope::Channel(channel.id)
+                    })
+                    .is_some_and(|view| {
+                        view.panes.iter().any(|pane| !retired.contains(&pane.id))
+                            || self.channel_awaits_session(channel.id, view)
+                    });
+                if !has_remaining_content && !has_shared_content {
+                    emptied.push(channel.id);
+                }
+            }
+        }
+        let task = self.retire_closed_channels(&emptied);
+        (emptied, task)
+    }
+
+    fn checkout_matches_worktree(&self, checkout: &Path, worktree: &Path) -> bool {
+        checkout == worktree
+            || self.known_worktree_roots.is_alias(checkout, worktree)
+            || self.known_worktree_roots.is_alias(worktree, checkout)
+    }
+
+    pub(super) fn channel_matches_worktree(
+        &self,
+        id: ChannelId,
+        project: ProjectId,
+        worktree: &Path,
+    ) -> bool {
+        self.durable.channels.iter().any(|channel| {
+            channel.id == id
+                && channel.project_id == project
+                && channel
+                    .checkout
+                    .as_deref()
+                    .is_some_and(|checkout| self.checkout_matches_worktree(checkout, worktree))
+        })
+    }
+
+    fn retire_closed_channels(&mut self, emptied: &[ChannelId]) -> Task<Message> {
         if emptied.is_empty() {
             return Task::none();
         }
-        self.capture_retire_candidates(&emptied, Retirement::Closed);
+        self.capture_retire_candidates(emptied, Retirement::Closed);
         // The closing card is still open here; settle after its close lands.
         // A published pane is still in its view until the registry answers
         // the removal, which keeps the channel waiting for that answer.

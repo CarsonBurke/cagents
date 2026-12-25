@@ -1096,6 +1096,9 @@ async fn shell_path_in_mode(shell: &Path, mode: &str, timeout: Duration) -> Opti
     let mut command = Command::new(shell);
     command.args([mode, "-c", SHELL_PATH_COMMAND]);
     scrub(&mut command, SHELL_SCRUBBED_ENVIRONMENT);
+    for name in login_path::TERMINAL_INTEGRATION_ENVIRONMENT {
+        command.env_remove(name);
+    }
     if let Some(home) = std::env::var_os("HOME") {
         command.current_dir(home);
     }
@@ -1177,6 +1180,18 @@ pub fn find_executable(name: &str, search_path: Option<&OsStr>) -> Option<PathBu
         .filter(|directory| directory.is_absolute())
         .map(|directory| directory.join(name))
         .find(|candidate| is_executable(candidate))
+}
+
+/// Whether `provider`'s CLI is where a terminal here finds it, as far as the
+/// shell has said, or on this process's own `PATH`.
+#[cfg(feature = "host")]
+pub fn finds_cli(provider: Provider) -> bool {
+    let found = |path: Option<OsString>| {
+        provider
+            .programs()
+            .any(|program| find_executable(program, path.as_deref()).is_some())
+    };
+    found(current_search_path()) || found(std::env::var_os("PATH"))
 }
 
 /// CLI availability from the search path on the machine that will launch it.
@@ -1658,10 +1673,8 @@ impl Group {
         }
         self.kill();
         let _ = self.wait().await;
-        if let Some(cleanup) = self.temp_dir.take().and_then(|temp| temp.defer_cleanup())
-            && let Ok(Err(error)) = cleanup.await
-        {
-            tracing::warn!(%error, "Codex probe temporary directory could not be cleaned up");
+        if let Some(temp) = self.temp_dir.take() {
+            temp.close_after_check();
         }
     }
 
@@ -1722,7 +1735,7 @@ impl Drop for Group {
         // anything it started.
         self.kill();
         if let Some(temp) = self.temp_dir.take() {
-            let _ = temp.defer_cleanup();
+            temp.close_after_check();
         }
     }
 }
@@ -1747,6 +1760,20 @@ impl Session {
         let mut command = command_with_path(account, program, search_path);
         command.arg("app-server");
         Self::spawn_inner(command, true).await
+    }
+
+    #[cfg(feature = "host")]
+    async fn spawn_codex_for(
+        account: &Account,
+        program: &Path,
+        search_path: Option<&OsStr>,
+        admission: AccountAdmission,
+        kind: Option<super::login_activity::ProcessKind>,
+    ) -> Result<Self, String> {
+        let mut command = command_with_path(account, program, search_path);
+        command.arg("app-server");
+        let group = Group::spawn_inner(command, true, true, admission, kind).await?;
+        Self::from_group(group)
     }
 
     async fn spawn_inner(command: Command, codex_temp: bool) -> Result<Self, String> {
@@ -1835,14 +1862,20 @@ fn spawn_failure(error: &io::Error) -> String {
 
 /// Runs a CLI that prints one JSON document and exits.
 async fn run_json(command: Command) -> Result<Observed<Value>, String> {
-    let mut group = Group::spawn_inner(
+    run_json_with_admission(
         command,
-        false,
-        false,
         AccountAdmission::Launch,
         Some(super::login_activity::ProcessKind::LoginStatus),
     )
-    .await?;
+    .await
+}
+
+async fn run_json_with_admission(
+    command: Command,
+    admission: AccountAdmission,
+    kind: Option<super::login_activity::ProcessKind>,
+) -> Result<Observed<Value>, String> {
+    let mut group = Group::spawn_inner(command, false, false, admission, kind).await?;
     let mut output = Vec::new();
     // The output is dropped once read, so a CLI that writes past the limit
     // meets a closed pipe rather than blocking until the timeout.
@@ -1893,12 +1926,79 @@ pub(crate) async fn logout(account: Account) -> Result<(), String> {
     )
     .await?;
     if !status.success() {
+        // A prior archive attempt may have signed the provider out before
+        // saving its confirmation, making a repeated logout exit non-zero.
+        // Settle only when the provider explicitly reports no stored login.
+        let admission = AccountAdmission::SignOut((account.provider, key));
+        if confirm_signed_out(&account, &program, search_path.as_deref(), admission).await {
+            return Ok(());
+        }
         return Err(format!(
             "{} could not confirm sign-out ({status})",
             cli_name(account.provider)
         ));
     }
     Ok(())
+}
+
+#[cfg(feature = "host")]
+async fn confirm_signed_out(
+    account: &Account,
+    program: &Path,
+    search_path: Option<&OsStr>,
+    admission: AccountAdmission,
+) -> bool {
+    let kind = Some(super::login_activity::ProcessKind::SignOut);
+    match account.provider {
+        Provider::Claude => {
+            let mut status = command_with_path(account, program, search_path);
+            status.args(["auth", "status", "--json"]);
+            let observed = run_json_with_admission(status, admission, kind);
+            let read = tokio::time::timeout(TIMEOUT, observed).await;
+            matches!(read, Ok(Ok(observed)) if claude_confirms_signed_out(&observed.value))
+        }
+        Provider::Codex => {
+            codex_confirm_signed_out(account, program, search_path, admission, kind).await
+        }
+        _ => false,
+    }
+}
+
+#[cfg(feature = "host")]
+async fn codex_confirm_signed_out(
+    account: &Account,
+    program: &Path,
+    search_path: Option<&OsStr>,
+    admission: AccountAdmission,
+    kind: Option<super::login_activity::ProcessKind>,
+) -> bool {
+    let read = tokio::time::timeout(TIMEOUT, async {
+        let mut session =
+            Session::spawn_codex_for(account, program, search_path, admission, kind).await?;
+        let read = codex_read_account(&mut session).await;
+        after_close(read, session.close()).await
+    })
+    .await;
+    matches!(read, Ok(Ok(Ok(value))) if codex_confirms_signed_out(&value))
+}
+
+#[cfg(feature = "host")]
+async fn codex_read_account(session: &mut Session) -> Result<RpcResult, String> {
+    codex_initialize(session).await?;
+    session
+        .send(&json!({"id": 2, "method": "account/read", "params": {}}))
+        .await?;
+    codex_response(session, 2).await
+}
+
+#[cfg(feature = "host")]
+fn claude_confirms_signed_out(status: &Value) -> bool {
+    status.get("loggedIn").and_then(Value::as_bool) == Some(false)
+}
+
+#[cfg(feature = "host")]
+fn codex_confirms_signed_out(result: &Value) -> bool {
+    result.get("account").is_some_and(Value::is_null)
 }
 
 #[cfg(feature = "host")]

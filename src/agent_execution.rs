@@ -706,7 +706,7 @@ pub fn same_chat_process(a: &chat::Session, b: &chat::Session) -> bool {
     a.id == b.id
         && a.proof == b.proof
         && a.launch.provider == b.launch.provider
-        && a.launch.recipe == b.launch.recipe
+        && a.launch.recipe.starts_the_same(&b.launch.recipe)
 }
 
 pub fn same_terminal_process(a: &TerminalSession, b: &TerminalSession) -> bool {
@@ -1192,6 +1192,11 @@ pub struct Interrupted {
 pub const WAITS_FOR_SLOT: &str =
     "Not sent yet: no agent slot is free for its owner. It starts once one is.";
 
+/// What the diagnostic of an unfinished run says that this version leaves to a
+/// later one. A CLI knows such a run by this text.
+pub const WAITS_FOR_NEWER: &str =
+    "It waits for a newer version of cagents, and goes on once that is installed.";
+
 /// How the diagnostic of an interrupted run begins once a person took its
 /// agent over, in what its owner reads: nothing else tells the owner that the
 /// run's work may go on, or be done, without them. A CLI knows such a run by
@@ -1359,10 +1364,17 @@ impl From<CompactionOutcome> for CompactionState {
 /// outcome must never be assigned to the agent's currently active run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Update {
-    Started { provider_key: String },
+    Started {
+        provider_key: String,
+    },
     Waiting,
     Resumed,
-    Finished { state: State, result: ResultSummary },
+    /// Every version of cagents keeps this name and `result`'s: a daemon that
+    /// can't read the rest still learns from them that the run ended.
+    Finished {
+        state: State,
+        result: ResultSummary,
+    },
 }
 
 /// Adapter-local evidence. Settlement freezes the result before a deferred

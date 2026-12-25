@@ -3,6 +3,7 @@ use super::make_default::DefaultFooter;
 use super::*;
 use iced_accessibility::accesskit::Live;
 
+mod composer_surface;
 mod composer_view;
 mod default_footer;
 mod find_bar;
@@ -1755,6 +1756,8 @@ enum QueueTiming {
     ForSlot,
     /// Another's, held until the agent's account or model takes work again.
     ForAccess,
+    /// Another's, held until the version of cagents that took it is back.
+    ForNewer,
     /// Another's, which lets what the reader has queued go first.
     AfterReader,
     /// Held here until the conversation's provider, which stopped, runs
@@ -1837,6 +1840,10 @@ impl QueueTiming {
                 Some(Icon::Pending),
                 "The agent can't take work now. Sent once it can",
             ),
+            Self::ForNewer => (
+                Some(Icon::Pending),
+                "This, or a message ahead of it, needs a newer version of cagents. It's sent once you update.",
+            ),
             Self::AfterReader => (
                 Some(Icon::Pending),
                 "Sent once the messages you queued have gone",
@@ -1879,6 +1886,7 @@ impl QueueTiming {
             Self::WithUsage => "Waiting for usage",
             Self::ForSlot => "Waiting for an agent slot",
             Self::ForAccess => "Waiting",
+            Self::ForNewer => "Waiting for a cagents update",
             Self::AfterReader => "After your messages",
             Self::OnceRunning => "Once the agent runs again",
             Self::Held | Self::Check => "Waiting for you",
@@ -1906,6 +1914,7 @@ impl QueueTiming {
             | Self::WithUsage
             | Self::ForSlot
             | Self::ForAccess
+            | Self::ForNewer
             | Self::AfterReader
             | Self::OnceRunning
             | Self::Held
@@ -3494,6 +3503,47 @@ fn submit_answer(request: &chat::Request) -> Option<&chat::Choice> {
     primary_answer(request)
 }
 
+/// Whether `request` asks questions that its provider rejects with any blank
+/// answer (Claude's `AskUserQuestion` and Codex's `requestUserInput`). Other
+/// question forms, such as ACP elicitations, can have optional fields that are
+/// valid to leave blank.
+fn requires_all_answers(request: &chat::Request) -> bool {
+    request.kind == chat::RequestKind::Question
+        && !request.fields.is_empty()
+        && chat::QUESTION_WAITING.contains(&request.description.as_str())
+}
+
+/// Whether a question's current answers satisfy its provider's required fields
+/// so submitting will not immediately fail with an empty-answer error.
+fn question_submittable(request: &chat::Request, answers: &Answers) -> bool {
+    !requires_all_answers(request)
+        || request.fields.iter().all(|field| {
+            answers
+                .get(&(request.id.clone(), field.id.clone()))
+                .is_some_and(|value| {
+                    let sent = value.sent(field);
+                    !sent.is_empty() && sent.iter().all(|entry| !entry.trim().is_empty())
+                })
+        })
+}
+
+/// Why a question's submit button cannot be pressed before every required
+/// field has an answer.
+fn incomplete_answer_reason(request: &chat::Request) -> &'static str {
+    if request.fields.len() == 1 {
+        let field = &request.fields[0];
+        if field.choices.is_empty() {
+            "Type an answer first"
+        } else if !field_value::takes_typed(field) {
+            "Choose an answer first"
+        } else {
+            "Choose or type an answer first"
+        }
+    } else {
+        "Answer every question first"
+    }
+}
+
 /// The models `query` names, in the order the provider offered them.
 ///
 /// The match is a case-insensitive substring of the whole identifier,
@@ -3575,6 +3625,11 @@ impl Cagents {
             // begun the first start: its draft is fixed until it goes, and
             // the message says what it waits on.
             ViewTransition::FirstStart
+        } else if self.chat_rejoins_quietly(card) {
+            ViewTransition::Idle
+        } else if self.waits_for_chat_return(card) {
+            // One thing to read, whether or not an attempt is out right now.
+            ViewTransition::Connecting
         } else {
             self.chat_view_transition(card)
         }
@@ -3680,8 +3735,18 @@ impl Cagents {
                 "A new chat is starting with your message. Send it once it is ready."
                     .into()
             }
-            ViewTransition::Closing => {
+            // Closing a chat that couldn't open discards what was written, as
+            // the reader confirmed, and one its provider never named can't be
+            // opened again.
+            ViewTransition::Closing
+                if self.blocked_draft_discard(card).is_some()
+                    || runtime.return_session().launch.session_id.is_none() =>
+            {
                 "This chat is closing, so it can't take messages.".into()
+            }
+            ViewTransition::Closing => {
+                "This chat is closing, so it can't take messages. Your message is kept for when you open it again."
+                    .into()
             }
             ViewTransition::SessionChange => {
                 "This chat is being updated. Try sending in a moment; your message is kept."
@@ -4685,7 +4750,7 @@ fn field_view<'a>(
         // Claude uses the whole question as the field ID and the label as a
         // short heading. Name its answer box after the question.
         let claude_prompt =
-            request.description == chat::CLAUDE_QUESTION_WAITING && field.description == field.id;
+            chat::is_claude_question_waiting(&request.description) && field.description == field.id;
         let name = if field.label.is_empty() || claude_prompt {
             field.description.as_str()
         } else {
@@ -4714,18 +4779,22 @@ fn field_view<'a>(
                     value,
                 ))
             }))
-            // Enter submits an available question form; permissions and
-            // consent require an explicit choice.
-            .on_submit_maybe(submit_answer(request).filter(|_| available).map(|choice| {
-                let answer = action(Action::Answer(Box::new(AnswerSubmission {
-                    target,
-                    host: context.host.clone(),
-                    session: context.session,
-                    request: Arc::new(request.clone()),
-                    action: choice.id.clone(),
-                })));
-                move |_: String| answer.clone()
-            }))
+            // Enter submits an available question form once required answers
+            // are filled; permissions and consent require an explicit choice.
+            .on_submit_maybe(
+                submit_answer(request)
+                    .filter(|_| available && question_submittable(request, answers))
+                    .map(|choice| {
+                        let answer = action(Action::Answer(Box::new(AnswerSubmission {
+                            target,
+                            host: context.host.clone(),
+                            session: context.session,
+                            request: Arc::new(request.clone()),
+                            action: choice.id.clone(),
+                        })));
+                        move |_: String| answer.clone()
+                    }),
+            )
             .into(),
         );
     }
@@ -4740,12 +4809,12 @@ fn fast_mode_tooltip(mode: &crate::chat::FastMode) -> String {
         return reason;
     }
     if mode.disabled_reason.is_some() {
-        "Enable faster responses for subsequent turns. This can use more allowance or cost more."
+        "Enable faster responses for subsequent turns. This can use more of your usage limit or cost more."
             .into()
     } else if mode.state == crate::chat::FastModeState::Cooldown {
         "Fast mode is temporarily cooling down. The agent will resume it when available; click to turn it off.".into()
     } else {
-        "Use the agent's faster mode for subsequent turns. It can use more allowance or cost more."
+        "Use the agent's faster mode for subsequent turns. It can use more of your usage limit or cost more."
             .into()
     }
 }

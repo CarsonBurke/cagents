@@ -403,7 +403,7 @@ fn with_update(state: &str, terminal: &str) -> String {
 
 fn update_command(upgrades: bool, terminal: &str) -> String {
     if upgrades {
-        format!("Run `cagents daemon upgrade` {terminal} to update it.")
+        format!("Run `cagents update` {terminal} to update it.")
     } else {
         // It starts the service that belongs to the command.
         format!(
@@ -1755,6 +1755,9 @@ fn prepare_managed_directory(
 }
 
 #[cfg(feature = "host")]
+const REMOVAL_TOO_LATE: &str = "The worktree removal took too long to start. Retry to remove it.";
+
+#[cfg(feature = "host")]
 const DEVICE_GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How long a checkout told to stop may take to remove the folder it began,
@@ -1784,24 +1787,6 @@ fn git_read_command(root: &std::path::Path) -> crate::process::CommandSpec {
     crate::repository::RepositoryService::system("git")
         .git_read(root, ["--no-pager", "-c", "color.ui=false"])
         .timeout(DEVICE_GIT_TIMEOUT)
-}
-
-#[cfg(feature = "host")]
-fn remove_worktree_command(
-    root: &std::path::Path,
-    destination: &std::path::Path,
-) -> crate::process::CommandSpec {
-    // Git checks again before removing the checkout. Count files created
-    // after our own check even when the repository hides untracked files.
-    git_command(root)
-        .args([
-            "-c",
-            "status.showUntrackedFiles=all",
-            "worktree",
-            "remove",
-            "--",
-        ])
-        .arg(destination)
 }
 
 #[cfg(feature = "host")]
@@ -1853,22 +1838,7 @@ fn check_removable_worktree(
     // Git refuses a dirty worktree itself, but not one whose detached HEAD is
     // the only thing holding its commits.
     service.refuse_losing_detached_commits(root, record, &cancellation)?;
-    // Git refuses a worktree with a checked-out submodule, one whose
-    // directory holds a `.git`; a submodule never checked out there is
-    // removed like any directory. Only a gitlink can hold one: every other
-    // index entry is a file.
-    let index = service
-        .index_paths(destination, &cancellation)
-        .map_err(|error| error.to_string())?;
-    if index.gitlinks
-        && index.paths.iter().any(|path| {
-            // A tracked symlink is a file entry, even when it points at
-            // a directory holding a `.git`.
-            let entry = destination.join(path.as_os_str());
-            std::fs::symlink_metadata(&entry).is_ok_and(|metadata| metadata.is_dir())
-                && entry.join(".git").exists()
-        })
-    {
+    if crate::worktree_cleanup::has_checked_out_submodule(&service, destination)? {
         return Err(
             "it has checked-out submodules, which Git removes only with --force. Use \
              git worktree remove --force in a terminal on the device."
@@ -1959,6 +1929,8 @@ impl PreparedWorktreeRemoval {
         path: &std::path::Path,
         expected: Option<&worktree_removal::CheckoutIdentity>,
     ) -> Result<Self, String> {
+        // An earlier try may have been cut short.
+        crate::worktree_cleanup::recover_now(&root);
         // Its own refusal, carrying no OS error, names a symbolic link.
         crate::secure_file::reject_symlink_components(path).map_err(|error| {
             if error.raw_os_error().is_none() {
@@ -2030,13 +2002,24 @@ impl PreparedWorktreeRemoval {
     }
 
     /// Check the content after the daemon reserves the checkout and before
-    /// it closes any sessions.
-    pub fn ensure_removable(&self) -> Result<(), String> {
-        let lock = worktrees_lock(&self.root);
-        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-        let result = check_removable_worktree(&self.root, self.checkout.path());
-        self.ensure_current()?;
-        result.map(|_| ())
+    /// it closes any sessions. `deadline` is that of the removal.
+    pub fn ensure_removable(&self, deadline: std::time::Instant) -> Result<(), String> {
+        let path = self.checkout.path();
+        {
+            let lock = worktrees_lock(&self.root);
+            let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+            let result = check_removable_worktree(&self.root, path);
+            self.ensure_current()?;
+            result?;
+        }
+        // The removal reads all of it once more, so a folder that takes more
+        // than half of the time is refused while its sessions still run.
+        let started = std::time::Instant::now();
+        let budget = deadline
+            .saturating_duration_since(started)
+            .saturating_sub(DEVICE_GIT_TIMEOUT)
+            / 2;
+        ensure_deletable(path, || started.elapsed() < budget)
     }
 
     /// Cheap identity check before acting on a captured session.
@@ -2120,16 +2103,6 @@ impl PreparedWorktreeRemoval {
         }
         let (mut head, removable) = prepared?;
         let time_left = || deadline.saturating_duration_since(std::time::Instant::now());
-        let too_late = "The worktree removal took too long to start. Retry to remove it.";
-        let run = |command: crate::process::CommandSpec| {
-            // Deleting a large worktree's files can take most of the request.
-            let command = command.timeout(time_left());
-            service
-                .executor()
-                .execute(&command, &cancellation)
-                .and_then(|output| output.require_success(&command.program))
-                .map_err(|error| error.reported_detail())
-        };
         self.ensure_current()?;
         head.check()?;
         if removable.record.detached
@@ -2137,7 +2110,7 @@ impl PreparedWorktreeRemoval {
         {
             let budget = time_left().saturating_sub(DEVICE_GIT_TIMEOUT);
             if budget.is_zero() {
-                return Err(too_late.into());
+                return Err(REMOVAL_TOO_LATE.into());
             }
             service.preserve_detached_removal_head(
                 &self.root,
@@ -2153,7 +2126,7 @@ impl PreparedWorktreeRemoval {
             &removable.record,
             &removable.abandoned,
         )?;
-        let output = (|| -> Result<_, String> {
+        (|| -> Result<_, String> {
             check_occupancy()?;
             self.ensure_current()?;
             head.check()?;
@@ -2161,24 +2134,44 @@ impl PreparedWorktreeRemoval {
                 .list_worktrees(&self.root, &cancellation)
                 .map_err(|error| error.to_string())?;
             crate::repository::refuse_nested_worktrees(path, &records)?;
-            let command = remove_worktree_command(&self.root, path);
-            // Git will remove by path. Recheck after reading its registrations,
-            // which can still point to the same admin dir after a checkout swap.
+            // Its files go after this has answered, so what can't be deleted
+            // is said now. Nothing that ran in there writes any more.
+            let in_time = || time_left() >= DEVICE_GIT_TIMEOUT;
+            ensure_deletable(path, in_time)?;
+            // Recheck after reading Git's registrations, which can still point
+            // to the same admin dir after a checkout swap.
             self.ensure_directories_current()?;
-            if time_left() < DEVICE_GIT_TIMEOUT {
-                return Err(too_late.into());
+            if !in_time() {
+                return Err(REMOVAL_TOO_LATE.into());
             }
-            run(command)
+            crate::worktree_cleanup::remove_clean_checkout(
+                service,
+                &self.root,
+                self.common.path(),
+                &self.checkout,
+                &self.admin,
+                head.file(),
+                deadline,
+            )
         })()
         .map_err(|error| kept.after_failure(error))?;
         head.retired_with_directory();
-        if let Some(saved) = kept.after_removal(path) {
-            return Ok(Reply::Text(saved));
-        }
-        String::from_utf8(output.stdout)
-            .map(Reply::Text)
-            .map_err(|_| "Git output is not UTF-8".into())
+        Ok(Reply::Text(kept.after_removal(path).unwrap_or_default()))
     }
+}
+
+/// Refuses the worktree at `path` if not all of its files could be deleted, or
+/// if that can't be told while there is still time.
+#[cfg(feature = "host")]
+fn ensure_deletable(path: &std::path::Path, in_time: impl Fn() -> bool) -> Result<(), String> {
+    crate::worktree_cleanup::survey_while(path, std::time::SystemTime::now(), || {
+        if in_time() {
+            Ok(())
+        } else {
+            Err(REMOVAL_TOO_LATE.into())
+        }
+    })
+    .map(drop)
 }
 
 #[cfg(feature = "host")]
@@ -2762,13 +2755,44 @@ fn editor_save_failure(error: crate::control::ControlError) -> FileSaveFailure {
     }
 }
 
+#[cfg(feature = "ui")]
+fn cancelled_connect() -> crate::control::ControlError {
+    crate::control::ControlError::Connect(std::io::Error::new(
+        std::io::ErrorKind::Interrupted,
+        "daemon socket connection cancelled",
+    ))
+}
+
 /// An authenticated connection to the selected daemon that closes when
-/// `cancel` is cancelled, for as long as the waker is held. A device is given
-/// up while it is still being reached; starting this computer's own daemon
-/// isn't cut short.
+/// `cancel` is cancelled, for as long as the waker is held. Nothing is dialled
+/// once `cancel` is cancelled; a device is given up while it is still being
+/// reached, whereas starting this computer's own daemon isn't cut short.
 #[cfg(feature = "ui")]
 fn connect_unless<'token, E: From<String>>(
     cancel: &'token crate::process::CancellationToken,
+    describe: impl FnMut(crate::control::ControlError) -> E,
+) -> Result<
+    (
+        crate::control::ControlClient,
+        crate::process::CancellationWaker<'token>,
+    ),
+    E,
+> {
+    connect_unless_at(
+        cancel,
+        || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
+        ready_client,
+        describe,
+    )
+}
+
+/// [`connect_unless`] on `socket`, or through `ready_client` where this
+/// computer's own daemon may have to start.
+#[cfg(feature = "ui")]
+fn connect_unless_at<'token, E: From<String>>(
+    cancel: &'token crate::process::CancellationToken,
+    socket: impl FnOnce() -> Result<PathBuf, String>,
+    ready_client: impl FnOnce() -> Result<crate::control::ControlClient, ReadyError>,
     mut describe: impl FnMut(crate::control::ControlError) -> E,
 ) -> Result<
     (
@@ -2777,18 +2801,27 @@ fn connect_unless<'token, E: From<String>>(
     ),
     E,
 > {
+    if cancel.is_cancelled() {
+        return Err(describe(cancelled_connect()));
+    }
     let authority = crate::agent_execution::Authority::from_environment();
     let no_start = crate::control::daemon_autostart_disabled();
-    let socket = || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string());
-    if crate::device::is_remote() || authority.token().is_some() || no_start {
+    let (client, hang_up) = if crate::device::is_remote() || authority.token().is_some() || no_start
+    {
         let (mut client, hang_up) =
             crate::control::ControlClient::connect_unless(&socket()?, cancel)
                 .map_err(&mut describe)?;
-        client.authenticate(authority).map_err(describe)?;
-        return Ok((client, hang_up));
+        client.authenticate(authority).map_err(&mut describe)?;
+        (client, hang_up)
+    } else {
+        let mut client =
+            connect_described(authority, no_start, socket, ready_client, &mut describe)?;
+        let hang_up = client.hang_up_on(cancel).map_err(&mut describe)?;
+        (client, hang_up)
+    };
+    if cancel.is_cancelled() {
+        return Err(describe(cancelled_connect()));
     }
-    let mut client = connect_described(authority, no_start, socket, ready_client, &mut describe)?;
-    let hang_up = client.hang_up_on(cancel).map_err(describe)?;
     Ok((client, hang_up))
 }
 
@@ -3348,14 +3381,9 @@ pub(crate) fn request_named<R: crate::terminal_ipc::named::Operation>(
     cancel: &crate::process::CancellationToken,
     cannot: &str,
 ) -> Result<R::Reply, Unanswered> {
-    let mut client = connect_described(
-        crate::agent_execution::Authority::from_environment(),
-        crate::control::daemon_autostart_disabled(),
-        || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
-        ready_client,
-        read_failure,
-    )
-    .map_err(|error| Unanswered::Unreached(error.to_string()))?;
+    // A device on a slow or silent line is given up while it is reached too.
+    let (mut client, _hang_up) = connect_unless(cancel, read_failure)
+        .map_err(|error| Unanswered::Unreached(error.to_string()))?;
     match client.request_named_unless(request, std::time::Instant::now() + within, cancel) {
         Ok(Some(reply)) => Ok(reply),
         Ok(None) => Err(Unanswered::Outdated(selected_outdated(cannot))),
@@ -3423,11 +3451,16 @@ pub fn request_unless_busy(operation: Operation) -> Result<Reply, crate::control
 }
 
 /// A User connection to the daemon, started if need be, on the connection
+/// whose handshake proved it ready, together with its socket path.
+fn ready_daemon() -> Result<crate::terminal::ReadyDaemon, ReadyError> {
+    crate::terminal::connect_ready_daemon()
+        .map_err(|error| ready_error(error, crate::device::is_remote()))
+}
+
+/// A User connection to the daemon, started if need be, on the connection
 /// whose handshake proved it ready.
 fn ready_client() -> Result<crate::control::ControlClient, ReadyError> {
-    crate::terminal::connect_ready_daemon()
-        .map(|ready| ready.client)
-        .map_err(|error| ready_error(error, crate::device::is_remote()))
+    ready_daemon().map(|ready| ready.client)
 }
 
 /// [`ready_client`] for an action a person asked for, on the selected
@@ -3556,19 +3589,52 @@ impl From<String> for Failure {
     }
 }
 
-/// [`request_with`] that tells a refusal from a failure to reach the device.
-pub(crate) fn request_refusable(
+/// An authenticated connection to the selected daemon, together with the
+/// socket path it connected to, for a caller that reuses the connection.
+fn connect_described_with_socket<E: From<String>>(
+    authority: crate::agent_execution::Authority,
+    no_start: bool,
+    selected_socket: impl FnOnce() -> Result<PathBuf, String>,
+    ready_daemon: impl FnOnce() -> Result<crate::terminal::ReadyDaemon, ReadyError>,
+    mut describe: impl FnMut(crate::control::ControlError) -> E,
+) -> Result<(PathBuf, crate::control::ControlClient), E> {
+    // A session's capability proves its lineage to the device as the
+    // connection authenticates (`ControlClient::for_device`); the device then
+    // admits only the path lookups a session needs, and refuses the rest.
+    // Presence, including an empty/invalid capability, must never become User
+    // startup or scope. Use the same captured authority after resolving a socket.
+    let (socket, mut client) = if authority.token().is_some() || no_start {
+        let socket = selected_socket()?;
+        let client = crate::control::ControlClient::connect(&socket).map_err(&mut describe)?;
+        (socket, client)
+    } else {
+        let ready = ready_daemon().map_err(|error| match error {
+            ReadyError::Control(error) => describe(error),
+            ReadyError::Other(message) => E::from(message),
+        })?;
+        (ready.socket, ready.client)
+    };
+    client.authenticate(authority).map_err(describe)?;
+    Ok((socket, client))
+}
+
+/// [`request_with`] that tells a refusal from a failure to reach the device,
+/// returning the authenticated client and socket path so the caller can reuse
+/// the connection for its next request.
+pub(crate) fn request_refusable_client(
     operation: Operation,
     authority: crate::agent_execution::Authority,
-) -> Result<Reply, Failure> {
-    request_described(
-        operation,
+) -> Result<(Reply, PathBuf, crate::control::ControlClient), Failure> {
+    let mut describe = refusable;
+    let (socket, mut client) = connect_described_with_socket(
         authority,
         crate::control::daemon_autostart_disabled(),
         || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
-        ready_client,
-        refusable,
-    )
+        ready_daemon,
+        &mut describe,
+    )?;
+    let reply = client.device_operation(operation).map_err(describe)?;
+    Ok((reply, socket, client))
 }
 
 fn refusable(error: crate::control::ControlError) -> Failure {

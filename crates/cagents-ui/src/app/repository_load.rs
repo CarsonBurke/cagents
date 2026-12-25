@@ -169,6 +169,7 @@ pub(super) fn load_project(
         github: GitHubAvailability::NotAssociated,
         review_binding: None,
         head_repositories: HashMap::new(),
+        default_remote: None,
     })
 }
 
@@ -395,10 +396,13 @@ pub(super) fn load_repository_checkout(
         .discover(&directory, cancellation)
         .map_err(|error| {
             tracing::debug!(path = %directory.display(), %error, "Git discovery failed");
-            RepositoryLoadError::with_cause(
-                unread_repository(&shown),
-                format!("{}: {error}", directory.display()),
-            )
+            let summary = match error {
+                crate::repository::RepositoryError::NoWorkTree { .. } => format!(
+                    "cagents can't find this project's main folder, only {shown}, where Git keeps its data. Open the main folder as a project to bring it back."
+                ),
+                _ => unread_repository(&shown),
+            };
+            RepositoryLoadError::with_cause(summary, format!("{}: {error}", directory.display()))
         })?;
     let mut records = service
         .list_worktrees(&repository.common_dir, cancellation)
@@ -464,6 +468,10 @@ pub(super) fn load_repository_checkout(
         .iter()
         .map(|(record, _)| (record.path.clone(), record.path.canonicalize().ok()))
         .collect();
+    let default_remote = service
+        .remotes(&repository.selected_path, cancellation)
+        .ok()
+        .and_then(|remotes| crate::repository::preferred_remote(&remotes).map(str::to_owned));
     Ok(LoadedRepository {
         project: ProjectState {
             kind: Default::default(),
@@ -481,6 +489,7 @@ pub(super) fn load_repository_checkout(
         github: GitHubAvailability::Loading { confirmed: None },
         review_binding: None,
         head_repositories,
+        default_remote,
     })
 }
 

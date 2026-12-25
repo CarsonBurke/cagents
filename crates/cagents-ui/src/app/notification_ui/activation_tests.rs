@@ -135,9 +135,9 @@ fn locally_read_session_stays_read_after_stale_snapshot_without_acknowledging_au
         notices: vec![local.clone(), automation.clone()],
         diagnostic: None,
     };
-    drop(app.update(Message::NotificationUi(Action::HostBound(proof(
-        "attention-local-ack",
-    )))));
+    drop(app.update(Message::NotificationUi(Action::HostBound(
+        proof("attention-local-ack").into(),
+    ))));
     drop(app.update(Message::NotificationUi(Action::Snapshot(stale.clone()))));
     let AttentionUpdates { unread, .. } =
         app.notification_attention_updates(&app.notification_ui.snapshot);
@@ -167,7 +167,7 @@ fn locally_read_session_stays_read_after_stale_snapshot_without_acknowledging_au
 #[test]
 fn automations_counts_unread_automation_notices() {
     let mut app = super::super::tests::context_inspector_test_app(false);
-    drop(app.update_notifications(Action::HostBound(proof("automation-count"))));
+    drop(app.update_notifications(Action::HostBound(proof("automation-count").into())));
     let snapshot = |app: &mut Cagents, notices| {
         drop(app.update_notifications(Action::Snapshot(Snapshot {
             notices,
@@ -191,7 +191,7 @@ fn automations_counts_failed_runs_that_no_pane_shows() {
     use crate::notifications::{Evidence, Kind};
     let mut app = super::super::tests::context_inspector_test_app(true);
     let shown = card_session(&app.durable.cards[0]).unwrap();
-    drop(app.update_notifications(Action::HostBound(proof("failed-runs"))));
+    drop(app.update_notifications(Action::HostBound(proof("failed-runs").into())));
     let run = |id: u128, kind, source_session| {
         let run = RunId::from_uuid(uuid::Uuid::from_u128(id));
         let mut notice = notice(id);
@@ -237,7 +237,7 @@ fn automations_counts_failed_runs_that_no_pane_shows() {
 #[test]
 fn opening_a_paused_automation_acknowledges_its_pauses() {
     let mut app = super::super::tests::context_inspector_test_app(false);
-    drop(app.update_notifications(Action::HostBound(proof("automation-opened"))));
+    drop(app.update_notifications(Action::HostBound(proof("automation-opened").into())));
     let mut again = notice(0);
     again.id = uuid::Uuid::from_u128(100);
     again.event.target = Target::Automation {
@@ -275,6 +275,38 @@ fn opening_a_paused_automation_acknowledges_its_pauses() {
     drop(app.update_automation_ui(crate::automation_ui::Action::Select(automation(2))));
     show_automation(&mut app, automation(2));
     no_ack(&app, notice(1).id);
+}
+
+/// The pane goes on showing an automation in the window's next process, once
+/// it is in view. Nobody need be at the window then, so its pauses stay
+/// unseen.
+#[test]
+fn an_automation_shown_again_by_the_next_process_keeps_its_pauses_unseen() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    app.workspace.resize_viewport(1_500.0);
+    app.account_ui.registry_ready = true;
+    app.sidebar_model.data_state = sidebar::SidebarDataState::Ready;
+    drop(app.update_notifications(Action::HostBound(proof("automation-again").into())));
+    drop(app.open_utility_card(CardKind::Automations));
+    drop(app.update_automation_ui(crate::automation_ui::Action::Select(automation(0))));
+    show_automation(&mut app, automation(0));
+    let kept = app.kept_automations().unwrap();
+
+    app.automation_ui = Default::default();
+    app.workspace = Cagents::rebuild_workspace(&app.durable);
+    drop(app.update_notifications(Action::Snapshot(Snapshot {
+        notices: vec![notice(0)],
+        diagnostic: None,
+    })));
+    app.reopen_automations(kept);
+    assert!(app.return_to_automations().is_none(), "it is out of view");
+    assert!(app.automation_ui.is_returning());
+
+    app.workspace.resize_viewport(1_500.0);
+    assert!(app.return_to_automations().is_some());
+    show_automation(&mut app, automation(0));
+    no_ack(&app, notice(0).id);
+    assert_eq!(app.sidebar_state.automation_attention(), 1);
 }
 
 #[test]
