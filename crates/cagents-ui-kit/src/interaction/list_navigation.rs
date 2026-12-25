@@ -374,8 +374,9 @@ pub fn track_scroll_y_changes<'a, Message: 'a>(
 
 /// Like [`track_scroll_y_changes`], and also sets `user_scrolled` to `true`
 /// when a mouse, keyboard, or touch event changes the scroll offset, or a
-/// frame does while a drag is held past an edge (as opposed to a programmatic
-/// `scroll_to` operation).
+/// frame does during a drag that began inside, as when it is held past an
+/// edge. A programmatic `scroll_to` doesn't, nor does a frame that follows
+/// rows as they move (see [`crate::ui_controls::keep_in_place`]).
 pub fn track_scroll_y_changes_with_user_scroll<'a, Message: 'a>(
     scrollable: impl Into<Element<'a, Message>>,
     seen: &'a (impl ScrollYCell + 'a),
@@ -1340,6 +1341,8 @@ struct TrackScroll<'a, Message> {
 #[derive(Default)]
 struct TrackScrollState {
     last_offset: Option<f32>,
+    /// Whether the left button went down inside and is still held.
+    held: bool,
 }
 
 impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
@@ -1411,6 +1414,15 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
         viewport: &iced::Rectangle,
     ) {
         let state = tree.state.downcast_mut::<TrackScrollState>();
+        match event {
+            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)) => {
+                state.held = cursor.is_over(layout.bounds());
+            }
+            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left))
+            | iced::Event::Window(iced::window::Event::Unfocused) => state.held = false,
+            _ => {}
+        }
+        let held = state.held;
         let before_offset = if (!self.track_initial && state.last_offset.is_none())
             || self.user_scrolled.is_some()
         {
@@ -1461,13 +1473,11 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
         }
         if let Some(user_scrolled) = self.user_scrolled
             && before_offset.is_some_and(|before| before != offset)
-            && matches!(
-                event,
-                iced::Event::Mouse(_)
-                    | iced::Event::Keyboard(_)
-                    | iced::Event::Touch(_)
-                    | iced::Event::Window(iced::window::Event::RedrawRequested(_))
-            )
+            && match event {
+                iced::Event::Mouse(_) | iced::Event::Keyboard(_) | iced::Event::Touch(_) => true,
+                iced::Event::Window(iced::window::Event::RedrawRequested(_)) => held,
+                _ => false,
+            }
         {
             user_scrolled.set(true);
         }

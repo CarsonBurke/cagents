@@ -2597,6 +2597,71 @@ fn scrolling_holds_the_rows() {
     assert!(!state.scrolled.get());
 }
 
+/// Work that arrives above what is on screen scrolls the list to keep that in
+/// place. Nobody did anything there, so the rows still sort themselves.
+#[test]
+fn following_the_rows_on_screen_does_not_hold_them() {
+    use cosmic::iced::{
+        Event, Size,
+        advanced::{clipboard, mouse, widget::operation::scrollable},
+        runtime::{UserInterface, user_interface::Cache},
+        window,
+    };
+    let work = work_ui::State::default();
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut cache = Cache::new();
+    // Draws the list, scrolled `to` a place, until it has settled.
+    let mut draw = |state: &State, to: Option<f32>| {
+        let mut ui = UserInterface::build(
+            state.view(&work, false, &crate::daemon_health::State::Responsive),
+            Size::new(900.0, 700.0),
+            std::mem::take(&mut cache),
+            &mut renderer,
+        );
+        if let Some(y) = to {
+            let mut scroll = scrollable::scroll_to(
+                widget::Id::new(LIST_ID),
+                scrollable::AbsoluteOffset {
+                    x: None,
+                    y: Some(y),
+                },
+            );
+            ui.operate(&renderer, &mut scroll);
+        }
+        for _ in 0..4 {
+            let _ = ui.update(
+                &[Event::Window(
+                    window::Event::RedrawRequested(Instant::now()),
+                )],
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut Vec::new(),
+            );
+        }
+        cache = ui.into_cache();
+    };
+    let rows = |hours: std::ops::Range<u64>| {
+        let items = hours.map(|hour| {
+            let name = format!("topic-{hour}");
+            branch("atlas", &name, &name, hour)
+        });
+        Arc::new(board(&["atlas"], items.collect()))
+    };
+    let mut state = viewing(Board::clone(&rows(40..100)), Vec::new());
+    state.touched = None;
+    draw(&state, None);
+    draw(&state, Some(1000.0));
+    let before = state.scroll_y.get();
+
+    state.show_board(Some(&rows(20..100)));
+    draw(&state, None);
+    let after = state.scroll_y.get();
+    assert!(after > before + 100.0, "it went from {before} to {after}");
+    state.update(Action::Tick);
+    assert!(!state.holds(Instant::now()), "nobody did anything");
+}
+
 /// A comment makes its pull request the latest touched. The list keeps its
 /// order all the same while one opened from it is read, so that the next is
 /// one not read yet.
