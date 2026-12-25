@@ -2206,6 +2206,8 @@ impl Cagents {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.keep_find_place();
                     runtime.close_find();
+                    // The key that closed it, pressed twice, sends nothing.
+                    runtime.rest_composer_keys();
                 }
                 return iced::widget::operation::focus(card_control_id(
                     target.card,
@@ -2214,7 +2216,8 @@ impl Cagents {
                 .map(cosmic::Action::App);
             }
             Action::LeaveFind(target) => {
-                self.rest_after_answer_key(target.card);
+                // An Escape pressed twice stops no turn.
+                self.rest_pane_keys(target.card);
                 return Task::batch([
                     self.leave_find(target),
                     iced::widget::operation::focus(card_control_id(target.card, "chat-composer"))
@@ -3692,7 +3695,9 @@ impl Cagents {
                         runtime.select_subagent(selected);
                     }
                     if !opening {
-                        self.rest_after_answer_key(target.card);
+                        // The key that went back, pressed twice, does nothing
+                        // to the chat it went back to.
+                        runtime.rest_composer_keys();
                         return Task::batch([
                             self.resume_history_navigation(target),
                             Self::leave_subagent_bar(target.card),
@@ -4040,6 +4045,7 @@ impl Cagents {
             Action::ChangeLimitWait(target, change) => {
                 return self.change_limit_wait(target, change);
             }
+            Action::LimitAnswerLate(target, awaited) => self.limit_answer_late(target, &awaited),
             Action::LimitWaitRead(target, asked, answer) => {
                 return self.limit_wait_read(target, &asked, answer);
             }
@@ -4162,6 +4168,10 @@ impl Cagents {
                 {
                     runtime.copy_feedback = None;
                 }
+            }
+            Action::JumpToLatest(target) => {
+                let latest = self.handle_chat_action(Action::Latest(target));
+                return Task::batch([latest, self.key_goes_to_composer(target.card)]);
             }
             Action::Latest(target) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {

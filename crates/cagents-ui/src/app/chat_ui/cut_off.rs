@@ -116,15 +116,19 @@ impl Runtime {
         (!self.unsent_text().contains(&request)).then_some(request)
     }
 
-    pub(super) fn cut_off_card(&self) -> Option<Element<'static, Message>> {
-        let cut_off = self.cut_off()?;
-        let untouched = self.composer_is_untouched();
+    pub(super) fn cut_off_heading(&self, cut_off: &CutOff) -> String {
         let provider = self.session.launch.provider.label();
-        let heading = if cut_off.crashed {
+        if cut_off.crashed {
             format!("{provider} stopped unexpectedly")
         } else {
             format!("{provider} was cut off")
-        };
+        }
+    }
+
+    pub(super) fn cut_off_card(&self) -> Option<Element<'static, Message>> {
+        let cut_off = self.cut_off()?;
+        let untouched = self.composer_is_untouched();
+        let heading = self.cut_off_heading(&cut_off);
         let mut text: Vec<String> = Vec::new();
         let restarted = cut_off.restarted();
         text.extend(

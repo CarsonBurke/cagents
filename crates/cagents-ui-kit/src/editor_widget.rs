@@ -4092,6 +4092,7 @@ impl<Message> Update<Message> {
                 physical_key,
                 modifiers,
                 text,
+                repeat,
                 ..
             }) => {
                 let status = if state.focus.is_some() {
@@ -4109,6 +4110,7 @@ impl<Message> Update<Message> {
                     modifiers: *modifiers,
                     text: text.clone(),
                     status,
+                    repeat: *repeat,
                 };
 
                 if let Some(key_binding) = key_binding {

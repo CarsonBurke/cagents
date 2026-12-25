@@ -13,6 +13,7 @@ impl Runtime {
             && self.shows_publication()
         {
             self.scroll_memory.look_away(None);
+            self.ending.get_mut().catch_up();
         }
         self.release_refused_send();
         self.settle_draft_echo();
@@ -682,6 +683,9 @@ impl Runtime {
             let provider = self.session.launch.provider;
             self.signed_in_turn = Some(snapshot.turn_generation);
             self.signed_in_at = chat::now_ms();
+            if self.is_visible() {
+                self.ending.get_mut().watch();
+            }
             self.failures.retain(|note| {
                 !failure::same_prompt(provider, note.message.as_deref(), current_anchor)
                     || !chat::requires_sign_in(provider, &note.text)

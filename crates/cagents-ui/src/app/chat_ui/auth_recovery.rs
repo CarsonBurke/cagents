@@ -104,6 +104,12 @@ impl Runtime {
                 if pending.id == *command
         )
     }
+    /// Whether the agent was asked if the sign-in that this turn needs works.
+    fn sign_in_was_asked_about(&self) -> bool {
+        self.sign_in_check.as_ref().is_some_and(|check| {
+            check.turn == self.snapshot.turn_generation && check.state != Asked::NotYet
+        })
+    }
     /// Whether `command`, which was refused, is a check nobody asked for.
     pub(super) fn automatic_check_refused(&mut self, command: u64) -> bool {
         self.sign_in_check
@@ -322,6 +328,100 @@ impl Cagents {
         self.sign_in_from(target.card, account.id())
     }
 }
+
+impl Recovery {
+    /// Whether the sign-in worked, so nothing says any more that it expired.
+    fn just_worked(&self) -> bool {
+        self.checking && self.login_change.is_none()
+    }
+
+    /// Whether the chat is on its way to another account, where it needs no
+    /// sign-in to this one.
+    fn is_going(&self) -> bool {
+        self.continue_on
+            .as_ref()
+            .is_some_and(continue_on::ContinueOn::is_going)
+    }
+
+    /// Whether the sign-in worked, but nothing has said that the account can
+    /// be used again. Only the chat itself can, so trying it is the way on.
+    fn is_untried(&self, runtime: &Runtime) -> bool {
+        self.unread
+            && self.login_change.is_none()
+            && verification(runtime).is_none()
+            && !self.is_going()
+            && !runtime.auth_needs_update()
+    }
+}
+
+/// What a check of the sign-in found. It asked the agent that was running:
+/// once that one has stopped or is out of reach, what it found, such as that
+/// a message can still be sent, is over.
+fn verification(runtime: &Runtime) -> Option<&str> {
+    let stopped =
+        runtime.disconnected || runtime.snapshot.exited && !runtime.snapshot.provider_parked;
+    runtime.auth_verification_detail().filter(|_| !stopped)
+}
+
+fn claude_login(runtime: &Runtime) -> Option<ClaudeLogin> {
+    (runtime.session.launch.provider == Provider::Claude)
+        .then(|| runtime.auth_error().and_then(ClaudeLogin::parse))
+        .flatten()
+}
+
+/// How far the sign-in a chat needs has come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SignIn {
+    Needed,
+    UnderWay,
+    /// It worked, `just` now or some time since the chat was refused.
+    Worked {
+        just: bool,
+    },
+    /// The account is signed in, and the chat's agent was asked but has yet to
+    /// say whether that reaches it.
+    Unconfirmed,
+}
+
+pub(super) fn sign_in(runtime: &Runtime, recovery: Option<&Recovery>) -> SignIn {
+    match recovery {
+        Some(recovery) if recovery.just_worked() => SignIn::Worked { just: true },
+        Some(recovery) if recovery.is_untried(runtime) => SignIn::Worked { just: false },
+        Some(recovery) if recovery.signing_in || recovery.login_change.is_some() => {
+            SignIn::UnderWay
+        }
+        Some(_)
+            if runtime.sign_in_was_asked_about()
+                && verification(runtime).is_none()
+                && !runtime.auth_needs_update() =>
+        {
+            SignIn::Unconfirmed
+        }
+        _ => SignIn::Needed,
+    }
+}
+
+/// The heading of the card that asks for the sign-in.
+pub(super) fn heading(runtime: &Runtime, recovery: Option<&Recovery>) -> String {
+    let Some(recovery) = recovery else {
+        return "Sign-in required · This chat’s account isn’t in Accounts".into();
+    };
+    let provider = runtime.session.launch.provider.label();
+    let state = if matches!(sign_in(runtime, Some(recovery)), SignIn::Worked { .. }) {
+        "Signed in".to_owned()
+    } else if let Some(login) = claude_login(runtime) {
+        login.summary().to_owned()
+    } else if runtime.auth_needs_update() {
+        format!("{provider} needs an update to sign in")
+    } else if recovery.draft {
+        // A start that failed may never have had a sign-in to lose.
+        format!("{provider} sign-in required")
+    } else {
+        format!("{provider} sign-in is no longer valid")
+    };
+    format!("{state} · {}", recovery.label)
+}
+
 pub(super) fn view(
     runtime: &Runtime,
     recovery: Option<Recovery>,
@@ -329,16 +429,9 @@ pub(super) fn view(
     waiting_for_workspace: bool,
 ) -> Element<'static, Message> {
     let target = runtime.target;
-    let provider = runtime.session.launch.provider;
-    let claude = (provider == Provider::Claude)
-        .then(|| runtime.auth_error().and_then(ClaudeLogin::parse))
-        .flatten();
-    // A check asked the agent that was running. Once that one has stopped or
-    // is out of reach, what it found, such as that a message can still be
-    // sent, is over.
-    let stopped =
-        runtime.disconnected || runtime.snapshot.exited && !runtime.snapshot.provider_parked;
-    let verification = runtime.auth_verification_detail().filter(|_| !stopped);
+    let claude = claude_login(runtime);
+    let verification = verification(runtime);
+    let title = heading(runtime, recovery.as_ref());
     let open_accounts = || {
         crate::ui_controls::button::secondary("Open Accounts")
             .on_press(Message::AccountUi(account_ui::Action::OpenPane))
@@ -346,17 +439,14 @@ pub(super) fn view(
     };
     // The sign-in worked, so nothing here says it expired; what sends the
     // message again takes this card's place once the provider agrees.
-    if let Some(recovery) = recovery
-        .as_ref()
-        .filter(|recovery| recovery.checking && recovery.login_change.is_none())
-    {
+    if recovery.as_ref().is_some_and(Recovery::just_worked) {
         return runtime.failure_card(
             crate::ui_controls::tinted_icon(
                 Icon::Check,
                 design::LEADING_ICON_SIZE,
                 design::success_color,
             ),
-            format!("Signed in · {}", recovery.label),
+            title,
             vec![failure::card_text(
                 "Making sure this chat can carry on.".to_owned(),
             )],
@@ -368,23 +458,14 @@ pub(super) fn view(
             None,
         );
     }
-    // On its way to another account, where it needs no sign-in to this one.
-    let going = recovery
+    let going = recovery.as_ref().is_some_and(Recovery::is_going);
+    let unread = recovery
         .as_ref()
-        .and_then(|recovery| recovery.continue_on.as_ref())
-        .is_some_and(continue_on::ContinueOn::is_going);
-    // The sign-in worked, but nothing has said that the account can be used
-    // again. Only the chat itself can, so trying it is the way on.
-    let unread = verification.is_none()
-        && !going
-        && !runtime.auth_needs_update()
-        && recovery
-            .as_ref()
-            .is_some_and(|recovery| recovery.unread && recovery.login_change.is_none());
+        .is_some_and(|recovery| recovery.is_untried(runtime));
     let mut controls = Vec::new();
     let mut captions = Vec::new();
     let mut accounts = None;
-    let title = if let Some(recovery) = recovery {
+    if let Some(recovery) = recovery {
         // Once signed in again, the chat stays on its account.
         let elsewhere = recovery.continue_on.filter(|_| !unread);
         let enabled = enabled && runtime.recovery_available() && !recovery.signing_in && !going;
@@ -474,21 +555,11 @@ pub(super) fn view(
                 caption.to_owned()
             });
         }
-        let state = match claude {
-            _ if unread => "Signed in".to_owned(),
-            Some(login) => login.summary().to_owned(),
-            None if needs_update => format!("{} needs an update to sign in", provider.label()),
-            // A start that failed may never have had a sign-in to lose.
-            None if draft => format!("{} sign-in required", provider.label()),
-            None => format!("{} sign-in is no longer valid", provider.label()),
-        };
-        format!("{state} · {}", recovery.label)
     } else {
         captions.extend(verification.map(str::to_owned));
         captions.push("Open Accounts to add or link this chat’s account, then return here to sign in and resume. Your draft is kept.".to_owned());
         controls.push(open_accounts());
-        "Sign-in required · This chat’s account isn’t in Accounts".into()
-    };
+    }
     let incident = runtime
         .failure_ui
         .incidents

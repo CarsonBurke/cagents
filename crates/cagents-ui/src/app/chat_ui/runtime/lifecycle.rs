@@ -141,8 +141,14 @@ impl Runtime {
             self.find_navigation.cancel_all();
             self.preparation.clear_local();
             self.forget_local_presentations();
+            // Whoever comes back is told of nothing that is there already.
+            *self.ending.get_mut() = Default::default();
+            self.own_message_said.1 = None;
         }
         let changed = self.visible.swap(visible, Ordering::Relaxed) != visible;
+        if changed && visible {
+            self.forget_heard_limit();
+        }
         if changed && !visible {
             self.find_navigation.reader_moved();
         }

@@ -74,6 +74,23 @@ pub(super) struct State {
     settling: Option<iced::task::Handle>,
     /// How far the wheel turned over the list towards its next row.
     wheel: f32,
+    /// What was last said of the search.
+    pub(super) spoken: std::cell::RefCell<Option<Spoken>>,
+}
+/// What a search came to, as it is said to someone who can't see the bar.
+pub(super) struct Spoken {
+    pub(super) query: String,
+    pub(super) at: Place,
+    pub(super) words: String,
+}
+/// What has a search said again once it changes. More matches that arrive
+/// while the reader stays at theirs do not.
+#[derive(PartialEq, Eq)]
+pub(super) struct Place {
+    /// The match the reader is at.
+    pub(super) item: Option<String>,
+    pub(super) found: bool,
+    pub(super) note: Option<String>,
 }
 /// The list of matches under the field.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
