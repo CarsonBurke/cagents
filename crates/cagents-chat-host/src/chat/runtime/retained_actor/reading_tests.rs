@@ -153,13 +153,18 @@ fn every_message_of_a_long_conversation_is_read_for_itself() {
 fn an_unknown_message_costs_the_follower_only_that_one() {
     let message = waiting_snapshot()["items"][0].clone();
     let mut drawn = message.clone();
+    drawn["id"] = json!("drawn");
     drawn["content"] = json!({"Hologram": {"depth": 3}});
     let mut told = serde_json::to_value(Unread::default()).unwrap();
     told["items"] = json!([drawn, message]);
     told["more"] = json!(true);
     let read: Unread = super::read(told).unwrap();
-    assert_eq!(read.items.len(), 1);
-    assert_eq!(json!(read.items[0].id), message["id"]);
+    let [stand_in, known] = &read.items[..] else {
+        panic!("{:?}", read.items);
+    };
+    assert_eq!(json!(stand_in.id), "drawn");
+    assert!(matches!(&stand_in.content, ItemContent::Text { text, .. } if text == UNREAD_ITEM));
+    assert_eq!(json!(known.id), message["id"]);
     assert!(read.more);
 }
 

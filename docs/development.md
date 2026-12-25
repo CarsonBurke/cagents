@@ -2431,7 +2431,7 @@ daemon and payload.
 | Same Mac | Direct launch without a job | Payload inherits the caller's resource coalition | Same coalition as payload |
 
 **Linux launch paths.** With unified cgroup v2 and a verified user manager,
-the PTY keeper, retained Claude actor and native holder confirm their unique
+the PTY keeper, chat helper and native holder confirm their unique
 session scope before creating a payload. For direct providers, the daemon
 starts a trusted copy of its own image and enrolls that child while it waits
 on a private socket. The stage verifies membership and execs the provider in
