@@ -284,8 +284,12 @@ this crate closed the application, or failed every draw after it.
 `FontSystem::contain` catches one and renews the scratch state it interrupted.
 `BufferLine` then shapes that text with `Shaping::Basic`, and leaves the line
 blank if that panics as well; `SwashCache` leaves the glyph out. The font
-system remembers what panicked, so the next frame does not repeat it. A panic hook can ask
-`is_containing_panics`. Without the `std` feature nothing is caught.
+system remembers what panicked, so the next frame does not repeat it. A panic
+hook can ask `is_containing_panics`. Without the `std` feature nothing is caught.
+
+`BidiParagraphs::new` runs outside `FontSystem::contain`, so it no longer calls
+`BidiInfo::new`. It needs only where paragraphs end, which is after each
+character of class B. `tests/bidi_paragraphs.rs` compares it with `BidiInfo`.
 
 Fallback glyphs are merged in one pass
 

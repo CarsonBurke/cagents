@@ -1608,6 +1608,16 @@ impl State {
         }
         self
     }
+    /// Settles what is saved of `card`'s queue against the one its chat ended
+    /// with; see [`SavedQueue::settle`].
+    fn settle_waiting(&mut self, card: CardId, named: impl Fn(&str) -> bool) {
+        if let Some(queue) = self.waiting.get_mut(&card) {
+            queue.settle(named);
+            if queue.messages.is_empty() {
+                self.waiting.remove(&card);
+            }
+        }
+    }
     pub(super) fn with_draft_models(mut self, models: HashMap<CardId, ChatDraftModel>) -> Self {
         self.draft_models = models;
         self
@@ -4735,8 +4745,9 @@ pub(super) struct Runtime {
     /// last said.
     keyboard_card: Option<(u64, request_keys::CardFocus)>,
     /// Until when the composer ignores Enter and Escape: see
-    /// [`request_keys::SECOND_PRESS`].
-    composer_rests: std::cell::Cell<Option<Instant>>,
+    /// [`request_keys::SECOND_PRESS`]. With the count of the pointer's presses
+    /// then, as the next press ends it sooner.
+    composer_rests: std::cell::Cell<Option<(Instant, u64)>>,
     commands: commands::Commands,
     next_command: u64,
     disconnected: bool,

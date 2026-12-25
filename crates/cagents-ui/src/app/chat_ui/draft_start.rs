@@ -3612,7 +3612,7 @@ impl Cagents {
             let Some(key) = receipt.key else {
                 continue;
             };
-            let ids = receipt
+            let ids: Vec<_> = receipt
                 .messages
                 .iter()
                 .map(|message| message.id.clone())
@@ -3641,7 +3641,11 @@ impl Cagents {
             self.restore_saved_exit_queue(card, source, &messages, delivery);
         }
         if complete_current {
-            self.chat_ui.waiting.remove(&card);
+            self.chat_ui.settle_waiting(card, |id| {
+                releases
+                    .iter()
+                    .any(|(_, _, ids)| ids.iter().any(|named| named == id))
+            });
         }
         self.persist();
         Task::batch(releases.into_iter().map(|(source, key, ids)| {
@@ -3719,7 +3723,8 @@ impl Cagents {
             self.restore_saved_exit_queue(card, source, messages, delivery);
         }
         if complete || returned {
-            self.chat_ui.waiting.remove(&card);
+            self.chat_ui
+                .settle_waiting(card, |id| messages.iter().any(|message| message.id == id));
         }
         if !returned && let Some(key) = key {
             self.checkpoint_returned_chat_queue(card, key, card);

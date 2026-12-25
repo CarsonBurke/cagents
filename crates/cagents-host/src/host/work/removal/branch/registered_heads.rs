@@ -1,6 +1,7 @@
 //! Fence native registered admins, never deduplicated forward-locator guesses.
 use crate::{
     fs_safety::{self, Root},
+    process::shell_quote,
     repository::{
         CancellationToken, CommandSpec, GitFileLock, ProcessExecutor, RepositoryService,
         WorktreeRecord,
@@ -43,6 +44,41 @@ fn strip_line(bytes: &[u8]) -> &[u8] {
 }
 fn path(bytes: &[u8]) -> &Path {
     Path::new(OsStr::from_bytes(bytes))
+}
+/// The checkout's `.git` that a registered admin's `gitdir` names. Git writes a
+/// relative one with `worktree.useRelativePaths`. It is resolved by name alone,
+/// as the folder may be gone. One that leads through a link then differs from
+/// the real path Git lists, and is refused.
+fn backlink_target(admin: &Path, backlink: &[u8]) -> PathBuf {
+    let marker = path(strip_line(backlink));
+    if marker.is_absolute() {
+        marker.to_owned()
+    } else {
+        crate::project_location::lexically_normal(&admin.join(marker))
+    }
+}
+/// Why a linked worktree isn't at `place`, where Git recorded it, and what to
+/// do. Removing one deletes its folder, so that is advised only without one.
+/// Not `git worktree prune`, which would forget every other missing worktree.
+fn misplaced_worktree(place: &Path) -> String {
+    let shown = place.display();
+    let gone = place
+        .symlink_metadata()
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+    if !gone {
+        return format!(
+            "What is at {shown} doesn't match Git's record of a worktree there. Run \
+             `git worktree repair` in that folder, then delete the branch again."
+        );
+    }
+    format!(
+        "The folder of the worktree at {shown} is gone. If it was moved, run \
+         `git worktree repair` in it. If it is on a disk that isn't connected, connect the disk \
+         first. If it is gone for good, run `git worktree remove {}` in the project; if it is \
+         locked, unlock it first. Removing it also drops anything staged there and any commits \
+         on no branch. Then delete the branch again.",
+        shell_quote(&place.to_string_lossy())
+    )
 }
 
 struct NamedRoot {
@@ -189,9 +225,18 @@ impl RegisteredHeads {
                 let admin = result.root(admin)?;
                 result.heads.push(admin);
                 let backlink = result.file(admin, "gitdir")?;
-                let marker = path(strip_line(&backlink));
-                let record=records.iter().find(|record| !record.bare && record.path.join(".git")==marker)
-                    .ok_or("Registered admin has no matching checkout; repair or prune it before deleting branches")?;
+                let marker = backlink_target(result.roots[admin].root.path(), &backlink);
+                let record = records
+                    .iter()
+                    .find(|record| !record.bare && record.path.join(".git") == marker)
+                    .ok_or_else(|| {
+                        let place = if marker.ends_with(".git") {
+                            marker.parent().unwrap_or(&marker)
+                        } else {
+                            marker.as_path()
+                        };
+                        misplaced_worktree(place)
+                    })?;
                 if !linked.insert(record.path.clone()) {
                     return Err(
                         "Multiple registered admins claim the same checkout; repair them first"
@@ -288,7 +333,16 @@ impl RegisteredHeads {
         Ok(bytes)
     }
     fn associate(&mut self, record: &WorktreeRecord, admin: usize) -> Result<(), String> {
-        let checkout = self.root(Root::open(&record.path).map_err(io)?)?;
+        let root = Root::open(&record.path).map_err(|error| match error.kind() {
+            // Git removes no primary checkout, so only its folder helps.
+            std::io::ErrorKind::NotFound if admin == 0 => format!(
+                "The project's folder at {} is gone. Put it back, then delete the branch again.",
+                record.path.display()
+            ),
+            std::io::ErrorKind::NotFound => misplaced_worktree(&record.path),
+            _ => io(error),
+        })?;
+        let checkout = self.root(root)?;
         self.bindings.push((admin, checkout));
         let marker = fs_safety::metadata_beneath(&self.roots[checkout].root, Path::new(".git"))
             .map_err(io)?;
@@ -409,19 +463,37 @@ impl RegisteredHeads {
             out.push(b'\'');
             out
         };
+        let save = |name: &str, bytes: &[u8]| {
+            let saved = directory.join(name);
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&saved)
+                .and_then(|mut output| output.write_all(bytes))
+                .map_err(io)?;
+            Ok::<_, String>(quote(saved.as_os_str().as_bytes()))
+        };
+        // The guard runs with every registered HEAD locked, so it starts the
+        // same few commands however many worktrees there are.
         let mut script = b"#!/bin/sh\nset -eu\nexport LC_ALL=C\n".to_vec();
-        let mut stat = |path: &Path, id: (u64, u64), directory: bool| {
+        let mut plain = |path: &Path, test: &[u8]| {
+            let path = quote(path.as_os_str().as_bytes());
             script.extend_from_slice(b"[ ! -L ");
-            script.extend(quote(path.as_os_str().as_bytes()));
+            script.extend(&path);
+            script.extend_from_slice(b" ]\n[ ");
+            script.extend_from_slice(test);
+            script.push(b' ');
+            script.extend(&path);
             script.extend_from_slice(b" ]\n");
-            script.extend_from_slice(if directory { b"[ -d " } else { b"[ -f " });
-            script.extend(quote(path.as_os_str().as_bytes()));
-            script.extend_from_slice(b" ]\n");
-            script.extend_from_slice(b"[ \"$(/usr/bin/stat -Lc '%d:%i' -- ");
-            script.extend(quote(path.as_os_str().as_bytes()));
-            script.extend_from_slice(b")\" = ");
-            script.extend(quote(format!("{}:{}", id.0, id.1).as_bytes()));
-            script.extend_from_slice(b" ]\n");
+        };
+        let mut paths = Vec::new();
+        let mut identities = Vec::new();
+        let mut stat = |path: &Path, id: (u64, u64), directory: bool| {
+            plain(path, if directory { b"-d" } else { b"-f" });
+            paths.extend_from_slice(path.as_os_str().as_bytes());
+            paths.push(0);
+            identities.extend_from_slice(format!("{}:{}\n", id.0, id.1).as_bytes());
         };
         for root in &self.roots {
             stat(root.root.path(), root.identity, true);
@@ -441,29 +513,33 @@ impl RegisteredHeads {
                 false,
             );
         }
-        for (index, file) in self.files.iter().enumerate() {
-            let expected = directory.join(format!("registration-{index}"));
-            let mut output = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&expected)
-                .map_err(io)?;
-            output
-                .write_all(&file.bytes)
-                .and_then(|()| output.sync_all())
-                .map_err(io)?;
+        let mut checksums = String::new();
+        for file in &self.files {
             let actual = anchor(&self.roots[file.root].root).join(&file.name);
-            script.extend_from_slice(b"[ ! -L ");
-            script.extend(quote(actual.as_os_str().as_bytes()));
-            script.extend_from_slice(b" ] && [ -f ");
-            script.extend(quote(actual.as_os_str().as_bytes()));
-            script.extend_from_slice(b" ]\n/usr/bin/cmp -s -- ");
-            script.extend(quote(expected.as_os_str().as_bytes()));
-            script.push(b' ');
-            script.extend(quote(actual.as_os_str().as_bytes()));
-            script.push(b'\n');
+            plain(&actual, b"-f");
+            // A descriptor path and a fixed name, which need no escaping here.
+            checksums.push_str(&format!(
+                "{}  {}\n",
+                crate::digest::sha256_hex(&file.bytes),
+                actual.display()
+            ));
         }
+        let paths = save("registration-paths", &paths)?;
+        let identities = save("registration-identities", &identities)?;
+        let checksums = save("registration-checksums", checksums.as_bytes())?;
+        let current = directory.join("registration-identities-current");
+        let current = quote(current.as_os_str().as_bytes());
+        script.extend_from_slice(b"/usr/bin/xargs -0 /usr/bin/stat -Lc '%d:%i' -- < ");
+        script.extend(paths);
+        script.extend_from_slice(b" > ");
+        script.extend(&current);
+        script.extend_from_slice(b"\n/usr/bin/cmp -s -- ");
+        script.extend(identities);
+        script.push(b' ');
+        script.extend(&current);
+        script.extend_from_slice(b"\n/usr/bin/sha256sum --check --status --strict -- ");
+        script.extend(checksums);
+        script.push(b'\n');
         // Native policy may itself add/remove a registered checkout. Compare
         // exact byte names as well as all captured physical admin identities.
         if let Some(index) = self.namespace {

@@ -590,6 +590,7 @@ impl RepositoryRuntime {
             disk_revision,
             overwrite,
             unconfirmed,
+            ask_if_read_only,
             revision,
             history_revision,
             basis,
@@ -619,6 +620,7 @@ impl RepositoryRuntime {
                     disk_revision,
                     overwrite_current,
                     document.device_unconfirmed.clone(),
+                    document.write_protection != WriteProtection::Allowed,
                     document.revision,
                     document.history.revision(),
                     document.history.basis().cloned(),
@@ -639,6 +641,9 @@ impl RepositoryRuntime {
             snapshot: text.clone(),
         };
         if let DocumentState::Editable(document) = &mut self.document {
+            if document.write_protection == WriteProtection::Refused {
+                document.write_protection = WriteProtection::Unasked;
+            }
             document.active_save = Some(ticket.clone());
             document.error = None;
             document.error_from_document_watch = false;
@@ -651,6 +656,7 @@ impl RepositoryRuntime {
             disk_revision,
             unconfirmed,
             overwrite,
+            ask_if_read_only,
         };
         cosmic::task::future(async move {
             let saved =

@@ -1535,6 +1535,15 @@ impl Cagents {
                         return Task::none();
                     }
                     if let Some(reason) = self.window_update_blocker() {
+                        // The update asks again for a while, and was confirmed
+                        // in what may be another window.
+                        let message = format!("An update is waiting for this window. {reason}");
+                        if !self.notices.says(NoticeKey::UpdateWaiting, &message) {
+                            self.report_notice(
+                                TransientNotice::warning(Raised::Asked, message)
+                                    .with_key(NoticeKey::UpdateWaiting),
+                            );
+                        }
                         let _ = request.response.send(format!("error: {reason}"));
                         return Task::none();
                     }
@@ -1552,7 +1561,9 @@ impl Cagents {
                     self.persist();
                     let save = self.capture_workspace_save();
                     let generation = self.window_exit.begin_update_prepare();
-                    self.status = Some(TransientNotice::warning(Raised::Background, "Saving windows for update…"));
+                    if !self.notices.has(NoticeKey::UpdateWaiting) {
+                        self.status = Some(TransientNotice::warning(Raised::Background, "Saving windows for update…"));
+                    }
                     Task::batch([
                         drafts,
                         cosmic::task::future(async move {
@@ -1579,6 +1590,7 @@ impl Cagents {
                         return Task::none();
                     }
                     self.window_exit.cancel_update_prepare();
+                    self.notices.resolve(NoticeKey::UpdateWaiting);
                     self.status = Some(TransientNotice::warning(
                         Raised::Background,
                         "Update cancelled; window is ready.",
@@ -1636,9 +1648,10 @@ impl Cagents {
                 self.window_exit.update_flush_pending = false;
                 match result {
                     Ok(()) => {
+                        self.notices.resolve(NoticeKey::UpdateWaiting);
                         if response.try_send("ok".into()).is_err() {
                             self.window_exit.update_prepared = false;
-                            self.status = Some(TransientNotice::warning(
+                            self.report_notice(TransientNotice::warning(
                                 Raised::Background,
                                 "The update stopped waiting for this window, so nothing was updated. You can keep working.",
                             ));
@@ -1651,11 +1664,20 @@ impl Cagents {
                     }
                     Err(error) => {
                         self.window_exit.update_prepared = false;
-                        self.status = Some(TransientNotice::failure(
-                            Raised::Background,
-                            "This window wasn't ready for the update, so nothing was updated.",
-                            &error,
-                        ));
+                        // One that prepares asks again; one that commits ends.
+                        let waiting = "An update is waiting for this window to save its changes.";
+                        if committing {
+                            self.status = Some(TransientNotice::failure(
+                                Raised::Background,
+                                "This window wasn't ready for the update, so nothing was updated.",
+                                &error,
+                            ));
+                        } else if !self.notices.says(NoticeKey::UpdateWaiting, waiting) {
+                            self.status = Some(
+                                TransientNotice::failure(Raised::Background, waiting, &error)
+                                    .with_key(NoticeKey::UpdateWaiting),
+                            );
+                        }
                         let _ = response.try_send(format!("error: {error}").replace('\n', " "));
                     }
                 }
@@ -1665,6 +1687,7 @@ impl Cagents {
                 if self.window_exit.should_watchdog_update(generation) {
                     if !instance::update_in_progress() {
                         self.window_exit.cancel_update_prepare();
+                        self.notices.resolve(NoticeKey::UpdateWaiting);
                         self.status =
                             Some(TransientNotice::warning(Raised::Background, "Update ended; window is ready."));
                     } else {

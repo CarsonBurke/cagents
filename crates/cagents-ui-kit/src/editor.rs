@@ -298,6 +298,9 @@ pub enum FileIoError {
     /// known of the file.
     #[error("{0}")]
     DeviceLost(String),
+    /// The file's permissions let nobody write it, and the save asked first.
+    #[error("The file is read-only, so your text was not saved.")]
+    WriteProtected,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

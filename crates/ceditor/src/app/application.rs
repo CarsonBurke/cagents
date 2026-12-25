@@ -316,13 +316,20 @@ impl Application for Editor {
         );
         let task = (|| {
             if self.settings_open
-                && let Message::Key(keyboard::Event::KeyPressed { key, modifiers, .. }, _) =
-                    &message
+                && let Message::Key(
+                    keyboard::Event::KeyPressed {
+                        key,
+                        physical_key,
+                        modifiers,
+                        ..
+                    },
+                    _,
+                ) = &message
                 && modifiers.control()
                 && !modifiers.shift()
                 && !modifiers.alt()
                 && !modifiers.logo()
-                && matches!(key, keyboard::Key::Character(value) if value.eq_ignore_ascii_case("f"))
+                && cagents_ui_kit::interaction::latin_key(key, *physical_key) == Some('f')
             {
                 return iced::widget::operation::focus(
                     cagents_ui_kit::settings_widgets::search_id(),
@@ -2216,8 +2223,7 @@ impl Application for Editor {
                 message @ (Message::QuickOpen
                 | Message::GoToLine
                 | Message::QuickOpenQueryChanged(_)
-                | Message::QuickOpenNext
-                | Message::QuickOpenPrevious
+                | Message::QuickOpenStep(_)
                 | Message::QuickOpenActivate
                 | Message::QuickOpenPick(_)
                 | Message::QuickOpenListed { .. }
