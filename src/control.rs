@@ -4623,14 +4623,18 @@ fn reply_error(error: FrameError, timeout: Option<Duration>) -> ControlError {
 /// Whether `error` is a read or write that ran out of time, rather than a
 /// connection the daemon ended or a reply it gave.
 pub fn is_timeout_error(error: &ControlError) -> bool {
-    matches!(
-        error,
-        ControlError::ReplyTimeout { .. } | ControlError::TerminalListTimeout
-    ) || matches!(
-        error,
-        ControlError::Frame(FrameError::Io(error))
-            if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
-    )
+    match error {
+        ControlError::NotSent(inner) => is_timeout_error(inner),
+        ControlError::ReplyTimeout { .. }
+        | ControlError::WaitTimeout { .. }
+        | ControlError::SnapshotTimeout { .. }
+        | ControlError::TerminalListTimeout => true,
+        ControlError::Frame(FrameError::Io(error)) => matches!(
+            error.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+        ),
+        _ => false,
+    }
 }
 
 fn terminal_attachment_timed_out(error: &ControlError, deadline: Instant) -> bool {

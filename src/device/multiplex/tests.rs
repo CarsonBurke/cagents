@@ -65,12 +65,17 @@ impl LinkLifecycle for FixtureLink {
 }
 
 /// A device served in-process over socket pairs, as SSH would carry it.
-fn device(open: Arc<dyn Fn() -> Result<UnixStream, Refusal> + Send + Sync>, stale: bool) -> Link {
+fn device(open: Open) -> Link {
+    link(move |input, output| {
+        let _ = serve(Bridged::new(input, output), open, || false);
+    })
+}
+
+/// A device's end of a session, given what it reads and writes.
+fn link(device: impl FnOnce(File, File) + Send + 'static) -> Link {
     let (window_input, device_input) = UnixStream::pair().unwrap();
     let (device_output, window_output) = UnixStream::pair().unwrap();
-    thread::spawn(move || {
-        let _ = serve(file(device_input), file(device_output), open, move || stale);
-    });
+    thread::spawn(move || device(file(device_input), file(device_output)));
     Link {
         diagnostics: CarrierDiagnostics::Ssh,
         peer_reached: false,
@@ -251,9 +256,19 @@ fn frames_arrive_whole_however_the_pipe_cuts_them() {
     oversized.extend(&[Kind::Data as u8, 0, 0, 0, 1]);
     oversized.extend(&((MAX_PAYLOAD + 1) as u32).to_be_bytes());
     assert!(oversized.next().is_err());
+    // A later version may say more than this one knows.
     let mut unknown = Decoder::default();
-    unknown.extend(&[200, 0, 0, 0, 0, 0, 0, 0, 0]);
-    assert!(unknown.next().is_err());
+    unknown.extend(&[200, 0, 0, 0, 0, 0, 0, 0, 2, 1, 2]);
+    unknown.extend(&[Kind::Pong as u8, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(unknown.next().unwrap().unwrap().kind, Kind::Pong);
+    let mut longer = hello();
+    longer.extend(b"and more");
+    check_hello(&Frame {
+        kind: Kind::Hello,
+        stream: 0,
+        payload: longer,
+    })
+    .unwrap();
 }
 
 #[test]
@@ -269,15 +284,16 @@ fn every_refusal_is_read_as_it_was_sent() {
         Refusal::Stale,
         Refusal::Failed("socket gone".into()),
     ] {
-        assert_eq!(Refusal::decode(&refusal.encode()).unwrap(), refusal);
+        assert_eq!(Refusal::decode(&refusal.encode()), refusal);
     }
+    assert!(matches!(Refusal::decode(&[99, 1]), Refusal::Failed(_)));
 }
 
 /// A window's cards and chats each hold a daemon connection; all of them
 /// share one session with the device, which answers each as its own.
 #[test]
 fn many_connections_share_one_session() {
-    let bridge = Bridge::start(|_| device(Arc::new(echo_daemon), false));
+    let bridge = Bridge::start(|_| device(Arc::new(echo_daemon)));
     let mut streams = (0..40).map(|_| bridge.connect()).collect::<Vec<_>>();
     for (index, stream) in streams.iter_mut().enumerate() {
         round_trip(stream, format!("request {index}").as_bytes());
@@ -295,7 +311,7 @@ fn many_connections_share_one_session() {
 /// end still come back, as the per-connection bridge's stdin EOF did.
 #[test]
 fn a_half_close_reaches_the_daemon_and_its_end_comes_back() {
-    let bridge = Bridge::start(|_| device(Arc::new(echo_daemon), false));
+    let bridge = Bridge::start(|_| device(Arc::new(echo_daemon)));
     let mut stream = bridge.connect();
     stream.write_all(b"last words").unwrap();
     stream.shutdown(std::net::Shutdown::Write).unwrap();
@@ -308,7 +324,7 @@ fn a_half_close_reaches_the_daemon_and_its_end_comes_back() {
 /// its own window; the others keep answering promptly.
 #[test]
 fn a_stalled_reader_does_not_hold_up_the_others() {
-    let bridge = Bridge::start(|_| device(Arc::new(echo_daemon), false));
+    let bridge = Bridge::start(|_| device(Arc::new(echo_daemon)));
     let mut stalled = bridge.connect();
     let mut other = bridge.connect();
     round_trip(&mut other, b"before");
@@ -339,7 +355,7 @@ fn a_stalled_reader_does_not_hold_up_the_others() {
 /// per-connection bridge gave, recorded before the caller sees the end.
 #[test]
 fn a_refused_stream_is_classified_before_it_ends() {
-    let bridge = Bridge::start(|_| device(Arc::new(|| Err(Refusal::Absent)), false));
+    let bridge = Bridge::start(|_| device(Arc::new(|| Err(Refusal::Absent))));
     let mut stream = bridge.connect();
     let _ = stream.write_all(b"hello");
     let mut reply = Vec::new();
@@ -350,14 +366,70 @@ fn a_refused_stream_is_classified_before_it_ends() {
     assert!(!status.awaiting.load(Ordering::Acquire));
 }
 
-/// A device whose cagents was replaced under a live session sends new
+/// A device of 0.2.19 or older, which can't serve what replaced it, sends new
 /// connections to a session running the new one, unseen by the caller.
 #[test]
-fn a_replaced_device_cagents_moves_new_connections_to_a_new_session() {
-    let bridge = Bridge::start(|session| device(Arc::new(echo_daemon), session == 0));
+fn a_device_that_says_it_was_replaced_is_reached_by_another_session() {
+    let bridge = Bridge::start(|session| {
+        if session > 0 {
+            return device(Arc::new(echo_daemon));
+        }
+        link(|mut input, mut output| {
+            let mut outbound = Outbound::default();
+            outbound.push(Kind::Hello, 0, &hello());
+            let mut decoder = Decoder::default();
+            let mut buffer = [0; 4096];
+            loop {
+                outbound.flush(&mut output).unwrap();
+                match input.read(&mut buffer) {
+                    Ok(count) if count > 0 => decoder.extend(&buffer[..count]),
+                    _ => return,
+                }
+                while let Some(frame) = decoder.next().unwrap() {
+                    if frame.kind == Kind::Open {
+                        let refusal = Refusal::Stale.encode();
+                        outbound.push(Kind::Refused, frame.stream, &refusal);
+                        outbound.push(Kind::GoAway, 0, &[]);
+                    }
+                }
+            }
+        })
+    });
     let mut stream = bridge.connect();
     round_trip(&mut stream, b"reaches the new cagents");
     assert_eq!(bridge.sessions.load(Ordering::SeqCst), 2);
+}
+
+/// What an update does to a device: the daemon behind the session is another
+/// one, and the session with the window stays.
+#[test]
+fn a_replaced_daemon_is_reached_over_the_same_session() {
+    let daemon = Arc::new(Mutex::new(Vec::<UnixStream>::new()));
+    let hosted = daemon.clone();
+    let bridge = Bridge::start(move |_| {
+        let hosted = hosted.clone();
+        device(Arc::new(move || {
+            let ours = echo_daemon()?;
+            hosted
+                .lock()
+                .unwrap()
+                .push(ours.try_clone().expect("a descriptor to end it by"));
+            Ok(ours)
+        }))
+    });
+    for turn in 0..3 {
+        let mut streams = [bridge.connect(), bridge.connect()];
+        for stream in &mut streams {
+            round_trip(stream, format!("daemon {turn}").as_bytes());
+        }
+        for connection in daemon.lock().unwrap().drain(..) {
+            connection.shutdown(std::net::Shutdown::Both).unwrap();
+        }
+        for stream in &mut streams {
+            assert_eq!(stream.read(&mut [0; 1]).unwrap(), 0);
+        }
+    }
+    assert_eq!(bridge.sessions.load(Ordering::SeqCst), 1);
 }
 
 /// A session that ends takes its connections with it, as a lost SSH
@@ -367,7 +439,7 @@ fn a_lost_session_ends_its_connections_and_the_next_starts_another() {
     let ended = Arc::new(Mutex::new(Vec::<UnixStream>::new()));
     let kept = ended.clone();
     let bridge = Bridge::start(move |_| {
-        let link = device(Arc::new(echo_daemon), false);
+        let link = device(Arc::new(echo_daemon));
         // Kept so the test can end the session as SSH dropping would.
         kept.lock().unwrap().push(UnixStream::from(OwnedFd::from(
             link.output.try_clone().unwrap(),
@@ -839,7 +911,7 @@ fn a_session_that_does_not_reach_the_device_in_time_is_given_up() {
         let wedged = wedged.clone();
         move |session| {
             if session > 0 {
-                return device(Arc::new(echo_daemon), false);
+                return device(Arc::new(echo_daemon));
             }
             let (input, device_input) = UnixStream::pair().unwrap();
             let (device_output, output) = UnixStream::pair().unwrap();
@@ -881,7 +953,7 @@ fn a_session_tells_its_link_when_the_device_greets_it() {
         let greeted = greeted.clone();
         move |_| Link {
             lifecycle: Box::new(Greeted(greeted.clone())),
-            ..device(Arc::new(echo_daemon), false)
+            ..device(Arc::new(echo_daemon))
         }
     });
     round_trip(&mut bridge.connect(), b"hello");
@@ -904,7 +976,7 @@ fn a_device_known_down_fails_unattended_connections_without_dialling() {
 
     let unattended =
         Bridge::admitted_by(CarrierDiagnostics::Ssh, Some(destination()), true, |_| {
-            Ok(device(Arc::new(echo_daemon), false))
+            Ok(device(Arc::new(echo_daemon)))
         });
     for _ in 0..3 {
         let mut client = unattended.connect();
@@ -923,7 +995,7 @@ fn a_device_known_down_fails_unattended_connections_without_dialling() {
     assert_eq!(unattended.sessions.load(Ordering::SeqCst), 0, "no dial");
 
     let explicit = Bridge::admitted_by(CarrierDiagnostics::Ssh, Some(destination()), false, |_| {
-        Ok(device(Arc::new(echo_daemon), false))
+        Ok(device(Arc::new(echo_daemon)))
     });
     round_trip(&mut explicit.connect(), b"anyone there");
     assert_eq!(explicit.sessions.load(Ordering::SeqCst), 1);
@@ -937,7 +1009,7 @@ fn a_connection_waits_for_another_process_dial() {
     let destination = || Destination::in_directory(runtime.path(), "fixture").unwrap();
     let dial = destination().begin_dial().unwrap();
     let bridge = Bridge::admitted_by(CarrierDiagnostics::Ssh, Some(destination()), true, |_| {
-        Ok(device(Arc::new(echo_daemon), false))
+        Ok(device(Arc::new(echo_daemon)))
     });
     let mut client = bridge.connect();
     thread::sleep(Duration::from_millis(500));
@@ -964,7 +1036,7 @@ fn a_connection_that_waited_on_a_failed_dial_fails_with_it() {
     let destination = || Destination::in_directory(runtime.path(), "fixture").unwrap();
     let dial = destination().begin_dial().unwrap();
     let bridge = Bridge::admitted_by(CarrierDiagnostics::Ssh, Some(destination()), false, |_| {
-        Ok(device(Arc::new(echo_daemon), false))
+        Ok(device(Arc::new(echo_daemon)))
     });
     let mut client = bridge.connect();
     thread::sleep(Duration::from_millis(500));
@@ -993,7 +1065,7 @@ fn an_explicit_connection_tries_after_a_dial_begun_before_it() {
     let dialled = SystemTime::now();
     thread::sleep(Duration::from_millis(20));
     let bridge = Bridge::admitted_by(CarrierDiagnostics::Ssh, Some(destination()), false, |_| {
-        Ok(device(Arc::new(echo_daemon), false))
+        Ok(device(Arc::new(echo_daemon)))
     });
     let mut client = bridge.connect();
     thread::sleep(Duration::from_millis(500));
@@ -1095,7 +1167,8 @@ fn a_device_window_uses_its_carrier_for_both_start_policies_and_teardown() {
             let input = file(window.try_clone().unwrap());
             let peer_input = file(peer.try_clone().unwrap());
             thread::spawn(move || {
-                let _ = serve(peer_input, file(peer), Arc::new(echo_daemon), || false);
+                let session = Bridged::new(peer_input, file(peer));
+                let _ = serve(session, Arc::new(echo_daemon), || false);
             });
             Ok(Link {
                 diagnostics: CarrierDiagnostics::Peer(Some(ConnectionDiagnostics {
@@ -1257,7 +1330,7 @@ with socket.socket(socket.AF_UNIX) as peer:
             opened.fetch_add(1, Ordering::SeqCst);
             echo_daemon()
         });
-        let _ = serve(input, file(peer), open, || false);
+        let _ = serve(Bridged::new(input, file(peer)), open, || false);
     });
     (link, worker)
 }
@@ -1330,7 +1403,7 @@ fn a_session_that_recovers_keeps_its_connections() {
     let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stalled = held.clone();
     let bridge = Bridge::start(move |session| {
-        let link = device(Arc::new(echo_daemon), false);
+        let link = device(Arc::new(echo_daemon));
         if session == 0 {
             stalling(link, stalled.clone())
         } else {
@@ -1356,7 +1429,7 @@ fn a_silent_session_ends_its_connections_once_another_reaches_the_device() {
     let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stalled = held.clone();
     let bridge = Bridge::start(move |session| {
-        let link = device(Arc::new(echo_daemon), false);
+        let link = device(Arc::new(echo_daemon));
         if session == 0 {
             stalling(link, stalled.clone())
         } else {
@@ -1384,7 +1457,7 @@ fn a_pause_of_the_whole_network_ends_no_connection() {
     let bridge = Bridge::start({
         let (first_held, all_held) = (first_held.clone(), all_held.clone());
         move |session| {
-            let link = stalling(device(Arc::new(echo_daemon), false), all_held.clone());
+            let link = stalling(device(Arc::new(echo_daemon)), all_held.clone());
             if session == 0 {
                 stalling(link, first_held.clone())
             } else {
@@ -1414,15 +1487,12 @@ fn a_silent_session_is_replaced_once_the_device_can_be_reached_again() {
     let held = Arc::new(AtomicBool::new(false));
     let stalled = held.clone();
     let bridge = Bridge::with_connector(CarrierDiagnostics::Ssh, move |session| match session {
-        0 => Ok(stalling(
-            device(Arc::new(echo_daemon), false),
-            stalled.clone(),
-        )),
+        0 => Ok(stalling(device(Arc::new(echo_daemon)), stalled.clone())),
         1 => Err(StartFailure {
             carrier: CarrierDiagnostics::Ssh,
             error: io::Error::other("no route yet"),
         }),
-        _ => Ok(device(Arc::new(echo_daemon), false)),
+        _ => Ok(device(Arc::new(echo_daemon))),
     });
     let mut open = bridge.connect();
     round_trip(&mut open, b"before the link died");
@@ -1435,7 +1505,7 @@ fn a_silent_session_is_replaced_once_the_device_can_be_reached_again() {
 /// A session the device has greeted.
 fn greeted(directory: &Path) -> Session {
     let transport = transport(directory);
-    let mut session = Session::with_link(device(Arc::new(echo_daemon), false)).unwrap();
+    let mut session = Session::with_link(device(Arc::new(echo_daemon))).unwrap();
     for _ in 0..500 {
         session.read(&transport.device).unwrap();
         if session.greeting == Greeting::Accepted {
@@ -1485,7 +1555,7 @@ fn a_wake_replaces_a_dead_link_without_waiting_for_the_next_check() {
     let held = Arc::new(AtomicBool::new(false));
     let stalled = held.clone();
     let bridge = Bridge::start(move |session| {
-        let link = device(Arc::new(echo_daemon), false);
+        let link = device(Arc::new(echo_daemon));
         if session == 0 {
             stalling(link, stalled.clone())
         } else {
@@ -1525,7 +1595,7 @@ fn a_wake_asks_a_session_that_takes_no_new_connections() {
 /// what was under way on it goes on.
 #[test]
 fn a_wake_keeps_a_link_that_answers() {
-    let bridge = Bridge::start(|_| device(Arc::new(echo_daemon), false));
+    let bridge = Bridge::start(|_| device(Arc::new(echo_daemon)));
     let mut open = (0..5).map(|_| bridge.connect()).collect::<Vec<_>>();
     for stream in &mut open {
         round_trip(stream, b"before the sleep");
@@ -1545,7 +1615,7 @@ fn a_link_that_recovers_after_a_wake_loses_and_repeats_nothing() {
     let held = Arc::new(AtomicBool::new(false));
     let stalled = held.clone();
     let bridge = Bridge::start(move |session| {
-        let link = device(Arc::new(echo_daemon), false);
+        let link = device(Arc::new(echo_daemon));
         if session == 0 {
             stalling(link, stalled.clone())
         } else {
@@ -1577,15 +1647,12 @@ fn a_network_that_returns_after_a_wake_is_tried_again_soon() {
     let bridge = Bridge::with_connector(CarrierDiagnostics::Ssh, move |session| {
         tried.lock().unwrap().push(Instant::now());
         match session {
-            0 => Ok(stalling(
-                device(Arc::new(echo_daemon), false),
-                stalled.clone(),
-            )),
+            0 => Ok(stalling(device(Arc::new(echo_daemon)), stalled.clone())),
             1..=3 => Err(StartFailure {
                 carrier: CarrierDiagnostics::Ssh,
                 error: io::Error::other("network is unreachable"),
             }),
-            _ => Ok(device(Arc::new(echo_daemon), false)),
+            _ => Ok(device(Arc::new(echo_daemon))),
         }
     });
     let mut open = bridge.connect();
@@ -1678,16 +1745,23 @@ fn a_reply_sent_just_before_the_daemon_closes_arrives_whole() {
 
 /// A device whose window says only what a test has it say, by a clock that
 /// only the test moves.
-struct Attended {
-    window: UnixStream,
+pub(super) struct Attended {
+    pub(super) window: UnixStream,
     decoder: Decoder,
     daemons: mpsc::Receiver<UnixStream>,
     ahead: Arc<Mutex<Duration>>,
-    session: thread::JoinHandle<io::Result<()>>,
+    pub(super) session: thread::JoinHandle<io::Result<()>>,
 }
 
 impl Attended {
     fn start() -> Self {
+        Self::served(|session, open, clock| serve_by(session, open, || false, clock).map(drop))
+    }
+
+    /// One whose session `serve` serves to its end.
+    pub(super) fn served(
+        serve: impl FnOnce(Bridged, Open, Box<dyn Fn() -> Instant>) -> io::Result<()> + Send + 'static,
+    ) -> Self {
         let (window, device) = UnixStream::pair().unwrap();
         // Only a failure waits this long.
         window
@@ -1701,17 +1775,13 @@ impl Attended {
             move || started + *ahead.lock().unwrap()
         };
         let session = thread::spawn(move || {
-            serve_by(
-                file(device.try_clone().unwrap()),
-                file(device),
-                Arc::new(move || {
-                    let (ours, daemon) = UnixStream::pair().unwrap();
-                    sender.lock().unwrap().send(daemon).unwrap();
-                    Ok(ours)
-                }),
-                || false,
-                clock,
-            )
+            let session = Bridged::new(file(device.try_clone().unwrap()), file(device));
+            let open: Open = Arc::new(move || {
+                let (ours, daemon) = UnixStream::pair().unwrap();
+                sender.lock().unwrap().send(daemon).unwrap();
+                Ok(ours)
+            });
+            serve(session, open, Box::new(clock))
         });
         let mut attended = Self {
             window,
@@ -1724,7 +1794,7 @@ impl Attended {
         attended
     }
 
-    fn say(&mut self, kind: Kind, stream: u32, payload: &[u8]) {
+    pub(super) fn say(&mut self, kind: Kind, stream: u32, payload: &[u8]) {
         let mut outbound = Outbound::default();
         outbound.push(kind, stream, payload);
         self.window
@@ -1732,30 +1802,38 @@ impl Attended {
             .unwrap();
     }
 
-    /// Whether the device says `kind` before it ends the session.
-    fn hears(&mut self, kind: Kind) -> bool {
+    /// What the device says next, unless it ended the session.
+    pub(super) fn frame(&mut self) -> Option<Frame> {
         let mut buffer = [0; 4096];
         loop {
-            while let Some(frame) = self.decoder.next().unwrap() {
-                if frame.kind == kind {
-                    return true;
-                }
+            if let Some(frame) = self.decoder.next().unwrap() {
+                return Some(frame);
             }
             match self.window.read(&mut buffer).unwrap() {
-                0 => return false,
+                0 => return None,
                 count => self.decoder.extend(&buffer[..count]),
             }
         }
     }
 
+    /// Whether the device says `kind` before it ends the session.
+    pub(super) fn hears(&mut self, kind: Kind) -> bool {
+        while let Some(frame) = self.frame() {
+            if frame.kind == kind {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Opens a stream and returns the daemon's end of it.
-    fn open(&mut self, stream: u32) -> UnixStream {
+    pub(super) fn open(&mut self, stream: u32) -> UnixStream {
         self.say(Kind::Open, stream, &[]);
         assert!(self.hears(Kind::Opened));
         self.daemons.recv().unwrap()
     }
 
-    fn ping(&mut self) {
+    pub(super) fn ping(&mut self) {
         self.say(Kind::Ping, 0, &[0; 8]);
         assert!(self.hears(Kind::Pong));
     }

@@ -9,7 +9,7 @@ use std::{
     ffi::OsStr,
     fs,
     os::unix::fs::PermissionsExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Mutex, MutexGuard},
     time::Duration,
 };
@@ -72,6 +72,25 @@ impl Fixture {
             .output_limits(64 * 1024, 64 * 1024)
             .arg("--json")
             .args(args.iter().copied())
+    }
+    /// `program` in the same surroundings, for a test that talks to it.
+    fn process(&self, program: &Path) -> std::process::Command {
+        let mut command = std::process::Command::new(program);
+        for (name, _) in std::env::vars_os() {
+            if name != OsStr::new("CAGENTS_AGENT_AUTHORITY") {
+                command.env_remove(name);
+            }
+        }
+        let root = self.root.path();
+        command
+            .env("HOME", root.join("home"))
+            .env("XDG_RUNTIME_DIR", root.join("run"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir(root);
+        command
     }
     fn run(&self, command: CommandSpec) -> ProcessOutput {
         SystemProcessExecutor
@@ -1001,6 +1020,163 @@ exec /bin/sh -c "$last"
         calls.lines().any(|line| line.ends_with(" daemon bridge")),
         "{calls}"
     );
+}
+
+/// An update of a device repoints the command its bridges were started as. A
+/// bridge goes on as the new version, in the same process and with its streams
+/// open, and doesn't become one that couldn't.
+#[test]
+fn a_bridge_becomes_the_installed_version_with_its_streams_open() {
+    use std::{
+        io::{self, Read, Write},
+        os::{
+            fd::OwnedFd,
+            unix::{
+                fs::symlink,
+                net::{UnixListener, UnixStream},
+            },
+        },
+        process::Stdio,
+        thread,
+        time::Instant,
+    };
+
+    // The frames any two versions speak: a kind, a stream, a length, and that
+    // many bytes.
+    const HELLO: u8 = 1;
+    const OPEN: u8 = 2;
+    const OPENED: u8 = 3;
+    const DATA: u8 = 5;
+    const PING: u8 = 9;
+    const PONG: u8 = 10;
+
+    struct Window(UnixStream);
+    impl Window {
+        fn say(&mut self, kind: u8, stream: u32, payload: &[u8]) {
+            let mut frame = vec![kind];
+            frame.extend(stream.to_be_bytes());
+            frame.extend((payload.len() as u32).to_be_bytes());
+            frame.extend(payload);
+            self.0.write_all(&frame).unwrap();
+        }
+        fn hears(&mut self, expected: u8) -> Vec<u8> {
+            loop {
+                let mut header = [0; 9];
+                self.0.read_exact(&mut header).unwrap();
+                let length = u32::from_be_bytes(header[5..].try_into().unwrap());
+                let mut payload = vec![0; length as usize];
+                self.0.read_exact(&mut payload).unwrap();
+                if header[0] == expected {
+                    return payload;
+                }
+            }
+        }
+        fn ping(&mut self) {
+            self.say(PING, 0, &[0; 8]);
+            self.hears(PONG);
+        }
+        fn echoes(&mut self, stream: u32, words: &str) {
+            self.say(DATA, stream, words.as_bytes());
+            assert_eq!(self.hears(DATA), words.as_bytes());
+        }
+    }
+
+    if !user_fixture::enter() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let root = fixture.root.path();
+    let directory = root
+        .join("run")
+        .join(cagents::instance::RUNTIME_SUBDIRECTORY);
+    cagents::secure_file::prepare_private_directory(&directory).unwrap();
+    let daemon =
+        UnixListener::bind(directory.join(cagents::terminal_ipc::SOCKET_FILE_NAME)).unwrap();
+    thread::spawn(move || {
+        for connection in daemon.incoming() {
+            let connection = connection.unwrap();
+            thread::spawn(move || io::copy(&mut &connection, &mut &connection));
+        }
+    });
+
+    let install = |program: &Path| {
+        symlink(program, root.join("next")).unwrap();
+        fs::rename(root.join("next"), root.join("installed")).unwrap();
+    };
+    let version = |name: &str, script: &str| {
+        let program = root.join(name);
+        fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        program
+    };
+    let told = |name: &str| fs::read_to_string(root.join(name)).unwrap_or_default();
+    install(&fixture.cli);
+
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    ours.set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    let mut command = fixture.process(&root.join("installed"));
+    let mut bridge = command
+        .args(["--no-start", "daemon", "bridge", "--multiplex"])
+        .stdin(OwnedFd::from(theirs.try_clone().unwrap()))
+        .stdout(OwnedFd::from(theirs))
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // The builder still holds the bridge's end of the session.
+    drop(command);
+    let mut window = Window(ours);
+    window.say(HELLO, 0, b"cagents-multiplex\0\x01");
+    window.hears(HELLO);
+    window.say(OPEN, 1, &[]);
+    window.hears(OPENED);
+    window.echoes(1, "before any update");
+
+    // As a version that doesn't know the argument answers.
+    install(&version(
+        "older",
+        r#"echo "$*" >> "${0%/*}/refused"; exit 2"#,
+    ));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while told("refused").is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "the installed version was not tried"
+        );
+        window.ping();
+        thread::sleep(Duration::from_millis(20));
+    }
+    for _ in 0..5 {
+        window.ping();
+        thread::sleep(Duration::from_millis(20));
+    }
+    window.echoes(1, "still the version it was");
+    assert_eq!(
+        told("refused"),
+        "--no-start daemon bridge --multiplex --carry 2\n"
+    );
+
+    let next = format!(
+        r#"echo "$$" >> "${{0%/*}}/became"; exec '{}' "$@""#,
+        fixture.cli.display()
+    );
+    install(&version("newer", &next));
+    let process = bridge.id().to_string();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !told("became").lines().any(|line| line == process) {
+        assert!(Instant::now() < deadline, "{:?}", told("became"));
+        window.ping();
+        thread::sleep(Duration::from_millis(20));
+    }
+    window.echoes(1, "the same stream");
+    window.say(OPEN, 2, &[]);
+    window.hears(OPENED);
+    window.echoes(2, "another stream");
+    // Once in a process of its own, then in the bridge's.
+    assert_eq!(told("became").lines().count(), 2);
+
+    drop(window);
+    assert!(bridge.wait().unwrap().success());
 }
 
 #[test]
