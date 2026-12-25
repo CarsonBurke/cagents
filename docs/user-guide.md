@@ -2651,7 +2651,9 @@ path.
   copy the selected text. Double-click selects a word; triple-click selects
   a paragraph. Shift-click extends the selection, and dragging beyond the
   transcript scrolls it. `Ctrl+A` selects the transcript when its text has
-  focus. Each code block also has its own **Copy** button.
+  focus. Each code block also has its own **Copy** button. On Linux, a middle
+  click pastes the text you last selected with the pointer, whatever you last
+  copied.
 - With chat focused, `Ctrl+F` searches the whole chat: messages,
   commands and tool input and output, changes, reasoning and agents' reports.
   The count is of messages and steps that contain the text. The title a pull
@@ -2663,7 +2665,9 @@ path.
   searched.
 - Right-click the text of a chat to **Copy** it or to **Quote in your message**,
   which puts it there as a quotation to write under. The menu is for what is
-  selected, or for the paragraph you clicked where nothing is.
+  selected, or for the paragraph you clicked where nothing is. Right-click the
+  message field to **Cut**, **Copy**, **Paste** or **Select all**; images in
+  the text you cut or copy go with it into another message.
 - **Home** and **End** go to the start and end of the chat while the
   message field is empty; with a draft they move the cursor, and `Ctrl+Home`
   and `Ctrl+End` (`Cmd+Home` and `Cmd+End` on macOS) move the chat.
