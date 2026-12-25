@@ -113,6 +113,48 @@ impl Fixture {
             .any(|operation| operation.id == id)
     }
 
+    /// Runs `script` as a person does in the project, with its configuration.
+    fn shell(&self, script: &str) {
+        let output = Command::new("sh")
+            .args(["-c", script])
+            .current_dir(&self.request.repository)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{script}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// Makes the project run `script` as its `hook`.
+    fn add_hook(&self, hook: &str, script: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let hooks = self.directory.path().join("hooks");
+        fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join(hook);
+        fs::write(&hook, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
+        self.git(&["config", "core.hooksPath", hooks.to_str().unwrap()]);
+    }
+
+    /// Why the worktree missing at `path` isn't made again.
+    fn refusal(&self, path: &Path) -> String {
+        self.service
+            .refuse_replacing_recorded_work(
+                &self.request.repository,
+                path,
+                &CancellationToken::new(),
+            )
+            .unwrap_err()
+    }
+
     fn git(&self, arguments: &[&str]) -> String {
         let output = Command::new("git")
             .arg("-C")
@@ -491,55 +533,28 @@ fn creating_a_missing_worktree_again_keeps_the_work_only_its_record_holds() {
     let short = &commit[..12];
     assert!(detail.contains("1 commit on no branch"), "{detail}");
     assert!(
-        detail.contains(&format!("`git branch NAME {short}`")),
+        detail.ends_with(&format!("\ngit branch NAME {short}")),
         "{detail}"
     );
     fixture.git(&["branch", "kept", short]);
 
     // A formatter's hook, which stages again what is in the folder it runs in.
-    let hooks = fixture.directory.path().join("hooks");
-    fs::create_dir(&hooks).unwrap();
-    let hook = hooks.join("pre-commit");
-    fs::write(&hook, "#!/bin/sh\nexec git add --update\n").unwrap();
-    fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-    fixture.git(&["config", "core.hooksPath", hooks.to_str().unwrap()]);
-    fixture.git(&["config", "user.name", "Test"]);
-    fixture.git(&["config", "user.email", "test@example.invalid"]);
-    // As a person does in the project, with its configuration.
-    let shell = |script: &str| {
-        let output = Command::new("sh")
-            .args(["-c", script])
-            .current_dir(&fixture.request.repository)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{script}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    };
+    fixture.add_hook("pre-commit", "exec git add --update");
 
     let detail = refused(&fixture);
     assert!(detail.contains("staged changes"), "{detail}");
-    let commands = detail
-        .split('`')
-        .skip(1)
-        .step_by(2)
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
+    let commands = shown_commands(&detail);
     let [bring_back, repair, discard] = commands.as_slice() else {
         panic!("{detail}");
     };
-    assert_eq!(repair, "git worktree repair");
+    assert_eq!(*repair, "git worktree repair");
 
-    shell(bring_back);
+    fixture.shell(bring_back);
     assert_eq!(
         fixture.git(&["-C", &folder, "status", "--porcelain"]),
         "A  staged.txt\nM  tracked.txt"
     );
-    shell("git -C \"../Foo's copy\" commit --quiet -m 'was staged'");
+    fixture.shell("git -C \"../Foo's copy\" commit --quiet -m 'was staged'");
     let staged = fixture.git(&["-C", &folder, "rev-parse", "HEAD"]);
     fixture.git(&["branch", "--force", "kept", &staged]);
     assert_eq!(fixture.git(&["show", "kept:staged.txt"]), "staged only");
@@ -550,7 +565,7 @@ fn creating_a_missing_worktree_again_keeps_the_work_only_its_record_holds() {
     fixture.git(&["-C", &folder, "add", "staged.txt"]);
     fs::remove_dir_all(&destination).unwrap();
     refused(&fixture);
-    shell(discard);
+    fixture.shell(discard);
     assert!(!admin.exists());
     release_deleted_worktree_creations(&fixture.store, &removed).unwrap();
     let mut again = fixture.input("foo");
@@ -561,6 +576,109 @@ fn creating_a_missing_worktree_again_keeps_the_work_only_its_record_holds() {
     assert_eq!(
         fs::read_to_string(destination.join("tracked.txt")).unwrap(),
         "committed content\n"
+    );
+}
+
+/// The commands a refusal shows, each on a line of its own.
+fn shown_commands(refusal: &str) -> Vec<&str> {
+    refusal
+        .lines()
+        .filter(|line| line.starts_with("git ") || line.starts_with("mkdir "))
+        .collect()
+}
+
+/// A file in conflict isn't written, so a hook that stages what it finds in
+/// the folder would record it as deleted. `git merge --squash` leaves no
+/// unfinished merge to know the conflict by.
+#[test]
+fn bringing_a_missing_worktree_back_keeps_a_conflict_from_a_hook_that_stages() {
+    let fixture = Fixture::new();
+    let path = fixture.directory.path().join("side");
+    let folder = path.to_str().unwrap();
+    fixture.git(&["worktree", "add", "--quiet", "-b", "side", folder]);
+    fs::write(path.join("tracked.txt"), "side\n").unwrap();
+    fixture.git(&["-C", folder, "commit", "--quiet", "-am", "side"]);
+    fs::write(fixture.request.repository.join("tracked.txt"), "main\n").unwrap();
+    fixture.git(&["commit", "--quiet", "-am", "main"]);
+    fixture.shell("! git -C ../side merge --quiet --squash main");
+    let conflict = fixture.git(&["-C", folder, "ls-files", "--unmerged"]);
+    assert_eq!(conflict.lines().count(), 3, "{conflict}");
+    fixture.add_hook("post-checkout", "exec git add --all");
+    fs::remove_dir_all(&path).unwrap();
+
+    let refusal = fixture.refusal(&path);
+    let commands = shown_commands(&refusal);
+    let [bring_back, restore, _, _] = commands.as_slice() else {
+        panic!("{refusal}");
+    };
+    assert_eq!(*restore, "git restore --merge FILE");
+    fixture.shell(bring_back);
+    assert_eq!(
+        fixture.git(&["-C", folder, "ls-files", "--unmerged"]),
+        conflict
+    );
+    fixture.git(&["-C", folder, "restore", "--merge", "tracked.txt"]);
+    let content = fs::read_to_string(path.join("tracked.txt")).unwrap();
+    assert!(content.contains("<<<<<<<"), "{content}");
+}
+
+/// With `submodule.recurse`, restoring files would also move each submodule
+/// to its recorded commit and drop what is staged there.
+#[test]
+fn bringing_a_missing_worktree_back_leaves_its_submodules_as_they_were() {
+    let fixture = Fixture::new();
+    let library = fixture.directory.path().join("library");
+    let library = library.to_str().unwrap();
+    fixture.git(&["clone", "--quiet", ".", library]);
+    fixture.git(&[
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "--quiet",
+        "add",
+        library,
+        "sub",
+    ]);
+    fixture.git(&["commit", "--quiet", "-m", "submodule"]);
+    let path = fixture.directory.path().join("side");
+    let folder = path.to_str().unwrap();
+    fixture.git(&["worktree", "add", "--quiet", "-b", "side", folder]);
+    fixture.git(&[
+        "-C",
+        folder,
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "--quiet",
+        "update",
+        "--init",
+    ]);
+    let sub = path.join("sub");
+    let sub = sub.to_str().unwrap();
+    fixture.git(&["-C", sub, "commit", "--allow-empty", "-m", "only here"]);
+    fs::write(path.join("sub/tracked.txt"), "staged only\n").unwrap();
+    fixture.git(&["-C", sub, "add", "tracked.txt"]);
+    let commit = fixture.git(&["-C", sub, "rev-parse", "HEAD"]);
+    let staged = fixture.git(&["-C", sub, "ls-files", "--stage"]);
+    let repository = fixture.git(&["-C", sub, "rev-parse", "--absolute-git-dir"]);
+    fixture.git(&["config", "submodule.recurse", "true"]);
+    fs::remove_dir_all(&path).unwrap();
+
+    let refusal = fixture.refusal(&path);
+    assert!(
+        refusal.contains("Submodule folders come back empty"),
+        "{refusal}"
+    );
+    fixture.shell(shown_commands(&refusal)[0]);
+    assert!(path.join("tracked.txt").is_file());
+    let directory = format!("--git-dir={repository}");
+    assert_eq!(
+        fixture.git(&[directory.as_str(), "rev-parse", "HEAD"]),
+        commit
+    );
+    assert_eq!(
+        fixture.git(&[directory.as_str(), "ls-files", "--stage"]),
+        staged
     );
 }
 
