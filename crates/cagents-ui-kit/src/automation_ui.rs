@@ -1959,9 +1959,10 @@ impl State {
                 .is_none_or(|(_, pending)| pending.background_read())
     }
 
-    /// Makes way for a notice that opens an automation: what was being read
-    /// behind it is let go.
+    /// Makes way for a notice or link that opens an automation: what was
+    /// being read behind it is let go, and read again after it.
     pub fn make_way(&mut self) {
+        self.changed |= self.pending.is_some();
         self.sequence = self.sequence.wrapping_add(1);
         self.pending = None;
         self.history_refresh = None;

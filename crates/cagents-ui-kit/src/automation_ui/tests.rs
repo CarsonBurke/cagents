@@ -932,6 +932,28 @@ fn a_run_history_is_read_again_after_a_run_opened_from_it_was_polled() {
     ));
 }
 
+/// A poll had already counted the change it was reading as read.
+#[test]
+fn a_poll_let_go_for_an_opened_automation_is_owed_again() {
+    let owner = automation();
+    let mut state = State {
+        selected: Some(owner.clone()),
+        ..Default::default()
+    };
+    state.changed = true;
+    assert!(state.update(Action::Tick).is_some());
+    assert!(!state.changed);
+    state.make_way();
+    assert!(state.read_owed());
+    assert!(matches!(
+        state.update(Action::Select(owner.id)),
+        Some(Effect::Request {
+            request: Request::Show { .. },
+            ..
+        })
+    ));
+}
+
 #[test]
 fn authoritative_list_outcomes_retire_earlier_detail_fences() {
     use crate::automations::FiringState;
