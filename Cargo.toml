@@ -131,6 +131,7 @@ host = [
     "dep:image",
     "dep:ksni",
     "dep:memchr",
+    "dep:regex",
     "dep:rusqlite",
     "dep:tokio",
     "tokio/net",
@@ -157,6 +158,7 @@ ui = [
     "dep:croner",
     "dep:ignore",
     "dep:jiff",
+    "dep:regex",
     "dep:rusqlite",
     "dep:tokio",
     "dep:tracing-subscriber",
@@ -220,6 +222,8 @@ png = { workspace = true, optional = true }
 postcard = { workspace = true, features = ["use-std"] }
 # Shared bounded notification excerpts use the same CommonMark parser as the UI.
 pulldown-cmark.workspace = true
+# Searches the text of a folder's files.
+regex = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true }
 croner = { workspace = true, features = ["jiff"], optional = true }
 jiff = { workspace = true, optional = true }

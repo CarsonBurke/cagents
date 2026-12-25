@@ -1,4 +1,5 @@
-//! Blocking worktree content search for a caller-owned worker.
+//! Searching the text of a folder's files: a blocking search for a
+//! caller-owned worker.
 
 use std::{
     collections::HashMap,
@@ -13,15 +14,16 @@ use std::{
     thread,
 };
 
-use cosmic::iced::advanced::graphics::text::cosmic_text::LineIter;
 use crossbeam_channel::{Receiver, Sender};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
+pub use crate::settings::EditorFindOptions as FindOptions;
 use crate::{
-    editor_search::{self, FindOptions},
     fs_safety::{self, ResolveError, Root},
     process::CancellationToken,
 };
+
+const REGEX_SIZE_LIMIT: usize = 2 * 1024 * 1024;
 
 const MAX_DEPTH: usize = 32;
 const MAX_IGNORE_BYTES: usize = 128 * 1024;
@@ -67,12 +69,67 @@ pub struct Match {
 }
 
 /// Tells one line's surroundings from another's with the same text, by the
-/// lines `before` and `after` it; empty past either end of the file.
+/// lines `before` and `after` it; empty past either end of the file. The same
+/// in every build, as the one that searches and the one that opens the match
+/// can differ.
 pub fn neighbours(before: &str, after: &str) -> u64 {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    let mut hasher = DefaultHasher::new();
-    (before, after).hash(&mut hasher);
-    hasher.finish()
+    let mut hasher = blake3::Hasher::new();
+    // Where one line ends and the other begins.
+    hasher.update(&(before.len() as u64).to_le_bytes());
+    hasher.update(before.as_bytes());
+    hasher.update(after.as_bytes());
+    let mut first = [0; 8];
+    hasher.finalize_xof().fill(&mut first);
+    u64::from_le_bytes(first)
+}
+
+/// The lines of `text` as the editor numbers them: a carriage return ends one
+/// as a newline does, and either with the other ends just one.
+pub fn lines(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let Some(end) = rest.find(['\r', '\n']) else {
+            return Some(std::mem::take(&mut rest));
+        };
+        let line = &rest[..end];
+        let ending = match rest.as_bytes()[end..] {
+            [b'\r', b'\n', ..] | [b'\n', b'\r', ..] => 2,
+            _ => 1,
+        };
+        rest = &rest[end + ending..];
+        Some(line)
+    })
+}
+
+/// What finds `query`, a regular expression, as `options` have it. Its error
+/// is for the person who typed it.
+pub fn pattern(query: &str, options: FindOptions) -> Result<regex::Regex, String> {
+    let expression = if options.whole_word {
+        format!(r"\b{{start-half}}(?:{query})\b{{end-half}}")
+    } else {
+        query.to_owned()
+    };
+    regex::RegexBuilder::new(&expression)
+        .case_insensitive(!options.case_sensitive)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .dfa_size_limit(2 * REGEX_SIZE_LIMIT)
+        .build()
+        .map_err(|error| {
+            let message = error.to_string();
+            let line = message
+                .lines()
+                .last()
+                .unwrap_or("Invalid regular expression")
+                .trim();
+            line.strip_prefix("error: ")
+                .unwrap_or(line)
+                .chars()
+                .take(240)
+                .collect()
+        })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -160,7 +217,7 @@ fn search_with_limits(
         escaped = regex::escape(query);
         &escaped
     };
-    let pattern = editor_search::pattern(expression, options.find)?;
+    let pattern = pattern(expression, options.find)?;
     let by_file = !options.find.regex || reads_the_same_across_lines(query);
     let only = path_patterns(&options.only)?;
     let except = path_patterns(&options.except)?;
@@ -496,10 +553,7 @@ impl Reader<'_> {
         if self.by_file && !self.pattern.is_match(text) {
             return;
         }
-        let mut lines = LineIter::new(text)
-            .map(|(range, _)| &text[range])
-            .enumerate()
-            .peekable();
+        let mut lines = lines(text).enumerate().peekable();
         let mut before = "";
         while let Some((line, text)) = lines.next() {
             if self.halt.is_set() {
