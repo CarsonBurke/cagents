@@ -813,15 +813,17 @@ fn registry_automation_owns_attention(
     registry: &super::model::Registry,
     id: TerminalId,
 ) -> Result<bool, String> {
-    registry.agent_for_session(id).and_then(|agent| match agent {
-        Some(agent) => Ok(matches!(
-            agent.origin,
-            crate::agent_execution::Origin::Automation { .. }
-        )),
-        // An observation can arrive just after the saved run
-        // moves to history. Its attention is still run-scoped.
-        None => registry.archived_automation_session(id),
-    })
+    registry
+        .agent_for_session(id)
+        .and_then(|agent| match agent {
+            Some(agent) => Ok(matches!(
+                agent.origin,
+                crate::agent_execution::Origin::Automation { .. }
+            )),
+            // An observation can arrive just after the saved run
+            // moves to history. Its attention is still run-scoped.
+            None => registry.archived_automation_session(id),
+        })
 }
 
 /// Whether `id`'s attention belongs to an automation run (or ownership could

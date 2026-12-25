@@ -1653,10 +1653,9 @@ fn adopted_codex_waiting_before_publication_publishes_waiting_notice() {
         ));
     }
     fs::write(fixture.root.join("resume-waiting"), []).unwrap();
-    let (notifications, mut bridge) = crate::host::notifications::JournalTestBridge::new(
-        &fixture.root.join("attention.sqlite3"),
-    )
-    .unwrap();
+    let (notifications, mut bridge) =
+        crate::host::notifications::JournalTestBridge::new(&fixture.root.join("attention.sqlite3"))
+            .unwrap();
     fixture
         .host
         .services()
@@ -1711,10 +1710,9 @@ fn adopted_codex_idle_clears_pre_crash_waiting_notice() {
         return;
     }
     let fixture = Fixture::new();
-    let (notifications, mut bridge) = crate::host::notifications::JournalTestBridge::new(
-        &fixture.root.join("attention.sqlite3"),
-    )
-    .unwrap();
+    let (notifications, mut bridge) =
+        crate::host::notifications::JournalTestBridge::new(&fixture.root.join("attention.sqlite3"))
+            .unwrap();
     notifications.record(crate::notifications::Event::session(
         fixture.source.id,
         Provider::Codex,
@@ -1747,10 +1745,9 @@ fn adopted_codex_working_before_publication_clears_pre_crash_waiting_notice() {
     }
     let fixture = Fixture::new();
     fs::write(fixture.root.join("resume-working"), []).unwrap();
-    let (notifications, mut bridge) = crate::host::notifications::JournalTestBridge::new(
-        &fixture.root.join("attention.sqlite3"),
-    )
-    .unwrap();
+    let (notifications, mut bridge) =
+        crate::host::notifications::JournalTestBridge::new(&fixture.root.join("attention.sqlite3"))
+            .unwrap();
     notifications.record(crate::notifications::Event::session(
         fixture.source.id,
         Provider::Codex,
