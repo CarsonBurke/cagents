@@ -207,6 +207,32 @@ impl Cagents {
         })
     }
 
+    /// Reaches this window's own device once it was updated, starting its
+    /// daemon if none runs: the window's readers don't start one that they
+    /// last found incompatible.
+    fn reconnect_updated_device(&self, device: &str) -> Task<Message> {
+        if !self.updated_device_awaits_start(device) {
+            return Task::none();
+        }
+        cosmic::iced::Task::future(async {
+            let connected = tokio::task::spawn_blocking(|| {
+                crate::terminal::connect_ready_daemon_for_explicit_action().map(drop)
+            })
+            .await;
+            if let Ok(Err(error)) = connected {
+                tracing::warn!(%error, "could not reach the updated device");
+            }
+        })
+        .discard()
+    }
+
+    fn updated_device_awaits_start(&self, device: &str) -> bool {
+        matches!(
+            self.daemon_health_ui.health,
+            crate::daemon_health::State::Incompatible { .. }
+        ) && crate::device::selected().is_some_and(|selected| selected.name == device)
+    }
+
     fn device_update_running(&self) -> Option<&str> {
         self.device_update_ui
             .run
@@ -305,7 +331,10 @@ impl Cagents {
                     Ok(Success { unchanged, note }) => {
                         state.release.older = None;
                         // Its new cagents may answer what the old one couldn't.
-                        let reread = self.device_updated_github();
+                        let reread = Task::batch([
+                            self.device_updated_github(),
+                            self.reconnect_updated_device(&run.device),
+                        ]);
                         let summary = if unchanged {
                             format!(
                                 "{} already had a cagents this computer can use.",

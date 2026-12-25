@@ -336,7 +336,7 @@ fn a_mismatch_says_which_side_to_update() {
         "{older}"
     );
     let retired = message(263);
-    assert!(retired.contains("stop its cagents daemon"), "{retired}");
+    assert!(retired.contains("stop its background service"), "{retired}");
     assert!(!retired.contains("device update"), "{retired}");
     assert!(!retired.contains("keep running"), "{retired}");
     let newer = message(PROTOCOL_VERSION + 1);
