@@ -2821,32 +2821,7 @@ fn parse_item_with_windows(
     };
     for item in &mut items {
         let mut window = OutputWindow::default();
-        let bytes = item.content.byte_len();
-        let limit = if matches!(&item.content, ItemContent::Image { path, .. } if path.starts_with("data:image/"))
-        {
-            chat::MAX_INLINE_IMAGE_URL_BYTES + 1024
-        } else {
-            MAX_ITEM_BYTES
-        };
-        if bytes > MAX_ITEM_BYTES {
-            match &mut item.content {
-                ItemContent::Tool { output, .. } | ItemContent::Command { output, .. } => {
-                    let limit = MAX_ITEM_BYTES.saturating_sub(bytes.saturating_sub(output.len()));
-                    // Completed items replace streamed items, so apply the same bound.
-                    let full = std::mem::take(output);
-                    if done {
-                        clip_display_output(output, &full, limit, &mut window);
-                    } else {
-                        // A running item keeps streaming, so it leaves room to append.
-                        append_display_output(output, &full, limit, &mut window);
-                    }
-                }
-                _ => {}
-            }
-        }
-        if item.content.byte_len() > limit {
-            return Err("Codex item exceeds native client size bound".into());
-        }
+        fit_item(&mut item.content, kind, status, done, &mut window);
         if matches!(
             &item.content,
             ItemContent::Tool { .. } | ItemContent::Command { .. }
@@ -2855,6 +2830,84 @@ fn parse_item_with_windows(
         }
     }
     Ok(items)
+}
+
+/// Shortens content too large to hold, saying where: a log pasted into a
+/// message, or a file handed to a tool whole, is one item among the turn's
+/// others, and refusing it would end the conversation it is part of and keep
+/// it from opening again.
+fn fit_item(
+    content: &mut ItemContent,
+    kind: &str,
+    status: ToolStatus,
+    done: bool,
+    window: &mut OutputWindow,
+) {
+    fn shorten(text: &mut String, limit: usize) {
+        if text.len() > limit {
+            let full = std::mem::take(text);
+            clip_display_output(text, &full, limit, &mut OutputWindow::default());
+        }
+    }
+    if content.byte_len() <= MAX_ITEM_BYTES {
+        return;
+    }
+    match content {
+        ItemContent::Text { text, .. } => shorten(text, MAX_ITEM_BYTES),
+        // What was asked for leaves room for what came of it.
+        ItemContent::Tool { input, .. } => shorten(input, MAX_ITEM_BYTES / 2),
+        ItemContent::Command { label, command, .. } => {
+            shorten(label, MAX_ITEM_BYTES / 8);
+            shorten(command, MAX_ITEM_BYTES / 4);
+        }
+        ItemContent::WebSearch { query, results } => {
+            shorten(query, MAX_ITEM_BYTES / 8);
+            let mut room = MAX_ITEM_BYTES - query.len();
+            results.retain(|result| {
+                let size = result.title.len() + result.url.len() + result.snippet.len();
+                let fits = size <= room;
+                if fits {
+                    room -= size;
+                }
+                fits
+            });
+        }
+        _ => {}
+    }
+    let bytes = content.byte_len();
+    if bytes > MAX_ITEM_BYTES
+        && let ItemContent::Tool { output, .. } | ItemContent::Command { output, .. } = content
+    {
+        let limit = MAX_ITEM_BYTES.saturating_sub(bytes.saturating_sub(output.len()));
+        // Completed items replace streamed items, so apply the same bound.
+        let full = std::mem::take(output);
+        if done {
+            clip_display_output(output, &full, limit, window);
+        } else {
+            // A running item keeps streaming, so it leaves room to append.
+            append_display_output(output, &full, limit, window);
+        }
+    }
+    let bytes = content.byte_len();
+    // An image carried in its own address may be larger than text.
+    if matches!(content, ItemContent::Image { path, .. } if path.starts_with("data:image/")) {
+        if bytes > chat::MAX_INLINE_IMAGE_URL_BYTES + 1024 {
+            *content = ItemContent::Image {
+                reference: None,
+                path: String::new(),
+                description: "This image is too large to show.".into(),
+                steered: false,
+            };
+        }
+    } else if bytes > MAX_ITEM_BYTES {
+        *window = OutputWindow::default();
+        *content = ItemContent::Tool {
+            name: kind.into(),
+            input: String::new(),
+            output: "This step is too large to show.".into(),
+            status,
+        };
+    }
 }
 
 /// A skill a message names, as Codex finds it in the text.
