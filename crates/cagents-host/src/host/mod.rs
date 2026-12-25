@@ -369,6 +369,7 @@ pub struct DaemonAdmission {
     retirement_owned_by_updater: bool,
     #[cfg(target_os = "linux")]
     workspace_candidate: Option<std::path::PathBuf>,
+    replaced_current: Option<String>,
     standby: Option<daemon::standby::Activated>,
     supervision: Supervision,
     #[cfg(all(test, target_os = "linux"))]
@@ -679,12 +680,16 @@ pub unsafe fn prepare_daemon_admission(
     #[cfg(target_os = "linux")]
     let workspace_candidate =
         std::env::var_os(crate::install_guard::INSTALL_CANDIDATE_DAEMON_ENV).map(Into::into);
+    let replaced_current = std::env::var(crate::install::REPLACED_CURRENT_ENV)
+        .ok()
+        .filter(|name| !name.is_empty());
     // SAFETY: the caller guarantees that no other thread accesses environment.
     unsafe {
         std::env::remove_var(crate::instance::DAEMON_FENCE_ENV);
         std::env::remove_var(crate::instance::INSTALL_GUARD_ENV);
         #[cfg(target_os = "linux")]
         std::env::remove_var(crate::install_guard::INSTALL_CANDIDATE_DAEMON_ENV);
+        std::env::remove_var(crate::install::REPLACED_CURRENT_ENV);
         crate::instance::take_daemon_at_boot_marker();
     }
     // SAFETY: this is still the single-threaded entry point.
@@ -695,6 +700,7 @@ pub unsafe fn prepare_daemon_admission(
         retirement_owned_by_updater,
         #[cfg(target_os = "linux")]
         workspace_candidate,
+        replaced_current,
         standby: None,
         supervision,
         #[cfg(all(test, target_os = "linux"))]
@@ -2144,6 +2150,8 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         }
         supervised
     };
+    let from_supervisor = supervision.successor().is_some();
+    let replaced_current = admission.replaced_current.take();
     let mut supervision = Some(supervision);
     let mut supervised = None;
     // Who serves and how far the start has come needs nothing from the saved
@@ -2672,6 +2680,12 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     // One that ends before this couldn't start, though it answered clients.
     // Whoever sees that the start is finished can rely on this being said.
     host.services().supervisor().started();
+    if !recovery_only
+        && !from_supervisor
+        && let Some(broken_current) = replaced_current
+    {
+        kept::recover_from_broken_current(&host, broken_current);
+    }
     taking_up::again::start(&host);
     host.lifecycle().taking_up().open();
 
