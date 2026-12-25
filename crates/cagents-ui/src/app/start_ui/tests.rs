@@ -734,8 +734,10 @@ fn a_second_press_of_check_again_starts_nothing() {
     app.start_ui.checked_again = Some(CheckedAgain::new(Provider::Claude, Readiness::Checking));
     let install = Action::Install(Provider::Claude);
     drop(app.update_start(install.clone()));
+    drop(app.sync_installs());
     assert!(!app.account_ui.installing(Provider::Claude), "too soon");
     app.start_ui.checked_again.as_mut().unwrap().rests_until = Instant::now();
     drop(app.update_start(install));
+    drop(app.sync_installs());
     assert!(app.account_ui.installing(Provider::Claude));
 }
