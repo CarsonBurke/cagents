@@ -186,8 +186,8 @@ pub(super) enum NoticeKey {
     PrCheckout(CardId),
     /// Finding the chat to ask about the lines selected in this card.
     AskedLines(CardId),
-    /// Pinning a card of the Work board. Pinning again withdraws it.
-    WorkPin,
+    /// A chat with this session was started for the person, out of their sight.
+    ChatStarted(TerminalId),
     /// Queuing the work of the worktree at this path for stewarding.
     StewardWorktree(PathBuf),
     /// The pane that last left the channel this window shows, and the way to
@@ -564,16 +564,6 @@ impl NoticeLog {
         }
     }
 
-    /// Takes `key`'s answer out of the status bar because the row it is about
-    /// has shown it: one thing is told in one place. It stays in Notices, and
-    /// one with details says more than the row does, so it stays in both.
-    pub(super) fn shown_on_row(&mut self, key: NoticeKey) {
-        for entry in &mut self.entries {
-            entry.put_away |=
-                entry.notice.details.is_none() && entry.notice.key.as_ref() == Some(&key);
-        }
-    }
-
     pub(super) fn clear(&mut self) {
         self.entries.clear();
     }
@@ -827,7 +817,7 @@ impl TransientNotice {
     /// work still under way.
     fn lifetime(&self) -> Option<Duration> {
         (self.severity == NoticeSeverity::Success && !self.kept).then_some(match self.key {
-            Some(NoticeKey::PaneMoved) => NOTICE_OFFER_LIFETIME,
+            Some(NoticeKey::PaneMoved | NoticeKey::ChatStarted(_)) => NOTICE_OFFER_LIFETIME,
             _ => NOTICE_SUCCESS_LIFETIME,
         })
     }

@@ -9202,6 +9202,96 @@ fn a_worktrees_menu_offers_to_steward_its_work_where_there_is_a_queue() {
 }
 
 #[test]
+fn a_projects_menu_opens_its_pull_requests_and_counts_those_to_review() {
+    let worktree = Some(WorktreeId::from_uuid(Uuid::from_u128(2)));
+    let offered = |worktree, pull_requests, selected| {
+        project_menu_commands(
+            project_id(1),
+            worktree,
+            true,
+            GitHubOffer::Ready,
+            ProjectMenus {
+                pull_requests,
+                ..ProjectMenus::default()
+            },
+            Some(selected),
+        )
+        .into_iter()
+        .find(|(_, _, command)| *command == ProjectCommand::PullRequests)
+        .map(|(label, ..)| label)
+    };
+    assert_eq!(offered(None, Some(0), 1).as_deref(), Some("Pull requests"));
+    assert_eq!(
+        offered(None, Some(2), 1).as_deref(),
+        Some("Pull requests, 2 to review")
+    );
+    assert_eq!(offered(None, None, 1), None, "no list to open");
+    assert_eq!(offered(worktree, Some(2), 1), None, "a worktree");
+    assert_eq!(offered(None, Some(2), 2), None, "several");
+}
+
+/// The row's menu follows the reviews the project waits for, though the row
+/// itself shows none of them.
+#[test]
+fn a_projects_row_is_drawn_again_when_the_reviews_it_waits_for_change() {
+    let waiting = |numbers: &[u64]| {
+        let mut project = project();
+        project.github_ready = true;
+        let pull_requests = numbers
+            .iter()
+            .map(|number| {
+                let mut row = SidebarPullRequest::new(
+                    project.id,
+                    *number,
+                    format!("Change {number}"),
+                    Url::parse(&format!("https://github.com/example/cagents/pull/{number}"))
+                        .unwrap(),
+                    format!("change-{number}"),
+                    None,
+                    false,
+                    CheckStatus::Pending,
+                );
+                row.needs_review = true;
+                row
+            })
+            .collect();
+        project.replace_pull_requests(pull_requests);
+        project
+    };
+    let menu = |project: &SidebarProject| {
+        let model = SidebarModel::ready(SidebarMode::Expanded, vec![project.clone()]);
+        let state = SidebarState::default();
+        let projects = filtered_projects(&model, &state, false);
+        let row = widget::Space::new().width(900).height(900).into();
+        let label = match project.reviews_requested() {
+            0 => "Pull requests".to_owned(),
+            count => format!("Pull requests, {count} to review"),
+        };
+        chosen_in_menu(
+            super::project_list::project_menu(row, &projects[0], false),
+            &label,
+        )
+    };
+    let opens = Some(vec![SidebarAction::ProjectCommand {
+        project_id: project_id(1),
+        worktree_id: None,
+        command: ProjectCommand::PullRequests,
+    }]);
+
+    let (none, one, two) = (waiting(&[]), waiting(&[31]), waiting(&[31, 32]));
+    assert_eq!(two.reviews_requested(), 2);
+    for project in [&none, &one, &two] {
+        assert_eq!(menu(project), opens);
+    }
+    assert!(two.draws_as(&two.clone(), false));
+    assert!(!one.draws_as(&two, false));
+
+    let mut unknown = two;
+    unknown.github_ready = false;
+    assert_eq!(menu(&unknown), None, "GitHub doesn't know its repository");
+}
+
+#[test]
 fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
     let editors = [SidebarEditor {
         id: "code".into(),
@@ -9221,6 +9311,7 @@ fn device_window_menus_offer_github_actions_when_the_device_is_ready() {
                 primary: false,
                 known_pull_request: false,
                 steward: false,
+                pull_requests: None,
             },
             Some(1),
         )
@@ -11881,9 +11972,9 @@ fn a_hidden_query_is_neither_saved_nor_restored() {
     assert_eq!(restored.saved_view().query, "");
 }
 
-/// The sidebar once had a Pull requests filter; that list now opens from
-/// each project's Worktrees pane header. A view saved with it, the search
-/// controls open or not, restores the rest of the view under All.
+/// The sidebar no longer has the Pull requests filter it once had. A view saved
+/// with it, the search controls open or not, restores the rest of itself under
+/// All.
 #[test]
 fn a_saved_pull_request_filter_restores_as_all() {
     for controls_expanded in [false, true] {
@@ -17069,8 +17160,8 @@ fn live_and_reopened_pull_request_rows_keep_review_and_check_status() {
     assert!(!row.chrome.accessible_name.contains("review re-requested"));
 }
 
-/// A checkout's pull request opens from the project's pull request list in
-/// the Worktrees pane; the sidebar row always opens the checkout.
+/// A checkout's pull request opens from the project's pull request list;
+/// the sidebar row always opens the checkout.
 #[test]
 fn worktree_rows_open_their_worktree_with_or_without_a_pull_request() {
     let project = project();

@@ -4,12 +4,14 @@ use super::*;
 use crate::{
     agent_execution::Authority,
     automations::{Request as AutomationRequest, Response as AutomationResponse},
+    candidates::{
+        Candidate, CandidateId, Request as CandidateRequest, Response as CandidateResponse, State,
+    },
     model::{BootId, HostIncarnation, HostSessionId, HostSessionProof},
     terminal_ipc::{
         ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode,
         ServerEnvelope, ServerMessage, ServerResponse, read_frame, write_frame,
     },
-    work::{Board, Column, Item, ItemKey, Request as WorkRequest, Response as WorkResponse},
 };
 use cosmic::iced::futures::StreamExt;
 use std::{
@@ -33,7 +35,7 @@ const REFUSAL: &str = "Synthetic request peer refused the captured scope";
 #[derive(Clone, Copy)]
 enum Operation {
     Automation,
-    Pin { refuse_authentication: bool },
+    Dismiss { refuse_authentication: bool },
 }
 
 fn proof() -> HostSessionProof {
@@ -73,28 +75,23 @@ fn refuse(peer: &mut UnixStream, request: &ClientEnvelope) {
     );
 }
 
-fn item() -> Item {
-    Item {
+fn candidate() -> Candidate {
+    Candidate {
+        id: CandidateId::from(uuid::Uuid::from_u128(7)),
+        title: "Fix the scope".into(),
+        description: String::new(),
         project: "/fixture/project".into(),
-        project_name: "Fixture".into(),
-        key: ItemKey::Branch("fix/scope".into()),
-        branch: Some("fix/scope".into()),
-        worktree: None,
-        head: None,
-        comparison: None,
-        dirty: None,
-        pull_request: None,
-        linear: None,
-        sessions: Vec::new(),
-        last_activity: None,
-        error: None,
-        column: Column::InProgress,
-        derived: Column::InProgress,
-        pinned: false,
-        head_comparison: None,
-        subject: None,
-        summary: None,
-        size: None,
+        worktree: "/fixture/scope".into(),
+        branch: "fix/scope".into(),
+        base_branch: "refs/heads/main".into(),
+        author: None,
+        created_ms: 100,
+        updated_ms: 100,
+        state: State::Discarded,
+        channel: None,
+        last_viewed_ms: None,
+        worktree_gone: false,
+        session_ended: false,
     }
 }
 
@@ -176,13 +173,13 @@ impl Peer {
                         );
                     }
                 }
-                Operation::Pin {
+                Operation::Dismiss {
                     refuse_authentication,
                 } => {
                     if authority.token().is_some() {
                         assert!(
                             matches!(&request.request, ClientRequest::Authenticate { authority: actual } if actual == &authority),
-                            "Pin must authenticate its original caller before sending Work"
+                            "A dismissal must authenticate its original caller before it is sent"
                         );
                         if refuse_authentication {
                             refuse(&mut peer, &request);
@@ -194,10 +191,14 @@ impl Peer {
                     if !refuse_authentication {
                         assert_eq!(request.proof.as_ref(), Some(&proof()));
                         assert!(
-                            matches!(&request.request, ClientRequest::Work(actual) if actual == &WorkRequest::PinCard {
-                                repository: item().project, key: item().key, column: Some(Column::Stale),
-                            }),
-                            "Pin must preserve its exact Work envelope"
+                            matches!(
+                                &request.request,
+                                ClientRequest::Candidates {
+                                    authority: actual,
+                                    request: CandidateRequest::Discard { id },
+                                } if actual == &authority && *id == candidate().id
+                            ),
+                            "a dismissal must keep its caller and what it names"
                         );
                         if authority.token().is_some() {
                             refuse(&mut peer, &request);
@@ -205,9 +206,9 @@ impl Peer {
                             response(
                                 &mut peer,
                                 &request,
-                                ServerResponse::Work(WorkResponse::PinSaved {
-                                    through_revision: 1,
-                                }),
+                                ServerResponse::Candidates(Box::new(CandidateResponse::Candidate(
+                                    Box::new(candidate()),
+                                ))),
                             );
                         }
                     }
@@ -215,7 +216,7 @@ impl Peer {
             }
             assert!(
                 read_frame::<ClientEnvelope>(&mut peer).unwrap().is_none(),
-                "no Work request after refused authentication or User retry after refusal"
+                "no request after refused authentication or User retry after refusal"
             );
             listener
         })))
@@ -270,17 +271,17 @@ fn exercise_app(role: &str) {
     let scoped = authority.token().is_some();
     for operation in [
         Operation::Automation,
-        Operation::Pin {
+        Operation::Dismiss {
             refuse_authentication: false,
         },
-        Operation::Pin {
+        Operation::Dismiss {
             refuse_authentication: true,
         },
     ] {
         if !scoped
             && matches!(
                 operation,
-                Operation::Pin {
+                Operation::Dismiss {
                     refuse_authentication: true
                 }
             )
@@ -307,17 +308,23 @@ fn exercise_app(role: &str) {
                 }
                 None
             }
-            Message::WorkUi(crate::work_ui::Action::Pinned(_, result)) => Some(result),
+            Message::CandidatesUi(crate::candidates_ui::Action::Dismissed { results, .. }) => {
+                let [(id, result)] = &results[..] else {
+                    panic!("one candidate was dismissed");
+                };
+                assert_eq!(*id, candidate().id);
+                Some(result)
+            }
             _ => panic!("unexpected owning completion"),
         };
         if let Some(result) = result {
             if scoped {
                 assert_eq!(
                     result.as_ref().unwrap_err(),
-                    "Couldn't pin this card: this window's agent session isn't allowed to change Work."
+                    "This window's agent session isn't allowed to change candidates."
                 );
             } else {
-                assert_eq!(result.as_ref().unwrap().revision, 1);
+                assert_eq!(result.as_ref().unwrap().id, candidate().id);
             }
         }
         drop(app.update(completion));
@@ -330,7 +337,7 @@ fn exercise_app(role: &str) {
     let socket = crate::terminal_ipc::daemon_socket_path().unwrap();
     for operation in [
         Operation::Automation,
-        Operation::Pin {
+        Operation::Dismiss {
             refuse_authentication: false,
         },
     ] {
@@ -342,7 +349,13 @@ fn exercise_app(role: &str) {
             Message::AutomationReceived { result, .. } => {
                 result.as_ref().as_ref().unwrap_err().clone()
             }
-            Message::WorkUi(crate::work_ui::Action::Pinned(_, result)) => result.unwrap_err(),
+            Message::CandidatesUi(crate::candidates_ui::Action::Dismissed { results, .. }) => {
+                results
+                    .into_iter()
+                    .next()
+                    .and_then(|(_, result)| result.err())
+                    .expect("the dismissal failed")
+            }
             _ => panic!("unexpected owning completion"),
         };
         assert_eq!(
@@ -365,37 +378,17 @@ fn start(app: &mut Cagents, operation: Operation) -> Task<Message> {
         Operation::Automation => {
             app.apply_automation_ui(crate::automation_ui::Action::Refresh, None, None)
         }
-        Operation::Pin { .. } => {
-            drop(app.update_work_ui(crate::work_ui::Action::Watched(
-                app.work_ui.watch_generation(),
-                crate::work_ui::Watch::Board {
-                    version: crate::work_ui::BoardVersion {
-                        daemon: Arc::new(proof()),
-                        revision: 1,
-                    },
-                    first: true,
-                    board: Arc::new(Board {
-                        generated_at_unix_ms: 1_000,
-                        stale_after_days: 7,
-                        projects: Vec::new(),
-                        items: vec![item()],
-                        linear_unavailable: None,
-                    }),
-                },
-            )));
-            app.update_work_ui(crate::work_ui::Action::Pin(
-                crate::work_ui::CardRef {
-                    project: item().project,
-                    key: item().key,
-                },
-                Some(Column::Stale),
-            ))
+        Operation::Dismiss { .. } => {
+            app.update_candidates_ui(crate::candidates_ui::Action::DismissConfirmed {
+                ids: vec![candidate().id],
+                delete_worktrees: false,
+            })
         }
     }
 }
 
 #[test]
-fn owning_automation_and_work_tasks_preserve_caller_authority_and_refusals() {
+fn owning_automation_and_candidate_tasks_preserve_caller_authority_and_refusals() {
     if let Some(role) = std::env::var_os(ROLE) {
         exercise_app(role.to_str().unwrap());
         return;

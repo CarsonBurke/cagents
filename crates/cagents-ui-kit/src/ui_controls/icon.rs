@@ -60,7 +60,6 @@ icons! {
     Attachment => "attachment",
     Attention => "attention",
     Avatar => "avatar",
-    Board => "board",
     Branch => "branch",
     Brightness => "brightness",
     Browser => "browser",

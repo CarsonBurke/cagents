@@ -15,9 +15,7 @@ copy and run. Choose **Trust commands** once you have read them; they run in a
 terminal in the new worktree. Until you do, only the files are copied. **Skip
 setup** leaves both out for that worktree.
 
-The Worktrees pane shows how it went on the worktree's row while that terminal is
-open: **Setting up**, **Setup finished** or **Setup failed**. Choose it to go to
-the terminal.
+That terminal shows how the commands go.
 
 ## CLI commands
 

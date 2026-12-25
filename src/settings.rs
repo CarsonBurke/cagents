@@ -529,10 +529,6 @@ const fn default_check_for_updates() -> bool {
     true
 }
 
-const fn default_candidates_enabled() -> bool {
-    true
-}
-
 const fn default_terminal_keeps_shell_keys() -> bool {
     true
 }
@@ -1325,21 +1321,11 @@ pub struct AppSettings {
     /// daemon reads it from this file too; see `crate::work::stale_after_days`.
     #[serde(default = "default_work_stale_after_days")]
     pub work_stale_after_days: u16,
-    /// Which work the Worktrees view lists by its pull request.
-    #[serde(default)]
-    pub work_pull_request_filter: PullRequestFilter,
-    /// Which work the Candidates view lists by its pull request. It starts
+    /// Which work the Candidates pane lists by its pull request. It starts
     /// with what has one, drafts too: most branches without one are leftovers
     /// that say nothing about themselves.
     #[serde(default = "default_candidates_pull_request_filter")]
     pub candidates_pull_request_filter: PullRequestFilter,
-    /// Whether the window offers candidates, the work agents file for review
-    /// with `cagents candidates create`: the Work pane's Candidates view, the
-    /// header's button, the links to them and their shortcut. While off, the
-    /// window neither shows nor reads them, and their shortcut yields its
-    /// chords; see [`Self::set_candidates_enabled`]. On by default.
-    #[serde(default = "default_candidates_enabled")]
-    pub candidates_enabled: bool,
     /// Whether a terminal with the keyboard gets the keys shells and terminal
     /// programs use, such as `Ctrl+W`, rather than the shortcuts cagents puts
     /// on them by default. A shortcut someone changed acts either way.
@@ -1660,9 +1646,7 @@ impl Default for AppSettings {
             update_providers_automatically: default_check_for_updates(),
             provider_cli_storage_limit_mib: default_provider_cli_storage_limit_mib(),
             work_stale_after_days: default_work_stale_after_days(),
-            work_pull_request_filter: PullRequestFilter::Any,
             candidates_pull_request_filter: default_candidates_pull_request_filter(),
-            candidates_enabled: default_candidates_enabled(),
             terminal_keeps_shell_keys: default_terminal_keeps_shell_keys(),
             shortcut_defaults_revision: SHORTCUT_DEFAULTS_REVISION,
             preference_defaults_revision: PREFERENCE_DEFAULTS_REVISION,
@@ -2600,41 +2584,19 @@ impl AppSettings {
     }
 
     fn restore_unbound_shortcuts_of(&mut self, experiment: Experiment) {
-        self.restore_unbound_shortcuts(|index| {
-            Experiment::of_shortcut_action(index) == Some(experiment)
-        });
-    }
-
-    /// Gives each shortcut action `belongs` names that is left unbound its
-    /// default chords that no other action holds.
-    fn restore_unbound_shortcuts(&mut self, belongs: impl Fn(usize) -> bool) {
         for index in 0..SHORTCUT_ACTIONS.len() {
-            if belongs(index) && self.keyboard_shortcuts.actions()[index].is_empty() {
+            if Experiment::of_shortcut_action(index) == Some(experiment)
+                && self.keyboard_shortcuts.actions()[index].is_empty()
+            {
                 self.keyboard_shortcuts.restore_default_where_free(index);
             }
         }
     }
 
-    /// Turns candidates on or off, here or as another window chose.
-    ///
-    /// Turning them on gives their shortcut, left unbound as it is after
-    /// yielding its chords while they were off, its default chords that no
-    /// other action holds, as turning an experiment on does.
-    pub fn set_candidates_enabled(&mut self, enabled: bool) {
-        if enabled && !self.candidates_enabled {
-            self.restore_unbound_shortcuts(is_candidates_shortcut);
-        }
-        self.candidates_enabled = enabled;
-    }
-
     /// Whether the window offers the shortcut action at `index`; see
     /// [`offers_shortcut_action`].
     pub fn offers_shortcut(&self, index: usize) -> bool {
-        offers_shortcut_action(
-            index,
-            |experiment| self.experiment(experiment),
-            self.candidates_enabled,
-        )
+        offers_shortcut_action(index, |experiment| self.experiment(experiment))
     }
 
     /// Whether `provider` is in use: offered for new work, listed with its
@@ -3549,8 +3511,13 @@ fn parse_toml(bytes: &[u8]) -> Result<Loaded, SettingsError> {
 /// setting; the old default of one is promoted to the new default of two.
 /// The merged-worktree notice's option, saved as
 /// `auto_delete_merged_worktrees` though it never deleted anything, takes
-/// the name of what it does.
+/// the name of what it does. The settings of views the window no longer has
+/// go, whatever they hold, so they are not kept as ones this build does not
+/// know.
 fn normalize_current(table: &mut toml::Table) {
+    for retired in ["candidates_enabled", "work_pull_request_filter"] {
+        table.remove(retired);
+    }
     if let Some(legacy) = table.remove("auto_delete_merged_worktrees") {
         // A value saved under the current name wins.
         table.entry("notify_merged_worktrees").or_insert(legacy);

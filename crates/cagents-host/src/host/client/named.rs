@@ -460,7 +460,7 @@ fn work_reader(
     host.services().work().ok_or_else(|| {
         ProtocolError::new(
             ProtocolErrorCode::InvalidRequest,
-            "The Work board is unavailable",
+            "The list of branches and pull requests is unavailable",
             false,
         )
     })

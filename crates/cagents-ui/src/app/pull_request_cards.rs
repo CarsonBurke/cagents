@@ -324,7 +324,10 @@ impl Cagents {
                 }
             }
             Some(CardRuntime::Chat(_)) => workspace_widget::FocusedPane::Chat,
-            Some(CardRuntime::PullRequests(_)) => workspace_widget::FocusedPane::Review,
+            // The review beneath a branch is out of reach.
+            Some(CardRuntime::PullRequests(pane)) if pane.branch.is_none() => {
+                workspace_widget::FocusedPane::Review
+            }
             Some(CardRuntime::Repository(runtime)) if runtime.shows_diff() => {
                 workspace_widget::FocusedPane::Review
             }
@@ -383,6 +386,7 @@ impl Cagents {
                 | pull_request_review::Action::Close
         ) {
             pane.pending_number = None;
+            pane.branch = None;
             // Opened again, it is seen again, and one the daemon couldn't
             // keep the last time is told once more.
             pane.read = None;
@@ -1082,7 +1086,6 @@ mod tests {
         use iced::widget::text_editor;
         // GitHub's last answer didn't have 9, which is listed all the same.
         let (mut app, _) = pull_request_test_app(&[8, 7, 5]);
-        app.settings.candidates_enabled = true;
         drop(app.open_candidates(None));
         // Listed by when each was touched last, which isn't by number, and
         // one branch has no pull request.
@@ -1430,7 +1433,6 @@ mod tests {
     #[test]
     fn a_pull_request_is_read_when_the_person_looks_at_it() {
         let (mut app, _) = pull_request_test_app(&[7]);
-        app.settings.candidates_enabled = true;
         app.refresh_ui.focused = true;
         drop(app.workspace.resize_viewport(3000.0));
         let card = open_review(&mut app);

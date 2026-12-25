@@ -216,6 +216,7 @@ impl SidebarProjectsProps {
             primary: false,
             known_pull_request: false,
             steward: self.steward_queue,
+            pull_requests: None,
         }
     }
 
@@ -1060,9 +1061,9 @@ fn utility_controls<'a>(
         automation_attention,
     );
     let work = crate::ui_controls::icon_button(
-        Icon::Board,
-        crate::interaction::RichTip::new("Work board")
-            .note("Every worktree and branch in progress"),
+        Icon::DraftPullRequest,
+        crate::interaction::RichTip::new("Candidates")
+            .note("Your pull requests and branches in progress"),
     )
     .on_press_maybe(gated(SidebarAction::OpenWork, modal_open))
     .id(stable_id("work"))
@@ -3080,7 +3081,7 @@ pub(super) fn project_view<'a>(
 /// A listed project's header with its context menu. One that could not be
 /// read offers what any unreadable project's does, Try again and Remove,
 /// since the rest of the menu works on the folder.
-fn project_menu(
+pub(super) fn project_menu(
     header: Element<'static, SidebarAction>,
     project: &FilteredProject<'_>,
     modal_open: bool,
@@ -3101,7 +3102,12 @@ fn project_menu(
         entity.kind == ProjectKind::Git,
         true,
         entity.github_offer(),
-        project.menus,
+        ProjectMenus {
+            pull_requests: entity
+                .lists_pull_requests()
+                .then(|| entity.reviews_requested()),
+            ..project.menus
+        },
         nav.rows.group_size(SelectionRow::Project(entity.id)),
         nav.checkout_choices(entity.id),
         root_offers(entity, nav),

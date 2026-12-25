@@ -156,7 +156,7 @@ pub(super) fn plan_clearing(
     let plan = host
         .services()
         .work()
-        .ok_or_else(|| invalid("The Work board is unavailable".into()))?
+        .ok_or_else(|| invalid("The list of branches and pull requests is unavailable".into()))?
         .clearing_plan(host, &request)
         .map_err(invalid)?;
     reply::<crate::work::PlanClearing>(frame, proof, plan, Vec::new())

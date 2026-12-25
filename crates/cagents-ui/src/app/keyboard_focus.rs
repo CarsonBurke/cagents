@@ -888,11 +888,11 @@ impl Cagents {
         !crate::interaction::pointer_pressed_last()
             && self.candidates_row_for_keys(card).is_none()
             && match self.cards.get(&card) {
-                Some(CardRuntime::Work) => {
-                    !(self.candidates_enabled() && self.work_ui.shows_candidates())
-                }
                 // One of the candidates waits for its comment box.
-                Some(CardRuntime::PullRequests(pane)) => pane.from_candidates.is_none(),
+                // A branch of theirs is stepped from and scrolled.
+                Some(CardRuntime::PullRequests(pane)) => {
+                    pane.from_candidates.is_none() && pane.branch.is_none()
+                }
                 Some(CardRuntime::Automations) => !self.automation_pane_needs_open(card),
                 Some(CardRuntime::Accounts) => true,
                 _ => false,
@@ -1804,7 +1804,6 @@ impl Cagents {
             && let Some(card) = self.workspace.focused()
             && !self.pane_content_inputs_blocked(card)
             && matches!(self.cards.get(&card), Some(CardRuntime::Work))
-            && self.work_ui.shows_candidates()
             && let Some(action) = self.candidates_ui.key(&event)
         {
             return (self.update_candidates_ui(action), Projection::Full);
@@ -1958,6 +1957,9 @@ impl Cagents {
         let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card) else {
             return None;
         };
+        if pane.branch.is_some() {
+            return None;
+        }
         // Going through the candidates, the box takes text from the start.
         let answer = if pane.from_candidates.is_some() {
             pane.review.triage_id()
@@ -2042,6 +2044,9 @@ impl Cagents {
                     .diff_focus_target(card)
                     .unwrap_or_else(|| self.card_header_widget_id(card)),
             },
+            Some(CardRuntime::PullRequests(pane)) if pane.branch.is_some() => {
+                self.card_header_widget_id(card)
+            }
             Some(CardRuntime::PullRequests(pane))
                 if pane.review.selected().is_some() && pane.runtime.find_is_shown() =>
             {

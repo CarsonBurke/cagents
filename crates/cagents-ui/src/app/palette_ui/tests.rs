@@ -2446,7 +2446,7 @@ fn diagnostic_palette_rows_mount_and_pointer_and_submit_navigate_the_exact_edito
 }
 
 #[test]
-fn work_board_entry_remains_an_actionable_typed_palette_row() {
+fn candidates_are_an_actionable_palette_row_under_the_name_work_board() {
     use iced::advanced::widget::Tree;
     use iced::mouse::{Button, Event};
     let mut app = settings_focus_fixture();
@@ -2454,16 +2454,19 @@ fn work_board_entry_remains_an_actionable_typed_palette_row() {
     drop(app.update_palette(Action::Query(">work board".into())));
     let entries = app.palette_entries();
     assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].0, "Open Work board");
-    assert!(EntryIdentity::Workboard.matches(&entries[0].2));
-    assert_eq!(app.palette.selected, Some(EntryIdentity::Workboard));
+    assert_eq!(entries[0].0, "Candidates");
+    assert!(EntryIdentity::Command(Command::OpenCandidates).matches(&entries[0].2));
+    assert_eq!(
+        app.palette.selected,
+        Some(EntryIdentity::Command(Command::OpenCandidates))
+    );
     let renderer = crate::app::tests::headless_renderer();
     let mut tree = Tree::new(app.palette_surface().unwrap().as_widget());
     let (point, messages) = palette_pointer_step(
         &app,
         &mut tree,
         &renderer,
-        &EntryIdentity::Workboard,
+        &EntryIdentity::Command(Command::OpenCandidates),
         Event::ButtonPressed(Button::Left),
         None,
     );
@@ -2472,23 +2475,26 @@ fn work_board_entry_remains_an_actionable_typed_palette_row() {
         &app,
         &mut tree,
         &renderer,
-        &EntryIdentity::Workboard,
+        &EntryIdentity::Command(Command::OpenCandidates),
         Event::ButtonReleased(Button::Left),
         Some(point),
     );
     assert!(matches!(messages.as_slice(),
         [Message::Palette(Action::Run(MessageBox(message)))]
-        if matches!(message.as_ref(), Message::Sidebar(SidebarAction::OpenWork))));
+        if matches!(message.as_ref(), Message::RunCommand(Command::OpenCandidates))));
     drop(app.update(messages.into_iter().next().unwrap()));
     assert!(!app.palette.is_open());
     assert_eq!(
         app.settings.palette_recents.first().map(String::as_str),
-        Some("command:open_work"),
+        Some("command:open_candidates"),
     );
     drop(app.update_palette(Action::Open));
     let entries = app.palette_entries();
-    assert!(EntryIdentity::Workboard.matches(&entries[0].2));
-    assert_eq!(app.palette.selected, Some(EntryIdentity::Workboard));
+    assert!(EntryIdentity::Command(Command::OpenCandidates).matches(&entries[0].2));
+    assert_eq!(
+        app.palette.selected,
+        Some(EntryIdentity::Command(Command::OpenCandidates))
+    );
 }
 
 #[test]
@@ -2597,7 +2603,7 @@ fn recent_ranks_match_entry_key_for_every_entry_kind() {
             Current::Channel(&sidebar_project, &sidebar_channel),
         ))),
         Message::ResumeConversation(resume_ui::Action::Open),
-        Message::Sidebar(SidebarAction::OpenWork),
+        Message::RunCommand(Command::OpenCandidates),
         Message::Palette(Action::SavedCommand(command_run::Action::Choose(saved))),
         Message::Palette(Action::SavedCommand(command_run::Action::New)),
         Message::Palette(Action::SavedCommand(command_run::Action::Manage)),

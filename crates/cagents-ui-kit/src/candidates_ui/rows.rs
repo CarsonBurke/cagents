@@ -14,7 +14,11 @@ use std::{
 use crate::{
     candidates::{Candidate, State as CandidateState},
     settings::PullRequestFilter,
-    work::{Board, Column, DAY_MS, Forge, Item, ItemKey, PullRequestState, Size},
+    sidebar::AttentionState,
+    work::{
+        Board, Column, DAY_MS, Forge, Item, ItemKey, PullRequestState, Session, Size,
+        WorkSession as _,
+    },
     work_ui::CardRef,
 };
 
@@ -35,6 +39,9 @@ pub struct Row {
     pub namesake: bool,
     /// Whether it has an open pull request, rather than being only here.
     pub pull_request: bool,
+    /// Whether it is no work, and listed only while an agent there waits for
+    /// the person.
+    pub waits: bool,
     /// Why the list folds it away, if it does.
     pub fold: Option<Fold>,
     /// When it last changed, or zero when nothing says.
@@ -62,6 +69,11 @@ impl Fold {
 impl Row {
     pub fn is_finished(&self) -> bool {
         self.fold == Some(Fold::Finished)
+    }
+
+    /// Whether it is work to go through.
+    pub fn is_work(&self) -> bool {
+        !self.waits && !self.is_finished()
     }
 
     /// The row's identity among the list's widgets.
@@ -96,8 +108,16 @@ pub fn is_open(state: &CandidateState) -> bool {
     matches!(state, CandidateState::Open | CandidateState::Queued { .. })
 }
 
+/// Whether `session` is an agent that waits for the person.
+pub fn waits_for_person(session: &Session) -> bool {
+    session.is_agent()
+        && AttentionState::of_activity(session.state).is_some_and(AttentionState::waits_on_user)
+}
+
 /// Every piece of work to go through: the board's candidates, with what was
-/// filed about them, and the filed ones the board has no card for.
+/// filed about them, and the filed ones the board has no card for. What is no
+/// work is there to be cleared away, or while an agent in it waits for the
+/// person, who may have nowhere else to see that.
 ///
 /// `summaries` holds what each filed candidate's description opens with, by its
 /// position in `candidates`.
@@ -124,7 +144,8 @@ pub fn rows(board: &Board, candidates: &[Candidate], summaries: &[Option<String>
             .get(item.project.as_path())
             .is_some_and(|project| item.is_candidate(project));
         let finished = !listed(item, is_candidate, filed.map(|filed| &candidates[filed]));
-        if finished && !can_be_cleared(item) {
+        let waits = finished && item.sessions.iter().any(waits_for_person);
+        if finished && !waits && !can_be_cleared(item) {
             continue;
         }
         let summary = filed.and_then(|filed| summaries.get(filed)?.as_deref());
@@ -135,7 +156,8 @@ pub fn rows(board: &Board, candidates: &[Candidate], summaries: &[Option<String>
             summary,
         );
         if finished {
-            row.fold = Some(Fold::Finished);
+            row.waits = waits;
+            row.fold = (!waits).then_some(Fold::Finished);
             row.size = Size::default();
         }
         rows.push(row);
@@ -220,7 +242,12 @@ pub fn has_linked_worktree(item: &Item) -> bool {
 pub fn finished_because(item: &Item) -> Option<String> {
     if let Some(pull_request) = &item.pull_request {
         let number = pull_request.number;
+        let uncommitted = item.dirty.as_ref().map_or(0, |dirty| dirty.paths);
         return match pull_request.state {
+            PullRequestState::Merged if uncommitted > 0 => Some(format!(
+                "Merged as #{number}, but for {}",
+                crate::ui_controls::uncommitted_label(u64::from(uncommitted), "")
+            )),
             PullRequestState::Merged => Some(format!("Merged as #{number}")),
             PullRequestState::Closed => Some(format!("Pull request #{number} was closed")),
             PullRequestState::Open => None,
@@ -234,10 +261,29 @@ pub fn finished_because(item: &Item) -> Option<String> {
     changeless.then(|| "No changes of its own".to_owned())
 }
 
+/// What GitHub says became of the pull request of a branch that is still work
+/// to go through. Nothing told that a merged one has the branch's last commit:
+/// it lacks it, or Git here doesn't have the one that was merged.
+pub fn earlier_pull_request(item: &Item) -> Option<String> {
+    let pull_request = item.pull_request.as_ref()?;
+    let number = pull_request.number;
+    match pull_request.state {
+        PullRequestState::Merged => Some(format!(
+            "#{number} was merged, maybe without every commit here"
+        )),
+        PullRequestState::Closed => Some(format!("#{number} was closed without merging")),
+        PullRequestState::Open => None,
+    }
+}
+
 fn open_pull_request(item: &Item) -> bool {
-    item.pull_request
-        .as_ref()
-        .is_some_and(|pull_request| pull_request.state == PullRequestState::Open)
+    open_number(item).is_some()
+}
+
+/// The number of the open pull request `item` is in, if it is in one.
+pub fn open_number(item: &Item) -> Option<u64> {
+    let pull_request = item.pull_request.as_ref()?;
+    (pull_request.state == PullRequestState::Open).then_some(pull_request.number)
 }
 
 fn of_item(
@@ -277,6 +323,7 @@ fn of_item(
         title,
         namesake: false,
         pull_request,
+        waits: false,
         fold: (item.column == Column::Stale).then_some(Fold::Old),
         touched_ms: item.touched_at_unix_ms().unwrap_or_default(),
         size,
@@ -299,6 +346,7 @@ fn of_candidate(
         title: candidate.title.clone(),
         namesake: false,
         pull_request: false,
+        waits: false,
         fold: (candidate.updated_ms < old_before).then_some(Fold::Old),
         touched_ms: candidate.updated_ms,
         size: Size::default(),
@@ -425,6 +473,14 @@ impl Filter {
         } else {
             current.len()
         }
+    }
+
+    /// How many finished worktrees it lets through, which are no work.
+    pub fn finds_finished(&self, rows: &[Row]) -> usize {
+        rows.iter()
+            .zip(self.matches(rows))
+            .filter(|(row, found)| *found && row.is_finished())
+            .count()
     }
 
     pub fn has_project(&self, row: &Row) -> bool {
@@ -619,21 +675,23 @@ pub fn lines(listing: &Listing, unfolds: impl Fn(Fold) -> bool) -> Vec<Line> {
 /// before what is typed narrows them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Counts {
+    /// Work without a pull request.
     pub local: usize,
     pub pull_requests: usize,
+    /// The worktrees listed beneath the branches that are no work, which
+    /// neither tab's figure has.
+    pub finished: usize,
 }
 
 impl Counts {
     pub fn of(rows: &[Row], filter: &Filter) -> Self {
         let mut counts = Self::default();
-        for row in rows
-            .iter()
-            .filter(|row| row.fold.is_none() && filter.has_project(row))
-        {
-            if row.pull_request {
-                counts.pull_requests += 1;
-            } else {
-                counts.local += 1;
+        for row in rows.iter().filter(|row| filter.has_project(row)) {
+            match row.fold {
+                Some(Fold::Finished) => counts.finished += 1,
+                Some(Fold::Old) => {}
+                None if row.pull_request => counts.pull_requests += 1,
+                None => counts.local += 1,
             }
         }
         counts
@@ -672,102 +730,17 @@ fn figures(number: u64) -> u8 {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
-    use super::*;
+mod tests {
+    use super::{
+        super::test_support::{HOUR, NOW, board, branch, pull_request},
+        *,
+    };
     use crate::{
         agent::{ActivityState, Provider},
         candidates::StewardMode,
         model::TerminalId,
-        work::{
-            Activity, ActivitySource, Comparison, Dirty, Head, Project, PullRequest, Session,
-            Worktree,
-        },
+        work::{Activity, ActivitySource, Dirty, PullRequest},
     };
-
-    pub const NOW: u64 = 1_800_000_000_000;
-    const HOUR: u64 = 60 * 60 * 1000;
-
-    fn project(name: &str) -> Project {
-        Project {
-            repository: format!("/{name}/.git").into(),
-            name: name.to_owned(),
-            root: Some(format!("/{name}").into()),
-            base: Some("origin/main".to_owned()),
-            scanned_at_unix_ms: Some(NOW),
-            scan_error: None,
-            forge: Forge::NotGitHub,
-        }
-    }
-
-    /// A branch of `project` with two commits, last touched `hours` ago.
-    pub fn branch(project: &str, name: &str, subject: &str, hours: u64) -> Item {
-        Item {
-            project: format!("/{project}/.git").into(),
-            project_name: project.to_owned(),
-            key: ItemKey::Branch(name.to_owned()),
-            branch: Some(name.to_owned()),
-            worktree: Some(Worktree {
-                path: format!("/trees/{project}-{}", name.replace('/', "-")).into(),
-                primary: false,
-                locked: false,
-                created_at_unix_ms: None,
-            }),
-            head: Some(Head {
-                oid: "a".repeat(40),
-                committed_at_unix_ms: Some(NOW - hours * HOUR),
-            }),
-            comparison: Some(Comparison {
-                base: "origin/main".to_owned(),
-                ahead: 2,
-                behind: 0,
-            }),
-            dirty: None,
-            pull_request: None,
-            linear: None,
-            sessions: Vec::new(),
-            last_activity: Some(Activity {
-                at_unix_ms: NOW - hours * HOUR,
-                source: ActivitySource::Commit,
-            }),
-            error: None,
-            column: Column::InProgress,
-            derived: Column::InProgress,
-            pinned: false,
-            head_comparison: None,
-            subject: Some(subject.to_owned()),
-            summary: None,
-            size: None,
-        }
-    }
-
-    pub fn pull_request(number: u64, title: &str) -> PullRequest {
-        PullRequest {
-            number,
-            title: title.to_owned(),
-            url: format!("https://github.com/someone/something/pull/{number}"),
-            state: PullRequestState::Open,
-            draft: false,
-            head_oid: "a".repeat(40),
-            contains_local_head: true,
-            checks: None,
-            review: None,
-            updated_at: "2026-12-01T00:00:00Z".to_owned(),
-            read: None,
-            size: None,
-            created_at: None,
-            mergeable: None,
-        }
-    }
-
-    pub fn board(projects: &[&str], items: Vec<Item>) -> Board {
-        Board {
-            generated_at_unix_ms: NOW,
-            stale_after_days: 7,
-            projects: projects.iter().map(|name| project(name)).collect(),
-            items,
-            linear_unavailable: None,
-        }
-    }
 
     fn candidate(project: &str, branch: &str, title: &str) -> Candidate {
         Candidate {
@@ -867,6 +840,16 @@ pub(super) mod tests {
             background: None,
             standing: None,
         }];
+        // One can be edited after its pull request merged.
+        let mut edited = merged.clone();
+        edited.dirty = Some(Dirty {
+            paths: 2,
+            ..Dirty::default()
+        });
+        assert_eq!(
+            finished_because(&edited).as_deref(),
+            Some("Merged as #4, but for 2 uncommitted changes")
+        );
         let board = board(
             &["atlas"],
             vec![merged, primary, bare, busy, changeless("idea")],
@@ -898,8 +881,14 @@ pub(super) mod tests {
             "folded away until asked for"
         );
         assert_eq!(branches.finds(&rows), 0);
-        assert_eq!(Counts::of(&rows, &branches), Counts::default());
+        assert_eq!(branches.finds_finished(&rows), 2);
+        let none_but_finished = Counts {
+            finished: 2,
+            ..Counts::default()
+        };
+        assert_eq!(Counts::of(&rows, &branches), none_but_finished);
         let pull_requests = under(PullRequestFilter::With);
+        assert_eq!(pull_requests.finds_finished(&rows), 0);
         assert_eq!(
             Listing::of(&rows, &board, &pull_requests, None),
             Listing::default()
@@ -1217,7 +1206,8 @@ pub(super) mod tests {
             Counts::of(&rows, &local),
             Counts {
                 local: 1,
-                pull_requests: 1
+                pull_requests: 1,
+                finished: 0,
             }
         );
     }

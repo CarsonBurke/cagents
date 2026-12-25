@@ -10,16 +10,6 @@ pub(in crate::app) enum Purpose {
     Mutation,
 }
 
-impl Purpose {
-    /// What a Work request of this purpose is, in a failure's words.
-    fn work(self) -> Activity {
-        match self {
-            Self::Read => Activity::ViewWork,
-            Self::Mutation => Activity::PinWork,
-        }
-    }
-}
-
 pub(in crate::app) struct Context {
     authority: Authority,
     remote: bool,
@@ -45,16 +35,8 @@ impl Context {
         self.authority.clone()
     }
 
-    pub(in crate::app) fn connect(
-        &self,
-        may_start: bool,
-        purpose: Purpose,
-    ) -> Result<ControlClient, String> {
-        self.connect_for(may_start, purpose, purpose.work())
-    }
-
-    /// [`Self::connect`] for a request other than Work's, whose failures
-    /// speak of `activity`.
+    /// Connects for a request of `purpose`, whose failures speak of
+    /// `activity`.
     pub(in crate::app) fn connect_for(
         &self,
         may_start: bool,
@@ -87,7 +69,14 @@ impl Context {
         start: impl FnOnce() -> Result<ControlClient, String>,
         connect: impl FnOnce(&Path) -> Result<ControlClient, String>,
     ) -> Result<ControlClient, String> {
-        self.connect_as(may_start, purpose, purpose.work(), existing, start, connect)
+        self.connect_as(
+            may_start,
+            purpose,
+            Activity::ViewCandidates,
+            existing,
+            start,
+            connect,
+        )
     }
 
     /// `start` connects to a daemon it may start, on the connection that
@@ -329,11 +318,14 @@ mod tests {
         });
         let mut client =
             captured_client(&context(true, false, false), Purpose::Mutation, stream).unwrap();
-        let failure = work_client::pin_work_card(
+        let failure = work_client::request(
             &mut client,
-            "/fixture/project".into(),
-            ItemKey::Branch("original-item".into()),
-            Some(Column::Stale),
+            Request::PinCard {
+                repository: "/fixture/project".into(),
+                key: ItemKey::Branch("original-item".into()),
+                column: Some(Column::Stale),
+            },
+            BOARD_TIMEOUT,
         )
         .unwrap_err();
         assert!(failure.to_string().contains("scoped Work pin refused"));
@@ -368,7 +360,7 @@ mod tests {
             .err()
             .unwrap();
         let (headline, report) = crate::design::failure_parts(&failure);
-        assert_eq!(headline, "Couldn't pin this card.");
+        assert_eq!(headline, "Couldn't view candidates.");
         assert!(
             report.is_some_and(|report| report.contains("original capability unavailable")),
             "{failure}"

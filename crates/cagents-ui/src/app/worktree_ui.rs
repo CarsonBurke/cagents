@@ -427,6 +427,17 @@ impl KnownWorktreeRoots {
         self.aliases(form).iter().any(|alias| alias == root)
     }
 
+    /// Whether two paths lead to one directory, as far as their canonical
+    /// forms are known: nothing is resolved here, on the UI thread.
+    pub(super) fn is_same_directory(&self, one: &Path, other: &Path) -> bool {
+        let remote = crate::device::is_remote();
+        let form = |path: &Path| {
+            let known = self.cached_canonical(path, remote).flatten();
+            known.unwrap_or_else(|| path.to_owned())
+        };
+        one == other || form(one) == form(other)
+    }
+
     pub(super) fn aliases(&self, canonical: &Path) -> &[PathBuf] {
         self.canonical
             .roots
@@ -882,27 +893,6 @@ impl WorktreePathIndex {
     /// Every worktree row at `path`.
     pub(super) fn rows(&self, path: &Path) -> &[(ProjectId, WorktreeId)] {
         self.rows.get(path).map_or(&[], Vec::as_slice)
-    }
-
-    /// The project folder's row holding `directory`, unless a worktree or
-    /// known root nearer to it holds it: a repository inside a folder holds
-    /// its own directories.
-    pub(super) fn folder_row(&self, directory: &Path) -> Option<(ProjectId, WorktreeId)> {
-        let root = self.resolve(directory);
-        for ancestor in directory.ancestors() {
-            // Every worktree lists rows, so a first row without them is a
-            // folder's. A folder is a known root too.
-            if !self.rows.contains_key(ancestor)
-                && let Some(row) = self.first_row(ancestor)
-            {
-                return Some(row);
-            }
-            // A root nearer than any folder holds the directory.
-            if root == Some(ancestor) {
-                return None;
-            }
-        }
-        None
     }
 }
 

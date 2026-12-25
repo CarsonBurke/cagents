@@ -1137,7 +1137,6 @@ impl Cagents {
                 .set_worktree_sort(self.settings.worktree_sort);
         }
         self.sync_sidebar_checkouts();
-        tasks.push(self.sync_candidates_enabled());
         self.sidebar_state
             .set_show_worktree_changes_icons(self.settings.show_worktree_changes_icons);
         self.sidebar_state
@@ -1161,6 +1160,10 @@ impl Cagents {
                     CardRuntime::Repository(runtime) => runtime,
                     CardRuntime::PullRequests(pane) => {
                         pane.review.set_syntax_theme(syntax_theme);
+                        if let Some(branch) = &mut pane.branch {
+                            let effects = branch.set_theme(syntax_theme);
+                            tasks.push(candidates_pane::read_branch(branch.visit(), effects));
+                        }
                         &mut pane.runtime
                     }
                     CardRuntime::Chat(runtime) => {

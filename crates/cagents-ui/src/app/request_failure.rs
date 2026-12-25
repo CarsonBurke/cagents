@@ -12,8 +12,6 @@ pub(super) enum Activity {
     ViewLifecycle,
     /// Running an automation now, or cancelling its run.
     RunAutomations,
-    ViewWork,
-    PinWork,
     MergePullRequest,
     ViewCandidates,
     /// Sending feedback, dismissing, promoting, or opening a candidate's
@@ -85,8 +83,6 @@ impl Activity {
             Self::DecideApproval => "approve or decline automation requests",
             Self::ViewLifecycle => "view this automation's history",
             Self::RunAutomations => "run or cancel automations",
-            Self::ViewWork => "view Work",
-            Self::PinWork => "change Work",
             Self::MergePullRequest => "merge this pull request",
             Self::ViewCandidates => "view candidates",
             Self::ChangeCandidates => "change candidates",
@@ -103,10 +99,7 @@ impl Activity {
 
     /// What didn't happen, for a failure other than a refusal.
     fn failure(self) -> String {
-        match self {
-            Self::PinWork => "Couldn't pin this card.".to_owned(),
-            _ => format!("Couldn't {}.", self.verb()),
-        }
+        format!("Couldn't {}.", self.verb())
     }
 
     fn refusal(self, scoped: bool, remote: bool) -> String {
@@ -115,20 +108,13 @@ impl Activity {
         } else {
             "this window"
         };
-        let reason = if remote {
-            format!("{subject} can't {} on another device", self.verb())
+        let mut message = if remote {
+            format!("{subject} can't {} on another device.", self.verb())
         } else {
-            format!("{subject} isn't allowed to {}", self.verb())
+            format!("{subject} isn't allowed to {}.", self.verb())
         };
-        match self {
-            Self::PinWork => format!("Couldn't pin this card: {reason}."),
-            _ => {
-                let mut message = reason;
-                message.replace_range(..1, "T");
-                message.push('.');
-                message
-            }
-        }
+        message.replace_range(..1, "T");
+        message
     }
 }
 
@@ -357,8 +343,8 @@ mod tests {
                 "This window's agent session isn't allowed to view this automation's history.",
             ),
             (
-                Activity::PinWork,
-                "Couldn't pin this card: this window's agent session isn't allowed to change Work.",
+                Activity::ChangeCandidates,
+                "This window's agent session isn't allowed to change candidates.",
             ),
         ] {
             assert_eq!(message(refused(), activity, true), expected);
@@ -379,18 +365,18 @@ mod tests {
 
     #[test]
     fn user_windows_do_not_claim_an_agent_session() {
-        let ordinary = Failure::control(refused(), Activity::PinWork, false);
+        let ordinary = Failure::control(refused(), Activity::ChangeCandidates, false);
         assert_eq!(
             ordinary.message,
-            "Couldn't pin this card: this window isn't allowed to change Work."
+            "This window isn't allowed to change candidates."
         );
     }
 
     #[test]
     fn other_failures_say_what_did_not_happen_and_keep_the_raw_report_beneath() {
         for (activity, expected) in [
-            (Activity::ViewWork, "Couldn't view Work."),
-            (Activity::PinWork, "Couldn't pin this card."),
+            (Activity::ViewCandidates, "Couldn't view candidates."),
+            (Activity::ChangeCandidates, "Couldn't change candidates."),
             (
                 Activity::ViewApprovals,
                 "Couldn't view automation requests.",
@@ -433,8 +419,7 @@ mod tests {
     fn sentences_written_for_the_person_lead_for_every_activity() {
         let store_busy = "This candidate is opening a channel or delivering feedback. Try again.";
         for activity in [
-            Activity::ViewWork,
-            Activity::PinWork,
+            Activity::ViewCandidates,
             Activity::ViewApprovals,
             Activity::ChangeCandidates,
         ] {
@@ -532,7 +517,6 @@ mod tests {
             format!("{}123; it is no longer open", refusals::CLOSED_BY_PERSON),
         ];
         for (activity, expected) in [
-            (Activity::ViewWork, "Couldn't view Work."),
             (Activity::ChangeAutomations, "Couldn't change automations."),
             (Activity::ViewCandidates, "Couldn't view candidates."),
             (

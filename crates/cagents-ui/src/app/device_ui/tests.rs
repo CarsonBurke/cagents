@@ -2376,6 +2376,7 @@ fn remote_sidebar_actions_run_use_their_device_equivalent_or_say_why() {
         command(sidebar::ProjectCommand::CopyPath),
         command(sidebar::ProjectCommand::CopyBranch),
         command(sidebar::ProjectCommand::ResetSidebarOrder),
+        on(None, sidebar::ProjectCommand::PullRequests),
         command(sidebar::ProjectCommand::Steward(
             crate::candidates::steward::Mode::Soft,
         )),

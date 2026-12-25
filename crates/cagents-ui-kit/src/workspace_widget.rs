@@ -109,9 +109,9 @@ pub enum GlobalShortcut {
     AssignSlot8,
     AssignSlot9,
     OpenSettings,
+    /// Opens Candidates too, by the second chord it has.
     OpenWorktrees,
-    /// Opens the Work pane on the work agents filed for review, while the
-    /// settings offer candidates.
+    /// Opens Candidates, the work to go through.
     OpenCandidates,
     /// Opens the next agent to look at: waiting, failed, then unread.
     NextDecision,
@@ -463,13 +463,13 @@ pub const GLOBAL_SHORTCUT_DESCRIPTORS: &[ShortcutDescriptor] = &[
     },
     ShortcutDescriptor {
         action: GlobalShortcut::OpenWorktrees,
-        label: "Open worktrees",
+        label: "Candidates, second shortcut",
         repeatable: false,
         scope: ShortcutScope::Workspace,
     },
     ShortcutDescriptor {
         action: GlobalShortcut::OpenCandidates,
-        label: "Open candidates",
+        label: "Candidates",
         repeatable: false,
         scope: ShortcutScope::Workspace,
     },
@@ -1013,7 +1013,20 @@ pub fn shortcut_tooltip_named(
 
 /// The chord a tooltip shows for `action`: the first one bound to it.
 pub fn primary_shortcut(action: GlobalShortcut, shortcuts: &KeyboardShortcuts) -> Option<String> {
-    shortcut_keys(action, shortcuts).first().cloned()
+    shortcut_keys(bound_action(action, shortcuts), shortcuts)
+        .first()
+        .cloned()
+}
+
+/// The shortcut whose chords to show for `action`. Candidates has two; with
+/// the first unbound, the second is the one that opens it.
+pub fn bound_action(action: GlobalShortcut, shortcuts: &KeyboardShortcuts) -> GlobalShortcut {
+    match action {
+        GlobalShortcut::OpenCandidates if shortcut_keys(action, shortcuts).is_empty() => {
+            GlobalShortcut::OpenWorktrees
+        }
+        action => action,
+    }
 }
 
 #[derive(Debug, Default)]

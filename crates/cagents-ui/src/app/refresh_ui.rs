@@ -185,7 +185,7 @@ pub(super) struct State {
     /// so one that comes into view catches up then rather than at the
     /// next tick.
     shown_reviews: Vec<CardId>,
-    /// Whether a Work pane listing candidates was on screen then.
+    /// Whether a Candidates pane was on screen then.
     shown_candidates: bool,
     /// Whether the Accounts pane was on screen then.
     pub(super) shown_accounts: bool,
@@ -924,6 +924,7 @@ impl Cagents {
             for (&card, runtime) in &mut self.cards {
                 if self.workspace.visibility(card) == Some(VisibilityClass::Visible)
                     && let CardRuntime::PullRequests(pane) = runtime
+                    && pane.shows_review()
                     && let Some(due) = pane.review.next_refresh_at(now, wall_now)
                 {
                     earliest = Some(earliest.map_or(due, |current| current.min(due)));
@@ -1167,7 +1168,7 @@ impl Cagents {
         let mut shown = 0;
         let mut newly = Vec::new();
         for (&card, runtime) in &self.cards {
-            if matches!(runtime, CardRuntime::PullRequests(_))
+            if matches!(runtime, CardRuntime::PullRequests(pane) if pane.shows_review())
                 && self.workspace.visibility(card) == Some(VisibilityClass::Visible)
             {
                 shown += 1;
@@ -1180,12 +1181,15 @@ impl Cagents {
             let cards = &self.cards;
             let workspace = &self.workspace;
             self.refresh_ui.shown_reviews.retain(|card| {
-                matches!(cards.get(card), Some(CardRuntime::PullRequests(_)))
+                let shows_review = |runtime: &CardRuntime| {
+                    matches!(runtime, CardRuntime::PullRequests(pane) if pane.shows_review())
+                };
+                cards.get(card).is_some_and(shows_review)
                     && workspace.visibility(*card) == Some(VisibilityClass::Visible)
             });
             self.refresh_ui.shown_reviews.extend_from_slice(&newly);
         }
-        let candidates = self.candidates_on_screen();
+        let candidates = self.work_pane_visible();
         let candidates_newly = candidates && !self.refresh_ui.shown_candidates;
         self.refresh_ui.shown_candidates = candidates;
         let accounts = self.accounts_pane_on_screen();
@@ -1229,7 +1233,10 @@ impl Cagents {
             {
                 continue;
             }
-            if can_read && self.workspace.visibility(card) == Some(VisibilityClass::Visible) {
+            if can_read
+                && pane.shows_review()
+                && self.workspace.visibility(card) == Some(VisibilityClass::Visible)
+            {
                 visible.push(card);
             } else {
                 hidden.push(card);
@@ -1259,7 +1266,7 @@ impl Cagents {
             .iter()
             .filter_map(|(&card, runtime)| {
                 (self.workspace.visibility(card) == Some(VisibilityClass::Visible)
-                    && matches!(runtime, CardRuntime::PullRequests(_)))
+                    && matches!(runtime, CardRuntime::PullRequests(pane) if pane.shows_review()))
                 .then_some(card)
             })
             .collect::<Vec<_>>();
@@ -1668,6 +1675,7 @@ mod tests {
 
     #[test]
     fn visible_pull_request_pane_gets_its_own_refresh_deadline() {
+        use crate::candidates_ui::test_support as list;
         let host = "pr-exact-deadline-app.invalid";
         let repo = GitHubRepoKey::new(host, None, "o", "r").unwrap();
         let (mut app, project) = super::super::tests::pull_request_test_app(&[]);
@@ -1731,6 +1739,30 @@ mod tests {
             before_ids,
             "unrelated updates preserve the PR refresh timer identity"
         );
+
+        // Beneath the page of a branch nobody sees what GitHub would answer.
+        // The review counts as shown again once the branch is gone.
+        let beneath = |app: &mut Cagents, branch| {
+            let Some(CardRuntime::PullRequests(pane)) = app.cards.get_mut(&browser) else {
+                panic!("expected pull request pane");
+            };
+            pane.branch = branch;
+            app.sync_refresh_reconciliation_deadline();
+        };
+        let item = list::branch("atlas", "fix/zoom", "Keep the zoom", 1);
+        let opened = crate::work_ui::CardRef::of(&item);
+        let mut candidates = list::viewing(list::board(&["atlas"], vec![item]), Vec::new());
+        candidates.set_local(true);
+        let (branch, _) = candidates.open_branch(&opened).unwrap();
+        drop(app.catch_up_panes_shown_again());
+        assert!(app.refresh_ui.shown_reviews.contains(&browser));
+        beneath(&mut app, Some(Box::new(branch)));
+        assert!(app.refresh_ui.pull_requests_due.is_none());
+        assert!(app.catch_up_panes_shown_again().is_none());
+        assert!(!app.refresh_ui.shown_reviews.contains(&browser));
+        beneath(&mut app, None);
+        assert!(app.refresh_ui.pull_requests_due.is_some());
+        assert!(app.catch_up_panes_shown_again().is_some());
 
         // If a Tick fires for an already-past PR deadline and a wall-clock
         // boundary race leaves the pane reporting the exact same past Instant,

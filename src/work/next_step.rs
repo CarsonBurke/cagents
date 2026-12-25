@@ -250,7 +250,7 @@ impl Going {
     fn reason(&self) -> String {
         match self {
             Self::AtWork => "An agent works on it".into(),
-            Self::SentBack => "Sent back to its agent".into(),
+            Self::SentBack => SendBack::Sent.label().unwrap_or_default(),
             // The limit says when it resets, which each view tells in its own
             // reader's time.
             Self::Limited(_) => "Goes on once its account has usage left".into(),

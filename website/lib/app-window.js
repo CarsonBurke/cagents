@@ -9,7 +9,7 @@ import { editCard } from "./edit-card.js";
 import { escapeHtml } from "./html.js";
 
 export const ICONS = [
-  "claude", "codex", "antigravity", "muse", "omp", "settings", "alarm", "board", "sidebar", "worktree", "command",
+  "claude", "codex", "antigravity", "muse", "omp", "settings", "alarm", "sidebar", "worktree", "command",
   "draft-pull-request", "split-panel", "search", "plus", "check", "chevron-down", "chevron-right", "chevron-up",
   "attention", "microphone", "terminal", "close", "diff", "plan", "permission", "question", "waiting", "avatar",
   "phone", "chat", "stop", "minus", "utilities", "changes", "added-file", "delete", "window-minimize", "window-maximize", "window-close",
@@ -243,7 +243,7 @@ export function windowHtml(scene, { interactive = false } = {}) {
   return `
   <div class="a-window"${interactive ? "" : ` aria-hidden="true"`}>
     <header class="a-titlebar">
-      <div class="a-corner"><span class="a-tools">${i("settings")}${i("alarm")}${i("board")}</span>${i("sidebar")}</div>
+      <div class="a-corner"><span class="a-tools">${i("settings")}${i("alarm")}${i("draft-pull-request")}</span>${i("sidebar")}</div>
       <nav class="a-tabs"${interactive ? ` aria-label="Panes"` : ""}>${tabs}${i("plus", "a-dim a-new")}</nav>
       <span class="a-tools a-end">${i("split-panel")}${i("command")}${i("worktree")}${i("draft-pull-request")}</span>
       <span class="a-tools a-controls">${i("window-minimize")}${i("window-maximize")}${i("window-close")}</span>

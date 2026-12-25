@@ -232,7 +232,7 @@ PROFILES["build-server"] = dataclasses.replace(
     description="The website's second computer: conversations of its own and nothing open.")
 
 # One project of hundreds of worktrees whose main checkout every channel works
-# in, as the Worktrees view shows a long-lived project.
+# in, as a long-lived project has.
 PROFILES["busy-checkout"] = dataclasses.replace(
     PROFILES["small"], name="busy-checkout", busy_worktrees=252, busy_chats=84,
     description="A project of 256 checkouts whose main checkout holds over 80 open chats, most in channels of their own.")

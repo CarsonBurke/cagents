@@ -1523,41 +1523,15 @@ fn page_keys_step_a_keyboard_list_by_its_view() {
     }
 }
 
-/// The Menu key and Shift+F10 ask for a row's menu while the row has the
-/// keyboard, and for none while it offers none.
 #[test]
-fn a_rows_menu_opens_by_key_while_the_row_has_the_keyboard() {
-    use cosmic::iced::keyboard::{self, Key, Location, Modifiers, key::Named};
-    let press = |named, modifiers| {
-        Event::Keyboard(keyboard::Event::KeyPressed {
-            key: Key::Named(named),
-            modified_key: Key::Named(named),
-            physical_key: keyboard::key::Physical::Unidentified(
-                keyboard::key::NativeCode::Unidentified,
-            ),
-            location: Location::Standard,
-            modifiers,
-            text: None,
-            repeat: false,
-        })
-    };
-    let row = |menu| {
-        row_menu(
-            widget::button::text("Row")
-                .id(Id::new("menu.row"))
-                .on_press(1u8),
-            menu,
-        )
-    };
-    let mut tips = Tips::new(row(Some(2)));
-    let menu_key = press(Named::ContextMenu, Modifiers::empty());
-    assert!(tips.send(menu_key.clone()).is_empty(), "it has no keyboard");
-    tips.focus("menu.row");
-    assert_eq!(tips.send(menu_key.clone()), [2]);
-    assert_eq!(tips.send(press(Named::F10, Modifiers::SHIFT)), [2]);
-    assert!(tips.send(press(Named::F10, Modifiers::empty())).is_empty());
-    tips.rebuild(row(None));
-    assert!(tips.send(menu_key).is_empty());
+fn the_menu_key_and_shift_f10_ask_for_a_menu() {
+    use cosmic::iced::keyboard::{Key, Modifiers, key::Named};
+    let menu = Key::Named(Named::ContextMenu);
+    let f10 = Key::Named(Named::F10);
+    assert!(is_menu_key(&menu, Modifiers::empty()));
+    assert!(!is_menu_key(&menu, Modifiers::CTRL));
+    assert!(is_menu_key(&f10, Modifiers::SHIFT));
+    assert!(!is_menu_key(&f10, Modifiers::empty()));
 }
 
 /// With the pointer resting on one control and its tip open, Tab to
@@ -2975,172 +2949,6 @@ fn a_vertical_wheel_becomes_horizontal_pixels() {
         panic!("expected a wheel event");
     };
     assert_eq!(delta, mouse::ScrollDelta::Pixels { x: 60.0, y: 0.0 });
-}
-
-#[test]
-fn a_wheel_scrolls_the_lane_under_the_pointer_and_moves_the_row_between_lanes() {
-    use cosmic::iced::advanced::clipboard;
-    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
-
-    /// Two 200-wide lanes, each a 40-high heading over a scrollable of
-    /// 2000, in a 300-wide row that scrolls sideways by up to 120.
-    fn view() -> Element<'static, ()> {
-        let lane = || -> Element<'static, ()> {
-            widget::column::with_children(vec![
-                widget::Space::new().width(Length::Fill).height(40).into(),
-                widget::scrollable(widget::Space::new().width(Length::Fill).height(2000))
-                    .height(Length::Fill)
-                    .into(),
-            ])
-            .width(200)
-            .into()
-        };
-        horizontal_wheel_around_vertical(
-            widget::scrollable::horizontal(
-                widget::row::with_children(vec![lane(), lane()])
-                    .spacing(20)
-                    .height(Length::Fill),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill),
-        )
-    }
-    /// The row's sideways offset and each lane's offset.
-    struct Offsets(Vec<Vector>);
-    impl Operation for Offsets {
-        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
-            operate(self);
-        }
-        fn scrollable(
-            &mut self,
-            _id: Option<&Id>,
-            _bounds: Rectangle,
-            _content_bounds: Rectangle,
-            translation: Vector,
-            _state: &mut dyn operation::Scrollable,
-        ) {
-            self.0.push(translation);
-        }
-    }
-    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-    // Built and drawn once, as the runtime does before any input arrives:
-    // a scrollable's first redraw records its viewport, and until then
-    // iced takes the first wheel it sees as news and keeps it.
-    let mut ui = || {
-        let mut ui =
-            UserInterface::build(view(), Size::new(300.0, 400.0), Cache::new(), &mut renderer);
-        let _ = ui.update(
-            &[Event::Window(
-                window::Event::RedrawRequested(Instant::now()),
-            )],
-            mouse::Cursor::Unavailable,
-            &mut renderer,
-            &mut clipboard::Null,
-            &mut Vec::new(),
-        );
-        ui
-    };
-    let wheel = |ui: &mut UserInterface<'_, (), Theme, Renderer>,
-                 x: f32,
-                 y: f32,
-                 delta: mouse::ScrollDelta| {
-        let position = Point::new(x, y);
-        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-        let now = Instant::now();
-        let mut events = vec![
-            Event::Mouse(mouse::Event::CursorMoved { position }),
-            Event::Mouse(mouse::Event::WheelScrolled { delta }),
-        ];
-        if matches!(delta, mouse::ScrollDelta::Lines { .. }) {
-            events.push(Event::Window(window::Event::RedrawRequested(now)));
-            events.push(Event::Window(window::Event::RedrawRequested(
-                now + Duration::from_millis(200),
-            )));
-        }
-        let _ = ui.update(
-            &events,
-            mouse::Cursor::Available(position),
-            &mut renderer,
-            &mut clipboard::Null,
-            &mut Vec::new(),
-        );
-        let mut offsets = Offsets(Vec::new());
-        ui.operate(&renderer, &mut offsets);
-        let [row, first, second] = offsets.0[..] else {
-            panic!("expected a row and two lanes: {:?}", offsets.0);
-        };
-        (row.x, first.y, second.y)
-    };
-    let notch = mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 };
-    let pixels = |x, y| mouse::ScrollDelta::Pixels { x, y };
-
-    // Over a lane the wheel scrolls that lane, and the row stays put.
-    let mut over_lane = ui();
-    assert_eq!(wheel(&mut over_lane, 100.0, 200.0, notch), (0.0, 60.0, 0.0));
-    assert_eq!(
-        wheel(&mut over_lane, 100.0, 200.0, notch),
-        (0.0, 120.0, 0.0)
-    );
-    // So does a trackpad's vertical drag, whose small sideways jitter
-    // must not hand the gesture to the row.
-    assert_eq!(
-        wheel(&mut over_lane, 100.0, 200.0, pixels(-1.5, -30.0)),
-        (0.0, 150.0, 0.0)
-    );
-    // At the lane's end the wheel stays with the lane: the row does not
-    // slide out from under the pointer. The lane scrolls 1640 at most.
-    assert_eq!(
-        wheel(&mut over_lane, 100.0, 200.0, pixels(0.0, -5000.0)),
-        (0.0, 1640.0, 0.0)
-    );
-    assert_eq!(
-        wheel(&mut over_lane, 100.0, 200.0, notch),
-        (0.0, 1640.0, 0.0)
-    );
-
-    // A trackpad swipe that is mostly sideways moves the row, even over a
-    // lane, and that lane keeps its place.
-    let mut swiped = ui();
-    assert_eq!(
-        wheel(&mut swiped, 100.0, 200.0, pixels(-40.0, -10.0)),
-        (40.0, 0.0, 0.0)
-    );
-
-    // Shift asks for sideways motion, as it does of iced's scrollables,
-    // even over a lane.
-    let mut shifted = ui();
-    let shift = |ui: &mut UserInterface<'_, (), Theme, Renderer>, held: bool| {
-        let modifiers = if held {
-            cosmic::iced::keyboard::Modifiers::SHIFT
-        } else {
-            cosmic::iced::keyboard::Modifiers::empty()
-        };
-        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-        let _ = ui.update(
-            &[Event::Keyboard(
-                cosmic::iced::keyboard::Event::ModifiersChanged(modifiers),
-            )],
-            mouse::Cursor::Available(Point::new(100.0, 200.0)),
-            &mut renderer,
-            &mut clipboard::Null,
-            &mut Vec::new(),
-        );
-    };
-    shift(&mut shifted, true);
-    assert_eq!(wheel(&mut shifted, 100.0, 200.0, notch), (60.0, 0.0, 0.0));
-    assert_eq!(wheel(&mut shifted, 100.0, 200.0, notch), (120.0, 0.0, 0.0));
-
-    // Over a heading the wheel moves the row sideways, and goes on doing
-    // so when that brings a lane under the pointer mid-gesture.
-    let mut over_heading = ui();
-    assert_eq!(
-        wheel(&mut over_heading, 100.0, 20.0, notch),
-        (60.0, 0.0, 0.0)
-    );
-    assert_eq!(
-        wheel(&mut over_heading, 100.0, 200.0, notch),
-        (120.0, 0.0, 0.0)
-    );
 }
 
 #[test]

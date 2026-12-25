@@ -807,7 +807,7 @@ impl Cagents {
             }
             SidebarAction::OpenSettings => self.open_utility_card(CardKind::Settings),
             SidebarAction::OpenAutomations => self.open_automations(),
-            SidebarAction::OpenWork => self.open_work(false),
+            SidebarAction::OpenWork => self.open_candidates(None),
             SidebarAction::NextDecision => self.open_next_decision(),
             SidebarAction::NextFailed => self.open_next_failed(),
             // The handle clamps to its own rendered bounds, and the

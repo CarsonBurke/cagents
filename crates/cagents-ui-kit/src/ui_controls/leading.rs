@@ -51,26 +51,6 @@ pub fn leading<'a, Message: 'a>(
     .align_y(Alignment::Center)
 }
 
-/// As [`leading`], for content that may wrap onto further lines, such as a
-/// title of two lines: the glyph is centred on the first line, `line` tall,
-/// rather than on the whole block.
-pub fn leading_first_line<'a, Message: 'a>(
-    glyph: Element<'a, Message>,
-    content: impl Into<Element<'a, Message>>,
-    line: f32,
-) -> widget::Row<'a, Message, cosmic::Theme> {
-    widget::row::with_children(vec![
-        widget::container(glyph)
-            .class(design::transparent())
-            .center_x(Length::Fixed(list::ICON))
-            .center_y(Length::Fixed(line))
-            .into(),
-        content.into(),
-    ])
-    .spacing(list::GAP)
-    .align_y(Alignment::Start)
-}
-
 /// `content` on the label column of the lines above it: a caption, detail or
 /// action beneath a [`leading`] line, measured from the same edge.
 pub fn on_label_column<'a, Message: 'a>(
@@ -158,26 +138,6 @@ mod tests {
             .find(|part| part.width == 80.0)
             .expect("the text");
         assert_eq!(text.x, list::TEXT_INDENT);
-    }
-
-    #[test]
-    fn a_wrapping_line_centres_its_glyph_on_its_first_line() {
-        let block = cosmic::iced::widget::Space::new()
-            .width(Length::Fixed(80.0))
-            .height(Length::Fixed(2.0 * design::LINE_BODY));
-        let parts = laid_out(leading_first_line(glyph(16.0), block, design::LINE_BODY).into());
-        let glyph = parts
-            .iter()
-            .find(|part| part.width == 16.0)
-            .expect("the glyph");
-        let text = parts
-            .iter()
-            .find(|part| part.width == 80.0)
-            .expect("the text");
-        assert_eq!(glyph.center_x(), list::ICON / 2.0);
-        assert_eq!(glyph.center_y(), design::LINE_BODY / 2.0);
-        assert_eq!(text.x, list::TEXT_INDENT);
-        assert_eq!(text.y, 0.0);
     }
 
     #[test]

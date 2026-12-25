@@ -1,6 +1,6 @@
 //! Opening a checkout means working in a channel there. Every way of going to
-//! a project or one of its worktrees, from the sidebar, the Worktrees view, a
-//! newly created worktree or a resumed conversation, lands in the channel this
+//! a project or one of its worktrees, from the sidebar, Candidates, a newly
+//! created worktree or a resumed conversation, lands in the channel this
 //! module picks for that checkout, so one checkout does not split its work
 //! between a strip and several channels depending on where it was opened.
 use super::*;

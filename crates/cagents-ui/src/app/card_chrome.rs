@@ -5,6 +5,20 @@ use super::*;
 use cosmic::app::Task;
 
 impl Cagents {
+    /// A card kind's names and mark, with the Automations pane named for the
+    /// commands it shows while it shows them.
+    pub(super) fn card_labels(&self, kind: Option<&CardKind>) -> CardLabels {
+        match kind {
+            Some(CardKind::Automations) if self.automation_ui.shows_commands() => CardLabels {
+                type_label: "Commands",
+                icon: Icon::Command,
+                starting: "Loading commands…",
+                unavailable: "Commands unavailable",
+            },
+            _ => card_kind_labels(kind),
+        }
+    }
+
     pub(super) fn card_state(&self, id: CardId) -> Option<&CardState> {
         self.card_index(id)
             .and_then(|index| self.durable.cards.get(index))
@@ -261,7 +275,6 @@ impl Cagents {
         }
         let worktree_owners =
             projection_stage!("worktree_panes", self.refresh_sidebar_worktree_panes());
-        let worktrees_pane = projection_stage!("worktrees_pane", self.refresh_worktrees_pane());
         projection_stage!("candidates_pane", self.refresh_candidates_pane());
         // Ahead of the rebind, which pins what the inspector drawing source
         // control chose: a pane that has just arrived, closed or taken focus
@@ -302,7 +315,6 @@ impl Cagents {
         Task::batch([
             protections,
             worktree_owners,
-            worktrees_pane,
             binding,
             chrome,
             terminal_probes,
@@ -1137,14 +1149,12 @@ impl Cagents {
         card: &'a CardState,
         leads: impl FnOnce() -> Option<&'a crate::model::ProjectChannel>,
     ) -> &'a str {
-        // The Work pane is named for the view it shows.
-        if card.kind == CardKind::Work && self.work_ui.shows_worktrees() {
-            return "Worktrees";
-        }
-        if card.kind == CardKind::Work && self.work_ui.shows_candidates() {
+        // Earlier versions saved the pane under the name of the board it
+        // showed.
+        if card.kind == CardKind::Work {
             return "Candidates";
         }
-        // So is the Automations pane while it shows Commands.
+        // The Automations pane is named for the view it shows.
         if card.kind == CardKind::Automations && self.automation_ui.shows_commands() {
             return "Commands";
         }
@@ -1371,10 +1381,9 @@ impl Cagents {
                 CardRuntime::Browser(browser) => {
                     self.begin_browser_teardown(browser.handle);
                 }
-                // A reopened board starts from the daemon's, not this one.
+                // A reopened list starts from the daemon's board, not this one.
                 CardRuntime::Work => {
                     self.work_ui.reset();
-                    self.worktrees_ui.reset();
                     self.candidates_ui.reset();
                 }
                 CardRuntime::Loading

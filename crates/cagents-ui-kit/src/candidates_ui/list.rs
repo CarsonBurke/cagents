@@ -17,7 +17,7 @@ use cosmic::{
 };
 
 use super::{
-    Action, CHAT_KEY, Cursor, FILTER_ID, Halt, LIST_ID, PROJECT_CONTROL_ID, RowCommand,
+    Action, CHAT_KEY, Cursor, Elsewhere, FILTER_ID, Halt, LIST_ID, PROJECT_CONTROL_ID, RowCommand,
     STEWARD_KEY, State, candidates, files, fold_id,
     outbox::{self, Standing},
     row_id,
@@ -43,8 +43,8 @@ use crate::{
         listbox::{listbox, option_id, walked_option_of},
         mark_sweep, owned, placeholder, pointer_moves_focus, popover, popover_choice, row_mark,
     },
-    work::{CheckState, Item, PullRequest, Review, Size, WorkSession as _},
-    work_ui::{self, Layout, Toned, sized_glyph},
+    work::{CheckState, Item, PullRequest, Review, Size, WorkSession as _, holders::SendBack},
+    work_ui::{self, Toned, sized_glyph},
 };
 
 /// The narrowest the filter field may be before the controls after it wrap
@@ -162,10 +162,6 @@ impl<'a> View<'a> {
             ui_controls::field_toolbar(self.filter_field(), FILTER_MIN_WIDTH)
         };
         toolbar = toolbar
-            .push(
-                work_ui::layout_switch(Layout::Candidates, true)
-                    .map(|action| Action::Work(Box::new(action))),
-            )
             .spacing(space::S)
             .line_spacing(space::XS)
             .line_height(design::PRIMARY_CONTROL_SIZE);
@@ -186,27 +182,35 @@ impl<'a> View<'a> {
     /// Work with a pull request, and work that is only a branch yet.
     fn tabs(&self) -> Element<'a, Action> {
         let state = self.state;
-        let tab = |label: &'static str, description: &'static str, count: usize, tab| {
+        let tab = |label: &'static str, description: Cow<'static, str>, count: usize, tab| {
             ui_controls::ViewTab {
                 label: label.into(),
-                description: description.into(),
+                description,
                 count: Some((count.to_string().into(), ui_controls::CountTone::Neutral)),
                 selected: state.filter.pull_requests == tab,
                 id: None,
                 on_press: self.gated(Action::PullRequests(tab)),
             }
         };
+        // The figure is of work, so the rest of what is there is said.
+        let branches = match state.counts.finished {
+            0 => "Branches without a pull request".to_owned(),
+            finished => format!(
+                "Branches without a pull request, and {} not counted",
+                finished_worktrees(finished)
+            ),
+        };
         ui_controls::view_tabs(
             vec![
                 tab(
                     PULL_REQUESTS,
-                    PULL_REQUESTS,
+                    PULL_REQUESTS.into(),
                     state.counts.pull_requests,
                     PullRequestFilter::With,
                 ),
                 tab(
                     BRANCHES,
-                    "Branches without a pull request",
+                    branches.into(),
                     state.counts.local,
                     PullRequestFilter::Without,
                 ),
@@ -502,9 +506,16 @@ impl<'a> View<'a> {
         if unread && !query.is_empty() {
             nothing = nothing.detail("The pull requests couldn’t be read.");
         }
-        if let Some((place, found)) = state.elsewhere() {
+        if let Some(Elsewhere {
+            place,
+            found,
+            finished,
+        }) = state.elsewhere()
+        {
             let show = if place.project != state.filter.project {
                 "Look in all projects".to_owned()
+            } else if finished {
+                format!("Show {}", finished_worktrees(found))
             } else if place.pull_requests == PullRequestFilter::With {
                 format!("Show {found} in {PULL_REQUESTS}")
             } else {
@@ -768,7 +779,7 @@ impl<'a> View<'a> {
         if let Some(item) = entry.item {
             button = context_menu_lazy(button, move || {
                 let mut choices = row_choices(state, row);
-                let queue = state.steward.as_deref().filter(|_| !row.is_finished());
+                let queue = state.steward.as_deref().filter(|_| row.is_work());
                 if queue.is_some() && !choices.is_empty() {
                     choices.push(menu::Item::Divider);
                 }
@@ -857,10 +868,45 @@ impl<'a> View<'a> {
         }
     }
 
+    /// What became of sending the problems of a row's pull request back to its
+    /// agent, unless the agent itself or stewarding says as much, or says
+    /// otherwise.
+    fn sent_back(&self, entry: &Entry<'a>, halt: Option<&Halt>) -> Option<Said<'a>> {
+        let became = self.work.sent_back(entry.item?)?;
+        let stewarded = (self.state.stewarded(&entry.row.card)).map(|stewarded| stewarded.state);
+        let already = if became.needs_you() {
+            let asks = (entry.attention()).is_some_and(AttentionState::waits_on_user);
+            let stopped = matches!(became, SendBack::AgentStopped | SendBack::AgentCutOff)
+                && matches!(halt, Some(Halt::Stopped(_)));
+            // Work that is being stewarded, or will be, needs nothing of the
+            // person yet.
+            let taken = matches!(
+                stewarded,
+                Some(Stage::Queued | Stage::Running | Stage::NeedsMe)
+            );
+            asks || stopped || taken
+        } else {
+            *became == SendBack::Sent && stewarded == Some(Stage::Running)
+        };
+        if already {
+            return None;
+        }
+        Some(Said {
+            text: became.label()?.into(),
+            class: if became.needs_you() {
+                design::warning_text
+            } else {
+                design::muted_text
+            },
+            drawn: true,
+        })
+    }
+
     /// What the person should know about a row's work, each as a sentence, what
     /// needs them most first: an agent there that waits for them or can't go
-    /// on, what stands in the way of landing it, commits left behind, what they
-    /// wrote and didn't send, and what came of stewarding it.
+    /// on, what stands in the way of landing it, commits left behind, what
+    /// became of an earlier pull request, what they wrote and didn't send, and
+    /// what came of stewarding it.
     fn said(
         &self,
         entry: &Entry<'a>,
@@ -932,6 +978,12 @@ impl<'a> View<'a> {
                 design::warning_text,
             );
         }
+        if let Some(earlier) = (entry.item)
+            .filter(|_| entry.row.is_work())
+            .and_then(rows::earlier_pull_request)
+        {
+            say(earlier.into(), design::muted_text);
+        }
         if let Some(unsent) = entry
             .filed
             .and_then(|candidate| state.unsent.get(&candidate.id))
@@ -945,6 +997,8 @@ impl<'a> View<'a> {
             };
             say(words.into(), design::accent_text);
         }
+        // Told whatever else is, as what came of the person's own steps is.
+        said.extend(self.sent_back(entry, halt));
         // What came of the person's own comment is told whatever else is.
         let comment = entry
             .item
@@ -960,6 +1014,10 @@ impl<'a> View<'a> {
                 Standing::Unsure => (
                     "Your comment may not have arrived".into(),
                     design::warning_text,
+                ),
+                Standing::WaitsForSlot => (
+                    "Your comment goes out once an agent slot is free".into(),
+                    design::muted_text,
                 ),
                 Standing::Arrived => ("Your comment was sent".into(), design::muted_text),
             };
@@ -1198,8 +1256,8 @@ impl<'a> View<'a> {
             .into()
     }
 
-    /// What a screen reader announces for a row: what pressing it opens, and
-    /// what the row says.
+    /// What a screen reader announces for a row: what the work is called and
+    /// how it stands, then the rest of what the row says.
     fn name(
         &self,
         entry: &Entry<'a>,
@@ -1209,12 +1267,9 @@ impl<'a> View<'a> {
     ) -> String {
         let state = self.state;
         let row = entry.row;
-        let mut name = vec![format!("Open {}", row.title)];
+        let mut name = vec![row.title.clone()];
         if state.unread.contains(&row.card) {
             name.push("unread".to_owned());
-        }
-        if state.several_projects {
-            name.push(state.facts.project_name(&row.card.project).into_owned());
         }
         match &entry.pull_request {
             Some(known) => name.push(format!(
@@ -1223,6 +1278,9 @@ impl<'a> View<'a> {
                 known.pull_request.number
             )),
             None => name.push("local".to_owned()),
+        }
+        if state.several_projects {
+            name.push(state.facts.project_name(&row.card.project).into_owned());
         }
         if let Some(item) = entry.item.filter(|_| row.namesake) {
             name.push(work_ui::name(item).to_owned());
@@ -1248,7 +1306,8 @@ impl<'a> View<'a> {
         if state.selection.is_empty() {
             return None;
         }
-        let listed = state.selected_rows().len();
+        let selected_rows = state.selected_rows();
+        let listed = selected_rows.len();
         let hidden = state.selection.len() - listed;
         let count = |words: String| {
             design::body(words)
@@ -1287,6 +1346,16 @@ impl<'a> View<'a> {
                 .spacing(space::XS)
                 .align_y(Alignment::Center),
         );
+        // Nothing is offered for these, which says why.
+        if listed > 0 && selected_rows.iter().all(|row| row.waits) {
+            let why = if listed == 1 {
+                "An agent there waits for you"
+            } else {
+                "Agents there wait for you"
+            };
+            toolbar = toolbar
+                .push(design::caption(why).class(cosmic::theme::Text::Custom(design::muted_text)));
+        }
         // Each says how many it is about where that isn't all of them.
         let some = |count: usize,
                     all: &'static str,
@@ -1720,6 +1789,13 @@ fn picked_style(current: bool) -> cosmic::theme::Button {
 /// The tabs, as the header and the way to them from an empty list name them.
 const PULL_REQUESTS: &str = "Pull requests";
 const BRANCHES: &str = "Branches";
+
+fn finished_worktrees(count: usize) -> String {
+    match count {
+        1 => "1 finished worktree".to_owned(),
+        count => format!("{count} finished worktrees"),
+    }
+}
 
 #[cfg(test)]
 mod tests {

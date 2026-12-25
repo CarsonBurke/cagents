@@ -2850,7 +2850,7 @@ impl Cagents {
                 generation,
                 result,
             } => {
-                let saved = self.pull_request_answered(&dialog, &result);
+                let saved = self.pull_request_answered(&mut dialog, &result);
                 let answered = match result {
                 Ok(PullRequestCreationOutcome::Created { url, .. }) => {
                     self.status = Some(TransientNotice::success(Raised::Asked, format!(
@@ -3235,8 +3235,9 @@ impl Cagents {
                 open_from,
             ),
             Message::WorkUi(action) => self.update_work_ui(action),
-            Message::WorktreesUi(action) => self.update_worktrees_ui(action),
             Message::CandidatesUi(action) => self.update_candidates_ui(action),
+            Message::BranchPage(visit, action) => self.update_branch_page(visit, action),
+            Message::BranchKey(card, key) => self.branch_key(card, key),
             Message::DecisionInbox(way) => self.open_agent_beside(way),
             Message::GitUi(git_ui::Action::Changed) => {
                 // Untracked paths alone only owe the Changes panel a read.
@@ -3829,17 +3830,15 @@ impl Cagents {
         }
         let projected = match &projection {
             Projection::Unchanged => self.reconcile_notice_popup(),
-            // A reported title reaches the tabs, the window title, the
-            // Attention list's pane rows and the Worktrees view's pane chips;
-            // nothing else in the sidebar, nor worktree ownership or
-            // protections, reads it.
+            // A reported title reaches the tabs, the window title and the
+            // Attention list's pane rows; nothing else in the sidebar, nor
+            // worktree ownership or protections, reads it.
             Projection::Chrome | Projection::ScopedChrome(_) => {
                 #[cfg(test)]
                 if model_update {
                     self.shared_views.chrome_tail_count += 1;
                 }
                 projection_stage!("attention_card_rows", self.refresh_attention_card_rows());
-                projection_stage!("worktrees_pane_titles", self.retitle_worktrees_pane());
                 let notices = self.reconcile_notice_popup();
                 let mut phase = WorkspaceProjectionTiming::new(timed);
                 let chrome = match &projection {

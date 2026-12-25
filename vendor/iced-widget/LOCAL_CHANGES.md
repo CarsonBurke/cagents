@@ -123,7 +123,7 @@ tree: screen readers couldn't find it, and focus or click requests addressed to
 it never arrived.
 
 Why: a control with a count pinned over it (`ui_controls::counted` in
-crates/cagents-ui-kit) is a stack, and Automations, Worktrees and a project's
+crates/cagents-ui-kit) is a stack, and Automations, the former Worktrees button and a project's
 pull-request button vanished from assistive tools whenever they showed a
 count. The same applied to every other stacked view: the sidebar's member
 avatars and rail, the repository pane's code and its overlay, the terminal and
@@ -132,7 +132,6 @@ such as that count, a channel's member avatars and their count, a rail tile's
 badges or the model rail's dot, is wrapped in `ui_controls::decorative`, which
 publishes no nodes, so it is announced no differently than before.
 Coverage: `sidebar::tests::automations_counts_automations_paused_until_the_user_acts`
-and `worktrees_ui::tests::a_projects_pull_requests_count_the_reviews_it_waits_for`
 in crates/cagents-ui-kit. Remove this when upstream's `Stack` forwards them.
 
 ## Accessibility through sensors
@@ -143,7 +142,7 @@ the accessibility tree.
 
 Why: the window's tab strip sits in a sensor that reports its width, so no
 screen reader could find a tab, its close button or the button that adds one.
-The result message in the Worktrees pane was silent for the same reason.
+The result message in the former Worktrees pane was silent for the same reason.
 Coverage: `tab_strip::tests::a_strip_built_for_its_width_names_its_tabs` in
 crates/cagents-ui-kit. Remove this when upstream's `Sensor` forwards them.
 

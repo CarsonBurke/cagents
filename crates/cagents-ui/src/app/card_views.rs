@@ -10,6 +10,13 @@ impl Cagents {
         id: CardId,
         pane: &'a PullRequestPane,
     ) -> Element<'a, Message> {
+        if let Some(branch) = &pane.branch {
+            let visit = branch.visit();
+            return self
+                .candidates_ui
+                .view_branch(branch, self.modal_is_open(), &self.daemon_health_ui.health)
+                .map(move |action| Message::BranchPage(visit, action));
+        }
         self.pull_request_card_layout(id, pane, self.pull_request_card_width(id))
     }
 
@@ -34,7 +41,8 @@ impl Cagents {
     /// the review asks its questions and from which its popover hangs: in
     /// the side panel, or else above the description.
     pub(super) fn review_summary_shown(&self, id: CardId, pane: &PullRequestPane) -> bool {
-        pane.review.shows_description() || self.pull_request_side_shown(id, pane)
+        pane.branch.is_none()
+            && (pane.review.shows_description() || self.pull_request_side_shown(id, pane))
     }
 
     pub(super) fn pull_request_card_layout<'a>(
@@ -704,19 +712,7 @@ impl Cagents {
                 self.command_pane_view()
             }
             Some(CardRuntime::Automations) => self.automation_ui.view().map(Message::AutomationUi),
-            Some(CardRuntime::Work) if self.work_ui.shows_worktrees() => self
-                .worktrees_ui
-                .view(
-                    &self.sidebar_model.projects,
-                    &self.sidebar_model.external_editors,
-                    self.sidebar_model.device.as_deref(),
-                    self.worktrees_current(),
-                    self.modal_is_open(),
-                    card_focused,
-                    &self.settings.keyboard_shortcuts,
-                )
-                .map(Message::WorktreesUi),
-            Some(CardRuntime::Work) if self.work_ui.shows_candidates() => self
+            Some(CardRuntime::Work) => self
                 .candidates_ui
                 .view(
                     &self.work_ui,
@@ -724,14 +720,6 @@ impl Cagents {
                     &self.daemon_health_ui.health,
                 )
                 .map(Message::CandidatesUi),
-            Some(CardRuntime::Work) => self
-                .work_ui
-                .view(
-                    self.modal_is_open(),
-                    &self.settings.keyboard_shortcuts,
-                    &self.daemon_health_ui.health,
-                )
-                .map(Message::WorkUi),
             Some(CardRuntime::Completed) => {
                 self.ended_terminal_placeholder(id, self.ended_terminal(id))
             }

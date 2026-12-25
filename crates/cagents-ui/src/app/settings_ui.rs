@@ -521,26 +521,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shared_preferences_observes_candidates_only_changes() {
-        use cosmic::iced::futures::pin_mut;
-
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("settings.toml");
-        let mut settings = AppSettings::default();
-        settings::save(&path, &settings).unwrap();
-        let (stream, arm_failures) = watched_stream(&path);
-        pin_mut!(stream);
-        assert!(observe(&mut stream, &arm_failures).await.candidates_enabled);
-
-        for enabled in [false, true] {
-            settings.set_candidates_enabled(enabled);
-            settings::save(&path, &settings).unwrap();
-            let observed = observe(&mut stream, &arm_failures).await;
-            assert_eq!(observed.candidates_enabled, enabled);
-        }
-    }
-
-    #[tokio::test]
     async fn shared_preferences_ignores_metadata_changes_after_initial_load() {
         use cosmic::iced::futures::{StreamExt, pin_mut};
         use std::{

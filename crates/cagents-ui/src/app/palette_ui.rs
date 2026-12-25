@@ -268,9 +268,9 @@ enum EntryIdentity {
     Pane(CardId),
     Workspace(Activation),
     ResumeConversation,
-    Workboard,
     NextFailed,
     MarkAllRead,
+    PullRequests(ProjectId),
     MovePane(CardId, crate::model::ChannelId),
     SlotPane(slots::Pick, CardId),
     Diagnostic(CardId, bool),
@@ -300,9 +300,11 @@ impl EntryIdentity {
                 Self::Workspace(activation.clone())
             }
             Message::ResumeConversation(resume_ui::Action::Open) => Self::ResumeConversation,
-            Message::Sidebar(SidebarAction::OpenWork) => Self::Workboard,
             Message::Sidebar(SidebarAction::NextFailed) => Self::NextFailed,
             Message::Sidebar(SidebarAction::MarkAllRead) => Self::MarkAllRead,
+            Message::Sidebar(SidebarAction::BrowsePullRequests { project_id }) => {
+                Self::PullRequests(*project_id)
+            }
             Message::MovePaneToChannel { card, channel } => Self::MovePane(*card, *channel),
             Message::Slots(slots::Action::Choose { pick, card }) => Self::SlotPane(*pick, *card),
             Message::Repository(RepositoryAction::Language {
@@ -337,9 +339,12 @@ impl EntryIdentity {
             (Self::Workspace(expected), Message::Sidebar(SidebarAction::ActivateRow(actual))) => {
                 expected == actual
             }
-            (Self::Workboard, Message::Sidebar(SidebarAction::OpenWork)) => true,
             (Self::NextFailed, Message::Sidebar(SidebarAction::NextFailed)) => true,
             (Self::MarkAllRead, Message::Sidebar(SidebarAction::MarkAllRead)) => true,
+            (
+                Self::PullRequests(expected),
+                Message::Sidebar(SidebarAction::BrowsePullRequests { project_id }),
+            ) => expected == project_id,
             (Self::ResumeConversation, Message::ResumeConversation(resume_ui::Action::Open)) => {
                 true
             }
@@ -482,7 +487,6 @@ enum RecentKey {
     Channel(crate::model::ChannelId),
     Folder(ProjectId),
     ResumeConversation,
-    OpenWork,
     NextFailed,
     MarkAllRead,
     SavedCommand(uuid::Uuid),
@@ -509,7 +513,6 @@ impl RecentKey {
             Self::Channel(id) => format!("channel:{id}"),
             Self::Folder(id) => format!("folder:{id}"),
             Self::ResumeConversation => "command:resume_conversation".into(),
-            Self::OpenWork => "command:open_work".into(),
             Self::NextFailed => "command:next_failed".into(),
             Self::MarkAllRead => "command:mark_all_read".into(),
             Self::SavedCommand(id) => format!("saved-command:{id}"),
@@ -536,7 +539,6 @@ impl RecentKey {
                 SelectionRow::Card(_) => None,
             },
             Message::ResumeConversation(resume_ui::Action::Open) => Some(Self::ResumeConversation),
-            Message::Sidebar(SidebarAction::OpenWork) => Some(Self::OpenWork),
             Message::Sidebar(SidebarAction::NextFailed) => Some(Self::NextFailed),
             Message::Sidebar(SidebarAction::MarkAllRead) => Some(Self::MarkAllRead),
             Message::Palette(Action::SavedCommand(command_run::Action::Choose(id))) => {
@@ -563,7 +565,9 @@ impl RecentKey {
         if let Some(name) = key.strip_prefix("command:") {
             return match name {
                 "resume_conversation" => Some(Self::ResumeConversation),
-                "open_work" => Some(Self::OpenWork),
+                // What opened the pane's earlier views, which Candidates took
+                // the place of.
+                "open_work" | "open_worktrees" => Some(Self::Command(Command::OpenCandidates)),
                 "next_failed" => Some(Self::NextFailed),
                 "mark_all_read" => Some(Self::MarkAllRead),
                 "new_saved_command" => Some(Self::NewSavedCommand),
@@ -737,7 +741,8 @@ fn command_icon(command: Command) -> crate::ui_controls::Icon {
         Command::FilterAttention => Icon::Filter,
         Command::NextDecision | Command::PreviousDecision => Icon::Attention,
         Command::EndChat => Icon::Stop,
-        Command::ToggleCheckouts | Command::OpenWorktrees => Icon::Worktree,
+        Command::ToggleCheckouts => Icon::Worktree,
+        Command::OpenCandidates | Command::OpenWorktrees => Icon::DraftPullRequest,
         Command::OpenProject => Icon::OpenFolder,
         Command::RenamePane => Icon::Rename,
         Command::NewThread | Command::QuickChat => Icon::Chat,
@@ -2342,7 +2347,8 @@ impl Cagents {
                     // Offered where there is a worktree to open; the New tab
                     // menu says what it needs otherwise.
                     Command::NewEditor if self.editor_worktree().is_none() => return None,
-                    Command::OpenCandidates if !self.candidates_enabled() => return None,
+                    // The second shortcut to what `OpenCandidates` lists.
+                    Command::OpenWorktrees => return None,
                     Command::ToggleWorkspace if self.slots_shown() => "Leave workspace",
                     Command::ToggleWorkspace => "Enter workspace",
                     Command::ToggleTabFocus if self.tab_moves_focus => "Turn off Tab moves focus",
@@ -2365,7 +2371,10 @@ impl Cagents {
                 (
                     label,
                     Detail::shortcut(&workspace_widget::shortcut_keys_in(
-                        descriptor.action,
+                        workspace_widget::bound_action(
+                            descriptor.action,
+                            &self.settings.keyboard_shortcuts,
+                        ),
                         &self.settings.keyboard_shortcuts,
                         self.focused_pane(),
                     )),
@@ -2436,11 +2445,6 @@ impl Cagents {
             "Search saved chats".into(),
             Message::ResumeConversation(resume_ui::Action::Open),
         ));
-        entries.push((
-            "Open Work board".into(),
-            "Every worktree and branch in progress".into(),
-            Message::Sidebar(SidebarAction::OpenWork),
-        ));
         use crate::commands::Accepts;
         let [anywhere, pull_request, issue] =
             [Accepts::Nothing, Accepts::PullRequest, Accepts::Issue]
@@ -2488,6 +2492,21 @@ impl Cagents {
                     format!("Open project: {}", project.name),
                     String::new().into(),
                     open(Current::Project(project)),
+                ));
+            }
+            if project.lists_pull_requests() {
+                let reviews = project.reviews_requested();
+                entries.push((
+                    format!("Pull requests in {}", project.name),
+                    if reviews == 0 {
+                        String::new()
+                    } else {
+                        format!("{reviews} to review")
+                    }
+                    .into(),
+                    Message::Sidebar(SidebarAction::BrowsePullRequests {
+                        project_id: project.id,
+                    }),
                 ));
             }
             for channel in &project.channels {
@@ -3073,9 +3092,9 @@ impl Cagents {
             Message::Palette(Action::SavedCommand(command_run::Action::LoadAgain)) => Icon::Refresh,
             Message::Palette(Action::SavedCommand(_)) => Icon::Command,
             Message::ResumeConversation(_) => Icon::History,
-            Message::Sidebar(SidebarAction::OpenWork) => Icon::Board,
             Message::Sidebar(SidebarAction::NextFailed) => Icon::Warning,
             Message::Sidebar(SidebarAction::MarkAllRead) => Icon::Check,
+            Message::Sidebar(SidebarAction::BrowsePullRequests { .. }) => Icon::PullRequest,
             Message::Repository(_) => Icon::Warning,
             Message::RunCommand(command) => command_icon(*command),
             Message::ContextSection(context_sections::Action::Commit(_)) => Icon::Changes,
@@ -3405,8 +3424,7 @@ impl Cagents {
             Command::ToggleInspector => self.dispatch(Message::ToggleContextInspector),
             Command::ToggleAllInspectors => self.dispatch(Message::ToggleAllInspectors),
             Command::OpenSettings => self.dispatch(Message::Sidebar(SidebarAction::OpenSettings)),
-            Command::OpenWorktrees => self.open_worktrees(),
-            Command::OpenCandidates => self.open_candidates(None),
+            Command::OpenCandidates | Command::OpenWorktrees => self.open_candidates(None),
             Command::NextDecision => {
                 self.dispatch(Message::DecisionInbox(super::decision_inbox::Way::Next))
             }
@@ -3441,14 +3459,7 @@ impl Cagents {
                         .map(cosmic::Action::App);
                 }
                 if self.work_card_focused() {
-                    let open = crate::ui_controls::search_toggle::Event::Open;
-                    return if self.work_ui.shows_worktrees() {
-                        self.update_worktrees_ui(crate::worktrees_ui::Action::Filter(open))
-                    } else if self.work_ui.shows_candidates() {
-                        self.update_candidates_ui(crate::candidates_ui::Action::Find)
-                    } else {
-                        self.update_work_ui(crate::work_ui::Action::Filter(open))
-                    };
+                    return self.update_candidates_ui(crate::candidates_ui::Action::Find);
                 }
                 match self.focused_findable_repository_card() {
                     Some(card) => {

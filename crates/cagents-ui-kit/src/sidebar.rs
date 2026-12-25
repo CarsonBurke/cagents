@@ -262,8 +262,8 @@ impl SidebarMode {
 }
 
 /// Coarse filters which can be combined with the free-text query. A view
-/// saved by a build that had a pull request filter restores as `All`; its
-/// list now lives in the Worktrees pane (see `known_or_default`).
+/// saved by a build that had a pull request filter restores as `All`
+/// (see `known_or_default`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum SidebarFilter {
     #[default]
@@ -548,6 +548,7 @@ impl SidebarModel {
             primary: false,
             known_pull_request: false,
             steward: self.steward_queue,
+            pull_requests: None,
         }
     }
 
@@ -934,7 +935,8 @@ impl SidebarProject {
             awaiting,
             reloading,
             chrome,
-            // Listed by the pull request views, never by a row here.
+            // Listed by the pull request views. All that is drawn of them
+            // here is how many wait for a review, compared below.
             pull_requests: _,
             github_status: _,
             cached_display: _,
@@ -958,6 +960,7 @@ impl SidebarProject {
             && *channels == other.channels
             && *panes == other.panes
             && *chrome == other.chrome
+            && self.reviews_requested() == other.reviews_requested()
             && worktrees.len() == other.worktrees.len()
             && worktrees
                 .iter()
@@ -1747,21 +1750,6 @@ impl SidebarProject {
         }
     }
 
-    /// Whether every pull request the project shows, in its list and on its
-    /// worktrees, is stamped with `holds`.
-    pub fn pull_requests_held_as(&self, holds: crate::ui_controls::Holds) -> bool {
-        self.pull_request_holds == holds
-            && self
-                .display_pull_requests()
-                .iter()
-                .all(|row| row.held_as(holds, holds, holds))
-            && self
-                .worktrees
-                .iter()
-                .filter_map(SidebarWorktree::pull_request)
-                .all(|row| row.held_as(holds, holds, holds))
-    }
-
     /// Stamps every pull request the project shows, in its list and on its
     /// worktrees, with what its last read of GitHub still vouches for, so a
     /// state shows only while the chat's links to the same pull request show
@@ -1920,8 +1908,7 @@ impl SidebarProject {
         self.github_ready = false;
     }
 
-    /// Whether a query, folded by [`fold_query`], finds this row as the
-    /// sidebar search does.
+    /// Whether a folded query finds this row.
     pub(crate) fn matches(&self, folded_query: &str) -> bool {
         self.search_rank(folded_query).is_some()
     }
@@ -2278,8 +2265,7 @@ impl SidebarWorktree {
         self.refresh_status_chrome();
     }
 
-    /// Whether a query, folded by [`fold_query`], finds this row as the
-    /// sidebar search does.
+    /// Whether a folded query finds this row.
     pub(crate) fn matches(&self, folded_query: &str) -> bool {
         self.search_rank(folded_query).is_some()
     }
@@ -4568,7 +4554,7 @@ pub enum SidebarAction {
     },
     OpenSettings,
     OpenAutomations,
-    /// Opens the window's Work board.
+    /// Opens the window's Candidates pane.
     OpenWork,
 
     OpenCommit {
