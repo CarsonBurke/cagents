@@ -15,6 +15,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Status {
+    /// Another one whenever anything in it is another, including what this
+    /// version doesn't know. For [`Question::known`].
+    pub revision: String,
     pub here: Here,
     /// The version this computer can go on to at once.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -28,10 +31,11 @@ pub struct Status {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Question {
-    /// What the asker already shows. The answer waits until there is
-    /// something else to say, so that nobody has to ask over and over.
+    /// [`Status::revision`] of what the asker already shows. The answer waits
+    /// until there is something else to say, so that nobody has to ask over
+    /// and over.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub known: Option<Status>,
+    pub known: Option<String>,
     /// The version whose news the person has seen: that it runs, or that it
     /// didn't work. It isn't news any more, in any window.
     #[serde(skip_serializing_if = "Option::is_none")]

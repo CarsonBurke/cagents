@@ -7,8 +7,8 @@ use crate::{
 };
 
 /// Starts an update for the person or an agent with Full approvals. The worker
-/// is this service's child, so it carries no session's authority, and it
-/// outlives both the service and the session that asked.
+/// carries no session's authority and isn't below this service, which would
+/// take it for a session. It outlives both the service and whoever asked.
 pub(super) fn start(
     host: &SharedHost,
     client_id: ClientId,

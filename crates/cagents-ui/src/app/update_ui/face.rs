@@ -13,6 +13,8 @@ use crate::{
     },
 };
 
+const CARRY_ON: &str = "Chats and terminals carry on";
+
 #[derive(Default)]
 pub(super) struct Face {
     status: Option<Status>,
@@ -59,11 +61,12 @@ impl Face {
 /// Asks this computer's service for as long as the window is open, whichever
 /// computer the window works with.
 fn follow(news: &async_channel::Sender<Status>) {
-    let mut known: Option<Status> = None;
+    let mut known: Option<String> = None;
     while !news.is_closed() {
         let followed: Result<(), String> =
             notification_ui::connect_here().and_then(|mut service| {
                 loop {
+                    let asked = Instant::now();
                     let question = Question {
                         known: known.clone(),
                         told: None,
@@ -75,11 +78,16 @@ fn follow(news: &async_channel::Sender<Status>) {
                     else {
                         return Ok(());
                     };
-                    if known.as_ref() != Some(&status) {
-                        known = Some(status.clone());
+                    if known.as_ref() != Some(&status.revision) {
+                        known = Some(status.revision.clone());
                         if news.send_blocking(status).is_err() {
                             return Ok(());
                         }
+                    }
+                    // A later service may see this otherwise, and must not be
+                    // asked without a pause.
+                    if asked.elapsed() < Duration::from_millis(100) {
+                        std::thread::sleep(Duration::from_millis(100));
                     }
                 }
             });
@@ -142,7 +150,7 @@ impl Cagents {
     pub(in crate::app) fn follow_updates(&mut self) {
         let (sender, receiver) = async_channel::bounded(4);
         self.update_ui.face.news = Some(receiver);
-        let _ = thread::Builder::new()
+        let _ = std::thread::Builder::new()
             .name("cagents-updates".into())
             .spawn(move || follow(&sender));
     }
@@ -164,7 +172,7 @@ impl Cagents {
         let mut task = Task::none();
         let running = &status.here.running;
         let news = if status.here.updated.is_some() {
-            self.update_ui.face.said_updated = true;
+            self.update_ui.face.said_updated = status.all_run().is_none();
             task = seen(running.clone());
             Some(status.updated())
         } else if self.update_ui.face.said_updated {
@@ -237,17 +245,16 @@ impl Cagents {
         &mut self,
         version: &str,
         answer: Result<Option<Answer>, String>,
-    ) -> Task<Message> {
-        let reason = match answer {
-            // The service says the rest itself.
-            Ok(Some(Answer::Started(_))) => return Task::none(),
-            Ok(Some(Answer::Newest)) => None,
-            Ok(Some(Answer::Failed(reason))) | Err(reason) => Some(reason),
-            Ok(None) => Some("The background service is an older version.".to_owned()),
-        };
+    ) {
+        // Once an update has begun the status says so, before the answer does.
         let face = &mut self.update_ui.face;
         face.pressed = None;
         face.measure();
+        let reason = match answer {
+            Ok(Some(Answer::Started(_) | Answer::Newest)) => None,
+            Ok(Some(Answer::Failed(reason))) | Err(reason) => Some(reason),
+            Ok(None) => Some("The background service is an older version.".to_owned()),
+        };
         if let Some(reason) = reason {
             self.notices.record(
                 TransientNotice::failure(
@@ -258,7 +265,6 @@ impl Cagents {
                 .with_key(NoticeKey::UpdateRefused),
             );
         }
-        Task::none()
     }
 
     /// Someone puts away the notice `id`, or every one. A version that didn't
@@ -277,11 +283,11 @@ impl Cagents {
         let button = self.update_ui.face.button()?;
         let (hint, press) = match &button {
             Button::Update { version } => (
-                "Everything that runs goes on",
+                CARRY_ON,
                 (!self.modal_is_open())
                     .then(|| Message::UpdateUi(Action::UpdateTo(version.clone()))),
             ),
-            Button::Updating { .. } => ("Everything that runs goes on", None),
+            Button::Updating { .. } => (CARRY_ON, None),
         };
         let label = button.label();
         let content = widget::row::with_children(vec![

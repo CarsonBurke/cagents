@@ -2184,7 +2184,10 @@ impl Cagents {
             },
             Action::Stands(status) => self.update_stands(*status),
             Action::UpdateTo(version) => self.update_to(version),
-            Action::Answered { version, answer } => self.update_answered(&version, answer),
+            Action::Answered { version, answer } => {
+                self.update_answered(&version, answer);
+                Task::none()
+            }
             Action::OpenReleaseNotes(url) => match Url::parse(&url) {
                 Ok(url) => self.open_external_url(url),
                 Err(error) => {

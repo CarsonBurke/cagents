@@ -3498,21 +3498,19 @@ mod tests {
     #[test]
     fn update_status_frames_match_the_recording() {
         use crate::update::face::{Computer, Here, Offer, Question, Status};
-        let known = Status {
-            here: Here {
-                running: "0.2.20".into(),
-                ..Here::default()
-            },
-            ..Status::default()
-        };
         exchange_matches_its_recording(
             331,
             &UpdateStatus(Question {
-                known: Some(known.clone()),
+                known: Some("5f0c-1".into()),
                 told: None,
                 hold_seconds: 120,
             }),
             &UpdateStatusReply(Status {
+                revision: "5f0c-2".into(),
+                here: Here {
+                    running: "0.2.20".into(),
+                    ..Here::default()
+                },
                 offer: Some(Offer {
                     version: "0.2.21".into(),
                     notes: None,
@@ -3522,7 +3520,6 @@ mod tests {
                     state: Computer::ASLEEP.into(),
                     says: None,
                 }],
-                ..known
             }),
         );
     }

@@ -47,8 +47,15 @@ pub fn start(version: Option<&str>) -> Result<Option<UpdateJob>, UpdateError> {
     let release = match version {
         Some(version) => {
             let installation = Installation::detect().map_err(unmanaged)?;
-            if stable_version(version)? == installed_version(&installation.version)? {
-                return Ok(None);
+            let installed = installed_version(&installation.version)?;
+            match stable_version(version)?.cmp(&installed) {
+                std::cmp::Ordering::Less => {
+                    return Err(invalid(format!(
+                        "cagents {version} is older than {installed}, which is installed"
+                    )));
+                }
+                std::cmp::Ordering::Equal => return Ok(None),
+                std::cmp::Ordering::Greater => {}
             }
             selected_upgrade(&installation, version, None)?
         }
