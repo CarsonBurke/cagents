@@ -1507,9 +1507,30 @@ sys.exit(pruner.main())
         self.assertEqual(sorted(path.name for path in target.rglob("*") if path.is_file()),
                          ["cagents", "probe-0123"])
         # What a killed run left aside goes with the next.
-        (target / "debug/cagents").rename(target / "debug/.cagents.cagents-pruned-1")
+        ended = subprocess.Popen(["true"])
+        ended.wait()
+        (target / "debug/cagents").rename(target / f"debug/.cagents.cagents-pruned-{ended.pid}")
         self.offloaded()
         self.assertFalse((target / "debug").exists())
+
+    def test_what_a_killed_removal_left_goes_though_a_build_brought_the_file_back(self):
+        target, admin = self.lane()
+        ended = subprocess.Popen(["true"])
+        ended.wait()
+        left = target / f"debug/.cagents.cagents-pruned-{ended.pid}"
+        (target / "debug/cagents").rename(left)
+        (target / "debug/cagents").write_bytes(b"z" * 4096)
+        load_script("cargo_offload", ROOT / "scripts/cargo-offload").list_offloaded(
+            admin, target, ["debug/cagents"])
+        # Of a process that still runs, or of no listed file: neither is ours to judge.
+        running = target / f"debug/.cagents.cagents-pruned-{os.getpid()}"
+        running.write_bytes(b"x")
+        self.assert_offloaded_stay(target, admin, f"process {os.getpid()} may be removing cagents")
+        running.unlink()
+        other = target / f"debug/.notes.cagents-pruned-{ended.pid}"
+        other.write_bytes(b"x")
+        self.offloaded()
+        self.assertEqual([path.name for path in target.rglob("*") if path.is_file()], [other.name])
 
     def test_it_reports_what_takes_the_space(self):
         repository = self.repository()

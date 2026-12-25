@@ -85,10 +85,12 @@ builds to another host. The executables they bring back into a worktree's
 target/ carry none of Cargo's markers, so scripts/cargo-offload lists them,
 with each one's size, times and inode, in the worktree's Git directory. Of the
 linked worktrees of the repository with that Git directory, this removes the
-listed files, all of a worktree's or none, as a daemon starts the programs
-beside it, once --max-idle days have passed since a build last brought any
-back and since each was last written or changed. It never removes a file that
-isn't listed or is no longer as it was listed, follows no symlink, and leaves
+listed files, a worktree's together, as a daemon starts the programs beside
+it, once --max-idle days have passed since a build last brought any back and
+since each was last written or changed. It never removes a file that isn't
+listed. One that is no longer as it was listed stays, though the others go.
+What a removal that was killed left aside under a listed file's name goes
+too. It follows no symlink, and leaves
 a main checkout, a target that Cargo itself built in, and one on another file
 system alone. Meanwhile it holds the lock that each of the worktree's builds
 shares, so none is running, and no process may have anything inside the
@@ -673,13 +675,17 @@ def prune_offloaded(admin: Path, cutoff: float, apply: bool) -> tuple[Path, int,
                 continue
             # Itself, or as an interrupted removal left it.
             for there in names:
-                leftover = PRUNED.match(there)
+                leftover = PRUNED.match(there) if there != name else None
                 if there != name and not (leftover and leftover["name"] == name):
                     continue
+                if leftover and leftover["pid"] != str(os.getpid()) and os.path.exists(f"/proc/{leftover['pid']}"):
+                    raise Kept(f"process {leftover['pid']} may be removing {name}")
                 info = os.stat(there, dir_fd=directories[above], follow_symlinks=False)
                 if max(info.st_mtime, info.st_ctime) > cutoff:
                     raise Kept(f"{'/'.join((*above, there))} was written or changed lately")
-                if stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and as_listed(info, state, leftover):
+                # A build that brought the file back since listed that one instead.
+                if stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and (
+                        as_listed(info, state, leftover) or (leftover and name in names)):
                     found.append((parts, directories[above], there, info.st_blocks * 512))
         locks = [Path(f"/proc/self/fd/{directory}/{name}") for directory in directories.values()
                  for name in PROFILE_LOCKS if name in os.listdir(directory)]
@@ -707,11 +713,12 @@ def prune_offloaded(admin: Path, cutoff: float, apply: bool) -> tuple[Path, int,
 
             try:
                 for parts, directory, name, _ in found:
-                    leftover = PRUNED.match(name)
-                    aside = name if leftover else f".{name}.cagents-pruned-{os.getpid()}"
-                    if not leftover:
-                        rename_noreplace(Path(f"/proc/self/fd/{directory}/{name}"),
-                                         Path(f"/proc/self/fd/{directory}/{aside}"))
+                    if name != parts[-1]:
+                        asides.append((parts, directory, name, name))
+                        continue
+                    aside = f".{name}.cagents-pruned-{os.getpid()}"
+                    rename_noreplace(Path(f"/proc/self/fd/{directory}/{name}"),
+                                     Path(f"/proc/self/fd/{directory}/{aside}"))
                     asides.append((parts, directory, name, aside))
                     # Renaming changes only its ctime.
                     if not as_listed(os.stat(aside, dir_fd=directory, follow_symlinks=False),
