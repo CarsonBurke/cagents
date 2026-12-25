@@ -97,11 +97,15 @@ impl Version {
         })
     }
 
-    /// Nobody can read `file` from when it starts until it has ended.
-    fn that_cannot_read(file: &Path) -> Self {
+    /// Nobody can read the saved projects from when it starts until it has
+    /// noticed that it can't.
+    fn that_cannot_read_projects(service: &Service) -> Self {
         Self::by_script(&format!(
-            "chmod 000 '{0}'\n(while kill -0 $$; do sleep 0.02; done; chmod 600 '{0}') 2>/dev/null &\n",
-            file.display()
+            "chmod 000 '{projects}'\n(while kill -0 $$ && ! grep -q '{noticed}' '{log}'; do sleep 0.02; done; \
+             chmod 600 '{projects}') 2>/dev/null &\n",
+            projects = service.projects().display(),
+            noticed = "the shared workspace is unavailable",
+            log = service.fixture.root.path().join("daemon.log").display(),
         ))
     }
 
@@ -460,7 +464,7 @@ fn a_version_goes_on_but_is_not_selected_when_the_one_before_it_does_not_start()
 #[test]
 fn a_version_that_cannot_open_the_saved_projects_leaves_the_one_before() {
     let service = Service::start();
-    let version = Version::that_cannot_read(&service.projects());
+    let version = Version::that_cannot_read_projects(&service);
     service.update(version.tree());
 
     let why = service.failure(version.tree());
@@ -510,7 +514,12 @@ fn a_service_comes_back_when_its_supervisor_is_killed_while_it_lets_go() {
         service
             .processes()
             .iter()
-            .any(|(pid, name)| name == "cagentsd" && *pid != first)
+            .any(|(pid, name)| {
+                // The script has the name too.
+                let itself = fs::read_link(format!("/proc/{pid}/exe"))
+                    .is_ok_and(|program| program.ends_with("cagentsd-itself"));
+                name == "cagentsd" && itself
+            })
             .then_some(())
     });
     thread::sleep(Duration::from_secs(1));
@@ -571,6 +580,50 @@ fn a_version_that_does_not_start_changes_nothing() {
     );
     assert_eq!(service.hello().pid, first);
     assert_eq!(service.status().updating, None);
+}
+
+/// An installer keeps every service from starting while it works.
+#[test]
+fn a_service_lets_nobody_take_its_place_while_an_installer_works() {
+    let service = Service::start();
+    let first = service.first.id();
+    let folder = service.socket().parent().unwrap().to_owned();
+    let fence = fs::read_dir(&folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|end| end == "update"))
+        .unwrap();
+    let installer = fs::File::open(fence).unwrap();
+    let hold = service.fixture.root.path().join("hold");
+    let version = Version::that_waits_for(&hold);
+
+    installer.lock().unwrap();
+    let answer = service.answer(&Ask {
+        to: Some(version.tree().to_owned()),
+        ..Ask::new(UPDATE)
+    });
+    assert!(
+        answer.refused.as_ref().is_some_and(|refused| refused.retry),
+        "{answer:?}"
+    );
+    installer.unlock().unwrap();
+
+    // It begins after the other version was asked for.
+    fs::write(&hold, "").unwrap();
+    service.update(version.tree());
+    installer.lock().unwrap();
+    fs::remove_file(&hold).unwrap();
+    service.eventually("end of the attempt", || {
+        service.status().updating.is_none().then_some(())
+    });
+    assert_eq!(service.hello().pid, first);
+    // Nothing is wrong with that version, and it can be asked for again.
+    assert_eq!(service.status().update_failed, None);
+    installer.unlock().unwrap();
+
+    service.update(version.tree());
+    service.served_by_another_than(first);
+    assert_eq!(service.hello().tree.as_deref(), Some(version.tree()));
 }
 
 #[test]

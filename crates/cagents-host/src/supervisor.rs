@@ -108,7 +108,7 @@ struct Word {
     /// It can go on with the place of the one before it. It has taken nothing.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     ready: bool,
-    /// It can't go on, and why.
+    /// It can't go on, or not let go now, and why.
     #[serde(skip_serializing_if = "Option::is_none")]
     cant: Option<String>,
     /// It serves. The first one brings what the next daemon needs, as does a
@@ -141,6 +141,10 @@ struct Word {
     /// The other program doesn't take its place, and why.
     #[serde(skip_serializing_if = "Option::is_none")]
     refused: Option<String>,
+    /// The same, though nothing was found wrong with it: this daemon couldn't
+    /// let go. It can be asked for again.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    put_off: bool,
     /// The trial is over, and this version stays. The supervisor ends, so that
     /// this daemon starts one of its own version.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -969,6 +973,18 @@ impl Service {
         }
         let replaces = match self.part()? {
             Parted::Gone(note) => note,
+            Parted::Stays(why) => {
+                new.kill()?;
+                eprintln!(
+                    "cagentsd supervisor: {} has to wait: {why}",
+                    program.display()
+                );
+                self.tell(&Word {
+                    put_off: true,
+                    ..Word::default()
+                });
+                return Ok(None);
+            }
             Parted::Stopping => {
                 new.kill()?;
                 return Ok(Some(Outcome::Settled));
@@ -1071,7 +1087,12 @@ impl Service {
             match hear(&mut [&mut *self], Some(deadline))? {
                 // It carries out the stop, however long that takes.
                 Some((_, Heard::Said(word, _))) if word.leaving => return Ok(Parted::Stopping),
-                Some((_, Heard::Said(word, _))) => note = word.gone.or(note),
+                Some((_, Heard::Said(word, _))) => {
+                    if let Some(why) = word.cant {
+                        return Ok(Parted::Stays(why));
+                    }
+                    note = word.gone.or(note);
+                }
                 Some((_, Heard::Ended(_))) => return Ok(Parted::Gone(note)),
                 None | Some((_, Heard::Silent)) => {
                     eprintln!("cagentsd supervisor: the daemon doesn't let go, so it is ended");
@@ -1158,6 +1179,8 @@ enum Warmed {
 enum Parted {
     /// It ended, and left this unless it came to nothing before it could.
     Gone(Option<Note>),
+    /// It couldn't, so it goes on serving.
+    Stays(String),
     /// It was told to stop meanwhile, so nobody is to follow.
     Stopping,
 }
@@ -1420,15 +1443,23 @@ impl Successor {
     }
 }
 
+/// What came of a daemon's letting go.
+pub(crate) enum LetGo {
+    /// It has. Its process has to end now.
+    Done(Note),
+    /// It can't now, and why. It goes on serving.
+    Cant(String),
+    /// It is stopping, so nobody is to follow.
+    Stopping,
+}
+
 /// What the daemon does for its supervisor while it serves.
 pub(crate) struct Duties {
     /// What the next daemon needs of this one's own arguments.
     pub arguments: Vec<String>,
     pub line: Arc<Line>,
-    /// Lets go of everything for the daemon that takes this one's place. This
-    /// process ends right after, unless it is stopping anyway: then there is
-    /// nothing to leave.
-    pub part: Box<dyn Fn() -> Option<Note> + Send>,
+    /// Lets go of everything for the daemon that takes this one's place.
+    pub part: Box<dyn Fn() -> LetGo + Send>,
     /// This version has passed its trial.
     pub kept: Box<dyn Fn() + Send>,
 }
@@ -1761,6 +1792,12 @@ impl Line {
             state.unfit = Some(Unfit { program, reason });
         }
     }
+
+    /// Forgets the program that was to take this daemon's place. Whoever still
+    /// wants it asks again.
+    fn put_off(&self) {
+        self.lock().wanted = None;
+    }
 }
 
 /// Held while the daemon runs. Dropping it when the daemon is leaving waits for
@@ -1879,6 +1916,9 @@ fn stay_supervised(
             if let Some(reason) = word.refused {
                 duties.line.answer(reason);
             }
+            if word.put_off {
+                duties.line.put_off();
+            }
             if word.kept {
                 ended = Ended::Kept;
                 duties.line.kept();
@@ -1895,10 +1935,21 @@ fn stay_supervised(
 
 /// Lets go for the daemon that takes this one's place, and ends. Nothing is
 /// taken apart on the way: whatever is still held is freed by the exit, as
-/// after a crash. Returns if this daemon is stopping instead.
+/// after a crash. Returns if this daemon goes on, or stops instead.
 fn part(duties: &Duties, kept: &Kept, channel: &Channel) {
-    let Some(note) = (duties.part)() else {
-        return;
+    let note = match (duties.part)() {
+        LetGo::Done(note) => note,
+        LetGo::Cant(why) => {
+            tracing::warn!(%why, "this daemon can't let go now, so it goes on");
+            // A supervisor that can't hear it has ended. The next one hears
+            // which program is still wanted.
+            let _ = channel.say(&Word {
+                cant: Some(why),
+                ..Word::default()
+            });
+            return;
+        }
+        LetGo::Stopping => return,
     };
     let gone = channel.say(&Word {
         gone: Some(note),
