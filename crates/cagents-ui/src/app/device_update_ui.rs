@@ -86,7 +86,35 @@ pub(super) enum RunStatus {
         error: String,
         /// What the device's own update said, such as the work it kept.
         report: Option<String>,
+        /// How the update ended isn't known, or it is another's, still under
+        /// way. Trying again then looks rather than starting one.
+        unsettled: Option<Unsettled>,
     },
+}
+
+impl RunStatus {
+    /// The update to look for, rather than start, when tried again.
+    pub(super) fn unsettled(&self) -> Option<&Unsettled> {
+        match self {
+            Self::Failed { unsettled, .. } => unsettled.as_ref(),
+            Self::Running(_) => None,
+        }
+    }
+}
+
+impl From<Failure> for RunStatus {
+    fn from(failure: Failure) -> Self {
+        let Failure {
+            error,
+            report,
+            unsettled,
+        } = failure;
+        Self::Failed {
+            error,
+            report,
+            unsettled,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -120,6 +148,16 @@ pub struct Success {
 pub struct Failure {
     pub(super) error: String,
     pub(super) report: Option<String>,
+    pub(super) unsettled: Option<Unsettled>,
+}
+
+/// An update on the device whose end the CLI couldn't tell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unsettled {
+    /// The device couldn't be asked; otherwise it said it is still updating.
+    pub(super) lost: bool,
+    /// The update on the device's record before this one.
+    pub(super) before: Option<String>,
 }
 
 /// What the strip is about: the device, what it needs, and whether a failed
@@ -155,12 +193,14 @@ impl Cagents {
         }
         let device = crate::device::selected()?;
         // A device window's update outlives the health it started from: the
-        // daemon is briefly unreachable while it is handed over.
-        if let Some(run) = state
-            .run
-            .as_ref()
-            .filter(|run| run.device == device.name && matches!(run.status, RunStatus::Running(_)))
-        {
+        // daemon is briefly unreachable while it is handed over, and stays so
+        // when the link was lost before the update was seen to end.
+        if let Some(run) = state.run.as_ref().filter(|run| {
+            run.device == device.name
+                && (matches!(run.status, RunStatus::Running(_))
+                    || run.status.unsettled().is_some()
+                        && self.daemon_health_ui.health.unavailable())
+        }) {
             return Some(Subject {
                 device: &device.name,
                 need: run.need.clone(),
@@ -271,12 +311,18 @@ impl Cagents {
                     return Task::none();
                 }
                 let need = subject.need;
+                let follow = self
+                    .device_update_ui
+                    .run
+                    .as_ref()
+                    .filter(|run| run.device == device)
+                    .and_then(|run| run.status.unsettled().cloned());
                 self.device_update_ui.run = Some(Run {
                     device: device.clone(),
                     need,
                     status: RunStatus::Running(format!("Checking {device}…")),
                 });
-                Task::stream(run_update(device).map(|event| {
+                Task::stream(run_update(device, follow).map(|event| {
                     cosmic::Action::App(Message::DeviceUpdate(match event {
                         Event::Line(line) => Action::Progress(line),
                         Event::Finished(result) => Action::Finished(result),
@@ -348,9 +394,9 @@ impl Cagents {
                         });
                         Task::batch([reread, reopen])
                     }
-                    Err(Failure { error, report }) => {
+                    Err(failure) => {
                         self.device_update_ui.run = Some(Run {
-                            status: RunStatus::Failed { error, report },
+                            status: failure.into(),
                             ..run
                         });
                         Task::none()
@@ -424,6 +470,28 @@ pub(super) fn strip<'a, M: Clone + 'static>(
             },
             Some(line.clone()),
         ),
+        (
+            Some(RunStatus::Failed {
+                unsettled: Some(unsettled),
+                ..
+            }),
+            _,
+        ) => {
+            if unsettled.lost {
+                (
+                    format!("Lost the connection to {device}"),
+                    Some(
+                        "It isn’t known whether the update finished. It may still be updating."
+                            .to_owned(),
+                    ),
+                )
+            } else {
+                (
+                    format!("{device} is already being updated"),
+                    Some("Check again to see how that update ends.".to_owned()),
+                )
+            }
+        }
         (Some(RunStatus::Failed { error, .. }), _) => (
             if installing {
                 format!("Could not install cagents on {device}")
@@ -479,6 +547,7 @@ pub(super) fn strip<'a, M: Clone + 'static>(
     }
     if let Some(RunStatus::Failed {
         report: Some(report),
+        unsettled: None,
         ..
     }) = status
     {
@@ -503,12 +572,16 @@ pub(super) fn strip<'a, M: Clone + 'static>(
         } else {
             "Updating…"
         };
+        let unsettled = status.and_then(RunStatus::unsettled).is_some();
         let failed = matches!(status, Some(RunStatus::Failed { .. }));
         row = row.push(
             crate::ui_controls::button::primary(offered)
+                .instead("Check again", unsettled)
                 .instead("Try again", failed)
                 .instead(busy, running)
-                .name(if installing {
+                .name(if unsettled {
+                    format!("Check how the update of {device} ended")
+                } else if installing {
                     format!("Install this computer's cagents on {device}")
                 } else {
                     format!("Update {device} to this computer's cagents")
@@ -590,13 +663,17 @@ pub(super) enum Event {
 /// kept and why it stopped, without the progress before it.
 const REPORT_LINES: usize = 12;
 
-/// Runs the CLI's update, streaming its progress lines, then its result.
-pub(super) fn run_update(device: String) -> impl iced::futures::Stream<Item = Event> {
+/// Runs the CLI's update, streaming its progress lines, then its result. With
+/// `follow` it starts none, and finds out how that one ends.
+pub(super) fn run_update(
+    device: String,
+    follow: Option<Unsettled>,
+) -> impl iced::futures::Stream<Item = Event> {
     let (sender, receiver) = async_channel::bounded(8);
     let spawned = std::thread::Builder::new()
         .name("device-update".into())
         .spawn(move || {
-            let result = update_device(&device, |line| {
+            let result = update_device(&device, follow.as_ref(), |line| {
                 let _ = sender.send_blocking(Event::Line(line));
             });
             let _ = sender.send_blocking(Event::Finished(result));
@@ -605,22 +682,44 @@ pub(super) fn run_update(device: String) -> impl iced::futures::Stream<Item = Ev
         Event::Finished(Err(Failure {
             error: format!("Could not start the update: {error}"),
             report: None,
+            unsettled: None,
         }))
     });
     receiver.chain(cosmic::iced::futures::stream::iter(failed))
 }
 
-fn update_device(device: &str, mut progress: impl FnMut(String)) -> Result<Success, Failure> {
+/// The CLI's arguments for updating `device`, or for finding out how the
+/// update to `follow` ends.
+fn update_arguments<'a>(device: &'a str, follow: Option<&'a Unsettled>) -> Vec<&'a str> {
+    let mut arguments = vec!["--json", "device", "update", device];
+    match follow {
+        None => arguments.push("--yes"),
+        Some(Unsettled { before, .. }) => {
+            arguments.push("--follow");
+            if let Some(before) = before {
+                arguments.extend(["--before", before.as_str()]);
+            }
+        }
+    }
+    arguments
+}
+
+fn update_device(
+    device: &str,
+    follow: Option<&Unsettled>,
+    mut progress: impl FnMut(String),
+) -> Result<Success, Failure> {
     use std::io::{BufRead, Read};
     let failure = |error: String| Failure {
         error,
         report: None,
+        unsettled: None,
     };
     let executable = crate::companion::Product::Cli
         .beside_current()
         .map_err(|error| failure(error.to_string()))?;
     let mut child = crate::descriptor_limit::companion(executable)
-        .args(["--json", "device", "update", device, "--yes"])
+        .args(update_arguments(device, follow))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -714,6 +813,16 @@ fn outcome(success: bool, output: &str, report: Vec<String>) -> Result<Success, 
     Err(Failure {
         error,
         report: (!report.is_empty()).then(|| report.join("\n")),
+        unsettled: unsettled(output),
+    })
+}
+
+fn unsettled(output: &str) -> Option<Unsettled> {
+    let value: serde_json::Value = serde_json::from_str(output).ok()?;
+    let error = &value["error"];
+    (error["kind"] == "device_update_unsettled").then(|| Unsettled {
+        lost: error["details"]["lost"] == true,
+        before: error["details"]["before"].as_str().map(str::to_owned),
     })
 }
 

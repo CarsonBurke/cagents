@@ -8,13 +8,14 @@
 
 use std::{
     fs,
-    io::{self, IsTerminal, Read, Write},
+    io::{self, BufRead, IsTerminal, Read, Write},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
@@ -23,6 +24,7 @@ use super::{
 use crate::{
     control::{ControlClient, ControlError},
     terminal_ipc::PROTOCOL_VERSION,
+    update::{UpdateError, UpdateJob, UpdatePhase},
 };
 
 /// The installer of this very build, which knows its own archive layout.
@@ -88,9 +90,74 @@ pub enum Step<'a> {
     },
     Installing,
     Upgrading,
+    /// The link was lost after the handover, and the device is looked for.
+    LinkLost,
+    /// The device's own update, which nothing here drives, is still under way.
+    Following,
     Verifying,
     /// A note the person should act on, such as a PATH that lacks cagents.
     Note(&'a str),
+}
+
+/// An update whose end isn't known here. The device runs it by itself from the
+/// handover on, so [`follow`] can still tell how it ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unsettled {
+    pub device: String,
+    /// The device can't be asked. Otherwise it said that it is still updating.
+    pub lost: bool,
+    /// The update the device had on record before the one to follow, so that
+    /// how an earlier one ended isn't taken for the end of this one.
+    pub before: Option<String>,
+}
+
+impl std::fmt::Display for Unsettled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let device = &self.device;
+        if self.lost {
+            write!(
+                f,
+                "Lost the connection to {device}, so it isn’t known whether the update finished. It may still be updating."
+            )
+        } else {
+            write!(f, "{device} is already being updated.")
+        }
+    }
+}
+
+impl std::error::Error for Unsettled {}
+
+impl From<Unsettled> for io::Error {
+    fn from(unsettled: Unsettled) -> Self {
+        Self::other(unsettled)
+    }
+}
+
+/// The latest update on a device's record, as its `daemon latest-update` says
+/// it to the computer that asks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LatestUpdate {
+    id: String,
+    version: String,
+    phase: UpdatePhase,
+    message: String,
+}
+
+impl From<UpdateJob> for LatestUpdate {
+    fn from(job: UpdateJob) -> Self {
+        Self {
+            id: job.id,
+            version: job.version,
+            phase: job.phase,
+            message: job.message,
+        }
+    }
+}
+
+impl std::fmt::Display for LatestUpdate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "cagents {}: {}", self.version, self.message)
+    }
 }
 
 /// The device's daemon, as seen through its bridge without starting it.
@@ -225,6 +292,14 @@ pub fn update(
             name = device.name
         )));
     }
+    // One already under way there would refuse this one, so say so before
+    // sending a build for nothing.
+    if hands_over
+        && let Some(cli) = &remote.resolved
+        && session.look(cli)? == Look::Updating
+    {
+        return Err(already_updating(device).into());
+    }
     let sent = match &plan.action {
         Action::Nothing => {
             return Ok(Outcome::AlreadyCompatible {
@@ -256,13 +331,25 @@ pub fn update(
         Action::Upgrade { cli } | Action::MacRelease { cli } => cli,
         Action::Nothing | Action::MacInstaller => unreachable!("returned above"),
     };
-    progress(Step::Upgrading);
     let release = mac_release
         .as_ref()
         .map(|(version, digest)| (version.as_str(), digest.as_str()));
-    session.upgrade(device, &cli, release, options)?;
-    progress(Step::Verifying);
     let version = release.map_or(local.version.as_str(), |(version, _)| version);
+    let before = match session.look(&cli)? {
+        Look::Updating => return Err(already_updating(device).into()),
+        Look::Ended(latest) => Some(latest.id),
+        Look::NoUpdate | Look::Silent => None,
+    };
+    progress(Step::Upgrading);
+    match session.upgrade(device, &cli, release, options)? {
+        Handover::Finished => {}
+        Handover::Busy => return Err(already_updating(device).into()),
+        Handover::LinkLost => {
+            progress(Step::LinkLost);
+            session.settle(device, &cli, version, before, progress)?;
+        }
+    }
+    progress(Step::Verifying);
     verify_update(
         device,
         version,
@@ -273,6 +360,185 @@ pub fn update(
         sent,
         version: version.to_owned(),
     })
+}
+
+/// Finds out how an update already under way on `device` ended, without
+/// starting one: one whose link was lost, or that something else started.
+/// `before` is [`Unsettled::before`].
+pub fn follow(
+    device: &Device,
+    before: Option<String>,
+    progress: &mut dyn FnMut(Step),
+) -> io::Result<Outcome> {
+    let local = Local::current()?;
+    progress(Step::Inspecting);
+    let session = Session::open(device)?;
+    let Ok(remote) = Remote::probe(&session, device, &local.version) else {
+        return Err(Unsettled {
+            device: device.name.clone(),
+            lost: true,
+            before,
+        }
+        .into());
+    };
+    let (cli, version) = followed(&local.version, &remote).ok_or_else(|| {
+        io::Error::other(format!(
+            "{} has no cagents that says how its update ended.",
+            device.name
+        ))
+    })?;
+    let ended = session.settle(device, &cli, &version, before, progress)?;
+    if ended != version {
+        return Err(io::Error::other(format!(
+            "{} finished updating to cagents {ended}, not this computer’s {version}.",
+            device.name
+        )));
+    }
+    progress(Step::Verifying);
+    verify_update(
+        device,
+        &version,
+        daemon_build(super::existing_socket_path())?,
+        || Remote::probe(&session, device, &version),
+    )?;
+    Ok(Outcome::Updated {
+        sent: None,
+        version,
+    })
+}
+
+/// The CLI on the device that can say how its update ended, and the version
+/// an update from this computer brings it to. The build this computer sent
+/// can be asked before it is the selected one.
+fn followed(ours: &str, remote: &Remote) -> Option<(String, String)> {
+    let installation = remote.installation.as_ref()?;
+    let prefix = &installation.prefix;
+    let cli = if installation.has_wanted {
+        format!("{prefix}/versions/{ours}/bin/cagents")
+    } else {
+        format!("{prefix}/current/bin/cagents")
+    };
+    let version = if remote.os == "Darwin" {
+        // A Mac takes the published release, which carries no build metadata.
+        let mut version = semver::Version::parse(ours).ok()?;
+        version.build = semver::BuildMetadata::EMPTY;
+        version.to_string()
+    } else {
+        ours.to_owned()
+    };
+    Some((cli, version))
+}
+
+fn already_updating(device: &Device) -> Unsettled {
+    Unsettled {
+        device: device.name.clone(),
+        lost: false,
+        // Whatever it has on record by the time it is asked is that update.
+        before: None,
+    }
+}
+
+/// What a device says of its latest update.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Look {
+    NoUpdate,
+    Updating,
+    Ended(LatestUpdate),
+    /// Its cagents predates the question, or couldn't answer it.
+    Silent,
+}
+
+impl Look {
+    /// Reads what `daemon latest-update` printed.
+    fn parse(output: &[u8]) -> Self {
+        #[derive(Deserialize)]
+        struct Reply {
+            data: Data,
+        }
+        #[derive(Deserialize)]
+        struct Data {
+            update: Option<LatestUpdate>,
+        }
+        match serde_json::from_slice::<Reply>(output) {
+            Ok(reply) => match reply.data.update {
+                None => Self::NoUpdate,
+                Some(latest) if latest.phase.is_terminal() => Self::Ended(latest),
+                Some(_) => Self::Updating,
+            },
+            Err(_) => Self::Silent,
+        }
+    }
+}
+
+/// How an update that is only watched from here ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Ending {
+    /// It installed this version.
+    Installed(String),
+    /// It stopped, for this reason.
+    Stopped(String),
+    /// The link was lost before the device started it.
+    NeverStarted,
+    /// It is still going on.
+    Updating,
+    /// The device could not be asked.
+    Unknown,
+}
+
+/// How often a device is asked how its update is going.
+const LOOK_EVERY: Duration = Duration::from_secs(5);
+/// How long a device that doesn't answer is looked for.
+const LOOK_FOR: Duration = Duration::from_secs(2 * 60);
+/// How long an update handed over just before the link was lost has to show
+/// up on the device's record.
+const STARTS_WITHIN: Duration = Duration::from_secs(15);
+/// How long an update that is still going on is watched. The device ends the
+/// record of one whose worker is gone, so this only bounds a long wait there.
+const WATCH_FOR: Duration = Duration::from_secs(45 * 60);
+
+/// Watches a device's update until it ends. `pause` waits before the next look
+/// and returns how long the watch has lasted.
+fn watch(
+    before: Option<&str>,
+    mut look: impl FnMut() -> io::Result<Look>,
+    mut pause: impl FnMut() -> Duration,
+    progress: &mut dyn FnMut(Step),
+) -> Ending {
+    let mut elapsed = Duration::ZERO;
+    let mut answered = Duration::ZERO;
+    let mut missing_since = None;
+    loop {
+        match look() {
+            Ok(Look::Updating) => {
+                answered = elapsed;
+                missing_since = None;
+                if elapsed >= WATCH_FOR {
+                    return Ending::Updating;
+                }
+                progress(Step::Following);
+            }
+            Ok(Look::Ended(latest)) if Some(latest.id.as_str()) != before => {
+                return if latest.phase == UpdatePhase::Complete {
+                    Ending::Installed(latest.version)
+                } else {
+                    Ending::Stopped(latest.message)
+                };
+            }
+            Ok(Look::NoUpdate | Look::Ended(_)) => {
+                answered = elapsed;
+                let since = *missing_since.get_or_insert(elapsed);
+                if elapsed - since >= STARTS_WITHIN {
+                    return Ending::NeverStarted;
+                }
+            }
+            Ok(Look::Silent) | Err(_) => {
+                if elapsed - answered >= LOOK_FOR {
+                    return Ending::Unknown;
+                }
+            }
+        }
+        elapsed = pause();
+    }
 }
 
 fn verify_update(
@@ -987,7 +1253,23 @@ struct Session {
     /// Holds the control socket; removed once the master has exited.
     _directory: tempfile::TempDir,
     control: Option<String>,
+    /// A script that stands in for `ssh`.
+    #[cfg(test)]
+    fake_ssh: Option<PathBuf>,
 }
+
+/// How handing the device's daemon over went, short of the device refusing it.
+#[derive(Debug, PartialEq, Eq)]
+enum Handover {
+    Finished,
+    /// The device was already being updated.
+    Busy,
+    /// The link was lost. The device drives the update itself by then.
+    LinkLost,
+}
+
+/// SSH's own exit status when it, rather than the command it ran, failed.
+const SSH_FAILED: i32 = 255;
 
 impl Session {
     fn open(device: &Device) -> io::Result<Self> {
@@ -1003,12 +1285,24 @@ impl Session {
             name: device.name.clone(),
             _directory: directory,
             control,
+            #[cfg(test)]
+            fake_ssh: None,
         })
+    }
+
+    fn ssh(&self) -> Command {
+        #[cfg(test)]
+        if let Some(fake) = &self.fake_ssh {
+            let mut command = Command::new("sh");
+            command.arg(fake);
+            return command;
+        }
+        ssh(self.control.as_deref())
     }
 
     /// `remote`, a command line the device's login shell parses.
     fn command(&self, remote: &str) -> Command {
-        let mut command = ssh(self.control.as_deref());
+        let mut command = self.ssh();
         command.args(["--", &self.host, remote]);
         command
     }
@@ -1175,6 +1469,59 @@ impl Session {
         Ok(sent)
     }
 
+    /// Asks `cli`, on the device, about its latest update.
+    fn look(&self, cli: &str) -> io::Result<Look> {
+        let output = self.script(&format!(
+            "exec {} --json daemon latest-update </dev/null\n",
+            quote(cli)
+        ))?;
+        match output.status.code() {
+            Some(0) => Ok(Look::parse(&output.stdout)),
+            None | Some(SSH_FAILED) => Err(self.failure("reach", &output)),
+            Some(_) => Ok(Look::Silent),
+        }
+    }
+
+    /// Watches the device's own update to its end and returns the version it
+    /// installed.
+    fn settle(
+        &self,
+        device: &Device,
+        cli: &str,
+        version: &str,
+        before: Option<String>,
+        progress: &mut dyn FnMut(Step),
+    ) -> io::Result<String> {
+        let started = Instant::now();
+        let ending = watch(
+            before.as_deref(),
+            || {
+                let look = self.look(cli)?;
+                // A cagents too old to be asked is replaced by one that
+                // serves `version` once the update is through.
+                if look == Look::Silent
+                    && let Ok(Daemon::Compatible(serving)) =
+                        daemon_build(super::existing_socket_path())
+                    && serving == version
+                {
+                    return Ok(Look::Ended(LatestUpdate {
+                        id: String::new(),
+                        version: serving,
+                        phase: UpdatePhase::Complete,
+                        message: String::new(),
+                    }));
+                }
+                Ok(look)
+            },
+            || {
+                std::thread::sleep(LOOK_EVERY);
+                started.elapsed()
+            },
+            progress,
+        );
+        ended(&device.name, ending, before)
+    }
+
     /// Hands the device's daemon over to the staged build through its own
     /// reviewed update. A person at a terminal answers its review there.
     fn upgrade(
@@ -1183,7 +1530,7 @@ impl Session {
         cli: &str,
         release: Option<(&str, &str)>,
         options: Options,
-    ) -> io::Result<()> {
+    ) -> io::Result<Handover> {
         let interactive = !options.yes;
         let mut remote = format!("{} daemon upgrade", quote(cli));
         if let Some((version, digest)) = release {
@@ -1204,17 +1551,26 @@ impl Session {
         } else {
             " --interrupt"
         });
-        let mut command = ssh(self.control.as_deref());
+        let mut command = self.ssh();
         if interactive {
             // The review prompts on a terminal; give it the person's.
-            command.arg("-t");
+            command.arg("-t").stderr(Stdio::inherit());
         } else {
-            command.stdin(Stdio::null());
+            command.stdin(Stdio::null()).stderr(Stdio::piped());
         }
         // The review talks to the person; stdout is this command's result.
         command.stdout(io::stderr());
         command.args(["--", &self.host, &remote]);
-        let status = command.stderr(Stdio::inherit()).status()?;
+        let mut child = command.spawn()?;
+        let busy = child.stderr.take().is_some_and(relay_refusal);
+        let status = child.wait()?;
+        if busy && !status.success() {
+            return Ok(Handover::Busy);
+        }
+        // A device that refused says so and exits with a status of its own.
+        if matches!(status.code(), None | Some(SSH_FAILED)) {
+            return Ok(Handover::LinkLost);
+        }
         if !status.success() {
             let staged = if release.is_some() {
                 ""
@@ -1229,7 +1585,47 @@ impl Session {
                     .unwrap_or(crate::version())
             )));
         }
-        Ok(())
+        Ok(Handover::Finished)
+    }
+}
+
+/// Passes on what the device's update says and returns whether it refused
+/// because another one is running there.
+fn relay_refusal(output: impl Read) -> bool {
+    let refusal = format!("cagents: {}", UpdateError::Busy);
+    let mut output = io::BufReader::new(output);
+    let mut busy = false;
+    let mut line = Vec::new();
+    while output
+        .read_until(b'\n', &mut line)
+        .is_ok_and(|read| read > 0)
+    {
+        busy |= line.trim_ascii() == refusal.as_bytes();
+        // Nobody may be left to read it, and the update goes on regardless.
+        let _ = io::stderr().write_all(&line);
+        line.clear();
+    }
+    busy
+}
+
+/// What to tell the person about how the update of device `name` ended, or the
+/// version it installed.
+fn ended(name: &str, ending: Ending, before: Option<String>) -> io::Result<String> {
+    let unsettled = |lost| Unsettled {
+        device: name.to_owned(),
+        lost,
+        before: before.clone(),
+    };
+    match ending {
+        Ending::Installed(version) => Ok(version),
+        Ending::Stopped(reason) => Err(io::Error::other(format!(
+            "{name}’s update did not finish: {reason}"
+        ))),
+        Ending::NeverStarted => Err(io::Error::other(format!(
+            "The connection to {name} was lost before its update started."
+        ))),
+        Ending::Updating => Err(unsettled(false).into()),
+        Ending::Unknown => Err(unsettled(true).into()),
     }
 }
 

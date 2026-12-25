@@ -342,6 +342,11 @@ interrupted and resumed after the update. Add `--wait-for-idle` to let them
 finish first. `--check` reports what would happen
 without changing the device.
 
+From the handover on, the device installs the update by itself. If the
+connection is lost then, cagents looks for the device for up to two minutes and
+says how the update ended. When it can't tell, or the device is already being
+updated, the window offers **Check again**, which only looks and starts nothing.
+
 A device this computer can already use is updated too when it runs an older
 release; a different build of the same release stays as it is. Its window
 offers that update above the workspace, and works without it. If the device runs a newer protocol,

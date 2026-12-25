@@ -185,8 +185,9 @@ impl Reconnect {
         self.opening_here || matches!(self.phase, Phase::Connecting) || self.updating()
     }
 
-    /// Updating the device, which closing would cut off partway: the update
-    /// stops once it can no longer report its progress here.
+    /// Updating the device. Until its daemon is handed over, closing would
+    /// stop that partway. From then on the device goes on by itself, and this
+    /// screen stays to say how it ended and to reopen the window.
     fn updating(&self) -> bool {
         matches!(
             self.phase,
@@ -365,9 +366,12 @@ impl cosmic::Application for Reconnect {
                     return Task::none();
                 }
                 let device = self.request.device.clone();
+                let follow = status
+                    .as_ref()
+                    .and_then(|status| status.unsettled().cloned());
                 *status = Some(RunStatus::Running(format!("Checking {device}…")));
                 self.notice = None;
-                Task::stream(run_update(device).map(|event| {
+                Task::stream(run_update(device, follow).map(|event| {
                     cosmic::Action::App(match event {
                         Event::Line(line) => ReconnectMessage::UpdateProgress(line),
                         Event::Finished(result) => ReconnectMessage::UpdateFinished(result),
@@ -395,8 +399,8 @@ impl cosmic::Application for Reconnect {
                         self.notice = note;
                         self.connect()
                     }
-                    Err(Failure { error, report }) => {
-                        *status = Some(RunStatus::Failed { error, report });
+                    Err(failure) => {
+                        *status = Some(failure.into());
                         Task::none()
                     }
                 }
@@ -624,6 +628,7 @@ pub fn run_device_reconnect(request: Request) -> Result<(), Box<dyn std::error::
 
 #[cfg(test)]
 mod tests {
+    use super::super::device_update_ui::Unsettled;
     use super::*;
 
     fn screen(phase: Phase) -> Reconnect {
@@ -871,6 +876,7 @@ mod tests {
         let _ = screen.update(ReconnectMessage::UpdateFinished(Err(Failure {
             error: "SSH dropped".into(),
             report: None,
+            unsettled: None,
         })));
         assert!(matches!(
             screen.phase,
@@ -880,6 +886,34 @@ mod tests {
             }
         ));
         let _ = screen.update(ReconnectMessage::StartUpdate);
+        let _ = screen.update(ReconnectMessage::UpdateFinished(Ok(Success {
+            unchanged: false,
+            note: None,
+        })));
+        assert!(matches!(screen.phase, Phase::Connecting));
+    }
+
+    /// The device goes on by itself once the link is lost, so nothing here is
+    /// left to cut short, and looking again can still reopen the window.
+    #[test]
+    fn a_lost_link_leaves_the_screen_free_to_close_and_to_look_again() {
+        let mut screen = screen(Phase::Needs {
+            need: Need::Update(None),
+            blocked: None,
+            status: Some(RunStatus::Running("Handing over…".into())),
+        });
+        let _ = screen.update(ReconnectMessage::UpdateFinished(Err(Failure {
+            error: "Lost the connection".into(),
+            report: None,
+            unsettled: Some(Unsettled {
+                lost: true,
+                before: None,
+            }),
+        })));
+        assert!(screen.can_close());
+        assert!(!screen.busy());
+        let _ = screen.update(ReconnectMessage::StartUpdate);
+        assert!(screen.updating());
         let _ = screen.update(ReconnectMessage::UpdateFinished(Ok(Success {
             unchanged: false,
             note: None,

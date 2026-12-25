@@ -13,15 +13,19 @@ pub(super) fn execute(command: DeviceCommand) -> Result<CommandOutput, AppError>
         wait_for_idle,
         interrupt: _,
         check,
+        follow,
+        before,
     } = command
     {
         if check {
             return check_update(&name);
         }
-        return update(
-            &name,
-            cagents::device::provision::Options { yes, wait_for_idle },
-        );
+        let run = if follow {
+            Run::Follow { before }
+        } else {
+            Run::Update(cagents::device::provision::Options { yes, wait_for_idle })
+        };
+        return update(&name, run);
     }
     if let DeviceCommand::RetireWindow {
         slot,
@@ -226,13 +230,19 @@ fn check_update(name: &str) -> Result<CommandOutput, AppError> {
     })
 }
 
+/// What `cagents device update` does about the device's update.
+enum Run {
+    Update(cagents::device::provision::Options),
+    /// Only finds out how the one under way ends.
+    Follow {
+        before: Option<String>,
+    },
+}
+
 /// `cagents device update`: needs no daemon on this computer, only the
 /// device's SSH connection and this computer's installed build.
-fn update(
-    name: &str,
-    options: cagents::device::provision::Options,
-) -> Result<CommandOutput, AppError> {
-    use cagents::device::provision::{Outcome, Step};
+fn update(name: &str, run: Run) -> Result<CommandOutput, AppError> {
+    use cagents::device::provision::{self, Outcome, Step};
     let device = saved(name)?;
     cagents::device::select(Some(name)).map_err(|error| AppError::new("device", error))?;
     let mut version = cagents::version().to_owned();
@@ -259,6 +269,10 @@ fn update(
             Step::Upgrading => {
                 format!("Handing {name}'s background service over to cagents {version}…")
             }
+            Step::LinkLost => {
+                format!("Lost the connection to {name}. It may still be updating; looking again…")
+            }
+            Step::Following => format!("{name} is still updating…"),
             Step::Verifying => format!("Connecting to {name}…"),
             Step::Note(text) => {
                 note = Some(text.to_owned());
@@ -267,8 +281,11 @@ fn update(
         };
         eprintln!("{line}");
     };
-    let outcome = cagents::device::provision::update(&device, options, &mut progress)
-        .map_err(|error| AppError::new("device", error))?;
+    let outcome = match run {
+        Run::Update(options) => provision::update(&device, options, &mut progress),
+        Run::Follow { before } => provision::follow(&device, before, &mut progress),
+    }
+    .map_err(update_error)?;
     let protocol = cagents::terminal_ipc::PROTOCOL_VERSION;
     let (state, sent, human) = match outcome {
         Outcome::AlreadyCompatible { running: true } => (
@@ -315,6 +332,19 @@ fn update(
         }),
         human,
     })
+}
+
+/// An update whose end isn't known is a kind of its own, with what a later
+/// `--follow` needs to find out.
+fn update_error(error: io::Error) -> AppError {
+    match error.downcast::<cagents::device::provision::Unsettled>() {
+        Ok(unsettled) => AppError {
+            kind: "device_update_unsettled",
+            message: unsettled.to_string(),
+            details: Some(json!({ "lost": unsettled.lost, "before": unsettled.before })),
+        },
+        Err(error) => AppError::new("device", error),
+    }
 }
 
 fn set_allowed(
@@ -518,6 +548,24 @@ mod tests {
         let fresh = link_peer(&links, "devx");
         assert!(links.iter().all(|link| link.peer != fresh));
         assert_ne!(fresh, link_peer(&links, "devx"));
+    }
+
+    #[test]
+    fn an_update_whose_end_is_unknown_says_what_to_follow() {
+        let unsettled = cagents::device::provision::Unsettled {
+            device: "build-host".into(),
+            lost: true,
+            before: Some("earlier".into()),
+        };
+        let error = update_error(unsettled.into());
+        assert_eq!(error.kind, "device_update_unsettled");
+        assert_eq!(
+            error.details,
+            Some(json!({ "lost": true, "before": "earlier" }))
+        );
+        assert!(!error.message.contains("did not"), "{}", error.message);
+        let refused = update_error(io::Error::other("no space left"));
+        assert_eq!((refused.kind, refused.details), ("device", None));
     }
 
     #[test]
