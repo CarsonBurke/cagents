@@ -435,6 +435,169 @@ fn what_tools_make_again_is_not_a_persons() {
     );
 }
 
+/// A fixture whose main checkout and worktree both have the ignored `files`,
+/// as setup copies them.
+fn with_copies(files: &[&str]) -> Fixture {
+    let fixture = with_tracked(&[(".gitignore", ".env\n*.pem\nsecrets/\n")]);
+    for checkout in [&fixture.repository, &fixture.worktree] {
+        for file in files {
+            write(checkout, file, "copied");
+        }
+    }
+    fixture
+}
+
+#[test]
+fn an_unchanged_copy_of_the_main_checkouts_file_is_nothing_to_lose() {
+    let fixture = with_copies(&[
+        ".env",
+        "config/a.pem",
+        "config/deep/b.pem",
+        "secrets/a/key",
+        "secrets/other",
+    ]);
+    let copies = fixture.inspect();
+    assert_eq!((copies.ignored, copies.ignored_total), (Vec::new(), 0));
+
+    // A person's own files beside them stay, and so do the folders around.
+    write(&fixture.worktree, ".env", "edited");
+    write(&fixture.worktree, "config/deep/mine.pem", "mine");
+    assert_eq!(made(&fixture), [".env", "config/deep/mine.pem"]);
+    write(&fixture.worktree, "secrets/a/mine", "mine");
+    assert_eq!(made(&fixture), [".env", "config/deep/mine.pem", "secrets/"]);
+}
+
+#[test]
+fn a_copy_that_differs_once_judged_is_another_state_of_the_worktree() {
+    let fixture = with_copies(&[".env", "secrets/key"]);
+    let judged = fixture.inspect().token;
+    assert_eq!(judged, fixture.inspect().token);
+    // The worktree itself is as it was, but its copy is now the only one.
+    write(&fixture.repository, ".env", "edited");
+    assert_ne!(judged, fixture.inspect().token);
+    write(&fixture.repository, ".env", "copied");
+    assert_eq!(judged, fixture.inspect().token);
+    write(&fixture.worktree, "secrets/key", "edited");
+    assert_ne!(judged, fixture.inspect().token);
+}
+
+#[test]
+fn what_is_no_plain_unchanged_copy_is_a_persons() {
+    use std::{
+        fs::{self, Permissions},
+        os::unix::fs::{PermissionsExt, symlink},
+    };
+    let set_mode = |path: PathBuf, mode| {
+        fs::set_permissions(path, Permissions::from_mode(mode)).unwrap();
+    };
+    // Each gets the main checkout and the worktree.
+    type Change<'a> = &'a dyn Fn(&Path, &Path);
+    let changes: [(&str, Change); 9] = [
+        ("edited here", &|_, worktree| {
+            write(worktree, "config/a.pem", "edited");
+        }),
+        ("edited there", &|main, _| {
+            write(main, "config/a.pem", "edited");
+        }),
+        ("missing there", &|main, _| {
+            fs::remove_file(main.join("config/a.pem")).unwrap();
+        }),
+        ("a link here", &|main, worktree| {
+            fs::remove_file(worktree.join("config/a.pem")).unwrap();
+            symlink(main.join("config/a.pem"), worktree.join("config/a.pem")).unwrap();
+        }),
+        ("a link there", &|main, _| {
+            fs::rename(main.join("config/a.pem"), main.join("config/b.pem")).unwrap();
+            symlink("b.pem", main.join("config/a.pem")).unwrap();
+        }),
+        ("behind a link there", &|main, _| {
+            fs::rename(main.join("config"), main.join("elsewhere")).unwrap();
+            symlink("elsewhere", main.join("config")).unwrap();
+        }),
+        ("the same file", &|main, worktree| {
+            fs::remove_file(worktree.join("config/a.pem")).unwrap();
+            fs::hard_link(main.join("config/a.pem"), worktree.join("config/a.pem")).unwrap();
+        }),
+        ("executable here", &|_, worktree| {
+            set_mode(worktree.join("config/a.pem"), 0o755);
+        }),
+        ("in another checkout there", &|main, _| {
+            write(main, "config/.git", "gitdir: /elsewhere\n");
+        }),
+    ];
+    for (name, change) in changes {
+        let fixture = with_copies(&["config/a.pem"]);
+        change(&fixture.repository, &fixture.worktree);
+        assert_eq!(made(&fixture), ["config/a.pem"], "{name}");
+    }
+
+    // Root reads any file.
+    if unsafe { libc::geteuid() } != 0 {
+        let fixture = with_copies(&["config/a.pem"]);
+        for checkout in [&fixture.repository, &fixture.worktree] {
+            set_mode(checkout.join("config/a.pem"), 0o000);
+            assert_eq!(made(&fixture), ["config/a.pem"]);
+            set_mode(checkout.join("config/a.pem"), 0o644);
+        }
+    }
+}
+
+#[test]
+fn copies_past_what_one_look_compares_are_a_persons() {
+    let fixture = with_copies(&[]);
+    for checkout in [&fixture.repository, &fixture.worktree] {
+        for name in ["a.pem", "b.pem"] {
+            let file = std::fs::File::create(checkout.join(name)).unwrap();
+            file.set_len(9 << 20).unwrap();
+        }
+    }
+    assert_eq!(made(&fixture), ["b.pem"]);
+}
+
+#[test]
+fn without_a_main_checkout_nothing_is_a_copy() {
+    let fixture = with_copies(&[]);
+    let base = fixture.repository.parent().unwrap();
+    let bare = base.join("bare.git");
+    let from = fixture.repository.to_str().unwrap();
+    git(
+        base,
+        &["clone", "-q", "--bare", from, bare.to_str().unwrap()],
+    );
+    // Here Git names the Git directory where the main checkout should be.
+    let separate = base.join("separate.git");
+    let checkout = base.join("checkout");
+    let option = format!("--separate-git-dir={}", separate.display());
+    git(
+        base,
+        &["clone", "-q", &option, from, checkout.to_str().unwrap()],
+    );
+    write(&checkout, ".env", "copied");
+    for repository in [&bare, &separate] {
+        let worktree = repository.with_extension("wt");
+        git(
+            repository,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                worktree.to_str().unwrap(),
+            ],
+        );
+        for directory in [repository, &worktree] {
+            write(directory, ".env", "copied");
+        }
+        let request = Request {
+            path: worktree,
+            targets: Vec::new(),
+            merged_head: None,
+        };
+        let found = inspect(&request, &CancellationToken::new()).unwrap();
+        assert_eq!(found.ignored_total, 1, "{found:?}");
+    }
+}
+
 /// Each is a folder a build folder's name, or patterns alone, would call
 /// disposable, with a file in it that nothing makes again.
 #[test]

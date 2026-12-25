@@ -180,7 +180,8 @@ To be asked instead, turn off **Trust your projects in chats** under **Settings 
   brings them back, as does
   [`cagents work restore`](#restore-what-a-removal-kept). Unsaved editor changes
   are lost, and so is what a snapshot can't hold, such as an ignored `.env` or a
-  nested repository; the dialog names the first few and counts the rest. A linked
+  nested repository; the dialog names the first few and counts the rest. It leaves
+  out [unchanged copies](#removing-a-worktree) of the main checkout's files. A linked
   device with an older cagents takes no snapshot, and keeps a worktree that has
   uncommitted changes or a checked-out commit on no branch. The branch stays unless
   **Delete the branch … too** is ticked. Deleting one worktree offers that when
@@ -1401,11 +1402,19 @@ judges what removal would lose:
   mounted inside it, or more than 1 GiB of untracked files.
 
 Ignored files, such as `node_modules` and `.env`, are always deleted with the
-worktree; the plan lists them. A snapshot cannot keep files that a clean
-filter changes on their way into Git, nor repositories nested inside the
-worktree. When those are present, only `--discard` removes it. `--discard`
-deletes everything the worktree alone holds, including commits that no branch
-or tag holds. `--snapshot` makes no snapshot when nothing is unsaved.
+worktree; the plan lists them. It leaves out unchanged copies: files that are
+exactly the same at the same place in the project's main checkout, such as a
+`.env` that [worktree setup](worktree-setup.md) copied. Once you edit either one,
+the worktree's counts as your own file. So does a link, a file cagents can't read,
+a hard link to the main checkout's file, and whatever is left once 16 MiB or
+10,000 files were compared. A project without a main checkout, such as a bare
+repository, has no copies in this sense.
+
+A snapshot cannot keep files that a clean filter changes on their way into Git,
+nor repositories nested inside the worktree. When those are present, only
+`--discard` removes it. `--discard` deletes everything the worktree alone holds,
+including commits that no branch or tag holds. `--snapshot` makes no snapshot
+when nothing is unsaved.
 
 Commits you made in the worktree and then moved away from, by a `git reset`, a
 rebase or leaving a detached HEAD, are kept as well, unless you `--discard`. If
@@ -1454,7 +1463,8 @@ It never discards unsaved work. A worktree stays if:
 
 - removing it would lose something, including ignored files outside folders
   that tools recreate, such as `node_modules` and `target`
-  ([the list](configuration.md#merged-worktree-notices-and-ignored-files) can be changed per project)
+  ([the list](configuration.md#merged-worktree-notices-and-ignored-files) can be changed per project).
+  Unchanged copies of the main checkout's files, such as `.env`, don't count
 - a terminal, chat or process is in it, or a run is about to start there
 - its work landed in a branch other than the default one, such as that of
   another pull request
@@ -1492,10 +1502,13 @@ A worktree goes only if all of this holds:
   puts the deletion off too
 - it lies in the project's worktree directory, and isn't locked
 - no pane, agent or automation opens in it, even one that is stopped or turned
-  off, and none of your programs on that computer is in it
+  off, and none of your programs on that computer is in it. The pane of a
+  worktree setup doesn't count once its commands finished without an error. If no
+  window was open then, it does until a window has shown that they finished
 - `cagents work rm --landed` would remove it: there are no uncommitted changes,
-  untracked files or ignored files outside folders that tools recreate, and
-  nothing was stashed on its branch
+  untracked files or ignored files outside folders that tools recreate, other
+  than unchanged copies of the main checkout's files, and nothing was stashed on
+  its branch
 - something in each ignored folder named `build`, `coverage`, `dist` or `target`
   shows that a tool made it, such as `CACHEDIR.TAG`, compiled files, source maps
   or a coverage report, and no file directly in it is of a kind people write,
@@ -1547,7 +1560,8 @@ behind and you can try again. The repository's
 Only you can restore a worktree, not an agent.
 
 In the app, **Restore** in the notice after a deletion does the same. The result
-names the ignored files that didn't come back.
+names the ignored files that didn't come back, except those that were unchanged
+copies of the main checkout's.
 
 A snapshot is a stash-shaped commit under `refs/cagents/snapshots/`. To get the
 work into another worktree of the project, run `git stash apply --index REF` there,

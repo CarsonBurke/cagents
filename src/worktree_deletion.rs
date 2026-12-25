@@ -5,7 +5,8 @@
 //! Content a snapshot can keep is always saved before Git removes anything,
 //! so nothing here asks whether to save it. Files whose saved form differs and
 //! nested repositories need [`Confirmed::discard`]. Ignored files are deleted
-//! unsaved without it: the review names them, and its token binds them.
+//! unsaved without it: the review names them, except unchanged copies of the
+//! main checkout's own, and its token binds them.
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};

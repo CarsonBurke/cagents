@@ -138,6 +138,9 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     /// A build directory's name leaves out its content only where Git ignores
     /// the directory as a whole. Otherwise a pattern picked out single files,
     /// such as `build/.env`, and those are user data.
+    ///
+    /// An unchanged copy of the main checkout's file is left out too, as a
+    /// removal's inspection does.
     pub fn notable_ignored_files(
         &self,
         worktree: &Path,
@@ -216,7 +219,21 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         files.extend(expanded);
         let notable: std::collections::BTreeSet<_> =
             files.into_iter().map(|(path, _)| path).collect();
-        Ok(notable.into_iter().collect())
+        if notable.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut copies = self
+            .list_worktrees(worktree, cancellation)
+            .ok()
+            .and_then(|records| UnchangedCopies::between(worktree, &records));
+        Ok(notable
+            .into_iter()
+            .filter(|path| {
+                !copies
+                    .as_mut()
+                    .is_some_and(|copies| copies.holds(path.as_path(), cancellation))
+            })
+            .collect())
     }
 
     /// The paths an ignored-file listing names, and whether each is a directory.
@@ -562,6 +579,46 @@ mod tests {
         let mut outside = notable();
         outside.retain(|path| path.starts_with("outside/"));
         assert_eq!(outside, ["outside/.kept.local/deep/plan"]);
+    }
+
+    #[test]
+    fn an_unchanged_copy_of_the_main_checkouts_file_is_left_out() {
+        let Some(_git_fixture) = isolated_git_test(concat!(
+            module_path!(),
+            "::an_unchanged_copy_of_the_main_checkouts_file_is_left_out"
+        )) else {
+            return;
+        };
+        let fixture = super::super::retained_managed_fixture_directory();
+        let root = fixture.path().join("main");
+        let worktree = fixture.path().join("linked");
+        fs::create_dir(&root).unwrap();
+        git(&root, &["init", "-b", "main"]);
+        fs::write(root.join(".gitignore"), ".env\nsecrets/\n").unwrap();
+        git(&root, &["add", ".gitignore"]);
+        git(&root, &["commit", "-m", "initial"]);
+        git(&root, &["worktree", "add", worktree.to_str().unwrap()]);
+        for checkout in [&root, &worktree] {
+            fs::create_dir(checkout.join("secrets")).unwrap();
+            for file in [".env", "secrets/key", "secrets/other"] {
+                fs::write(checkout.join(file), "secret").unwrap();
+            }
+        }
+        let service = RepositoryService::system("git");
+        let notable = |checkout: &Path| {
+            service
+                .notable_ignored_files(checkout, &CancellationToken::new())
+                .unwrap()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(notable(&worktree), Vec::<String>::new());
+        // The main checkout's own files are no copies of themselves.
+        assert_eq!(notable(&root), [".env", "secrets/key", "secrets/other"]);
+        fs::write(worktree.join(".env"), "edited").unwrap();
+        fs::remove_file(root.join("secrets/key")).unwrap();
+        assert_eq!(notable(&worktree), [".env", "secrets/key"]);
     }
 
     #[test]

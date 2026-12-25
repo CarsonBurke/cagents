@@ -690,6 +690,48 @@ fn an_archived_automation_does_not_block_worktree_removal() {
 
 #[cfg(target_os = "linux")] // Success requires the live checkout-process census.
 #[test]
+fn a_copy_edited_after_the_plan_keeps_its_worktree() {
+    let Some(root) = isolated("a_copy_edited_after_the_plan_keeps_its_worktree") else {
+        return;
+    };
+    let fixture = Fixture::new(&root);
+    let landed = fixture.repository.join(".worktrees/landed");
+    std::fs::write(fixture.repository.join(".git/info/exclude"), ".env\n").unwrap();
+    for checkout in [&fixture.repository, &landed] {
+        std::fs::write(checkout.join(".env"), "copied").unwrap();
+    }
+    let plan = || fixture.plan("landed").inspection;
+    let judged = plan();
+    assert_eq!(judged.ignored_total, 0);
+
+    // An edit on either side leaves the worktree with content of its own.
+    for checkout in [&fixture.repository, &landed] {
+        std::fs::write(checkout.join(".env"), "edited").unwrap();
+        let error = fixture
+            .remove(
+                "landed",
+                judged.token.as_ref().unwrap(),
+                Keep::Nothing,
+                false,
+            )
+            .unwrap_err();
+        assert_eq!(error, CHANGED);
+        assert_eq!(plan().ignored_total, 1);
+        std::fs::write(checkout.join(".env"), "copied").unwrap();
+    }
+    let token = plan().token.unwrap();
+    fixture
+        .remove("landed", &token, Keep::Nothing, false)
+        .unwrap();
+    assert!(!landed.exists());
+    assert_eq!(
+        std::fs::read(fixture.repository.join(".env")).unwrap(),
+        b"copied"
+    );
+}
+
+#[cfg(target_os = "linux")] // Success requires the live checkout-process census.
+#[test]
 fn unsaved_work_is_kept_as_a_snapshot_before_its_worktree_goes() {
     let Some(root) = isolated("unsaved_work_is_kept_as_a_snapshot_before_its_worktree_goes") else {
         return;
