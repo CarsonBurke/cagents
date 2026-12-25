@@ -484,8 +484,7 @@ predates this says to update it. Every
 checkout's row shows its changes and its commits ahead and behind. They are
 read again with the project, less often when the device takes long to read them.
 Language servers are not remote services yet. Saved chats on the device are
-listed and resumed as in a local window. A commit, push, pull or fetch can't be
-cancelled there once it has started; see [#688](https://github.com/CarsonBurke/cagents/issues/688). Accounts, native
+listed and resumed as in a local window. Accounts, native
 provider sign-in, and managed account creation, linking, registration, and
 removal belong to the selected device.
 Codex uses device authentication so its callback need not be forwarded.
