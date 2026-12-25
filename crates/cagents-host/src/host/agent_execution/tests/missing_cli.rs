@@ -5,7 +5,7 @@ use crate::{host::client::process_request, terminal_ipc::ProtocolErrorCode};
 
 #[test]
 fn an_agent_whose_cli_is_missing_is_refused_before_it_exists() {
-    if isolated("missing_cli::an_agent_whose_cli_is_missing_is_refused_before_it_exists").is_some()
+    if isolated("host::agent_execution::tests::missing_cli::an_agent_whose_cli_is_missing_is_refused_before_it_exists").is_some()
     {
         return;
     }
