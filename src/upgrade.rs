@@ -83,13 +83,12 @@ pub fn recovery_plan(session: &TerminalSession) -> Result<(LaunchRecipe, Recover
 
 /// A shell cagents made can carry the selected provider homes. Other
 /// environment overrides can change what the shell executes and are not
-/// enough evidence to replay a command during an upgrade.
+/// enough evidence to replay a command during an upgrade. The login shell can
+/// have changed since the terminal started its own.
 fn recoverable_shell(recipe: &LaunchRecipe) -> bool {
-    let Ok(shell) = LaunchRecipe::shell(recipe.working_directory.clone()) else {
-        return false;
-    };
-    shell.program == recipe.program
-        && shell.arguments == recipe.arguments
+    recipe.arguments.is_empty()
+        && ((recipe.is_interactive_shell() && crate::model::is_valid_shell(&recipe.program))
+            || crate::model::login_shell().is_ok_and(|shell| shell == recipe.program))
         && recipe.environment.iter().all(|(name, home)| {
             matches!(name.as_str(), "CODEX_HOME" | "CLAUDE_CONFIG_DIR")
                 && std::path::Path::new(home).is_absolute()
@@ -688,11 +687,10 @@ struct ProcessTable {
     starts: std::collections::HashMap<u32, u64>,
 }
 
-/// The fields of `/proc/<pid>/stat` after the parenthesized name, which can
-/// itself contain spaces and parentheses.
+/// The fields of `/proc/<pid>/stat` after the parenthesized name.
 #[cfg(any(feature = "host", feature = "ui"))]
-fn stat_fields(stat: &str) -> Option<Vec<&str>> {
-    Some(stat.rsplit_once(')')?.1.split_whitespace().collect())
+fn stat_fields(stat: &[u8]) -> Option<Vec<&str>> {
+    crate::process::stat::process_stat_fields(stat).map(Iterator::collect)
 }
 
 /// Indices into [`stat_fields`]: the stat field number less three.
@@ -725,7 +723,7 @@ impl ProcessTable {
             if metadata.uid() != crate::daemon::current_uid() {
                 continue;
             }
-            let stat = match fs::read_to_string(entry.path().join("stat")) {
+            let stat = match fs::read(entry.path().join("stat")) {
                 Ok(stat) => stat,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(process_error(error)),
@@ -903,7 +901,7 @@ impl<'a> Scan<'a> {
             return false;
         };
         self.evidence.hosted_native_process(pid, start)
-            && fs::read_to_string(path.join("stat")).is_ok_and(|stat| {
+            && fs::read(path.join("stat")).is_ok_and(|stat| {
                 stat_fields(&stat)
                     .and_then(|fields| fields.get(stat_field::START)?.parse::<u64>().ok())
                     == Some(start)
@@ -929,15 +927,14 @@ impl<'a> Scan<'a> {
             // a single-thread process cannot return to userspace or write the
             // conversation. An exiting leader can still have live threads.
             // Keep its ancestry above; descendants are inspected separately.
-            let stat = match fs::read_to_string(path.join("stat")) {
+            let stat = match fs::read(path.join("stat")) {
                 Ok(stat) => stat,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     return Ok(Inspected::Unrelated);
                 }
                 Err(error) => return Err(process_error(error)),
             };
-            if stat.rsplit_once(')').is_some_and(|(_, fields)| {
-                let fields: Vec<_> = fields.split_whitespace().collect();
+            if stat_fields(&stat).is_some_and(|fields| {
                 fields.get(17) == Some(&"1")
                     && fields
                         .get(19)
@@ -1033,16 +1030,16 @@ impl<'a> Scan<'a> {
         if environment.is_empty() {
             // Sandboxes can intentionally launch with no environment. Only an
             // initialized zero-length range proves this is not an exec-time gap.
-            let stat = match fs::read_to_string(path.join("stat")) {
+            let stat = match fs::read(path.join("stat")) {
                 Ok(stat) => stat,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     return Ok(Inspected::Unrelated);
                 }
                 Err(error) => return Err(process_error(error)),
             };
-            let published_empty = stat.rsplit_once(')').is_some_and(|(_, fields)| {
+            let published_empty = stat_fields(&stat).is_some_and(|fields| {
                 // Fields after comm begin at 3; env_start/env_end are 50/51.
-                let mut fields = fields.split_whitespace().skip(47);
+                let mut fields = fields.into_iter().skip(47);
                 let start = fields.next().and_then(|value| value.parse::<u64>().ok());
                 let end = fields.next().and_then(|value| value.parse::<u64>().ok());
                 matches!((start, end), (Some(start), Some(end)) if start != 0 && start == end)
@@ -1098,7 +1095,7 @@ impl<'a> Scan<'a> {
         // Check after reading the sessions and cgroup. If the PID was recycled
         // since the table snapshot, neither old consent nor those exclusions
         // can establish that this process is unrelated.
-        let stat = match fs::read_to_string(path.join("stat")) {
+        let stat = match fs::read(path.join("stat")) {
             Ok(stat) => stat,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Ok(Inspected::Unrelated);
@@ -1155,7 +1152,7 @@ impl<'a> Scan<'a> {
         }
         let monitor = self.proc_root.join(parent.to_string());
         let monitor_start = || {
-            let stat = fs::read_to_string(monitor.join("stat")).ok()?;
+            let stat = fs::read(monitor.join("stat")).ok()?;
             let fields = stat_fields(&stat)?;
             let live = !matches!(*fields.get(stat_field::STATE)?, "Z" | "X");
             let session = fields.get(stat_field::SESSION)?.parse::<u32>().ok()?;
@@ -1169,7 +1166,7 @@ impl<'a> Scan<'a> {
         // The process directory's owner can be root for an undumpable
         // process. The kernel's real, effective, saved and filesystem UIDs
         // must all identify a root monitor.
-        let status = fs::read_to_string(monitor.join("status")).ok()?;
+        let status = crate::process::stat::read_lossy(monitor.join("status")).ok()?;
         let uids = status.lines().find_map(|line| line.strip_prefix("Uid:"))?;
         if !uids.split_whitespace().eq(["0"; 4]) {
             return None;
@@ -1197,7 +1194,7 @@ impl<'a> Scan<'a> {
             return false;
         }
         let path = self.proc_root.join(leader.to_string());
-        let Ok(stat) = fs::read_to_string(path.join("stat")) else {
+        let Ok(stat) = fs::read(path.join("stat")) else {
             return false;
         };
         let Some(fields) = stat_fields(&stat) else {
@@ -1227,7 +1224,7 @@ impl<'a> Scan<'a> {
 
 #[cfg(any(feature = "host", feature = "ui"))]
 fn process_name(process: &Path) -> Option<String> {
-    fs::read_to_string(process.join("comm"))
+    crate::process::stat::read_lossy(process.join("comm"))
         .ok()
         .map(|name| name.trim_end().to_owned())
         .filter(|name| !name.is_empty())
@@ -1316,12 +1313,12 @@ fn detached_browser_helper(process: &Path) -> bool {
     ) {
         return false;
     }
-    let Ok(stat) = fs::read_to_string(process.join("stat")) else {
+    let Ok(stat) = fs::read(process.join("stat")) else {
         return false;
     };
-    let detached = stat.rsplit_once(')').is_some_and(|(_, fields)| {
+    let detached = stat_fields(&stat).is_some_and(|fields| {
         // Fields after comm start at 3; tty_nr is field 7.
-        fields.split_whitespace().nth(4) == Some("0")
+        fields.get(4) == Some(&"0")
     });
     if !detached {
         return false;
@@ -1658,6 +1655,28 @@ pub mod handoff {
             }
         }
 
+        /// The conversations the next daemon starts again, each with the pane
+        /// that opens it. The restore stops while any other process names one
+        /// of them in its arguments.
+        #[cfg(feature = "host")]
+        pub fn restarted_conversations(
+            &self,
+        ) -> Vec<(crate::model::TerminalId, crate::agent::Provider, uuid::Uuid)> {
+            let terminals = self.terminals.iter().filter_map(|terminal| {
+                let (provider, id) = exact_conversation(&terminal.recipe)?;
+                Some((terminal.source.id, provider, id))
+            });
+            let chats = self
+                .chats
+                .iter()
+                .filter(|chat| !chat.source.native_continuity.retains_provider())
+                .filter_map(|chat| {
+                    let (provider, id) = exact_conversation(&chat.launch.terminal_recipe()?)?;
+                    Some((chat.source.id, provider, id))
+                });
+            terminals.chain(chats).collect()
+        }
+
         /// The oldest version that can hold this checkpoint.
         fn format(&self) -> u16 {
             if self
@@ -1791,6 +1810,10 @@ pub mod handoff {
                     return Err("Upgrade checkpoint contains duplicate conversation writers".into());
                 }
             }
+            // What carried agents were launched into and have since left.
+            // Their arguments still name it, so the restore's process check
+            // would refuse to start another writer of it.
+            let mut departed = Vec::new();
             for carried in &self.carried {
                 if !ids.insert(carried.source.id) {
                     return Err("Upgrade terminal source is inconsistent".into());
@@ -1800,27 +1823,43 @@ pub mod handoff {
                     &carried.previous_sources,
                     &carried.relaunches,
                 )?;
-                // A carried agent is still the writer of its conversation,
-                // whether it was launched into it or was last seen in it.
-                let observed = carried
+                // A carried agent still writes the conversation it was last
+                // seen in, or else the one it was launched into.
+                let conversation = |recipe: &LaunchRecipe| {
+                    exact_conversation(recipe).map(|(provider, id)| (provider.executable(), id))
+                };
+                let launched = conversation(&carried.source.launch);
+                let current = carried
                     .source
                     .resume_hint
                     .as_deref()
-                    .and_then(crate::model::agent_recovery::recipe_from_hint);
-                let mut writes = [Some(&carried.source.launch), observed.as_ref()]
-                    .into_iter()
-                    .flatten()
-                    .filter_map(exact_conversation)
-                    .map(|(provider, id)| (provider.executable(), id))
-                    .collect::<Vec<_>>();
-                writes.dedup();
-                if writes.into_iter().any(|conversation| {
-                    conversations
-                        .insert(conversation, carried.source.id)
-                        .is_some()
-                }) {
+                    .and_then(crate::model::agent_recovery::recipe_from_hint)
+                    .as_ref()
+                    .and_then(conversation)
+                    .or(launched);
+                if let Some(current) = current
+                    && conversations.insert(current, carried.source.id).is_some()
+                {
                     return Err("Upgrade checkpoint contains duplicate conversation writers".into());
                 }
+                if let Some(launched) = launched.filter(|_| launched != current) {
+                    departed.push((launched, carried.source.id));
+                }
+            }
+            // Another carried agent or a retained chat keeps its running
+            // process; only one that would be started again conflicts.
+            let starts_departed =
+                |conversation: (&str, uuid::Uuid), writer: crate::model::TerminalId| {
+                    departed
+                        .iter()
+                        .any(|(left, agent)| *left == conversation && *agent != writer)
+                };
+            if self.terminals.iter().any(|terminal| {
+                exact_conversation(&terminal.recipe).is_some_and(|(provider, id)| {
+                    starts_departed((provider.executable(), id), terminal.source.id)
+                })
+            }) {
+                return Err("Upgrade checkpoint contains duplicate conversation writers".into());
             }
             if self
                 .terminal_history
@@ -1932,6 +1971,7 @@ pub mod handoff {
                     .is_some_and(|owner| {
                         owner != chat.source.id || (!paired_codex && paired_carried.is_none())
                     })
+                    || (!durable && starts_departed((provider.executable(), id), chat.source.id))
                 {
                     return Err("Upgrade checkpoint contains duplicate conversation writers".into());
                 }

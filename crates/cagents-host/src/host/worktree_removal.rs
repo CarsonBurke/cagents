@@ -715,16 +715,7 @@ fn closing_processes(proc: &Path, daemon: u32, scope: &Path) -> io::Result<Vec<u
         else {
             continue;
         };
-        // "<pid> (<name>) <state> <parent> …", where the name may hold anything,
-        // even part of a character.
-        let parent = std::fs::read(entry.path().join("stat"))
-            .ok()
-            .and_then(|stat| {
-                let stat = String::from_utf8_lossy(&stat);
-                let (_, fields) = stat.rsplit_once(')')?;
-                fields.split_whitespace().nth(1)?.parse::<u32>().ok()
-            });
-        if let Some(parent) = parent {
+        if let Ok(parent) = crate::process::stat::parent_of(&entry.path()) {
             parents.insert(pid, parent);
         }
     }
@@ -892,7 +883,7 @@ fn occupant(proc: &Path, scope: &Path, own: &[u32]) -> io::Result<Option<(u32, S
             }
         }
         if found {
-            let name = std::fs::read_to_string(process.join("comm"))
+            let name = crate::process::stat::read_lossy(process.join("comm"))
                 .map(|name| name.trim_end().to_owned())
                 .unwrap_or_else(|_| "A process".into());
             return Ok(Some((pid, name)));

@@ -338,17 +338,21 @@ fn window_ownership_cannot_combine_different_descriptors() {
 #[test]
 fn opaque_editor_identity_preserves_editors_without_blocking_unrelated_hardened_processes() {
     let process = tempfile::tempdir().unwrap();
-    for (name, editor) in [
-        ("unrelated-daemo", false),
-        ("ceditor", true),
-        ("ceditor-develop", true),
-    ] {
-        fs::write(process.path().join("comm"), format!("{name}\n")).unwrap();
+    let names: [(&[u8], bool); 5] = [
+        (b"unrelated-daemo", false),
+        // Linux cuts a name at 15 bytes, which can split a character.
+        (b"unrelated-da\xe2\x82", false),
+        (b"ceditor\xe2\x82", false),
+        (b"ceditor", true),
+        (b"ceditor-develop", true),
+    ];
+    for (name, editor) in names {
+        fs::write(process.path().join("comm"), [name, b"\n"].concat()).unwrap();
         let result = editor_executable(
             process.path(),
             Err(io::Error::from(io::ErrorKind::PermissionDenied)),
         );
-        assert_eq!(result.is_err(), editor, "{name}");
+        assert_eq!(result.is_err(), editor, "{name:?}");
         if !editor {
             assert!(result.unwrap().is_none());
         }

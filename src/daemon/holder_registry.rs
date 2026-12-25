@@ -97,11 +97,8 @@ impl Process {
         let Ok(stat) = fs::read(format!("/proc/{}/stat", self.pid)) else {
             return true;
         };
-        let zombie = std::str::from_utf8(&stat)
-            .ok()
-            .and_then(|stat| stat.rsplit_once(')'))
-            .and_then(|(_, fields)| fields.split_whitespace().next())
-            .is_some_and(|state| state == "Z");
+        let zombie = crate::model::agent_recovery::process_stat_fields(&stat)
+            .is_some_and(|mut fields| fields.next() == Some("Z"));
         zombie
             || crate::model::agent_recovery::process_identity(&stat)
                 .is_none_or(|(_, start)| start != self.start)
@@ -402,17 +399,15 @@ impl Record {
         let zombies = children
             .into_iter()
             .filter(|pid| {
-                fs::read_to_string(format!("/proc/{pid}/stat"))
-                    .ok()
-                    .and_then(|stat| {
-                        stat.rsplit_once(')').map(|(_, fields)| {
-                            let mut fields = fields.split_whitespace();
+                fs::read(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+                    crate::model::agent_recovery::process_stat_fields(&stat).is_some_and(
+                        |mut fields| {
                             fields.next() == Some("Z")
                                 && fields.next().and_then(|parent| parent.parse::<i32>().ok())
                                     == Some(self.holder.pid)
-                        })
-                    })
-                    .unwrap_or(false)
+                        },
+                    )
+                })
             })
             .count();
         Ok(zombies)

@@ -49,6 +49,14 @@ impl AgentProcess {
             start: self.start,
         }
     }
+
+    /// Whether its arguments name this conversation, which they still do
+    /// after `/clear` or `/resume` has taken it to another.
+    pub fn launched_into(&self, conversation: uuid::Uuid) -> bool {
+        named_conversations(&self.recovery)
+            .into_iter()
+            .any(|named| uuid::Uuid::parse_str(named).ok() == Some(conversation))
+    }
 }
 
 #[cfg(feature = "host")]
