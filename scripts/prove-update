@@ -1553,9 +1553,19 @@ class InstalledProof(Proof):
         super().seed_workload()
         if self.windows:
             # The window has only heard of the agents so far. Now it shows one, as whoever started it would.
-            reference, name = chat_to_open(self.seen())
-            self.rehearse("drive", "click", "--stale-ok", reference)
-            self.windows.wait_for(lambda titles: any(name in title for title in titles), f"{name} in the window")
+            self.open_chat()
+
+    def open_chat(self):
+        """Have the window show a chat. Its list may change between the look and the click, so this tries again twice."""
+        for left in (2, 1, 0):
+            try:
+                reference, name = chat_to_open(self.seen())
+                self.rehearse("drive", "click", "--stale-ok", reference)
+                return self.windows.wait_for(lambda titles: any(name in title for title in titles),
+                                             f"{name} in the window", 10.0)
+            except RuntimeError:
+                if not left:
+                    raise
 
     def seen(self):
         """The texts on the private desktop, each by the reference a click takes."""
@@ -1599,10 +1609,20 @@ class InstalledProof(Proof):
 
     def watch_windows(self, leg):
         if self.has_desktop:
-            self.rehearse("shot", f"before-{leg['leg']}")
+            self.picture(f"before-{leg['leg']}", leg["leg"])
             self.windows = Windows(self.root)
-            self.shown = self.windows.now()[0]
-            self.windows.start()
+            if titles := self.windows.now():
+                self.shown = titles[0]
+                self.windows.start()
+            else:
+                self.record_failure("window_missing", "windows", "none is left before this switch",
+                                    kill_index=leg["leg"])
+
+    def picture(self, name, kill_index):
+        try:
+            self.rehearse("shot", name)
+        except (RuntimeError, subprocess.SubprocessError) as error:
+            self.record_failure("window_unread", "harness", str(error), kill_index=kill_index)
 
     def verify_post_restart(self, kill_index, old_pid, new_pid):
         super().verify_post_restart(kill_index, old_pid, new_pid)
@@ -1615,7 +1635,7 @@ class InstalledProof(Proof):
             self.record_failure("window_stayed", "windows", f"the service is {self.version}, the window runs "
                                 f"{self.window_versions()}", kill_index=kill_index)
         time.sleep(3.0)
-        self.rehearse("shot", f"after-{kill_index}")
+        self.picture(f"after-{kill_index}", kill_index)
         self.windows.stopped.set()
         self.windows.join(timeout=5.0)
         leg = self.legs[-1]

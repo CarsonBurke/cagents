@@ -193,11 +193,13 @@ class Ending(unittest.TestCase):
                 self.assertEqual((run.window_versions(), run.window_versions(watchers=True)), (["old"], ["new"]))
 
     def after_a_switch(self, follows=1.0, watcher_ends=11.0, titles=lambda at: ["a chat"],
-                       says=lambda at: ["Completed prompt t1 in 2 steps."]):
+                       says=lambda at: ["Completed prompt t1 in 2 steps."], no_picture=False):
         """What is found wrong with a window that follows and changes at these seconds after the switch."""
         run, failures, at = object.__new__(proof.InstalledProof), [], [0.0]
 
         def rehearse(*arguments):
+            if arguments[0] == "shot" and no_picture:
+                raise RuntimeError("no picture")
             if arguments == ("drive", "--json", "observe"):
                 return json.dumps({"runs": [{"ref": f"t{number}", "text": text, "x": 9}
                                             for number, text in enumerate(says(at[0]))]})
@@ -241,6 +243,41 @@ class Ending(unittest.TestCase):
         def unread(at):
             raise RuntimeError("no picture")
         self.assertEqual(self.after_a_switch(says=unread), [("window_unread", 1), ("window_unread", None)])
+        self.assertEqual(self.after_a_switch(no_picture=True), [("window_unread", 1)])
+
+    def test_a_switch_that_begins_without_a_window_is_a_failure_and_not_watched(self):
+        run, failures = object.__new__(proof.InstalledProof), []
+        run.record_failure = lambda kind, area, detail, kill_index=None: failures.append((kind, kill_index))
+        run.has_desktop, run.root, run.shown, run.rehearse = True, Path("/"), None, lambda *_: ""
+        for titles, watched in (([], False), (["a chat"], True)):
+            started = []
+            window = SimpleNamespace(now=lambda: titles, start=lambda: started.append(True))
+            with patch.object(proof, "Windows", return_value=window):
+                run.watch_windows({"leg": 2})
+            self.assertEqual((run.shown, bool(started)), ("a chat" if watched else None, watched))
+        self.assertEqual(failures, [("window_missing", 2)])
+
+    def test_a_chat_is_opened_although_the_list_changes_before_the_click(self):
+        def opened(*chats):
+            """What is clicked when each click opens the next of `chats`."""
+            run, clicks, shows, at = object.__new__(proof.InstalledProof), [], [], [0.0]
+            window = object.__new__(proof.Windows)
+            window.now = lambda: shows[-1:]
+
+            def rehearse(*arguments):
+                if arguments[1] == "click":
+                    clicks.append(arguments[-1])
+                    shows.append(chats[len(clicks) - 1])
+                return json.dumps({"runs": [{"ref": f"t{len(clicks)}", "text": "Initial check for chat-1..."}]})
+            run.rehearse, run.windows = rehearse, window
+            with patch.object(proof.time, "sleep", lambda seconds: at.__setitem__(0, at[0] + seconds)), \
+                    patch.object(proof.time, "monotonic", lambda: at[0]):
+                run.open_chat()
+            return clicks
+        self.assertEqual(opened("chat-1 · Initial"), ["t0"])
+        self.assertEqual(opened("chat-2 · Initial", "chat-2 · Initial", "chat-1 · Initial"), ["t0", "t1", "t2"])
+        with self.assertRaises(RuntimeError):
+            opened("chat-2 · Initial", "chat-2 · Initial", "chat-2 · Initial")
 
 
 class Environment(unittest.TestCase):
