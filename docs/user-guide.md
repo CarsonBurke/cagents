@@ -1264,6 +1264,11 @@ A worktree goes only if all of this holds:
 - `cagents work rm --landed` would remove it: there are no uncommitted changes,
   untracked files, stashed changes or ignored files outside folders that tools
   recreate
+- every commit that was ever checked out in it is on a branch, a tag or the
+  default branch. A commit made on no branch keeps it, and so does one you
+  amended, rebased or reset away, since only Git's logs still know those. If the
+  worktree's own log is missing or incomplete, it stays. Git trims that log
+  after 90 days by default, so an older worktree may stay for that reason
 
 Its branch always stays, so `git worktree add` brings the worktree back. Files
 in folders that tools recreate, such as `node_modules`, `build` or `dist`, are
@@ -1271,14 +1276,27 @@ not kept.
 
 The daemon looks every 10 minutes and deletes one worktree at a time, with a
 rest after each.
-Turning the setting off stops it before the next one.
+Turning the setting off stops it before the next one. Before a worktree goes,
+the daemon writes the time, its path, its branch and its last commit in
+`${XDG_STATE_HOME:-$HOME/.local/state}/cagents/deleted-worktrees.log`. If it
+can't write there, the worktree stays.
 
-Everything is checked again right before the deletion. A program outside cagents
-that starts writing into the worktree in the moment Git deletes it can still
-lose what it writes. The daemon also can't see a container that has the folder
+Everything is checked again right before the deletion, and once more after the
+folder has been taken away: if anything was written in it meanwhile, the worktree
+is put back as it was. The daemon can't see a container that has the folder
 mounted, another user's programs, or another computer that shares the disk.
 Lock a worktree that any of these uses, with `git worktree lock`, or leave the
 setting off.
+
+### If a deletion is interrupted
+
+A worktree is deleted all at once. Its folder first gets a hidden name beside
+where it was (`.cagents-deleted-…`), so it is gone immediately and its files are
+deleted in the background, however many there are. If the daemon stops or the
+computer loses power before that begins, the worktree is put back whole. If it
+had begun, and what a snapshot keeps was already safely on the disk, the daemon
+deletes the rest. Either happens by itself the next time the daemon looks at the
+project.
 
 ### Restore what a removal kept
 
