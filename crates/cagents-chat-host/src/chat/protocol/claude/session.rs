@@ -696,6 +696,8 @@ impl Claude {
             return None;
         }
         let id = self.turn_prompt.clone()?;
+        let native_stop = std::mem::take(&mut self.stop_marked);
+        let stopped = native_stop || self.interruption == Some(StopProgress::Accepted);
         let mut step = Step::default();
         self.retire_turn_submission(&mut step);
         self.send_now_request = None;
@@ -705,14 +707,30 @@ impl Claude {
             .as_ref()
             .is_some_and(|compact| compact.prompt == id)
         {
+            use crate::agent_execution::CompactionOutcome::{Failed, Unconfirmed};
             self.tracked_compaction = None;
-            step.compaction = Some(crate::agent_execution::CompactionOutcome::Unconfirmed(
-                "Claude went idle without confirming compaction".into(),
-            ));
+            step.compaction = Some(if stopped {
+                Failed("Claude compaction was interrupted".into())
+            } else {
+                Unconfirmed("Claude went idle without confirming compaction".into())
+            });
         }
         self.end_stream("", &mut step);
-        if self.interruption == Some(StopProgress::Accepted { reader: true }) {
-            step.events.push(Event::ReaderStopAccepted);
+        if stopped {
+            // Claude Code confirmed the Stop, or recorded it, and is at rest:
+            // the turn ended as one whose result says it was stopped.
+            let carriers = std::mem::take(&mut self.turn_carriers);
+            let stop = carriers.finish(format!("{id}:stopped"), Some(&id));
+            self.settle_stopped_turn(native_stop, &stop, &mut step);
+            self.ended_interrupted = true;
+            self.finish_without_result(
+                &id,
+                crate::notifications::Kind::Cancelled,
+                None,
+                chat::TURN_INTERRUPTED.into(),
+                &mut step,
+            );
+            return Some(step);
         }
         self.finish_without_result(
             &id,
@@ -998,7 +1016,7 @@ impl Claude {
     pub(super) fn stopping(&self) -> bool {
         self.activity.is_busy()
             && match self.interruption {
-                Some(StopProgress::Accepted { .. }) => true,
+                Some(StopProgress::Accepted) => true,
                 Some(StopProgress::Pending) => self.turn_start.is_started(),
                 None => false,
             }
@@ -1189,7 +1207,7 @@ impl Claude {
         let generation = self.attention_generation;
         // Either of two attempts can confirm Stop. Further presses
         // leave room for other controls if Claude never answers.
-        if matches!(self.interruption, Some(StopProgress::Accepted { .. }))
+        if self.interruption == Some(StopProgress::Accepted)
             || self
                 .controls
                 .values()
@@ -1235,7 +1253,6 @@ impl Claude {
         self.stop_requests.push_back(StopRequest {
             request_id: stop,
             generation,
-            reader: by == StopBy::Reader,
             in_courier_gap,
             held_message,
         });
@@ -1308,6 +1325,26 @@ impl Claude {
         self.controls
             .retain(|_, request| interrupt_generation(request) != Some(self.attention_generation));
     }
+    /// Ends the calls of the parent turn a Stop ended, and marks the stop in
+    /// the conversation where Claude Code's own record, `native`, didn't.
+    pub(super) fn settle_stopped_turn(
+        &mut self,
+        native: bool,
+        stop: &StopReceipt,
+        step: &mut Step,
+    ) {
+        self.settle_stopped_calls(None, step);
+        if native {
+            let generation = self.attention_generation;
+            self.controls
+                .retain(|_, request| interrupt_generation(request) != Some(generation));
+        } else {
+            self.save_stop(self.session_id.as_deref(), stop);
+            step.events
+                .push(Event::Item(chat::stopped_notice(stop.id.clone())));
+        }
+    }
+
     pub(super) fn save_stop(&self, session: Option<&str>, stop: &StopReceipt) {
         if let (Some(root), Some(session)) = (&self.saved_root, session)
             && let Err(error) = stop_markers::save(root, session, stop, self.saved_source.as_ref())
@@ -1316,11 +1353,11 @@ impl Claude {
         }
     }
 
-    pub(super) fn interrupt_accepted(&mut self, generation: u64, reader: bool, step: &mut Step) {
+    pub(super) fn interrupt_accepted(&mut self, generation: u64, step: &mut Step) {
         if let Some(ended) = self.deferred_attention.remove(&generation) {
             self.finish_deferred(generation, ended, true, step);
         } else if generation == self.attention_generation && self.interruption.is_some() {
-            self.interruption = Some(StopProgress::Accepted { reader });
+            self.interruption = Some(StopProgress::Accepted);
             if matches!(self.idle_result, Some(IdleResult::AwaitingStop)) {
                 self.idle_result = None;
                 if self.can_recover_idle_prompt() {

@@ -692,7 +692,7 @@ impl Claude {
                                 self.controls.retain(|_, other| {
                                     interrupt_generation(other) != Some(generation)
                                 });
-                                self.interrupt_accepted(generation, stop.reader, &mut step);
+                                self.interrupt_accepted(generation, &mut step);
                             }
                             self.settle_awaiting_courier(&mut step);
                             return Ok(step);
@@ -1298,7 +1298,7 @@ impl Claude {
                 // acknowledgement when the result gives no explicit verdict.
                 let stopped = !made_way
                     && (native_stop
-                        || (matches!(interruption, Some(StopProgress::Accepted { .. }))
+                        || (interruption == Some(StopProgress::Accepted)
                             && frame["terminal_reason"] != "completed"));
                 let result_id = frame["uuid"]
                     .as_str()
@@ -1350,16 +1350,7 @@ impl Claude {
                     });
                 }
                 if stopped {
-                    self.settle_stopped_calls(None, &mut step);
-                    if native_stop {
-                        let generation = self.attention_generation;
-                        self.controls
-                            .retain(|_, request| interrupt_generation(request) != Some(generation));
-                    } else {
-                        self.save_stop(self.session_id.as_deref(), &stop);
-                        step.events
-                            .push(Event::Item(chat::stopped_notice(stop.id.clone())));
-                    }
+                    self.settle_stopped_turn(native_stop, &stop, &mut step);
                 }
                 if had_turn || frame["uuid"].as_str().is_some() {
                     TurnBoundary::Settled.publish(&mut step.events);

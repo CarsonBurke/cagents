@@ -1279,6 +1279,64 @@ fn a_run_asked_to_stop_does_not_go_on_after_a_cut() {
     }
 }
 
+fn crashed() -> ResultSummary {
+    ResultSummary {
+        diagnostic: Some(crate::agent_execution::ProviderExit::Status(3).diagnostic()),
+        ..said("Half of it.", 1, 1)
+    }
+}
+
+/// A provider that ends with a failure instead of confirming a stop did what
+/// it was asked. One that refused to stop, or nobody asked to, failed.
+#[test]
+fn a_run_asked_to_stop_is_cancelled_when_its_provider_exits_instead() {
+    for (asked, refused, expected) in [
+        (true, false, State::Cancelled),
+        (true, true, State::Failed),
+        (false, false, State::Failed),
+    ] {
+        let (mut registry, _directory, spawn) = fixture();
+        let (run, _queued) = at_work(&mut registry, &spawn);
+        let chat = chat(&registry, run);
+        if asked {
+            registry.ask_agent_to_stop(chat, true).unwrap();
+        }
+        if refused {
+            registry.ask_agent_to_stop(chat, false).unwrap();
+        }
+        report(&mut registry, run, State::Failed, crashed(), 6);
+        let ended = registry.agent_run(run).unwrap();
+        assert_eq!(ended.state, expected);
+        // How the process ended stays known either way.
+        assert_eq!(ended.result, crashed());
+    }
+
+    // A failure the provider reports itself is no exit.
+    let (mut registry, _directory, spawn) = fixture();
+    let (run, _queued) = at_work(&mut registry, &spawn);
+    registry
+        .ask_agent_to_stop(chat(&registry, run), true)
+        .unwrap();
+    let result = ResultSummary {
+        diagnostic: Some("API Error: Connection error.".into()),
+        ..crashed()
+    };
+    report(&mut registry, run, State::Failed, result, 6);
+    assert_eq!(registry.agent_run(run).unwrap().state, State::Failed);
+}
+
+/// Nor does a crash keep the turn an update stopped from going on after it.
+#[test]
+fn a_run_an_update_stopped_goes_on_though_its_provider_exits() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (run, queued) = at_work(&mut registry, &spawn);
+    let agent = registry.agent_run(run).unwrap().agent;
+    registry.mark_update_suspension(agent, 5).unwrap();
+    report(&mut registry, run, State::Failed, crashed(), 6);
+    assert_carries_on(&registry, &registry.agent_run(run).unwrap(), queued);
+    assert!(registry.agent_run_resumes_after_update(run).unwrap());
+}
+
 fn stop_kept(registry: &Registry, run: RunId) -> u8 {
     registry
         .db
@@ -1329,6 +1387,59 @@ fn a_run_from_before_stops_were_kept_can_be_asked_to_stop() {
         registry.ask_agent_to_stop(chat, asked).unwrap();
         assert_eq!(stop_kept(&registry, run), u8::from(asked));
     }
+}
+
+/// Nobody is known to have stopped it, so it ends as its provider did.
+#[test]
+fn a_run_from_before_stops_were_kept_is_not_taken_for_a_stopped_one() {
+    for (stopping, state, result, said) in [
+        (
+            false,
+            State::Failed,
+            crashed(),
+            crashed().diagnostic.unwrap(),
+        ),
+        (
+            true,
+            State::Cancelled,
+            ResultSummary::default(),
+            super::super::STOPPED_WITH_DAEMON.to_owned(),
+        ),
+    ] {
+        let (mut registry, directory, spawn) = fixture();
+        let (run, _queued) = at_work(&mut registry, &spawn);
+        drop(registry);
+        let path = directory.path().join("model.sqlite3");
+        crate::host::model::schema::downgrade(&path, 65).unwrap();
+        let mut registry = Registry::at(&path).unwrap();
+        if stopping {
+            registry.set_stopping();
+        }
+        report(&mut registry, run, state, result, 6);
+        let ended = registry.agent_run(run).unwrap();
+        assert_eq!(ended.state, state);
+        assert_eq!(ended.result.diagnostic, Some(said));
+    }
+}
+
+/// Nor does not knowing keep the turn an update stopped from going on after it.
+#[test]
+fn a_run_from_before_stops_were_kept_goes_on_after_an_update_though_its_provider_exits() {
+    let (mut registry, directory, spawn) = fixture();
+    let (run, queued) = at_work(&mut registry, &spawn);
+    let agent = registry.agent_run(run).unwrap().agent;
+    drop(registry);
+    let path = directory.path().join("model.sqlite3");
+    crate::host::model::schema::downgrade(&path, 65).unwrap();
+    let mut registry = Registry::at(&path).unwrap();
+    assert_eq!(stop_kept(&registry, run), STOP_NOT_KNOWN);
+    assert_eq!(
+        registry.mark_update_suspension(agent, 5).unwrap(),
+        Some(run)
+    );
+    report(&mut registry, run, State::Failed, crashed(), 6);
+    assert_carries_on(&registry, &registry.agent_run(run).unwrap(), queued);
+    assert!(registry.agent_run_resumes_after_update(run).unwrap());
 }
 
 /// An older daemon would send a cut off run on as one a limit stopped.

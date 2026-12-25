@@ -705,7 +705,10 @@ pub(super) fn cut_off(
     went_down: bool,
     now_ms: u64,
 ) -> Result<Option<Run>, ExecutionError> {
-    if run.provider_key.is_none() || continuation_forgone(tx, run.id)? || stop_asked(tx, run.id)? {
+    if run.provider_key.is_none()
+        || continuation_forgone(tx, run.id)?
+        || stop_not_ruled_out(tx, run.id)?
+    {
         return Ok(None);
     }
     let agent = read_agent(tx, run.agent)?;
@@ -873,11 +876,20 @@ thread_local! {
     static WENT_DOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether someone asked that `run` stop, or [may have](STOP_NOT_KNOWN), which
-/// it had not when last heard of.
+/// Whether someone is known to have asked that `run` stop, which it had not
+/// when last heard of.
 pub(super) fn stop_asked(db: &Connection, run: RunId) -> Result<bool, ExecutionError> {
     Ok(db.query_row(
-        "SELECT stop_asked FROM agent_runs WHERE id = ?1",
+        "SELECT stop_asked = 1 FROM agent_runs WHERE id = ?1",
+        [run.to_string()],
+        |row| row.get(0),
+    )?)
+}
+
+/// Whether someone asked that `run` stop, or [may have](STOP_NOT_KNOWN).
+fn stop_not_ruled_out(db: &Connection, run: RunId) -> Result<bool, ExecutionError> {
+    Ok(db.query_row(
+        "SELECT stop_asked != 0 FROM agent_runs WHERE id = ?1",
         [run.to_string()],
         |row| row.get(0),
     )?)
@@ -930,7 +942,10 @@ pub(super) fn cut_and_over(
     went_down: bool,
     now_ms: u64,
 ) -> Result<Option<String>, ExecutionError> {
-    if run.provider_key.is_none() || continuation_forgone(db, run.id)? || stop_asked(db, run.id)? {
+    if run.provider_key.is_none()
+        || continuation_forgone(db, run.id)?
+        || stop_not_ruled_out(db, run.id)?
+    {
         return Ok(None);
     }
     let agent = read_agent(db, run.agent)?;

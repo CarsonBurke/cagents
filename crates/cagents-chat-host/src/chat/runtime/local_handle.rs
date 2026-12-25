@@ -585,6 +585,7 @@ impl LocalHandle {
                 let held = actor.native_holder.as_ref().filter(|_| !cancelled);
                 let memory = held.is_some_and(Holder::memory_exit);
                 let exit = held.and_then(Holder::provider_exit);
+                let held_status = exit.as_ref().and_then(|exit| exit.status);
                 // How a server ended changes what is said, not what becomes
                 // of its holder: that follows from the connection alone.
                 let unexpected_loss = !cancelled && (result.is_err() || memory);
@@ -846,7 +847,8 @@ impl LocalHandle {
                     super::execution::last_error_line(actor.stderr.make_contiguous());
                 for (run, update) in actor.execution.ended(
                     cancelled,
-                    exit,
+                    // A server a holder keeps is no child of this process.
+                    exit.or(held_status),
                     last_error.as_deref(),
                     usage,
                     without_usage,
