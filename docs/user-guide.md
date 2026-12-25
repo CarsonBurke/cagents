@@ -1796,10 +1796,15 @@ copies, Codex's independent configuration option, and keyring isolation.
 
 ### After you remove an account
 
-Close the chats and terminals that use an account before you remove it. Removing
-a Claude or Codex account signs it out and moves it to **Archived**. Its files
-stay on the computer it is on, where you can restore it and sign in again. If the
-account has saved chats, the dialog offers to
+Close the chats and terminals that use an account before you remove it. An agent
+that has no pane, such as one waiting for a free slot to start on the account, also
+keeps it from being removed. The refusal names the agent and its channel, says how
+many there are, and gives the command that closes it: `cagents agent close` works
+only from where the agent was started. Deleting its channel also ends an agent that
+has not started, within about 15 seconds, and closes the channel's chats and
+terminals. Removing a Claude or Codex account signs it out and
+moves it to **Archived**. Its files stay on the computer it is on, where you can
+restore it and sign in again. If the account has saved chats, the dialog offers to
 [copy them to another account](account-configuration.md#archiving-a-managed-account)
 of the same provider. For a linked home or an Antigravity account, the menu says
 **Forget** instead: that only takes it out of cagents, and its sign-in and files
@@ -2225,12 +2230,15 @@ starts work by itself: the messages return to the composer in the order you
 wrote them, above anything typed since, with their attachments. A message that
 reads **Sent** is already with the agent and can't be taken back. If Codex
 hadn't read it when you pressed **Stop**, the chat shows it again and says so,
-and it's yours to send again. What you write after pressing it goes once the
-turn has stopped: the composer then says **Send once it has stopped**. When the turn is stopped from another window, your phone
+and it's yours to send again. Newer versions of Oh My Pi give such a message
+back too; older ones still read it, and the chat says that. What you write
+after pressing it goes once the turn has stopped: the composer then says **Send
+once it has stopped**. When the turn is stopped from another window, your phone
 or the command line, the messages stay in the queue. They read **Waits for you
 after the stop** while it stops and **Waiting for you** once it has. **Send
 now** sends them then, and so does the next message you send, also one written
-while the turn is stopping. A turn that ends by itself sends the queue as usual.
+while the turn is stopping. A command such as `/compact` leaves them waiting. A
+turn that ends by itself sends the queue as usual.
 
 ### Branches and child agents
 
