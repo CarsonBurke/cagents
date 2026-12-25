@@ -36,7 +36,7 @@ const REVALIDATE_DEVICE: Duration = Duration::from_secs(10);
 const GATHER: Duration = Duration::from_millis(16);
 /// How long an image that could not be shown waits before another look, for
 /// a file an agent links before writing it.
-const RETRY: Duration = Duration::from_secs(5);
+pub(in crate::app::chat_ui) const RETRY: Duration = Duration::from_secs(5);
 /// How far outside the viewport an image starts loading.
 const ANTICIPATE: f32 = 600.0;
 
@@ -1518,7 +1518,7 @@ impl Cagents {
                         Some(path) => Gallery::figure(transcript, path, origin, handle),
                         None => Gallery::committed(transcript, &url, origin, handle),
                     };
-                    runtime.show_image(gallery);
+                    runtime.show_image(gallery, crate::interaction::key_pressed_control());
                     self.focus_image_viewer(target)
                 }
                 None => self.figure_command(target, id, Command::OpenSource),

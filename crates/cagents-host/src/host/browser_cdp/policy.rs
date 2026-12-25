@@ -8,7 +8,7 @@
 //! page to what the agent doesn't own: the browser process, other profiles,
 //! and the clipboard and selection the person shares with every page.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
@@ -295,6 +295,64 @@ fn disallowed_editing_command(params: &Value) -> Option<String> {
     })
 }
 
+/// `path` as the browser can open it, which runs elsewhere than the session
+/// whose working directory `directory` is.
+fn resolve(path: &str, directory: Option<&Path>) -> Result<PathBuf, String> {
+    match (Path::new(path), directory) {
+        (path, _) if path.is_absolute() => Ok(path.to_owned()),
+        (path, Some(directory)) => Ok(directory.join(path)),
+        (path, None) => Err(format!(
+            "{} is a relative path, and this connection has no working directory to take it from; give an absolute path",
+            path.display()
+        )),
+    }
+}
+
+/// Where a command's parameters name files, or a directory, on disk.
+pub(super) struct NamedPaths {
+    pointer: &'static str,
+    directory: bool,
+}
+
+/// Which paths `method` names, if it names any.
+pub(super) fn named_paths(method: &str) -> Option<NamedPaths> {
+    let (pointer, directory) = match method {
+        "DOM.setFileInputFiles" | "Page.handleFileChooser" => ("/files", false),
+        "Input.dispatchDragEvent" => ("/data/files", false),
+        "Page.setDownloadBehavior" | "Browser.setDownloadBehavior" => ("/downloadPath", true),
+        _ => return None,
+    };
+    Some(NamedPaths { pointer, directory })
+}
+
+impl NamedPaths {
+    /// Why the first path in `params` that is not what the command needs is
+    /// refused, where the page would ignore it. This asks the disk, which
+    /// can hang, so it is never called holding the hub.
+    pub(super) fn fault(&self, params: &Value, directory: Option<&Path>) -> Option<String> {
+        if self.directory && params.get("behavior").and_then(Value::as_str) != Some("allow") {
+            return None;
+        }
+        let paths = match params.pointer(self.pointer)? {
+            Value::Array(paths) => paths.as_slice(),
+            path => std::slice::from_ref(path),
+        };
+        paths.iter().find_map(|path| {
+            let path = resolve(path.as_str()?, directory).ok()?;
+            match path.metadata() {
+                Ok(found) if self.directory && !found.is_dir() => {
+                    Some(format!("{} is not a directory", path.display()))
+                }
+                Ok(found) if !self.directory && !found.is_file() => {
+                    Some(format!("{} is not a file", path.display()))
+                }
+                Ok(_) => None,
+                Err(error) => Some(format!("{}: {error}", path.display())),
+            }
+        })
+    }
+}
+
 /// The `Page.setDownloadBehavior` parameters that do what an agent's
 /// `Page.setDownloadBehavior` or `Browser.setDownloadBehavior` asks, for the
 /// pages of its own profile.
@@ -305,7 +363,8 @@ fn disallowed_editing_command(params: &Value) -> Option<String> {
 /// downloads back to the window, which saves each under a name of its own
 /// in the person's Downloads folder. So does `allowAndName`, which a page
 /// session can't ask for: its files are found by the path the
-/// `Browser.downloadProgress` event reports.
+/// `Browser.downloadProgress` event reports. Whether the path is a
+/// directory is [`NamedPaths::fault`]'s to say.
 pub(super) fn download_behavior(params: &Value, directory: Option<&Path>) -> Result<Value, String> {
     let behavior = params.get("behavior").and_then(Value::as_str);
     match behavior {
@@ -319,20 +378,7 @@ pub(super) fn download_behavior(params: &Value, directory: Option<&Path>) -> Res
     let Some(path) = params.get("downloadPath").and_then(Value::as_str) else {
         return Err("downloadPath is required to allow downloads".to_owned());
     };
-    let resolved = match (Path::new(path), directory) {
-        (resolved, _) if resolved.is_absolute() => resolved.to_owned(),
-        (relative, Some(directory)) => directory.join(relative),
-        (_, None) => {
-            return Err(format!(
-                "{path} is a relative path, and this connection has no working directory to take it from; give an absolute path"
-            ));
-        }
-    };
-    match resolved.metadata() {
-        Ok(metadata) if metadata.is_dir() => {}
-        Ok(_) => return Err(format!("{} is not a directory", resolved.display())),
-        Err(error) => return Err(format!("{}: {error}", resolved.display())),
-    }
+    let resolved = resolve(path, directory)?;
     let Some(resolved) = resolved.to_str() else {
         return Err(format!("{path} resolves to a path that is not UTF-8"));
     };
@@ -342,8 +388,8 @@ pub(super) fn download_behavior(params: &Value, directory: Option<&Path>) -> Res
 /// Gives a page the files an agent names: any file the agent can read, as a
 /// browser it drives outside cagents would be given. The browser runs in
 /// the person's window, not in the agent's directory, so a relative path is
-/// taken from the session's working directory and sent whole. A path that
-/// names no file is refused with why, where the page would ignore it.
+/// taken from the session's working directory and sent whole. Whether they
+/// are files is [`NamedPaths::fault`]'s to say.
 fn files_verdict(params: &Value, pointer: &str, directory: Option<&Path>) -> Verdict {
     let Some(files) = params.pointer(pointer) else {
         return Verdict::Forward;
@@ -359,20 +405,10 @@ fn files_verdict(params: &Value, pointer: &str, directory: Option<&Path>) -> Ver
         let Some(file) = file.as_str() else {
             return refuse("`files` must be a list of paths");
         };
-        let path = match (Path::new(file), directory) {
-            (path, _) if path.is_absolute() => path.to_owned(),
-            (path, Some(directory)) => directory.join(path),
-            (_, None) => {
-                return refuse(format!(
-                    "{file} is a relative path, and this connection has no working directory to take it from; give an absolute path"
-                ));
-            }
+        let path = match resolve(file, directory) {
+            Ok(path) => path,
+            Err(message) => return refuse(message),
         };
-        match path.metadata() {
-            Ok(metadata) if metadata.is_file() => {}
-            Ok(_) => return refuse(format!("{} is not a file", path.display())),
-            Err(error) => return refuse(format!("{}: {error}", path.display())),
-        }
         let Some(path) = path.to_str() else {
             return refuse(format!("{file} resolves to a path that is not UTF-8"));
         };
@@ -387,8 +423,6 @@ fn files_verdict(params: &Value, pointer: &str, directory: Option<&Path>) -> Ver
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use super::*;
 
     fn decide(method: &str, params: Value) -> Verdict {
@@ -586,6 +620,9 @@ mod tests {
             path(work.join("../elsewhere.txt")),
             path(work.join("link.txt")),
         ]});
+        let fault =
+            |method: &str, params: &Value| named_paths(method).unwrap().fault(params, Some(&work));
+        assert_eq!(fault("DOM.setFileInputFiles", &given), None);
         assert_eq!(
             decide("DOM.setFileInputFiles", given),
             Verdict::Rewrite(sent)
@@ -601,6 +638,7 @@ mod tests {
             Verdict::Rewrite(accepted)
         );
         let dragged = json!({"type": "drop", "x": 1, "y": 1, "data": {"items": [], "dragOperationsMask": 1, "files": [elsewhere]}});
+        assert_eq!(fault("Input.dispatchDragEvent", &dragged), None);
         assert!(matches!(
             decide("Input.dispatchDragEvent", dragged),
             Verdict::Rewrite(_)
@@ -608,11 +646,9 @@ mod tests {
 
         // What names no file is refused with why.
         for file in [path(work.join("missing.txt")), path(work.join("nested"))] {
-            let params = json!({"files": [file]});
-            assert!(
-                matches!(decide("DOM.setFileInputFiles", params), Verdict::Refuse(_)),
-                "{file}"
-            );
+            let params = json!({"files": ["link.txt", file]});
+            let fault = fault("DOM.setFileInputFiles", &params).unwrap();
+            assert!(fault.starts_with(&file), "{fault}");
         }
         assert!(matches!(
             decide("DOM.setFileInputFiles", json!({"files": "upload.txt"})),
@@ -667,10 +703,20 @@ mod tests {
             Verdict::Rewrite(json!({"behavior": "deny"}))
         );
         // What names no directory is refused with why.
+        for method in ["Page.setDownloadBehavior", "Browser.setDownloadBehavior"] {
+            let fault = |behavior: &str, path: &str| {
+                named_paths(method).unwrap().fault(
+                    &json!({"behavior": behavior, "downloadPath": path}),
+                    Some(&work),
+                )
+            };
+            assert_eq!(fault("allow", "saved"), None);
+            assert!(fault("allow", "missing").is_some());
+            assert!(fault("allow", "file.txt").is_some());
+            assert_eq!(fault("default", "missing"), None);
+        }
         for params in [
             json!({"behavior": "allow"}),
-            json!({"behavior": "allow", "downloadPath": "missing"}),
-            json!({"behavior": "allow", "downloadPath": "file.txt"}),
             json!({"behavior": "sometimes", "downloadPath": "saved"}),
         ] {
             assert!(

@@ -1323,8 +1323,6 @@ impl Cagents {
                     .on_press_maybe(self.review_message(proposal))
                     .into(),
             ),
-            // Compact is one row, which would cut off all but the title.
-            false,
         )
     }
 

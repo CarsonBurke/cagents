@@ -18,6 +18,9 @@ const MAX_CODEX_LINE: usize = 256 * 1024;
 const MAX_CLAUDE_LINE: usize = 32 * 1024 * 1024;
 const MAX_READ: u64 = 8 * 1024 * 1024;
 const SCHEDULE_LOOKBACK: u64 = 256 * 1024;
+/// How Claude Code records its menu for a reached usage limit. It asks the
+/// model nothing, so it leaves the limit as what ended the turn.
+const LIMIT_MENU: &str = "<command-name>/rate-limit-options</command-name>";
 
 #[derive(Clone, Copy)]
 pub(super) enum Format {
@@ -46,6 +49,9 @@ pub(super) struct Edges {
     /// Whether this read's completion follows its latest such record.
     /// The live census still decides whether a turn started.
     pub claude_ordered_notice: bool,
+    /// Whether Claude went on, or the user stopped it, so that an error read
+    /// earlier is not what ended its turn.
+    pub claude_went_on: bool,
     pub last_scheduled_at: Option<u64>,
     pub notice: Option<Evidence>,
 }
@@ -218,6 +224,17 @@ impl Tails {
                                 edges.claude_input = true;
                                 edges.claude_ordered_notice = false;
                             }
+                            Some(Boundary::ClaudeWentOn) => {
+                                edges.claude_went_on = true;
+                                if edges
+                                    .notice
+                                    .as_ref()
+                                    .is_some_and(|notice| notice.kind == Kind::Failed)
+                                {
+                                    edges.notice = None;
+                                    edges.claude_ordered_notice = false;
+                                }
+                            }
                             Some(Boundary::Outcome(kind, identity)) => {
                                 edges.claude_ordered_notice = edges.claude_input;
                                 edges.notice = Some(Evidence {
@@ -260,6 +277,7 @@ fn main_codex_rollout(file: &File) -> io::Result<Option<bool>> {
 enum Boundary {
     Started,
     ClaudeInput { scheduled_at: Option<u64> },
+    ClaudeWentOn,
     Outcome(Kind, Option<String>),
 }
 
@@ -270,7 +288,7 @@ fn boundary(line: &[u8], format: Format, claude_session: Option<&str>) -> Option
             b"\"task_complete\"",
             b"\"turn_aborted\"",
         ],
-        Format::Claude => &[b"\"end_turn\"", b"\"user\""],
+        Format::Claude => &[b"\"assistant\"", b"\"user\""],
     };
     if !markers
         .iter()
@@ -283,6 +301,8 @@ fn boundary(line: &[u8], format: Format, claude_session: Option<&str>) -> Option
         Format::Codex if value["type"] == "event_msg" => {
             let kind = match value["payload"]["type"].as_str()? {
                 "task_started" => return Some(Boundary::Started),
+                // Codex ends a turn that failed the same way, with what failed it.
+                "task_complete" if value["payload"]["error"].is_object() => Kind::Failed,
                 "task_complete" => Kind::Succeeded,
                 "turn_aborted" => Kind::Cancelled,
                 _ => return None,
@@ -292,15 +312,31 @@ fn boundary(line: &[u8], format: Format, claude_session: Option<&str>) -> Option
             Some(Boundary::Outcome(kind, None))
         }
         Format::Claude if value["type"] == "user" => {
-            use crate::agent::claude::{begins_turn, root_input};
-            let scheduled_at = claude_session.and_then(|session| scheduled_run(&value, session));
-            (scheduled_at.is_some() || root_input(&value) || begins_turn(&value))
-                .then_some(Boundary::ClaudeInput { scheduled_at })
+            use crate::agent::claude::{begins_turn, root_input, stop_record};
+            let message = &value["message"];
+            if value["isSidechain"] != true && stop_record(message) {
+                Some(Boundary::ClaudeWentOn)
+            } else if message["content"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("<command-") && text.contains(LIMIT_MENU))
+            {
+                None
+            } else {
+                let scheduled_at =
+                    claude_session.and_then(|session| scheduled_run(&value, session));
+                (scheduled_at.is_some() || root_input(&value) || begins_turn(&value))
+                    .then_some(Boundary::ClaudeInput { scheduled_at })
+            }
         }
         Format::Claude if value["type"] == "assistant" && value["isSidechain"] != true => {
-            let kind = match value["message"]["stop_reason"].as_str()? {
-                "end_turn" => Kind::Succeeded,
-                _ => return None,
+            // Claude writes what kept it from answering, such as a reached
+            // usage limit, as a reply of its own.
+            let kind = if value["isApiErrorMessage"] == true {
+                Kind::Failed
+            } else if value["message"]["stop_reason"] == "end_turn" {
+                Kind::Succeeded
+            } else {
+                return Some(Boundary::ClaudeWentOn);
             };
             let identity = value["uuid"]
                 .as_str()
@@ -494,6 +530,13 @@ mod tests {
         let cancelled = tails.read(&file, Format::Codex).unwrap().unwrap();
         assert_eq!(cancelled.kind, Kind::Cancelled);
         assert_ne!(first.key, cancelled.key);
+        writeln!(
+            file,
+            r#"{{"type":"event_msg","payload":{{"type":"task_complete","error":{{"message":"stream disconnected"}}}}}}"#
+        )
+        .unwrap();
+        let failed = tails.read(&file, Format::Codex).unwrap().unwrap();
+        assert_eq!(failed.kind, Kind::Failed);
         // Restart is another census baseline, never replay of old backlog.
         assert!(
             Tails::default()
@@ -669,5 +712,41 @@ mod tests {
         let evidence = tails.read(&file, Format::Claude).unwrap().unwrap();
         assert_eq!(evidence.kind, Kind::Succeeded);
         assert_eq!(evidence.key, "claude:settled");
+    }
+
+    #[test]
+    fn an_error_claude_wrote_down_is_a_failure() {
+        let mut file = tempfile::tempfile().unwrap();
+        let mut tails = Tails::default();
+        assert!(tails.read(&file, Format::Claude).unwrap().is_none());
+        let mut error = serde_json::json!({
+            "type": "assistant", "uuid": "limit", "isSidechain": true,
+            "isApiErrorMessage": true, "error": "rate_limit",
+            "message": {"model": "<synthetic>", "stop_reason": "stop_sequence"}
+        });
+        writeln!(file, "{error}").unwrap();
+        assert!(tails.read(&file, Format::Claude).unwrap().is_none());
+        error["isSidechain"] = false.into();
+        writeln!(file, "{error}").unwrap();
+        let mut command = serde_json::json!({
+            "type": "user", "uuid": "menu", "message": {
+                "role": "user",
+                "content": format!("{LIMIT_MENU}\n<command-args></command-args>")
+            }
+        });
+        writeln!(file, "{command}").unwrap();
+        let edges = tails
+            .read_for_process(&file, Format::Claude, (1, 1))
+            .unwrap();
+        assert!(!edges.claude_input);
+        let evidence = edges.notice.unwrap();
+        assert_eq!(evidence.kind, Kind::Failed);
+        assert_eq!(evidence.key, "claude:limit");
+
+        // The user stops Claude after it went on.
+        error["uuid"] = "stopped".into();
+        command["message"]["content"] = "[Request interrupted by user]".into();
+        writeln!(file, "{error}\n{command}").unwrap();
+        assert!(tails.read(&file, Format::Claude).unwrap().is_none());
     }
 }

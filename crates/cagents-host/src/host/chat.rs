@@ -252,6 +252,31 @@ impl Record {
         )
     }
 
+    /// Keeps the clients of `previous` attached to this record, which is about
+    /// to take its place under the same ID and the same host lock: a window
+    /// that asked for nothing goes on showing the conversation. Their notices
+    /// start after `after_generation` of this record's actor.
+    fn carry_subscribers(&self, previous: &Self, after_generation: u64) {
+        // One stream at a time: both have the same lock rank.
+        let (subscribers, observations) = {
+            let previous = previous.stream();
+            (previous.subscribers.clone(), previous.observations.clone())
+        };
+        let mut stream = self.stream();
+        for (client, visible) in subscribers {
+            stream.subscribers.insert(client, visible);
+            stream.observations.insert(
+                client,
+                Observation {
+                    epoch: observations.get(&client).map_or(0, |known| known.epoch),
+                    after_generation,
+                    notified: false,
+                },
+            );
+        }
+        stream.handle.set_visible(stream.any_visible());
+    }
+
     /// Only the last visible subscriber leaving changes the actor's visibility.
     pub(super) fn detach(&mut self, client: ClientId) -> bool {
         self.stream().detach(client)
@@ -2407,10 +2432,11 @@ pub(super) fn reopen_codex_terminal(
                 "The resumed Codex conversation has no shared server for its terminal",
             ));
         }
+        // The thread, which this resumes, holds the mode its chat is in.
         let recipe = session
             .launch
-            .terminal_recipe()
-            .expect("checked terminal recipe");
+            .terminal_recipe_with_permission_mode(None)
+            .map_err(unavailable)?;
         let owners = paired_close::Owners::capture(&state, record)?;
         let closing = capacity::Reservation::closing(host, &mut state, &session)?;
         (owners, closing, session, recipe)
@@ -2981,11 +3007,16 @@ impl RetainedStart {
         {
             action();
         }
+        let patience = if self.upgrade_restart {
+            OPENING_IN_UPDATE
+        } else {
+            opening_patience(host, self.source.id)
+        };
         let ready = confirm_saved_conversation(
             &self.handle,
             &self.expected,
             true,
-            Instant::now() + Duration::from_secs(15),
+            Instant::now() + patience,
             || {
                 crate::daemon::termination_requested()
                     || host
@@ -3151,6 +3182,29 @@ fn saved_conversation_status(
         }
     }
     None
+}
+
+/// How long a provider may take to open a saved conversation. A long one is
+/// read whole first, and the actor watches that: it fails a provider that says
+/// nothing for a while, and this wait ends with it. So this only has to end
+/// before the client that asked stops waiting for the reply; see
+/// `CHAT_ATTACH_TIMEOUT` in `chat::client`.
+const OPENING_SAVED: Duration = Duration::from_secs(55);
+/// The same for the successor of an automatic account switch, whose client has
+/// already waited up to `ACCOUNT_SWITCH_PATIENCE` for the original.
+const OPENING_MOVED: Duration = Duration::from_secs(25);
+/// The same while an update restores its conversations one after another. No
+/// window can connect meanwhile, and the update counts 30 seconds for each.
+const OPENING_IN_UPDATE: Duration = Duration::from_secs(15);
+
+/// How long to wait for conversation `id` to open, by who waits for it.
+fn opening_patience(host: &SharedHost, id: TerminalId) -> Duration {
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    if state.account_moves.values().any(|moved| *moved == id) {
+        OPENING_MOVED
+    } else {
+        OPENING_SAVED
+    }
 }
 
 /// With `require_ready`, confirmation also waits for the provider to answer
@@ -3609,6 +3663,15 @@ pub(super) fn settle_fresh_automation(
     };
     if !handle.is_completed() {
         return Err("The automation provider has not confirmed its stop".into());
+    }
+    if handle.awaits_close() {
+        // Its provider exited by itself. Only a close makes the helper publish
+        // the conversation's end, which its retirement and the transcript
+        // below are read from.
+        handle.decide_detached_work(super::agent_execution::detached_work_on_close(
+            host, source.id,
+        ));
+        handle.close_for_resume()?;
     }
     if handle.actor_identity().is_none() {
         // A completed local worker can still own a detached Codex app-server

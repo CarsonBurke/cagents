@@ -13,9 +13,10 @@
 use super::*;
 use crate::design::list;
 use crate::pull_request_observations::Observations;
+use crate::ui_controls::ReferenceState;
 use crate::work::{
-    Check, ConversationPullRequest, ConversationPullRequests, ConversationWorktree,
-    TranscriptCoverage,
+    Check, ConversationIssue, ConversationPullRequest, ConversationPullRequests,
+    ConversationWorktree, TranscriptCoverage,
 };
 use cagents_ui_transcript::chat_ui::pull_request_links::{
     conversation_evidence_at, conversation_read_at,
@@ -26,6 +27,9 @@ use cosmic::iced::futures::SinkExt;
 /// A pull request lists this many of its checks beneath its row, the ones
 /// most in need of attention first, before pointing at the rest on GitHub.
 const CHECKS_SHOWN: usize = 6;
+/// A run's page lists this many of the issues its chat named, the latest
+/// first, and counts the rest.
+const RUN_ISSUES_SHOWN: usize = 6;
 /// While GitHub cannot be reached, a row checked longer ago than this says
 /// when it was.
 const STALE_AFTER_MS: u64 = 5 * 60 * 1000;
@@ -307,6 +311,9 @@ impl State {
                     [state_until, evidence_until]
                 })
                 .flatten()
+                .chain(list.issues.iter().map(|issue| {
+                    ReferenceState::Issue(issue.state).holds_until(issue.observed_at_unix_ms)
+                }))
                 .filter(|&until| until > now && until != u64::MAX)
                 .min()
         });
@@ -598,17 +605,19 @@ impl State {
     /// it was says it, or `None` while that is not read, or while what its
     /// transcript names is not settled as pull requests or as nothing.
     ///
-    /// Its rows keep the daemon's order, strongest relation first, for the
-    /// reader wants what the run made before what it touched.
+    /// Issues it named are shown even then: they may be all a run that looks
+    /// for bugs leaves behind. Its rows keep the daemon's order, strongest
+    /// relation first, for the reader wants what the run made before what it
+    /// touched.
     pub(super) fn run_work(&self) -> Option<crate::automation_ui::RunWork> {
         let list = self.list.as_deref().filter(|list| !unread(list))?;
-        if list.pull_requests.is_empty()
+        let unsettled = list.pull_requests.is_empty()
             && list.worktrees.is_empty()
             && matches!(
                 list.transcript,
                 TranscriptCoverage::Complete | TranscriptCoverage::Partial
-            )
-        {
+            );
+        if unsettled && list.issues.is_empty() {
             return None;
         }
         let items = self
@@ -618,8 +627,15 @@ impl State {
             .collect();
         Some(crate::automation_ui::RunWork {
             items,
+            issues: list
+                .issues
+                .iter()
+                .take(RUN_ISSUES_SHOWN)
+                .map(|issue| run_issue(list, self.held_at, issue))
+                .collect(),
+            more_issues: list.issues.len().saturating_sub(RUN_ISSUES_SHOWN),
             note: coverage_note(&list.transcript),
-            unknown: matches!(list.transcript, TranscriptCoverage::Unavailable { .. }),
+            unknown: unsettled || matches!(list.transcript, TranscriptCoverage::Unavailable { .. }),
         })
     }
 
@@ -658,6 +674,34 @@ impl State {
     /// Whether the Work section lists anything.
     pub(super) fn lists_work(&self) -> bool {
         self.work_count > 0
+    }
+}
+
+/// `issue` as a run's page says it, without a state no recent read confirms.
+fn run_issue(
+    list: &ConversationPullRequests,
+    now: u64,
+    issue: &ConversationIssue,
+) -> crate::automation_ui::NamedIssue {
+    let own = list
+        .repository
+        .as_ref()
+        .is_some_and(|own| own.same_repository(&issue.repository));
+    let number = if own {
+        format!("#{}", issue.number)
+    } else {
+        format!("{}#{}", repository_label(&issue.repository), issue.number)
+    };
+    let state = ReferenceState::Issue(issue.state);
+    let state = (state.holds_until(issue.observed_at_unix_ms) > now).then_some(state);
+    crate::automation_ui::NamedIssue {
+        title: issue.title.clone(),
+        facts: match state {
+            Some(state) => format!("{number} · {}", state.label()),
+            None => number,
+        },
+        state,
+        url: issue.url.clone(),
     }
 }
 

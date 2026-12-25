@@ -339,7 +339,7 @@ fn keys_go_to_the_selection_used_last() {
 }
 
 #[test]
-fn tab_never_stops_on_the_preview() {
+fn tab_stops_at_the_previews_links_and_never_at_its_text() {
     struct Stops(usize);
     impl Operation for Stops {
         fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
@@ -364,7 +364,10 @@ fn tab_never_stops_on_the_preview() {
     );
     let mut stops = Stops(0);
     ui.operate(&preview.renderer, &mut stops);
-    assert_eq!(stops.0, 0, "nothing on screen would show the focus");
+    assert_eq!(
+        stops.0, 2,
+        "its links show the focus, and its text wouldn't"
+    );
 }
 
 #[test]

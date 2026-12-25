@@ -182,9 +182,20 @@ impl ClaudeOrdering {
             self.deferred = None;
         }
         let started = clear == Some(AttentionClear::TurnStarted);
-        if started || edges.claude_input {
+        let failed = |notice: &Option<crate::notifications::Evidence>| {
+            notice
+                .as_ref()
+                .is_some_and(|notice| notice.kind == crate::notifications::Kind::Failed)
+        };
+        // A start whose input was already read belongs to the turn that a held
+        // failure may have ended.
+        if (started && !self.idle_input)
+            || edges.claude_input
+            || (edges.claude_went_on && failed(&self.deferred))
+        {
             self.deferred = None;
         }
+        let new_failure = failed(&edges.notice);
         if started {
             self.fence = Some(if self.idle_input {
                 ClaudeFence::InputObservedIdle
@@ -192,12 +203,12 @@ impl ClaudeOrdering {
                 ClaudeFence::AwaitingInput
             });
         }
+        let exact_transcript =
+            edges.claude_transcript.is_some() && edges.claude_transcript == self.transcript;
         if let Some(fence) = self.fence {
             // A previous result can arrive on any poll after the census
             // reported a start. Returning to Idle without the record that
             // began the turn is still no evidence of which turn completed.
-            let exact_transcript =
-                edges.claude_transcript.is_some() && edges.claude_transcript == self.transcript;
             let ordered = if edges.claude_input {
                 edges.claude_ordered_notice
             } else {
@@ -234,13 +245,27 @@ impl ClaudeOrdering {
                 });
             }
         }
+        if new_failure {
+            // Claude can carry on past an error it wrote down, and the census
+            // can lag behind the transcript. The error ended the turn only if
+            // Claude is at rest on a later poll and has not gone on.
+            if let Some(notice) = edges.notice.take()
+                && (!edges.claude_input || edges.claude_ordered_notice)
+            {
+                self.deferred = Some(notice);
+            }
+        } else if edges.notice.is_some() {
+            self.deferred = None;
+        } else if exact_transcript && state.at_rest() {
+            edges.notice = self.deferred.take();
+        }
         if !state.at_rest() || edges.notice.is_some() {
             self.idle_input = false;
         }
         if state.at_rest() && edges.claude_input {
             // A root input can reach disk before the census shows Working.
             // Retain it as ordering evidence without treating it as a start.
-            self.idle_input = !edges.claude_ordered_notice;
+            self.idle_input = !edges.claude_ordered_notice || new_failure;
         }
         edges.notice
     }
@@ -908,6 +933,96 @@ mod tests {
             );
             assert!(observe(ActivityState::Idle).attention.is_none(), "{name}");
         }
+    }
+
+    #[test]
+    fn claude_terminal_reports_a_failure_only_once_claude_rests() {
+        use crate::notifications::Kind;
+        use std::io::Write;
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let process = process(&root, root.join("unused-census"));
+        let id = "00000000-0000-4000-8000-000000000003";
+        let path = claude_fixture_transcript(&root, id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut transcript = std::fs::File::create(path).unwrap();
+        let observer = Observer::new();
+        let entry = cached_account(&observer, &process, ActivityState::Idle, "Fixture");
+        let observe = |state| {
+            observe_cached_claude(&observer, &entry, &process, id, state)
+                .attention
+                .map(|notice| (notice.kind, notice.key))
+        };
+        let mut append = |frame: serde_json::Value| writeln!(transcript, "{frame}").unwrap();
+        let input = |id| {
+            serde_json::json!({
+                "type": "user", "uuid": id, "message": {"role": "user", "content": "Go on"}
+            })
+        };
+        let error = |id| {
+            serde_json::json!({
+                "type": "assistant", "uuid": id, "isApiErrorMessage": true,
+                "message": {"stop_reason": "stop_sequence"}
+            })
+        };
+        let result = |id| {
+            serde_json::json!({
+                "type": "assistant", "uuid": id, "message": {"stop_reason": "end_turn"}
+            })
+        };
+
+        // Claude recovers from an error and finishes the turn.
+        assert_eq!(observe(ActivityState::Idle), None);
+        append(input("first"));
+        append(error("recovered-from"));
+        assert_eq!(observe(ActivityState::Working), None);
+        append(result("finished"));
+        assert_eq!(
+            observe(ActivityState::Working),
+            Some((Kind::Succeeded, "claude:finished".into()))
+        );
+        assert_eq!(observe(ActivityState::Idle), None);
+
+        // An error ends the turn.
+        append(input("second"));
+        append(error("limit"));
+        assert_eq!(observe(ActivityState::Working), None);
+        assert_eq!(observe(ActivityState::Working), None);
+        assert_eq!(
+            observe(ActivityState::Idle),
+            Some((Kind::Failed, "claude:limit".into()))
+        );
+        assert_eq!(observe(ActivityState::Idle), None);
+
+        // The census still says Idle when Claude hits an error and recovers.
+        append(input("lagging"));
+        append(error("lagging-error"));
+        assert_eq!(observe(ActivityState::Idle), None);
+        assert_eq!(observe(ActivityState::Working), None);
+        append(result("lagging-finished"));
+        assert_eq!(observe(ActivityState::Working), None);
+        assert_eq!(
+            observe(ActivityState::Idle),
+            Some((Kind::Succeeded, "claude:lagging-finished".into()))
+        );
+
+        // Claude goes on after an error, and then the user stops it.
+        append(input("stopped"));
+        append(error("stopped-error"));
+        assert_eq!(observe(ActivityState::Working), None);
+        append(serde_json::json!({
+            "type": "assistant", "uuid": "tool", "message": {"stop_reason": "tool_use"}
+        }));
+        assert_eq!(observe(ActivityState::Working), None);
+        assert_eq!(observe(ActivityState::Idle), None);
+
+        // The next message was sent before the failure could be told.
+        append(input("third"));
+        append(error("overtaken"));
+        append(input("fourth"));
+        assert_eq!(observe(ActivityState::Working), None);
+        assert_eq!(observe(ActivityState::Idle), None);
     }
 
     #[test]
