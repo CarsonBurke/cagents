@@ -98,7 +98,9 @@ checkout. Existing production/development sessions are unaffected by setup.
 If Cagents closes after a worktree was created and before its setup began, the
 next start says so in Notices and offers **Run setup**. It never runs setup by
 itself, commands still need trust, and dismissing the notice is remembered. A
-pull request checkout that changed since it was reviewed is not set up.
+worktree that was deleted since, or a pull request checkout that changed since it
+was reviewed, is not set up, here or on a device; the window says why. This is
+checked before copying and again before the commands are handed over.
 
 Creation requests retain `WorktreeSetupIntent`: the reviewed plan, primary
 checkout, Skip choice, and whether the setup was handled, which is to say handed

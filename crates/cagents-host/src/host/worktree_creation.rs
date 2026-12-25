@@ -20,10 +20,11 @@ use crate::{
         WorktreeProgressStage, release_vanished_worktree_creations,
     },
     worktree_creation::{self, Issue, MAX_OPERATIONS, MAX_OPERATIONS_BYTES, Operation, Progress},
+    worktree_setup::{SetupPlan, SetupPreparation},
 };
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         mpsc::{self, SyncSender},
@@ -322,8 +323,37 @@ impl Creations {
         }
     }
 
+    /// Sets up what `operation` created for the first window that asks. The
+    /// others are told that it was skipped, and nobody is once the worktree is
+    /// no longer what the journal says was created.
+    pub(in crate::host) fn prepare_setup(
+        &self,
+        operation: OperationId,
+        primary: &Path,
+        worktree: &Path,
+        plan: &SetupPlan,
+    ) -> Result<SetupPreparation, String> {
+        let store = self.opened(&mut lock(&self.journal))?;
+        if !self.take_setup(operation) {
+            return Ok(SetupPreparation {
+                skipped: true,
+                ..Default::default()
+            });
+        }
+        // Runs to its end without its window, since half of it would be left
+        // for a person to sort out.
+        worktree_creation::prepare_recorded_setup(
+            store.as_ref(),
+            operation,
+            primary,
+            worktree,
+            plan,
+            &CancellationToken::new(),
+        )
+    }
+
     /// Whether the caller is the first to set up what `operation` created.
-    pub(in crate::host) fn take_setup(&self, operation: OperationId) -> bool {
+    fn take_setup(&self, operation: OperationId) -> bool {
         match lock(&self.creations).get_mut(&operation) {
             Some(Creation::Finished { setup_waits, .. }) => std::mem::take(setup_waits),
             _ => false,
@@ -514,6 +544,26 @@ mod tests {
         }
     }
 
+    /// Records that `request` was created, for a reviewed pull request if
+    /// `reviewed`. Nothing is on disk, so that one is no longer as reviewed.
+    fn record(store: &StateStore, request: &CreateWorktreeRequest, reviewed: bool) {
+        let mut row = settled_setup_creation_fixture(request);
+        if reviewed {
+            let consent = PrWorktreeCreationConsent::new(
+                GitHubRepoKey::new("github.com", None, "o", "r").unwrap(),
+                request.branch.clone(),
+                Oid::parse("a".repeat(40)).unwrap(),
+                "origin".into(),
+                false,
+            );
+            row.payload["pr_checkout"] = serde_json::to_value(consent.unwrap()).unwrap();
+        }
+        store.begin_operation(&row).unwrap();
+        store
+            .resolve_operation(row.id, PendingOperationStatus::Applied)
+            .unwrap();
+    }
+
     #[test]
     fn a_follower_hears_each_stage_and_the_end_without_asking_again() {
         let directory = tempfile::tempdir().unwrap();
@@ -647,23 +697,8 @@ mod tests {
         let creations = Arc::new(Creations::at(directory.path().join(FILE_NAME)));
         let (plain, changed) = (request("plain"), request("changed"));
         let store = creations.opened(&mut lock(&creations.journal)).unwrap();
-        for request in [&plain, &changed] {
-            let mut row = settled_setup_creation_fixture(request);
-            if request == &changed {
-                let consent = PrWorktreeCreationConsent::new(
-                    GitHubRepoKey::new("github.com", None, "o", "r").unwrap(),
-                    ValidatedBranchName::parse("changed").unwrap(),
-                    Oid::parse("a".repeat(40)).unwrap(),
-                    "origin".into(),
-                    false,
-                );
-                row.payload["pr_checkout"] = serde_json::to_value(consent.unwrap()).unwrap();
-            }
-            store.begin_operation(&row).unwrap();
-            store
-                .resolve_operation(row.id, PendingOperationStatus::Applied)
-                .unwrap();
-        }
+        record(&store, &plain, false);
+        record(&store, &changed, true);
         creations.settle(&store).unwrap();
         assert!(creations.operations(false).unwrap().is_empty());
         assert_eq!(creations.operations(true).unwrap().len(), 2);
@@ -695,6 +730,37 @@ mod tests {
             answers(&plain),
             [(WorktreeOperationState::OutcomeUnknown, false); 3]
         );
+    }
+
+    /// The window that made it may be gone, and another asks a while later.
+    #[test]
+    fn a_waiting_setup_is_prepared_only_in_what_was_created() {
+        let directory = tempfile::tempdir().unwrap();
+        let creations = Creations::at(directory.path().join(FILE_NAME));
+        let store = creations.opened(&mut lock(&creations.journal)).unwrap();
+        let (changed, gone) = (request("changed"), request("gone"));
+        record(&store, &changed, true);
+        record(&store, &gone, false);
+        creations.settle(&store).unwrap();
+        for (request, reason) in [(&changed, "no longer matches"), (&gone, "deleted since")] {
+            let operation = request.operation_id;
+            if let Some(Creation::Finished { setup_waits, .. }) =
+                lock(&creations.creations).get_mut(&operation)
+            {
+                *setup_waits = true;
+            }
+            let plan = SetupPlan {
+                copy: Vec::new(),
+                commands: vec!["true".into()],
+                fingerprint: "b".repeat(64),
+            };
+            let prepare = || {
+                creations.prepare_setup(operation, &request.repository, &request.destination, &plan)
+            };
+            let refused = prepare().unwrap_err();
+            assert!(refused.contains(reason), "{refused}");
+            assert!(prepare().unwrap().skipped);
+        }
     }
 
     /// Any window's listing reads the journal again while one creation is

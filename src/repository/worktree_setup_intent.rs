@@ -18,6 +18,25 @@ pub struct WorktreeSetupIntent {
     pub handled: Option<bool>,
 }
 
+impl WorktreeOperationReport {
+    /// Whether the folder at the created worktree's path is the one this
+    /// creation made, rather than gone or made again since. None where the
+    /// filesystem doesn't say when a folder was made. An outcome other than
+    /// Created names no folder.
+    pub fn folder_stands(&self) -> Option<bool> {
+        let Some(WorktreeCreationOutcome::Created { worktree, .. }) = &self.outcome else {
+            return None;
+        };
+        match fs::metadata(&worktree.path) {
+            Ok(metadata) => {
+                worktree_birth_time(&metadata).map(|born| worktree.created_at_unix_ms == Some(born))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Some(false),
+            Err(_) => None,
+        }
+    }
+}
+
 /// Records that the setup of what `creation` made was handed over, or that the
 /// person won't have it, so that a restart doesn't offer it again. It changes
 /// nothing else, and leaves a row alone that isn't a settled creation or
@@ -129,6 +148,43 @@ mod tests {
             serde_json::from_str::<WorktreeSetupIntent>("{}").unwrap(),
             WorktreeSetupIntent::default()
         );
+    }
+
+    /// A worktree made again at the same path is another creation's, or none's.
+    #[test]
+    fn a_creation_knows_the_folder_it_made_from_a_later_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let request = CreateWorktreeRequest {
+            destination: directory.path().join("topic"),
+            ..request(directory.path())
+        };
+        let report = |created_at_unix_ms| WorktreeOperationReport {
+            operation_id: request.operation_id,
+            generation: 1,
+            request: Some(request.clone()),
+            state: WorktreeOperationState::Created,
+            outcome: Some(WorktreeCreationOutcome::Created {
+                worktree: WorktreeRecord {
+                    id: WorktreeId::new(),
+                    path: request.destination.clone(),
+                    created_at_unix_ms,
+                    head_oid: None,
+                    branch: None,
+                    detached: false,
+                    bare: false,
+                    lock: WorktreeLock::default(),
+                    prunable_reason: None,
+                },
+                warnings: Vec::new(),
+            }),
+            detail: String::new(),
+            created_at_unix_ms: 1,
+        };
+        assert_eq!(report(Some(1)).folder_stands(), Some(false), "gone");
+        fs::create_dir(&request.destination).unwrap();
+        let born = worktree_birth_time(&fs::metadata(&request.destination).unwrap());
+        assert_eq!(report(born).folder_stands(), born.map(|_| true));
+        assert_eq!(report(Some(1)).folder_stands(), born.map(|_| false));
     }
 
     /// Another version may open the journal next, or have written it.

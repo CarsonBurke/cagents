@@ -758,12 +758,27 @@ impl Cagents {
             tokio::time::sleep(delay).await;
             let target = worktree.clone();
             let result = tokio::task::spawn_blocking(move || {
-                let prepare =
-                    || worktree_creation::prepare_created_setup(operation, primary, target, plan);
-                match &journal {
-                    Some(journal) => hand_over_setup(journal, operation, prepare),
-                    None => prepare(),
+                let Some(journal) = journal else {
+                    return worktree_creation::prepare_created_setup(
+                        operation, primary, target, plan,
+                    );
+                };
+                let prepared = worktree_creation::prepare_recorded_setup(
+                    journal.as_ref(),
+                    operation,
+                    &primary,
+                    &target,
+                    &plan,
+                    &CancellationToken::new(),
+                );
+                // The person hears how it went, so a restart has nothing left
+                // to offer.
+                if let Err(error) =
+                    crate::repository::mark_worktree_setup_handled(journal.as_ref(), operation)
+                {
+                    tracing::warn!(%error, "couldn't record that a worktree's setup was handed over");
                 }
+                prepared
             })
             .await
             .map_err(|error| error.to_string())
@@ -1417,30 +1432,6 @@ fn load_worktree_refs_task(
         .and_then(|result| result);
         Message::WorktreeRefsLoaded { dialog, result }
     })
-}
-
-/// Prepares the setup of what the journal says `operation` created, and records
-/// that it was handed over: the person hears how it went, so a restart has
-/// nothing left to offer. A pull request checkout that is no longer what was
-/// reviewed is not set up.
-fn hand_over_setup(
-    journal: &crate::persistence::StateStore,
-    operation: OperationId,
-    prepare: impl FnOnce() -> Result<crate::worktree_setup::SetupPreparation, String>,
-) -> Result<crate::worktree_setup::SetupPreparation, String> {
-    use crate::repository::{WorktreeOperationState, mark_worktree_setup_handled};
-    let recorded = RepositoryService::system("git")
-        .recorded_worktree_creation(journal, operation)
-        .map_err(|error| error.to_string())?;
-    let prepared = match recorded {
-        Some(report) if report.state == WorktreeOperationState::Created => prepare(),
-        Some(report) => Err(report.detail),
-        None => Err("The worktree was deleted since.".into()),
-    };
-    if let Err(error) = mark_worktree_setup_handled(journal, operation) {
-        tracing::warn!(%error, "couldn't record that a worktree's setup was handed over");
-    }
-    prepared
 }
 
 /// Builds the canonical setup terminal recipe marked with
