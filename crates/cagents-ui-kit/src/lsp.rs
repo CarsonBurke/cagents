@@ -53,7 +53,7 @@ use async_lsp::{MainLoop, ServerSocket};
 use lsp_types::{notification, request};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::sync::Notify;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use url::Url;
 
@@ -2378,6 +2378,8 @@ use discovery::workspace_manifest;
 struct RetiringSession {
     task: tokio::task::JoinHandle<()>,
     process_group: Arc<PublishedGroup>,
+    /// See [`SessionHandle::stopped`].
+    stopped: watch::Receiver<()>,
 }
 
 #[derive(Default)]
@@ -2412,6 +2414,9 @@ struct SessionHandle {
     process_group: Arc<PublishedGroup>,
     /// The session task, so teardown can be awaited to completion.
     task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    /// Closes when the session task ends, however it ends. Unlike the join
+    /// handle, any number of callers can wait on it.
+    stopped: watch::Receiver<()>,
 }
 
 impl SessionHandle {
@@ -2442,6 +2447,7 @@ impl SessionHandle {
             .map(|task| RetiringSession {
                 task,
                 process_group: Arc::clone(&self.process_group),
+                stopped: self.stopped.clone(),
             })
     }
 }
@@ -2525,6 +2531,7 @@ async fn reap_sessions(sessions: Vec<RetiringSession>) {
     for RetiringSession {
         mut task,
         process_group,
+        ..
     } in sessions
     {
         if tokio::time::timeout_at(deadline, &mut task).await.is_ok() {
@@ -3697,6 +3704,25 @@ impl LspManager {
         }
     }
 
+    /// Waits until every server this manager has stopped using is gone,
+    /// without stopping or waiting for the ones still in use.
+    ///
+    /// The sessions stay with the manager, so an exit during the wait still
+    /// reaps them. Bounded by [`SESSION_REAP_TIMEOUT`], after which
+    /// [`reap_sessions`] kills what is left.
+    pub fn retired_servers_stopped(&self) -> impl Future<Output = ()> + Send + 'static {
+        let sessions: Vec<_> = self
+            .retiring
+            .iter()
+            .map(|session| session.stopped.clone())
+            .collect();
+        async move {
+            for mut stopped in sessions {
+                while stopped.changed().await.is_ok() {}
+            }
+        }
+    }
+
     /// Stops every session and hands back a future that awaits their
     /// teardown, owning everything that wait needs.
     ///
@@ -3816,10 +3842,12 @@ impl LspManager {
     fn retire_handle(&mut self, handle: SessionHandle) {
         if let Some(retiring) = handle.retire() {
             let process_group = Arc::clone(&retiring.process_group);
+            let stopped = retiring.stopped.clone();
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
                 self.retiring.push(RetiringSession {
                     task: runtime.spawn(reap_sessions(vec![retiring])),
                     process_group,
+                    stopped,
                 });
             } else {
                 retiring.process_group.kill();
@@ -3913,6 +3941,7 @@ impl LspManager {
             )));
         }
         let (tx, rx) = commands::channel();
+        let (running, stopped) = watch::channel(());
         let handle = SessionHandle {
             worktree: Arc::from(worktree.to_path_buf()),
             activity: Arc::new(Mutex::new(SessionActivity::default())),
@@ -3924,6 +3953,7 @@ impl LspManager {
             retirement: Arc::new(tokio::sync::Notify::new()),
             process_group: Arc::new(PublishedGroup::default()),
             task: Arc::new(Mutex::new(None)),
+            stopped,
         };
         let context = SessionContext {
             key: key.clone(),
@@ -3950,6 +3980,9 @@ impl LspManager {
             .task
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(runtime.spawn(async move {
+            // Declared first, so it is dropped after everything the session
+            // holds, its process included.
+            let _running = running;
             if let Some(barrier) = launch_barrier {
                 barrier.wait().await;
             }

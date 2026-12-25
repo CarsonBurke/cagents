@@ -2522,7 +2522,8 @@ impl Cagents {
         };
         let subject = self.deletion_subject(&target);
         // This window's language servers run in the worktree, and the daemon
-        // deletes nothing a program still runs in.
+        // deletes nothing a program still runs in. It is asked once they have
+        // stopped.
         if capture.device == removal_device_key() {
             let closed = self
                 .lsp_ui
@@ -2530,6 +2531,7 @@ impl Cagents {
                 .remove_captured_worktree(capture.lsp.clone());
             self.clear_removed_lsp_documents(&closed);
         }
+        let servers_stopped = self.lsp_ui.manager.retired_servers_stopped();
         let store = self.session.as_ref().map(SessionRuntime::operation_store);
         cosmic::task::future(async move {
             let release = move |subject: &Subject, done: &Done| {
@@ -2552,7 +2554,10 @@ impl Cagents {
                 }
             };
             let result = match subject {
-                Some(subject) => worktree_deletion::deleted(subject, consent, release).await,
+                Some(subject) => {
+                    servers_stopped.await;
+                    worktree_deletion::deleted(subject, consent, release).await
+                }
                 None => Err(Failure::retry("The project is no longer open.")),
             };
             Message::ProjectUi(Action::Deleted {

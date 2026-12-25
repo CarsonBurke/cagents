@@ -1686,6 +1686,50 @@ fn a_failed_deletion_gives_an_open_editor_its_language_server_back() {
     });
 }
 
+/// The daemon refuses to delete a worktree that a program still runs in, so
+/// the language server this window started there goes first.
+#[tokio::test]
+async fn a_deletion_is_asked_for_once_the_worktrees_language_server_has_stopped() {
+    use cosmic::iced::futures::StreamExt;
+
+    let (mut app, _root, target) = removal_lsp_app();
+    // It never closes its connection, so it goes on stopping for a while.
+    let (manager, server) = crate::lsp::test_support::progress_fixture().await;
+    app.lsp_ui.manager = manager;
+    let mut capture = app.capture_worktree_removal(&target);
+    capture.lsp = app
+        .lsp_ui
+        .manager
+        .capture_worktree_removal(server._root.path());
+    app.project_ui.deletions.insert(
+        target.worktree.unwrap(),
+        Deletion {
+            started_at: Instant::now(),
+            target: target.clone(),
+            // Refused before any daemon is asked, which takes no time.
+            consent: Consent::Device(None),
+            failure: None,
+        },
+    );
+
+    let task = app.run_worktree_deletion(target, capture);
+    let stopped = app.lsp_ui.manager.retired_servers_stopped();
+    let mut messages = iced::runtime::task::into_stream(task).expect("the deletion runs");
+    let message = tokio::time::timeout(Duration::from_secs(30), messages.next())
+        .await
+        .expect("the deletion answers");
+    assert!(matches!(
+        message,
+        Some(iced::runtime::Action::Output(cosmic::Action::App(
+            Message::ProjectUi(Action::Deleted { result: Err(_), .. })
+        )))
+    ));
+    tokio::time::timeout(Duration::ZERO, stopped)
+        .await
+        .expect("the server had stopped before the deletion was asked for");
+    app.lsp_ui.manager.begin_shutdown().await;
+}
+
 /// A window with session storage and one project at `repository` whose
 /// linked worktree is `linked`, both of them saved.
 pub(in crate::app) fn deletable_app(
