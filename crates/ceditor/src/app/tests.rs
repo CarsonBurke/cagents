@@ -7061,6 +7061,54 @@ fn renaming_a_folder_reopens_the_files_open_inside_it() {
     assert!(!expanded(&app, "sub"));
 }
 
+/// A folder that can't be read says so rather than look empty, and reads
+/// again when it is collapsed and expanded.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_folder_says_why_until_it_can_be_read() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (_directory, root) = plain_folder();
+    let locked = root.join("sub");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&locked).is_ok() {
+        // Running as a user permissions do not stop; nothing to observe.
+        return;
+    }
+    let mut app = editor();
+    let id = open_real_folder(&mut app, &root, None);
+    let folder = RepoPath::parse("sub").unwrap();
+    let toggle = |app: &mut Editor| {
+        let key = app
+            .tab(id)
+            .unwrap()
+            .navigation
+            .active_worktree()
+            .unwrap()
+            .clone();
+        let task = app.update(Message::Sidebar(SidebarAction::ToggleDirectory {
+            key,
+            path: folder.clone(),
+        }));
+        run_tasks(app, task);
+    };
+    let source = |app: &Editor| app.tab(id).unwrap().sidebar.source_control.clone().unwrap();
+    toggle(&mut app);
+    let failed = source(&app);
+    assert!(failed.ignored_directory_errors().contains_key(&folder));
+
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    toggle(&mut app);
+    toggle(&mut app);
+    let listed = source(&app);
+    assert!(listed.ignored_directory_errors().is_empty());
+    assert!(
+        listed
+            .files
+            .iter()
+            .any(|row| row.path.as_path() == Path::new("sub/b.txt"))
+    );
+}
+
 #[test]
 fn a_folder_another_tab_has_open_cannot_be_renamed_or_deleted() {
     let (_directory, root) = plain_folder();

@@ -23,6 +23,7 @@ impl SourceControlModel {
     pub fn directory_listing(key: ActiveWorktreeKey, listing: Arc<FolderListing>) -> Self {
         let mut model = Self::empty(key, SidebarDataState::Ready, true);
         model.files = file_rows_from_listing(&listing.files);
+        model.ignored_directory_errors = listing.folder_errors.clone();
         if !listing.query.is_empty() {
             model.file_search = FileSearch::Ready {
                 query: listing.query.clone(),
@@ -329,7 +330,8 @@ impl SourceControlModel {
         self.files_built
     }
 
-    /// The expanded ignored folders whose listing failed, with the reason.
+    /// The expanded folders whose listing failed, with the reason: a
+    /// checkout's ignored ones, or any of a folder project.
     pub fn ignored_directory_errors(&self) -> &BTreeMap<RepoPath, String> {
         &self.ignored_directory_errors
     }
@@ -347,7 +349,10 @@ impl SourceControlModel {
     /// Forgets every failed ignored-folder read; see
     /// [`Self::retry_ignored_directory`].
     pub fn retry_ignored_directories(&mut self) {
-        self.ignored_directory_errors.clear();
+        if !std::mem::take(&mut self.ignored_directory_errors).is_empty() {
+            // Nor does a folder project's listing hold these errors any more.
+            self.listing = None;
+        }
         self.source_snapshot = None;
         self.source_digest = None;
     }

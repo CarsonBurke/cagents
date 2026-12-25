@@ -12102,6 +12102,7 @@ fn a_listed_search_reports_where_it_stopped_without_inventing_matches() {
                 stopped: Some(SearchStop::Folders(3)),
                 skipped_folders: false,
             },
+            ..FileMatches::default()
         },
         "an unsearched folder is not a hidden match"
     );
@@ -12176,6 +12177,7 @@ fn a_search_reports_the_entries_it_stopped_after() {
                 stopped: Some(SearchStop::Entries(MAX_FILE_SEARCH_VISITS)),
                 skipped_folders: false,
             },
+            ..FileMatches::default()
         }
     );
 }
@@ -12296,6 +12298,79 @@ async fn a_file_that_could_not_be_opened_opens_on_try_again() {
         panic!("the file opens once it can be read");
     };
     assert_eq!(document.content.text(), "here\n");
+}
+
+/// A file that goes away between a folder's names and their kinds is left out,
+/// and anything else that keeps an entry from being told is still an error.
+#[test]
+fn an_entry_that_vanished_is_left_out_of_its_folder() {
+    let root = tempdir().unwrap();
+    std::fs::write(root.path().join("kept.txt"), "a").unwrap();
+    let handle = crate::fs_safety::Root::open(root.path()).unwrap();
+    assert_eq!(listed_entry(&handle, "gone.tmp".into()), Ok(None));
+    assert!(matches!(
+        listed_entry(&handle, "kept.txt".into()),
+        Ok(Some(file)) if file.path == Path::new("kept.txt") && !file.directory
+    ));
+    assert!(listed_entry(&handle, "../kept.txt".into()).is_err());
+}
+
+/// A folder already on screen keeps its rows when reading it again fails, and
+/// the reason goes with the next listing that answers.
+#[test]
+fn a_folder_whose_refresh_fails_keeps_its_rows_and_says_why() {
+    let card = CardId::new();
+    let mut runtime = RepositoryRuntime::new_directory(RepositoryView {
+        selected_file: None,
+        project: ProjectId::new(),
+        repository: "/notes".into(),
+        worktree: "/notes".into(),
+        reveal: None,
+    });
+    let entry = |path: &str, directory| RepositoryFile {
+        path: path.into(),
+        directory,
+        ..RepositoryFile::default()
+    };
+    let root = |runtime: &mut RepositoryRuntime| {
+        drop(runtime.load_files(card));
+        let identity = AsyncIdentity {
+            card,
+            worktree: "/notes".into(),
+            path: ".".into(),
+            generation: runtime.file_list_generation,
+        };
+        drop(runtime.update(RepositoryAction::FilesLoaded {
+            identity,
+            result: Ok(vec![entry("nested", true)]),
+        }));
+    };
+    let nested = |runtime: &mut RepositoryRuntime, result| {
+        let identity = AsyncIdentity {
+            card,
+            worktree: "/notes".into(),
+            path: "nested".into(),
+            generation: runtime.file_list_generation,
+        };
+        drop(runtime.update(RepositoryAction::DirectoryListed { identity, result }));
+    };
+    let child = Path::new("nested/child.txt");
+    let folder = RepoPath::parse("nested").unwrap();
+    root(&mut runtime);
+    drop(runtime.list_directory(card, "nested".into()));
+    nested(&mut runtime, Ok(vec![entry("nested/child.txt", false)]));
+    assert!(runtime.directory_errors().is_empty());
+
+    nested(&mut runtime, Err("Permission denied".into()));
+    root(&mut runtime);
+    assert!(runtime.file(child).is_some());
+    assert_eq!(
+        runtime.directory_errors().get(&folder).unwrap(),
+        "Permission denied"
+    );
+
+    nested(&mut runtime, Ok(vec![entry("nested/child.txt", false)]));
+    assert!(runtime.directory_errors().is_empty());
 }
 
 #[test]

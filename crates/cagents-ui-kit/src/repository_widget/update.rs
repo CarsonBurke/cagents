@@ -169,10 +169,20 @@ impl RepositoryRuntime {
                 let FileListState::Ready(files) = &mut self.files else {
                     return Task::none();
                 };
-                let Ok(entries) = result else {
-                    return Task::none();
-                };
                 let prefix = &identity.path;
+                let folder = RepoPath::parse(prefix).ok();
+                let entries = match result {
+                    Ok(entries) => entries,
+                    Err(error) => {
+                        if let Some(folder) = folder {
+                            self.directory_errors.insert(folder, error);
+                        }
+                        return Task::none();
+                    }
+                };
+                if let Some(folder) = &folder {
+                    self.directory_errors.remove(folder);
+                }
                 let kept_dirs: std::collections::HashSet<&Path> = entries
                     .iter()
                     .filter(|entry| entry.directory)

@@ -689,6 +689,8 @@ pub struct FolderListing {
     pub files: Vec<crate::repository_widget::RepositoryFile>,
     pub hidden: usize,
     pub coverage: crate::repository_widget::SearchCoverage,
+    /// The open folders that couldn't be read, with the reason.
+    pub folder_errors: BTreeMap<RepoPath, String>,
 }
 
 /// Immutable source-control data for one worktree.

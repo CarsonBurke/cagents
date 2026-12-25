@@ -143,6 +143,7 @@ impl RepositoryRuntime {
             line_height: 1.5,
             syntax_theme: crate::settings::SyntaxTheme::Auto,
             listed_directories: BTreeSet::new(),
+            directory_errors: BTreeMap::new(),
             file_search_generation: 0,
             file_search_cancel: CancellationToken::new(),
             auto_save_pending: None,
@@ -609,6 +610,19 @@ impl RepositoryRuntime {
         self.directory_listing_task(card, path)
     }
 
+    /// The expanded folders whose last listing failed, with the reason. One
+    /// that was listed before keeps its rows.
+    pub fn directory_errors(&self) -> &BTreeMap<RepoPath, String> {
+        &self.directory_errors
+    }
+
+    /// Lets [`Self::list_directory`] read a folder again whose listing failed.
+    pub fn retry_failed_directory(&mut self, path: &RepoPath) {
+        if self.directory_errors.remove(path).is_some() {
+            self.listed_directories.remove(path.as_path());
+        }
+    }
+
     /// Re-lists every directory the user has expanded.
     ///
     /// A refresh replaces the root listing; without this the tree would keep
@@ -701,6 +715,8 @@ impl RepositoryRuntime {
             }
             true
         });
+        self.directory_errors
+            .retain(|path, _| expanded.contains(path.as_path()));
         self.listed_directories = expanded;
         merged
     }

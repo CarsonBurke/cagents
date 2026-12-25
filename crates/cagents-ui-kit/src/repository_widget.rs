@@ -3452,6 +3452,8 @@ pub struct RepositoryRuntime {
     line_height: f32,
     syntax_theme: crate::settings::SyntaxTheme,
     listed_directories: BTreeSet<PathBuf>,
+    /// The folders among them whose last listing failed, with the reason.
+    directory_errors: BTreeMap<RepoPath, String>,
     file_search_generation: u64,
     file_search_cancel: CancellationToken,
     auto_save_pending: Option<(u64, u64)>,
@@ -4095,6 +4097,8 @@ pub struct FileMatches {
     /// A count of what was found, never an estimate of what was not.
     pub hidden: usize,
     pub coverage: SearchCoverage,
+    /// The open folders of a listing that couldn't be read, with the reason.
+    pub folder_errors: BTreeMap<RepoPath, String>,
 }
 
 impl From<names::Names> for FileMatches {
@@ -4110,6 +4114,7 @@ impl From<names::Names> for FileMatches {
                 .collect(),
             hidden: found.hidden,
             coverage: found.coverage,
+            folder_errors: BTreeMap::new(),
         }
     }
 }
@@ -4229,16 +4234,31 @@ pub fn load_directory_listing(root: &Path, relative: &Path) -> Result<Vec<Reposi
         if crate::repository::RepoPath::parse(&path).is_err() {
             continue;
         }
-        let metadata = crate::fs_safety::metadata_beneath(&handle_root, &path)
-            .map_err(|error| error.to_string())?;
-        files.push(RepositoryFile {
-            path,
-            directory: metadata.is_dir(),
-            ..RepositoryFile::default()
-        });
+        if let Some(file) = listed_entry(&handle_root, path)? {
+            files.push(file);
+        }
     }
     files.sort_by(|left, right| left.path.cmp(&right.path));
     Ok(files)
+}
+
+/// What a folder's listing says of one entry it named, or `None` once the
+/// entry is gone: a build's temporary file must not take the folder with it.
+fn listed_entry(
+    root: &crate::fs_safety::Root,
+    path: PathBuf,
+) -> Result<Option<RepositoryFile>, String> {
+    match crate::fs_safety::metadata_beneath(root, &path) {
+        Ok(metadata) => Ok(Some(RepositoryFile {
+            path,
+            directory: metadata.is_dir(),
+            ..RepositoryFile::default()
+        })),
+        Err(crate::fs_safety::ResolveError::Io {
+            not_found: true, ..
+        }) => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// Files beneath `root` on this computer whose paths contain `query`, as a
