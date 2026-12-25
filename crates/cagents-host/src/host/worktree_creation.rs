@@ -52,6 +52,9 @@ pub(in crate::host) struct Creations {
     /// one still on its way to here starts nothing. The oldest go first.
     unheard: Mutex<VecDeque<OperationId>>,
     followers: Mutex<BTreeMap<uuid::Uuid, SyncSender<()>>>,
+    /// Setups whose files are being copied, which [`Self::cancel`] stops.
+    /// Locked by itself.
+    setups: Mutex<HashMap<OperationId, CancellationToken>>,
     /// The journal's file, or this instance's own.
     #[cfg(test)]
     path: Option<PathBuf>,
@@ -107,6 +110,25 @@ impl Drop for TakenSetup<'_> {
             *setup = self.then;
         }
         self.creations.tell_followers();
+    }
+}
+
+/// Lets the setup of one creation be cancelled until it is dropped.
+pub(in crate::host) struct PreparingSetup<'a> {
+    creations: &'a Creations,
+    operation: OperationId,
+    token: CancellationToken,
+}
+
+impl PreparingSetup<'_> {
+    pub(in crate::host) fn token(&self) -> &CancellationToken {
+        &self.token
+    }
+}
+
+impl Drop for PreparingSetup<'_> {
+    fn drop(&mut self) {
+        lock(&self.creations.setups).remove(&self.operation);
     }
 }
 
@@ -364,6 +386,18 @@ impl Creations {
         })
     }
 
+    /// Has [`Self::cancel`] stop the setup the caller took, for as long as it
+    /// keeps the result.
+    pub(in crate::host) fn preparing(&self, operation: OperationId) -> PreparingSetup<'_> {
+        let token = CancellationToken::new();
+        lock(&self.setups).insert(operation, token.clone());
+        PreparingSetup {
+            creations: self,
+            operation,
+            token,
+        }
+    }
+
     /// How `operation` is going. A window that asks about one that isn't here
     /// is told so, and it stays that way.
     fn progress(&self, operation: OperationId) -> Progress {
@@ -409,8 +443,13 @@ impl Creations {
         Ok(progress)
     }
 
+    /// Stops the creation, or the setup of what it made. One that has ended
+    /// stays as it is, and a setup no window has begun still waits.
     pub(in crate::host) fn cancel(&self, operation: OperationId) -> Result<Progress, String> {
         self.open()?;
+        if let Some(token) = lock(&self.setups).get(&operation) {
+            token.cancel();
+        }
         if let Some(Creation::Running { token, .. }) = lock(&self.creations).get(&operation) {
             token.cancel();
         }
@@ -681,6 +720,29 @@ mod tests {
         assert!(waits(&creations).is_empty());
         assert!(lock(&creations.followers).is_empty());
         assert_eq!(creations.operations(true).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn cancelling_a_creation_that_ended_stops_the_setup_that_is_prepared() {
+        let directory = tempfile::tempdir().unwrap();
+        let creations = Creations::at(directory.path().join(FILE_NAME));
+        let [feature, other] = ["feature", "other"].map(|branch| {
+            let request = request(branch);
+            let operation = request.operation_id;
+            creations.run_for_test(request);
+            creations.finish_for_test(operation);
+            operation
+        });
+        // No window has begun it, so there is nothing to stop yet.
+        creations.cancel(feature).unwrap();
+        let copying = creations.preparing(feature);
+        let beside = creations.preparing(other);
+        assert!(!copying.token().is_cancelled());
+        creations.cancel(feature).unwrap();
+        assert!(copying.token().is_cancelled());
+        assert!(!beside.token().is_cancelled());
+        drop((copying, beside));
+        assert!(lock(&creations.setups).is_empty());
     }
 
     /// Any window's listing reads the journal again while one creation is

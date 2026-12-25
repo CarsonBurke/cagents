@@ -9,8 +9,10 @@ use crate::{
 };
 
 mod device;
+mod setup;
 
 pub(super) use device::DeviceCreations;
+pub(super) use setup::SetupRuns;
 
 pub(super) struct ActiveWorktreeOperation {
     project: ProjectId,

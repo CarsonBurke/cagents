@@ -186,6 +186,8 @@ pub(super) enum NoticeKey {
     DeviceRecreate(PathBuf),
     /// Worktrees whose deletion saved unsaved work, and bringing them back.
     WorktreeRestore(uuid::Uuid),
+    /// Copying setup files into the worktree this creation made.
+    WorktreeSetup(crate::model::OperationId),
     /// Reviewing a merged checkout before removing it.
     MergedWorktree(crate::model::WorktreeId),
     /// The window in this slot, which a switch to this one left open. It

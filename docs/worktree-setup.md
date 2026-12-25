@@ -118,6 +118,11 @@ copies and commands.
 A failed or cancelled preparation keeps the created worktree and any completed copies for inspection; it never automatically
 deletes work. Callers expose progress, errors and terminal cancellation.
 
+After creating a worktree, the app shows when copying takes longer than a
+second and offers Cancel, for a project on this computer and on a device. Cancel
+keeps the worktree and the files copied so far, and runs none of the setup
+commands. `cagents work setup run .` in the worktree finishes the setup.
+
 Preparation bounds config files to 64 KiB, configurations to 128 copy patterns
 and 32 commands, scans to 100,000 directory entries, copies to 10,000 files and
 individual files to 64 MiB. Exceeding a limit reports an error and keeps the
