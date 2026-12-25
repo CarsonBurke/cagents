@@ -1354,17 +1354,21 @@ and typing a city or region searches the known ones. The form shows when the
 schedule as entered runs next, in its timezone and, if that differs, in yours.
 
 Under **Instructions** you can choose a [saved command](#saved-commands) instead
-of writing them. Each run then follows the command as it is when the run starts,
-and the run's page names it. Only the instructions come from the command: the
-agent, its account and its permissions are the automation's own, so editing the
-command never lets the automation do more. **Enable** and **Run now** agree to
-the command as the page shows it: if it was changed since, nothing starts until
-you have read what it says now. That also goes for a run you started that is
-still waiting to begin. An answer to what a command asks counts only for
-that question. A command that runs on a pull request
-or an issue, or whose instructions name `{{repo}}`, can't run this way. If the
-command is removed or starts asking for something the automation doesn't give it,
-the next run doesn't start, and the automation pauses and says why.
+of writing them. Each run then follows the command, and the run's page names it.
+Only the instructions come from the command: the agent, its account and its
+permissions are the automation's own, so editing the command never lets the
+automation do more. **Enable** and **Run now** agree to the command as the page
+shows it: if it was changed since, nothing starts until you have read what it
+says now. That also goes for a run you started that is still waiting to begin.
+When you change the command yourself, or approve a change an agent asked for,
+cagents names the automations that follow it, and they go on with the new
+instructions. After any other change that reaches their instructions, the next
+run they start by themselves doesn't begin, and the automation pauses until you
+have read the command and enabled it again. An answer to what a command asks
+counts only for that question. A command that runs on a pull request or an
+issue, or whose instructions name `{{repo}}`, can't run this way. If the command
+is removed or starts asking for something the automation doesn't give it, the
+next run doesn't start, and the automation pauses and says why.
 
 **Permissions** lists what the chosen agent can be allowed, and says what
 becomes of a run that has to ask: nobody may be there, so it stops until you
@@ -1576,12 +1580,15 @@ cagents automation propose --request-id UUID --definition automation.json --wait
 ```
 
 The request appears in the chat that asked, above its message box, or above the
-terminal for an agent in one. The sidebar marks that chat as waiting for you. If the
-chat isn't open, the request has its own row under its project. You get one
+terminal for an agent in one. The sidebar marks that chat as waiting for you. If
+the chat isn't open, the request has its own row under its project. You get one
 notification, unless you turned those off. **Review request** opens **Approve
 scheduled work?** with the prompt, schedule, directory, channel, account, model,
-permissions and any command it runs first. Hidden characters are written out, such
-as `\u{200b}`. **Approve and enable** creates the automation; **Decline** creates
+permissions and any command it runs first. Hidden characters are written out,
+such as `\u{200b}`. For one that runs a [saved command](#saved-commands), the
+prompt is what the command says now, and approving agrees to exactly that: if
+the command changes before you decide, nothing is created until you have read it
+again. **Approve and enable** creates the automation; **Decline** creates
 nothing. The agent is told which you chose.
 
 ### Automations that answer permission prompts
@@ -1764,7 +1771,8 @@ accounts lets the daemon pick the account with the most usage to spare for
 the time left in its window; you can pin it to chosen accounts instead.
 A command's page lists its recent runs; press one to open its agent. It also
 names the [automations](#scheduled-automations) that run it, as does the
-question before it is removed.
+question before it is removed. Saving a change to the command changes what those
+automations are told too.
 Commands an agent asks to save wait under **Waiting for approval** until you
 approve or decline them.
 

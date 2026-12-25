@@ -1041,6 +1041,12 @@ With `"session_mode": "reuse"`, `"reuse_minutes": 30` starts a new
 chat once the last run finished 30 minutes ago, from 1 minute to 30
 days; leave it out to keep the chat for as long as it stays open.
 
+To run a saved command, leave `prompt` empty and add
+`"command": { "id": "COMMAND_ID", "input": "What it asks for" }`, with the ID
+from `cagents command list` and no `input` for a command that asks for nothing.
+cagents fills in the command's name, revision and instructions. An agent can
+propose one too: approving it agrees to the instructions the request shows.
+
 To answer permission prompts instead of running on a schedule, replace `schedule` with
 `"permission_prompt": { "scope": "everywhere" }`, or `"project"` for the
 definition's own project only.
