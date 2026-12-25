@@ -324,7 +324,10 @@ impl Cagents {
                 }
             }
             Some(CardRuntime::Chat(_)) => workspace_widget::FocusedPane::Chat,
-            Some(CardRuntime::PullRequests(_)) => workspace_widget::FocusedPane::Review,
+            // The review beneath a branch is out of reach.
+            Some(CardRuntime::PullRequests(pane)) if pane.branch.is_none() => {
+                workspace_widget::FocusedPane::Review
+            }
             Some(CardRuntime::Repository(runtime)) if runtime.shows_diff() => {
                 workspace_widget::FocusedPane::Review
             }
@@ -383,6 +386,7 @@ impl Cagents {
                 | pull_request_review::Action::Close
         ) {
             pane.pending_number = None;
+            pane.branch = None;
             // Opened again, it is seen again, and one the daemon couldn't
             // keep the last time is told once more.
             pane.read = None;

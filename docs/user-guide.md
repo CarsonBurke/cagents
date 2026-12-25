@@ -1149,7 +1149,12 @@ A **bold title** is work you haven't opened since it last changed. To make it
 regular without opening it, select it and press **Mark as read**.
 
 `↑` and `↓` move through the list, `Page Up` and `Page Down` by a screenful, and
-`Enter` opens a row: its pull request, or its worktree when it has none.
+`Enter` opens a row: its pull request, or for a branch without one, what the
+branch changes. That page lists its commits and the diff of each file against
+the branch it started from, followed by the files that aren't committed yet,
+marked "Uncommitted". `↓` and `↑` there open the next and the previous branch,
+and `Escape` goes back to the list. **Open worktree** is on the page and in the
+row's menu.
 
 A pull request opened from here shows its description with the pictures, then
 the files it changes; press one for its diff. The box beneath has the keyboard.

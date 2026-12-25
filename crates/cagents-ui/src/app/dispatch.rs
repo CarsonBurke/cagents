@@ -3203,6 +3203,8 @@ impl Cagents {
             Message::WorkUi(action) => self.update_work_ui(action),
             Message::WorktreesUi(action) => self.update_worktrees_ui(action),
             Message::CandidatesUi(action) => self.update_candidates_ui(action),
+            Message::BranchPage(visit, action) => self.update_branch_page(visit, action),
+            Message::BranchKey(card, key) => self.branch_key(card, key),
             Message::DecisionInbox(way) => self.open_agent_beside(way),
             Message::GitUi(git_ui::Action::Changed) => {
                 // Untracked paths alone only owe the Changes panel a read.

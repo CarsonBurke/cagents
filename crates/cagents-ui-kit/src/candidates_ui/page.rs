@@ -6,6 +6,9 @@
 //! diff from Git. Each arrives as an [`Action`] answering an [`Effect`] the
 //! application carried out off the update thread, tagged so an answer that a
 //! newer read overtook is dropped.
+//!
+//! A branch nothing was filed from has the page too, with only the commits
+//! and the files: there Git alone says what it is ([`super::branch`]).
 
 mod view;
 
@@ -44,6 +47,9 @@ pub const TIMELINE_PAGE: u16 = 50;
 /// list, as feedback's delivery and the agents' replies arrive there. A
 /// check is one small revision request; the page is read only when it moved.
 pub const PAGE_POLL: std::time::Duration = std::time::Duration::from_secs(5);
+/// How often the page of a branch nothing was filed from is read again: each
+/// time takes Git, which nothing tells of what isn't committed.
+const BRANCH_POLL: std::time::Duration = std::time::Duration::from_secs(15);
 /// Unchanged lines kept beside each change when the rest fold away.
 const CONTEXT: usize = 3;
 
@@ -400,6 +406,8 @@ pub enum Action {
     },
     Discarded(bool, Result<Box<Candidate>, String>),
     OpenPullRequest,
+    /// Opens the worktree of a branch nothing was filed from.
+    OpenWorktree,
     OpenChannel,
     ChannelReady(Result<Box<Candidate>, String>),
     OpenSession(TerminalId),
@@ -424,7 +432,7 @@ impl Action {
         )
     }
 
-    pub(super) fn is_reply(&self) -> bool {
+    pub fn is_reply(&self) -> bool {
         matches!(
             self,
             Self::Shown(..)
@@ -483,6 +491,9 @@ pub enum Effect {
     },
     /// Read what the candidate changes, answering [`Action::Compared`].
     Compare(Box<Candidate>),
+    /// The same for a branch nothing was filed from, with what isn't
+    /// committed.
+    CompareBranch(Box<Candidate>),
     /// Render these files' diffs, answering [`Action::Rendered`] with this
     /// ticket.
     Render {
@@ -511,6 +522,8 @@ pub enum Effect {
     },
     /// Ask to delete this worktree, through the sidebar's own checks.
     DeleteWorktree(PathBuf),
+    /// Open this worktree.
+    OpenWorktree(PathBuf),
     /// Open the candidate's channel, creating it first, answering
     /// [`Action::ChannelReady`].
     EnsureChannel(CandidateId),
@@ -565,6 +578,10 @@ impl TabRetry {
 #[derive(Debug)]
 pub struct Page {
     id: CandidateId,
+    /// Whether nothing was filed: this is a branch, which `candidate` only
+    /// describes. It has no conversation, nobody to send feedback to, and
+    /// nothing the daemon knows of it.
+    branch: bool,
     candidate: Option<Candidate>,
     /// The candidate's read: in flight, when it last succeeded, and why
     /// it last failed while what is shown was read before.
@@ -632,6 +649,7 @@ impl Page {
             .unwrap_or_else(|| Arc::from([]));
         Self {
             id,
+            branch: false,
             candidate,
             read: LiveRead::new(PAGE_POLL),
             sessions,
@@ -675,6 +693,17 @@ impl Page {
         }
     }
 
+    /// The page of a branch nothing was filed from, which `described` stands
+    /// for, on the files it changes.
+    pub(super) fn of_branch(described: Candidate) -> Self {
+        Self {
+            branch: true,
+            read: LiveRead::new(BRANCH_POLL),
+            tab: PageTab::Files,
+            ..Self::new(described.id, Some(described), Vec::new())
+        }
+    }
+
     pub fn id(&self) -> CandidateId {
         self.id
     }
@@ -691,6 +720,28 @@ impl Page {
                 Destination::Author
             } else {
                 Destination::New(None)
+            }
+        })
+    }
+
+    /// The checkout of the candidate's branch, while there is one.
+    fn worktree(&self) -> Option<&std::path::Path> {
+        self.candidate
+            .as_ref()
+            .filter(|candidate| !candidate.worktree_gone)
+            .map(|candidate| candidate.worktree.as_path())
+    }
+
+    /// The lines a file's change adds and removes: as Git counted them, or
+    /// for what isn't committed, as its diff has them.
+    fn line_counts(&self, file: usize) -> Option<(u64, u64)> {
+        let entry = self.comparison.ready()?.files.get(file)?;
+        entry.added_lines.zip(entry.removed_lines).or_else(|| {
+            match self.diffs.get(&file).map(Arc::as_ref) {
+                Some(RenderedDiff::Text { model, .. }) => {
+                    Some((model.additions.into(), model.deletions.into()))
+                }
+                _ => None,
             }
         })
     }
@@ -776,6 +827,14 @@ impl Page {
         let Some(ticket) = self.read.start() else {
             return Vec::new();
         };
+        if self.branch {
+            // The daemon has nothing to say of it.
+            self.read.finish(ticket, std::time::Instant::now(), Ok(()));
+            self.tips_due |= self.commits.ready().is_some();
+            // What isn't committed changes without the tips.
+            self.comparison_stale |= self.comparison.ready().is_some();
+            return self.load_tab(true, false);
+        }
         vec![Effect::Show {
             id: self.id,
             ticket,
@@ -857,11 +916,13 @@ impl Page {
                         self.tips_due |= self.commits_reading || self.comparison_reading;
                         self.commits_stale = !self.commits_reading
                             && self.commits.ready().is_some_and(|log| log.tips != tips);
-                        self.comparison_stale = !self.comparison_reading
-                            && self
-                                .comparison
-                                .ready()
-                                .is_some_and(|comparison| !comparison.is_at(&tips));
+                        // The tips don't tell what isn't committed.
+                        self.comparison_stale = (self.branch && self.comparison_stale)
+                            || !self.comparison_reading
+                                && self
+                                    .comparison
+                                    .ready()
+                                    .is_some_and(|comparison| !comparison.is_at(&tips));
                         self.load_tab(local, false)
                     }
                     Err(_) => {
@@ -905,12 +966,19 @@ impl Page {
                 self.comparison_stale = true;
                 self.load_tab(local, false)
             }
+            Action::Compared(Err(_)) if self.branch && self.comparison.ready().is_some() => {
+                // One failed read of many: what is shown stays, and the next
+                // one on the schedule tells.
+                self.comparison_reading = false;
+                self.load_tab(local, false)
+            }
             Action::Compared(result) => {
                 self.comparison_reading = false;
+                let mut diffs = HashMap::new();
                 self.comparison = match result {
                     Ok(comparison) => {
                         self.comparison_retry.reset();
-                        self.keep_folds(&comparison);
+                        diffs = self.carry_over(&comparison);
                         Load::Ready(comparison)
                     }
                     Err(error) => {
@@ -920,6 +988,7 @@ impl Page {
                     }
                 };
                 self.restart_render();
+                self.diffs = diffs;
                 self.relines();
                 let mut effects = self.render_next();
                 effects.extend(self.load_tab(local, false));
@@ -1256,6 +1325,11 @@ impl Page {
                 Some(candidate) => vec![Effect::CreatePullRequest(Box::new(candidate.clone()))],
                 None => Vec::new(),
             },
+            Action::OpenWorktree => self
+                .worktree()
+                .map(|worktree| Effect::OpenWorktree(worktree.to_owned()))
+                .into_iter()
+                .collect(),
             Action::OpenChannel => match self.candidate.as_ref().and_then(|c| c.channel) {
                 Some(channel) => vec![Effect::OpenChannel(channel)],
                 None if !self.ensuring_channel => {
@@ -1354,20 +1428,19 @@ impl Page {
     fn shows_same(&self, next: &git::Comparison) -> bool {
         self.comparison
             .ready()
-            .is_some_and(|shown| shown.head == next.head && shown.merge_base == next.merge_base)
+            .is_some_and(|shown| shown.is_same(next))
     }
 
     /// Keeps the files the person collapsed, and the runs they unfolded, as
     /// `next` takes the place of the changes shown: a file added or gone
-    /// moves those listed after it.
-    fn keep_folds(&mut self, next: &git::Comparison) {
+    /// moves those listed after it. Returns the diffs that stay as they are,
+    /// so that only the others are read again.
+    fn carry_over(&mut self, next: &git::Comparison) -> HashMap<usize, Arc<RenderedDiff>> {
         let Some(shown) = self.comparison.ready() else {
-            return;
+            return HashMap::new();
         };
-        let place = |file: usize| {
-            let path = &shown.files.get(file)?.path;
-            next.files.iter().position(|entry| entry.path == *path)
-        };
+        let carried = shown.carried(next);
+        let place = |file: usize| carried.get(&file).map(|(place, _)| *place);
         self.collapsed = self
             .collapsed
             .iter()
@@ -1378,6 +1451,14 @@ impl Page {
             .iter()
             .filter_map(|(file, run)| Some((place(*file)?, *run)))
             .collect();
+        self.diffs
+            .iter()
+            .filter_map(|(file, diff)| {
+                let (place, same) = carried.get(file)?;
+                // One that couldn't be read is tried again.
+                (*same && !matches!(**diff, RenderedDiff::Error(_))).then(|| (*place, diff.clone()))
+            })
+            .collect()
     }
 
     fn send(&mut self, feedback: Feedback) -> Vec<Effect> {
@@ -1406,7 +1487,7 @@ impl Page {
         }]
     }
 
-    fn set_candidate(&mut self, candidate: Candidate) {
+    pub(super) fn set_candidate(&mut self, candidate: Candidate) {
         if self
             .candidate
             .as_ref()
@@ -1550,7 +1631,12 @@ impl Page {
                     if !matches!(self.comparison, Load::Ready(_)) {
                         self.comparison = Load::Loading;
                     }
-                    return vec![Effect::Compare(Box::new(candidate.clone()))];
+                    let candidate = Box::new(candidate.clone());
+                    return vec![if self.branch {
+                        Effect::CompareBranch(candidate)
+                    } else {
+                        Effect::Compare(candidate)
+                    }];
                 }
             }
         }

@@ -1161,6 +1161,10 @@ impl Cagents {
                     CardRuntime::Repository(runtime) => runtime,
                     CardRuntime::PullRequests(pane) => {
                         pane.review.set_syntax_theme(syntax_theme);
+                        if let Some(branch) = &mut pane.branch {
+                            let effects = branch.set_theme(syntax_theme);
+                            tasks.push(candidates_pane::read_branch(branch.visit(), effects));
+                        }
                         &mut pane.runtime
                     }
                     CardRuntime::Chat(runtime) => {

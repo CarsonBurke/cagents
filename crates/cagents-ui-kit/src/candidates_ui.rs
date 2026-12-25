@@ -3,7 +3,8 @@
 //! and act on. What an agent filed for review is the same work under a title
 //! and description of its own, and has a page, where the user reads what
 //! changed, tells the agent what to do next, and opens the pull request or
-//! dismisses it.
+//! dismisses it. Another branch opens on the same page, with only what Git
+//! has to say of it ([`branch`]).
 //!
 //! The daemon owns all of it. The branches and pull requests are the Work
 //! board's ([`crate::work_ui`]), which the daemon pushes; what was filed is
@@ -11,6 +12,7 @@
 //! application sends it, off the update thread, and comes back as an
 //! [`Action`]: the view never blocks to learn anything.
 
+pub mod branch;
 pub mod git;
 mod list;
 mod outbox;
@@ -32,6 +34,7 @@ use std::{
 
 use cosmic::{Element, iced, widget};
 
+pub use branch::{BranchKey, BranchPage};
 pub use page::{COMPOSER_ID, Destination, Draft, Outgoing, Page, PageTab, TIMELINE_PAGE};
 pub use selection::Selection;
 
@@ -666,6 +669,8 @@ pub struct State {
     page: Option<Page>,
     /// Counts the pages opened, naming the one shown for its answers.
     visit: u64,
+    /// Counts the branches opened, likewise.
+    branch_visit: u64,
     /// What was written on each candidate's page and not sent, while the
     /// page is not shown.
     unsent: HashMap<CandidateId, page::Unsent>,
@@ -701,6 +706,7 @@ impl State {
             list,
             // Answers to the pages of before name visits that stay outdated.
             visit: self.visit,
+            branch_visit: self.branch_visit,
             unsent,
             outbox: std::mem::take(&mut self.outbox),
             halts: std::mem::take(&mut self.halts),
@@ -2418,32 +2424,114 @@ impl State {
 
     /// Opens a row's work, leaving the keyboard on the row. A pull request's
     /// page and that of filed work say themselves what they showed, once they
-    /// have, and a branch without a checkout has nothing to show.
+    /// have.
     fn open(&mut self, card: CardRef) -> Vec<Effect> {
         self.menu = None;
         self.selection.anchor_at(&card);
         self.cursor = Some(Cursor::Card(card.clone()));
-        let opened = self
-            .rows
-            .iter()
-            .find(|row| row.card == card && !row.pull_request)
-            .and_then(|row| Some((row, self.item(row)?)))
-            .filter(|(row, item)| item.worktree.is_some() && self.filed_page(row).is_none())
-            .map(|(row, item)| {
-                let (name, mut look) = self.as_listed(row, item);
-                // It opens as it is now, not as it was listed.
-                look.at_unix_ms = look.at_unix_ms.max(self.now_ms);
-                Read {
-                    items: vec![(name, look)],
-                    filed: Vec::new(),
-                }
-            });
+        let opened = self.opened(&card);
         let mut effects = vec![Effect::Show(card)];
-        if let Some(read) = opened {
-            self.take_read(&read);
-            effects.push(Effect::Opened(read));
-        }
+        effects.extend(opened.map(Effect::Opened));
         effects
+    }
+
+    /// Shows a branch as read, as its changes or its worktree open. Nothing
+    /// opens where it has neither.
+    pub fn opened(&mut self, card: &CardRef) -> Option<Read> {
+        let row = (self.rows.iter()).find(|row| row.card == *card && !row.pull_request)?;
+        let item = self.item(row)?;
+        if self.filed_page(row).is_some()
+            || (item.worktree.is_none() && self.branch_of(row).is_none())
+        {
+            return None;
+        }
+        let (name, mut look) = self.as_listed(row, item);
+        // It opens as it is now, not as it was listed.
+        look.at_unix_ms = look.at_unix_ms.max(self.now_ms);
+        let read = Read {
+            items: vec![(name, look)],
+            filed: Vec::new(),
+        };
+        self.take_read(&read);
+        Some(read)
+    }
+
+    /// The branch a row opens on what it changes, and what that is compared
+    /// with. A pull request and what was filed have pages of their own, and
+    /// only a window on this computer can ask Git.
+    fn branch_of(&self, row: &Row) -> Option<(&crate::work::Item, &str)> {
+        if !self.local || row.pull_request || self.filed_page(row).is_some() {
+            return None;
+        }
+        let item = self.item(row).filter(|item| item.branch.is_some())?;
+        let compared = item.comparison.as_ref().map(|compared| &compared.base);
+        let base = compared.or_else(|| {
+            let projects = &self.board.as_ref()?.projects;
+            let project = (projects.iter()).find(|project| project.repository == item.project)?;
+            project.base.as_ref()
+        })?;
+        Some((item, base.as_str()))
+    }
+
+    fn describe_branch(&self, card: &CardRef, visit: u64) -> Option<Candidate> {
+        let row = self.rows.iter().find(|row| row.card == *card)?;
+        let (item, base) = self.branch_of(row)?;
+        branch::describe(row, item, base, visit)
+    }
+
+    /// Opens what a row's branch changes, where it has no other page.
+    pub fn open_branch(&mut self, card: &CardRef) -> Option<(BranchPage, Vec<page::Effect>)> {
+        let visit = self.branch_visit.wrapping_add(1);
+        let described = self.describe_branch(card, visit)?;
+        self.branch_visit = visit;
+        Some(BranchPage::open(card.clone(), described, visit, self.theme))
+    }
+
+    /// Reads an open branch again when that is due.
+    pub fn freshen_branch(&self, branch: &mut BranchPage) -> Vec<page::Effect> {
+        let described = self.describe_branch(branch.card(), branch.visit());
+        branch.freshen(described)
+    }
+
+    /// The next row after `card`, or before it, that opens on what its branch
+    /// changes, in the list as it is filtered now.
+    pub fn branch_beside(&self, card: &CardRef, forward: bool) -> Option<CardRef> {
+        let is_shown =
+            |line: &Line| matches!(line, Line::Row(row) if self.rows[*row].card == *card);
+        self.lines_beside(is_shown, forward)
+            .into_iter()
+            .find_map(|line| {
+                let Line::Row(row) = line else { return None };
+                let row = &self.rows[row];
+                self.branch_of(row).map(|_| row.card.clone())
+            })
+    }
+
+    /// Whether the old rows are folded away with such branches among them.
+    pub fn folds_branches(&self) -> bool {
+        let mut old = self.listing.folded(Fold::Old).iter();
+        !self.unfolds(Fold::Old) && old.any(|row| self.branch_of(&self.rows[*row]).is_some())
+    }
+
+    /// The lines after the one that `is_shown`, or before it, nearest first.
+    /// Where that has left the list, they are those around where the keyboard
+    /// was left.
+    fn lines_beside(&self, is_shown: impl Fn(&Line) -> bool, forward: bool) -> Vec<Line> {
+        let shown = (self.cursor_line())
+            .filter(|line| is_shown(&self.lines[*line]))
+            .or_else(|| self.lines.iter().position(&is_shown));
+        let (before, after) = match shown {
+            Some(line) => (line, line + 1),
+            None => {
+                let line = self.cursor_line().unwrap_or(0);
+                (line, line)
+            }
+        };
+        if forward {
+            self.lines[after..].to_vec()
+        } else {
+            self.lines[..before].iter().rev().copied().collect()
+        }
     }
 
     /// The open pull requests after `project`'s `number` in the list as it is
@@ -2466,23 +2554,11 @@ impl State {
             *listed == number && card.project.as_path() == project
         };
         let shows = |line: &Line| pull_request(line).is_some_and(|row| is_shown(&row));
-        let shown = (self.cursor_line())
-            .filter(|line| shows(&self.lines[*line]))
-            .or_else(|| self.lines.iter().position(shows));
-        let (before, after) = match shown {
-            Some(line) => (line, line + 1),
-            None => {
-                let line = self.cursor_line().unwrap_or(0);
-                (line, line)
-            }
-        };
-        let others = |line: &Line| pull_request(line).filter(|row| !is_shown(row));
-        if forward {
-            self.lines[after..].iter().filter_map(others).collect()
-        } else {
-            let before = self.lines[..before].iter().rev();
-            before.filter_map(others).collect()
-        }
+        self.lines_beside(shows, forward)
+            .iter()
+            .filter_map(pull_request)
+            .filter(|row| !is_shown(row))
+            .collect()
     }
 
     /// Whether the old rows are folded away with pull requests among them.
@@ -2765,6 +2841,25 @@ impl State {
             Key::Named(Named::Escape) if !self.selection.is_empty() => Some(Action::ClearSelection),
             _ => None,
         }
+    }
+
+    /// Draws a branch opened from the list.
+    pub fn view_branch<'a>(
+        &'a self,
+        branch: &'a BranchPage,
+        modal_open: bool,
+        daemon_health: &'a crate::daemon_health::State,
+    ) -> Element<'a, page::Action> {
+        branch.page().view(page::Context {
+            facts: &self.facts,
+            unusable: &self.unusable,
+            modal_open,
+            now_ms: now_ms().max(1),
+            local: true,
+            daemon_health,
+            steward: None,
+            projects: &[],
+        })
     }
 
     /// Draws the list or the page open over it. `work` is the Work board's

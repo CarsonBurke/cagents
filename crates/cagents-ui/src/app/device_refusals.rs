@@ -320,6 +320,11 @@ impl Cagents {
         true
     }
 
+    /// Whether `project` is another device's, whose Git isn't here to ask.
+    pub(super) fn project_is_elsewhere(&self, project: ProjectId) -> bool {
+        self.reach_elsewhere(&Reach::Project(project)).is_some()
+    }
+
     /// Refuses reading this computer's files, or the primary's history,
     /// for `card`'s pane on another device.
     pub(super) fn refuse_card_elsewhere(&mut self, card: CardId) -> bool {

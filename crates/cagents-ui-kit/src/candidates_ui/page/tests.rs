@@ -14,6 +14,7 @@ fn compared(head: &str, files: &[&str]) -> Arc<git::Comparison> {
         merge_base: "0".repeat(40),
         base_ref: "main".into(),
         directory: "/src/acme-1".into(),
+        uncommitted: Vec::new(),
         files: files
             .iter()
             .map(|path| DiffEntry {

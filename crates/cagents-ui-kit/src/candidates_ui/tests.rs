@@ -1657,6 +1657,142 @@ fn a_branch_with_nothing_to_open_stays_unread() {
         "{effects:?}"
     );
     assert_eq!(unread(&state), ["First"]);
+
+    // Where Git is at hand it opens on what it changes.
+    state.set_local(true);
+    let effects = state.update(Action::Click(CardRef::of(&items[0])));
+    assert!(
+        matches!(&effects[..], [.., Effect::Show(_), Effect::Opened(_)]),
+        "{effects:?}"
+    );
+    assert!(unread(&state).is_empty());
+}
+
+/// What a screen reader finds on the page of a branch.
+fn branch_nodes(state: &State, page: &BranchPage) -> Vec<String> {
+    let health = crate::daemon_health::State::Responsive;
+    crate::ui_controls::accessibility_probe::control_bounds(
+        state.view_branch(page, false, &health),
+        900.0,
+    )
+    .into_iter()
+    .map(|(name, _)| name)
+    .collect()
+}
+
+/// A branch without a pull request opens on its commits and files, with what
+/// isn't committed named, and nothing there is for an agent that filed it.
+#[test]
+fn a_branch_opens_on_what_it_changes() {
+    use crate::repository::{ChangeKind, DiffEntry, RepoPath};
+    let item = branch("atlas", "fix/zoom", "Keep the zoom", 1);
+    let mut state = viewing(board(&["atlas"], vec![item.clone()]), Vec::new());
+    let card = CardRef::of(&item);
+    assert!(state.open_branch(&card).is_none(), "Git is elsewhere");
+    state.set_local(true);
+    let (mut page, effects) = state.open_branch(&card).unwrap();
+    let [page::Effect::CompareBranch(asked)] = &effects[..] else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(asked.branch, "fix/zoom");
+    assert_eq!(asked.base_branch, "origin/main");
+    assert_eq!(asked.worktree, Path::new("/trees/atlas-fix-zoom"));
+
+    let committed = one_changed_file();
+    let nothing = git::Comparison {
+        files: Vec::new(),
+        ..committed.clone()
+    };
+    page.update(page::Action::Compared(Ok(Arc::new(nothing))));
+    let shown = branch_nodes(&state, &page);
+    assert!(
+        shown.iter().any(|name| name == "Open worktree"),
+        "{shown:?}"
+    );
+    for absent in ["Conversation", "Dismiss", "pull request"] {
+        assert!(!shown.iter().any(|name| name.contains(absent)), "{shown:?}");
+    }
+
+    let mut written = committed.files.clone();
+    written.push(DiffEntry {
+        path: RepoPath::parse("src/new.rs").unwrap(),
+        old_path: None,
+        kind: ChangeKind::Untracked,
+        added_lines: None,
+        removed_lines: None,
+    });
+    let both = git::Comparison {
+        files: written,
+        uncommitted: vec![git::Uncommitted::for_test(
+            crate::repository::ChangeArea::Untracked,
+        )],
+        ..committed
+    };
+    page.update(page::Action::Compared(Ok(Arc::new(both))));
+    let shown = branch_nodes(&state, &page);
+    for name in ["Collapse src/lib.rs", "Collapse src/new.rs, uncommitted"] {
+        assert!(shown.iter().any(|shown| shown == name), "{name}: {shown:?}");
+    }
+}
+
+/// Up and Down go through the branches as they are listed, past what has a
+/// page of its own, and Escape goes back to them.
+#[test]
+fn the_arrows_go_from_a_branch_to_the_one_beside_it() {
+    let mut reviewed = branch("atlas", "b", "Second", 2);
+    reviewed.pull_request = Some(pull_request(48, "Second"));
+    let items = [
+        branch("atlas", "a", "First", 1),
+        reviewed,
+        branch("atlas", "c", "Third", 3),
+    ];
+    let mut state = viewing(board(&["atlas"], items.to_vec()), Vec::new());
+    state.set_local(true);
+    let [first, _, third] = items.each_ref().map(CardRef::of);
+    assert_eq!(state.branch_beside(&first, true), Some(third.clone()));
+    assert_eq!(state.branch_beside(&third, false), Some(first.clone()));
+    assert_eq!(state.branch_beside(&third, true), None);
+    assert_eq!(state.branch_beside(&first, false), None);
+
+    let key = |key, modifiers| BranchPage::key(&pressing(key, modifiers));
+    let none = Modifiers::empty();
+    assert_eq!(key("Down", none), Some(BranchKey::Step { forward: true }));
+    assert_eq!(key("Up", none), Some(BranchKey::Step { forward: false }));
+    assert_eq!(key("Escape", none), Some(BranchKey::Back));
+    assert_eq!(key("Down", Modifiers::SHIFT), None);
+}
+
+/// Nothing tells the page that a file was written, so it asks Git again, and
+/// keeps what it shows until another answer comes.
+#[test]
+fn an_open_branch_is_read_again_on_its_schedule() {
+    let item = branch("atlas", "fix/zoom", "Keep the zoom", 1);
+    let mut state = viewing(board(&["atlas"], vec![item.clone()]), Vec::new());
+    state.set_local(true);
+    let (mut page, _) = state.open_branch(&CardRef::of(&item)).unwrap();
+    page.update(page::Action::Compared(Ok(Arc::new(one_changed_file()))));
+    assert!(state.freshen_branch(&mut page).is_empty());
+    page.page_mut().age(Duration::from_secs(60));
+    let effects = state.freshen_branch(&mut page);
+    assert!(
+        matches!(&effects[..], [page::Effect::CompareBranch(_)]),
+        "{effects:?}"
+    );
+    // A read that fails leaves the changes and their diffs as they are.
+    page.update(page::Action::Compared(Err("busy".into())));
+    page.page_mut().age(Duration::from_secs(60));
+    let effects = state.freshen_branch(&mut page);
+    assert!(
+        matches!(&effects[..], [page::Effect::CompareBranch(_)]),
+        "{effects:?}"
+    );
+    let effects = page.update(page::Action::Compared(Ok(Arc::new(one_changed_file()))));
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, page::Effect::Render { .. })),
+        "{effects:?}"
+    );
 }
 
 #[test]
@@ -1919,6 +2055,7 @@ fn one_changed_file() -> git::Comparison {
         merge_base: "b".repeat(40),
         base_ref: "main".into(),
         directory: "/src/acme-1".into(),
+        uncommitted: Vec::new(),
         files: vec![crate::repository::DiffEntry {
             path: crate::repository::RepoPath::parse("src/lib.rs").unwrap(),
             old_path: None,

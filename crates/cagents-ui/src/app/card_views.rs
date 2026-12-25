@@ -10,6 +10,13 @@ impl Cagents {
         id: CardId,
         pane: &'a PullRequestPane,
     ) -> Element<'a, Message> {
+        if let Some(branch) = &pane.branch {
+            let visit = branch.visit();
+            return self
+                .candidates_ui
+                .view_branch(branch, self.modal_is_open(), &self.daemon_health_ui.health)
+                .map(move |action| Message::BranchPage(visit, action));
+        }
         self.pull_request_card_layout(id, pane, self.pull_request_card_width(id))
     }
 
@@ -34,7 +41,8 @@ impl Cagents {
     /// the review asks its questions and from which its popover hangs: in
     /// the side panel, or else above the description.
     pub(super) fn review_summary_shown(&self, id: CardId, pane: &PullRequestPane) -> bool {
-        pane.review.shows_description() || self.pull_request_side_shown(id, pane)
+        pane.branch.is_none()
+            && (pane.review.shows_description() || self.pull_request_side_shown(id, pane))
     }
 
     pub(super) fn pull_request_card_layout<'a>(
