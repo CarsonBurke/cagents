@@ -142,7 +142,7 @@ impl Cagents {
                 && !self.shared_views.seed_failures.contains_key(scope))
     }
 
-    fn seed_scope_name(&self, scope: &Scope) -> String {
+    pub(in crate::app) fn seed_scope_name(&self, scope: &Scope) -> String {
         self.view_scope_name(scope).unwrap_or_else(|| {
             match scope {
                 Scope::Channel(_) => "this channel",

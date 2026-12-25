@@ -288,7 +288,10 @@ fn a_refused_saved_checkout_returns_the_first_message_to_the_composer() {
             .apply_workspace_model_update(ModelUpdate::SavedCheckoutRefused {
                 channel,
                 attempt,
-                error: "The saved checkout belongs to another repository".into(),
+                refusal: CheckoutRefusal::Failed {
+                    error: "The saved checkout belongs to another repository".into(),
+                    present: false,
+                },
             }),
     );
 
