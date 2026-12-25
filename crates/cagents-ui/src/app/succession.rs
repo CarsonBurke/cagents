@@ -116,9 +116,12 @@ pub(super) struct State {
     step: u64,
     /// How often in a row something was in the way.
     looks: u32,
-    /// What the host calls the program asked for last.
+    /// The program asked for last, which stays known when another service
+    /// makes it the wrong one.
+    next: Option<PathBuf>,
+    /// What the host calls it.
     ask: u64,
-    /// How that one crashed, in one clause.
+    /// How it crashed, in one clause.
     crashed: Option<String>,
     host: Option<Host>,
     watcher: Option<Speaker>,
@@ -140,6 +143,7 @@ impl Default for State {
             stage: Stage::default(),
             step: 0,
             looks: 0,
+            next: None,
             ask: 0,
             crashed: None,
             host: None,
@@ -242,6 +246,7 @@ impl State {
 
     fn ask(&mut self, wanted: follow::Wanted, turn: Arc<follow::Turn>) -> std::io::Result<()> {
         let window = self.window();
+        self.next = Some(wanted.program.clone());
         let next = take_over::successor(wanted.program, &self.me);
         self.ask += 1;
         self.crashed = None;
@@ -254,11 +259,11 @@ impl State {
     }
 
     /// What has the window when this program can't go on with what the next
-    /// one has written: that one, unless it crashed. Another version may not
-    /// even be able to read it.
-    fn opens_anew(&self) -> Program {
-        let program = match self.following.asked() {
-            Some(asked) if self.crashed.is_none() => &asked.program,
+    /// one has written. That one, if only the person was in its way or if this
+    /// version can't read it, even if it crashed: this one would surely fail.
+    fn opens_anew(&self, withdrawn: bool, readable: bool) -> Program {
+        let program = match &self.next {
+            Some(next) if !readable || (withdrawn && self.crashed.is_none()) => next,
             _ => &self.me.program,
         };
         Program {
@@ -555,7 +560,7 @@ impl Cagents {
                 .unwrap_or_else(PoisonError::into_inner)
                 .is_some_and(|typed| typed.elapsed() < TYPES)
             || self.chat_ui.dictation.listening()
-            || self.browser_downloads_under_way()
+            || self.a_download_holds_a_file()
             // The next program opens files while this one still runs, and only
             // finds the copies of unsaved text that a program left behind.
             || self.device_ui.dirty()
@@ -571,12 +576,12 @@ impl Cagents {
     }
 
     #[cfg(target_os = "linux")]
-    fn browser_downloads_under_way(&self) -> bool {
-        self.browser_downloads.under_way()
+    fn a_download_holds_a_file(&self) -> bool {
+        self.browser_downloads.hold_a_file()
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn browser_downloads_under_way(&self) -> bool {
+    fn a_download_holds_a_file(&self) -> bool {
         false
     }
 
@@ -778,17 +783,17 @@ impl Cagents {
                 self.succession.closes();
                 self.end_at_once()
             }
-            How::Lost if closes => {
+            How::Lost { .. } if closes => {
                 self.succession.closes();
                 self.end_at_once()
             }
-            How::Lost => {
+            How::Lost { readable } => {
                 let keeper = (self.succession.host.as_ref()).is_some_and(|host| host.own.is_none());
                 if keeper {
                     self.succession.tell_host(Word::Again);
                 } else {
                     let again = window_host::start_again(
-                        &self.succession.opens_anew(),
+                        &self.succession.opens_anew(withdrawn, readable),
                         self.succession.following.tried(),
                         self.succession.crashed.as_deref(),
                     );
@@ -821,7 +826,7 @@ fn later(wait: Duration, event: Event) -> Task<Message> {
 
 #[cfg(test)]
 mod tests {
-    use cosmic::iced::futures::{FutureExt as _, StreamExt as _};
+    use cosmic::iced::futures::StreamExt as _;
 
     use super::super::tests::alt_tab_test_app;
     use super::*;
@@ -868,7 +873,7 @@ mod tests {
                 how: How::Kept,
             });
             let mut since = iced::runtime::task::into_stream(since).unwrap();
-            let first = since.next().now_or_never().flatten();
+            let first = iced::futures::executor::block_on(since.next());
             let Some(iced::runtime::Action::Output(cosmic::Action::App(first))) = first else {
                 panic!("what the person did meanwhile is lost");
             };
@@ -931,36 +936,29 @@ mod tests {
         assert_eq!(app.succession.looks, 0, "it stays with this program");
     }
 
-    /// It was called off or too slow, and has changed what this one saved.
+    /// The next program has changed what this one saved, and doesn't have the
+    /// window after all.
     #[test]
-    fn a_program_that_did_not_crash_keeps_the_window_it_wrote_to() {
-        let versions = tempfile::tempdir().unwrap();
-        let next = versions.path().join("2/bin/cagents-ui");
-        std::fs::create_dir_all(next.parent().unwrap()).unwrap();
-        std::fs::copy("/bin/sh", &next).unwrap();
+    fn a_window_that_is_opened_anew_gets_the_program_that_can_go_on() {
+        let program = |version: &str| PathBuf::from(format!("/versions/{version}/bin/cagents-ui"));
         let mut state = State::default();
         state.me = Program {
-            program: "/versions/1/bin/cagents-ui".into(),
+            program: program("1"),
             arguments: vec!["--window".into(), "primary".into()],
         };
-        state.following = Following::new(Some("/versions/1".into()), None);
-        assert!(state.following.meets(&Hello {
-            tree: Some(versions.path().join("2")),
-            pid: 10,
-            serving: true,
-            ..Hello::default()
-        }));
-        state.following.asks().unwrap();
-        assert_eq!(
-            state.opens_anew(),
-            Program {
-                program: next,
-                arguments: state.me.arguments.clone(),
-            }
-        );
+        state.next = Some(program("2"));
+        let opens = |state: &State, withdrawn, readable| {
+            let opened = state.opens_anew(withdrawn, readable);
+            assert_eq!(opened.arguments, state.me.arguments);
+            opened.program
+        };
+        assert_eq!(opens(&state, true, true), program("2"), "called off");
+        assert_eq!(opens(&state, false, true), program("1"), "too slow");
+        assert_eq!(opens(&state, false, false), program("2"), "too slow");
 
         state.crashed = Some("its window ended before its first picture".into());
-        assert_eq!(state.opens_anew(), state.me);
+        assert_eq!(opens(&state, true, true), program("1"), "crashed");
+        assert_eq!(opens(&state, false, false), program("2"), "crashed");
     }
 
     /// An event loop that fails drops the application as well, and whoever

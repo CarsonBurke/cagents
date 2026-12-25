@@ -7,7 +7,7 @@ use std::{
 };
 
 use cagents::window_words::{Facts, Speaker, Word};
-use cagents_window_store::{CarriedBarrier, StateStore};
+use cagents_window_store::{CarriedBarrier, StateStore, StoreError};
 
 use super::super::{
     Opening,
@@ -60,7 +60,10 @@ pub(super) enum How {
     /// The window is this program's as before.
     Kept,
     /// It is nobody's, and this program can't go on with what is on disk.
-    Lost,
+    Lost {
+        /// Whether its version can: another one may have raised the schema.
+        readable: bool,
+    },
     /// Meanwhile somebody opened the window, and has it.
     Taken,
 }
@@ -115,7 +118,7 @@ impl Leaving {
             return end(if cagents::instance::is_already_running(&error) {
                 How::Taken
             } else {
-                How::Lost
+                How::Lost { readable: true }
             });
         }
         match lent.take_back() {
@@ -127,12 +130,14 @@ impl Leaving {
             }
             Ok(false) => {
                 self.hold.let_go();
-                end(How::Lost)
+                end(How::Lost { readable: true })
             }
             Err(error) => {
                 tracing::error!(%error, "this window's data could not be opened again");
                 self.hold.let_go();
-                end(How::Lost)
+                end(How::Lost {
+                    readable: !matches!(error, StoreError::UnsupportedSchema { .. }),
+                })
             }
         }
     }
@@ -160,6 +165,8 @@ mod tests {
     struct Window {
         directory: tempfile::TempDir,
         store: Arc<StateStore>,
+        /// The program's own, which outlives the leaving.
+        _hold: Arc<Hold>,
         /// How many programs hold the lease.
         held: Arc<AtomicUsize>,
         /// Whether somebody has opened the window meanwhile.
@@ -192,7 +199,7 @@ mod tests {
             let directory = tempfile::tempdir().unwrap();
             let store = Arc::new(open(directory.path()));
             let (held, opened) = (Arc::<AtomicUsize>::default(), Arc::<AtomicBool>::default());
-            let hold = Hold::taken_with({
+            let hold = Arc::new(Hold::taken_with({
                 let (held, opened) = (Arc::clone(&held), Arc::clone(&opened));
                 move || {
                     if opened.load(Ordering::SeqCst) {
@@ -201,7 +208,7 @@ mod tests {
                     assert_eq!(held.fetch_add(1, Ordering::SeqCst), 0);
                     Ok(Box::new(Lease(Arc::clone(&held))))
                 }
-            });
+            }));
             let (mine, host) = window_words::pair().unwrap();
             let (speaker, _) = window_words::on(mine).unwrap();
             let (_, hears) = window_words::on(host).unwrap();
@@ -218,7 +225,7 @@ mod tests {
                 settings_matter,
                 store: Arc::clone(&store),
                 carried: None,
-                hold: Arc::new(hold),
+                hold: Arc::clone(&hold),
                 opening: None,
                 host: speaker,
                 facts: Facts::from_iter([("window".to_owned(), true.into())]),
@@ -227,6 +234,7 @@ mod tests {
             Self {
                 directory,
                 store,
+                _hold: hold,
                 held,
                 opened,
                 saves,
@@ -345,6 +353,17 @@ mod tests {
             )
             .unwrap();
         window.answers.send(Answer::Stay).unwrap();
-        window.assert_left(How::Lost);
+        window.assert_left(How::Lost { readable: true });
+    }
+
+    #[test]
+    fn a_window_whose_next_program_raised_the_schema_is_not_for_this_version() {
+        let window = Window::gone();
+        rusqlite::Connection::open(window.directory.path().join("sessions.sqlite3"))
+            .unwrap()
+            .pragma_update(None, "user_version", 1_000_000)
+            .unwrap();
+        window.answers.send(Answer::Stay).unwrap();
+        window.assert_left(How::Lost { readable: false });
     }
 }

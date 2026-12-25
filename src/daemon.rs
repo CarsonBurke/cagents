@@ -282,6 +282,17 @@ impl RuntimePaths {
             directory,
         })
     }
+
+    /// Whether no daemon has served here yet. The lock and the identity in it
+    /// outlive every daemon, but not the runtime directory, which goes at a
+    /// reboot and may go as its person logs out. Whoever starts a daemon can
+    /// have made the lock before it.
+    pub fn is_unserved(&self) -> bool {
+        match fs::symlink_metadata(&self.lock) {
+            Ok(lock) => lock.is_file() && lock.len() == 0,
+            Err(error) => error.kind() == io::ErrorKind::NotFound,
+        }
+    }
 }
 
 /// Serializes recovery discovery through confirmed attachment across all UIs.

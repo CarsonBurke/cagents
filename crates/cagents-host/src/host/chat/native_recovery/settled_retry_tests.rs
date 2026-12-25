@@ -422,6 +422,151 @@ fn a_silent_helper_leaves_the_other_chats_reattached() {
     assert_eq!(fs::read(fixture.root.join("prompts")).unwrap(), prompts);
 }
 
+/// Gives an agent in the chat `source` one run that its provider was sent.
+fn sent_run(fixture: &Fixture, source: &Session) -> crate::model::RunId {
+    use crate::agent_execution::{
+        Destination, HostedSession, Origin, Spec, Submit, Surface, Target, Update,
+    };
+    let project = fixture.root.join("project");
+    let registry = crate::host::agent_execution::registry(fixture.host()).unwrap();
+    let mut registry = registry.lock().unwrap();
+    registry
+        .apply(&crate::workspace_model::ModelEdit::OpenProject {
+            repository: project.clone(),
+            name: "Fixture".into(),
+            kind: crate::model::ProjectKind::Folder,
+        })
+        .unwrap();
+    let accepted = registry
+        .submit_agent(
+            &Origin::User,
+            &Submit {
+                name: None,
+                destination: Destination::New(Spec {
+                    provider: Provider::Claude,
+                    account: None,
+                    target: Target {
+                        repository: project.clone(),
+                        directory: project,
+                        placement: None,
+                    },
+                    surface: Surface::Chat,
+                    model: None,
+                    permission_mode: None,
+                    reasoning_effort: None,
+                }),
+                prompt: "Work that outlives the daemon".into(),
+                idempotency_key: "left-with-its-helper".into(),
+            },
+            1,
+        )
+        .unwrap();
+    registry
+        .bind_agent(accepted.agent.id, None, HostedSession::Chat(source.clone()))
+        .unwrap();
+    let started = Update::Started {
+        provider_key: "left-with-its-helper".into(),
+    };
+    registry
+        .update_agent_run(accepted.run.id, accepted.run.revision, started, 2)
+        .unwrap();
+    accepted.run.id
+}
+
+/// A chat whose helper didn't answer the start may still be at work. Neither
+/// its run nor a request for it is answered as if it had ended, and it is taken
+/// up beside everything else once its helper answers.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_chat_left_with_its_helper_keeps_its_run_and_comes_back() {
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    let Some(root) = isolated(false) else { return };
+    let mut fixture = Fixture::new(root);
+    let source = fixture.start();
+    let run = sent_run(&fixture, &source);
+    fixture.rotate("successor");
+    let settle = |fixture: &Fixture| {
+        let host = fixture.host();
+        super::super::retained_actor::reconcile_retired_actors(host).unwrap();
+        let retained = super::super::retained_actor::retained_runs(host);
+        let registry = crate::host::agent_execution::registry(host).unwrap();
+        let mut registry = registry.lock().unwrap();
+        registry
+            .interrupt_unproven_agent_runs_except(3, &retained)
+            .unwrap();
+        registry.agent_run(run).unwrap().state
+    };
+    let attach = ClientRequest::ChatAttach {
+        session: source.clone(),
+    };
+
+    let silent =
+        crate::pinned_process::PinnedProcess::open(fixture.owners[0].record.holder.pid as u32)
+            .unwrap();
+    assert!(silent.signal(libc::SIGSTOP).unwrap());
+    restore_orphaned_native(fixture.host(), &[]).unwrap();
+    assert!(fixture.host().lock().unwrap().chats.is_empty());
+    assert!(!settle(&fixture).is_terminal());
+    let taking_up = fixture.host().lifecycle().taking_up();
+    let refused = taking_up.admit(fixture.host(), &attach).unwrap_err();
+    assert_eq!(refused.code, ProtocolErrorCode::TerminalUnavailable);
+    assert!(refused.retryable);
+    // Asked again too early, it is only left once more.
+    use crate::host::{service::Next, taking_up::again};
+    assert_eq!(again::ask(fixture.host()), Next::Continue);
+    assert!(!settle(&fixture).is_terminal());
+
+    assert!(silent.signal(libc::SIGCONT).unwrap());
+    assert_eq!(again::ask(fixture.host()), Next::Stop);
+    taking_up.admit(fixture.host(), &attach).unwrap();
+    let state = fixture.host().lock().unwrap();
+    let handle = state.chats[&source.id].handle();
+    assert_eq!(handle.actor_identity().as_ref(), Some(&fixture.owners[0]));
+    drop(state);
+    // Its helper answers for its runs now, and doesn't know this one.
+    assert!(settle(&fixture).is_terminal());
+}
+
+/// The time that other helpers' silence took isn't taken from one that only
+/// answers slowly.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_slow_helper_is_waited_for_however_old_the_start_is() {
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    let Some(root) = isolated(false) else { return };
+    let mut fixture = Fixture::new(root);
+    let source = fixture.start();
+    fixture.rotate("successor");
+    let taking_up = fixture.host().lifecycle().taking_up();
+    taking_up.begin();
+    taking_up.silent_for_test(Duration::from_secs(60));
+
+    let slow =
+        crate::pinned_process::PinnedProcess::open(fixture.owners[0].record.holder.pid as u32)
+            .unwrap();
+    assert!(slow.signal(libc::SIGSTOP).unwrap());
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            thread::sleep(Duration::from_secs(2));
+            assert!(slow.signal(libc::SIGCONT).unwrap());
+        });
+        restore_orphaned_native(fixture.host(), &[]).unwrap();
+    });
+    assert!(taking_up.still_left(fixture.host()).is_empty());
+    let state = fixture.host().lock().unwrap();
+    assert!(state.chats.contains_key(&source.id));
+}
+
 #[test]
 #[cfg_attr(
     target_os = "macos",
@@ -601,7 +746,7 @@ fn preserved_retry_authenticates_original_native_owner_without_reopening_paused_
     );
     assert_eq!(
         published["partitions"].as_array().unwrap().is_empty(),
-        published["target_hash"].is_null(),
+        published["target_hash"].as_str().unwrap().is_empty(),
         "only stopped panes are bound to the serving program"
     );
     let authenticated =
@@ -1132,7 +1277,7 @@ fn cold_host_hop(root: PathBuf, incarnation: &str) {
         );
         assert_eq!(
             publication["partitions"].as_array().unwrap().is_empty(),
-            publication["target_hash"].is_null(),
+            publication["target_hash"].as_str().unwrap().is_empty(),
             "only stopped panes are bound to the serving program"
         );
     }

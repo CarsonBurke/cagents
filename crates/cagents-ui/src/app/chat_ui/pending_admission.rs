@@ -14,7 +14,9 @@ pub(in crate::app) fn same_conversation(a: &chat::Session, b: &chat::Session) ->
 }
 
 /// Offsets into the editor's text, including its native line endings.
-struct DraftOffsets {
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(in crate::app) struct DraftOffsets {
     caret: usize,
     anchor: Option<usize>,
     /// Native boundaries a whole-string paste could merge with their neighbors.
@@ -22,6 +24,33 @@ struct DraftOffsets {
 }
 
 impl DraftOffsets {
+    /// Where the caret of `runtime`'s composition is in `draft`, which can
+    /// have other unsent messages on their own lines before it.
+    pub(super) fn of(runtime: &Runtime, draft: &str) -> Option<Self> {
+        let composer = runtime.unsent_composer();
+        let words = editor_text(composer);
+        let mut offsets = Self::from_editor(composer, &words)?;
+        let joined;
+        let text = if composer.quotes().is_empty() {
+            words.text()
+        } else {
+            // The words are part of one text with what they quote, which an
+            // editor breaks into lines by itself.
+            let (whole, at) = composer.joined();
+            offsets.caret += at;
+            offsets.anchor = offsets.anchor.map(|anchor| anchor + at);
+            offsets.line_splits.clear();
+            joined = whole;
+            &joined
+        };
+        let prefix = draft.strip_suffix(text)?;
+        if text.is_empty() || (!prefix.is_empty() && !prefix.ends_with('\n')) {
+            return None;
+        }
+        offsets.shift_for_insert(0, prefix.len(), draft);
+        Some(offsets)
+    }
+
     fn from_editor(
         composer: &text_editor::Content,
         text: &crate::editor_history::Excerpt,
@@ -173,34 +202,39 @@ pub(super) fn keep_selection_after_insert(
 
 /// Editor placement that can survive a retry while the conversation has no runtime.
 pub(super) struct RecoveredDraftSelection {
-    terminal: TerminalId,
-    provider: Provider,
-    session_id: Option<String>,
+    /// The conversation it was made in, unless that was in an earlier window:
+    /// the pane still holds that window's draft, whatever has its conversation
+    /// by now.
+    conversation: Option<(TerminalId, Provider, Option<String>)>,
     text_digest: [u8; 32],
     offsets: DraftOffsets,
 }
 
 impl RecoveredDraftSelection {
     fn capture(runtime: &Runtime, canonical: &chat::Session, draft: &str) -> Option<Self> {
-        let composer = runtime.unsent_composer();
-        let flat = composer.flat();
-        let composer: &text_editor::Content = flat.as_ref().unwrap_or(composer);
-        let text = editor_text(composer);
-        let prefix = draft.strip_suffix(text.text())?;
-        // The stash puts any still-unsent messages on their own lines before
-        // the composition. Keep the selection in the reader's original text.
-        if text.text().is_empty() || (!prefix.is_empty() && !prefix.ends_with('\n')) {
-            return None;
-        }
-        let mut offsets = DraftOffsets::from_editor(composer, &text)?;
-        offsets.shift_for_insert(0, prefix.len(), draft);
         Some(Self {
-            terminal: canonical.id,
-            provider: canonical.launch.provider,
-            session_id: canonical.launch.session_id.clone(),
+            conversation: Some((
+                canonical.id,
+                canonical.launch.provider,
+                canonical.launch.session_id.clone(),
+            )),
+            text_digest: Self::digest(draft),
+            offsets: DraftOffsets::of(runtime, draft)?,
+        })
+    }
+
+    /// `offsets` into `draft`, as an earlier window had them.
+    pub(super) fn saved(draft: &str, offsets: DraftOffsets) -> Self {
+        Self {
+            conversation: None,
             text_digest: Self::digest(draft),
             offsets,
-        })
+        }
+    }
+
+    /// Where it is in `draft`, if that is the text it was made in.
+    pub(super) fn offsets_in(&self, draft: &str) -> Option<DraftOffsets> {
+        (self.text_digest == Self::digest(draft)).then(|| self.offsets.clone())
     }
 
     pub(super) fn restore_for_draft(
@@ -209,9 +243,14 @@ impl RecoveredDraftSelection {
         draft: &str,
         composer: &mut text_editor::Content,
     ) {
-        if self.terminal == session.id
-            && self.provider == session.launch.provider
-            && self.session_id == session.launch.session_id
+        if self
+            .conversation
+            .as_ref()
+            .is_none_or(|(terminal, provider, conversation)| {
+                *terminal == session.id
+                    && *provider == session.launch.provider
+                    && *conversation == session.launch.session_id
+            })
             && self.text_digest == Self::digest(draft)
         {
             let text = editor_text(composer);
@@ -228,7 +267,12 @@ impl RecoveredDraftSelection {
         after: &str,
     ) -> Option<Self> {
         let prefix = after.strip_suffix(before)?;
-        if self.terminal != source || before.is_empty() || self.text_digest != Self::digest(before)
+        if self
+            .conversation
+            .as_ref()
+            .is_some_and(|(terminal, ..)| *terminal != source)
+            || before.is_empty()
+            || self.text_digest != Self::digest(before)
         {
             return None;
         }

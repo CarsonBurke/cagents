@@ -486,7 +486,7 @@ print("said by", os.path.basename(sys.argv[0]))
                 (home / name).write_text(does if does.startswith("#!") else f'#!/bin/sh\n{does}echo "$1 ran, ${{RUST_TEST_THREADS-as many}} at once" >> "$0.ran"; echo "said by ${{0##*/}}"\n')
                 (home / name).chmod(0o755)
             environment = {name: value for name, value in os.environ.items() if name != "RUST_TEST_THREADS"}
-            with mock.patch.dict(ci.LONGEST_THREADS, long_one=7):
+            with mock.patch.dict(ci.LONGEST_SETTINGS, long_one={"RUST_TEST_THREADS": "7"}):
                 self.assertEqual(ci.run_in_two([str(home / "cargo")], home, environment, "long_one"), 0)
             for name, ran in (("first", "ran, as many at once"), ("long_one", "ran, 7 at once"), ("long_one_more", "ran")):
                 self.assertEqual((home / f"{name}-0a1b.ran").read_text(), f"--show-output {ran}\n")
@@ -506,6 +506,7 @@ print("said by", os.path.basename(sys.argv[0]))
     def test_the_longest_program_is_one_the_lane_has(self):
         for lane, longest in ci.LONGEST.items():
             self.assertIn(longest.replace("_", "-"), ci.lane_command(ROOT, lane))
+        self.assertLessEqual(ci.LONGEST_SETTINGS.keys(), set(ci.LONGEST.values()))
 
     def test_a_command_that_answers_adds_the_rest_to_the_log(self):
         with tempfile.TemporaryDirectory(prefix="rust-ci-") as out, mock.patch.object(sys, "stdout", mock.Mock()):
