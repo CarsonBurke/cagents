@@ -30,7 +30,9 @@ impl RepositoryRuntime {
         }
         let save_finished = matches!(
             action,
-            RepositoryAction::SaveFinished { .. } | RepositoryAction::RetainedSaveFinished { .. }
+            RepositoryAction::SaveFinished { .. }
+                | RepositoryAction::RetainedSaveFinished { .. }
+                | RepositoryAction::WorkspaceEditWritten { .. }
         );
         let opens_comparison = matches!(
             action,
@@ -1340,7 +1342,15 @@ impl RepositoryRuntime {
                     self.last_editor_input = EditorInput::Source;
                 }
                 self.language.context_menu_at = None;
-                if !matches!(action, text_editor::Action::Scroll { .. }) {
+                // Giving the keyboard to the rename field clears the editor's
+                // selection, which isn't the reader leaving the name.
+                let naming = matches!(
+                    self.language.refactor,
+                    Some(RefactorPopup::Naming { .. } | RefactorPopup::Working { .. })
+                );
+                if !matches!(action, text_editor::Action::Scroll { .. })
+                    && !(naming && matches!(action, text_editor::Action::ClearSelection))
+                {
                     self.dismiss_editor_results();
                 }
                 let moved = !matches!(
@@ -1377,8 +1387,18 @@ impl RepositoryRuntime {
                 Task::none()
             }
             RepositoryAction::Language { card, action } => {
-                let diagnostic = matches!(action, EditorLspAction::Diagnostic(_));
+                let to_editor = match action {
+                    EditorLspAction::Diagnostic(_) => true,
+                    // The field that had the keyboard goes away.
+                    EditorLspAction::Dismiss => {
+                        matches!(self.language.refactor, Some(RefactorPopup::Naming { .. }))
+                    }
+                    _ => false,
+                };
                 match action {
+                    EditorLspAction::Next(forward) if self.language.refactor.is_some() => {
+                        self.next_fix(forward);
+                    }
                     EditorLspAction::Next(forward) if !self.language.completions.is_empty() => {
                         let count = self.language.completions.len();
                         self.language.selected = if forward {
@@ -1391,12 +1411,21 @@ impl RepositoryRuntime {
                     EditorLspAction::Dismiss => self.dismiss_editor_results(),
                     _ => {}
                 }
-                if diagnostic {
+                if to_editor {
                     self.focus_editor(card)
                 } else {
                     Task::none()
                 }
             }
+            RepositoryAction::WorkspaceEditRead { ticket, read, .. } => {
+                self.workspace_edit_read(ticket, read);
+                Task::none()
+            }
+            RepositoryAction::WorkspaceEditWritten {
+                card,
+                ticket,
+                result,
+            } => self.workspace_edit_written(card, ticket, result),
             RepositoryAction::Save { card, overwrite } => self.request_save(card, overwrite),
             RepositoryAction::ReadingDue { identity } => {
                 if self.accepts_selected(&identity) && self.retains_reload_buffer() {
@@ -1842,8 +1871,16 @@ impl RepositoryRuntime {
                 document.resolve_disk_state();
                 self.update_inner(RepositoryAction::Reload { card })
             }
-            RepositoryAction::Undo { card } => self.step_history(card, false),
-            RepositoryAction::Redo { card } => self.step_history(card, true),
+            RepositoryAction::Undo { card } => {
+                let task = self.step_history(card, false);
+                self.note_refactor_stepped();
+                task
+            }
+            RepositoryAction::Redo { card } => {
+                let task = self.step_history(card, true);
+                self.note_refactor_stepped();
+                task
+            }
             RepositoryAction::BackToFiles { card } => {
                 if self.descriptor.selected_file.is_some() || self.blocks_navigation() {
                     return Task::none();

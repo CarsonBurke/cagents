@@ -1179,6 +1179,7 @@ impl Application for Editor {
                         action,
                         RepositoryAction::SaveFinished { .. }
                             | RepositoryAction::RetainedSaveFinished { .. }
+                            | RepositoryAction::WorkspaceEditWritten { .. }
                     );
                     let back_to_files = matches!(action, RepositoryAction::BackToFiles { .. });
                     let previous = self

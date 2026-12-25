@@ -1892,6 +1892,13 @@ the moment an alert is sent can lose or repeat it.
   use **Ctrl+click** or **F12** for its definition, and **Shift+F12** for references.
   **Alt+Shift+F**, or **Format file** in the context menu, lays the file out the way
   its language server does.
+- **Shift+F6**, or **Rename symbol** in the context menu, renames the symbol at
+  the caret wherever its language server finds it. In ceditor **F2** does too; in
+  cagents that key renames the pane. **Ctrl+.**, or **Quick fix**, lists what the
+  server offers for the caret, the selection or a problem on the line. A change
+  that reaches other files is made in all of them or in none: it is refused if
+  one of them is read-only, has unsaved edits in another pane or changes
+  meanwhile. **Undo** in the line under the editor puts every one back.
 - **Alt+Left**, or the mouse's back button, returns to where you were before a
   definition, a line or another file took you away, and **Alt+Right** goes forward
   again. **Ctrl+G**, or a press on the line and column in the toolbar, asks for a

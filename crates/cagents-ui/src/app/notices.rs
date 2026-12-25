@@ -201,7 +201,8 @@ pub(super) enum NoticeKey {
 /// wait is over, so its notice goes then: see [`Cagents::report_wait`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Wait {
-    /// The file in this pane is being saved.
+    /// The file in this pane is being saved, or a rename or a fix made there
+    /// changes files.
     Save(CardId),
     /// The file in this pane is being saved or compared, which keeps a line
     /// of it from being shown.

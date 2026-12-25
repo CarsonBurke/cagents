@@ -86,6 +86,11 @@ pub fn replace_focus_id(card: CardId) -> widget::Id {
     widget::Id::new(format!("repository.{card}.replace"))
 }
 
+/// The field for a symbol's new name, over the symbol.
+pub(super) fn rename_focus_id(card: CardId) -> widget::Id {
+    widget::Id::new(format!("repository.{card}.rename"))
+}
+
 pub fn focus_restore_id(card: CardId) -> widget::Id {
     widget::Id::new(format!("repository.{card}.view"))
 }
@@ -129,6 +134,8 @@ enum EditorMenuCommand {
     References(CardId, Option<LspPosition>),
     ToggleComment(CardId),
     Format(CardId),
+    Rename(CardId, Option<LspPosition>),
+    Fixes(CardId, Option<LspPosition>),
 }
 
 impl widget::menu::Action for EditorMenuCommand {
@@ -151,11 +158,20 @@ impl widget::menu::Action for EditorMenuCommand {
                 card,
                 action: EditorLspAction::Format,
             },
+            Self::Rename(card, at) => refactor_action(card, RefactorAction::StartRename(at)),
+            Self::Fixes(card, at) => refactor_action(card, RefactorAction::ListFixes(at)),
             Self::ToggleComment(card) => RepositoryAction::EditLines {
                 card,
                 edit: LineEdit::ToggleComment,
             },
         }
+    }
+}
+
+fn refactor_action(card: CardId, action: RefactorAction) -> RepositoryAction {
+    RepositoryAction::Language {
+        card,
+        action: EditorLspAction::Refactor(action),
     }
 }
 
@@ -238,6 +254,19 @@ pub(super) fn editor_context_menu(
             "Find references",
             EditorMenuCommand::References(card, lsp_target),
             named(&[Modifier::Shift], iced::keyboard::key::Named::F12),
+            !reading,
+        ));
+        entries.push((
+            "Rename symbol",
+            EditorMenuCommand::Rename(card, lsp_target),
+            // F2 does it too, except where that renames the pane.
+            named(&[Modifier::Shift], iced::keyboard::key::Named::F6),
+            !reading,
+        ));
+        entries.push((
+            "Quick fix",
+            EditorMenuCommand::Fixes(card, lsp_target),
+            chord(&ctrl, "."),
             !reading,
         ));
         entries.push((
@@ -2056,6 +2085,145 @@ pub(super) fn completion_row(
     Some(crate::ui_controls::owned(key, button))
 }
 
+/// The surface a popup over the editor's text is drawn on.
+fn editor_popup<'a>(
+    content: impl Into<Element<'a, RepositoryAction>>,
+) -> Element<'a, RepositoryAction> {
+    widget::container(content)
+        .class(crate::design::surface(
+            Some(crate::design::raised),
+            [crate::design::RADIUS_S; 4],
+            true,
+        ))
+        .padding(space::M)
+        .into()
+}
+
+/// The rename field, or the fixes to choose from, at the caret.
+fn refactor_popup(card: CardId, popup: &RefactorPopup) -> Element<'_, RepositoryAction> {
+    match popup {
+        RefactorPopup::Naming {
+            old,
+            new,
+            asked,
+            problem,
+        } => {
+            let field = crate::interaction::focused_key(
+                crate::ui_controls::field::text("New name", new.as_str())
+                    .id(rename_focus_id(card))
+                    .on_input(move |name| refactor_action(card, RefactorAction::RenameInput(name)))
+                    .width(Length::Fill),
+                move |event| {
+                    let keyboard::Event::KeyPressed {
+                        key: keyboard::Key::Named(key),
+                        ..
+                    } = event
+                    else {
+                        return None;
+                    };
+                    match key {
+                        keyboard::key::Named::Escape => Some(RepositoryAction::Language {
+                            card,
+                            action: EditorLspAction::Dismiss,
+                        }),
+                        keyboard::key::Named::Enter => {
+                            Some(refactor_action(card, RefactorAction::Rename))
+                        }
+                        _ => None,
+                    }
+                },
+            );
+            let state: Cow<'_, str> = if *asked {
+                "Renaming\u{2026}".into()
+            } else if let Some(problem) = problem {
+                problem.as_str().into()
+            } else {
+                format!("Enter renames \u{201c}{old}\u{201d} everywhere it is used").into()
+            };
+            editor_popup(
+                widget::column::with_children(vec![
+                    field,
+                    crate::design::caption(state)
+                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                        .into(),
+                ])
+                .spacing(space::XS)
+                .width(320),
+            )
+        }
+        RefactorPopup::Working { doing, .. } => editor_popup(
+            crate::design::caption(doing.as_str())
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                .width(320),
+        ),
+        RefactorPopup::Fixes {
+            list,
+            items,
+            selected,
+        } => editor_popup(
+            widget::column::with_children(
+                items
+                    .iter()
+                    .enumerate()
+                    .skip(selected.saturating_sub(4))
+                    .take(10)
+                    .map(|(index, item)| {
+                        let button = widget::button::custom(
+                            crate::design::body(item.title.as_str())
+                                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                                .width(Length::Fill),
+                        )
+                        .class(crate::ui_controls::control_style(index == *selected, None))
+                        .width(Length::Fill)
+                        .on_press(refactor_action(
+                            card,
+                            RefactorAction::TakeFix { index, list: *list },
+                        ));
+                        crate::ui_controls::owned((*list, index), button)
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .spacing(space::XS)
+            .width(420),
+        ),
+    }
+}
+
+/// What the last change across files did, and the way back.
+fn refactor_notice(
+    card: CardId,
+    runtime: &RepositoryRuntime,
+) -> Option<Element<'_, RepositoryAction>> {
+    use crate::ui_controls::button;
+    Some(match runtime.refactor_notice()? {
+        RefactorNotice::Writing(doing) => notice(None, doing.into(), None, Vec::new()),
+        RefactorNotice::Said(said) => notice(
+            Some(said.heading.as_str()),
+            said.detail.as_str().into(),
+            None,
+            Vec::new(),
+        ),
+        RefactorNotice::Done(Done { change, problem }) => notice(
+            None,
+            change.purpose.done(change.files()).into(),
+            problem.as_deref(),
+            vec![
+                button::secondary("Undo")
+                    .description("Put every one of these files back as it was")
+                    .on_press_maybe(
+                        (!runtime.refactor_running())
+                            .then(|| refactor_action(card, RefactorAction::Undo)),
+                    )
+                    .into(),
+                icon_button(Icon::Close, "Close")
+                    .compact()
+                    .on_press(refactor_action(card, RefactorAction::CloseNotice))
+                    .into(),
+            ],
+        ),
+    })
+}
+
 /// What the reader must know about the file on disk, and their way out.
 ///
 /// A newer file the buffer could not take gets the labelled choice: Reload
@@ -2533,6 +2701,7 @@ pub(super) fn editable_document_view<'a>(
     // button must stay where it is, and stay pressed, until the release.
     let mut error_rows = vec![hint];
     error_rows.extend(disk_notice(card, runtime, document));
+    error_rows.extend(refactor_notice(card, runtime));
     let tab_moves = tab.moves;
     let reading = runtime.retains_reload_buffer();
     let comparison = runtime.current_disk_comparison();
@@ -2623,6 +2792,8 @@ pub(super) fn editable_document_view<'a>(
         )
     } else {
         let has_completions = !runtime.language.completions.is_empty();
+        let selected_fix = runtime.selected_fix();
+        let has_choices = has_completions || selected_fix.is_some();
         let popup: Option<Element<'a, RepositoryAction>> = if has_completions {
             let selected = runtime.language.selected;
             let first = selected.saturating_sub(4);
@@ -2635,20 +2806,13 @@ pub(super) fn editable_document_view<'a>(
                 .take(10)
                 .filter_map(|(index, _)| completion_row(card, runtime, index))
                 .collect::<Vec<_>>();
-            Some(
-                widget::container(
-                    widget::column::with_children(choices)
-                        .spacing(space::XS)
-                        .width(360),
-                )
-                .class(crate::design::surface(
-                    Some(crate::design::raised),
-                    [crate::design::RADIUS_S; 4],
-                    true,
-                ))
-                .padding(space::M)
-                .into(),
-            )
+            Some(editor_popup(
+                widget::column::with_children(choices)
+                    .spacing(space::XS)
+                    .width(360),
+            ))
+        } else if let Some(refactor) = &runtime.language.refactor {
+            Some(refactor_popup(card, refactor))
         } else if runtime.language.hover_diagnostic.is_some()
             || !runtime.language.hover_items().is_empty()
         {
@@ -2772,7 +2936,7 @@ pub(super) fn editable_document_view<'a>(
             .matched_brackets(document.matched_brackets())
             .popup(
                 popup,
-                if runtime.language.completions.is_empty() {
+                if !has_completions && runtime.language.refactor.is_none() {
                     runtime.language.hover_at
                 } else {
                     None
@@ -2871,6 +3035,23 @@ pub(super) fn editable_document_view<'a>(
                     {
                         Some(EditorLspAction::Diagnostic(!press.modifiers.shift()))
                     }
+                    Key::Named(Named::F2) if press.modifiers.is_empty() => {
+                        Some(EditorLspAction::Refactor(RefactorAction::StartRename(None)))
+                    }
+                    Key::Named(Named::F6)
+                        if press.modifiers == iced::keyboard::Modifiers::SHIFT =>
+                    {
+                        Some(EditorLspAction::Refactor(RefactorAction::StartRename(None)))
+                    }
+                    _ if press.modifiers.control()
+                        && !press.modifiers.alt()
+                        && !press.modifiers.shift()
+                        && !press.modifiers.logo()
+                        && crate::interaction::latin_key(&press.key, press.physical_key)
+                            == Some('.') =>
+                    {
+                        Some(EditorLspAction::Refactor(RefactorAction::ListFixes(None)))
+                    }
                     Key::Named(Named::F12) => Some(if press.modifiers.shift() {
                         EditorLspAction::References(None)
                     } else {
@@ -2879,12 +3060,14 @@ pub(super) fn editable_document_view<'a>(
                     Key::Named(Named::Escape) if runtime.has_editor_results() => {
                         Some(EditorLspAction::Dismiss)
                     }
-                    Key::Named(Named::ArrowDown) if has_completions => {
+                    Key::Named(Named::ArrowDown) if has_choices => {
                         Some(EditorLspAction::Next(true))
                     }
-                    Key::Named(Named::ArrowUp) if has_completions => {
-                        Some(EditorLspAction::Next(false))
-                    }
+                    Key::Named(Named::ArrowUp) if has_choices => Some(EditorLspAction::Next(false)),
+                    Key::Named(Named::Tab | Named::Enter) if selected_fix.is_some() => selected_fix
+                        .map(|(index, list)| {
+                            EditorLspAction::Refactor(RefactorAction::TakeFix { index, list })
+                        }),
                     Key::Named(Named::Tab | Named::Enter) if has_completions => {
                         let index = runtime.language.selected;
                         runtime

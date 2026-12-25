@@ -25,6 +25,7 @@ mod document;
 mod file_history;
 mod file_host;
 mod match_target;
+mod refactor;
 mod runtime;
 mod save_and_reload;
 mod trail;
@@ -35,6 +36,8 @@ pub use device_host::{EarlierSaves, SelectedDevice, UnreachableDevice};
 pub use diff_selection::LinesRef;
 pub use file_host::{DeviceFiles, FileHost};
 pub use match_target::{MatchMiss, MatchTarget};
+use refactor::{Done, RefactorNotice, RefactorPopup, Refactors};
+pub use refactor::{FilesRead, RefactorAction, RefactorPurpose, TakenFix};
 pub use runtime::ClosingSave;
 pub use trail::Travel;
 pub use typing::LineEdit;
@@ -540,6 +543,14 @@ pub enum LspIntent {
     Change { version: i32, text: LspChangeText },
     /// The buffer reached disk. `text` is what was written.
     Save { text: String },
+    /// Files other than the buffer's were written, which no document says.
+    FilesChanged(Vec<PathBuf>),
+    /// Asks again for the edits `purpose` is for, with the server shown how
+    /// the files they reach read.
+    ConfirmRefactor {
+        purpose: RefactorPurpose,
+        files: Arc<[crate::lsp::LspFileText]>,
+    },
     /// The buffer is gone: another file was opened over it, or the card
     /// returned to its file list.
     Close,
@@ -598,6 +609,8 @@ pub enum EditorLspAction {
     References(Option<LspPosition>),
     /// Lays the whole file out.
     Format,
+    /// Renames a symbol, or takes a fix the server offers.
+    Refactor(RefactorAction),
     Diagnostics,
     Diagnostic(bool),
     Choose {
@@ -628,6 +641,12 @@ struct EditorLanguageState {
     completions: Vec<Arc<LspCompletionItem>>,
     completion_epoch: CompletionEpoch,
     selected: usize,
+    /// The rename field or the offered fixes, which stand where completions
+    /// do and never beside them.
+    refactor: Option<RefactorPopup>,
+    /// What that popup waits for while the files it reaches are read and the
+    /// server is asked again.
+    asking: Option<refactor::Asking>,
     hover: Arc<[markdown::Item]>,
     hover_source: Option<Box<str>>,
     hover_visible: bool,
@@ -647,6 +666,13 @@ impl EditorLanguageState {
     fn retire_completions(&mut self, intent: &mut u64) {
         *intent = intent.wrapping_add(1);
         self.completions.clear();
+        self.close_refactor();
+    }
+
+    /// Closes the rename field or the fixes, and gives up what they wait for.
+    fn close_refactor(&mut self) {
+        self.refactor = None;
+        self.asking = None;
     }
 
     fn hover_items(&self) -> &[markdown::Item] {
@@ -896,6 +922,18 @@ pub enum RepositoryAction {
     Language {
         card: CardId,
         action: EditorLspAction,
+    },
+    /// The files a change reaches beyond the buffer were read.
+    WorkspaceEditRead {
+        card: CardId,
+        ticket: u64,
+        read: FilesRead,
+    },
+    /// Those files were written, or put back.
+    WorkspaceEditWritten {
+        card: CardId,
+        ticket: u64,
+        result: Result<(), String>,
     },
     /// A command of the comparison's own menu, on the text selected in it.
     DiffText {
@@ -1339,6 +1377,8 @@ impl RepositoryAction {
             | Self::EditorAction { card, .. }
             | Self::EditLines { card, .. }
             | Self::Language { card, .. }
+            | Self::WorkspaceEditRead { card, .. }
+            | Self::WorkspaceEditWritten { card, .. }
             | Self::ContextMenuAt { card, .. }
             | Self::DiffText { card, .. }
             | Self::Clipboard { card, .. }
@@ -1464,6 +1504,8 @@ impl RepositoryAction {
                 | Self::DiffColored { .. }
                 | Self::DiffBasisResolved { .. }
                 | Self::DiffBasisRefreshed { .. }
+                | Self::WorkspaceEditRead { .. }
+                | Self::WorkspaceEditWritten { .. }
                 | Self::SaveFinished { .. }
                 | Self::DeviceSaveFinished { .. }
                 | Self::RetainedSaveFinished { .. }
@@ -3637,6 +3679,7 @@ pub struct RepositoryRuntime {
     /// the application, which owns the manager, can mint one.
     lsp_document: Option<LspDocumentId>,
     language: EditorLanguageState,
+    refactors: Refactors,
     /// Protocol notifications this buffer has earned but nobody has performed
     /// yet, oldest first.
     ///

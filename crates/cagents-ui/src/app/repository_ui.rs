@@ -169,7 +169,9 @@ impl Cagents {
             RepositoryAction::SaveFinished { result: Ok(_), .. }
                 | RepositoryAction::DeviceSaveFinished { result: Ok(_), .. }
                 | RepositoryAction::RetainedSaveFinished { result: Ok(_), .. }
+                | RepositoryAction::WorkspaceEditWritten { result: Ok(()), .. }
         );
+        let files_written = matches!(action, RepositoryAction::WorkspaceEditWritten { .. });
         // A refused save is answered too: the file holds what someone else
         // wrote.
         let landed = match &action {
@@ -363,7 +365,7 @@ impl Cagents {
         if save_finished {
             tasks.push(self.stage_after_save_finished(card, landed));
         }
-        if save_finished && closing_card == Some(card) {
+        if (save_finished || files_written) && closing_card == Some(card) {
             tasks.push(self.advance_dirty_close());
         }
         tasks.extend(self.resume_project_channel_deletions());
