@@ -335,6 +335,10 @@ impl Acp {
             && !background
             && subagent.is_some()
             && call["kind"] == "edit"
+            // Antigravity's own review of the call left it to a person.
+            && [params, call]
+                .iter()
+                .all(|told| told["_meta"]["antigravity"]["autoReview"].is_null())
             && let Some(once) = &allows
             && self.approves_edits_unasked()
             && self

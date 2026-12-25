@@ -9216,6 +9216,15 @@ fn a_subagents_edits_ask_where_they_are_more_than_edits_of_the_project() {
         change(&mut edit);
         asks_about(&mut acp, &session, edit, why);
     }
+    // Antigravity says that its own review left the edit to a person.
+    let review = json!({"antigravity": {"autoReview": {"approved": false}}});
+    let mut edit = child_edit(&acp, "reviewed", "notes.md");
+    edit["_meta"] = review.clone();
+    asks_about(&mut acp, &session, edit, "a reviewed call");
+    let mut reviewed = asks(&session, "9", child_edit(&acp, "review", "notes.md"));
+    reviewed["params"]["_meta"] = review;
+    let step = acp.receive(reviewed).unwrap();
+    assert_eq!(answered_unasked(&step, "9"), None);
     // Allowed for longer is more than was asked.
     let mut lasting = asks(&session, "9", child_edit(&acp, "lasting", "notes.md"));
     lasting["params"]["options"][0]["kind"] = json!("allow_always");
