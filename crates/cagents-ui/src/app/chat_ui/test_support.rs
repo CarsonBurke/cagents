@@ -72,7 +72,7 @@ pub(in crate::app) fn button_bounds(
 }
 
 /// The centre of an accessibility node's `bounds`.
-pub(super) fn centre(bounds: iced_accessibility::accesskit::Rect) -> iced::Point {
+pub(in crate::app) fn centre(bounds: iced_accessibility::accesskit::Rect) -> iced::Point {
     iced::Point::new(
         ((bounds.x0 + bounds.x1) / 2.0) as f32,
         ((bounds.y0 + bounds.y1) / 2.0) as f32,
@@ -81,7 +81,7 @@ pub(super) fn centre(bounds: iced_accessibility::accesskit::Rect) -> iced::Point
 
 /// Presses and releases the left button at `cursor` over `element`, laid
 /// out at `layout`, adding what it publishes to `messages`.
-pub(super) fn click(
+pub(in crate::app) fn click(
     element: &mut Element<'_, Message>,
     tree: &mut iced::advanced::widget::Tree,
     layout: iced::advanced::Layout<'_>,

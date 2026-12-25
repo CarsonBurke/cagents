@@ -693,3 +693,239 @@ fn retry_while_its_worktree_is_removed_keeps_the_refusal() {
         Some("first message")
     );
 }
+
+const TAKE_BACK: &str = "Take the message back to edit it";
+
+/// `window`'s chat waiting in a channel that shares a terminal with
+/// `elsewhere`, whose view can't show here yet.
+fn held_behind(mut window: Window, elsewhere: ChannelId) -> Window {
+    compose_default_chat(&mut window.app, window.target);
+    // The previous pass already found the channel held back.
+    window.app.shared_views.blocked.insert(window.scope.clone());
+    let mut view = View::empty(elsewhere);
+    view.panes.push(replaced_terminal(&mut window).1);
+    window.app.workspace_model.views.push(view);
+    drop(window.app.reconcile_shared_views());
+    assert!(window.app.shared_views.blocked.contains(&window.scope));
+    let start = send(&mut window);
+    assert_held(&window, start);
+    window
+}
+
+/// Opens a terminal in the window's channel, and returns it with the shared
+/// pane that is to take its place.
+fn replaced_terminal(window: &mut Window) -> (CardId, Pane) {
+    let session = fresh_terminal_session(LaunchRecipe::shell(PathBuf::from("/repo")).unwrap());
+    drop(window.app.insert_terminal_card(session, None));
+    let alias = window.app.workspace.focused().unwrap();
+    assert_ne!(alias, window.card);
+    let mut canonical = Pane::from_card(window.app.card_state(alias).unwrap(), None).unwrap();
+    canonical.id = CardId::new();
+    (alias, canonical)
+}
+
+fn wait_long(window: &mut Window) {
+    window.app.age_first_send_hold(window.card);
+    window.app.explain_first_send_holds();
+}
+
+fn assert_says(window: &Window, line: &str) {
+    let said = chat_ui::test_support::texts(
+        &mut window.app.chat_view(window.card),
+        iced::Size::new(900.0, 800.0),
+    );
+    assert!(said.iter().any(|text| text == line), "{line}: {said:?}");
+}
+
+/// Presses the button labelled `label` in the chat drawn `width` wide, and
+/// returns what that published. None when there is no such button in view.
+fn press(window: &Window, label: &str, width: f32) -> Option<Vec<Message>> {
+    use chat_ui::test_support::{button_bounds, centre, click, laid_out};
+    use iced::{advanced::Layout, mouse::Cursor};
+
+    let renderer = crate::app::tests::headless_renderer();
+    let viewport = iced::Rectangle::with_size(iced::Size::new(width, 800.0));
+    let mut view = window.app.chat_view(window.card);
+    let (mut tree, node) = laid_out(&mut view, &renderer, viewport.size());
+    let accessible = view
+        .as_widget()
+        .a11y_nodes(Layout::new(&node), &tree, Cursor::Unavailable);
+    let bounds = button_bounds(&accessible, label)?;
+    assert!(bounds.x0 >= 0.0 && bounds.x1 <= f64::from(width), "{label}");
+    let mut messages = Vec::new();
+    click(
+        &mut view,
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        Cursor::Available(centre(bounds)),
+        &viewport,
+        &mut messages,
+    );
+    Some(messages)
+}
+
+#[test]
+fn a_channel_that_stays_blocked_says_why_and_keeps_take_back() {
+    let mut window = held_behind(window(), ChannelId::new());
+    window.app.explain_first_send_holds();
+    assert_says(&window, "Waiting for this channel to load…");
+
+    wait_long(&mut window);
+    assert_says(
+        &window,
+        "This channel shares a pane with another channel, which isn't open in this window.",
+    );
+    for width in [900.0, 360.0] {
+        assert!(press(&window, "Copy queued message", width).is_some());
+        assert!(press(&window, "Show", width).is_none());
+        assert!(press(&window, "Retry", width).is_none());
+        let pressed = press(&window, TAKE_BACK, width).expect("the message can be taken back");
+        assert!(pressed.iter().any(|message| matches!(
+            message,
+            Message::ChatUi(Action::CancelQueued(target)) if *target == window.target
+        )));
+    }
+    drop(
+        window
+            .app
+            .handle_chat_ui(Action::CancelQueued(window.target)),
+    );
+    assert_eq!(
+        window.app.chat_composer_text(window.card).as_deref(),
+        Some("first message")
+    );
+}
+
+#[test]
+fn a_line_held_by_a_pane_with_unsent_text_shows_that_pane() {
+    let mut window = window();
+    window.app.shared_views.blocked.insert(window.scope.clone());
+    let (alias, canonical) = replaced_terminal(&mut window);
+    // Text on both panes: neither can give way to the other.
+    window.app.chat_ui = chat_ui::State::with_drafts(HashMap::from([
+        (alias, "written here".into()),
+        (canonical.id, "written there".into()),
+    ]));
+    compose_default_chat(&mut window.app, window.target);
+    let scope = window.scope.clone();
+    window
+        .app
+        .workspace_model
+        .views
+        .iter_mut()
+        .find(|view| view.scope == scope)
+        .unwrap()
+        .panes
+        .push(canonical);
+    drop(window.app.reconcile_shared_views());
+    assert_eq!(
+        window.app.shared_views.blockers.get(&scope),
+        Some(&ScopeBlocker::Pane(alias))
+    );
+    let start = send(&mut window);
+    assert_held(&window, start);
+
+    wait_long(&mut window);
+    let name = window.app.alias_name(alias);
+    assert_says(
+        &window,
+        &format!(
+            "{name} has unsent text and is holding this channel back. Send or discard it there."
+        ),
+    );
+    for width in [900.0, 360.0] {
+        assert!(press(&window, TAKE_BACK, width).is_some());
+        let pressed = press(&window, "Show", width).expect("the line leads to the pane");
+        assert!(pressed.iter().any(|message| matches!(
+            message,
+            Message::Palette(crate::app::palette_ui::Action::FocusPane(pane)) if *pane == alias
+        )));
+    }
+}
+
+#[test]
+fn a_line_held_by_a_refused_channel_retries_it() {
+    let mut window = window();
+    let Scope::Channel(own) = window.scope else {
+        unreachable!("the window's scope is its channel");
+    };
+    let elsewhere = window
+        .app
+        .durable
+        .channels
+        .iter()
+        .map(|channel| channel.id)
+        .find(|id| *id != own)
+        .unwrap();
+    let refused = Scope::Channel(elsewhere);
+    window.app.shared_views.initialized.remove(&refused);
+    window.app.shared_views.seed_failures.insert(
+        refused.clone(),
+        "The registry could not store these panes".into(),
+    );
+    let mut window = held_behind(window, elsewhere);
+
+    wait_long(&mut window);
+    assert_says(
+        &window,
+        "This channel shares a pane with “view”, which couldn't load.",
+    );
+    let pressed = press(&window, "Retry", 900.0).expect("the line retries the channel");
+    assert!(
+        pressed
+            .iter()
+            .any(|message| matches!(message, Message::RetrySharedViewSeeds))
+    );
+
+    // Its new offer is on the way: there is nothing to press until it answers.
+    window.app.shared_views.seeding.insert(refused);
+    window.app.explain_first_send_holds();
+    assert_says(
+        &window,
+        "This channel shares a pane with “view”, which is still loading.",
+    );
+    assert!(press(&window, "Retry", 900.0).is_none());
+}
+
+#[test]
+fn a_first_message_says_the_background_service_has_not_answered() {
+    let mut window = connecting_window();
+    let start = send(&mut window);
+    assert_held(&window, start);
+    assert_says(&window, "Waiting for this channel to load…");
+
+    wait_long(&mut window);
+    assert_says(
+        &window,
+        "cagents' background service hasn't answered yet. This sends once it does.",
+    );
+    assert!(press(&window, TAKE_BACK, 360.0).is_some());
+}
+
+#[test]
+fn a_slow_channel_wakes_the_window_once_to_say_so() {
+    let mut window = seeding_channel();
+    assert!(window.app.first_send_reason_due().is_none());
+    let start = send(&mut window);
+    assert_held(&window, start);
+    let due = window
+        .app
+        .first_send_reason_due()
+        .expect("the window wakes to say why the message still waits");
+    assert!(
+        window
+            .app
+            .refresh_deadline(std::time::Instant::now())
+            .is_some_and(|wake| wake <= due)
+    );
+
+    // Any update looks; this one has nothing else to do.
+    window.app.age_first_send_hold(window.card);
+    drop(window.app.update(Message::RetrySharedViewSeeds));
+    assert_says(
+        &window,
+        "This channel is taking a while to load. This sends once it does.",
+    );
+    assert!(window.app.first_send_reason_due().is_none());
+}

@@ -233,6 +233,15 @@ pub(super) enum SavedCheckoutWait {
     Publication { attempt: uuid::Uuid, retry: bool },
 }
 
+/// What holds a scope back until a pane here gives way to its shared one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ScopeBlocker {
+    /// This pane of the window's own, which can't give way yet.
+    Pane(CardId),
+    /// The view that lists the shared pane, which can't show here yet.
+    View(Scope),
+}
+
 /// Which scopes need local presentation projected. A selected pass still
 /// consults the complete canonical ownership set; it never treats a partial
 /// pane map as proof that a resource is unowned.
@@ -855,6 +864,8 @@ pub(super) struct State {
     pub(super) saved_checkout_retry_failures: HashSet<Scope>,
     /// Scopes waiting for channel publication or canonical pane adoption.
     pub blocked: HashSet<Scope>,
+    /// What each scope waiting for canonical pane adoption waits on.
+    pub(super) blockers: HashMap<Scope, ScopeBlocker>,
     /// Cards fenced from shared projection and publication, keeping their
     /// local presentation and saved evidence: managed panes that fail their
     /// registry proof, and the local aliases of those panes.
@@ -991,12 +1002,22 @@ impl State {
 
     pub(super) fn reset_blocked_scopes(&mut self) {
         self.blocked.clear();
+        self.blockers.clear();
         self.blocked.extend(
             self.refused_saved_checkouts
                 .keys()
                 .chain(self.awaiting_saved_checkouts.keys())
                 .cloned(),
         );
+    }
+
+    /// Holds `scope` back until `blocker` no longer does. A pane is kept over
+    /// a view as what to name, since a person can do something about it.
+    fn block_scope(&mut self, scope: Scope, blocker: ScopeBlocker) {
+        if matches!(blocker, ScopeBlocker::Pane(_)) || !self.blockers.contains_key(&scope) {
+            self.blockers.insert(scope.clone(), blocker);
+        }
+        self.blocked.insert(scope);
     }
 
     /// Whether an empty local strip means `scope` is empty rather than not
@@ -1055,6 +1076,11 @@ impl State {
             set(&mut self.seen_reveals.iter().map(|id| format!("{id:?}"))),
             sorted_entries(&self.pending_reveals),
         )
+    }
+
+    /// Whether the registry has yet to answer this window's offer of `scope`.
+    pub(super) fn is_seeding(&self, scope: &Scope) -> bool {
+        self.seeding.contains(scope)
     }
 
     #[cfg(test)]
@@ -1235,6 +1261,7 @@ impl State {
             refused_saved_checkouts,
             saved_checkout_retry_failures,
             blocked,
+            blockers,
             quarantined,
             detached_closes,
             worktree_close_retries,
@@ -1310,6 +1337,7 @@ impl State {
             refused_saved_checkouts: refused_saved_checkouts.clone(),
             saved_checkout_retry_failures: saved_checkout_retry_failures.clone(),
             blocked: blocked.clone(),
+            blockers: blockers.clone(),
             quarantined: quarantined.clone(),
             detached_closes: detached_closes.clone(),
             worktree_close_retries: worktree_close_retries.clone(),

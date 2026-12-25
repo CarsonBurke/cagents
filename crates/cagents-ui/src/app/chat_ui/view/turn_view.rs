@@ -2153,12 +2153,22 @@ impl Runtime {
     /// and a message that vanished until the provider answered would read
     /// as lost.
     pub(super) fn queued_view(&self, queued: &Queued) -> Element<'static, Message> {
-        let waiting = if let Some(hold) = &queued.admission {
-            hold.waiting().to_owned()
+        let status = if let Some(hold) = &queued.admission {
+            match hold.reason() {
+                Some(reason) => LocalStatus::Held {
+                    why: reason.text().to_owned(),
+                    passes: reason.passes(),
+                    control: reason.control(),
+                },
+                None => LocalStatus::Waiting(hold.waiting().to_owned()),
+            }
         } else if self.is_draft() || !self.snapshot.ready {
-            format!("Starting {}…", family_label(self.session.launch.provider))
+            LocalStatus::Waiting(format!(
+                "Starting {}…",
+                family_label(self.session.launch.provider)
+            ))
         } else {
-            "Sending…".to_owned()
+            LocalStatus::Waiting("Sending…".to_owned())
         };
         // Until the message itself is on its way it can still be taken back,
         // to be edited or sent somewhere else.
@@ -2166,11 +2176,7 @@ impl Runtime {
             .commands
             .iter()
             .any(|pending| pending.queued == Some(super::super::QueuedStep::Prompt));
-        self.local_prompt_view(
-            &queued.prompt,
-            LocalStatus::Waiting(waiting),
-            Some(!sending),
-        )
+        self.local_prompt_view(&queued.prompt, status, Some(!sending))
     }
 
     /// A message of the reader's this window holds until its conversation
@@ -2281,6 +2287,8 @@ impl Runtime {
                 .into(),
             );
         }
+        // A reason is a sentence, which can leave no room for its controls.
+        let wraps = matches!(status, LocalStatus::Held { .. });
         let mut controls = Vec::new();
         let mut status: Vec<Element<'static, Message>> = match status {
             LocalStatus::Waiting(waiting) => vec![
@@ -2293,6 +2301,30 @@ impl Runtime {
                     .class(cosmic::theme::Text::Custom(design::muted_text))
                     .into(),
             ],
+            LocalStatus::Held {
+                why,
+                passes,
+                control,
+            } => {
+                let line: Element<'static, Message> = widget::row::with_children(vec![
+                    if passes {
+                        crate::ui_controls::activity_spinner(
+                            f32::from(design::COMPACT_ICON_SIZE),
+                            design::accent_color,
+                        )
+                    } else {
+                        crate::ui_controls::passive_icon(Icon::Warning, design::COMPACT_ICON_SIZE)
+                    },
+                    design::caption(why)
+                        .live(Live::Polite)
+                        .class(cosmic::theme::Text::Custom(design::muted_text))
+                        .into(),
+                ])
+                .spacing(step::GAP_XS)
+                .align_y(Alignment::Center)
+                .into();
+                std::iter::once(line).chain(control).collect()
+            }
             LocalStatus::Sent => vec![
                 design::caption("Sent")
                     .live(Live::Polite)
@@ -2354,12 +2386,14 @@ impl Runtime {
                     .into(),
             );
         }
-        rows.push(
-            widget::row::with_children(status)
-                .spacing(step::GAP_XS)
-                .align_y(Alignment::Center)
-                .into(),
-        );
+        let status = widget::row::with_children(status)
+            .spacing(step::GAP_XS)
+            .align_y(Alignment::Center);
+        rows.push(if wraps {
+            status.wrap().align_x(Alignment::End).into()
+        } else {
+            status.into()
+        });
         widget::column::with_children(rows)
             .spacing(step::GAP_XS)
             .align_x(Alignment::End)

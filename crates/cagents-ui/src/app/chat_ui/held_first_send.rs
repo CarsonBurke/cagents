@@ -7,8 +7,15 @@
 //! find, the accepted message waits on the transcript where it will appear,
 //! and the reconcile that admits its scope starts it. A scope the registry
 //! refused returns the message to the composer with a Retry.
+//!
+//! Loading is normally over in a moment. When it isn't, the waiting line says
+//! what holds the scope back, with a way to that where there is one (#3578).
 use super::*;
+use crate::app::shared_views::ScopeBlocker;
 use crate::workspace_model::views::Scope;
+
+/// How long a first message waits before its line says why.
+const REASON_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The start a held first message makes once its scope is admitted.
 pub(super) struct Hold {
@@ -16,9 +23,111 @@ pub(super) struct Hold {
     /// The channel or project the message was sent in. It starts there or
     /// not at all.
     scope: Scope,
+    held_at: Instant,
+    /// Whether the wait has been looked into since it grew long. Some waits
+    /// have nothing to add, so this says more than `reason` does.
+    explained: bool,
+    reason: Option<Reason>,
+}
+
+/// Why a first message still waits, as its line says it.
+#[derive(Hash)]
+pub(super) struct Reason {
+    cause: Cause,
+    /// Written once for each cause: a pane renamed meanwhile would otherwise
+    /// have the line announced again.
+    text: String,
+}
+
+/// What holds a first message back.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Cause {
+    /// The daemon has yet to answer whether it has a registry.
+    NoAnswer,
+    /// This pane's unsent text, which its reader sends or discards.
+    Unsent(CardId),
+    /// This pane's work under way.
+    Busy(CardId),
+    /// A view sharing a pane couldn't load. `retry` is whether it can be
+    /// offered again now, or none where that would not load it.
+    Refused { view: Scope, retry: Option<bool> },
+    /// A view sharing a pane is not one this window has open.
+    NotOpen(Scope),
+    /// A view sharing a pane is still loading.
+    Loading(Scope),
+    /// Nothing more than a slow load.
+    Slow,
+}
+
+impl Reason {
+    pub(super) fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Whether the wait can end without the reader doing anything.
+    pub(super) fn passes(&self) -> bool {
+        !matches!(
+            self.cause,
+            Cause::Unsent(_) | Cause::Refused { .. } | Cause::NotOpen(_)
+        )
+    }
+
+    /// The button that goes to what holds the message, or tries it again.
+    pub(super) fn control(&self) -> Option<Element<'static, Message>> {
+        let (label, press) = match self.cause {
+            Cause::Unsent(pane) | Cause::Busy(pane) => (
+                "Show",
+                Some(Message::Palette(crate::app::palette_ui::Action::FocusPane(
+                    pane,
+                ))),
+            ),
+            Cause::Refused { retry, .. } => {
+                ("Retry", retry?.then_some(Message::RetrySharedViewSeeds))
+            }
+            Cause::NoAnswer | Cause::NotOpen(_) | Cause::Loading(_) | Cause::Slow => return None,
+        };
+        Some(
+            crate::ui_controls::button::quiet(label)
+                .on_press_maybe(press)
+                .into(),
+        )
+    }
+}
+
+/// What a line calls `scope`.
+fn scope_kind(scope: &Scope) -> &'static str {
+    match scope {
+        Scope::Channel(_) => "channel",
+        Scope::Worktree { .. } => "project",
+    }
 }
 
 impl Hold {
+    /// Why the message still waits, once it has waited long enough to say.
+    pub(super) fn reason(&self) -> Option<&Reason> {
+        self.reason.as_ref()
+    }
+
+    /// A hold in a channel, saying `reason` once one is given.
+    #[cfg(test)]
+    pub(super) fn for_test(source: chat::Session, reason: Option<&str>) -> Self {
+        Self {
+            start: crate::terminal_ipc::PaneChatStart {
+                registry: crate::workspace_model::NO_REGISTRY,
+                card: CardId::new(),
+                source,
+                allow_local: false,
+            },
+            scope: Scope::Channel(crate::model::ChannelId::new()),
+            held_at: Instant::now(),
+            explained: reason.is_some(),
+            reason: reason.map(|text| Reason {
+                cause: Cause::Slow,
+                text: text.into(),
+            }),
+        }
+    }
+
     pub(super) fn waiting(&self) -> &'static str {
         match self.scope {
             Scope::Channel(_) => "Waiting for this channel to load…",
@@ -74,9 +183,171 @@ impl Cagents {
         else {
             return Task::none();
         };
-        queued.admission = Some(Hold { start, scope });
+        queued.admission = Some(Hold {
+            start,
+            scope,
+            held_at: Instant::now(),
+            explained: false,
+            reason: None,
+        });
         self.chat_ui.admission_holds.insert(target.card);
         Task::none()
+    }
+
+    fn first_send_hold(&self, card: CardId) -> Option<&Hold> {
+        match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime)) => runtime.queued.as_ref()?.admission.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// When the next held first message has waited long enough to say why.
+    /// Once looked into, a hold owes no further wake: whatever changes its
+    /// cause is an update, which looks again.
+    pub(in crate::app) fn first_send_reason_due(&self) -> Option<Instant> {
+        self.chat_ui
+            .admission_holds
+            .iter()
+            .filter_map(|card| self.first_send_hold(*card))
+            .filter(|hold| !hold.explained)
+            .map(|hold| hold.held_at + REASON_AFTER)
+            .min()
+    }
+
+    /// Has each first message that has waited long enough say what holds it
+    /// now. Runs after every update, so the line follows a changed cause.
+    pub(in crate::app) fn explain_first_send_holds(&mut self) {
+        if self.chat_ui.admission_holds.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        for card in self.chat_ui.admission_holds.clone() {
+            let Some(hold) = self.first_send_hold(card) else {
+                continue;
+            };
+            if now < hold.held_at + REASON_AFTER {
+                continue;
+            }
+            let cause = self.first_send_hold_cause(card, &hold.scope);
+            if hold.explained && hold.reason.as_ref().map(|reason| &reason.cause) == cause.as_ref()
+            {
+                continue;
+            }
+            let reason = cause.map(|cause| Reason {
+                text: self.first_send_hold_text(&hold.scope, &cause),
+                cause,
+            });
+            if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card)
+                && let Some(hold) = runtime
+                    .queued
+                    .as_mut()
+                    .and_then(|queued| queued.admission.as_mut())
+            {
+                hold.explained = true;
+                hold.reason = reason;
+            }
+        }
+    }
+
+    /// What holds `card`'s first message in `scope`. None where the plain
+    /// waiting line already says as much as there is to say.
+    fn first_send_hold_cause(&self, card: CardId, scope: &Scope) -> Option<Cause> {
+        let shared = &self.shared_views;
+        if self.workspace_write_held() {
+            return None;
+        }
+        if self.shared_registry_connecting() {
+            return Some(Cause::NoAnswer);
+        }
+        if self.deleting_card_reason(card).is_some()
+            || matches!(scope, Scope::Channel(id) if self.channel_ui.was_deleted(*id) || self.channel_ui.is_deleting(*id))
+            || shared.awaiting_saved_checkouts.contains_key(scope)
+            || (shared.disk_full && shared.is_seeding(scope))
+        {
+            return None;
+        }
+        Some(match shared.blockers.get(scope) {
+            Some(ScopeBlocker::Pane(pane)) => {
+                if self.shared_chat_has_local_work(*pane) && !self.chat_alias_busy(*pane) {
+                    Cause::Unsent(*pane)
+                } else {
+                    Cause::Busy(*pane)
+                }
+            }
+            Some(ScopeBlocker::View(view)) => {
+                if !self.view_scope_open_here(view) {
+                    Cause::NotOpen(view.clone())
+                } else if shared.refused_saved_checkouts.contains_key(view)
+                    || (shared.seed_failures.contains_key(view) && !shared.is_seeding(view))
+                {
+                    Cause::Refused {
+                        view: view.clone(),
+                        // Retry offers no view that is itself held back.
+                        retry: (!shared.blocked.contains(view))
+                            .then(|| self.can_retry_view_seeds()),
+                    }
+                } else {
+                    Cause::Loading(view.clone())
+                }
+            }
+            None => Cause::Slow,
+        })
+    }
+
+    fn first_send_hold_text(&self, scope: &Scope, cause: &Cause) -> String {
+        let kind = scope_kind(scope);
+        let shares = |view: &Scope| {
+            let name = self.view_scope_name(view).map_or_else(
+                || format!("another {}", scope_kind(view)),
+                |name| format!("\u{201c}{name}\u{201d}"),
+            );
+            format!("This {kind} shares a pane with {name}")
+        };
+        match cause {
+            Cause::NoAnswer => match crate::device::selected() {
+                Some(device) => {
+                    format!(
+                        "{} hasn't answered yet. This sends once it does.",
+                        device.name
+                    )
+                }
+                None => "cagents' background service hasn't answered yet. This sends once it does."
+                    .into(),
+            },
+            Cause::Unsent(pane) => format!(
+                "{} has unsent text and is holding this {kind} back. Send or discard it there.",
+                self.alias_name(*pane)
+            ),
+            Cause::Busy(pane) => format!(
+                "{} isn't finished yet and is holding this {kind} back.",
+                self.alias_name(*pane)
+            ),
+            Cause::Refused { view, .. } => format!("{}, which couldn't load.", shares(view)),
+            Cause::NotOpen(view) => {
+                format!("{}, which isn't open in this window.", shares(view))
+            }
+            Cause::Loading(view) => format!("{}, which is still loading.", shares(view)),
+            Cause::Slow => {
+                format!("This {kind} is taking a while to load. This sends once it does.")
+            }
+        }
+    }
+
+    /// Has `card`'s first message wait as long as it takes to say why.
+    #[cfg(test)]
+    pub(in crate::app) fn age_first_send_hold(&mut self, card: CardId) {
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) else {
+            panic!("the held message's chat is open");
+        };
+        let hold = runtime
+            .queued
+            .as_mut()
+            .and_then(|queued| queued.admission.as_mut())
+            .expect("the first message is held");
+        hold.held_at = hold
+            .held_at
+            .checked_sub(REASON_AFTER)
+            .expect("the clock has run that long");
     }
 
     /// Returns a first message to its composer because the registry refused

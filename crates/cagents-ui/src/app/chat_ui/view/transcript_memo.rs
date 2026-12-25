@@ -999,7 +999,7 @@ impl Runtime {
             queued
                 .admission
                 .as_ref()
-                .map(|hold| hold.waiting())
+                .map(|hold| (hold.waiting(), hold.reason()))
                 .hash(&mut hasher);
             self.is_draft().hash(&mut hasher);
             self.snapshot.ready.hash(&mut hasher);
@@ -3548,6 +3548,31 @@ mod tests {
             super::transcript_subtree_retained_builds() - before,
             1,
             "replacing queued LocalPrompt must invalidate RetainedSubtree"
+        );
+
+        // A held message comes to say why it waits, and nothing else moves.
+        let hold = |runtime: &Runtime, reason| {
+            super::super::super::held_first_send::Hold::for_test(runtime.session.clone(), reason)
+        };
+        let waiting = hold(&runtime, None);
+        runtime.queued.as_mut().unwrap().admission = Some(waiting);
+        {
+            let mut elem = super::super::tests::view_with(&runtime, &shortcuts, 720.0);
+            tree.diff(elem.as_widget_mut());
+            let _ = elem.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        }
+        let before = super::transcript_subtree_retained_builds();
+        let explained = hold(&runtime, Some("This channel is taking a while to load."));
+        runtime.queued.as_mut().unwrap().admission = Some(explained);
+        {
+            let mut elem = super::super::tests::view_with(&runtime, &shortcuts, 720.0);
+            tree.diff(elem.as_widget_mut());
+            let _ = elem.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        }
+        assert_eq!(
+            super::transcript_subtree_retained_builds() - before,
+            1,
+            "a held message's new reason must invalidate RetainedSubtree"
         );
     }
 

@@ -775,25 +775,15 @@ impl Cagents {
                             .shared_views
                             .deferred_seed_publications
                             .contains(&view.scope)
-                        && match &view.scope {
-                            Scope::Channel(id) => self
-                                .durable
-                                .channels
-                                .iter()
-                                .any(|channel| channel.id == *id),
-                            Scope::Worktree { repository, .. } => self
-                                .sidebar_model
-                                .projects
-                                .iter()
-                                .any(|project| &project.repository == repository),
-                        };
+                        && self.view_scope_open_here(&view.scope);
                     if !ready {
                         if copy {
                             continue;
                         }
                         for scope in self.local_scopes_listing_with_topology(alias, topology) {
                             if scope != view.scope {
-                                self.shared_views.blocked.insert(scope);
+                                self.shared_views
+                                    .block_scope(scope, ScopeBlocker::View(view.scope.clone()));
                             }
                         }
                         continue;
@@ -842,9 +832,11 @@ impl Cagents {
                             // Projecting the view would attach what the alias
                             // still runs to a second pane beside it, so the
                             // whole view waits for it.
-                            self.shared_views.blocked.insert(view.scope.clone());
+                            self.shared_views
+                                .block_scope(view.scope.clone(), ScopeBlocker::Pane(alias));
                             for scope in self.local_scopes_listing_with_topology(alias, topology) {
-                                self.shared_views.blocked.insert(scope);
+                                self.shared_views
+                                    .block_scope(scope, ScopeBlocker::Pane(alias));
                             }
                             let pane = self.alias_name(alias);
                             self.status = Some(TransientNotice::warning(
@@ -1093,8 +1085,24 @@ impl Cagents {
         }
     }
 
+    /// Whether this window has `scope`'s channel or project.
+    pub(in crate::app) fn view_scope_open_here(&self, scope: &Scope) -> bool {
+        match scope {
+            Scope::Channel(id) => self
+                .durable
+                .channels
+                .iter()
+                .any(|channel| channel.id == *id),
+            Scope::Worktree { repository, .. } => self
+                .sidebar_model
+                .projects
+                .iter()
+                .any(|project| &project.repository == repository),
+        }
+    }
+
     /// How a notice names local pane `alias`.
-    pub(super) fn alias_name(&self, alias: CardId) -> String {
+    pub(in crate::app) fn alias_name(&self, alias: CardId) -> String {
         self.card_state(alias)
             .map(|card| self.card_display_title(card).trim())
             .filter(|title| !title.is_empty())

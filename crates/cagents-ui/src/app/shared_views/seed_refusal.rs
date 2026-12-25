@@ -134,6 +134,17 @@ impl Cagents {
     }
 
     fn seed_scope_name(&self, scope: &Scope) -> String {
+        self.view_scope_name(scope).unwrap_or_else(|| {
+            match scope {
+                Scope::Channel(_) => "this channel",
+                Scope::Worktree { .. } => "this project",
+            }
+            .into()
+        })
+    }
+
+    /// What this window calls `scope`'s channel or project, if it has it.
+    pub(in crate::app) fn view_scope_name(&self, scope: &Scope) -> Option<String> {
         match scope {
             Scope::Channel(id) => self
                 .durable
@@ -146,15 +157,13 @@ impl Cagents {
                         self.sidebar_model.project(channel.project_id),
                     )
                     .into_owned()
-                })
-                .unwrap_or_else(|| "this channel".into()),
+                }),
             Scope::Worktree { repository, .. } => self
                 .sidebar_model
                 .projects
                 .iter()
                 .find(|project| project.repository == *repository)
-                .map(|project| project.name.clone())
-                .unwrap_or_else(|| "this project".into()),
+                .map(|project| project.name.clone()),
         }
     }
 

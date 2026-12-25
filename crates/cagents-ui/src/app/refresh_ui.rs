@@ -775,7 +775,7 @@ impl Cagents {
     /// The one next refresh wake.  This is deliberately a deadline instead of
     /// an interval: a quiet workspace has no subscription at all, while a
     /// GitHub backoff or failed watch wakes exactly when it can do work again.
-    fn refresh_deadline(&self, now: Instant) -> Option<Instant> {
+    pub(super) fn refresh_deadline(&self, now: Instant) -> Option<Instant> {
         let mut deadline = None;
         let mut include = |candidate: Option<Instant>| {
             if let Some(candidate) = candidate {
@@ -786,6 +786,7 @@ impl Cagents {
 
         include(self.refresh_ui.reconciliation_due);
         include(self.refresh_ui.pull_requests_due);
+        include(self.first_send_reason_due());
 
         if crate::device::is_remote() {
             include(self.project_refresh_deadline(now, true));
