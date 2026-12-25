@@ -356,7 +356,7 @@ mod tests {
     }
 
     #[test]
-    fn a_refusal_a_new_document_or_a_newer_question_refuses_the_read() {
+    fn a_refusal_a_page_that_is_gone_or_a_newer_question_refuses_the_read() {
         let (mut app, card) = app_with_page();
         let request = ask(&mut app, card);
         drop(app.update(Message::BrowserClipboard(Action::Deny(card))));
@@ -373,6 +373,16 @@ mod tests {
         ));
         assert!(matches!(&answers(&app, card)[..], [(id, Err(_))] if *id == request));
         assert!(app.browser_clipboard_question(card).is_none());
+
+        // Its browser closes while the pane is out of view.
+        let request = ask(&mut app, card);
+        assert!(app.asks_for_clipboard(card));
+        drop(app.handle_browser_event(
+            card,
+            BrowserEvent::LifecycleChanged(crate::browser::BrowserLifecycle::Hibernated),
+        ));
+        assert!(matches!(&answers(&app, card)[..], [(id, Err(_))] if *id == request));
+        assert!(!app.asks_for_clipboard(card));
 
         let first = ask(&mut app, card);
         let old = number(&app, card);
