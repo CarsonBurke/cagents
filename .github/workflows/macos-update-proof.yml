@@ -1,0 +1,227 @@
+name: macOS update proof
+
+# Runs a full end-to-end macOS update proof on Apple Silicon using the shared
+# scripts/prove-update and scripts/rehearse-update tools:
+#   from_tag (default v0.2.19) -> tested revision (main) -> made-up next -> back.
+# Dispatched on demand. Holds no release secret and publishes nothing.
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "Workload profile passed to scripts/prove-update"
+        default: "smoke"
+        type: choice
+        options:
+          - smoke
+          - full
+      cargo_profile:
+        description: "Cargo profile used by scripts/package-macos"
+        default: "local"
+        type: choice
+        options:
+          - local
+          - dev
+      from_tag:
+        description: "Starting release tag to install and update from"
+        default: "v0.2.19"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  # Releases and macOS behavior share the account's few macOS runners.
+  group: macos-behavior
+
+env:
+  RUSTUP_TOOLCHAIN: 1.93.0
+  CARGO_BUILD_JOBS: "3"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  update-proof:
+    name: Update proof on Apple Silicon
+    runs-on: macos-15
+    timeout-minutes: 180
+    steps:
+      - name: Check out the tested revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Ensure Homebrew tools for rehearsal fixtures and feeds
+        run: |
+          missing=()
+          for tool in bash jq zstd; do
+            if [ ! -x "/opt/homebrew/bin/$tool" ]; then
+              missing+=("$tool")
+            fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install "${missing[@]}"
+          fi
+          printf '%s\n' '/opt/homebrew/bin' >> "$GITHUB_PATH"
+
+      - name: Install the pinned toolchain, Zig, and sccache
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          bash .github/release-macos-steps install-toolchains
+          mkdir -p "$RUNNER_TEMP/target" "$RUNNER_TEMP/proof"
+          {
+            printf 'CARGO_TARGET_DIR=%s\n' "$RUNNER_TEMP/target"
+            printf 'GHOSTTY_VT_CACHE_DIR=%s\n' "$RUNNER_TEMP/ghostty-vt-cache"
+            printf 'CAGENTS_SHERPA_ONNX_CACHE_DIR=%s\n' "$RUNNER_TEMP/sherpa-onnx-cache"
+          } >> "$GITHUB_ENV"
+
+      - name: Generate ephemeral rehearsal signing key
+        run: |
+          key="$RUNNER_TEMP/rehearsal-ed25519"
+          ssh-keygen -q -t ed25519 -N '' -C 'rehearsal@cagents.invalid' -f "$key"
+          {
+            printf 'REHEARSAL_SIGNING_KEY=%s\n' "$key"
+            printf 'CAGENTS_UPDATE_REHEARSAL_KEYS=%s\n' "$(cat "$key.pub")"
+          } >> "$GITHUB_ENV"
+
+      - name: Build and package starting release
+        timeout-minutes: 45
+        env:
+          FROM_TAG: ${{ inputs.from_tag }}
+          CAGENTS_CARGO_PROFILE: ${{ inputs.cargo_profile }}
+        run: |
+          git rev-parse --verify "${FROM_TAG}^{commit}" >/dev/null
+          old_src="$RUNNER_TEMP/src-old"
+          mkdir -p "$old_src"
+          git archive "$FROM_TAG" | tar -xf - -C "$old_src"
+          (
+            cd "$old_src"
+            scripts/package-macos --no-smoke --output "$RUNNER_TEMP/pkg-old"
+          )
+          rm -rf "$old_src"
+
+      - name: Build, package, and sign tested revision feed
+        timeout-minutes: 45
+        env:
+          CAGENTS_CARGO_PROFILE: ${{ inputs.cargo_profile }}
+        run: |
+          commit=$(git rev-parse HEAD)
+          version=$(sed -n '/^\[package\]/,/^\[/{s/^version = "\([^"]*\)"$/\1/p;}' Cargo.toml | sed -n '1p')
+          protocol=$(sed -n 's/^pub const PROTOCOL_VERSION: u16 = \([0-9]*\);/\1/p' src/terminal/ipc.rs | sed -n '1p')
+          test -n "$version" && test -n "$protocol"
+          scripts/package-macos --no-smoke --output "$RUNNER_TEMP/pkg-main"
+          python3 scripts/release-files make \
+            --source-commit "$commit" \
+            --protocol "$protocol" \
+            --output "$RUNNER_TEMP/pkg-main" \
+            "$RUNNER_TEMP/pkg-main/cagents-${version}-aarch64-apple-darwin.tar.gz"
+          python3 scripts/release-metadata write \
+            --dir "$RUNNER_TEMP/pkg-main" \
+            --version "$version" \
+            --source-commit "$commit" \
+            --protocol "$protocol"
+          ssh-keygen -Y sign -f "$REHEARSAL_SIGNING_KEY" -n cagents-release \
+            "$RUNNER_TEMP/pkg-main/release-metadata.json"
+          python3 scripts/release-metadata feed \
+            --dir "$RUNNER_TEMP/pkg-main" \
+            --feed "$RUNNER_TEMP/feed-main"
+
+      - name: Build, package, and sign made-up next version feed
+        timeout-minutes: 35
+        env:
+          CAGENTS_CARGO_PROFILE: ${{ inputs.cargo_profile }}
+        run: |
+          commit=$(git rev-parse HEAD)
+          next_src="$RUNNER_TEMP/src-next"
+          mkdir -p "$next_src"
+          git archive HEAD | tar -xf - -C "$next_src"
+          next_version=$(python3 - "$next_src" <<'PY'
+          import pathlib, re, sys
+          root = pathlib.Path(sys.argv[1])
+          cargo = (root / "Cargo.toml").read_text(encoding="utf-8")
+          m = re.search(r'(?ms)^\[package\].*?^version = "(\d+)\.(\d+)\.(\d+)"', cargo)
+          assert m, "could not find package version"
+          current = f"{m.group(1)}.{m.group(2)}.{m.group(3)}"
+          bumped = f"{m.group(1)}.{m.group(2)}.{int(m.group(3)) + 1}"
+          manifests = [
+              "Cargo.toml",
+              "crates/cagents-browser/Cargo.toml",
+              "crates/cagents-cli/Cargo.toml",
+              "crates/cagents-dictate/Cargo.toml",
+              "crates/cagents-host/Cargo.toml",
+              "crates/cagents-ui/Cargo.toml",
+              "crates/ceditor/Cargo.toml",
+          ]
+          for rel in manifests:
+              path = root / rel
+              text = path.read_text(encoding="utf-8")
+              updated, count = re.subn(
+                  rf'(?ms)(^\[package\].*?^version = "){re.escape(current)}"',
+                  rf'\g<1>{bumped}"',
+                  text,
+                  count=1,
+              )
+              assert count == 1, f"{rel} did not match {current}"
+              path.write_text(updated, encoding="utf-8")
+          print(bumped)
+          PY
+          )
+          protocol=$(sed -n 's/^pub const PROTOCOL_VERSION: u16 = \([0-9]*\);/\1/p' "$next_src/src/terminal/ipc.rs" | sed -n '1p')
+          test -n "$next_version" && test -n "$protocol"
+          (
+            cd "$next_src"
+            cargo update --workspace --offline --quiet
+            scripts/package-macos --no-smoke --output "$RUNNER_TEMP/pkg-next"
+          )
+          python3 scripts/release-files make \
+            --source-commit "$commit" \
+            --protocol "$protocol" \
+            --output "$RUNNER_TEMP/pkg-next" \
+            "$RUNNER_TEMP/pkg-next/cagents-${next_version}-aarch64-apple-darwin.tar.gz"
+          python3 scripts/release-metadata write \
+            --dir "$RUNNER_TEMP/pkg-next" \
+            --version "$next_version" \
+            --source-commit "$commit" \
+            --protocol "$protocol"
+          ssh-keygen -Y sign -f "$REHEARSAL_SIGNING_KEY" -n cagents-release \
+            "$RUNNER_TEMP/pkg-next/release-metadata.json"
+          python3 scripts/release-metadata feed \
+            --dir "$RUNNER_TEMP/pkg-next" \
+            --feed "$RUNNER_TEMP/feed-next"
+          rm -rf "$next_src"
+
+      - name: Run continuous macOS update proof (old -> main -> next -> main)
+        timeout-minutes: 40
+        run: |
+          python3 scripts/prove-update \
+            --install "$RUNNER_TEMP/pkg-old" \
+            --feed "$RUNNER_TEMP/feed-main" \
+            --then-feed "$RUNNER_TEMP/feed-next" \
+            --back \
+            --profile "${{ inputs.profile }}" \
+            --steps \
+            --report "$RUNNER_TEMP/proof/report.json" \
+            2>&1 | tee "$RUNNER_TEMP/proof/prove-update.log"
+
+      - name: Summarize report
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/proof/report.json" ]; then
+            python3 - "$RUNNER_TEMP/proof/report.json" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json, sys
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          print("### macOS update proof summary")
+          print(f"- Verdict: `{data.get('verdict', data.get('passed'))}`")
+          print(f"- Route: `{data.get('route')}`")
+          for hop in data.get("hops", data.get("steps", [])):
+              print(f"- Hop: `{hop}`")
+          PY
+          fi
+
+      - name: Upload proof logs and report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-update-proof
+          path: ${{ runner.temp }}/proof
+          retention-days: 7
