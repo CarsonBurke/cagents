@@ -612,7 +612,8 @@ struct Shared {
     tickets: BTreeMap<String, store::Ticket>,
     /// Why Linear cannot be asked about tickets cards still want.
     linear_unavailable: Option<String>,
-    /// A refresh asked for tickets that couldn't be read to be tried again.
+    /// A person refreshed the board, so tickets that couldn't be read are
+    /// tried again.
     refresh_tickets: bool,
     stale_after_days: u16,
     /// When a CLI request last read the board. Tickets are resolved only
@@ -1529,6 +1530,11 @@ impl Handle {
             .collect()
     }
 
+    /// Has tickets that couldn't be read tried again while the board is read.
+    pub(super) fn retry_tickets(&self) {
+        self.shared().refresh_tickets = true;
+    }
+
     pub(super) fn process(&self, host: &SharedHost, request: Request) -> Result<Response, String> {
         match request {
             Request::Board { scope, fresh } => self.board(host, &scope, fresh).map(Response::Board),
@@ -1747,7 +1753,6 @@ impl Handle {
         let deadline = Instant::now() + if fresh { FRESH_WAIT } else { FIRST_SCAN_WAIT };
         let targets = {
             let mut targets = Vec::new();
-            let mut refreshed = false;
             for project in selected {
                 let Some(tracked) = shared.projects.get_mut(&project.repository) else {
                     continue;
@@ -1757,7 +1762,6 @@ impl Handle {
                 // running may have read the worktrees before the change the
                 // caller wants to see.
                 let rescan = fresh && !recent(tracked.last_full_scan);
-                refreshed |= rescan;
                 // A first scan that just failed answers with its failure.
                 let first = tracked.local.is_none()
                     && !(tracked.scan_error.is_some() && recent(tracked.last_scan));
@@ -1805,7 +1809,6 @@ impl Handle {
                 }
                 targets.push((project.repository.clone(), tracked.id, scan, poll));
             }
-            shared.refresh_tickets |= refreshed;
             targets
         };
         drop(shared);

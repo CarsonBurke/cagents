@@ -922,20 +922,37 @@ fn a_board_read_during_a_rate_limit_waits_for_the_reset() {
 }
 
 #[test]
-fn only_a_refresh_has_tickets_that_could_not_be_read_tried_again() {
-    let handle = polling_handle();
-    let selected = [test_project("/fixture/repo")];
-    {
-        let mut shared = handle.shared();
-        let tracked = shared.track(&selected[0].repository, &selected[0].name, 0, None);
-        tracked.local = Some(Arc::new(scan::Local::default()));
-        // As though what is asked for here were done, so nothing is waited for.
-        (tracked.scans, tracked.polls) = (1, 1);
+fn only_a_persons_refresh_has_tickets_that_could_not_be_read_tried_again() {
+    const PERSON: ClientId = 1;
+    const AGENT: ClientId = 2;
+    let directory = tempfile::tempdir().unwrap();
+    let registry =
+        super::super::model::Registry::at(&directory.path().join("registry.sqlite3")).unwrap();
+    let host = super::super::service::test_host();
+    let work = Handle::idle(Arc::downgrade(&host));
+    host.services().set_work(Some(work.clone()));
+    host.services()
+        .set_execution_registry(Some(Arc::new(Mutex::new(registry))));
+    for (client, in_agent_session) in [(PERSON, false), (AGENT, true)] {
+        host.lock().unwrap().register_client(client);
+        host.client_standing()
+            .record_peer(client, None, in_agent_session, false, None);
     }
-    handle.settle(&selected, false, handle.shared());
-    assert!(!handle.shared().refresh_tickets);
-    handle.settle(&selected, true, handle.shared());
-    assert!(handle.shared().refresh_tickets);
+    let retries = |client, fresh| {
+        crate::host::client::process_request(
+            &host,
+            client,
+            crate::terminal_ipc::ClientRequest::Work(Request::Board {
+                scope: Scope::All,
+                fresh,
+            }),
+        )
+        .unwrap();
+        std::mem::take(&mut work.shared().refresh_tickets)
+    };
+    assert!(retries(PERSON, true));
+    assert!(!retries(PERSON, false));
+    assert!(!retries(AGENT, true));
 }
 
 #[test]

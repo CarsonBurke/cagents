@@ -20,6 +20,9 @@ const PER_ROUND: usize = 8;
 const ROUND_BUDGET: Duration = Duration::from_secs(20);
 /// When a workspace whose credentials or connection failed is tried again.
 const RETRY: Duration = Duration::from_secs(60 * 60);
+/// How often people's refreshes may have a workspace tried before that. Reading
+/// its key from a locked keyring asks the person for a password.
+const REFRESH_RETRY: Duration = Duration::from_secs(3 * 60);
 /// How long a reference Linear answered without an issue stays unasked.
 const MISSING_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long a ticket Linear answered is shown before it is asked again. A
@@ -65,18 +68,22 @@ pub(super) struct Memory {
     confirmed: HashMap<String, Instant>,
     /// Workspaces whose credentials or connection failed, and why.
     unavailable: HashMap<Option<String>, (Instant, String)>,
+    /// When someone last refreshed the board. What was missing before is
+    /// asked again.
+    refreshed: Option<Instant>,
+    /// When a refresh last had an unavailable workspace tried again.
+    retried: HashMap<Option<String>, Instant>,
 }
 
 impl Memory {
     /// Whether looking `reference` up now could tell anything new.
     pub(super) fn askable(&self, reference: &Reference) -> bool {
-        self.missing
-            .get(&reference.id)
-            .is_none_or(|at| at.elapsed() >= MISSING_FOR)
-            && self
-                .unavailable
-                .get(&reference.workspace)
-                .is_none_or(|(at, _)| at.elapsed() >= RETRY)
+        self.missing.get(&reference.id).is_none_or(|at| {
+            at.elapsed() >= MISSING_FOR || self.refreshed.is_some_and(|refreshed| *at <= refreshed)
+        }) && self
+            .unavailable
+            .get(&reference.workspace)
+            .is_none_or(|(at, _)| at.elapsed() >= RETRY)
     }
 
     /// Whether a ticket already shown is due to be asked again.
@@ -109,11 +116,22 @@ impl Memory {
         (!reasons.is_empty()).then(|| reasons.join("; "))
     }
 
-    /// Has the next round ask again about what Linear could not say: whoever
-    /// refreshes the board may have connected it or unlocked a keyring since.
+    /// Has the next rounds ask again about what Linear could not say: the
+    /// person who refreshes the board may have connected it, unlocked a
+    /// keyring or filed the ticket since. A workspace a refresh had tried
+    /// moments ago stays set aside.
     pub(super) fn ask_again(&mut self) {
-        self.missing.clear();
-        self.unavailable.clear();
+        self.refreshed = Some(Instant::now());
+        let retried = &mut self.retried;
+        retried.retain(|_, at| at.elapsed() < REFRESH_RETRY);
+        self.unavailable
+            .retain(|workspace, _| match retried.entry(workspace.clone()) {
+                Entry::Occupied(_) => true,
+                Entry::Vacant(entry) => {
+                    entry.insert(Instant::now());
+                    false
+                }
+            });
     }
 
     fn forget_expired(&mut self) {
@@ -137,11 +155,13 @@ pub(super) struct Round {
 }
 
 /// Looks up a bounded share of `wanted`, by reference id: those no card shows
-/// a ticket for first, then shown tickets due to be confirmed again. Each
-/// workspace's credential is read once per round, and one failure sets the
-/// whole workspace aside, so a locked keyring or an offline Linear costs one
-/// attempt an hour rather than one per ticket; a shown ticket stands until
-/// Linear answers.
+/// a ticket for first, those never asked about before those Linear had no
+/// issue for, then shown tickets due to be confirmed again. Each workspace's
+/// credential is read once per round, and one failure sets the whole
+/// workspace aside, so a locked keyring or an offline Linear costs one
+/// attempt an hour rather than one per ticket, and one more when a person
+/// refreshes the board, at most every [`REFRESH_RETRY`]; a shown ticket
+/// stands until Linear answers.
 pub(super) fn resolve(
     wanted: &BTreeSet<Reference>,
     shown: &BTreeMap<String, Ticket>,
@@ -161,9 +181,10 @@ fn resolve_with<C: Lookup>(
     connect: impl Fn(Option<&str>) -> Result<C, crate::linear::Error>,
 ) -> Round {
     memory.forget_expired();
-    let (known, unknown): (Vec<_>, Vec<_>) = wanted
+    let (known, mut unknown): (Vec<_>, Vec<_>) = wanted
         .iter()
         .partition(|reference| shown.contains_key(&reference.id));
+    unknown.sort_by_key(|reference| memory.missing.contains_key(&reference.id));
     let due = unknown
         .into_iter()
         .filter(|reference| memory.askable(reference))
@@ -197,6 +218,7 @@ fn resolve_with<C: Lookup>(
         };
         match client.issue(&reference.id) {
             Ok(preview) => {
+                memory.missing.remove(&reference.id);
                 memory
                     .confirmed
                     .insert(reference.id.clone(), Instant::now());
@@ -356,6 +378,56 @@ mod tests {
         work.shared().refresh_tickets = true;
         assert_eq!(poll(&mut memory), [true, true]);
         assert!(!work.shared().refresh_tickets, "each refresh asks once");
+
+        // Asked again to no avail. Refreshing right away tries no keyring,
+        // which could ask for its password each time.
+        memory.missing.insert(unknown.id.clone(), Instant::now());
+        memory.set_aside(
+            &locked.workspace,
+            &crate::linear::Error::new("linear_keyring_unavailable", "locked"),
+        );
+        assert_eq!(poll(&mut memory), [false, false]);
+        work.shared().refresh_tickets = true;
+        assert_eq!(poll(&mut memory), [true, false]);
+        for at in memory.retried.values_mut() {
+            *at = Instant::now() - REFRESH_RETRY;
+        }
+        work.shared().refresh_tickets = true;
+        assert_eq!(poll(&mut memory), [true, true]);
+    }
+
+    #[test]
+    fn a_refresh_asks_about_new_references_before_wrong_guesses() {
+        let guess = |id: String| Reference {
+            id,
+            workspace: None,
+        };
+        let mut wanted = (0..PER_ROUND)
+            .map(|number| guess(format!("OLD-{number}")))
+            .collect::<BTreeSet<_>>();
+        let mut memory = Memory::default();
+        let linear = workspace(&[]);
+        let round = |wanted: &BTreeSet<Reference>, memory: &mut Memory| {
+            resolve_with(
+                wanted,
+                &BTreeMap::new(),
+                memory,
+                &CancellationToken::new(),
+                |_| Ok(&linear),
+            );
+            std::mem::take(&mut *linear.asked.borrow_mut())
+        };
+        assert_eq!(round(&wanted, &mut memory).len(), PER_ROUND);
+        assert!(round(&wanted, &mut memory).is_empty());
+
+        memory.ask_again();
+        wanted.insert(guess("ZED-1".into()));
+        let asked = round(&wanted, &mut memory);
+        assert_eq!(asked.len(), PER_ROUND);
+        assert_eq!(asked[0], "ZED-1");
+        // The guess that round had no room for.
+        assert_eq!(round(&wanted, &mut memory).len(), 1);
+        assert!(round(&wanted, &mut memory).is_empty());
     }
 
     /// A workspace's issues by identifier, counting each lookup.
