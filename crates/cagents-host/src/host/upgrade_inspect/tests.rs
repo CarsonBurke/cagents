@@ -46,6 +46,7 @@ fn darwin_unreadable_image_needs_independent_evidence() {
         darwin_writer_matches(
             Err(io::Error::from(io::ErrorKind::PermissionDenied)),
             argv,
+            false,
             b"cagents-codex-pane",
             Some("saved-conversation"),
         )
@@ -66,6 +67,24 @@ fn darwin_unreadable_image_needs_independent_evidence() {
             CODEX_PROCESS_STARTING
         );
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn darwin_arguments_a_process_wrote_over_exclude_nothing() {
+    let inspect = |executable: io::Result<PathBuf>| {
+        darwin_writer_matches(
+            executable,
+            b"a name\0\0\0",
+            true,
+            b"cagents-codex-pane",
+            Some("saved-conversation"),
+        )
+    };
+    assert!(inspect(Ok("/opt/bin/codex".into())).is_err());
+    assert!(inspect(Err(io::Error::from(io::ErrorKind::PermissionDenied))).is_err());
+    // As npm does, and many development servers.
+    assert!(!inspect(Ok("/opt/bin/node".into())).unwrap());
 }
 
 #[cfg(target_os = "macos")]
