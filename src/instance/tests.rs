@@ -1106,7 +1106,7 @@ fn update_guard_sees_no_windows_without_mistaking_its_own_fence_for_a_legacy_ui(
     assert!(guard.verified_windows().unwrap().is_empty());
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn an_update_lets_go_of_the_launch_fence_and_takes_it_back() {
     let runtime = tempdir().unwrap();

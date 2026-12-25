@@ -77,13 +77,15 @@ mod resume_point;
 mod retention;
 #[cfg(all(feature = "ui", feature = "development"))]
 mod review_fixture;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod takeover;
 pub use recovery::TargetRecoveryRequired;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use takeover::{EndedMode, EndedName, Hosted, StayedChat};
 #[cfg(target_os = "linux")]
 pub use takeover::{
-    EndedMode, EndedName, Hosted, PACKAGE_UPGRADE_LIMIT, StayedChat, finish_package_upgrade,
-    package_upgrade_waits, run_package_upgrade, take_over,
+    PACKAGE_UPGRADE_LIMIT, finish_package_upgrade, package_upgrade_waits, run_package_upgrade,
+    take_over,
 };
 /// Only Linux has package managers that put a version over a running one.
 #[cfg(not(target_os = "linux"))]
@@ -182,7 +184,7 @@ const NO_DAEMON_INSTALLED: &str = "The application files are installed. cagents 
 enum Handoff {
     Served,
     /// The old service was killed under what it hosted.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Replaced,
     NoDaemon,
 }

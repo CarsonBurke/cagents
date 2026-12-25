@@ -22,7 +22,7 @@ pub(in crate::host) use outcomes_broker::{OutcomesBroker, wake};
 pub(in crate::host) use reconciliation::{
     EndedActorCollection, collect_ended_actors, compact_retired_receipts,
     reconcile_previous_boot_history, reconcile_retired_actors, reconcile_startup_losses,
-    retained_runs,
+    retained_runs, run_claim_name,
 };
 #[cfg(all(test, target_os = "linux"))]
 pub(in crate::host) use startup::startup_install_fixture;

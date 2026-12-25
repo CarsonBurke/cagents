@@ -280,6 +280,12 @@ impl Handle {
     pub(in crate::host) fn idle() -> Self {
         Self(Arc::default())
     }
+
+    pub(in crate::host) fn preparing_for_test(preparing: Preparing) -> Self {
+        let shared = Arc::new(Shared::default());
+        *shared.preparing() = Some(preparing);
+        Self(shared)
+    }
 }
 
 impl Handle {

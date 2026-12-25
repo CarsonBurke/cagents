@@ -959,8 +959,8 @@ pub(super) fn went_down(db: &Connection, run: &Run, now_ms: u64) -> Result<bool,
         return Ok(false);
     }
     #[cfg(test)]
-    if WENT_DOWN.get() {
-        return Ok(true);
+    if let Some(went_down) = WENT_DOWN.get() {
+        return Ok(went_down);
     }
     let began = left.and_then(|left| left.went_on_ms).or(run.started_ms);
     Ok(started_since(began, now_ms))
@@ -1008,8 +1008,9 @@ fn told_to_end() -> bool {
 thread_local! {
     /// Has the registry of a test act as the computer's word to end would.
     static TOLD_TO_END: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Has what the registry of a test finds lost be lost to a power cut.
-    static WENT_DOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether what the registry of a test finds lost was lost to a power cut.
+    /// Unset, this computer's start says so, which only fits times of its own.
+    static WENT_DOWN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether someone is known to have asked that `run` stop, which it had not
@@ -1032,7 +1033,7 @@ fn stop_not_ruled_out(db: &Connection, run: RunId) -> Result<bool, ExecutionErro
 }
 
 /// Notes that nobody had asked `run` to stop, where that wasn't known.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn nobody_asked_to_stop(db: &Connection, run: RunId) -> Result<(), String> {
     db.execute(
         "UPDATE agent_runs SET stop_asked = 0 WHERE id = ?1 AND stop_asked = ?2",
@@ -1884,24 +1885,38 @@ impl Registry {
 
     /// Notes that `run` is about to give its conversation its prompt again, so
     /// that the turn it begins next is the one to look for later. Until that
-    /// begins, the last one stands for it.
+    /// begins, the last one stands for it. Clears any retained-send attempt
+    /// sidecar so a deliberate ask-again mints a fresh `Once` name.
     pub(in crate::host) fn ask_agent_run_again(&mut self, run: RunId) -> Result<(), String> {
-        self.db
-            .execute(
-                "UPDATE agent_run_limits SET result = json_remove(result, '$.prompt_key')
-                 WHERE run = ?1",
-                [run.to_string()],
-            )
-            .map(drop)
-            .map_err(|error| error.to_string())
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let id = run.to_string();
+        tx.execute(
+            "UPDATE agent_run_limits SET result = json_remove(result, '$.prompt_key')
+             WHERE run = ?1",
+            [&id],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.execute(
+            "UPDATE agent_runs
+             SET request = CASE WHEN json_valid(request)
+                           THEN json_remove(request, '$.retained_send_attempt')
+                           ELSE request END
+             WHERE id = ?1",
+            [&id],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())
     }
 
     /// Settles what is under way as the next daemon does after a power cut.
     #[cfg(test)]
     pub(in crate::host) fn lose_power(&mut self, now_ms: u64) -> Result<(), String> {
-        WENT_DOWN.set(true);
+        WENT_DOWN.set(Some(true));
         let settled = self.interrupt_unproven_agent_runs(now_ms);
-        WENT_DOWN.set(false);
+        WENT_DOWN.set(None);
         settled
     }
 
