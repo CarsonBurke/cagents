@@ -2168,8 +2168,8 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::super::tests::{
-        KNOWN_THREAD, chat_runtime, chat_runtime_mut, composer_key_messages, live_chat,
-        live_chat_for_provider, permission_key, settle, texts, visible_text,
+        KNOWN_THREAD, chat_runtime, chat_runtime_mut, composer_key_messages, history_app_for,
+        live_chat, live_chat_for_provider, permission_key, publish, settle, texts, visible_text,
     };
     use super::*;
 
@@ -3287,6 +3287,29 @@ mod tests {
         let saved = app.persistent_workspace();
         assert_eq!(saved.chat_unconfirmed[&card][0].text, "Only once");
         assert!(!saved.chat_drafts.contains_key(&card));
+    }
+
+    /// A message the conversation comes to show is no longer saved as not
+    /// confirmed, also where the answer to a request for the latest page is
+    /// what brings it.
+    #[test]
+    fn a_message_that_settles_with_the_latest_page_is_saved_so() {
+        for changed in [false, true] {
+            let (mut app, card, target, handle) = history_app_for(Provider::Codex);
+            publish(&mut app, target, &handle, |snapshot| {
+                snapshot.has_later = true;
+            });
+            drop(app.handle_chat_ui(Action::Latest(target)));
+            let commands = &mut app.chat_runtime_mut(target).unwrap().commands;
+            commands.accepted_changed = changed;
+            let sent = commands.in_flight.as_ref().unwrap();
+            assert_eq!(sent.page, Some(view::Page::Latest));
+            let id = sent.id;
+            app.navigation_save = None;
+            drop(app.handle_chat_ui(Action::CommandFinished(target, id, Ok(()))));
+            assert_eq!(app.navigation_save.is_some(), changed);
+            assert!(!chat_runtime(&app, card).commands.accepted_changed);
+        }
     }
 
     /// A conversation in its third turn, with `texts` as the reader's
