@@ -11897,3 +11897,202 @@ fn ordinary_failure_advances_queue_and_keeps_prior_error_above_turn_two() {
         assert!(error_index < second_index, "{provider:?}");
     }
 }
+
+#[test]
+fn a_mode_picked_during_a_turn_shows_as_the_next_turns() {
+    let (_directories, mut acp) = restartable();
+    let session = ready(&mut acp);
+    let next_modes = |step: &Step| -> Vec<Option<String>> {
+        step.events
+            .iter()
+            .filter_map(|event| match event {
+                Event::NextPermissionMode(mode) => Some(mode.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // Picking across the bypass boundary mid-turn sets NextPermissionMode.
+    let running = prompt(&mut acp, "Keep going");
+    let step = acp
+        .command(Command::SetPermissionMode {
+            mode: BYPASS.into(),
+        })
+        .unwrap();
+    assert_eq!(next_modes(&step), [Some(BYPASS.to_owned())]);
+
+    // An unoffered mode returns an error without withdrawing the queued pick.
+    assert!(
+        acp.command(Command::SetPermissionMode {
+            mode: "unoffered-mode".into(),
+        })
+        .is_err()
+    );
+    assert!(acp.mode_pending());
+
+    // Picking back to the mode in force clears NextPermissionMode.
+    let back = acp
+        .command(Command::SetPermissionMode {
+            mode: "default".into(),
+        })
+        .unwrap();
+    assert_eq!(next_modes(&back), [None]);
+    if let Some(setting) = back.writes.first() {
+        acp.receive(reply(
+            setting,
+            json!({"configOptions": agy_new()["configOptions"]}),
+        ))
+        .unwrap();
+    }
+
+    // Queue bypass again, finish the turn, and complete the restart.
+    let again = acp
+        .command(Command::SetPermissionMode {
+            mode: BYPASS.into(),
+        })
+        .unwrap();
+    assert_eq!(next_modes(&again), [Some(BYPASS.to_owned())]);
+    acp.receive(reply(&running, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    let restart = acp.take_restart().unwrap().unwrap();
+    let initialize = only_write(&restart.initial).clone();
+    let mut fresh = restart.adapter;
+    assert!(fresh.mode_pending());
+
+    // A pick while the replacement process is starting is refused and leaves
+    // the queued next mode intact until the process settles.
+    assert!(
+        fresh
+            .command(Command::SetPermissionMode {
+                mode: "plan".into(),
+            })
+            .is_err()
+    );
+    assert!(fresh.mode_pending());
+
+    let opening = fresh.receive(reply(&initialize, agy_initialize())).unwrap();
+    let load = only_write(&opening).clone();
+    let mut opened = agy_new();
+    opened["sessionId"] = json!(session);
+    let mut step = fresh.receive(reply(&load, opened)).unwrap();
+    let mut events = std::mem::take(&mut step.events);
+    while let Some(setting) = step.writes.first().cloned() {
+        step = fresh
+            .receive(reply(
+                &setting,
+                json!({"configOptions": agy_new()["configOptions"]}),
+            ))
+            .unwrap();
+        events.extend(std::mem::take(&mut step.events));
+    }
+    let cleared = events
+        .iter()
+        .position(|event| matches!(event, Event::NextPermissionMode(None)))
+        .expect("ready clears NextPermissionMode");
+    let ready_at = events
+        .iter()
+        .position(|event| matches!(event, Event::Ready(true)))
+        .expect("replacement reaches ready");
+    assert!(cleared < ready_at, "{events:?}");
+    assert!(!fresh.mode_pending());
+
+    // From bypass mid-turn: pick Ask, replace with Plan, then pick back to bypass.
+    let turn_two = fresh.command(send("Continue", PromptMode::Send)).unwrap();
+    let _prompt_two = only_write(&turn_two).clone();
+    let ask = fresh
+        .command(Command::SetPermissionMode {
+            mode: "default".into(),
+        })
+        .unwrap();
+    assert_eq!(next_modes(&ask), [Some("default".to_owned())]);
+    let plan = fresh
+        .command(Command::SetPermissionMode {
+            mode: "plan".into(),
+        })
+        .unwrap();
+    assert_eq!(next_modes(&plan), [Some("plan".to_owned())]);
+    let stay = fresh
+        .command(Command::SetPermissionMode {
+            mode: BYPASS.into(),
+        })
+        .unwrap();
+    assert_eq!(next_modes(&stay), [None]);
+}
+
+#[test]
+fn a_failed_or_closed_restart_clears_the_next_permission_mode() {
+    let next_modes = |events: &[Event]| -> Vec<Option<String>> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                Event::NextPermissionMode(mode) => Some(mode.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // Closing mid-turn clears NextPermissionMode via settle_mode_at_exit
+    // without falsely marking the mode settled.
+    let (_directories, mut acp) = restartable();
+    ready(&mut acp);
+    let _running = prompt(&mut acp, "Keep going");
+    acp.command(Command::SetPermissionMode {
+        mode: BYPASS.into(),
+    })
+    .unwrap();
+    assert!(!acp.permission_mode_settled());
+    assert_eq!(next_modes(&acp.settle_mode_at_exit()), [None]);
+    assert!(acp.settle_mode_at_exit().is_empty());
+    assert!(
+        !acp.permission_mode_settled(),
+        "settle_mode_at_exit must keep an unapplied restart unsettled"
+    );
+
+    // A fatal failure on an already-ready adapter with a queued restart clears
+    // NextPermissionMode without falsely marking the mode settled.
+    let (_directories, mut acp) = restartable();
+    ready(&mut acp);
+    let _running = prompt(&mut acp, "Keep going");
+    acp.command(Command::SetPermissionMode {
+        mode: BYPASS.into(),
+    })
+    .unwrap();
+    let mut failed = Step::default();
+    acp.fail("fatal settings error".into(), &mut failed);
+    assert_eq!(next_modes(&failed.events), [None]);
+    assert!(
+        !acp.permission_mode_settled(),
+        "fail must keep an unapplied restart unsettled"
+    );
+    assert!(acp.settle_mode_at_exit().is_empty());
+
+    // A failed take_restart resets next_mode_told so a later pick emits again.
+    let (_directories, mut acp) = restartable();
+    ready(&mut acp);
+    let saved_launch = acp.antigravity_launch.clone();
+    let step = acp
+        .command(Command::SetPermissionMode {
+            mode: BYPASS.into(),
+        })
+        .unwrap();
+    assert_eq!(next_modes(&step.events), [Some(BYPASS.to_owned())]);
+    acp.antigravity_launch = None;
+    assert!(acp.take_restart().unwrap().is_err());
+    acp.antigravity_launch = saved_launch;
+    let retry = acp
+        .command(Command::SetPermissionMode {
+            mode: BYPASS.into(),
+        })
+        .unwrap();
+    assert_eq!(next_modes(&retry.events), [Some(BYPASS.to_owned())]);
+
+    // A replacement process that fails during startup clears NextPermissionMode.
+    let restart = acp.take_restart().unwrap().unwrap();
+    let initialize = only_write(&restart.initial).clone();
+    let mut fresh = restart.adapter;
+    let failed = fresh
+        .receive(refusal(&initialize, -32000, "startup failed"))
+        .unwrap();
+    assert_eq!(next_modes(&failed.events), [None]);
+    assert!(fresh.settle_mode_at_exit().is_empty());
+}

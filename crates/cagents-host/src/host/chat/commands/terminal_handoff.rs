@@ -172,7 +172,7 @@ pub(super) fn return_terminal(
     let snapshot = handle.snapshot(None).ok_or_else(|| {
         unavailable("Exact native snapshot is unavailable; no replacement was started")
     })?;
-    let shown = snapshot.permission_mode_ahead();
+    let shown = snapshot.committed_permission_mode(session.launch.provider);
     let recipe = continuation::mode_to_have(host, &session, &handle, shown)
         .and_then(|mode| {
             session
@@ -288,7 +288,7 @@ pub(super) fn return_terminal(
     crate::host::agent_execution::stopped(host, &session).map_err(unavailable)?;
     // Autonomous policy changes can arrive while the native writer
     // shuts down. The final confirmed snapshot wins over launch flags.
-    let shown = snapshot.permission_mode_ahead();
+    let shown = snapshot.committed_permission_mode(session.launch.provider);
     let recipe = match continuation::mode_to_have(host, &session, &handle, shown)
         .and_then(|mode| {
             session

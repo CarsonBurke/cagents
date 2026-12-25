@@ -151,10 +151,18 @@ impl Adapter for Claude {
     }
     fn mode_pending(&self) -> bool {
         self.bypass_awaited
+            || (!self.ready && self.restarting_to_bypass)
             || self
                 .controls
                 .values()
                 .any(|request| request["subtype"] == "set_permission_mode")
+    }
+    fn settle_mode_at_exit(&mut self) -> Vec<Event> {
+        self.next_mode_told
+            .take()
+            .map(|_| Event::NextPermissionMode(None))
+            .into_iter()
+            .collect()
     }
     fn mode_wait(&self) -> Option<String> {
         (!self.activity.is_busy() && self.restart_holders() > 0)
@@ -169,6 +177,9 @@ impl Adapter for Claude {
         self.bypass_awaited = false;
         let restarted = self.restarted();
         if restarted.is_err() {
+            // The actor clears the snapshot's next mode alongside the error;
+            // mirror that here so a later pick emits cleanly.
+            self.next_mode_told = None;
             // Nothing takes them on, so they wait for the reader.
             self.held_for_restart = false;
         }

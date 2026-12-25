@@ -2194,10 +2194,22 @@ pub(in crate::host) fn choosing_mode(
     let turn = handle.as_ref().map(runtime::Handle::turn_state);
     // One still starting can show what it was launched with. One that ended is
     // compared with what it had, which its next process would have again.
-    let (shown, next) = handle
-        .filter(super::shows_modes)
-        .map_or((None, None), |handle| handle.permission_modes());
-    // Where another follows, a turn under way still has the one before.
+    // Ignore a next-turn mode that widens past `shown`: a wider pick counts
+    // only once the provider actually enters it.
+    let (shown, next) =
+        handle
+            .filter(super::shows_modes)
+            .map_or((None, None), |handle| match &place {
+                Some(place) => handle.committed_permission_modes(place.provider),
+                None => {
+                    let (shown, next) = handle.permission_modes();
+                    let next = next.filter(|next| {
+                        shown.is_none() && !crate::chat::permission_mode::skips_approvals(next)
+                    });
+                    (shown, next)
+                }
+            });
+    // Where a committed next mode follows, a turn under way still has the one before.
     let shown = shown.filter(|_| next.is_none());
     let counts = place.as_ref().map_or(Counts::Now, |place| {
         // The one the process goes on without is still what its next one gets,

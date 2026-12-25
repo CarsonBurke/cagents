@@ -236,6 +236,8 @@ impl Claude {
             step.writes.extend(self.control(request)?.writes);
         } else {
             self.ready = true;
+            self.restarting_to_bypass = false;
+            self.tell_next_mode(step);
             step.events.push(Event::Ready(true));
             if std::mem::take(&mut self.permissions_wanted) {
                 let read = self.ask_permissions(json!({"subtype":"get_settings"}))?;

@@ -16243,3 +16243,130 @@ fn oversized_items_do_not_mark_the_chat_failed_or_needing_attention() {
     assert!(member_needs_attention(&member));
     assert!(attention.matches(&member));
 }
+
+#[test]
+fn a_failed_restart_clears_next_permission_mode_in_the_actor() {
+    struct FailingRestart {
+        next_mode: Option<String>,
+        fail_in_apply: bool,
+    }
+    impl Adapter for FailingRestart {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![
+                    Event::PermissionMode(Some("manual".into())),
+                    Event::Ready(true),
+                ],
+                ..Step::default()
+            })
+        }
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            match command {
+                Command::SetPermissionMode { mode } => {
+                    self.next_mode = Some(mode.clone());
+                    Ok(Step {
+                        events: vec![Event::NextPermissionMode(Some(mode))],
+                        ..Step::default()
+                    })
+                }
+                _ => Ok(Step::default()),
+            }
+        }
+        fn receive(&mut self, _frame: Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn take_restart(
+            &mut self,
+        ) -> Option<Result<super::super::protocol::ProviderRestart, String>> {
+            let mode = self.next_mode.take()?;
+            if self.fail_in_apply {
+                Some(Ok(super::super::protocol::ProviderRestart {
+                    remove: vec!["--missing-option".into()],
+                    add: Vec::new(),
+                    adapter: Box::new(Self {
+                        next_mode: Some(mode),
+                        fail_in_apply: false,
+                    }),
+                    initial: Step::default(),
+                }))
+            } else {
+                Some(Err("restart preparation failed".into()))
+            }
+        }
+        fn settle_mode_at_exit(&mut self) -> Vec<Event> {
+            if self.next_mode.take().is_some() {
+                vec![Event::NextPermissionMode(None)]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
+    // 1. take_restart() -> Some(Err) keeps the provider alive and clears next_permission_mode.
+    let mut adapter = FailingRestart {
+        next_mode: None,
+        fail_in_apply: false,
+    };
+    let spec = json_lines_spec(Vec::new(), "/bin/cat");
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, Box::new(adapter), initial, store, None, |_| {}).unwrap();
+    until(&handle, |snapshot| snapshot.ready);
+    handle
+        .command(Command::SetPermissionMode {
+            mode: "bypassPermissions".into(),
+        })
+        .unwrap();
+    let snapshot = until(&handle, |snapshot| {
+        snapshot
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("restart preparation failed"))
+    });
+    assert_eq!(snapshot.permission_mode.as_deref(), Some("manual"));
+    assert_eq!(snapshot.next_permission_mode, None);
+    handle.close().unwrap();
+
+    // 2. restart_provider() failing clears next_permission_mode before teardown
+    //    (observed directly in the actor's failure notification prior to exit).
+    let mut adapter = FailingRestart {
+        next_mode: None,
+        fail_in_apply: true,
+    };
+    let spec = json_lines_spec(Vec::new(), "/bin/cat");
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let observed_before_exit = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let handle_slot: std::sync::Arc<std::sync::Mutex<Option<LocalHandle>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let observed_cb = std::sync::Arc::clone(&observed_before_exit);
+    let slot_cb = std::sync::Arc::clone(&handle_slot);
+    let handle = LocalHandle::start(spec, Box::new(adapter), initial, store, None, move |_| {
+        if let Some(handle) = slot_cb.lock().unwrap().as_ref()
+            && let Some(snapshot) = handle.snapshot(None)
+            && snapshot.error.is_some()
+            && !snapshot.exited
+        {
+            observed_cb
+                .lock()
+                .unwrap()
+                .push(snapshot.next_permission_mode);
+        }
+    })
+    .unwrap();
+    *handle_slot.lock().unwrap() = Some(handle.clone());
+    until(&handle, |snapshot| snapshot.ready);
+    handle
+        .command(Command::SetPermissionMode {
+            mode: "bypassPermissions".into(),
+        })
+        .unwrap();
+    let snapshot = until(&handle, |snapshot| snapshot.exited);
+    assert_eq!(snapshot.permission_mode.as_deref(), Some("manual"));
+    assert_eq!(snapshot.next_permission_mode, None);
+    let seen = observed_before_exit.lock().unwrap();
+    assert!(
+        !seen.is_empty() && seen.iter().all(Option::is_none),
+        "restart_provider failure should clear next_permission_mode before exit teardown: {seen:?}"
+    );
+}

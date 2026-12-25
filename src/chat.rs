@@ -1621,13 +1621,42 @@ pub struct Snapshot {
     pub fork_made: Option<ForkMade>,
 }
 
+/// Returns `next` only when it does not widen past `now` (and when `now` is
+/// unknown, only when `next` does not skip approvals). A wider mode waiting on
+/// a turn or process restart counts only once the provider enters it.
+pub fn committed_next_mode<'a>(
+    provider: Provider,
+    now: Option<&str>,
+    next: Option<&'a str>,
+) -> Option<&'a str> {
+    let next = next?;
+    match now {
+        Some(now) => {
+            crate::agent_execution::permission::allows_no_more(provider, now, next).then_some(next)
+        }
+        None => (!permission_mode::skips_approvals(next)).then_some(next),
+    }
+}
+
 impl Snapshot {
-    /// The permission mode the conversation goes on in: the one chosen for its
-    /// next turn, or the one in force.
+    /// The permission mode the conversation goes on in for display: the one
+    /// chosen for its next turn, or the one in force.
     pub fn permission_mode_ahead(&self) -> Option<&str> {
         self.next_permission_mode
             .as_deref()
             .or(self.permission_mode.as_deref())
+    }
+
+    /// The permission mode the conversation is known to carry forward: the next
+    /// turn's mode when it does not widen past the mode in force, otherwise the
+    /// mode in force.
+    pub fn committed_permission_mode(&self, provider: Provider) -> Option<&str> {
+        committed_next_mode(
+            provider,
+            self.permission_mode.as_deref(),
+            self.next_permission_mode.as_deref(),
+        )
+        .or(self.permission_mode.as_deref())
     }
 }
 

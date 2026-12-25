@@ -421,6 +421,10 @@ impl Runtime {
             }
             let provider = self.session.launch.provider;
             let next = self.permission_mode_from_next_turn();
+            let next_after_background = next
+                .is_none()
+                .then(|| self.permission_mode_waiting_on_background())
+                .flatten();
             if let Some(next) = next {
                 // A draft puts Send in the place of the composer's Stop.
                 let stop = crate::ui_controls::button::quiet("Stop this turn")
@@ -446,6 +450,19 @@ impl Runtime {
                     .padding([0.0, design::POPOVER_ROW_INSET_X])
                     .into(),
                 );
+            } else if let Some(next) = next_after_background {
+                content.push(
+                    widget::container(
+                        design::caption(chat::permission_mode::after_background_work(
+                            provider,
+                            snapshot.permission_mode.as_deref(),
+                            next,
+                        ))
+                        .width(Length::Fill),
+                    )
+                    .padding([0.0, design::POPOVER_ROW_INSET_X])
+                    .into(),
+                );
             }
             let limits = self
                 .turn_under_way()
@@ -461,10 +478,12 @@ impl Runtime {
             let chosen = self.chosen_permission_mode();
             let modes = snapshot.capabilities.permission_modes.iter().map(|mode| {
                 let current = chosen == Some(mode.as_str());
-                let ends = next.is_some() && snapshot.permission_mode.as_ref() == Some(mode);
+                let is_in_force = snapshot.permission_mode.as_ref() == Some(mode);
                 crate::ui_controls::option_row(chat::permission_mode::label(provider, mode))
-                    .description(if ends {
+                    .description(if next.is_some() && is_in_force {
                         chat::permission_mode::UNTIL_TURN_ENDS
+                    } else if next_after_background.is_some() && is_in_force {
+                        chat::permission_mode::UNTIL_BACKGROUND_ENDS
                     } else {
                         chat::permission_mode::description(provider, mode)
                     })

@@ -116,7 +116,28 @@ impl Claude {
             };
             step.writes.extend(read.writes);
         }
-        self.queue_for_restart(step)
+        self.queue_for_restart(step)?;
+        self.tell_next_mode(step);
+        Ok(())
+    }
+
+    /// Tells whether [`BYPASS`] follows the mode in force while a restart for
+    /// it is queued or under way.
+    pub(super) fn tell_next_mode(&mut self, step: &mut Step) {
+        let next = (self.bypass_awaited || (!self.ready && self.restarting_to_bypass))
+            .then(|| BYPASS.to_owned());
+        if next != self.next_mode_told {
+            self.next_mode_told.clone_from(&next);
+            let at = if next.is_some() {
+                step.events
+                    .iter()
+                    .position(|event| matches!(event, Event::PermissionMode(_)))
+            } else {
+                None
+            };
+            let at = at.unwrap_or(step.events.len());
+            step.events.insert(at, Event::NextPermissionMode(next));
+        }
     }
 
     /// The person named `mode`, in the picker or in approving a plan. One this
@@ -160,6 +181,8 @@ impl Claude {
             return Ok(());
         }
         if refused {
+            self.restarting_to_bypass = false;
+            self.tell_next_mode(step);
             self.restore_previous_mode();
         }
         let starting = self.controls.values().any(|request| {
@@ -178,7 +201,12 @@ impl Claude {
                 *chosen = json!(false);
             }
         }
-        if !std::mem::take(&mut self.bypass_awaited) {
+        let was_restarting = std::mem::take(&mut self.restarting_to_bypass);
+        let was_awaited = std::mem::take(&mut self.bypass_awaited);
+        if was_restarting || was_awaited {
+            self.tell_next_mode(step);
+        }
+        if !was_awaited {
             return;
         }
         self.retract_restart_notice(step);
@@ -530,6 +558,8 @@ impl Claude {
 
         let mut fresh = std::mem::take(self);
         fresh.leave_process();
+        fresh.restarting_to_bypass = true;
+        fresh.tell_next_mode(&mut initial);
         fresh.restore_settings = chosen.controls();
         fresh.prepared_identity = Some(PreparedIdentity {
             session_id: session.clone(),
@@ -635,6 +665,7 @@ impl Claude {
                 // What waits goes to the new process, or for the reader.
                 held,
                 held_for_restart,
+                next_mode_told,
                 bypass_refused_as_root,
                 launch_mode,
                 courier_steer,
@@ -759,6 +790,7 @@ impl Claude {
                 submissions,
                 queued,
                 bypass_awaited,
+                restarting_to_bypass,
                 allowed_for_session,
                 folder_added,
                 restart_notice,
@@ -809,6 +841,8 @@ impl Claude {
     /// policy may, and runs in a mode of its own choosing: it is asked for
     /// the one the conversation was in instead.
     pub(super) fn bypass_not_restored(&mut self, error: &str, step: &mut Step) {
+        self.restarting_to_bypass = false;
+        self.tell_next_mode(step);
         let label = mode_label();
         step.events.push(Event::Item(notice_item(
             format!("restore-setting:{}", uuid::Uuid::new_v4()),

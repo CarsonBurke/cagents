@@ -1228,17 +1228,24 @@ impl Runtime {
                 None if chosen.is_none() => chat::permission_mode::own(provider).into(),
                 None => "Permissions".into(),
             };
-            let waits = self.permission_mode_from_next_turn().is_some();
+            let waits_turn = self.permission_mode_from_next_turn().is_some();
+            let waits_background =
+                !waits_turn && self.permission_mode_waiting_on_background().is_some();
             let (label, name) = if must_choose {
                 (label, "Choose permissions".to_owned())
-            } else if waits {
+            } else if waits_turn || waits_background {
                 let now = snapshot.permission_mode.as_deref().map_or_else(
                     || chat::permission_mode::own(provider).into(),
                     |now| Cow::Borrowed(chat::permission_mode::label(provider, now)),
                 );
-                let name = format!("Choose permissions, now {now}, next turn {label}");
-                // What a narrow footer cuts off is the name's end.
-                (format!("Next turn: {label}").into(), name)
+                if waits_turn {
+                    let name = format!("Choose permissions, now {now}, next turn {label}");
+                    // What a narrow footer cuts off is the name's end.
+                    (format!("Next turn: {label}").into(), name)
+                } else {
+                    let name = format!("Choose permissions, now {now}, next {label}");
+                    (format!("Next: {label}").into(), name)
+                }
             } else {
                 let name = format!("Choose permissions, now {label}");
                 (label, name)
@@ -1275,9 +1282,14 @@ impl Runtime {
                     shortcuts,
                     "Choose permissions",
                 );
-                if waits {
+                if waits_turn {
                     let now = snapshot.permission_mode.as_deref();
                     tooltip = tooltip.note(chat::permission_mode::this_turn_keeps(provider, now));
+                } else if let Some(next) = self.permission_mode_waiting_on_background() {
+                    let now = snapshot.permission_mode.as_deref();
+                    tooltip = tooltip.note(chat::permission_mode::after_background_work(
+                        provider, now, next,
+                    ));
                 }
                 crate::interaction::menu_tooltip_above(anchor, tooltip, open)
             });

@@ -1691,27 +1691,44 @@ impl Handle {
         }
     }
 
-    /// The permission mode of the next turn, which is what was chosen last as
-    /// far as the provider has said.
-    pub fn permission_mode_ahead(&self) -> Option<String> {
+    /// The permission mode in force and the next turn's mode where it does not
+    /// widen past the mode in force.
+    pub fn committed_permission_modes(
+        &self,
+        provider: crate::agent::Provider,
+    ) -> (Option<String>, Option<String>) {
         let (now, next) = self.permission_modes();
+        let next = next.filter(|next| {
+            crate::chat::committed_next_mode(provider, now.as_deref(), Some(next)).is_some()
+        });
+        (now, next)
+    }
+
+    /// The permission mode the conversation is known to carry forward: the next
+    /// turn's mode when it does not widen past the mode in force, otherwise the
+    /// mode in force.
+    pub fn committed_permission_mode(&self, provider: crate::agent::Provider) -> Option<String> {
+        let (now, next) = self.committed_permission_modes(provider);
         next.or(now)
     }
 
-    /// As [`Self::permission_mode_ahead`], for one looked at again and again: a
-    /// helper is asked for its snapshot only where that changed since `seen`,
-    /// the generation the mode was read at last. Where it doesn't answer, the
-    /// mode is the one seen.
-    pub fn permission_mode_ahead_since(
+    /// As [`Self::committed_permission_mode`], for one looked at again and
+    /// again: a helper is asked for its snapshot only where that changed since
+    /// `seen`, the generation the mode was read at last. Where it doesn't
+    /// answer, the mode is the one seen.
+    pub fn committed_permission_mode_since(
         &self,
+        provider: crate::agent::Provider,
         seen: &mut Option<(u64, Option<String>)>,
     ) -> Option<String> {
         match &self.0 {
-            Owner::Local(_) => self.permission_mode_ahead(),
+            Owner::Local(_) => self.committed_permission_mode(provider),
             Owner::Remote(remote) => {
                 let after = seen.as_ref().map(|(generation, _)| *generation);
                 if let Some(snapshot) = remote.snapshot(after) {
-                    let ahead = snapshot.next_permission_mode.or(snapshot.permission_mode);
+                    let ahead = snapshot
+                        .committed_permission_mode(provider)
+                        .map(str::to_owned);
                     *seen = Some((snapshot.generation, ahead));
                 }
                 seen.as_ref().and_then(|(_, mode)| mode.clone())

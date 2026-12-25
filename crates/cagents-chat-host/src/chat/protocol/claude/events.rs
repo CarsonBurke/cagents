@@ -370,6 +370,7 @@ impl Claude {
                 held_for_restart,
                 // The person's choice for the session, which goes on.
                 bypass_awaited,
+                restarting_to_bypass,
                 // Granted to the process, which goes on too.
                 allowed_for_session,
                 folder_added,
@@ -382,6 +383,7 @@ impl Claude {
                 history_rest,
                 history_missing,
                 begins_anew,
+                next_mode_told,
                 restart_notice,
                 pending,
                 retired,
@@ -515,6 +517,7 @@ impl Claude {
         step.events.push(Event::Reset {
             reason: "Claude reset the conversation".into(),
         });
+        self.tell_next_mode(step);
         if !self.held.is_empty() || !self.queued.is_empty() {
             self.publish_held(step);
         }
@@ -889,10 +892,12 @@ impl Claude {
                             "set_permission_mode" => chat::failure::permission::mode_refused(error),
                             subtype => format!("Claude {subtype}: {error}"),
                         };
-                        step.events.push(Event::Error {
-                            message,
-                            fatal: string(&request, "subtype") == "initialize",
-                        });
+                        let fatal = string(&request, "subtype") == "initialize";
+                        if fatal {
+                            self.restarting_to_bypass = false;
+                            self.tell_next_mode(&mut step);
+                        }
+                        step.events.push(Event::Error { message, fatal });
                     }
                     if string(&request, "subtype") == "set_permission_mode" {
                         self.chosen_mode_answered(true, &mut step)?;

@@ -1356,6 +1356,18 @@ fn a_permission_mode_chosen_during_a_turn_shows_at_once() {
     assert_eq!(mirror.update("s", &held, false), None);
 
     held.busy = false;
+    held.ready = true;
+    held.background_tasks = 1;
+    let bg = mirror.update("s", &held, false).unwrap();
+    assert_eq!(bg.state.permission_mode.as_deref(), Some("readOnly"));
+    let bg_modes = bg.catalog.unwrap().permission_modes;
+    assert_eq!(
+        bg_modes[0].description,
+        "In force while background work runs"
+    );
+    assert_eq!(bg_modes[1], usual[1]);
+
+    held.background_tasks = 0;
     held.permission_mode = held.next_permission_mode.take();
     let ended = mirror.update("s", &held, false).unwrap();
     assert_eq!(ended.state.permission_mode.as_deref(), Some("readOnly"));

@@ -2691,6 +2691,24 @@ impl Runtime {
         (snapshot.next_permission_mode.as_deref() == Some(next) || chosen_in_turn()).then_some(next)
     }
 
+    /// [`Self::chosen_permission_mode`] where no turn runs, yet live
+    /// background work holds the conversation in its earlier mode until it
+    /// finishes.
+    pub(super) fn permission_mode_waiting_on_background(&self) -> Option<&str> {
+        let next = self.chosen_permission_mode()?;
+        let snapshot = &self.snapshot;
+        let background = snapshot.background_tasks > 0
+            || snapshot.subagents.iter().any(|agent| agent.is_running());
+        if snapshot.busy
+            || !snapshot.ready
+            || !background
+            || snapshot.permission_mode.as_deref() == Some(next)
+        {
+            return None;
+        }
+        (snapshot.next_permission_mode.as_deref() == Some(next)).then_some(next)
+    }
+
     /// The reader's own message this window draws in the transcript ahead of
     /// the conversation: a first message while its conversation starts, or
     /// one sent and not yet shown. Only one is prepared at a time.

@@ -188,7 +188,7 @@ fn session_ceiling(
             let handle = host.chat_presentation().chat_handle_for_source(&source);
             let mode = handle
                 .as_ref()
-                .and_then(|handle| handle.permission_mode_ahead());
+                .and_then(|handle| handle.committed_permission_mode(source.launch.provider));
             let mode = continuation::narrower_mode(host, source.id, mode);
             let ceiling = Ceiling::conversation(
                 source.launch.provider,

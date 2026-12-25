@@ -293,14 +293,22 @@ impl Acp {
                     self.subagents_may_edit = may_edit;
                     // The new process records Always proceed once it runs so.
                     self.restart_to = Some(mode);
+                    self.tell_next_mode(&mut step);
                     if self.restart_waits() {
                         step.events.push(self.standing_status());
                     }
                     return Ok(step);
                 }
+                let own = (!self.bypass).then(|| self.profile.own_mode(&mode).to_owned());
+                if let Some(own) = &own
+                    && !self.config.offers_mode(own)
+                {
+                    return Err(setting::not_offered(label, setting::MODE, &mode));
+                }
                 // Choosing the side the process is on withdraws a change
                 // still waiting for the turn to end.
                 let withdrawn = self.restart_to.take().is_some();
+                self.tell_next_mode(&mut step);
                 if withdrawn {
                     step.events.push(self.standing_status());
                 }
@@ -316,11 +324,8 @@ impl Acp {
                     }
                     return Ok(step);
                 }
-                let own = self.profile.own_mode(&mode).to_owned();
-                if !self.config.offers_mode(&own) {
-                    return Err(setting::not_offered(label, setting::MODE, &mode));
-                }
-                self.settings.push_back(Setting::Mode(own));
+                self.settings
+                    .push_back(Setting::Mode(own.expect("non-bypass mode resolved")));
                 self.advance_settings(&mut step);
                 Ok(step)
             }
@@ -731,6 +736,7 @@ impl Adapter for Acp {
 
     fn mode_pending(&self) -> bool {
         self.restart_to.is_some()
+            || self.restarting_to.is_some()
             || self
                 .settings
                 .iter()
@@ -744,6 +750,14 @@ impl Adapter for Acp {
                     }
                 )
             })
+    }
+
+    fn settle_mode_at_exit(&mut self) -> Vec<Event> {
+        self.next_mode_told
+            .take()
+            .map(|_| Event::NextPermissionMode(None))
+            .into_iter()
+            .collect()
     }
 
     fn outcome_pending(&self) -> bool {
@@ -1050,6 +1064,9 @@ impl Adapter for Acp {
             }
         });
         if restarted.is_err() {
+            // The actor clears the snapshot's next mode alongside the error;
+            // mirror that here so a later pick emits cleanly.
+            self.next_mode_told = None;
             // It goes on in a mode the person chose to leave.
             self.subagents_may_edit = false;
         }

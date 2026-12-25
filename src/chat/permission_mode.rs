@@ -180,6 +180,10 @@ fn between_turns(provider: Provider) -> String {
 /// What a list of modes says of the one a turn keeps while another follows.
 pub const UNTIL_TURN_ENDS: &str = "In force until this turn ends";
 
+/// What a list of modes says of the one in force while background work holds a
+/// pending switch.
+pub const UNTIL_BACKGROUND_ENDS: &str = "In force while background work runs";
+
 /// Says that the turn under way goes on in `now`.
 pub fn this_turn_keeps(provider: Provider, now: Option<&str>) -> String {
     let now = now.map_or_else(
@@ -194,6 +198,18 @@ pub fn from_the_next_turn(provider: Provider, now: Option<&str>, next: &str) -> 
     format!(
         "{} {} starts with the next one.",
         this_turn_keeps(provider, now),
+        label(provider, next)
+    )
+}
+
+/// Says that `next` counts only once background work in `now` ends.
+pub fn after_background_work(provider: Provider, now: Option<&str>, next: &str) -> String {
+    let now = now.map_or_else(
+        || own(provider).into(),
+        |now| std::borrow::Cow::Borrowed(label(provider, now)),
+    );
+    format!(
+        "{now} stays in force while background work runs. {} starts once it ends.",
         label(provider, next)
     )
 }

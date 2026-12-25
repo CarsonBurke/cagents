@@ -818,6 +818,12 @@ struct Acp {
     /// A chosen mode across the bypass boundary, which takes a new process:
     /// it is started once the running one is idle.
     restart_to: Option<String>,
+    /// The mode this replacement process is starting into, cleared once ready
+    /// or failed. Kept beside [`Self::restart_to`] so [`Event::NextPermissionMode`]
+    /// stays in place while the new process initializes.
+    restarting_to: Option<String>,
+    /// What [`Event::NextPermissionMode`] last said.
+    next_mode_told: Option<String>,
     /// Whether this process was ever ready, and so took up the mode it was
     /// started for.
     was_ready: bool,
@@ -921,6 +927,8 @@ impl Acp {
             permission_arguments: Vec::new(),
             chosen_mode: None,
             restart_to: None,
+            restarting_to: None,
+            next_mode_told: None,
             was_ready: false,
             resumed_in_place: false,
             asking_settings: None,
@@ -1090,10 +1098,38 @@ impl Acp {
 
     fn fail(&mut self, message: String, step: &mut Step) {
         self.stage = Stage::Failed;
+        self.tell_next_mode(step);
         step.events.push(Event::Error {
             message,
             fatal: true,
         });
+    }
+
+    /// Tells which mode follows the one in force, for as long as a process
+    /// restart for it is queued or under way.
+    fn tell_next_mode(&mut self, step: &mut Step) {
+        let next = (self.stage != Stage::Failed)
+            .then(|| {
+                self.restart_to
+                    .as_deref()
+                    .or(self.restarting_to.as_deref())
+                    .map(str::to_owned)
+            })
+            .flatten();
+        if next != self.next_mode_told {
+            self.next_mode_told.clone_from(&next);
+            // Whoever sees an earlier mode shown alongside it sees that it
+            // isn't a new choice.
+            let at = if next.is_some() {
+                step.events
+                    .iter()
+                    .position(|event| matches!(event, Event::PermissionMode(_)))
+            } else {
+                None
+            };
+            let at = at.unwrap_or(step.events.len());
+            step.events.insert(at, Event::NextPermissionMode(next));
+        }
     }
 
     fn capabilities(&self) -> Event {
@@ -1298,6 +1334,8 @@ impl Acp {
                 .map(|settings| settings.document.clone()),
         });
         fresh.resumed_in_place = true;
+        fresh.restarting_to = Some(target.to_owned());
+        fresh.next_mode_told = self.next_mode_told.clone();
         fresh.subagents_may_edit = self.subagents_may_edit;
         fresh.chosen_mode = Some(target.to_owned());
         fresh.title = self.title.clone();
@@ -1865,6 +1903,8 @@ impl Acp {
         if self.stage == Stage::Failed {
             return;
         }
+        self.restarting_to = None;
+        self.tell_next_mode(step);
         self.was_ready = true;
         self.antigravity_authorized_mode = self
             .antigravity_startup_policy

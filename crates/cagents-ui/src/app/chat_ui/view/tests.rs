@@ -8914,6 +8914,20 @@ fn a_permission_mode_for_the_next_turn_says_so_in_the_footer() {
     let text = laid.footer_text.join(" | ");
     assert!(text.contains("Ask before edits"), "{text}");
     assert!(!text.contains("Next turn"), "{text}");
+
+    // While live background work holds an idle chat in its earlier mode, the
+    // footer says the picked mode is next rather than already in force.
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.ready = true;
+    snapshot.background_tasks = 1;
+    let laid = lay_out(&runtime, 900.0, None, &["chat-permission-picker"]);
+    let text = laid.footer_text.join(" | ");
+    assert!(text.contains("Next: Ask before edits"), "{text}");
+    let names = laid.footer_names.join(" | ");
+    assert!(
+        names.contains("Choose permissions, now Auto-accept edits, next Ask before edits"),
+        "{names}"
+    );
 }
 
 #[test]

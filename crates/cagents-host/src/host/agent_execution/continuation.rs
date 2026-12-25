@@ -1678,11 +1678,14 @@ impl Kept {
     /// conversation may have, which its next process sees to by itself.
     fn carried(host: &SharedHost, session: &chat::Session, snapshot: &chat::Snapshot) -> Self {
         let mut kept = Self::of(snapshot);
-        // A turn under way can still have an earlier one.
-        kept.permission_mode = snapshot.permission_mode_ahead().map(str::to_owned);
+        let provider = session.launch.provider;
+        // A turn under way can still have an earlier one; never carry forward
+        // an unconfirmed wider next-turn pick.
+        kept.permission_mode = snapshot
+            .committed_permission_mode(provider)
+            .map(str::to_owned);
         let modes = host.services().owed_modes();
         let conversation = conversation_of(session);
-        let provider = session.launch.provider;
         if let Some(most) = modes.most(&conversation) {
             kept.permission_mode
                 .take_if(|mode| !allows_no_more(provider, &most, mode));
@@ -4849,7 +4852,7 @@ fn owed_mode_while(
         return None;
     }
     let place = place(host, chat)?;
-    let (shown, next) = modes_had(handle);
+    let (shown, next) = modes_had(place.provider, handle);
     let turn = handle.turn_state();
     // What joins a turn has only the mode of that one.
     let ahead = next.as_deref().filter(|_| !joins_turn);
@@ -4902,7 +4905,7 @@ fn owed_mode_while(
 pub(super) fn mode_ahead(host: &SharedHost, session: &chat::Session) -> Option<String> {
     let modes = host.services().owed_modes();
     let place = place(host, session.id);
-    let showed = |handle: &runtime::Handle| modes_had(handle).0.is_some();
+    let showed = |handle: &runtime::Handle| modes_had(session.launch.provider, handle).0.is_some();
     let handle = host.chat_presentation().handle(session.id);
     let (handle, place) = match (handle.filter(showed), place) {
         (Some(handle), Some(place)) => (handle, place),
@@ -4952,10 +4955,11 @@ fn shows_modes(handle: &runtime::Handle) -> bool {
 }
 
 /// The permission mode the process of `handle` has, or had when it ended, and
-/// the one that counts from its next turn where that is another.
-fn modes_had(handle: &runtime::Handle) -> (Option<String>, Option<String>) {
+/// the one that counts from its next turn where that is another and does not
+/// widen past it.
+fn modes_had(provider: Provider, handle: &runtime::Handle) -> (Option<String>, Option<String>) {
     match shows_modes(handle) {
-        true => handle.permission_modes(),
+        true => handle.committed_permission_modes(provider),
         false => (None, None),
     }
 }
@@ -4964,9 +4968,11 @@ fn modes_had(handle: &runtime::Handle) -> (Option<String>, Option<String>) {
 /// for what its thread may do, and not only leaves out which.
 fn has_no_mode(handle: &runtime::Handle) -> bool {
     shows_modes(handle)
-        && handle
-            .snapshot(None)
-            .is_some_and(|snapshot| snapshot.permission_mode_ahead().is_none())
+        && handle.snapshot(None).is_some_and(|snapshot| {
+            snapshot
+                .committed_permission_mode(Provider::Codex)
+                .is_none()
+        })
 }
 
 /// Whether what the process of `handle` may do, which shows the mode `shown`,
@@ -4990,9 +4996,9 @@ fn stays_within(
 
 /// The permission mode the conversation in `handle` goes on with, as far as its
 /// process has said. `seen` is the one it showed last, if it was asked before.
-fn mode_had(handle: &runtime::Handle, seen: &mut SeenMode) -> Option<String> {
+fn mode_had(provider: Provider, handle: &runtime::Handle, seen: &mut SeenMode) -> Option<String> {
     shows_modes(handle)
-        .then(|| handle.permission_mode_ahead_since(seen))
+        .then(|| handle.committed_permission_mode_since(provider, seen))
         .flatten()
 }
 
@@ -5059,7 +5065,9 @@ pub(super) fn restored(
         asked = asked || ask_for_owed_mode(host, chat, handle, true);
         if Instant::now() >= if ready { until } else { starts } {
             let place = place(host, chat);
-            let shown = modes_had(handle).0;
+            let shown = place
+                .as_ref()
+                .and_then(|place| modes_had(place.provider, handle).0);
             let with_less = place
                 .as_ref()
                 .is_some_and(|place| goes_on_without(place.provider, &mode, shown.as_deref()));
@@ -5116,7 +5124,10 @@ pub(super) fn restored(
 /// Has `chat` go on at rest in the mode its process has, where that allows less
 /// than the one it is to have. The process had its time to take that one.
 fn lets_go(host: &SharedHost, chat: TerminalId, handle: &runtime::Handle) -> bool {
-    let (Some(place), (Some(shown), None)) = (place(host, chat), modes_had(handle)) else {
+    let Some(place) = place(host, chat) else {
+        return false;
+    };
+    let (Some(shown), None) = modes_had(place.provider, handle) else {
         return false;
     };
     let modes = host.services().owed_modes();
@@ -5229,7 +5240,7 @@ fn shows_more(host: &SharedHost, chat: TerminalId, handle: &runtime::Handle) -> 
     if !shows_modes(handle) {
         return None;
     }
-    let shown = modes_had(handle).0;
+    let shown = modes_had(place.provider, handle).0;
     (!stays_within(place.provider, handle, shown.as_deref(), &most)).then_some(most)
 }
 
@@ -5252,7 +5263,7 @@ pub(in crate::host) fn goes_on_as(host: &SharedHost, ended: &chat::Session, next
         tracing::warn!(chat = %ended.id, %error, "cannot save the permission mode a conversation already had");
     }
     if let Some(handle) = host.chat_presentation().handle(ended.id)
-        && mode_had(&handle, &mut None).is_some()
+        && mode_had(ended.launch.provider, &handle, &mut None).is_some()
     {
         settle_earlier_mode(host, ended.id);
     }
@@ -5528,7 +5539,11 @@ pub(in crate::host) fn changes_account(host: &SharedHost, source: &chat::Session
                 .permission_mode
                 .is_none()
         })
-        .and_then(|snapshot| snapshot.permission_mode_ahead().map(str::to_owned));
+        .and_then(|snapshot| {
+            snapshot
+                .committed_permission_mode(source.launch.provider)
+                .map(str::to_owned)
+        });
     let modes = host.services().owed_modes();
     modes.moves(&conversation_of(source), left);
 }
@@ -5819,7 +5834,8 @@ fn agent_mode_to_keep(
     })?;
     // The process can be slow to say which it has, so that is asked in between.
     Ok(kept.and_then(|(agent, kept)| {
-        let mode = mode_had(handle, &mut None).filter(|mode| kept.as_ref() != Some(mode))?;
+        let mode = mode_had(place.provider, handle, &mut None)
+            .filter(|mode| kept.as_ref() != Some(mode))?;
         Some((agent, mode))
     }))
 }
@@ -5875,7 +5891,8 @@ pub(in crate::host) fn last_look(host: &SharedHost, chat: TerminalId) -> bool {
     {
         tracing::warn!(%chat, %error, "cannot save the permission mode a conversation had last");
     }
-    if mode_had(&handle, &mut None).is_some() {
+    if place(host, chat).is_some_and(|place| mode_had(place.provider, &handle, &mut None).is_some())
+    {
         settle_earlier_mode(host, chat);
     }
     may_have_been_held(host, chat, releases)
@@ -5911,7 +5928,9 @@ fn save_last_modes(host: &SharedHost, chats: &[TerminalId]) -> Result<Vec<Termin
             tracing::warn!(%chat, %error, "cannot read the permission mode kept for an agent");
             None
         });
-        looked.push((chat, agent, mode_had(&handle, &mut None).is_some()));
+        let known = place(host, chat)
+            .is_some_and(|place| mode_had(place.provider, &handle, &mut None).is_some());
+        looked.push((chat, agent, known));
         if may_have_been_held(host, chat, releases) {
             held.push(chat);
         }
@@ -5945,7 +5964,7 @@ fn note_last_mode(host: &SharedHost, chat: TerminalId) -> Option<runtime::Handle
         if modes.is_in(&place.name, place.instance) || is_older() {
             owed_mode_while(host, chat, &handle, false, true);
         }
-        if let Some(mode) = mode_had(&handle, &mut None) {
+        if let Some(mode) = mode_had(place.provider, &handle, &mut None) {
             modes.ended_in(&place.name, |chosen| place.same(chosen, &mode));
         } else if place.provider == Provider::Codex && has_no_mode(&handle) {
             modes.ended_in(&place.name, |_| false);
@@ -5981,22 +6000,27 @@ fn keep_modes(host: &SharedHost) {
         let Some(handle) = host.chat_presentation().handle(chat) else {
             continue;
         };
-        if place(host, chat).is_some_and(|place| !changes_modes(place.provider)) {
+        let place = place(host, chat);
+        if place
+            .as_ref()
+            .is_some_and(|place| !changes_modes(place.provider))
+        {
             continue;
         }
         // One that is still to get the mode it should have shows another. One
         // that has what only its record names stays kept as that.
         let owed = owed_mode(host, chat, &handle).is_some()
-            || place(host, chat).is_some_and(|place| {
+            || place.as_ref().is_some_and(|place| {
                 let modes = host.services().owed_modes();
                 modes.get(&place.name).is_some()
                     || modes.let_go(&place.name).is_some()
                     || modes.is_recorded(&place.name)
             });
-        let Some(mode) = handle
-            .permission_mode_ahead()
-            .filter(|mode| !owed && kept.as_ref() != Some(mode))
-        else {
+        let current = match &place {
+            Some(place) => handle.committed_permission_mode(place.provider),
+            None => handle.permission_mode(),
+        };
+        let Some(mode) = current.filter(|mode| !owed && kept.as_ref() != Some(mode)) else {
             continue;
         };
         if let Err(error) = with_registry(host, |registry| {
@@ -6060,7 +6084,10 @@ fn note_start(host: &SharedHost, chat: TerminalId, handle: &runtime::Handle) -> 
     if !begins {
         return false;
     }
-    let (Some(place), Some(mode)) = (place(host, chat), mode_had(handle, &mut None)) else {
+    let Some(place) = place(host, chat) else {
+        return false;
+    };
+    let Some(mode) = mode_had(place.provider, handle, &mut None) else {
         return false;
     };
     let named = matches!(place.launched, PermissionPreview::Known(Some(_)));
@@ -6117,7 +6144,7 @@ fn find_mode(
         note(StartMode::Left);
         return false;
     }
-    let Some(mode) = mode_had(handle, seen) else {
+    let Some(mode) = mode_had(place.provider, handle, seen) else {
         return false;
     };
     match &start {
@@ -6275,7 +6302,7 @@ fn see_picked_modes(host: &SharedHost) {
             // Before the mode is read: the chat can get another one while its
             // process is asked below.
             && let Some(pick) = chats.pick_of(&session)
-            && let Some(mode) = mode_had(&handle, &mut None)
+            && let Some(mode) = mode_had(session.launch.provider, &handle, &mut None)
         {
             // Some modes come only once the conversation is at rest, so until
             // then their provider hasn't refused them. Nor has it where the
@@ -6283,7 +6310,8 @@ fn see_picked_modes(host: &SharedHost) {
             if chats.awaits_pick(&session, &mode)
                 && (handle.turn_state().running
                     || handle.mode_wait().is_some()
-                    || mode_had(&handle, &mut None).as_ref() != Some(&mode))
+                    || mode_had(session.launch.provider, &handle, &mut None).as_ref()
+                        != Some(&mode))
             {
                 continue;
             }

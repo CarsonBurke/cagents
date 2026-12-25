@@ -15251,3 +15251,61 @@ fn asking_lost_helper_fails_closed_immediately_without_spinning() {
     let _ = crate::host::finish_chat_shutdown(&host2);
     let _ = crate::host::finish_chat_shutdown(&fixture.host);
 }
+
+/// A wider next-turn mode waiting on a restart (such as Claude `manual` ->
+/// `bypassPermissions`) must never be treated as committed by `Kept::carried`,
+/// `choosing_mode`, or `see_picked_modes`.
+#[test]
+fn a_wider_next_permission_mode_is_not_committed_before_it_takes_effect() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_wider_next_permission_mode_is_not_committed_before_it_takes_effect",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let fixture = ScriptedAsking::new();
+    let (host, handle) = fixture.open_daemon(&fixture.db_path, true);
+    let handle = handle.expect("adopted handle");
+    {
+        let mut script = fixture.helper.script.lock().unwrap();
+        let snap = script.snapshot.as_mut().expect("snapshot");
+        snap.ready = true;
+        snap.busy = true;
+        snap.permission_mode = Some("manual".into());
+        snap.next_permission_mode = Some("bypassPermissions".into());
+        snap.generation += 1;
+    }
+    handle.refresh_retained_state().unwrap();
+
+    let snapshot = handle.snapshot(None).unwrap();
+    let conversation = conversation_of(&fixture.session);
+    assert_eq!(
+        Kept::carried(&host, &fixture.session, &snapshot)
+            .permission_mode
+            .as_deref(),
+        Some("manual")
+    );
+
+    // Picking a wider mode (`acceptEdits`) while `bypassPermissions` is pending
+    // must stay `Counts::OnceShown` rather than owing `acceptEdits` now.
+    let choosing = choosing_mode(&host, fixture.session.id, "acceptEdits").unwrap();
+    assert_eq!(host.services().owed_modes().get(&conversation), None);
+    choosing.undone(&host);
+
+    // Picking back the in-force mode (`manual`) must stay `Counts::Has` without
+    // creating a spurious owed row.
+    let back = choosing_mode(&host, fixture.session.id, "manual").unwrap();
+    assert_eq!(host.services().owed_modes().get(&conversation), None);
+    drop(back);
+
+    // `see_picked_modes` must not promote an unconfirmed wider next mode to confirmed.
+    if let Some(chats) = host.services().unfinished() {
+        chats.pick_mode(fixture.session.id, &conversation, "bypassPermissions");
+        see_picked_modes(&host);
+        assert_eq!(chats.picked_mode(&fixture.session), None);
+    }
+
+    let _ = crate::host::finish_chat_shutdown(&host);
+    let _ = crate::host::finish_chat_shutdown(&fixture.host);
+}

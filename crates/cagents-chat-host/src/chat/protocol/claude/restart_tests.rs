@@ -1251,3 +1251,187 @@ fn a_chat_left_in_the_mode_reopens_in_it_and_other_launches_are_unchanged() {
         .unwrap();
     assert!(prepared.validate(&launch).is_ok());
 }
+
+fn next_modes(events: &[Event]) -> Vec<Option<String>> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::NextPermissionMode(mode) => Some(mode.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_mode_picked_during_a_turn_shows_as_the_next_turns() {
+    let mut adapter = asking();
+    // Picking bypass mid-turn emits NextPermissionMode once Claude refuses it.
+    let awaited = choose_bypass(&mut adapter);
+    assert_eq!(next_modes(&awaited.events), [Some(BYPASS.to_owned())]);
+
+    // Picking back to the mode in force clears NextPermissionMode.
+    let back = choose(&mut adapter, "manual");
+    assert_eq!(next_modes(&back.events), [None]);
+    answer(&mut adapter, &back.writes[0], json!({}));
+
+    // Picking bypass again and replacing it with another mode clears it too.
+    let awaited = choose_bypass(&mut adapter);
+    assert_eq!(next_modes(&awaited.events), [Some(BYPASS.to_owned())]);
+    let plan = choose(&mut adapter, "plan");
+    assert_eq!(next_modes(&plan.events), [None]);
+    answer(&mut adapter, &plan.writes[0], json!({}));
+
+    // Picking bypass, finishing the turn, and restarting keeps it until ready.
+    let awaited = choose_bypass(&mut adapter);
+    assert_eq!(next_modes(&awaited.events), [Some(BYPASS.to_owned())]);
+    end_turn(&mut adapter);
+    let mut restart = restarted(&mut adapter);
+    assert!(next_modes(&restart.initial.events).is_empty());
+    assert!(restart.adapter.mode_pending());
+    let opened = open(&mut restart);
+    let cleared = opened
+        .events
+        .iter()
+        .position(|event| matches!(event, Event::NextPermissionMode(None)))
+        .expect("ready clears NextPermissionMode");
+    let ready_at = opened
+        .events
+        .iter()
+        .position(|event| matches!(event, Event::Ready(true)))
+        .expect("replacement reaches ready");
+    assert!(cleared < ready_at, "{:?}", opened.events);
+    assert!(!restart.adapter.mode_pending());
+}
+
+#[test]
+fn a_pick_while_the_restart_starts_or_a_failed_restart_clears_the_next_permission_mode() {
+    // Picking another mode while the replacement process starts clears it immediately.
+    let mut adapter = at_rest();
+    choose_bypass(&mut adapter);
+    let mut restart = restarted(&mut adapter);
+    let plan = choose(restart.adapter.as_mut(), "plan");
+    assert_eq!(next_modes(&plan.events), [None]);
+    assert!(restart.adapter.settle_mode_at_exit().is_empty());
+
+    // A replacement process that refuses bypass clears NextPermissionMode.
+    let mut adapter = at_rest();
+    adapter.reported_permission_mode = Some("plan".into());
+    choose_bypass(&mut adapter);
+    let mut restart = restarted(&mut adapter);
+    let start = restart.initial.writes[0].clone();
+    let started = answer(
+        restart.adapter.as_mut(),
+        &start,
+        json!({"claude_code_version":"2.1.325","current_permission_mode":"default"}),
+    );
+    let refused = refuse(
+        restart.adapter.as_mut(),
+        &started.writes[0],
+        "bypass_disabled",
+        "It is disabled by settings",
+    );
+    assert_eq!(next_modes(&refused.events), [None]);
+    assert!(restart.adapter.settle_mode_at_exit().is_empty());
+
+    // Closing mid-turn or while the replacement process starts clears it via exit settlement
+    // without clearing mode_pending.
+    let mut adapter = asking();
+    choose_bypass(&mut adapter);
+    assert_eq!(next_modes(&adapter.settle_mode_at_exit()), [None]);
+    assert!(adapter.settle_mode_at_exit().is_empty());
+    assert!(adapter.mode_pending());
+
+    let mut adapter = at_rest();
+    choose_bypass(&mut adapter);
+    let mut restart = restarted(&mut adapter);
+    assert_eq!(next_modes(&restart.adapter.settle_mode_at_exit()), [None]);
+    assert!(restart.adapter.settle_mode_at_exit().is_empty());
+    assert!(restart.adapter.mode_pending());
+
+    // Fatal initialize error on a replacement process clears NextPermissionMode directly
+    // (after the optional promptSuggestions retry).
+    let mut adapter = at_rest();
+    choose_bypass(&mut adapter);
+    let mut restart = restarted(&mut adapter);
+    let start = restart.initial.writes[0].clone();
+    let init_retry = refuse(
+        restart.adapter.as_mut(),
+        &start,
+        "init_failed",
+        "Initialization failed",
+    );
+    assert!(next_modes(&init_retry.events).is_empty());
+    let init_failed = refuse(
+        restart.adapter.as_mut(),
+        &init_retry.writes[0],
+        "init_failed",
+        "Initialization failed",
+    );
+    assert_eq!(next_modes(&init_failed.events), [None]);
+    assert!(restart.adapter.settle_mode_at_exit().is_empty());
+
+    // Picking BYPASS again while the replacement process starts clears it on
+    // completion or refusal.
+    for refused_pick in [false, true] {
+        let mut adapter = at_rest();
+        choose_bypass(&mut adapter);
+        let mut restart = restarted(&mut adapter);
+        let start = restart.initial.writes[0].clone();
+        let again = choose(restart.adapter.as_mut(), BYPASS);
+        assert!(next_modes(&again.events).is_empty());
+        let _started = answer(
+            restart.adapter.as_mut(),
+            &start,
+            json!({"claude_code_version":"2.1.325","current_permission_mode":BYPASS}),
+        );
+        let done = if refused_pick {
+            refuse(
+                restart.adapter.as_mut(),
+                &again.writes[0],
+                "bypass_disabled",
+                "Disabled",
+            )
+        } else {
+            answer(restart.adapter.as_mut(), &again.writes[0], json!({}))
+        };
+        assert_eq!(next_modes(&done.events), [None], "refused={refused_pick}");
+    }
+
+    // Picking another mode while set_permission_mode(BYPASS) is in flight emits no NextPermissionMode.
+    let mut adapter = asking();
+    let bypass_req = choose(&mut adapter, BYPASS);
+    let plan_req = choose(&mut adapter, "plan");
+    let refused = refuse_unlaunched(&mut adapter, &bypass_req.writes[0]);
+    assert!(next_modes(&bypass_req.events).is_empty());
+    assert!(next_modes(&plan_req.events).is_empty());
+    assert!(next_modes(&refused.events).is_empty());
+
+    // A withdrawn unconfirmed permission settings change clears it too.
+    let mut adapter = asking();
+    let deny = adapter.command(deny_rule()).unwrap();
+    let awaited = choose_bypass(&mut adapter);
+    assert_eq!(next_modes(&awaited.events), [Some(BYPASS.to_owned())]);
+    let failed = refuse(&mut adapter, &deny.writes[0], "failed", "Nope");
+    assert_eq!(next_modes(&failed.events), [None]);
+
+    // A conversation reset (/clear) while bypass is awaited re-emits it after Reset.
+    let mut adapter = asking();
+    choose_bypass(&mut adapter);
+    let cleared = adapter
+        .receive(json!({
+            "type": "conversation_reset",
+            "session_id": SESSION,
+        }))
+        .unwrap();
+    let reset_at = cleared
+        .events
+        .iter()
+        .position(|event| matches!(event, Event::Reset { .. }))
+        .expect("reset emitted");
+    let reemitted_at = cleared
+        .events
+        .iter()
+        .position(|event| matches!(event, Event::NextPermissionMode(Some(mode)) if mode == BYPASS))
+        .expect("NextPermissionMode re-emitted after reset");
+    assert!(reset_at < reemitted_at, "{:?}", cleared.events);
+}

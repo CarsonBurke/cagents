@@ -561,20 +561,34 @@ fn fast_mode(mode: Option<&chat::FastMode>) -> api::FastMode {
     }
 }
 
-/// The permission mode the running turn keeps while another, which the state
-/// names, follows it.
-fn mode_until_turn_ends(snapshot: &chat::Snapshot) -> Option<&str> {
-    snapshot
-        .permission_mode
-        .as_deref()
-        .filter(|now| snapshot.busy && snapshot.permission_mode_ahead() != Some(*now))
+/// The permission mode currently in force while another, which the state names,
+/// waits for a running turn or background work to end, paired with the notice
+/// explaining what keeps it in force.
+fn mode_in_force_while_waiting(snapshot: &chat::Snapshot) -> Option<(&str, &'static str)> {
+    let now = snapshot.permission_mode.as_deref()?;
+    if snapshot.permission_mode_ahead() == Some(now) {
+        return None;
+    }
+    if snapshot.busy {
+        Some((now, chat::permission_mode::UNTIL_TURN_ENDS))
+    } else if snapshot.ready
+        && (snapshot.background_tasks > 0
+            || snapshot
+                .subagents
+                .iter()
+                .any(|agent| !agent.listed_only() && agent.is_running()))
+    {
+        Some((now, chat::permission_mode::UNTIL_BACKGROUND_ENDS))
+    } else {
+        None
+    }
 }
 
 /// What the conversation offers to switch to and run. A list the provider
 /// doesn't let the person choose from is left empty.
 pub fn catalog(snapshot: &chat::Snapshot, provider: Provider) -> api::Catalog {
     let capabilities = &snapshot.capabilities;
-    let ends = mode_until_turn_ends(snapshot);
+    let waiting = mode_in_force_while_waiting(snapshot);
     api::Catalog {
         models: if capabilities.model_selection {
             snapshot
@@ -598,10 +612,9 @@ pub fn catalog(snapshot: &chat::Snapshot, provider: Provider) -> api::Catalog {
             .map(|mode| api::PermissionMode {
                 id: mode.clone(),
                 label: chat::permission_mode::label(provider, mode).into(),
-                description: if ends == Some(mode.as_str()) {
-                    chat::permission_mode::UNTIL_TURN_ENDS.into()
-                } else {
-                    chat::permission_mode::description(provider, mode).into()
+                description: match waiting {
+                    Some((now, notice)) if now == mode.as_str() => notice.into(),
+                    _ => chat::permission_mode::description(provider, mode).into(),
                 },
             })
             .collect(),
@@ -1417,7 +1430,7 @@ struct CatalogSource {
     model_selection: bool,
     models: Vec<chat::Model>,
     permission_modes: Vec<String>,
-    mode_until_turn_ends: Option<String>,
+    mode_while_waiting: Option<(String, &'static str)>,
     commands: Vec<chat::SlashCommand>,
     skills: Vec<chat::Skill>,
 }
@@ -1428,7 +1441,8 @@ impl CatalogSource {
             model_selection: snapshot.capabilities.model_selection,
             models: snapshot.models.clone(),
             permission_modes: snapshot.capabilities.permission_modes.clone(),
-            mode_until_turn_ends: mode_until_turn_ends(snapshot).map(str::to_owned),
+            mode_while_waiting: mode_in_force_while_waiting(snapshot)
+                .map(|(mode, notice)| (mode.to_owned(), notice)),
             commands: snapshot.commands.clone(),
             skills: snapshot.skills.clone(),
         }
@@ -1439,7 +1453,11 @@ impl CatalogSource {
         self.model_selection == snapshot.capabilities.model_selection
             && self.models == snapshot.models
             && self.permission_modes == snapshot.capabilities.permission_modes
-            && self.mode_until_turn_ends.as_deref() == mode_until_turn_ends(snapshot)
+            && self
+                .mode_while_waiting
+                .as_ref()
+                .map(|(mode, notice)| (mode.as_str(), *notice))
+                == mode_in_force_while_waiting(snapshot)
             && self.commands == snapshot.commands
             && self.skills == snapshot.skills
     }

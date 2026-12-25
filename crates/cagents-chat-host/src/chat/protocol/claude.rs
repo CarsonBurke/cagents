@@ -1626,6 +1626,11 @@ struct Claude {
     /// refused it: the conversation goes on in a new one once it is at rest.
     /// Only their own choice sets it; what the session reports never does.
     bypass_awaited: bool,
+    /// This process was started to enter [`BYPASS`] and has not finished
+    /// starting yet; cleared once ready, refused, or superseded by another pick.
+    restarting_to_bypass: bool,
+    /// What [`Event::NextPermissionMode`] last said.
+    next_mode_told: Option<String>,
     /// The person allowed something for the session, which this process alone
     /// remembers.
     allowed_for_session: bool,

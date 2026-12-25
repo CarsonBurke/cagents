@@ -367,18 +367,21 @@ fn is_same_conversation(one: &crate::chat::Session, other: &crate::chat::Session
 
 /// The permission mode a chat is to go on in, once its provider has said which
 /// it has. Before that, a chat shows its launch's or the provider's own, as a
-/// reader of its saved history does.
-fn mode_had(snapshot: &crate::chat::Snapshot) -> Option<&str> {
+/// reader of its saved history does. A wider mode waiting on a turn or restart
+/// is never treated as committed before the provider enters it.
+fn mode_had(snapshot: &crate::chat::Snapshot, provider: crate::agent::Provider) -> Option<&str> {
     let had_provider = snapshot.turn_generation > 0 || snapshot.provider_parked;
     let is_known = snapshot.read_only_reason.is_none()
         && (snapshot.ready || (snapshot.exited && had_provider));
-    snapshot.permission_mode_ahead().filter(|_| is_known)
+    snapshot
+        .committed_permission_mode(provider)
+        .filter(|_| is_known)
 }
 
 impl EndedMode {
     fn observe(chat: &crate::chat::Session, snapshot: &crate::chat::Snapshot) -> Option<Self> {
         let provider = chat.launch.provider;
-        let mode = mode_had(snapshot)?;
+        let mode = mode_had(snapshot, provider)?;
         let as_launched = match recipe_permission_mode(&chat.launch.recipe, provider) {
             PermissionPreview::Known(Some(launched)) => same_mode(provider, &launched, mode),
             _ => false,
@@ -437,7 +440,7 @@ impl StayedChat {
         // Whoever stops a turn doesn't want it to go on.
         (!snapshot.stopping()).then(|| Self {
             chat: chat.id,
-            permission_mode: mode_had(snapshot).map(str::to_owned),
+            permission_mode: mode_had(snapshot, chat.launch.provider).map(str::to_owned),
         })
     }
 }
@@ -465,7 +468,7 @@ impl EndedChat {
             },
             provider: chat.launch.provider,
             conversation: chat.launch.session_id.clone(),
-            permission_mode: mode_had(snapshot).map(str::to_owned),
+            permission_mode: mode_had(snapshot, chat.launch.provider).map(str::to_owned),
         })
     }
 }
@@ -1717,12 +1720,44 @@ mod tests {
         assert_eq!(launched, [mode_of(&chat, "yolo", true)]);
         assert!(noted(&chat, at_rest(None)).is_empty());
 
-        // The one chosen for its next turn is the one it goes on in.
+        // The one chosen for its next turn is the one it goes on in when it
+        // does not widen past the mode in force.
         let next = crate::chat::Snapshot {
             next_permission_mode: Some("readOnly".into()),
             ..at_rest(Some("yolo"))
         };
         assert_eq!(noted(&chat, next), [mode_of(&chat, "readOnly", false)]);
+
+        // A wider next-turn mode waiting on a restart is not committed before
+        // the provider enters it.
+        let mut claude = chat.clone();
+        claude.launch.provider = Provider::Claude;
+        claude.launch.recipe.arguments = vec!["--permission-mode".into(), "default".into()];
+        let widening = crate::chat::Snapshot {
+            next_permission_mode: Some("bypassPermissions".into()),
+            ..at_rest(Some("manual"))
+        };
+        assert_eq!(noted(&claude, widening), [mode_of(&claude, "manual", true)]);
+
+        let mut antigravity = chat.clone();
+        antigravity.launch.provider = Provider::Antigravity;
+        antigravity.launch.recipe.arguments = vec!["--dangerously-skip-permissions".into()];
+        let narrowing = crate::chat::Snapshot {
+            next_permission_mode: Some("default".into()),
+            ..at_rest(Some("bypassPermissions"))
+        };
+        assert_eq!(
+            noted(&antigravity, narrowing),
+            [mode_of(&antigravity, "default", false)]
+        );
+        let widening_acp = crate::chat::Snapshot {
+            next_permission_mode: Some("bypassPermissions".into()),
+            ..at_rest(Some("default"))
+        };
+        assert_eq!(
+            noted(&antigravity, widening_acp),
+            [mode_of(&antigravity, "default", false)]
+        );
 
         // One that hasn't started doesn't say which it had. One whose provider
         // ended after that does.

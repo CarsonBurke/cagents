@@ -916,6 +916,8 @@ impl LocalHandle {
                     for event in actor.adapter.settle_mode_at_exit() {
                         actor.apply(event);
                     }
+                } else if !preserve_holder && !shared_websocket {
+                    actor.apply(Event::NextPermissionMode(None));
                 }
                 if closed
                     && let Some(notice) = actor.adapter.unkept_change_at_exit()
