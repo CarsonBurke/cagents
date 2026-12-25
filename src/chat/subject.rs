@@ -349,6 +349,12 @@ impl Request {
             UNKNOWN_ANSWER => return None,
             _ => {}
         }
+        if choice
+            .description
+            .starts_with(super::ACP_LASTING_DESCRIPTION)
+        {
+            return None;
+        }
         if let Some(subject) = &self.subject {
             if subject.refuses.as_deref() == Some(id) {
                 return Some(true);
@@ -358,10 +364,11 @@ impl Request {
             }
         }
         // Codex's own decisions are known by their places in its list, so
-        // what the adapter called them says what they are.
+        // what the adapter called them says what they are. "Deny and cancel"
+        // is an older helper's label for stopping the turn.
         if id.starts_with("decision-") {
             return match choice.label.as_str() {
-                DENY | DENY_AND_STOP => Some(true),
+                DENY | DENY_AND_STOP | "Deny and cancel" => Some(true),
                 ALLOW_ONCE => Some(false),
                 _ => None,
             };
@@ -609,5 +616,95 @@ mod tests {
         assert!(says_more("Yes, go ahead", once));
         assert!(says_more("Refuse this time", once));
         assert!(says_more("Always allow", "Allows cargo test in this chat."));
+    }
+
+    #[test]
+    fn declined_by_reads_opaque_provider_choices_by_adapter_terms() {
+        let choice = |id: &str, label: &str, description: &str| Choice {
+            id: id.into(),
+            label: label.into(),
+            description: description.into(),
+        };
+        let approval = Request {
+            kind: RequestKind::Approval,
+            id: "req".into(),
+            title: "Approval".into(),
+            description: String::new(),
+            fields: Vec::new(),
+            actions: Vec::new(),
+            subject: None,
+        };
+
+        // ACP lasting options never read as refusals even when their opaque
+        // optionId collides with a decline ID like "cancel" or "deny".
+        assert_eq!(
+            approval.declined_by(&choice(
+                "cancel",
+                "Always allow",
+                crate::chat::ACP_LASTING_DESCRIPTION,
+            )),
+            None
+        );
+        assert_eq!(
+            approval.declined_by(&choice(
+                "deny",
+                crate::chat::ALLOW_AND_REMEMBER,
+                &format!(
+                    "{}. Agent doesn\u{2019}t say what this covers.",
+                    crate::chat::ACP_LASTING_DESCRIPTION
+                ),
+            )),
+            None
+        );
+        assert_eq!(
+            approval.declined_by(&choice(
+                "reject_forever",
+                crate::chat::DENY_AND_REMEMBER,
+                crate::chat::ACP_LASTING_DESCRIPTION,
+            )),
+            None
+        );
+        assert_eq!(
+            approval.declined_by(&choice(
+                "always_refuse",
+                "Always refuse",
+                crate::chat::ACP_REJECT_ONCE_DESCRIPTION,
+            )),
+            Some(true)
+        );
+        assert_eq!(
+            approval.declined_by(&choice(
+                "cancel",
+                "Deny",
+                crate::chat::ACP_ALLOW_ONCE_DESCRIPTION,
+            )),
+            Some(false)
+        );
+
+        // Codex positional decisions including cancel (current and older helper labels).
+        assert_eq!(
+            approval.declined_by(&choice("decision-0", ALLOW_ONCE, "")),
+            Some(false)
+        );
+        assert_eq!(
+            approval.declined_by(&choice("decision-1", DENY, "")),
+            Some(true)
+        );
+        assert_eq!(
+            approval.declined_by(&choice("decision-2", DENY_AND_STOP, "")),
+            Some(true)
+        );
+        assert_eq!(
+            approval.declined_by(&choice("decision-3", "Deny and cancel", "")),
+            Some(true)
+        );
+        assert_eq!(
+            approval.declined_by(&choice(
+                "decision-4",
+                "Always deny example.com",
+                "Remembers it.",
+            )),
+            None
+        );
     }
 }

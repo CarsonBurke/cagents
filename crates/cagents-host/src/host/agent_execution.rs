@@ -30,6 +30,8 @@ pub(super) mod account_workload;
 pub(super) mod candidates;
 pub(super) mod usage;
 pub(super) use account_selection::selected_account;
+mod answers;
+use answers::{Allowed, Answers};
 mod commands;
 pub(in crate::host) mod console_operator;
 use console_operator::Operator;
@@ -5532,22 +5534,16 @@ pub(super) fn process(
             account_info::read(host, &authority, query, false).map(Reply::AccountInfo)
         }
         Operation::Requests(id) => {
-            let (handle, decline_only) = match plain_chat(host, &authority, id)? {
-                Some((_, handle)) => (handle, None),
+            let (target, handle) = match plain_chat(host, &authority, id)? {
+                Some((session, handle)) => (Target::Chat(session), handle),
                 None => {
                     let (agent, run, handle) = answerable_provider(host, &authority, id)?;
-                    let answerer = Answerer::of(host, &authority)?;
-                    let decline_only = (run.state.is_terminal() && !answerer.reaches_any())
-                        .then_some(agent.spec.provider);
-                    (handle, decline_only)
+                    (Target::Agent(agent, run), handle)
                 }
             };
             refresh_retained_requests(&handle);
-            let requests = match decline_only {
-                Some(provider) => displayed_decline_only_requests(&handle, provider),
-                None => displayed_requests(&handle),
-            };
-            Ok(Reply::Requests(requests))
+            let answers = Answers::of(host, &authority, &target)?;
+            Ok(Reply::Requests(offered_requests(&handle, &answers)))
         }
         Operation::Control { agent, command } => {
             control(host, &authority, agent, command).map(|(requests, _)| Reply::Requests(requests))
@@ -5882,71 +5878,21 @@ fn refresh_retained_requests(handle: &chat::runtime::Handle) {
 }
 
 /// Pending requests as a caller may see them: a secret field's prefilled
-/// value is never sent back out of the provider.
+/// value is never sent back out of the provider. [`Answers::offer`] then
+/// leaves the answers the caller may give.
 fn displayed_requests(handle: &chat::runtime::Handle) -> Vec<chat::Request> {
     let mut requests = handle.requests();
     hide_secrets(&mut requests);
     requests
 }
 
-/// Pending requests for a caller that may only decline them (because the
-/// agent's standing run has already settled): keeps only actions the provider
-/// reads as declining and that do not outlast the chat.
-fn displayed_decline_only_requests(
-    handle: &chat::runtime::Handle,
-    provider: crate::agent::Provider,
-) -> Vec<chat::Request> {
+/// Pending requests filtered to the answers `answers` permits.
+fn offered_requests(handle: &chat::runtime::Handle, answers: &Answers) -> Vec<chat::Request> {
     let mut requests = displayed_requests(handle);
     for request in &mut requests {
-        let request_id = &request.id;
-        let kind = request.kind;
-        request.actions.retain(|choice| {
-            action_declines(handle, provider, request_id, kind, choice)
-                && !crate::automations::prompts::outlasts_chat(choice)
-        });
+        answers.offer(request);
     }
     requests
-}
-
-/// Whether `choice` is an action the provider reads as declining `request_id`.
-/// Uses the provider adapter's exact `answer_declines` reading when recorded;
-/// falls back only when a retained helper predates recording it.
-fn action_declines(
-    handle: &chat::runtime::Handle,
-    provider: crate::agent::Provider,
-    request_id: &str,
-    kind: chat::RequestKind,
-    choice: &chat::Choice,
-) -> bool {
-    if let Some(declines) = handle.answer_declines(request_id, &choice.id) {
-        return declines;
-    }
-    match handle.plain_answer(request_id, &choice.id) {
-        Some(chat::PlainAnswer::Refuse) => true,
-        Some(chat::PlainAnswer::Allow) => false,
-        None => {
-            if provider == crate::agent::Provider::Codex && kind == chat::RequestKind::Question {
-                false
-            } else if provider.speaks_acp() && kind == chat::RequestKind::Approval {
-                choice.id == "cancel"
-            } else {
-                chat::declines(&choice.id)
-            }
-        }
-    }
-}
-
-/// Why a non-declining answer to a settled run's pending request was refused,
-/// and how the caller can proceed.
-fn settled_run_refusal(target: &Target) -> String {
-    let state = match target {
-        Target::Agent(_, run) => format!(" (latest run is {:?})", run.state),
-        Target::Chat(_) => String::new(),
-    };
-    format!(
-        "{}{state}. Decline it, then start the agent again with `cagents agent send`, or ask the person or an agent with Full approvals to answer it.",
-        chat::runtime::NOT_A_DECLINE
-    )
 }
 
 fn hide_secrets(requests: &mut [chat::Request]) {
@@ -6086,7 +6032,7 @@ fn control(
             .unwrap_or_else(|p| p.into_inner())
             .agent_is_interactive(id)?;
     if taken_over && !answerer.reaches_any() {
-        return Err("A person took this agent over; its controls are theirs".into());
+        return Err(settings::TAKEN_OVER.into());
     }
     // A turn the owner stops stays stopped, even one a confirmed update stops
     // too, and a run waiting to carry on such a turn ends with it, whether or
@@ -6142,7 +6088,9 @@ fn control(
                 (Target::Agent(agent, run), _) => (agent, run),
                 (Target::Chat(session), Some(handle)) => {
                     interrupt_chat(host, session, handle, who, including_subagents)?;
-                    return Ok((displayed_requests(handle), interrupted));
+                    let answers = Answers::of(host, authority, &target)
+                        .unwrap_or_else(|_| Answers::least(target.provider()));
+                    return Ok((offered_requests(handle, &answers), interrupted));
                 }
                 (Target::Chat(_), None) => return Err(NO_LIVE_PROVIDER.into()),
             };
@@ -6359,72 +6307,13 @@ fn control(
                 .find(|request| request.id == request_id)
                 .ok_or(chat::PROMPT_GONE)?;
             let choice = offered(request, &action)?;
-            let provider = target.provider();
-            let caller = caller_ceiling(host, authority)?;
-            let rights = AnswerRights {
-                ceiling: caller.clone(),
-                reaches_any: answerer.reaches_any(),
-            };
             let answers = resolve_answer_fields(request, answers)?;
-            // An agent that runs with nothing asking gives any answer the
-            // request offers: it may do what each of them allows by itself.
-            // What the child's provider marks for a person, no agent allows.
-            let limited = match &caller {
-                Some(ceiling) => !ceiling.may_approve(),
-                None => !answerer.person,
-            };
-            // The conversation checks most of this as well; here the agent is
-            // told what to do instead, and a helper from before that check is
-            // sent nothing but a refusal.
-            let withheld = (caller.is_some() || limited)
-                .then(|| withheld_from_agent(request, choice, &answers, provider, limited))
-                .flatten();
-            // One that is kept for later chats here, even if it refuses, isn't
-            // for a session of another computer either.
-            if caller.is_some()
-                && crate::automations::prompts::outlasts_chat(choice)
-                && !terminals::full_agent(host, authority)?
-            {
-                return Err(withheld.unwrap_or_else(|| {
-                    format!(
-                        "A session of another computer can't give the answer {action}, which is kept for later chats here. Choose one that ends with this chat, or ask the person to answer it in cagents; the child stays yours."
-                    )
-                }));
+            let policy = Answers::of(host, authority, &target)?;
+            let rights = policy.rights();
+            let allowed = policy.allowed(request, choice, &answers);
+            if let Allowed::No(why) = allowed {
+                return Err(why);
             }
-            // Only an agent that runs with nothing asking may grant what its
-            // child asked for. Any agent may refuse it, as the provider's
-            // adapter reads the action. A plan approved into a mode the agent
-            // could start its child in grants no more than that start would.
-            let plan_mode = (request.kind == chat::RequestKind::Plan)
-                .then(|| chat::plan_approval_mode(&action).map(str::to_owned))
-                .flatten();
-            let ceiling = if answer_grants(provider, request.kind) {
-                caller.filter(|ceiling| {
-                    !ceiling.may_approve()
-                        && !plan_mode
-                            .as_deref()
-                            .is_some_and(|mode| ceiling.may_approve_plan(provider, mode))
-                })
-            } else {
-                None
-            };
-            let refusal = |ceiling: &crate::agent_execution::permission::Ceiling| match plan_mode
-                .as_deref()
-            {
-                Some(mode) => {
-                    let within: Vec<_> = request
-                        .actions
-                        .iter()
-                        .map(|choice| choice.id.as_str())
-                        .filter(|id| {
-                            chat::plan_approval_mode(id)
-                                .is_some_and(|mode| ceiling.may_approve_plan(provider, mode))
-                        })
-                        .collect();
-                    ceiling.plan_approval_refusal(mode, &within)
-                }
-                None => ceiling.approval_refusal(),
-            };
             let widens = answer_widens(request, &action);
             let command = Command::Answer {
                 request_id: request_id.clone(),
@@ -6432,17 +6321,12 @@ fn control(
                 answers,
             };
             let synchronization = super::chat::retained_actor::AnswerSync::capture(host, handle)?;
-            if (target.is_settled() && !answerer.reaches_any())
-                || ceiling.is_some()
-                || withheld.is_some()
-            {
+            if let Allowed::IfRefusing(why) = allowed {
                 handle.decline_answer(command).map_err(|error| {
                     if error != chat::runtime::NOT_A_DECLINE {
                         return error;
                     }
-                    withheld
-                        .or_else(|| ceiling.as_ref().map(refusal))
-                        .unwrap_or_else(|| settled_run_refusal(&target))
+                    why
                 })?;
             } else {
                 let chat = target.session().ok_or(NO_LIVE_PROVIDER)?;
@@ -6450,7 +6334,7 @@ fn control(
                     if widens {
                         rights.still_hold(host, authority)?;
                     }
-                    if limited {
+                    if policy.is_limited() {
                         handle.answer_by_agent(command)
                     } else {
                         handle.try_command(command)
@@ -6468,16 +6352,24 @@ fn control(
     };
     // An answered request is no longer the caller's to answer, even before the
     // provider has dropped it.
-    let mut requests = handle
-        .as_ref()
-        .map(|handle| {
-            if target.is_settled() && !answerer.reaches_any() {
-                displayed_decline_only_requests(handle, target.provider())
-            } else {
-                displayed_requests(handle)
+    let mut requests = match handle.as_ref() {
+        Some(handle) => {
+            // The control is done, so failing to read what the caller may
+            // answer next is no failure of it. It may have ended the run.
+            let provider = target.provider();
+            let answers = match &target {
+                Target::Chat(_) => Answers::of(host, authority, &target),
+                Target::Agent(_, _) => {
+                    answerable_status(host, authority, id).and_then(|(agent, run)| {
+                        Answers::of(host, authority, &Target::Agent(agent, run))
+                    })
+                }
             }
-        })
-        .unwrap_or_default();
+            .unwrap_or_else(|_| Answers::least(provider));
+            offered_requests(handle, &answers)
+        }
+        None => Vec::new(),
+    };
     requests.retain(|request| Some(&request.id) != answered.as_ref());
     Ok((requests, interrupted))
 }
@@ -6504,12 +6396,6 @@ impl Target {
             Self::Agent(agent, _) => agent.session.as_ref().map(HostedSession::id),
             Self::Chat(session) => Some(session.id),
         }
-    }
-
-    /// Whether the agent's run ended, so that what still waits is its
-    /// background work's.
-    fn is_settled(&self) -> bool {
-        matches!(self, Self::Agent(_, run) if run.state.is_terminal())
     }
 }
 
@@ -6650,8 +6536,9 @@ fn withheld_from_agent(
     } else {
         crate::automations::prompts::lasting_choice(request, answers)?
     };
+    let label = answers::choice_label(lasting);
     Some(format!(
-        "The answer {} lasts past this request, which this agent can't give as it doesn't run with full access. Choose one that answers only this request, or ask the person to answer it in cagents; the child stays yours.",
+        "The answer {}{label} lasts past this request, which this agent can't give as it doesn't run with full access. Choose one that answers only this request, or ask the person to answer it in cagents; the child stays yours.",
         lasting.id
     ))
 }
