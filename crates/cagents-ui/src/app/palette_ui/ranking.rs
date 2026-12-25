@@ -1,8 +1,8 @@
 //! What a query typed into the palette most likely means.
 //!
 //! How well a result answers the query comes first, then what kind of result
-//! it is: a command, a page of Settings, an open pane, and then a place to
-//! go. So typing what a command does and pressing Enter runs the command,
+//! it is: a command, a page of Settings, an open pane, a place to go, and
+//! then a file. So typing what a command does and pressing Enter runs the command,
 //! rather than opening a channel whose title happens to hold the same word,
 //! while a title only one thing has still leads to it.
 use super::*;
@@ -15,7 +15,10 @@ pub(super) enum Quality {
     Named,
     /// Every word typed begins a word of the result's.
     Words,
-    /// As above, though some word typed only begins one of where the result
+    /// A file whose path holds every word typed, as
+    /// [`crate::file_ranking`] found it.
+    File,
+    /// As [`Self::Words`], though some word typed only begins one of where the result
     /// is, such as a pane's channel or project.
     Placed,
     /// Some word typed is only found inside one of the result's.
@@ -23,6 +26,9 @@ pub(super) enum Quality {
     /// The query runs together the beginnings of the result's words, as
     /// "newterm" does New terminal's.
     Abbreviated,
+    /// A file whose path has the letters of some word typed in order, but
+    /// not together.
+    FileLetters,
 }
 
 /// What kind of thing choosing a result does. Results that answer a query
@@ -39,6 +45,8 @@ pub(super) enum Kind {
     /// Moving the pane in front to a channel. It is named for the channel,
     /// so it stands beneath the channel itself.
     Move,
+    /// A file of the checkout in front.
+    File,
 }
 
 impl Kind {
@@ -49,6 +57,7 @@ impl Kind {
             | Message::Slots(slots::Action::Choose { .. }) => Self::Pane,
             Message::Sidebar(SidebarAction::ActivateRow(_)) => Self::Place,
             Message::MovePaneToChannel { .. } => Self::Move,
+            Message::Palette(Action::OpenFile { .. }) => Self::File,
             _ => Self::Command,
         }
     }

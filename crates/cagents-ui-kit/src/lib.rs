@@ -50,6 +50,7 @@ pub mod external_editor;
 pub mod file_drop;
 pub mod file_icon;
 pub mod file_manager;
+pub mod file_ranking;
 #[doc(hidden)]
 pub mod fingerprint;
 pub mod github_markdown;

@@ -327,11 +327,14 @@ impl RepositoryRuntime {
             }
             RepositoryAction::OpenFile { .. }
             | RepositoryAction::OpenFileFromBrowser { .. }
+            | RepositoryAction::OpenFileAt { .. }
             | RepositoryAction::OpenMatch { .. }
                 if self.blocks_navigation()
                     && !matches!(
                         &action,
-                        RepositoryAction::OpenMatch { path, .. } if self.has_open_file(path)
+                        RepositoryAction::OpenFileAt { path, .. }
+                        | RepositoryAction::OpenMatch { path, .. }
+                            if self.has_open_file(path)
                     ) =>
             {
                 self.defer_open(action)
@@ -339,6 +342,10 @@ impl RepositoryRuntime {
             RepositoryAction::OpenFile { card, path } => {
                 self.deferred_open = None;
                 self.open_file(card, path)
+            }
+            RepositoryAction::OpenFileAt { card, path, target } => {
+                self.deferred_open = None;
+                self.open_file_at(card, path, target)
             }
             RepositoryAction::OpenFileFromBrowser { card, path } => {
                 self.deferred_open = None;
@@ -1754,10 +1761,13 @@ impl RepositoryRuntime {
                     }
                     return Task::batch([reload, self.focus_editor(card)]);
                 }
-                let Some(path) = self.selected.as_ref().map(|file| file.path.clone()) else {
+                let Some(selected) = self.selected.clone() else {
                     return Task::none();
                 };
-                self.open_file(card, path)
+                // As the list has it now, or as it was opened: the list holds
+                // no ignored file.
+                let file = self.file(&selected.path).cloned().unwrap_or(selected);
+                self.open_file_entry(card, file)
             }
             RepositoryAction::KeepBufferVersion { card } => {
                 if self.is_saving() || self.has_editor_recovery() {

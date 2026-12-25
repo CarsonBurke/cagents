@@ -383,9 +383,11 @@ impl Cagents {
             }
             Message::Palette(action) => {
                 // Opening, closing, dismissing, switching modes, recording,
-                // typing a query, or scrolling updates only `self.palette`
-                // (and closes any chrome popup) and refreshes the palette
-                // directly without touching other projected workspace state.
+                // typing a query, scrolling, or files found for a query update
+                // only `self.palette` (and close any chrome popup) and refresh
+                // the palette directly without touching other projected
+                // workspace state. An Enter waiting for those files may open
+                // one.
                 if matches!(
                     action,
                     palette_ui::Action::Open
@@ -401,7 +403,10 @@ impl Cagents {
                         | palette_ui::Action::Query(_)
                         | palette_ui::Action::QueryEntered
                         | palette_ui::Action::Scrolled { .. }
-                ) && !self.update_tail_may_close_or_commit()
+                        | palette_ui::Action::FilesListed { .. }
+                        | palette_ui::Action::FilesRanked { .. }
+                ) && !self.palette.enter_waits()
+                    && !self.update_tail_may_close_or_commit()
                 {
                     projection = Projection::Unchanged;
                 }
@@ -4014,6 +4019,7 @@ impl Cagents {
         projection_stage!("automation_accounts", self.sync_automation_accounts());
         let installs = projection_stage!("installs", self.sync_installs());
         let start_page = projection_stage!("start_page", self.sync_start_page());
+        let palette_files = self.follow_palette_files();
         // Last, after everything above that may change the accounts, so the
         // frame this update ends in reads its conversations' account choices.
         projection_stage!(
@@ -4036,6 +4042,7 @@ impl Cagents {
             saved_views,
             installs,
             start_page,
+            palette_files,
         ])
     }
 }

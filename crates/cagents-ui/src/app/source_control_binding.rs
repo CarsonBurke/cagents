@@ -1,6 +1,7 @@
 //! Source-control panel binding, snapshot loading, and repository-panel routing for [`Cagents`].
 
 use super::*;
+use crate::line_target::LineTarget;
 use crate::repository::SavedDiscard;
 use cosmic::app::Task;
 
@@ -321,13 +322,16 @@ impl Cagents {
         {
             return Task::none();
         }
-        self.route_panel_open_in(key, path, opener)
+        self.route_panel_open_in(key, path, None, opener)
     }
 
+    /// [`Self::route_panel_open`], at `line` when one is given, for a file
+    /// the caller found in that worktree.
     pub(super) fn route_panel_open_in(
         &mut self,
         key: &ActiveWorktreeKey,
         path: &RepoPath,
+        line: Option<LineTarget>,
         opener: Option<CardId>,
     ) -> Task<Message> {
         let ignored = self.source_control_model(key).is_some_and(|source| {
@@ -341,7 +345,9 @@ impl Cagents {
         // opening a second copy that would lack those edits.
         if let Some(card) = self.repository_editing(&key.canonical_path, path.as_path()) {
             self.pending_panel_open = None;
-            return self.reveal_repository_pane(card);
+            let reveal = self.reveal_repository_pane(card);
+            let go = line.map_or_else(Task::none, |line| self.go_to_line(card, line));
+            return Task::batch([reveal, go]);
         }
         let path = path.as_path().to_path_buf();
         match self.repository_panel_destination(&key.canonical_path, &path, opener) {
@@ -351,6 +357,7 @@ impl Cagents {
                     path,
                     ignored,
                     found: None,
+                    line,
                 });
                 let focus = self.reveal_repository_pane(card);
                 Task::batch([
@@ -375,6 +382,7 @@ impl Cagents {
                     path,
                     ignored,
                     found: None,
+                    line,
                 });
                 task
             }
@@ -401,6 +409,12 @@ impl Cagents {
                 return Task::none();
             };
             RepositoryAction::OpenFileFromBrowser { card, path }
+        } else if let Some(target) = open.line {
+            RepositoryAction::OpenFileAt {
+                card,
+                path: open.path,
+                target,
+            }
         } else {
             RepositoryAction::OpenFile {
                 card,

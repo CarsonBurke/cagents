@@ -6422,7 +6422,12 @@ fn new_editor_in_a_narrow_pane_lists_its_files_over_it_until_one_is_picked() {
     );
 
     let key = app.editor_worktree().expect("the editor's worktree");
-    let pick = app.route_panel_open_in(&key, &RepoPath::parse("README.md").unwrap(), Some(editor));
+    let pick = app.route_panel_open_in(
+        &key,
+        &RepoPath::parse("README.md").unwrap(),
+        None,
+        Some(editor),
+    );
     frames.settle(&mut app, pick);
     let slid = app.advance_pane_inspector_transitions(Instant::now() + DIALOG_TRANSITION_DURATION);
     frames.settle(&mut app, slid);
@@ -7321,6 +7326,7 @@ fn pending_browser_navigation_waits_for_the_queued_file_list_refresh() {
             path: PathBuf::from("tracked.rs"),
             ignored,
             found: None,
+            line: None,
         };
         app.pending_panel_open = Some(pending.clone());
         let completion = |generation| {

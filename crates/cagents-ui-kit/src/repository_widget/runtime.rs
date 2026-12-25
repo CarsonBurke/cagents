@@ -3873,8 +3873,9 @@ impl RepositoryRuntime {
     /// A location can resolve into a file the card has no row for - a
     /// gitignored or generated source a build script produced - or arrive
     /// while the list is still loading, and [`Self::update`]'s `OpenFile`
-    /// answers both by doing nothing. A caller about to park work on that open
-    /// has to know that before it waits for something that will never happen.
+    /// opens neither: it only says that a listed checkout lacks the file. A
+    /// caller about to park work on that open has to know that before it waits
+    /// for something that will never happen.
     #[must_use]
     pub fn can_open_file(&self, path: &Path) -> bool {
         self.file(path).map_or_else(

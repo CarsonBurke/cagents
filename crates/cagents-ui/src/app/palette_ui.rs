@@ -7,6 +7,7 @@ use sidebar::{
 use workspace_widget::GlobalShortcut as Command;
 
 pub(super) mod command_run;
+mod files;
 mod ranking;
 mod row;
 
@@ -60,6 +61,18 @@ pub(super) struct State {
     /// slot, shown at the palette's foot while that result stays
     /// highlighted, rather than in a banner the palette's reader would miss.
     refusal: Option<(EntryIdentity, TransientNotice)>,
+    /// The files the query is matched against, listed once something is
+    /// typed and dropped as the palette closes.
+    files: Option<files::Files>,
+    /// Counts the times files were listed, for [`files::Files`] to tell its
+    /// own answers by.
+    file_lists: u64,
+    /// The highlight was moved since the query was typed, so results that
+    /// arrive later leave it where it is.
+    moved: bool,
+    /// Enter was pressed while the files that may answer it were on their
+    /// way: the best of them is opened once they are here.
+    enter_waits: bool,
 }
 
 /// The palette's page as the keys held on it see it: a page the palette
@@ -83,6 +96,7 @@ impl State {
     /// Opens the palette's field on `query`, as a new page.
     fn open_page(&mut self, query: String) {
         self.refusal = None;
+        self.enter_waits = false;
         self.query = Some(query);
         self.results.reset();
         self.pages = self.pages.wrapping_add(1);
@@ -91,6 +105,11 @@ impl State {
     /// Spends the mark [`Self::query_entered`] left for the press it marks.
     pub(super) fn take_query_entered(&mut self) -> bool {
         std::mem::take(&mut self.query_entered)
+    }
+
+    /// Whether an Enter waits for files on their way.
+    pub(super) fn enter_waits(&self) -> bool {
+        self.enter_waits
     }
 
     pub(super) fn page(&self) -> Page {
@@ -153,6 +172,8 @@ struct Entry {
     /// in the slot picker, to what a pane needs, then how recently it was
     /// used. See [`Cagents::slot_pick_rank`].
     rank: (usize, usize),
+    /// How it answers the query, where a search of its own found it: a file.
+    found: Option<files::Found>,
 }
 
 /// What a result shows beside its label.
@@ -202,6 +223,23 @@ pub enum Action {
     OpenGoToLine,
     /// Goes to a line of the file in the pane.
     GoToLine(CardId, crate::line_target::LineTarget),
+    /// The files of the checkout in front, listed for the palette.
+    FilesListed {
+        generation: u64,
+        result: Result<files::Listed, String>,
+    },
+    /// The best of those files for `query`.
+    FilesRanked {
+        generation: u64,
+        query: crate::file_ranking::Query,
+        rows: Vec<crate::file_ranking::Ranked>,
+    },
+    /// Opens a file of a checkout, at a line when one was typed.
+    OpenFile {
+        key: ActiveWorktreeKey,
+        path: RepoPath,
+        line: Option<crate::line_target::LineTarget>,
+    },
     SavedCommand(command_run::Action),
     MovePane(CardId),
     /// The move picker on other projects' channels alone.
@@ -280,6 +318,7 @@ enum EntryIdentity {
     LoadCommandsAgain,
     Commit(CardId),
     GoToLine,
+    File(ActiveWorktreeKey, RepoPath),
     Accounts,
     SettingsPage(SettingsCategory),
     SettingsFile,
@@ -321,6 +360,9 @@ impl EntryIdentity {
             }
             Message::ContextSection(context_sections::Action::Commit(card)) => Self::Commit(*card),
             Message::Palette(Action::GoToLine(..)) => Self::GoToLine,
+            Message::Palette(Action::OpenFile { key, path, .. }) => {
+                Self::File(key.clone(), path.clone())
+            }
             Message::AccountUi(account_ui::Action::OpenPane) => Self::Accounts,
             Message::Palette(Action::OpenSettingsPage(page)) => Self::SettingsPage(*page),
             Message::Palette(Action::OpenSettingsFile) => Self::SettingsFile,
@@ -380,6 +422,10 @@ impl EntryIdentity {
             ) => expected == actual,
             (Self::Accounts, Message::AccountUi(account_ui::Action::OpenPane)) => true,
             (Self::GoToLine, Message::Palette(Action::GoToLine(..))) => true,
+            (
+                Self::File(expected_key, expected_path),
+                Message::Palette(Action::OpenFile { key, path, .. }),
+            ) => expected_key == key && expected_path == path,
             (Self::SettingsPage(expected), Message::Palette(Action::OpenSettingsPage(actual))) => {
                 expected == actual
             }
@@ -457,6 +503,8 @@ fn entry_category(message: &Message) -> char {
         Message::Sidebar(SidebarAction::ActivateRow(_)) => '#',
         Message::Palette(Action::SavedCommand(_)) => '/',
         Message::Palette(Action::GoToLine(..)) => ':',
+        // No prefix asks for files alone.
+        Message::Palette(Action::OpenFile { .. }) => '.',
         _ => '>',
     }
 }
@@ -664,15 +712,14 @@ fn score_prepared(
 }
 
 /// A result's label: what choosing it does, such as "Focus pane: ", and
-/// where its pane or channel is, after the last " · ", are muted, so the
-/// name reads first; the query's matches are marked wherever they fall.
+/// where its pane, channel or file is, after the last " · ", are muted, so
+/// the name reads first; the query's matches are marked wherever they fall.
+/// `marks` are those stretches, as [`label_marks`] or [`marked_label`] gives
+/// them.
 fn highlighted_label(
     label: &str,
-    query: &str,
-    moving: bool,
-    placed: bool,
+    marks: Vec<(std::ops::Range<usize>, bool)>,
 ) -> Element<'static, Message> {
-    let marks = label_marks(label, query, moving, placed);
     let mut text = crate::ui_controls::fade_text(label.to_owned()).width(Length::Fill);
     let muted = cosmic::theme::Text::Custom(design::muted_text);
     let accent = cosmic::theme::Text::Custom(design::accent_text);
@@ -705,15 +752,26 @@ fn label_marks(
     } else {
         matching::highlighted_ranges(searchable, query, offset)
     };
-    let mut marks = Vec::with_capacity(matches.len() * 2 + 2);
-    if offset > 0 {
-        marks.push((0..offset, false));
-    }
     let place = placed
         .then(|| label.rfind(" · "))
         .flatten()
         .filter(|start| *start >= offset)
         .unwrap_or(label.len());
+    marked_label(label, offset, matches, place)
+}
+
+/// [`label_marks`] for `matches` already found, in a label whose name starts
+/// at `offset` and whose place starts at `place`.
+fn marked_label(
+    label: &str,
+    offset: usize,
+    matches: Vec<std::ops::Range<usize>>,
+    place: usize,
+) -> Vec<(std::ops::Range<usize>, bool)> {
+    let mut marks = Vec::with_capacity(matches.len() * 2 + 2);
+    if offset > 0 {
+        marks.push((0..offset, false));
+    }
     let mut muted_from = place;
     for range in matches {
         // The place is muted around the matches within it.
@@ -813,13 +871,14 @@ fn palette_row_style(selected: bool) -> cosmic::theme::Button {
 impl Cagents {
     pub(super) fn update_palette(&mut self, action: Action) -> Task<Message> {
         // Every palette action is user input but the answers a command's run
-        // waits for, which must still settle it: the update may be called
-        // off.
+        // or the files wait for, which must still settle them: the update may
+        // be called off.
         let settles = matches!(
             action,
             Action::SavedCommand(
                 command_run::Action::Finished { .. } | command_run::Action::Reread { .. }
-            )
+            ) | Action::FilesListed { .. }
+                | Action::FilesRanked { .. }
         );
         if !settles && (self.window_exit.update_prepared || self.window_exit.exit.is_some()) {
             return Task::none();
@@ -970,6 +1029,15 @@ impl Cagents {
                 self.show_palette_page(":".into())
             }
             Action::GoToLine(card, target) => self.go_to_line(card, target),
+            Action::FilesListed { generation, result } => {
+                self.palette_files_listed(generation, result)
+            }
+            Action::FilesRanked {
+                generation,
+                query,
+                rows,
+            } => self.palette_files_ranked(generation, query, rows),
+            Action::OpenFile { key, path, line } => self.open_palette_file(&key, &path, line),
             Action::SavedCommand(action) => self.update_command_run(action),
             Action::MovePane(card) | Action::MovePaneElsewhere(card) => {
                 if self.workspace_inputs_blocked() || !self.pane_has_move_destination(card) {
@@ -1043,10 +1111,12 @@ impl Cagents {
                     self.refresh_palette();
                 } else {
                     self.palette.query = Some(query);
+                    self.palette.enter_waits = false;
                     self.filter_palette();
                 }
                 self.capture_first_palette_entry();
-                self.reveal_palette_selection()
+                let files = self.find_palette_files();
+                Task::batch([self.reveal_palette_selection(), files])
             }
             Action::QueryEntered => {
                 self.palette.query_entered = true;
@@ -1127,9 +1197,25 @@ impl Cagents {
                 )))
             }
             Action::Submit => {
+                // The best file for what was typed may not be here yet.
+                if self.palette_files_pending() && self.palette_enter_means_a_file() {
+                    self.palette.enter_waits = true;
+                    return Task::none();
+                }
                 let Some(selected) = self.palette.selected.as_ref() else {
                     return self.update_palette(Action::Close);
                 };
+                if let EntryIdentity::File(..) = selected {
+                    let message = self
+                        .palette
+                        .results()
+                        .find(|entry| selected.matches(&entry.message))
+                        .map(|entry| entry.message.clone());
+                    return match message {
+                        Some(message) => self.run_palette_command(message),
+                        None => self.unavailable_palette_result(),
+                    };
+                }
                 if let EntryIdentity::Workspace(activation) = selected {
                     return self.run_palette_command(Message::Sidebar(SidebarAction::ActivateRow(
                         activation.clone(),
@@ -1213,6 +1299,8 @@ impl Cagents {
     }
 
     fn run_palette_command(&mut self, message: Message) -> Task<Message> {
+        // A result chosen since is what was wanted.
+        self.palette.enter_waits = false;
         // A saved command runs inside the palette, which shows how it went,
         // and so does reading the commands again.
         if let Message::Palette(Action::SavedCommand(
@@ -1224,6 +1312,11 @@ impl Cagents {
         if self.palette_workspace_hold_reason(&message).is_some() {
             self.refuse_workspace_write();
             self.refuse_in_palette();
+            return Task::none();
+        }
+        if let Message::Palette(Action::OpenFile { key, .. }) = &message
+            && self.refuse_palette_file(key)
+        {
             return Task::none();
         }
         if let Message::Sidebar(SidebarAction::ActivateRow(activation)) = message {
@@ -1778,6 +1871,8 @@ impl Cagents {
             .nth(next)
             .and_then(|entry| entry.identity.clone());
         self.palette.selected = selected;
+        self.palette.moved = true;
+        self.palette.enter_waits = false;
         self.reveal_palette_selection()
     }
 
@@ -1855,6 +1950,7 @@ impl Cagents {
             .next()
             .and_then(|entry| entry.identity.clone());
         self.palette.selected = first;
+        self.palette.moved = false;
     }
 
     /// Where the selection is among the results the palette shows.
@@ -1880,6 +1976,8 @@ impl Cagents {
         if self.palette.query.is_none() {
             self.palette.entries = Vec::new();
             self.palette.matches = Vec::new();
+            self.palette.files = None;
+            self.palette.enter_waits = false;
             return;
         }
         let moving = self.palette_is_picker();
@@ -1908,11 +2006,59 @@ impl Cagents {
         }
     }
 
+    /// Whether Enter asks for the best file found: nothing is highlighted, or
+    /// a file the highlight wasn't moved to. Any other result chosen is meant
+    /// even once it is no longer listed.
+    fn palette_enter_means_a_file(&self) -> bool {
+        match self.palette.selected {
+            None => true,
+            Some(EntryIdentity::File(..)) => !self.palette.moved,
+            Some(_) => false,
+        }
+    }
+
+    /// Whether files that arrive now may take the highlight: nothing listed
+    /// has it, or a file it wasn't moved to does. Any other result it is on
+    /// keeps it, as Enter may be about to be pressed for that one.
+    fn palette_takes_late_files(&self) -> bool {
+        self.selected_palette_index().is_none() || self.palette_enter_means_a_file()
+    }
+
+    /// Gives up an Enter that waited for files. Still held, it answers
+    /// nothing more, so what is said instead can be read.
+    fn forget_waiting_enter(&mut self) {
+        if std::mem::take(&mut self.palette.enter_waits) {
+            self.input_focus.held_key.forget();
+        }
+    }
+
+    /// Shows results that came after the query was typed, and highlights the
+    /// best of all where [`Self::palette_takes_late_files`]. An Enter still
+    /// held doesn't run another result than the one it was pressed on.
+    fn show_late_palette_results(&mut self) -> Task<Message> {
+        if self.palette.query.is_none() {
+            return Task::none();
+        }
+        self.filter_palette();
+        if self.palette_takes_late_files() {
+            let before = self.palette.selected.take();
+            self.capture_first_palette_entry();
+            if self.palette.selected != before {
+                self.input_focus.held_key.forget();
+            }
+        }
+        self.reveal_palette_selection()
+    }
+
     /// Matches the results already built against the query.
     fn filter_palette(&mut self) {
-        // The line the query names is a result of its own, not one of those
-        // built when the palette opened.
-        self.palette.entries.retain(|entry| entry.category != ':');
+        // The line and the files the query names are results of their own, not
+        // among those built when the palette opened.
+        self.palette
+            .entries
+            .retain(|entry| !matches!(entry.category, ':' | '.'));
+        let files = self.palette_file_entries();
+        self.palette.entries.extend(files);
         if let Some(entry) = self.queried_line() {
             let entry = self.palette_entry(entry, false, true, &RecentRanks::from_recents(&[]));
             self.palette.entries.push(entry);
@@ -1978,6 +2124,7 @@ impl Cagents {
                 }
                 _ => (recent, common),
             },
+            found: None,
             message,
         }
     }
@@ -2018,6 +2165,8 @@ impl Cagents {
                     // Nothing typed says what kind of thing is wanted: what
                     // was used last leads.
                     ((ranking::Quality::Named, 0), ranking::Kind::Command)
+                } else if let Some(found) = &entry.found {
+                    ((found.quality, 0), entry.kind)
                 } else {
                     #[cfg(test)]
                     SCORES.with(|scores| scores.set(scores.get() + 1));
@@ -2832,7 +2981,10 @@ impl Cagents {
                 "Move pane to another project's channel…".into()
             }
             None if self.palette.move_pane.is_some() => "Move pane to channel…".into(),
-            None => "Search everything: / commands, > actions, @ panes, # channels, : line".into(),
+            None => {
+                "Search everything, files too: / commands, > actions, @ panes, # channels, : line"
+                    .into()
+            }
         };
         let input = crate::ui_controls::field::search(placeholder, query)
             .id(widget::Id::new("palette.query"))
@@ -2854,6 +3006,7 @@ impl Cagents {
         if let Some(status) = self.command_catalog_caption(query) {
             captions.push(caption(status));
         }
+        captions.extend(self.palette_files_note().map(caption));
         if count == 0 {
             captions.push(caption(self.palette_empty_caption(query).to_owned()));
         }
@@ -2992,13 +3145,21 @@ impl Cagents {
                 | EntryIdentity::MovePane(..)
                 | EntryIdentity::SlotPane(..)
         );
-        let icon = widget::container(
-            widget::icon(self.palette_entry_icon(&entry.message)).size(design::ROW_ICON_SIZE),
-        )
-        .class(design::transparent())
-        .center_x(Length::Fixed(design::list::ICON))
-        .center_y(Length::Fill);
-        let mut cells = vec![highlighted_label(label, needle, moving, placed)];
+        let marks = match &entry.found {
+            Some(found) => marked_label(label, 0, found.marks.clone(), found.place),
+            None => label_marks(label, needle, moving, placed),
+        };
+        let icon = match &entry.message {
+            Message::Palette(Action::OpenFile { path, .. }) => {
+                crate::file_icon::icon(path.as_path())
+            }
+            message => widget::icon(self.palette_entry_icon(message)),
+        };
+        let icon = widget::container(icon.size(design::ROW_ICON_SIZE))
+            .class(design::transparent())
+            .center_x(Length::Fixed(design::list::ICON))
+            .center_y(Length::Fill);
+        let mut cells = vec![highlighted_label(label, marks)];
         cells.extend(detail);
         // The highlighted channel or pane says how to open it in a new slot
         // while the workspace shows, or that it has no room for another.
@@ -3160,6 +3321,8 @@ impl Cagents {
             } else {
                 "The pane in front doesn't show a file's text"
             }
+        } else if self.palette_files_pending() {
+            "Looking through files…"
         } else {
             "No matching results"
         }

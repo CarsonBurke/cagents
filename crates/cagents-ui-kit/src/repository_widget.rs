@@ -105,6 +105,7 @@ use crate::{
         language::{self, DocumentLanguage},
     },
     editor_history::{Basis, EditBuffer, EditKind, History, Replay, TextChange},
+    line_target::LineTarget,
     lsp::{LspCompletionItem, LspDocumentId, LspPosition, LspRange, LspTextEdit},
     model::{CardId, RepositoryView},
     repository::{
@@ -1317,6 +1318,12 @@ pub enum RepositoryAction {
         card: CardId,
         travel: Travel,
     },
+    /// Opens `path` at a line, or goes to that line when it is open.
+    OpenFileAt {
+        card: CardId,
+        path: PathBuf,
+        target: LineTarget,
+    },
     /// Opens `path` at a match a search of the worktree's files found, with
     /// the match selected. Without `focus` it is only shown, for a reader
     /// moving through the matches elsewhere.
@@ -1466,6 +1473,7 @@ impl RepositoryAction {
             | Self::EditorFocus { card, .. }
             | Self::ToggleTabFocus { card }
             | Self::Travel { card, .. }
+            | Self::OpenFileAt { card, .. }
             | Self::OpenMatch { card, .. }
             | Self::MatchMissed { card, .. }
             | Self::PdfPage { card, .. }

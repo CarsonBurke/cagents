@@ -40,7 +40,7 @@ pub enum MentionFilesUnavailable {
     NotRepository,
     /// The folder is gone, or Git can't enter it.
     CheckoutMissing,
-    /// The listing is larger than [`MAX_MENTION_FILES_BYTES`].
+    /// The listing is larger than the reader takes.
     TooLarge,
 }
 
@@ -95,17 +95,19 @@ pub fn mention_paths(listing: &[u8]) -> Vec<String> {
 
 impl<E: ProcessExecutor> RepositoryService<E> {
     /// Lists `checkout`'s files for mention suggestions, answering
-    /// [`MentionFilesRead::Unchanged`] when the listing hashes to `previous`.
+    /// [`MentionFilesRead::Unchanged`] when the listing hashes to `previous`,
+    /// and [`MentionFilesUnavailable::TooLarge`] past `limit` bytes of it.
     pub fn mention_files(
         &self,
         checkout: &Path,
         previous: Option<MentionFilesDigest>,
+        limit: usize,
         cancellation: &CancellationToken,
     ) -> Result<MentionFilesRead, RepositoryError> {
         let command = self
             .git_read_anywhere(checkout, MENTION_FILES_ARGUMENTS)
             .env("LC_ALL", "C")
-            .output_limits(MAX_MENTION_FILES_BYTES, DEFAULT_STDERR_LIMIT);
+            .output_limits(limit, DEFAULT_STDERR_LIMIT);
         let output = match self.run_checked(&command, cancellation) {
             Ok(output) => output,
             Err(failure) if failure.kind == ProcessFailureKind::OutputLimit => {
@@ -189,7 +191,12 @@ mod tests {
         let cancellation = CancellationToken::new();
         assert_eq!(
             service
-                .mention_files(&directory.path().join("gone"), None, &cancellation)
+                .mention_files(
+                    &directory.path().join("gone"),
+                    None,
+                    MAX_MENTION_FILES_BYTES,
+                    &cancellation
+                )
                 .unwrap(),
             MentionFilesRead::Unavailable(MentionFilesUnavailable::CheckoutMissing)
         );
@@ -208,7 +215,7 @@ mod tests {
         std::fs::write(checkout.join(".gitignore"), "target\n").unwrap();
         std::fs::write(checkout.join("target"), "").unwrap();
         let MentionFilesRead::Listed { paths, digest } = service
-            .mention_files(&checkout, None, &cancellation)
+            .mention_files(&checkout, None, MAX_MENTION_FILES_BYTES, &cancellation)
             .unwrap()
         else {
             panic!("a repository lists its files");
@@ -216,9 +223,20 @@ mod tests {
         assert_eq!(paths, [".gitignore", "src/b.rs"]);
         assert_eq!(
             service
-                .mention_files(&checkout, Some(digest), &cancellation)
+                .mention_files(
+                    &checkout,
+                    Some(digest),
+                    MAX_MENTION_FILES_BYTES,
+                    &cancellation
+                )
                 .unwrap(),
             MentionFilesRead::Unchanged
+        );
+        assert_eq!(
+            service
+                .mention_files(&checkout, None, 4, &cancellation)
+                .unwrap(),
+            MentionFilesRead::Unavailable(MentionFilesUnavailable::TooLarge)
         );
     }
 }

@@ -37,9 +37,9 @@ use cagents::github::{
     BranchHead, BranchPullRequest, GitHubAvailability, GitHubRepoKey, GitHubService, PullRequest,
 };
 use cagents::repository::{
-    CancellationToken, GitHubRead, ProcessExecutor, RepositoryError, RepositoryReply,
-    RepositoryRequest, RepositoryService, SnapshotRead, StatusSnapshot, ValidationError,
-    WorkingFiles,
+    CancellationToken, GitHubRead, MAX_MENTION_FILES_BYTES, ProcessExecutor, RepositoryError,
+    RepositoryReply, RepositoryRequest, RepositoryService, SnapshotRead, StatusSnapshot,
+    ValidationError, WorkingFiles,
 };
 use cagents::work::PullRequestState;
 
@@ -88,7 +88,7 @@ fn run<E: ProcessExecutor>(
             RepositoryReply::Snapshot(read)
         }
         RepositoryRequest::MentionFiles { worktree, previous } => RepositoryReply::MentionFiles(
-            service.mention_files(&worktree, previous, cancellation)?,
+            service.mention_files(&worktree, previous, MAX_MENTION_FILES_BYTES, cancellation)?,
         ),
         RepositoryRequest::History(request) => {
             RepositoryReply::History(service.history(&request, cancellation)?)
@@ -496,13 +496,22 @@ pub fn answer_repository(
 ) -> Result<RepositoryReply, String> {
     if !cagents::device::is_remote() {
         find_tools(&request);
-        return run(
-            request,
-            &RepositoryService::system("git").waits_for_hooks(),
-            None,
-            cancellation,
-        )
-        .map_err(|error| error.to_string());
+        let service = RepositoryService::system("git").waits_for_hooks();
+        // Nothing here has to fit in a message, so a listing may be as large
+        // as the Files view's.
+        let answer = if let RepositoryRequest::MentionFiles { worktree, previous } = &request {
+            service
+                .mention_files(
+                    worktree,
+                    *previous,
+                    cagents::repository::MAX_FILE_INVENTORY_OUTPUT_BYTES,
+                    cancellation,
+                )
+                .map(RepositoryReply::MentionFiles)
+        } else {
+            run(request, &service, None, cancellation)
+        };
+        return answer.map_err(|error| error.to_string());
     }
     ask_device(request, cagents::device_service::request_for_reader)
 }

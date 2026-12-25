@@ -450,6 +450,7 @@ impl Cagents {
                 path,
                 ignored: false,
                 found: Some((target, focus)),
+                line: None,
             });
             // The room the editor takes would push the search aside, and the
             // rest of its matches with it.
@@ -477,6 +478,7 @@ impl Cagents {
                 path,
                 ignored: false,
                 found: Some((target, focus)),
+                line: None,
             });
             Task::none()
         } else {
@@ -521,6 +523,9 @@ impl Cagents {
                 }
                 MatchMiss::NotText => {
                     format!("{name} isn’t shown as text here, so its match isn’t either.")
+                }
+                MatchMiss::Missing => {
+                    "That file isn’t among this checkout’s files. It may have been deleted.".into()
                 }
             },
         );
