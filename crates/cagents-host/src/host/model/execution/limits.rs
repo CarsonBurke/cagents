@@ -1434,25 +1434,35 @@ impl Registry {
 
     /// Has every run under way go on with the next daemon, as this one is told
     /// to end by the computer and takes the agents' processes with it. What
-    /// those still report is about the turn that was cut off. Returns how many
-    /// will.
-    pub(in crate::host) fn cut_off_agent_runs(&mut self, now_ms: u64) -> Result<usize, String> {
+    /// those still report is about the turn that was cut off. `stays` says of
+    /// which sessions it doesn't have the processes, so that they go on as they
+    /// are. Returns how many runs go on with the next daemon.
+    pub(in crate::host) fn cut_off_agent_runs(
+        &mut self,
+        now_ms: u64,
+        stays: impl Fn(&str) -> bool,
+    ) -> Result<usize, String> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
         let records = tx
             .prepare(
-                "SELECT record FROM agent_runs r
-                 WHERE state IN ('running', 'waiting')
+                "SELECT r.record, a.session_id FROM agent_runs r JOIN agents a ON a.id = r.agent
+                 WHERE r.state IN ('running', 'waiting')
                    AND NOT EXISTS(SELECT 1 FROM agent_run_update_suspensions u WHERE u.run = r.id)",
             )
             .map_err(|error| error.to_string())?
-            .query_map([], |row| row.get::<_, String>(0))
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })
             .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
             .map_err(|error| error.to_string())?;
         let mut cut = 0;
-        for record in records {
+        for (record, session) in records {
+            if session.is_some_and(|session| stays(&session)) {
+                continue;
+            }
             cut += usize::from(cut_off(&tx, &decode(&record)?, false, now_ms)?.is_some());
         }
         tx.commit().map_err(|error| error.to_string())?;

@@ -17,7 +17,7 @@ mod connection;
 #[cfg(feature = "host")]
 pub use connection::connect_until;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Kind {
     #[default]
     Terminal,
@@ -899,7 +899,7 @@ fn evidence_inner(socket: &Path, kind: Kind, recovery: bool) -> Result<Option<Re
 
 /// Read-only runtime evidence for diagnostics. Unlike recovery discovery this
 /// never creates directories, removes stale files, or contacts a helper.
-pub(crate) fn observed(kind: Kind) -> io::Result<Vec<Record>> {
+pub fn observed(kind: Kind) -> io::Result<Vec<Record>> {
     let directory = directory(kind).map_err(io::Error::other)?;
     let Some(entries) = observed_directory(&directory)? else {
         return Ok(Vec::new());
