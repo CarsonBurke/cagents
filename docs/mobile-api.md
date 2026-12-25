@@ -628,6 +628,18 @@ work waits for that, and `idle` once it finished otherwise. A conversation's
 `state` has the same field. Computers from before it leave it out, and so does
 an agent with nothing running or scheduled; some leave it out of a scheduled one.
 
+`standing` says what the agent is doing where `activity` has no word for it, and
+goes in its place: `starting`, `stopping` (on a turn it was asked to stop),
+`background` (its work waits for what it runs), `left_running` or `scheduled`
+(it finished, and `background` says the rest), `limited` (a usage limit stops
+it, though a subagent may still work), `failed`, `crashed`, `cut_off` (the
+computer or cagents went down while it worked) or `not_connected` (the computer
+lost touch with it, so nobody can say). It is left out when `activity` says it
+all, when the agent waits for the person, once it has exited, and by computers
+from before it; go by `activity` then, and for a value you don't know. A
+conversation's `state` has it only for `starting`, `stopping`, `background`,
+`left_running` and `scheduled`; the session's own says the others.
+
 On a computer with the `sidebar` feature, a session also says where it is: `project_id`, the project it works in;
 `channel`, the channel it is shown in; and `worktree`, the linked worktree
 it works in, by branch, or by directory name when no branch is checked out

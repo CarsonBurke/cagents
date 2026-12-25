@@ -598,6 +598,95 @@ fn svg_rejects_resource_expansion_and_oversized_render_surfaces() {
     }
 }
 
+/// What a reference expands to is measured on the element usvg will draw.
+#[test]
+fn an_svg_reference_is_measured_where_it_leads() {
+    // Eight levels that each draw the next one twice: fine by themselves,
+    // and too much drawn three times more.
+    let bomb: String = (0..8)
+        .map(|level| {
+            let next = format!(r##"<use href="#b{}"/>"##, level + 1);
+            format!(r#"<g id="b{level}">{next}{next}</g>"#)
+        })
+        .collect();
+    for (holder, link) in [
+        // An id in another namespace names nothing.
+        (
+            r##"<g x:id="a" id="b"><use href="#b0"/></g>"##,
+            r##"<use href="#b"/>"##,
+        ),
+        // The first element of an id is the one it names.
+        (
+            r##"<g id="b"><use href="#b0"/></g><g id="b"/>"##,
+            r##"<use href="#b"/>"##,
+        ),
+        // `xlink:href` is followed rather than `href`.
+        ("", r##"<use href="#none" xlink:href="#b0"/>"##),
+        // The id ends at the first space.
+        ("", r##"<use href="#b0 "/>"##),
+    ] {
+        let svg = |links: usize| {
+            let links = link.repeat(links);
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" xmlns:x="urn:x" width="4" height="4"><defs>{bomb}<rect id="b8" width="1" height="1"/>{holder}</defs>{links}</svg>"#
+            )
+        };
+        assert!(decode_svg(svg(0).as_bytes()).is_ok(), "{holder}{link}");
+        assert!(decode_svg(svg(3).as_bytes()).is_err(), "{holder}{link}");
+    }
+}
+
+/// Reading elements by recursion would overflow the stack before their depth
+/// could be checked.
+#[test]
+fn an_svg_nested_without_end_is_refused() {
+    let open = r#"<svg xmlns="http://www.w3.org/2000/svg">"#.to_owned() + &"<g>".repeat(200_000);
+    assert!(decode_svg(open.as_bytes()).is_err());
+    let closed = open + &"</g>".repeat(200_000) + "</svg>";
+    assert!(decode_svg(closed.as_bytes()).is_err());
+}
+
+#[test]
+fn an_svg_with_a_long_chain_of_clip_paths_is_refused() {
+    let chain = |length: usize, clip: &dyn Fn(usize) -> String| {
+        let clips: String = (0..length).map(clip).collect();
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4">{clips}<clipPath id="c{length}"><rect width="4" height="4"/></clipPath><rect width="4" height="4" clip-path="url(#c0)"/></svg>"##
+        )
+    };
+    let on_the_path = |index: usize| {
+        format!(
+            r##"<clipPath id="c{index}" clip-path="url(#c{})"><rect width="4" height="4"/></clipPath>"##,
+            index + 1
+        )
+    };
+    let on_its_shape = |index: usize| {
+        format!(
+            r##"<clipPath id="c{index}"><rect width="4" height="4" style="clip-path:url(#c{})"/></clipPath>"##,
+            index + 1
+        )
+    };
+    let on_a_used_shape = |index: usize| {
+        format!(
+            r##"<rect id="r{index}" width="4" height="4" clip-path="url(#c{})"/><clipPath id="c{index}"><use href="#r{index}"/></clipPath>"##,
+            index + 1
+        )
+    };
+    let alone = |index: usize| {
+        format!(r##"<clipPath id="c{index}"><rect width="4" height="4"/></clipPath>"##)
+    };
+    for clip in [
+        &on_the_path as &dyn Fn(usize) -> String,
+        &on_its_shape,
+        &on_a_used_shape,
+    ] {
+        assert!(decode_svg(chain(3, clip).as_bytes()).is_ok());
+        assert!(decode_svg(chain(1000, clip).as_bytes()).is_err());
+    }
+    // Any number of clip paths that lead nowhere is fine.
+    assert!(decode_svg(chain(1000, &alone).as_bytes()).is_ok());
+}
+
 #[test]
 fn classifies_unsafe_file_inputs_without_partial_text() {
     let root = tempdir().unwrap();

@@ -257,3 +257,37 @@ upstream lays out the viewport after an edit.
 The first two are covered by the `richtext_layout` contract, the last by
 `an_edit_followed_by_a_move_lays_out_what_it_brought_into_view` in
 cagents-ui-kit.
+
+A word selection made at a word's edge takes that word alone
+
+`Selection::Word` looked for a word start before its first index and a word end
+after its last, never at them. A double click on the outer half of a word's
+first or last letter puts the caret on that edge, so it took the neighbouring
+word too. An index where one word starts, or one ends, now stays as that side's
+bound. Where two words meet with nothing between, as Chinese characters do, the
+selection still takes both. Covered by `a_double_click_takes_only_the_word_under_it`
+in cagents-ui-kit, for each of its two editors. Remove this patch when upstream
+keeps to the word.
+
+A caret that reaches the word's edge therefore no longer takes the next word, so
+extending the selection has to start from that edge: `Action::Select` in
+vendor/iced-graphics does (see its README.cagents.md). Keep the two together.
+
+A panic over some text or a glyph stays with that text or glyph
+
+Text is shaped, laid out and rasterized on the thread that draws, and comes from
+files and messages nobody has checked, so a panic in harfrust, skrifa, swash or
+this crate closed the application, or failed every draw after it.
+`FontSystem::contain` catches one and renews the scratch state it interrupted.
+`BufferLine` then shapes that text with `Shaping::Basic`, and leaves the line
+blank if that panics as well; `SwashCache` leaves the glyph out. The font
+system remembers what panicked, so the next frame does not repeat it. A panic hook can ask
+`is_containing_panics`. Without the `std` feature nothing is caught.
+
+Fallback glyphs are merged in one pass
+
+`shape_run` searched and spliced the glyphs of a word once per character for
+each fallback font, so a long word no installed font has stalled for minutes.
+`take_fallback_glyphs` walks both lists once, with the same result. Both changes
+are covered by `tests/contained_panics.rs` (`mise run test:contracts`). Remove
+each when upstream does the same.

@@ -1,11 +1,11 @@
 #!/usr/bin/python3
 """Plan, run and report the Rust lanes GitHub CI covers, on hosted runners.
 
-  scripts/rust-ci plan LANE --event push
+  scripts/rust-ci plan LANE --event workflow_run
   scripts/rust-ci plan LANE --event workflow_dispatch --lanes LANE,... --sha SHA
-        print `true` when LANE has to run, else `false`. A push to main needs
-        every lane. A dispatch needs the lanes it names, and is refused unless
-        it runs on a branch at exactly SHA
+        print `true` when LANE has to run, else `false`. A commit of main that
+        compiled needs every lane. A dispatch needs the lanes it names, and is
+        refused unless it runs on a branch at exactly SHA
   scripts/rust-ci request NUMBER|BRANCH [--lanes LANE,...]
         start that dispatch, for the `ui` and `host` lanes unless --lanes says
         otherwise, and print the run's address. It tests the head the pull request or
@@ -167,7 +167,7 @@ def dispatched_lanes(names, sha, environment):
 
 def needed(lane, event, names, sha, environment):
     """Whether the event calls for LANE."""
-    if event == "push":
+    if event == "workflow_run":
         return True
     if event == "workflow_dispatch":
         return lane in dispatched_lanes(names, sha, environment)
@@ -235,6 +235,8 @@ class Requests:
         One that was refused, or found nothing to do, has not run."""
         found = {}
         for run in self.runs(head_sha=sha):
+            if run["event"] == "workflow_run":
+                continue  # Listed at main's newest commit, whichever it tests.
             for lane, job in self.jobs(run).items():
                 passed = {step["name"] for step in job.get("steps") or [] if step["conclusion"] == "success"}
                 ran = passed >= RUST_STEPS if job["conclusion"] == "success" else PLAN_STEP in passed
@@ -650,7 +652,7 @@ def main(arguments=None):
         if options.command == "warm":
             print(warm_target.start(ROOT, ROOT / "target", out / "warm.json", options.lane,
                                     warm_target.GitHub(REPOSITORY, *([warm_target.COMPILE_WORKFLOW] if options.compile else [])),
-                                    renews=os.environ["GITHUB_EVENT_NAME"] == "push"))
+                                    renews=os.environ["GITHUB_EVENT_NAME"] != "workflow_dispatch"))
             return 0
         if options.command == "keep":
             print(warm_target.keep(ROOT / "target", out / "warm.json", options.directory, git(ROOT, "rev-parse", "HEAD").strip()))
@@ -690,7 +692,7 @@ def main(arguments=None):
             with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as page:
                 page.write(summary(found))
         # Nothing else tests main in these lanes, so a check lost here is lost.
-        return int(bool(found["skipped_tests"]) and os.environ.get("GITHUB_EVENT_NAME") == "push")
+        return int(bool(found["skipped_tests"]) and os.environ.get("GITHUB_EVENT_NAME") != "workflow_dispatch")
     except Refused as error:
         print(f"rust-ci: {error}", file=sys.stderr)
         return 2

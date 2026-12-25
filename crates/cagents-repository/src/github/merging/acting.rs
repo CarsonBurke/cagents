@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::github::Reading;
+use std::thread;
 
 /// How often GitHub is asked again whether a pull request can be merged, which
 /// a first read may only set it to working out.

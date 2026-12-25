@@ -451,6 +451,7 @@ impl Cagents {
         self.cancel_source_read();
         // This read begins after every change the watcher has reported.
         self.refresh_ui.source_reload.read_started();
+        self.refresh_ui.device_source_watch.read_started();
         let request = self.refresh_ui.source_generation;
         let cancellation = CancellationToken::default();
         self.refresh_ui.source_cancel = Some(cancellation.clone());
@@ -861,7 +862,12 @@ impl Cagents {
         self.source_control_is_active(key)
             || self.cards.values().any(|runtime| {
                 matches!(runtime, CardRuntime::Repository(runtime)
-                    if runtime.descriptor.worktree == key.canonical_path)
+                    if runtime.descriptor.worktree == key.canonical_path
+                        || self
+                            .sidebar_model
+                            .worktree_at(&runtime.descriptor.worktree)
+                            .as_ref()
+                            == Some(key))
             })
     }
 

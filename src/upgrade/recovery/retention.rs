@@ -46,6 +46,7 @@ fn hash_suffix<'a>(name: &'a str, prefix: &str) -> Option<&'a str> {
 fn exceptional_checkpoint(name: &str) -> bool {
     name == "daemon-upgrade.abandoned.json"
         || [
+            "daemon-upgrade.abandoned.",
             "daemon-upgrade.stopped.",
             "daemon-upgrade.interrupted-setup.",
         ]
@@ -325,4 +326,21 @@ pub(super) fn collect_at(
         fs_safety::sync_directory(&root).map_err(|error| error.to_string())?;
     }
     Ok(removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::exceptional_checkpoint;
+
+    #[test]
+    fn every_abandoned_checkpoint_keeps_its_captures() {
+        let id = uuid::Uuid::new_v4();
+        assert!(exceptional_checkpoint("daemon-upgrade.abandoned.json"));
+        assert!(exceptional_checkpoint(&format!(
+            "daemon-upgrade.abandoned.{id}.json"
+        )));
+        assert!(!exceptional_checkpoint(&format!(
+            "daemon-upgrade.capture.{id}.json"
+        )));
+    }
 }

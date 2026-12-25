@@ -364,7 +364,7 @@ pub enum FileWriteOutcome {
 
 /// File bytes as base64 text in JSON, a third larger rather than the four
 /// times an array of numbers takes.
-mod base64_bytes {
+pub(super) mod base64_bytes {
     use base64::Engine;
     use serde::{Deserialize, Deserializer, Serializer};
 

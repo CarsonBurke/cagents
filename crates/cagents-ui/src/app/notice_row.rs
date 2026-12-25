@@ -109,7 +109,6 @@ impl<'a> NoticeContent<'a> {
                 .width(Length::Fill)
                 .into(),
             self.dismiss.map(NoticeAction::quiet_view),
-            false,
         )
     }
 }
@@ -460,7 +459,6 @@ impl Cagents {
                 )
                 .quiet_view(),
             ),
-            false,
         )
     }
 

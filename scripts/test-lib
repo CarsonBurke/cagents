@@ -244,7 +244,7 @@ def main():
     package, manifest, features = LANES[args.lane]
     empty = rust_modules.without_tests(manifest.parent / "src/lib.rs", args.prefix, args.names)
     if empty:
-        refuse(f"nothing was built, since {args.lane} has no such tests: "
+        refuse(f"FAILED, no test ran and nothing was built, since {args.lane} has no such tests: "
                + "; ".join(f"{value} ({why})" for value, why in empty.items()))
     outside_admission()
     if args.clippy:
@@ -493,7 +493,7 @@ def run_harness(arguments):
         for name in sorted(matches & ignored):
             print(f"test-lib: skipping ignored {name}", file=sys.stderr)
         selected.update(ordinary)
-    selects_none = "these select no tests: " + ", ".join(empty)
+    selects_none = "FAILED, these select no tests: " + ", ".join(empty)
     if not selected:
         refuse(selects_none if empty else "selection contains no ordinary tests")
     if identity(executable) != expected:

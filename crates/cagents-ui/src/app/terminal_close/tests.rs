@@ -3459,6 +3459,29 @@ fn close_kept_notices_retire_when_transfer_or_terminal_start_settles() {
 }
 
 #[test]
+fn a_close_that_another_users_process_outlives_says_it_cannot_be_stopped() {
+    use crate::terminal::ipc::{LostProcess, ProcessStart};
+
+    let process = |proved| LostProcess {
+        process: ProcessStart {
+            pid: 4242,
+            start: 100,
+        },
+        name: "sudo".into(),
+        command: "sudo journalctl -f".into(),
+        proved,
+    };
+    let detail = format_unconfirmed_exited_detail("", &[process(true)]);
+    assert!(detail.contains("run as another user"), "{detail}");
+    assert!(
+        detail.contains("- sudo (PID 4242): sudo journalctl -f"),
+        "{detail}"
+    );
+    let detail = format_unconfirmed_exited_detail("", &[process(false)]);
+    assert!(!detail.contains("another user"), "{detail}");
+}
+
+#[test]
 fn unconfirmed_exited_terminal_brings_pane_back_names_processes_and_offers_leave_running() {
     use crate::terminal::ipc::{LostProcess, ProcessStart};
 

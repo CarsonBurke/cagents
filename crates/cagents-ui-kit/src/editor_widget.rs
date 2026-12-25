@@ -1088,7 +1088,7 @@ where
 /// Ctrl deletes a word on Linux and Option does on macOS, as each system's
 /// own text fields do; iced's editor treats any modified Backspace as a
 /// single character.
-pub fn deletion_motion(modifiers: keyboard::Modifiers, key: &keyboard::Key) -> Option<Motion> {
+fn deletion_motion(modifiers: keyboard::Modifiers, key: &keyboard::Key) -> Option<Motion> {
     use keyboard::{Modifiers, key::Named};
     let forward = match key.as_ref() {
         keyboard::Key::Named(Named::Backspace) => false,
@@ -1162,22 +1162,41 @@ pub fn alt_digit(
         })
 }
 
-/// The platform's word and line deletions (see [`deletion_motion`]), then the
-/// usual iced editor chords (copy/cut/paste/select-all and caret motion).
-pub fn default_bindings<Message>(press: KeyPress) -> Option<Binding<Message>> {
+/// What Backspace or Delete does with the platform's word or line modifier in
+/// the focused editor, whose text is `selected` or not; `None` for any other
+/// press.
+///
+/// With a selection it deletes that and nothing more, as the bare key does.
+/// Without one it selects what the chord reaches and deletes it with the
+/// chord's own key, which at either end of the text finds nothing to delete
+/// rather than a character on the caret's other side.
+pub fn deletion<Message>(press: &KeyPress, selected: bool) -> Option<Binding<Message>> {
+    if !matches!(press.status, Status::Focused { .. }) {
+        return None;
+    }
+    let motion = deletion_motion(press.modifiers, &press.key)?;
+    let delete = match press.key {
+        keyboard::Key::Named(keyboard::key::Named::Delete) => Binding::Delete,
+        _ => Binding::Backspace,
+    };
+    Some(if selected {
+        delete
+    } else {
+        Binding::Sequence(vec![Binding::Select(motion), delete])
+    })
+}
+
+/// The platform's word and line deletions (see [`deletion`]), then the usual
+/// iced editor chords (copy/cut/paste/select-all and caret motion), in an
+/// editor whose text is `selected` or not.
+pub fn default_bindings<Message>(press: KeyPress, selected: bool) -> Option<Binding<Message>> {
     // Every editor on screen sees every key press. Only the focused one may
     // act on it, or Ctrl+Backspace typed anywhere else would delete a word
     // from each unfocused buffer too.
     if !matches!(press.status, Status::Focused { .. }) || switches_tabs(&press) {
         return None;
     }
-    if let Some(motion) = deletion_motion(press.modifiers, &press.key) {
-        return Some(Binding::Sequence(vec![
-            Binding::Select(motion),
-            Binding::Delete,
-        ]));
-    }
-    Binding::from_key_press(press)
+    deletion(&press, selected).or_else(|| Binding::from_key_press(press))
 }
 
 /// A step through the edit history that a chord asked for.
@@ -2383,7 +2402,6 @@ pub struct State<Highlighter: text::Highlighter, Theme = cosmic::Theme> {
     highlighter: RefCell<Highlighter>,
     highlighter_settings: Highlighter::Settings,
     highlighter_format_address: usize,
-    context_menu_position: Option<Point>,
     pending_edit: Option<Action>,
     hover: Option<(Position, Instant, bool)>,
     /// The published hover whose popup is on screen. The pointer leaving it
@@ -2430,7 +2448,6 @@ impl<Highlighter: text::Highlighter, Theme> State<Highlighter, Theme> {
         self.pending_paste.clear();
         self.drag_click = None;
         self.keyboard_selection = false;
-        self.context_menu_position = None;
     }
 
     /// Clears focus, selection, and all interaction state.
@@ -2483,7 +2500,6 @@ where
             highlighter: RefCell::new(Highlighter::new(&self.highlighter_settings)),
             highlighter_settings: self.highlighter_settings.clone(),
             highlighter_format_address: self.highlighter_format as usize,
-            context_menu_position: None,
             pending_edit: None,
             hover: None,
             shown_hover: None,
@@ -2955,7 +2971,8 @@ where
             shell.request_redraw();
             return;
         }
-        // Handle context menu and focus-loss on clicks outside.
+        // Focus-loss on clicks outside, and the right click that opens the
+        // host's context menu.
         {
             let state = tree.state.downcast_mut::<State<Highlighter, Theme>>();
             let text_bounds = layout.bounds();
@@ -2969,42 +2986,32 @@ where
                 state.blur();
             }
 
-            match event {
-                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
-                    if let Some(pos) = visible_cursor.position_over(text_bounds) {
-                        if state.focus.is_none() {
-                            state.focus = Some(Focus::now());
-                        }
-                        state.context_menu_position = Some(pos);
-                        if let Some(on_context_menu) = &self.on_context_menu {
-                            let content_bounds = layout.bounds().shrink(self.text_padding());
-                            let hit = content_bounds
-                                .contains(pos)
-                                .then(|| {
-                                    let internal = self.content.0.borrow();
-                                    let local = pos
-                                        - content_bounds.position()
-                                        - Vector::new(internal.horizontal_translation(), 0.0);
-                                    let cursor = internal.editor.buffer().hit(local.x, local.y)?;
-                                    Some(Position {
-                                        line: cursor.line,
-                                        column: cursor.index,
-                                    })
-                                })
-                                .flatten();
-                            shell.publish(on_context_menu(hit));
-                        }
-                        shell.capture_event();
-                        return;
-                    }
+            if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) = event
+                && let Some(pos) = visible_cursor.position_over(text_bounds)
+            {
+                if state.focus.is_none() {
+                    state.focus = Some(Focus::now());
                 }
-                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                    if state.context_menu_position.take().is_some() {
-                        shell.capture_event();
-                        return;
-                    }
+                if let Some(on_context_menu) = &self.on_context_menu {
+                    let content_bounds = layout.bounds().shrink(self.text_padding());
+                    let hit = content_bounds
+                        .contains(pos)
+                        .then(|| {
+                            let internal = self.content.0.borrow();
+                            let local = pos
+                                - content_bounds.position()
+                                - Vector::new(internal.horizontal_translation(), 0.0);
+                            let cursor = internal.editor.buffer().hit(local.x, local.y)?;
+                            Some(Position {
+                                line: cursor.line,
+                                column: cursor.index,
+                            })
+                        })
+                        .flatten();
+                    shell.publish(on_context_menu(hit));
                 }
-                _ => {}
+                shell.capture_event();
+                return;
             }
         }
 
@@ -3093,15 +3100,23 @@ where
         ) {
             match update {
                 Update::Click(click) => {
+                    // With Shift every press moves the selection's end, as a
+                    // drag does, and none is the first of a double click.
+                    let extends = state.modifiers.shift();
                     let action = match click.kind() {
+                        _ if extends => Action::Drag(click.position()),
                         mouse::click::Kind::Single => Action::Click(click.position()),
                         mouse::click::Kind::Double => Action::SelectWord,
                         mouse::click::Kind::Triple => Action::SelectLine,
                     };
 
                     state.focus = Some(Focus::now());
-                    state.last_click = Some(click);
-                    state.drag_click = Some(click.kind());
+                    state.last_click = (!extends).then_some(click);
+                    state.drag_click = Some(if extends {
+                        mouse::click::Kind::Single
+                    } else {
+                        click.kind()
+                    });
 
                     shell.publish(on_edit(action));
                     shell.capture_event();

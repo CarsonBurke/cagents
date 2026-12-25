@@ -6,7 +6,7 @@ use crate::{
     agent::Provider,
     agent_execution::{
         AcceptanceError, Destination, MAX_CHILDREN, Spec, Surface, Target,
-        concurrency::{self, Holder, LimitReached, Limits},
+        concurrency::{self, Holder, LimitReached},
     },
     model::ProjectKind,
     workspace_model::ModelEdit,
@@ -2159,13 +2159,13 @@ fn a_follow_up_waits_for_a_free_agent_slot() {
         assert!(registry.agent_run_is_queued(waiting.run.id).unwrap());
     }
 
-    // A new agent is still refused, and what waits is not among the holders.
+    // What waits is not among the holders.
     request.idempotency_key = "one-more".into();
     let AcceptanceError::LimitReached(refusal) = registry
         .submit_agent(&Origin::User, &request, 5)
         .unwrap_err()
     else {
-        panic!("a new agent is refused");
+        panic!("one that doesn't wait is refused");
     };
     assert_eq!(refusal.running, concurrency::DEFAULT_TOTAL);
     assert!(
@@ -2203,6 +2203,95 @@ fn a_follow_up_waits_for_a_free_agent_slot() {
             .unwrap_err(),
         AcceptanceError::LimitReached(_)
     ));
+}
+
+fn waiting_agent(
+    registry: &mut Registry,
+    origin: &Origin,
+    request: &Submit,
+    key: &str,
+) -> Result<Accepted, AcceptanceError> {
+    registry.submit_agent_with_spec(
+        origin,
+        &Submit {
+            idempotency_key: key.into(),
+            ..request.clone()
+        },
+        Selection {
+            waits_for_slot: true,
+            ..Default::default()
+        },
+        None,
+        4,
+    )
+}
+
+/// A new agent waits as a follow-up does, over a restart too, and holds
+/// neither a slot nor an update meanwhile. An automation's run is its
+/// schedule's to start again.
+#[test]
+fn a_new_agent_waits_for_a_free_agent_slot() {
+    let (mut registry, directory, request) = fixture();
+    registry.use_concurrency(concurrency::Setting::fixed(1));
+    let holder = waiting_agent(&mut registry, &Origin::User, &request, "holder").unwrap();
+    assert_eq!(holder.run.result.diagnostic, None);
+    assert_eq!(registry.agent_update_holds(None).unwrap().len(), 1);
+    let new = waiting_agent(&mut registry, &Origin::User, &request, "new").unwrap();
+    assert_eq!(
+        new.run.result.diagnostic.as_deref(),
+        Some(crate::agent_execution::WAITS_FOR_SLOT)
+    );
+    let automation = Origin::Automation {
+        id: uuid::Uuid::new_v4(),
+    };
+    assert!(matches!(
+        waiting_agent(&mut registry, &automation, &request, "scheduled"),
+        Err(AcceptanceError::LimitReached(_))
+    ));
+    assert!(!registry.take_agent_slot(new.run.id).unwrap());
+
+    drop(registry);
+    let mut registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
+    registry.use_concurrency(concurrency::Setting::fixed(1));
+    finish_capacity_run(&mut registry, &holder);
+    assert_eq!(registry.agent_update_holds(None).unwrap(), []);
+    let queued = registry.queued_agent_runs().unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].run, new.run);
+    assert!(registry.take_agent_slot(new.run.id).unwrap());
+    assert_eq!(registry.agent_update_holds(None).unwrap().len(), 1);
+}
+
+/// One caller that starts agents without end can take every slot, but not
+/// each one that frees: the person goes first, however much of theirs is under
+/// way, and then whoever has the least.
+#[test]
+fn a_free_slot_goes_to_the_person_and_then_to_the_least_busy_caller() {
+    let (mut registry, _directory, request) = fixture();
+    let busy = capacity_child_origin(&mut registry);
+    let other = Origin::Browser;
+    registry.use_concurrency(concurrency::Setting::fixed(2));
+    let mut submit = |origin: &Origin, key: &str| {
+        waiting_agent(&mut registry, origin, &request, key)
+            .unwrap()
+            .run
+            .id
+    };
+    for key in ["holds-1", "holds-2"] {
+        submit(&busy, key);
+    }
+    let agents = ["third", "fourth"].map(|key| submit(&busy, key));
+    let others = submit(&other, "other");
+    let person = ["1", "2", "3", "4", "5"].map(|key| submit(&Origin::User, key));
+    let waiting: Vec<_> = registry
+        .queued_agent_runs()
+        .unwrap()
+        .into_iter()
+        .map(|queued| queued.run)
+        .filter(|run| run.result.diagnostic.is_some())
+        .map(|run| run.id)
+        .collect();
+    assert_eq!(waiting, [&person[..], &[others], &agents].concat());
 }
 
 #[test]
@@ -5396,7 +5485,7 @@ fn rejected_capacity_and_missing_channel_leave_no_partial_acceptance() {
     let automation = Origin::Automation {
         id: uuid::Uuid::new_v4(),
     };
-    for index in 0..concurrency::DEFAULT_PER_CALLER {
+    for index in 0..concurrency::DEFAULT_TOTAL {
         request.idempotency_key = index.to_string();
         registry.submit_agent(&automation, &request, 10).unwrap();
     }
@@ -5574,27 +5663,16 @@ fn child_keeps_64_open_conversation_limit_after_completion() {
 }
 
 #[test]
-fn sessions_and_automations_keep_eight_uncertain_or_active_runs_and_a_person_the_total() {
+fn any_one_caller_may_have_every_slot_with_uncertain_or_active_runs() {
+    let limit = concurrency::DEFAULT_TOTAL;
     for kind in 0..3 {
         let (mut registry, _directory, mut request) = fixture();
-        let (origin, scope, limit) = match kind {
-            0 => (
-                registry.execution_origin(&Authority::default()).unwrap(),
-                concurrency::Scope::Global,
-                concurrency::DEFAULT_TOTAL,
-            ),
-            1 => (
-                capacity_child_origin(&mut registry),
-                concurrency::Scope::Caller,
-                concurrency::DEFAULT_PER_CALLER,
-            ),
-            _ => (
-                Origin::Automation {
-                    id: uuid::Uuid::new_v4(),
-                },
-                concurrency::Scope::Caller,
-                concurrency::DEFAULT_PER_CALLER,
-            ),
+        let origin = match kind {
+            0 => registry.execution_origin(&Authority::default()).unwrap(),
+            1 => capacity_child_origin(&mut registry),
+            _ => Origin::Automation {
+                id: uuid::Uuid::new_v4(),
+            },
         };
         let mut holders = Vec::new();
         for index in 0..limit {
@@ -5660,7 +5738,6 @@ fn sessions_and_automations_keep_eight_uncertain_or_active_runs_and_a_person_the
         assert_eq!(
             refusal,
             LimitReached {
-                scope,
                 running: limit,
                 limit,
                 yours: limit,
@@ -5673,7 +5750,7 @@ fn sessions_and_automations_keep_eight_uncertain_or_active_runs_and_a_person_the
 }
 
 #[test]
-fn global_32_run_limit_spans_user_child_and_automation_origins() {
+fn the_run_limit_spans_user_child_and_automation_origins() {
     let (mut registry, _directory, mut request) = fixture();
     let origins = [
         registry.execution_origin(&Authority::default()).unwrap(),
@@ -5685,7 +5762,7 @@ fn global_32_run_limit_spans_user_child_and_automation_origins() {
     ];
     let mut first = None;
     for (scope, origin) in origins.iter().enumerate() {
-        for index in 0..concurrency::DEFAULT_PER_CALLER {
+        for index in 0..concurrency::DEFAULT_TOTAL / origins.len() {
             request.idempotency_key = format!("global-{scope}-{index}");
             let accepted = registry.submit_agent(origin, &request, 10).unwrap();
             if first.is_none() {
@@ -5705,9 +5782,8 @@ fn global_32_run_limit_spans_user_child_and_automation_origins() {
     let AcceptanceError::LimitReached(refusal) =
         registry.submit_agent(&other, &request, 20).unwrap_err()
     else {
-        panic!("the 33rd run is refused for the global limit");
+        panic!("the 33rd run is refused");
     };
-    assert_eq!(refusal.scope, concurrency::Scope::Global);
     assert_eq!(refusal.running, concurrency::DEFAULT_TOTAL);
     assert_eq!(refusal.limit, concurrency::DEFAULT_TOTAL);
     // The other callers' runs are counted, not named.
@@ -6808,21 +6884,18 @@ fn an_old_acknowledgment_cannot_clear_a_new_interruption() {
     }
 }
 
-/// Configured limits replace the defaults in every connection opened
-/// from the registry, as soon as they change.
+/// A configured limit replaces the default in every connection opened from
+/// the registry, as soon as it changes.
 #[test]
-fn configured_limits_replace_the_defaults_in_every_connection() {
+fn a_configured_limit_replaces_the_default_in_every_connection() {
     let (mut registry, directory, mut request) = fixture();
     let configuration = directory.path().join("configuration");
+    std::fs::create_dir(&configuration).unwrap();
+    let configure =
+        |text: &str| std::fs::write(configuration.join(concurrency::FILE_NAME), text).unwrap();
     registry.use_concurrency(concurrency::Setting::in_directory(configuration.clone()));
-    concurrency::save_to(
-        &configuration,
-        Limits {
-            per_caller: 2,
-            total: 3,
-        },
-    )
-    .unwrap();
+    // The limit each caller once had is still in the file, and ignored.
+    configure("per_caller = 1\ntotal = 3\n");
     let mut connection = registry.execution_connection().unwrap();
     let [first, automation] = [(); 2].map(|()| Origin::Automation {
         id: uuid::Uuid::new_v4(),
@@ -6831,13 +6904,6 @@ fn configured_limits_replace_the_defaults_in_every_connection() {
         request.idempotency_key = format!("configured-{index}");
         registry.submit_agent(&first, &request, 10).unwrap();
     }
-    request.idempotency_key = "configured-caller".into();
-    let refused = connection.submit_agent(&first, &request, 11).unwrap_err();
-    assert!(
-        matches!(&refused, AcceptanceError::LimitReached(refusal)
-            if refusal.scope == concurrency::Scope::Caller && refusal.limit == 2),
-        "{refused}"
-    );
     request.idempotency_key = "configured-third".into();
     let third = connection.submit_agent(&automation, &request, 12).unwrap();
     request.idempotency_key = "configured-total".into();
@@ -6846,22 +6912,14 @@ fn configured_limits_replace_the_defaults_in_every_connection() {
         .unwrap_err();
     assert!(
         matches!(&refused, AcceptanceError::LimitReached(refusal)
-            if refusal.scope == concurrency::Scope::Global
-                && refusal.running == 3
+            if refusal.running == 3
                 && refusal.limit == 3
                 // Only the automation's own run is named.
                 && refusal.holders.iter().map(|holder| holder.run).eq([third.run.id])),
         "{refused}"
     );
-    // Raising the limits admits the same request at once, unchanged.
-    concurrency::save_to(
-        &configuration,
-        Limits {
-            per_caller: 8,
-            total: 50,
-        },
-    )
-    .unwrap();
+    // Raising the limit admits the same request at once, unchanged.
+    configure("total = 50\n");
     assert!(
         connection
             .submit_agent(&automation, &request, 14)

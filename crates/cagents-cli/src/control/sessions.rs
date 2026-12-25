@@ -1359,7 +1359,7 @@ impl<'a> From<&'a Member> for Row<'a> {
 
 /// What an agent that does nothing itself left running, or when it runs
 /// again, in the words every view says it.
-fn left_going(member: &Member, now: u64) -> Option<String> {
+pub(super) fn left_going(member: &Member, now: u64) -> Option<String> {
     member
         .background
         .as_ref()

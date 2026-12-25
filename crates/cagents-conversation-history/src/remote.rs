@@ -297,12 +297,37 @@ pub fn draft_model(launch: crate::chat::Launch) -> Result<Option<String>, String
 
 /// Which conversations had some of `query`'s words said in them, on the
 /// computer this window shows, this one included: its daemon keeps what was
-/// said. An older daemon answers with an error.
-pub fn messages(query: String) -> Result<crate::wire::Messages, String> {
-    match ask(&mut connect()?, &Request::Messages { query })? {
-        Reply::Messages(messages) => Ok(messages),
-        _ => Err(unexpected()),
+/// said.
+pub fn messages(query: String) -> Result<crate::wire::Messages, Unheard> {
+    let too_old = std::cell::Cell::new(false);
+    let connection = ReadConnection::open(
+        crate::terminal_ipc::CONVERSATION_HISTORY_PROTOCOL,
+        |device| {
+            too_old.set(true);
+            outdated(device)
+        },
+    );
+    let reply = connection
+        .map_err(connection_failure)
+        .and_then(|mut daemon| ask(&mut daemon, &Request::Messages { query }));
+    match reply {
+        Ok(Reply::Messages(messages)) => Ok(messages),
+        Err(error) if too_old.get() || error.contains(crate::wire::UNKNOWN) => {
+            Err(Unheard::Outdated)
+        }
+        reply => {
+            tracing::warn!(error = ?reply.err(), "what was said in chats was not searched");
+            Err(Unheard::Failed)
+        }
     }
+}
+
+/// Why nobody looked through what was said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unheard {
+    /// The daemon is from before it kept what was said.
+    Outdated,
+    Failed,
 }
 
 /// Resolve an inherited permission against policy on the selected device.

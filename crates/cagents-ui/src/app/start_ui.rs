@@ -437,8 +437,7 @@ impl Cagents {
             .iter()
             .take(PROJECTS)
             .map(|project| {
-                let folder = crate::workspace_model::primary_checkout(&project.repository);
-                let path = crate::ui_controls::display_path(folder).into_owned();
+                let path = crate::ui_controls::display_path(project.folder()).into_owned();
                 let text = widget::column::with_children(vec![
                     crate::ui_controls::fade_text(project.name.as_str())
                         .width(Length::Fill)

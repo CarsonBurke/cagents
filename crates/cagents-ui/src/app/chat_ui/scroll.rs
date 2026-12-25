@@ -229,6 +229,47 @@ impl Memory {
         }
         anchor.returning = Some(reading);
     }
+    /// Bring the main transcript's reader to its loaded row `id`, `at` below
+    /// the viewport's top.
+    pub(super) fn go_to(&self, id: &str, at: f32) {
+        let Some(mut reading) = self.reading(None) else {
+            return;
+        };
+        reading.top = 0.0;
+        reading.at_end = false;
+        reading.rows = vec![Row {
+            id: id.to_owned(),
+            bounds: Rectangle::new(iced::Point::new(0.0, at), Size::new(1.0, 1.0)),
+            placeholder: false,
+        }];
+        self.go_back(reading);
+    }
+    /// Whether the main transcript's reader is as far as it goes toward `edge`.
+    pub(super) fn at_edge(&self, edge: Edge) -> bool {
+        self.reading(None).is_some_and(|reading| match edge {
+            Edge::Start => reading.top <= 1.0,
+            // Not whether they follow it: more can come after what is loaded.
+            Edge::End | Edge::Latest => reading.geometry.travel() - reading.top <= 1.0,
+        })
+    }
+    /// How far below the viewport's top each row of the main transcript was
+    /// last laid out.
+    pub(super) fn offsets(&self) -> HashMap<String, f32> {
+        let anchor = self.0.borrow();
+        anchor
+            .contexts
+            .iter()
+            .find(|context| context.subagent.is_none())
+            .and_then(|context| Some((context, context.top?)))
+            .map(|(context, top)| {
+                context
+                    .rows
+                    .iter()
+                    .map(|row| (row.id.clone(), row.bounds.y - top))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
     /// The conversation's item the reader is on the way back to, and how far
     /// below the viewport's top it was.
     pub(super) fn returning(&self) -> Option<(u64, f32)> {

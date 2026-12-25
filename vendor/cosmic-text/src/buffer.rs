@@ -1195,8 +1195,10 @@ impl Buffer {
             if span_range.end < line_range.end {
                 maybe_span = spans_iter.next();
             } else {
-                line_ending = LineEnding::of_paragraph(&string[line_range.end..]);
+                let line_end = line_range.end;
                 maybe_line = lines_iter.next();
+                let next_start = maybe_line.as_ref().map_or(string.len(), |next| next.start);
+                line_ending = LineEnding::of_paragraph(&string[line_end..next_start]);
                 if maybe_line.is_some() {
                     // finalize this line and start a new line
                     let next_attrs_list = self

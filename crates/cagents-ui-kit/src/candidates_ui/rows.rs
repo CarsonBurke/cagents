@@ -1036,6 +1036,7 @@ pub(super) mod tests {
             title: Some("Rounding tiles".to_owned()),
             state: ActivityState::Working,
             background: None,
+            standing: None,
         }];
         let mut reviewed = branch("atlas", "feat/labels", "wip", 2);
         reviewed.summary = Some("Labels stay upright while the map turns.".to_owned());

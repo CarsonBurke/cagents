@@ -172,6 +172,10 @@ pub enum Reply {
     Messages(Messages),
 }
 
+/// What a daemon says of a request it doesn't know, which one from before the
+/// request existed says as well.
+pub const UNKNOWN: &str = "This computer asked for conversations in a way the device doesn't understand. Update cagents on both, then open Resume again.";
+
 fn yes() -> bool {
     true
 }

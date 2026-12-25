@@ -146,6 +146,7 @@ fn an_item_waits_while_an_agent_is_in_the_middle_of_work_in_its_worktree() {
             title: None,
             state,
             background: None,
+            standing: None,
         });
         occupied(&board(vec![card]), &its)
     };

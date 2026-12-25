@@ -174,6 +174,8 @@ mod tests {
     {
         for problem in [
             StartProblem::Folder,
+            StartProblem::FolderUnconfirmed,
+            StartProblem::FolderDifferent,
             StartProblem::Account,
             StartProblem::Permission,
             StartProblem::Schedule,

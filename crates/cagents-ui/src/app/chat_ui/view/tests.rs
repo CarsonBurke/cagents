@@ -1105,7 +1105,7 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
     use iced::advanced::widget::{Operation, operation::TextInput};
     use iced::advanced::{Layout, mouse};
     #[derive(Default)]
-    struct Inputs(Vec<String>);
+    struct Inputs(Vec<Option<widget::Id>>);
     impl Operation for Inputs {
         fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
             visit(self);
@@ -1116,7 +1116,7 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
             _: iced::Rectangle,
             _: &mut dyn TextInput,
         ) {
-            self.0.push(format!("{id:?}"));
+            self.0.push(id.cloned());
         }
     }
     let choice = |id: &str| chat::Choice {
@@ -1165,12 +1165,13 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
     let inputs = operated(&mut element, &mut tree, &node, &renderer, Inputs::default());
     let typed_into: Vec<&str> = ["closed", question, "plain"]
         .into_iter()
-        .filter(|field| {
+        .enumerate()
+        .filter(|(index, _)| {
             inputs
                 .0
-                .iter()
-                .any(|id| id.contains(&format!(".ask.{field}")))
+                .contains(&Some(question_text_id(target, &request, *index)))
         })
+        .map(|(_, field)| field)
         .collect();
     assert_eq!(typed_into, [question, "plain"], "{:?}", inputs.0);
     let nodes =

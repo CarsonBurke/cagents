@@ -142,7 +142,6 @@ pub(super) fn terminal_save_notice_view(
                 .align_y(Alignment::Center)
                 .into(),
         ),
-        false,
     )
 }
 

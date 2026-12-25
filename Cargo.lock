@@ -956,6 +956,7 @@ dependencies = [
  "getrandom 0.4.3",
  "glob",
  "hmac",
+ "ignore",
  "image",
  "imara-diff",
  "jiff",
@@ -1113,6 +1114,7 @@ name = "cagents-cosmic-text-contracts"
 version = "0.1.0"
 dependencies = [
  "cosmic-text",
+ "unicode-script",
 ]
 
 [[package]]
@@ -1389,6 +1391,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "wayland-server",
+ "zbus",
  "zeroize",
 ]
 
@@ -1445,7 +1448,7 @@ dependencies = [
  "qrcode",
  "regex",
  "resvg",
- "roxmltree",
+ "roxmltree 0.21.3",
  "serde",
  "serde_json",
  "shlex 2.0.1",
@@ -1488,6 +1491,7 @@ dependencies = [
  "cagents-terminal-client",
  "crossbeam-channel",
  "iced_accessibility",
+ "iced_winit",
  "libcosmic",
  "tempfile",
  "tokio",
@@ -3085,7 +3089,7 @@ version = "0.5.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bbc773e24e02d4ddd8395fd30dc147524273a83e54e0f312d986ea30de5f5646"
 dependencies = [
- "roxmltree",
+ "roxmltree 0.20.0",
 ]
 
 [[package]]
@@ -6581,6 +6585,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c20b6793b5c2fa6553b250154b78d6d0db37e72700ae35fad9387a46f487c97"
 
 [[package]]
+name = "roxmltree"
+version = "0.21.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "rtrb"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8093,7 +8106,7 @@ dependencies = [
  "kurbo 0.11.3",
  "log",
  "pico-args",
- "roxmltree",
+ "roxmltree 0.20.0",
  "rustybuzz",
  "simplecss",
  "siphasher",
@@ -8552,6 +8565,7 @@ dependencies = [
  "thiserror 2.0.20",
  "wgpu-core-deps-apple",
  "wgpu-core-deps-emscripten",
+ "wgpu-core-deps-wasm",
  "wgpu-core-deps-windows-linux-android",
  "wgpu-hal",
  "wgpu-types",
@@ -8571,6 +8585,15 @@ name = "wgpu-core-deps-emscripten"
 version = "28.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "34b251c331f84feac147de3c4aa3aa45112622a95dd7ee1b74384fa0458dbd79"
+dependencies = [
+ "wgpu-hal",
+]
+
+[[package]]
+name = "wgpu-core-deps-wasm"
+version = "28.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "12a2cf578ce8d7d50d0e63ddc2345c7dcb599f6eb90b888813406ea78b9b7010"
 dependencies = [
  "wgpu-hal",
 ]

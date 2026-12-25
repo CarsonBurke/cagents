@@ -37,6 +37,8 @@ pub(super) struct Place {
     pane: RepositoryView,
     path: PathBuf,
     view: View,
+    /// How the pane came to show the comparison, if it went there by itself.
+    followed: Option<Followed>,
 }
 
 impl Place {
@@ -154,6 +156,7 @@ impl RepositoryRuntime {
             pane: self.descriptor.clone(),
             path: self.selected.as_ref()?.path.clone(),
             view,
+            followed: self.followed().cloned(),
         })
     }
 
@@ -295,13 +298,15 @@ impl RepositoryRuntime {
             self.land_on(&place.view);
             return Some(task);
         }
-        if let View::Committed(basis, old_path) = place.view {
+        if let View::Committed(basis, old_path) = &place.view
+            && place.followed.is_none()
+        {
             let old_path = match old_path {
-                Some(path) => Some(RepoPath::parse(&path).ok()?),
+                Some(path) => Some(RepoPath::parse(path).ok()?),
                 None => None,
             };
             let path = RepoPath::parse(&place.path).ok()?;
-            return Some(self.open_committed_file(card, path, old_path, basis));
+            return Some(self.open_committed_file(card, path, old_path, basis.clone()));
         }
         let mut file = self
             .file(&place.path)
@@ -310,6 +315,9 @@ impl RepositoryRuntime {
                 path: place.path.clone(),
                 ..RepositoryFile::default()
             });
+        if let View::Committed(basis, _) = &place.view {
+            return Some(self.open_comparison(card, file, basis.clone(), place.followed));
+        }
         if let View::Changes(basis) = &place.view {
             // Staging or unstaging a file moves its changes to the other
             // comparison, which is then the one to go back to.
@@ -331,18 +339,13 @@ impl RepositoryRuntime {
             };
             if let Some(basis) = basis {
                 let place = Place {
-                    pane: place.pane,
-                    path: place.path,
                     view: View::Changes(basis.clone()),
+                    ..place
                 };
                 if self.place().is_some_and(|here| here.same_as(&place)) {
                     return None;
                 }
-                return Some(self.update_inner(RepositoryAction::OpenWorkingDiff {
-                    card,
-                    file,
-                    basis,
-                }));
+                return Some(self.open_comparison(card, file, basis, place.followed));
             }
         }
         let task = self.open_file_entry(card, file);

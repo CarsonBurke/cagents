@@ -854,17 +854,15 @@ impl AccountSelection {
                 .is_some_and(|reading| routing::fresh(reading.snapshot(), self.now))
     }
 
-    /// The models `account` last listed, or its provider's latest where it
-    /// has listed none.
+    /// The models `account` itself lists now. An older list, or another
+    /// account's, says nothing of what this one offers, so it can't take a
+    /// model away.
     pub(in crate::host) fn catalog(&self, account: &Account) -> Option<CatalogObservation> {
-        let cache = self.cache.as_ref()?;
-        let own = account
-            .cache_key()
-            .and_then(|key| cache.account_catalogs(self.now).remove(&key));
-        let latest = cache
-            .catalog_observations(self.now)
-            .remove(&account.provider);
-        CatalogObservation::for_account(own.as_ref(), latest.as_ref()).cloned()
+        self.cache
+            .as_ref()?
+            .account_catalogs(self.now)
+            .remove(&account.cache_key()?)
+            .filter(|catalog| catalog.is_current(self.now))
     }
 
     /// What each account's history says about its work, read only once
@@ -1054,14 +1052,32 @@ impl AccountSelection {
         self.of(provider).find(|account| account.id() == *id)
     }
 
+    /// The account `id` of a conversation that is on it. It goes on there also
+    /// once the reader has archived that account, which takes no other work.
+    pub(in crate::host) fn own(&self, provider: Provider, id: &AccountId) -> Option<Account> {
+        self.with_archived(provider)
+            .find(|account| account.id() == *id)
+    }
+
     /// The account whose home `launch` opens its provider in, also while no
-    /// process runs it.
+    /// process runs it, and also an archived one.
     pub(in crate::host) fn bound(&self, launch: &crate::chat::Launch) -> Option<Account> {
         let recipe = &launch.recipe;
-        self.of(launch.provider).find(|account| {
+        self.with_archived(launch.provider).find(|account| {
             let mut bound = recipe.clone();
             account.bind_home(&mut bound).is_ok() && bound == *recipe
         })
+    }
+
+    /// `provider`'s accounts, those the reader archived last: one of them can
+    /// have the home of a listed one.
+    fn with_archived(&self, provider: Provider) -> impl Iterator<Item = Account> {
+        self.of(provider).chain(
+            self.registry
+                .all_accounts(self.homes.as_ref())
+                .into_iter()
+                .filter(move |account| account.provider == provider),
+        )
     }
 
     /// The name the reader gave the account `id`, if any.
@@ -1112,19 +1128,14 @@ impl AccountSelection {
         })
     }
 
-    /// Provider reads that could show `account` itself to have room again.
+    /// Provider reads that could show `account` itself, also an archived one,
+    /// to have room again.
     pub(in crate::host) fn prepare_refresh_of(
         &self,
         host: &SharedHost,
         account: &Account,
     ) -> Option<RoutingRefresh> {
-        let own = account.cache_key();
-        let others = self
-            .of(account.provider)
-            .filter_map(|account| account.cache_key())
-            .filter(|key| Some(key) != own.as_ref())
-            .collect();
-        self.refresh_of(host, account.provider, others)
+        self.refresh_of(host, BTreeSet::new(), [account.clone()])
     }
 
     /// Every account but `account`, for a choice only that one may win.
@@ -1367,7 +1378,11 @@ impl AccountSelection {
         let known = selected
             .cache_key()
             .filter(|key| refuses && !self.known().reported.contains(key));
-        self.refresh_of(host, selected.provider, known.into_iter().collect())
+        self.refresh_of(
+            host,
+            known.into_iter().collect(),
+            self.of(selected.provider),
+        )
     }
 
     /// Reads of the accounts unattended work could go to but for an old
@@ -1397,17 +1412,17 @@ impl AccountSelection {
             })
             .filter_map(|account| account.cache_key())
             .collect();
-        self.refresh_of(host, provider, known)
+        self.refresh_of(host, known, self.of(provider))
     }
 
-    /// Provider reads that could show an account outside `left` to have room
+    /// Provider reads that could show an account outside `apart` to have room
     /// for a conversation that can't go on where it is. Where they were read
     /// at `since`, only of those with a reset after it.
     pub(in crate::host) fn prepare_refresh_elsewhere(
         &self,
         host: &SharedHost,
         provider: Provider,
-        left: &BTreeSet<AccountId>,
+        apart: &BTreeSet<AccountId>,
         since: Option<u64>,
     ) -> Option<RoutingRefresh> {
         let reset = |account: &Account| {
@@ -1426,31 +1441,28 @@ impl AccountSelection {
             .registry
             .accounts(self.homes.as_ref())
             .into_iter()
-            .filter(|account| left.contains(&account.id()) || !reset(account))
+            .filter(|account| apart.contains(&account.id()) || !reset(account))
             .filter_map(|account| account.cache_key())
             .collect();
-        self.refresh_of(host, provider, known)
+        self.refresh_of(host, known, self.of(provider))
     }
 
-    /// Reads of `provider`'s accounts whose usage isn't freshly known, but
-    /// for the homes `known`.
+    /// Reads of `accounts` whose usage isn't freshly known, but for the homes
+    /// `known`.
     fn refresh_of(
         &self,
         host: &SharedHost,
-        provider: Provider,
         known: BTreeSet<String>,
+        accounts: impl IntoIterator<Item = Account>,
     ) -> Option<RoutingRefresh> {
         let cache = self.cache.as_ref()?;
         let mut homes = known;
-        let candidates: Vec<_> = self
-            .registry
-            .accounts(self.homes.as_ref())
+        let candidates: Vec<_> = accounts
             .into_iter()
             .filter(|account| {
-                account.provider == provider
-                    && account
-                        .cache_key()
-                        .is_some_and(|key| !self.freshly_read(&key) && homes.insert(key))
+                account
+                    .cache_key()
+                    .is_some_and(|key| !self.freshly_read(&key) && homes.insert(key))
                     && super::super::account_lifecycle::ensure_paths(host, account.resolved_home())
                         .is_ok()
             })
@@ -1686,6 +1698,35 @@ pub(in crate::host) mod tests {
             Store::installation().unwrap().update(change).unwrap();
         }
 
+        /// A probe of `account` listed `models` at `at`.
+        fn lists(account: &Account, models: &[&str], at: u64) {
+            let catalog = crate::account::cache::Catalog {
+                models: models
+                    .iter()
+                    .map(|id| crate::chat::Model {
+                        id: (*id).into(),
+                        label: (*id).into(),
+                        reasoning: Vec::new(),
+                    })
+                    .collect(),
+                observed_at: at,
+                default_model: None,
+                reasoning_defaults: Default::default(),
+            };
+            Cache::installation()
+                .unwrap()
+                .store_account_catalog(
+                    &account.cache_key().unwrap(),
+                    account.provider,
+                    None,
+                    crate::account::cache::CatalogObservation {
+                        probed: true,
+                        ..catalog.into()
+                    },
+                )
+                .unwrap();
+        }
+
         /// `account` reported `status` at `at`, a day before its allowance is
         /// back, with `used` of it spent and `spark` of what that model has.
         pub(in crate::host) fn reported(
@@ -1790,6 +1831,36 @@ pub(in crate::host) mod tests {
         );
         assert_eq!(reads(Some(accounts.now - 2 * hour)), other);
         assert_eq!(reads(Some(accounts.now - hour / 2)), None);
+    }
+
+    /// A conversation stays on the account it has once the reader archives
+    /// that, so only it can say when there is room again. No other work asks.
+    #[test]
+    fn an_archived_account_is_read_for_the_conversation_on_it() {
+        if isolated("an_archived_account_is_read_for_the_conversation_on_it").is_none() {
+            return;
+        }
+        let (host, _, _) = fixture();
+        let accounts = Accounts::new();
+        accounts.edit(|registry| {
+            let key = accounts.default.registry_key().unwrap();
+            assert!(registry.archive_duplicate(key, &accounts.other));
+        });
+        let selection = AccountSelection::installation().unwrap();
+        let archived = accounts.default.id();
+        let own = selection.own(Accounts::PROVIDER, &archived).unwrap();
+        let reads = |refresh: Option<RoutingRefresh>| {
+            let candidates = refresh.map(|refresh| refresh.candidates);
+            let ids: Vec<_> = candidates.iter().flatten().map(Account::id).collect();
+            ids
+        };
+        assert_eq!(
+            reads(selection.prepare_refresh_of(&host, &own)),
+            vec![archived.clone()]
+        );
+        let elsewhere =
+            selection.prepare_refresh_elsewhere(&host, Accounts::PROVIDER, &BTreeSet::new(), None);
+        assert!(!reads(elsewhere).contains(&archived));
     }
 
     /// An automation held for its ChatGPT login doesn't go on by itself on an
@@ -1976,6 +2047,30 @@ pub(in crate::host) mod tests {
         assert!(selection.refuses(&system, Some("gpt-5.5"), None));
     }
 
+    /// Only what an account's own probe listed within the day can take a
+    /// person's default model away from an agent that starts on it.
+    #[test]
+    fn only_an_accounts_own_recent_list_says_what_it_offers() {
+        if isolated("only_an_accounts_own_recent_list_says_what_it_offers").is_none() {
+            return;
+        }
+        const HOUR: u64 = 60 * 60 * 1_000;
+        let accounts = Accounts::new();
+        let Accounts { default, other, .. } = &accounts;
+        let listed = |account: &Account| {
+            AccountSelection::installation()
+                .unwrap()
+                .catalog(account)
+                .map(|catalog| catalog.models[0].id.clone())
+        };
+        Accounts::lists(other, &["theirs"], accounts.now);
+        assert_eq!(listed(default), None, "another account's says nothing");
+        Accounts::lists(default, &["old"], accounts.now - 25 * HOUR);
+        assert_eq!(listed(default), None, "nor does one a day old");
+        Accounts::lists(default, &["own"], accounts.now);
+        assert_eq!(listed(default).as_deref(), Some("own"));
+    }
+
     /// Work stays on the reader's default although it doesn't list the model
     /// asked for. Once that is out, an account that lists the model is
     /// preferred, and a chat whose other accounts lack it says so.
@@ -1988,33 +2083,8 @@ pub(in crate::host) mod tests {
         let spec = Accounts::spec(request);
         let accounts = Accounts::new();
         let Accounts { default, other, .. } = &accounts;
-        let lists = |account: &Account, models: &[&str]| {
-            let catalog = crate::account::cache::Catalog {
-                models: models
-                    .iter()
-                    .map(|id| crate::chat::Model {
-                        id: (*id).into(),
-                        label: (*id).into(),
-                        reasoning: Vec::new(),
-                    })
-                    .collect(),
-                observed_at: accounts.now,
-                default_model: None,
-                reasoning_defaults: Default::default(),
-            };
-            Cache::installation()
-                .unwrap()
-                .store_account_catalog(
-                    &account.cache_key().unwrap(),
-                    account.provider,
-                    None,
-                    crate::account::cache::CatalogObservation {
-                        probed: true,
-                        ..catalog.into()
-                    },
-                )
-                .unwrap();
-        };
+        let lists =
+            |account: &Account, models: &[&str]| Accounts::lists(account, models, accounts.now);
         let started = || {
             let spec = Spec {
                 model: Some("new".into()),

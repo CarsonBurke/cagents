@@ -1,6 +1,8 @@
 //! One handle for a daemon-local actor or its authenticated retained owner.
 use super::retained_actor::journal::OutboxEntry;
-use super::retained_actor::transport::{ActorIdentity, RemoteActor, WeakRemote};
+use super::retained_actor::transport::{
+    ActorIdentity, RemoteActor, RetirementUnconfirmed, WeakRemote,
+};
 use super::{
     CourierEntry, IdleCloseOutcome, LocalHandle, Rejection, Store, TitleUnavailable, TurnState,
     Update, UpdateReadiness, UpgradeRestoreQueueBudget,
@@ -925,14 +927,16 @@ impl Handle {
         self.provider_state() == ProviderState::Parked
     }
 
+    /// Whether the provider, if it is idle, was asked to end and leave its chat
+    /// paused. Where its helper didn't answer, the caller decides who waits.
     pub fn try_retire_idle_provider(
         &self,
         generation: u64,
         detached: crate::daemon::owned_children::DetachedWork,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, RetirementUnconfirmed> {
         match &self.0 {
             Owner::Remote(remote) => remote.try_retire_idle_provider(generation, detached),
-            Owner::Local(local) => local.try_retire_idle_provider(generation, detached),
+            Owner::Local(local) => Ok(local.try_retire_idle_provider(generation, detached)?),
         }
     }
     pub fn usage(&self) -> chat::Usage {
@@ -1479,6 +1483,15 @@ impl Handle {
     pub fn is_out_of_reach(&self) -> bool {
         matches!(&self.0, Owner::Remote(remote) if remote.state().attachment_lost)
     }
+    /// The scripted helper can be told what cagents itself sends. Only before
+    /// this handle is cloned.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture_opens_frames(&mut self) {
+        match &mut self.0 {
+            Owner::Remote(remote) => remote.fixture_opens_frames(),
+            Owner::Local(_) => panic!("only a retained actor has a helper"),
+        }
+    }
     /// Model the death of the helper process, which a fixture shares with
     /// the test.
     #[cfg(any(test, feature = "test-support"))]
@@ -1684,6 +1697,15 @@ impl Handle {
         match &self.0 {
             Owner::Local(local) => local.decide_detached_work(detached),
             Owner::Remote(remote) => remote.decide_detached_work(detached),
+        }
+    }
+    /// Whether a retained conversation has ended with nobody having closed it,
+    /// as when its provider exits by itself. Its helper still runs, and has
+    /// published nothing of how the conversation ended.
+    pub fn awaits_close(&self) -> bool {
+        match &self.0 {
+            Owner::Local(_) => false,
+            Owner::Remote(remote) => remote.awaits_close(),
         }
     }
     pub fn close_for_resume(&self) -> Result<(), String> {

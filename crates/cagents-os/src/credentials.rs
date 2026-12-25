@@ -60,6 +60,12 @@ pub fn without_credentials(line: &str) -> String {
     out
 }
 
+/// `text` of any number of lines, each as [`without_credentials`] gives it.
+pub fn lines_without_credentials(text: &str) -> String {
+    let lines: Vec<_> = text.split('\n').map(without_credentials).collect();
+    lines.join("\n")
+}
+
 /// Where `text` starts with a provider key or a bearer token: how many bytes
 /// before the secret may be shown, and how many the secret takes.
 fn unnamed_secret(text: &str) -> Option<(usize, usize)> {
@@ -136,5 +142,16 @@ mod tests {
         ] {
             assert_eq!(without_credentials(line), shown.unwrap_or(line));
         }
+    }
+
+    #[test]
+    fn every_line_of_a_text_is_kept() {
+        assert_eq!(
+            lines_without_credentials(
+                "> Authorization: Bearer opaque\r\n\n  fatal: https://user:secret@a.invalid/b\n"
+            ),
+            "> Authorization: [redacted]\n\n  fatal: https://[redacted]@a.invalid/b\n"
+        );
+        assert_eq!(lines_without_credentials(""), "");
     }
 }

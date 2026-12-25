@@ -491,7 +491,7 @@ mod tests {
     /// arrives the same way, but a one-message surface still shows them.
     #[test]
     fn guidance_the_daemon_wrote_stays_visible_beneath_the_sentence() {
-        let guidance = "Confirm unattended execution before enabling this automation";
+        let guidance = crate::automations::CONFIRM_ENABLING;
         let text = message(
             ControlError::Remote {
                 code: ProtocolErrorCode::InvalidRequest,

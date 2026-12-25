@@ -1037,6 +1037,7 @@ mod tests {
                 subagents: 1,
                 wakes_at: Some(5),
             }),
+            standing: None,
         };
         // With what follows each, which a misread field would shift.
         let encode = || postcard::to_stdvec(&(&session, 7_u32)).unwrap();

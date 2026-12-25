@@ -36,6 +36,15 @@ impl Cagents {
         self.shared_views.seeded_alias_layouts.remove(scope);
     }
 
+    /// Forgets the view of channel `id`, which is retiring. Still listed as
+    /// that view's, a pane shown somewhere else would be published as this
+    /// window's own move out of it, which the registry refuses.
+    pub(in crate::app) fn forget_channel_view(&mut self, id: ChannelId) {
+        let scope = Scope::Channel(id);
+        self.forget_view_seed(&scope);
+        self.shared_views.baseline.remove(&scope);
+    }
+
     pub(in crate::app) fn forget_project_view_seeds(&mut self, repository: &Path) {
         let belongs = |scope: &Scope| matches!(scope, Scope::Worktree { repository: owner, .. } if owner == repository);
         self.shared_views
@@ -198,7 +207,6 @@ impl Cagents {
                 .width(Length::Fill)
                 .into(),
             None,
-            false,
         ))
     }
 }

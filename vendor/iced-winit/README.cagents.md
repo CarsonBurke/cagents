@@ -367,3 +367,33 @@ conversion passed it on as typed text, so a chord no shortcut claimed typed its
 letter into a focused `TextEditor`. `conversion::types_text` drops the text of
 a key pressed with Command there. Text composed with Option is kept. Remove
 this when the pinned dependency does the same.
+
+## Option in a terminal on macOS
+
+`option_key` decides whether Option is Alt in a terminal, by Ghostty's default
+and one more layout: on U.S., U.S. International and ABC, which Ghostty leaves
+out and other projects' key maps treat as U.S., it is; on every other layout it
+types the layout's further characters, such as `{` on a German one. The shell
+reads the layout as Option goes down and as a window gains the keyboard. While a
+widget with the `Terminal` input purpose has the keyboard and Option is Alt, the
+window's winit `OptionAsAlt` is `Both`, so that a key reports the text it types
+without Option and Option+E or Option+N starts no accent. Other text fields keep
+macOS's own behavior. The `option_key` contract in `cagents-iced-contracts`
+covers the layouts. Remove this when the pinned dependency offers the same
+choice per widget.
+
+## A lost graphics device closes no window
+
+The pinned shell panicked when a surface ran out of memory, and wgpu ended the
+application for every other failure of the device. On
+`SurfaceError::OutOfMemory` or `DeviceLost` the event loop now makes another
+compositor, gives each window a new surface and renderer, and has it draw in
+full. It asks for wgpu by name: libcosmic's renderer would otherwise fall back
+to drawing in software, until a restart, and a canvas cached for the GPU panics
+when drawn that way. The application's state is untouched. `recovery::Recovery` decides when:
+at once, then after one second, doubling to thirty, while that fails or the
+replacement is lost within a minute. Windows show their last frame meanwhile
+and keep handling input. The lost compositor stays until then, so that a window
+or popup opened in between has something to be created with; it is repaired
+with the rest. `graphics_recovery` in `crates/iced-contracts` covers the timing.
+Remove this when the pinned dependency replaces a lost device.

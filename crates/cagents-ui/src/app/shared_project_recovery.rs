@@ -727,7 +727,10 @@ mod tests {
         ] {
             assert_eq!(
                 project_path_error(path, kind, std::io::ErrorKind::NotFound.into()),
-                format!("No folder found at {}", folder.display()),
+                format!(
+                    "{} isn't there. If it's on another drive, connect the drive, then try again.",
+                    folder.display()
+                ),
                 "{kind:?}"
             );
         }
@@ -744,7 +747,7 @@ mod tests {
                 git.canonicalize().unwrap_err()
             ),
             format!(
-                "Could not read Git metadata for the checkout at {}",
+                "Git couldn't read the project at {}. Run git status there in a terminal to see why.",
                 checkout.path().display()
             )
         );
@@ -758,7 +761,7 @@ mod tests {
                 Some(ProjectKind::Git),
                 std::io::ErrorKind::PermissionDenied.into()
             ),
-            "Permission denied reading the checkout at /mnt/tools"
+            "Your account isn't allowed to read /mnt/tools. Change its permissions, then try again."
         );
     }
 

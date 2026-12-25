@@ -324,8 +324,8 @@ struct State {
     focus_within: bool,
     /// Whether `focused`, `focus_within` and `selection_area` are
     /// current: they are found again after each event that may move
-    /// focus and each operation that moves it, and lapse when the row is
-    /// rebuilt or laid out again.
+    /// focus and each operation that moves it or finds it moved, and lapse
+    /// when the row is rebuilt or laid out again.
     focus_known: bool,
     /// Whether the last layout narrowed the base row for its actions.
     revealed: bool,
@@ -385,19 +385,29 @@ impl Operation for FocusWithin {
     }
 }
 
-/// Passes an operation on to a row's controls, noting whether it moved focus.
+/// What an operation left of the focus in a row's controls.
+#[derive(Default)]
+struct FocusNoted {
+    /// Whether the operation gave a control focus or took it.
+    moved: bool,
+    /// Whether a control has focus after it.
+    held: bool,
+}
+
+/// Passes an operation on to a row's controls, noting what it leaves of
+/// their focus.
 struct NotingFocus<'a> {
     operation: &'a mut dyn Operation,
-    moved: &'a mut bool,
+    noted: &'a mut FocusNoted,
 }
 
 impl Operation for NotingFocus<'_> {
     fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
-        let moved = &mut *self.moved;
+        let noted = &mut *self.noted;
         self.operation.traverse(&mut |operation| {
             operate(&mut NotingFocus {
                 operation,
-                moved: &mut *moved,
+                noted: &mut *noted,
             });
         });
     }
@@ -423,7 +433,9 @@ impl Operation for NotingFocus<'_> {
     ) {
         let before = state.is_focused();
         self.operation.focusable(id, bounds, state);
-        *self.moved |= state.is_focused() != before;
+        let held = state.is_focused();
+        self.noted.moved |= held != before;
+        self.noted.held |= held;
     }
     fn text_input(
         &mut self,
@@ -879,7 +891,7 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
             operation.custom(None, layout.bounds(), &mut mark);
         }
         let tracks_focus = self.tracks_focus();
-        let mut moved = false;
+        let mut noted = FocusNoted::default();
         operation.container(None, layout.bounds());
         operation.traverse(&mut |operation| {
             let header_height = matches!(self.kind, Kind::Group { .. }).then(|| {
@@ -913,7 +925,7 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
                 if tracks_focus {
                     let mut noting = NotingFocus {
                         operation: &mut *operation,
-                        moved: &mut moved,
+                        noted: &mut noted,
                     };
                     child.operate(tree, layout, renderer, &mut noting);
                 } else {
@@ -925,8 +937,10 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
             }
         });
         // Finding a row's focus walks its controls again, so only after a
-        // layout or an operation that moved it.
-        if moved || !tree.state.downcast_ref::<State>().focus_known {
+        // layout, an operation that moved it, or one that met other focus
+        // than the row last found: a control can gain or lose it unseen.
+        let state = tree.state.downcast_ref::<State>();
+        if noted.moved || noted.held != state.focus_within || !state.focus_known {
             self.focus(tree, layout, renderer);
         }
     }
