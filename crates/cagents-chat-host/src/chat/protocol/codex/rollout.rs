@@ -33,8 +33,8 @@ use std::{
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::super::terminal_output;
-use super::{errors::error_report, recorded_agents};
+use super::super::{saved, terminal_output};
+use super::{errors::error_report, recorded_agents, stopped_commands, terminals};
 use crate::agent::codex::{GoalRecord, LONG_GOAL, goal_record, long_goal};
 use crate::agent::{CodexHistoryBase, CodexRolloutHead, Provider};
 use crate::agent_execution::transcript::{CURSOR_DIGITS, cursor_digits, is_short_cursor};
@@ -145,6 +145,34 @@ impl Pages {
     }
 }
 
+/// What was stopped from here in ways a rollout doesn't tell.
+#[derive(Default)]
+struct Stops {
+    /// The turns an update stopped, rather than the person.
+    updated_turns: HashSet<String>,
+    /// The commands the person stopped, which read as failed.
+    commands: HashSet<String>,
+}
+
+impl Stops {
+    /// Those of the rollout at `path` (or its known `thread`), as kept under
+    /// `root`.
+    fn of(path: &Path, thread: Option<&str>, root: Option<&Path>) -> Self {
+        let named;
+        let thread = match thread {
+            Some(thread) => Some(thread),
+            None => {
+                named = Provider::Codex.session_file_id(path);
+                named.as_deref()
+            }
+        };
+        Self {
+            updated_turns: crate::chat::protocol::turns_stopped_by_updates(),
+            commands: stopped_commands::load(root, thread),
+        }
+    }
+}
+
 /// One securely opened rollout, after those it continues, and the file
 /// version we observed on opening it.
 pub struct Rollout {
@@ -159,7 +187,7 @@ pub struct Rollout {
     paginated: bool,
     file: File,
     metadata: Metadata,
-    stopped_by_updates: HashSet<String>,
+    stops: Stops,
 }
 
 /// The beginning of a rollout, which another continues.
@@ -251,7 +279,7 @@ pub fn earlier_of_thread(path: &Path) -> (Vec<(PathBuf, u64)>, bool) {
 impl Rollout {
     pub fn open(path: &Path) -> Result<Self, String> {
         let mut rollout = Self::open_records(path)?;
-        rollout.stopped_by_updates = crate::chat::protocol::turns_stopped_by_updates();
+        rollout.stops = Stops::of(path, rollout.thread.as_deref(), saved::root().as_deref());
         Ok(rollout)
     }
 
@@ -269,7 +297,7 @@ impl Rollout {
             paginated,
             file,
             metadata,
-            stopped_by_updates: HashSet::new(),
+            stops: Stops::default(),
         })
     }
 
@@ -543,7 +571,7 @@ impl Rollout {
                 reader,
                 batch.start.line,
                 self.paginated,
-                &self.stopped_by_updates,
+                &self.stops,
                 Some(&mut ids),
             );
             ids.apply(rows, late)
@@ -593,12 +621,7 @@ impl Rollout {
     }
 
     fn parse(&self, records: impl Read, first_line: usize) -> Vec<Item> {
-        parse_from(
-            records,
-            first_line,
-            self.paginated,
-            &self.stopped_by_updates,
-        )
+        parse_from(records, first_line, self.paginated, &self.stops)
     }
 
     fn span(&self, offset: u64, bytes: u64) -> std::io::Take<Positioned<'_>> {
@@ -1415,17 +1438,12 @@ fn extract_explicit_plan(value: &Value) -> Option<Vec<crate::chat::PlanStep>> {
 
 #[cfg(test)]
 fn parse(reader: impl Read) -> Vec<Item> {
-    parse_from(reader, 0, false, &HashSet::new())
+    parse_from(reader, 0, false, &Stops::default())
 }
 
 /// The items of [`parse_rows`], under the IDs they have in the rollout.
-fn parse_from(
-    reader: impl Read,
-    first_line: usize,
-    paginated: bool,
-    stopped_by_updates: &HashSet<String>,
-) -> Vec<Item> {
-    parse_rows(reader, first_line, paginated, stopped_by_updates, None)
+fn parse_from(reader: impl Read, first_line: usize, paginated: bool, stops: &Stops) -> Vec<Item> {
+    parse_rows(reader, first_line, paginated, stops, None)
         .into_iter()
         .map(|(_, item)| item)
         .collect()
@@ -1440,7 +1458,7 @@ fn parse_rows(
     reader: impl Read,
     first_line: usize,
     paginated: bool,
-    stopped_by_updates: &HashSet<String>,
+    stops: &Stops,
     mut live_ids: Option<&mut LiveIds>,
 ) -> Vec<(usize, Item)> {
     let mut items = Vec::new();
@@ -1589,9 +1607,12 @@ fn parse_rows(
                     }
                     _ => turn_item(recorded),
                 };
-                if let Some(entry) = entry
+                if let Some(mut entry) = entry
                     && turn.shows(recorded, &entry.1)
                 {
+                    terminals::show_as_stopped(&mut entry.1, || {
+                        explicit.is_some_and(|id| stops.commands.contains(id))
+                    });
                     let id = explicit.map_or_else(line_id, str::to_owned);
                     let mut entry = item(id, entry);
                     placing.place_item(&mut entry, false);
@@ -1634,7 +1655,7 @@ fn parse_rows(
                 };
                 if payload["turn_id"]
                     .as_str()
-                    .is_some_and(|turn| stopped_by_updates.contains(turn))
+                    .is_some_and(|turn| stops.updated_turns.contains(turn))
                 {
                     crate::chat::explain_stop(&mut marker, crate::chat::STOPPED_BY_UPDATE_NOTICE);
                 }
@@ -3569,14 +3590,71 @@ mod tests {
     fn a_turn_an_update_stopped_is_not_the_persons_stop() {
         let stopped = |turn: &str| json!({"type":"event_msg","payload":{"type":"turn_aborted","reason":"interrupted","turn_id":turn}});
         let rollout = lines(&[stopped("theirs"), stopped("updated"), stopped("later")]);
-        let updated = HashSet::from(["updated".to_owned()]);
-        let items = parse_from(rollout.as_bytes(), 0, false, &updated);
+        let stops = Stops {
+            updated_turns: HashSet::from(["updated".to_owned()]),
+            ..Stops::default()
+        };
+        let items = parse_from(rollout.as_bytes(), 0, false, &stops);
         let mut expected = parse(rollout.as_bytes());
         assert!(crate::chat::explain_stop(
             &mut expected[1],
             crate::chat::STOPPED_BY_UPDATE_NOTICE
         ));
         assert_eq!(items, expected);
+    }
+
+    #[test]
+    fn a_command_stopped_here_is_not_read_back_as_failed() {
+        const THREAD: &str = "019b4f6e-0c1a-7d32-9a51-3f0c6f1e2a01";
+        let root = tempfile::tempdir().unwrap();
+        let home = Path::new("/home/person/.codex");
+        for item in ["call_one", "exited"] {
+            stopped_commands::save(root.path(), THREAD, item, home).unwrap();
+        }
+        let ended = |id: &str, exit_code: i32| {
+            completed(
+                json!({"type":"CommandExecution","id":id,"command":["bash","-lc","npm run dev"],
+                "cwd":"/project","status":"failed","exit_code":exit_code,"aggregated_output":"start-one\n"}),
+            )
+        };
+        // One stopped here, one a signal ended by itself, and one that had
+        // already failed when its stop reached Codex.
+        let rollout = lines(&[
+            ended("call_one", -1),
+            ended("call_two", -1),
+            ended("exited", 1),
+        ]);
+        let endings = |stem_suffix: &str| {
+            let name =
+                format!("/sessions/2026/12/24/rollout-2026-12-24T10-00-00-{stem_suffix}.jsonl");
+            let stops = Stops::of(Path::new(&name), None, Some(root.path()));
+            parse_from(rollout.as_bytes(), 0, false, &stops)
+                .into_iter()
+                .map(|item| match item.content {
+                    ItemContent::Command {
+                        status, exit_code, ..
+                    } => (item.id, status, exit_code),
+                    other => panic!("{other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let failed = |id: &str, exit_code| (id.to_owned(), ToolStatus::Failed, Some(exit_code));
+        let continued = format!("{THREAD}_019b4f6e-0c1a-7d32-9a51-3f0c6f1e2a99");
+        for suffix in [THREAD, continued.as_str()] {
+            assert_eq!(
+                endings(suffix),
+                [
+                    ("call_one".to_owned(), ToolStatus::Stopped, None),
+                    failed("call_two", -1),
+                    failed("exited", 1),
+                ],
+                "{suffix}"
+            );
+        }
+        // Another conversation's stops, and a name without an ID.
+        for other in ["019b4f6e-0c1a-7d32-9a51-3f0c6f1e2a02", "copy"] {
+            assert_eq!(endings(other)[0], failed("call_one", -1));
+        }
     }
 
     #[test]

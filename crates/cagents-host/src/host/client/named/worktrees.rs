@@ -181,12 +181,42 @@ pub(super) fn plan_clearing(
         .ok_or_else(|| invalid("The Work board is unavailable".into()))?
         .clearing_plan(host, &request)
         .map_err(invalid)?;
-    reply::<crate::work::PlanClearing>(
-        frame,
-        proof,
-        crate::terminal_ipc::named::Recorded(plan),
-        Vec::new(),
-    )
+    reply::<crate::work::PlanClearing>(frame, proof, plan, Vec::new())
+}
+
+pub(super) fn removal_blocker(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let request = payload::<crate::work::RemovalBlocker>(frame)?;
+    {
+        let gate = control_gate(host);
+        let _shared = gate.shared();
+        admit_shared_request(
+            host,
+            client_id,
+            &ClientRequest::Work(crate::work::Request::RemovalPlan {
+                scope: request.scope.clone(),
+                item: request.item.clone(),
+                fetch: false,
+            }),
+        )?;
+    }
+    // Reading occupancy and running processes can wait for an in-flight probe
+    // or scan `/proc`, which must not hold the fence that shutdown and upgrades
+    // take.
+    let caller = crate::host::worktree_removal::RemovalCaller::of_client(host, client_id);
+    let invalid =
+        |message: String| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false);
+    let blocker = host
+        .services()
+        .work()
+        .ok_or_else(|| invalid("The Work board is unavailable".into()))?
+        .removal_blocker_for(host, &request, caller)
+        .map_err(invalid)?;
+    reply::<crate::work::RemovalBlocker>(frame, proof, blocker, Vec::new())
 }
 
 pub(super) fn fetch(

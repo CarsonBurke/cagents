@@ -549,7 +549,7 @@ fn respond(control: &UnixStream, answer: Answer) {
                 .ok()
                 .map(|watch| vec![watch.as_fd()])
                 .unwrap_or_default();
-            let _ = crate::descriptor_frame::send_json_with_fds_until(
+            let sent = crate::descriptor_frame::send_json_with_fds_until(
                 control,
                 &response,
                 &fds,
@@ -558,6 +558,17 @@ fn respond(control: &UnixStream, answer: Answer) {
                 1,
                 crate::descriptor_frame::FrameByteOrder::LittleEndian,
             );
+            #[cfg(target_os = "macos")]
+            if sent.is_ok() && !fds.is_empty() {
+                // On Darwin, dropping the transferred AF_UNIX reader and closing
+                // `control` before the client calls `recvmsg` lets XNU's `unp_gc`
+                // flush and hang up the in-flight socket (`POLLHUP` / `read == 0`).
+                // Keep both open until the client finishes `recvmsg` and closes `control`.
+                wait_for_peer_close(control, Instant::now() + TIMEOUT);
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = sent;
+            drop(watch);
         }
         Answer::Directory(pin) => {
             let response = pin
@@ -578,6 +589,42 @@ fn respond(control: &UnixStream, answer: Answer) {
                 1,
                 crate::descriptor_frame::FrameByteOrder::LittleEndian,
             );
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn wait_for_peer_close(control: &UnixStream, deadline: Instant) {
+    let mut byte = 0_u8;
+    loop {
+        // SAFETY: `control` is open, `byte` is valid for one byte, and
+        // `MSG_DONTWAIT` prevents blocking here.
+        let status = unsafe {
+            libc::recv(
+                control.as_raw_fd(),
+                (&raw mut byte).cast(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        if status >= 0 {
+            return;
+        }
+        let error = std::io::Error::last_os_error();
+        match error.kind() {
+            std::io::ErrorKind::Interrupted => continue,
+            std::io::ErrorKind::WouldBlock => {
+                if !crate::descriptor::wait_for_activity(
+                    control.as_fd(),
+                    libc::POLLIN | libc::POLLHUP,
+                    Some(deadline),
+                )
+                .unwrap_or(false)
+                {
+                    return;
+                }
+            }
+            _ => return,
         }
     }
 }

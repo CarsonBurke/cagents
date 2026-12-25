@@ -339,6 +339,7 @@ fn same_original(host: &SharedHost, original: &Original) -> crate::terminal::Ter
     let handle = host.lock().unwrap().terminals[&original.session.id]
         .handle
         .clone();
+    wait_for(|| handle.holder_identity().is_some());
     assert_eq!(handle.holder_identity(), Some(&original.owner));
     assert!(original.owner.root.is_current() && original.owner.holder.is_current());
     assert_eq!(

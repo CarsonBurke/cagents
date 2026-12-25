@@ -554,6 +554,24 @@ pub(super) fn relative_time(at_ms: u64, now_ms: u64) -> String {
     }
 }
 
+/// How long has passed since `since_ms` as of `now_ms`, for wait durations
+/// such as `(waiting 12 min)`. Clock skew where `since_ms > now_ms` reads as
+/// `<1 min`.
+pub(crate) fn elapsed(since_ms: u64, now_ms: u64) -> String {
+    let seconds = now_ms.saturating_sub(since_ms) / 1000;
+    if seconds < 60 {
+        "<1 min".into()
+    } else if seconds < 3600 {
+        format!("{} min", seconds / 60)
+    } else if seconds < 86400 {
+        format!("{} hr", seconds / 3600)
+    } else if seconds < 172800 {
+        "1 day".into()
+    } else {
+        format!("{} days", seconds / 86400)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -710,6 +728,18 @@ mod tests {
         assert_eq!(relative_time(180_000, 120_000), "in 1 min");
         assert_eq!(relative_time(0, 7_200_000), "2 hr ago");
         assert_eq!(relative_time(0, 172_800_000), "2 days ago");
+    }
+
+    #[test]
+    fn cli_elapsed_formats_wait_durations_and_handles_clock_skew() {
+        assert_eq!(elapsed(120_000, 120_000), "<1 min");
+        assert_eq!(elapsed(180_000, 120_000), "<1 min");
+        assert_eq!(elapsed(61_000, 120_000), "<1 min");
+        assert_eq!(elapsed(60_000, 120_000), "1 min");
+        assert_eq!(elapsed(0, 5 * 60_000), "5 min");
+        assert_eq!(elapsed(0, 2 * 3_600_000), "2 hr");
+        assert_eq!(elapsed(0, 86_400_000), "1 day");
+        assert_eq!(elapsed(0, 3 * 86_400_000), "3 days");
     }
 
     #[test]

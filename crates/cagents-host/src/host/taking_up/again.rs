@@ -175,7 +175,7 @@ impl Agent {
         if !here && left.is_none() {
             return agent_execution::lost(host, &self.session);
         }
-        chat::retained_actor::reconcile_startup_losses(host)?;
+        chat::retained_actor::reconcile_startup_loss_for(host, self.session.id)?;
         let retained = chat::retained_actor::retained_runs(host);
         let registry = agent_execution::registry(host)?;
         registry

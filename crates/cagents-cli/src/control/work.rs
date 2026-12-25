@@ -8,7 +8,7 @@ use cagents::agent_execution::directory::Shown;
 use cagents::control::grammar::work::*;
 use cagents::work::{
     Board, CheckOutcome, Column, Forge, Item, ItemKey, Keep, PullRequestState, Removal,
-    RemovalPlan, Removed, Request, Response, Review, SavedSnapshot, Scope,
+    RemovalBlocker, RemovalPlan, Removed, Request, Response, Review, SavedSnapshot, Scope,
     holders::{Contributor, Holders, SendBack},
 };
 use cagents::worktree_content::Verdict;
@@ -781,6 +781,14 @@ enum PlanDecision {
     Proceed { keep: Keep, token: String },
 }
 
+#[derive(Serialize)]
+struct PlanJson<'a> {
+    #[serde(flatten)]
+    plan: &'a RemovalPlan,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blocker: Option<&'a str>,
+}
+
 fn path_in_worktree(candidate: &Path, worktree: &Path) -> bool {
     if candidate.starts_with(worktree) {
         return true;
@@ -803,23 +811,23 @@ fn blocker_is_this_process(blocker: &str) -> bool {
 #[cfg(test)]
 fn decide_removal(
     plan: &RemovalPlan,
+    blocker: Option<&str>,
     arguments: &RemoveArgs,
     shell_directory: Option<&Path>,
 ) -> Result<PlanDecision, AppError> {
-    decide_removal_for(plan, None, arguments, shell_directory)
+    decide_removal_for(plan, blocker, None, arguments, shell_directory)
 }
 
 fn decide_removal_for(
     plan: &RemovalPlan,
+    blocker: Option<&str>,
     open_candidates: Option<&[String]>,
     arguments: &RemoveArgs,
     shell_directory: Option<&Path>,
 ) -> Result<PlanDecision, AppError> {
     let shell_inside =
         shell_directory.is_some_and(|directory| path_in_worktree(directory, &plan.inspection.path));
-    let blocker = plan
-        .blocker
-        .as_deref()
+    let blocker = blocker
         .filter(|message| !(shell_inside && blocker_is_this_process(message)))
         .map(super::format::daemon_diagnostic);
     let described = plan_human(plan, open_candidates.unwrap_or_default());
@@ -831,6 +839,10 @@ fn decide_removal_for(
         if shell_inside {
             human.push_str("\nThis shell is inside the worktree; leave it before removing.");
         }
+        let plan = PlanJson {
+            plan,
+            blocker: blocker.as_deref(),
+        };
         return Ok(PlanDecision::DryRun(CommandOutput {
             command: "work.rm",
             data: json!({
@@ -911,8 +923,26 @@ fn remove(
     } else {
         PLAN_TIMEOUT
     };
-    let Response::RemovalPlan(mut plan) = daemon.send(request, timeout)? else {
+    let Response::RemovalPlan(plan) = daemon.send(request, timeout)? else {
         return Err(AppError::new("work", "Unexpected Work board response"));
+    };
+    // An older daemon that does not advertise `worktree.removal_blocker.v1`
+    // returns `Ok(None)`; preview proceeds without a blocker and `--yes` still
+    // refuses on the daemon.
+    let blocker = if arguments.dry_run || !arguments.yes {
+        daemon
+            .client
+            .removal_blocker(
+                RemovalBlocker {
+                    scope: scope.clone(),
+                    item: item.clone(),
+                },
+                PLAN_TIMEOUT,
+            )
+            .map_err(protocol_error)?
+            .flatten()
+    } else {
+        None
     };
     // Something to know, not to stop for, so a daemon that can't say leaves
     // it out.
@@ -924,11 +954,9 @@ fn remove(
         .map(|open| filed_from(open, &plan.inspection.path));
     // The removal, which reads the worktree again, asks on a connection of its own.
     drop(daemon);
-    if let Some(blocker) = &mut plan.blocker {
-        super::format::qualify_diagnostic(blocker);
-    }
     let (keep, token) = match decide_removal_for(
         &plan,
+        blocker.as_deref(),
         open_candidates.as_deref(),
         &arguments,
         local_directory().as_deref(),

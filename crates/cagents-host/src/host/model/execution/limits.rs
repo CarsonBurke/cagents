@@ -728,9 +728,6 @@ pub(super) fn hold(
     result: &ResultSummary,
     now_ms: u64,
 ) -> Result<Option<Run>, ExecutionError> {
-    if continuation_forgone(tx, run.id)? {
-        return Ok(None);
-    }
     let agent = read_agent(tx, run.agent)?;
     // One an earlier stop left had begun, whatever became of the prompt that
     // was to carry it on. So had one that gave any answer.
@@ -801,8 +798,13 @@ pub(super) fn hold(
 }
 
 /// Whether someone is known to have asked that `run` stop, rather than only an
-/// update, which has it go on.
+/// update, which has it go on. A daemon before this one recorded an update's
+/// own stop as asked for too, so with an update's mark only what was
+/// [forgone](continuation_forgone) tells them apart.
 fn stopped_by_someone(db: &Connection, run: RunId) -> Result<bool, ExecutionError> {
+    if continuation_forgone(db, run)? {
+        return Ok(true);
+    }
     Ok(db.query_row(
         "SELECT stop_asked = 1
                 AND NOT EXISTS(SELECT 1 FROM agent_run_update_suspensions s
@@ -1703,25 +1705,44 @@ impl Registry {
 
     /// Someone asks the agent in `chat` to stop, or, where `asked` is false,
     /// its provider refused to. What it does now doesn't go on by itself if
-    /// its process ends before it has stopped.
+    /// its process ends before it has stopped, nor after an update that is
+    /// stopping it as well. A provider can refuse because the update already
+    /// ended the turn, so that much stands.
     pub(in crate::host) fn ask_agent_to_stop(
         &mut self,
         chat: TerminalId,
         asked: bool,
     ) -> Result<(), String> {
-        self.db
-            .execute(
-                "UPDATE agent_runs SET stop_asked = ?2
-                 WHERE (state IN ('running', 'waiting')
-                        OR (state = 'accepted'
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        tx.execute(
+            "UPDATE agent_runs SET stop_asked = ?2
+             WHERE (state IN ('running', 'waiting')
+                    OR (state = 'accepted'
+                        AND EXISTS(SELECT 1 FROM agent_dispatches d
+                                   WHERE d.run = agent_runs.id)))
+               AND stop_asked != ?2
+               AND agent IN (SELECT id FROM agents WHERE session_id = ?1)",
+            params![chat.to_string(), asked],
+        )
+        .map_err(|error| error.to_string())?;
+        if asked {
+            tx.execute(
+                "INSERT OR IGNORE INTO agent_run_update_forgone(run)
+                 SELECT r.id FROM agent_runs r
+                 JOIN agent_run_update_suspensions s ON s.run = r.id AND s.stopped = 1
+                 WHERE (r.state IN ('running', 'waiting')
+                        OR (r.state = 'accepted'
                             AND EXISTS(SELECT 1 FROM agent_dispatches d
-                                       WHERE d.run = agent_runs.id)))
-                   AND stop_asked != ?2
-                   AND agent IN (SELECT id FROM agents WHERE session_id = ?1)",
-                params![chat.to_string(), asked],
+                                       WHERE d.run = r.id)))
+                   AND r.agent IN (SELECT id FROM agents WHERE session_id = ?1)",
+                [chat.to_string()],
             )
-            .map(drop)
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        }
+        tx.commit().map_err(|error| error.to_string())
     }
 
     /// Each agent in a turn, with its conversation and the permission mode
@@ -1885,16 +1906,30 @@ impl Registry {
 
     /// Notes that `run` is about to give its conversation its prompt again, so
     /// that the turn it begins next is the one to look for later. Until that
-    /// begins, the last one stands for it.
+    /// begins, the last one stands for it. Clears any retained-send attempt
+    /// sidecar so a deliberate ask-again mints a fresh `Once` name.
     pub(in crate::host) fn ask_agent_run_again(&mut self, run: RunId) -> Result<(), String> {
-        self.db
-            .execute(
-                "UPDATE agent_run_limits SET result = json_remove(result, '$.prompt_key')
-                 WHERE run = ?1",
-                [run.to_string()],
-            )
-            .map(drop)
-            .map_err(|error| error.to_string())
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let id = run.to_string();
+        tx.execute(
+            "UPDATE agent_run_limits SET result = json_remove(result, '$.prompt_key')
+             WHERE run = ?1",
+            [&id],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.execute(
+            "UPDATE agent_runs
+             SET request = CASE WHEN json_valid(request)
+                           THEN json_remove(request, '$.retained_send_attempt')
+                           ELSE request END
+             WHERE id = ?1",
+            [&id],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())
     }
 
     /// Settles what is under way as the next daemon does after a power cut.

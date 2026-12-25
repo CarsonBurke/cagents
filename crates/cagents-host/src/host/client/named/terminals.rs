@@ -5,6 +5,8 @@ use crate::terminal::{
     InputNumber,
     typing::{TypedInput, TypingReply},
 };
+pub(super) use crate::terminal_ipc::named::EndCodexForChat;
+use crate::terminal_ipc::named::EndCodexForChatReply;
 
 pub(super) fn recover(
     host: &SharedHost,
@@ -61,6 +63,37 @@ pub(super) fn attach_checked(
             worker: attach.worker,
         },
         extras,
+    )
+}
+
+/// Admitted as closing the terminal is.
+pub(super) fn end_codex_for_chat(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let EndCodexForChat { terminal, end_turn } = payload(frame)?;
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    // A daemon that is stopping still closes terminals, but starts no chat.
+    ensure_open(host, None)?;
+    admit_shared_request(
+        host,
+        client_id,
+        &ClientRequest::ShutdownTerminal {
+            terminal_id: terminal,
+        },
+    )?;
+    // A daemon that is still taking over closes terminals too, but would refuse
+    // the chat that Codex ends for.
+    crate::host::recovery_admission::admit_target(host, terminal)?;
+    let resume_hint = crate::host::chat::end_codex(host, terminal, end_turn)?;
+    reply::<EndCodexForChat>(
+        frame,
+        proof,
+        EndCodexForChatReply { resume_hint },
+        Vec::new(),
     )
 }
 

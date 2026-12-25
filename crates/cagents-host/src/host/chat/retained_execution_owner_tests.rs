@@ -1212,3 +1212,94 @@ fn an_answer_is_refused_when_its_owner_changes_right_before_an_owner_check() {
         }
     }
 }
+
+#[test]
+fn reconcile_startup_loss_for_only_reconciles_the_target_session() {
+    let fixture = ScriptedActors::new(2);
+    let [target, unrelated] = &fixture.actors[..] else {
+        unreachable!()
+    };
+    let target_conversation = uuid::Uuid::new_v4().to_string();
+    let unrelated_conversation = uuid::Uuid::new_v4().to_string();
+    record_loss(target, &target_conversation);
+    record_loss(unrelated, &unrelated_conversation);
+    let unrelated_reads_before = unrelated.script().calls_of("state");
+
+    reconcile_startup_loss_for(&fixture.host, target.source.id).unwrap();
+
+    assert_eq!(
+        fixture.census_session(target).as_deref(),
+        Some(target_conversation.as_str())
+    );
+    assert!(interrupted_by_loss(&fixture.run(target)));
+    assert!(
+        target
+            .script()
+            .continuity_loss
+            .as_ref()
+            .unwrap()
+            .acknowledged
+    );
+    assert_eq!(
+        unrelated.script().calls_of("state"),
+        unrelated_reads_before,
+        "unrelated actor must not be polled"
+    );
+    assert_ne!(
+        fixture.census_session(unrelated).as_deref(),
+        Some(unrelated_conversation.as_str())
+    );
+    assert!(!fixture.run(unrelated).state.is_terminal());
+    assert!(
+        !unrelated
+            .script()
+            .continuity_loss
+            .as_ref()
+            .unwrap()
+            .acknowledged
+    );
+
+    // An unknown session ID is a clean no-op and still leaves unrelated actors untouched.
+    reconcile_startup_loss_for(&fixture.host, TerminalId::new()).unwrap();
+    assert_eq!(unrelated.script().calls_of("state"), unrelated_reads_before);
+
+    // Multi-actor reconciliation still settles the remaining actor.
+    reconcile_startup_losses(&fixture.host).unwrap();
+    assert_eq!(
+        fixture.census_session(unrelated).as_deref(),
+        Some(unrelated_conversation.as_str())
+    );
+    assert!(interrupted_by_loss(&fixture.run(unrelated)));
+    assert!(
+        unrelated
+            .script()
+            .continuity_loss
+            .as_ref()
+            .unwrap()
+            .acknowledged
+    );
+}
+
+#[test]
+fn adoption_snapshot_delivery_respects_attached_vs_discard() {
+    let fixture = ScriptedActors::new(1);
+    let actor = &fixture.actors[0];
+    let reads_before = actor.script().calls_of("snapshot");
+
+    // Internal daemon adoption discards the snapshot without issuing a snapshot RPC.
+    let discarded =
+        deliver_adoption_snapshot(SnapshotDelivery::Discard, &actor.source, &actor.handle).unwrap();
+    assert!(matches!(discarded, ServerResponse::Accepted));
+    assert_eq!(actor.script().calls_of("snapshot"), reads_before);
+
+    // Start/attach callers (including EXECUTION_CLIENT == 0) still receive ChatAttached.
+    actor.script().snapshot = Some(chat::Snapshot::default());
+    let attached =
+        deliver_adoption_snapshot(SnapshotDelivery::Attached, &actor.source, &actor.handle)
+            .unwrap();
+    let ServerResponse::ChatAttached { session, .. } = attached else {
+        panic!("expected ChatAttached for SnapshotDelivery::Attached");
+    };
+    assert_eq!(session.id, actor.source.id);
+    assert_eq!(actor.script().calls_of("snapshot"), reads_before + 1);
+}
