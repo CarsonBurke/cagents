@@ -17,10 +17,10 @@ use std::{
 };
 
 /// Lists what [`written`] reads.
-pub(crate) const RAW_WRITTEN: [&str; 4] = ["-z", "--raw", "--no-renames", "--diff-filter=AT"];
+pub(crate) const RAW_WRITTEN: [&str; 4] = ["-z", "--raw", "--no-renames", "--diff-filter=ATU"];
 
-/// A path that one side of a comparison has, and that the other lacks or has
-/// as something of another type.
+/// A path that one side of a comparison has, and that the other lacks, has as
+/// something of another type or has in conflict.
 pub(crate) struct Written {
     pub(crate) path: RepoPath,
     pub(crate) added: bool,
@@ -39,13 +39,17 @@ pub(crate) fn written(listed: &[u8]) -> impl Iterator<Item = Written> {
             let Ok(path) = RepoPath::from_bytes(fields.next()?) else {
                 continue;
             };
+            // For a path in conflict Git gives only the mode in the commit,
+            // and gives that first.
+            let side = usize::from(!change.ends_with(b"U"));
+            let mode = change.split(|byte| *byte == b' ').nth(side);
+            if mode == Some(b"000000".as_slice()) {
+                continue;
+            }
             return Some(Written {
                 path,
                 added: change.ends_with(b"A"),
-                submodule: change
-                    .split(|byte| *byte == b' ')
-                    .nth(1)
-                    .is_some_and(|mode| mode == b"160000"),
+                submodule: mode == Some(b"160000".as_slice()),
             });
         }
     })

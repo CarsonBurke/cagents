@@ -770,3 +770,83 @@ fn a_later_step_does_not_delete_a_repository_in_a_folder_it_replaces() {
         }
     }
 }
+
+/// Stops where this side and the other both changed the submodule at `lib`,
+/// this one to `ours`.
+fn stopped_at_submodule(kind: OperationKind, ours: &[&[&str]]) -> Stopped {
+    const FIRST: &str = "160000,1111111111111111111111111111111111111111,lib";
+    const SECOND: &str = "160000,2222222222222222222222222222222222222222,lib";
+    let mut begin: Vec<&[&str]> = vec![
+        &["checkout", "--quiet", "-b", "base", "start"],
+        &["update-index", "--add", "--cacheinfo", FIRST],
+        &["commit", "--quiet", "-m", "base"],
+        &["checkout", "--quiet", "-b", "side"],
+        &["update-index", "--cacheinfo", SECOND],
+        &["commit", "--quiet", "-m", "side"],
+    ];
+    let (from, stops): (&[&str], &[&str]) = match kind {
+        OperationKind::Revert => (
+            &["checkout", "--quiet", "-b", "main", "side"],
+            &["revert", "--no-edit", "side"],
+        ),
+        OperationKind::CherryPick => (
+            &["checkout", "--quiet", "-b", "main", "base"],
+            &["cherry-pick", "side"],
+        ),
+        _ => (
+            &["checkout", "--quiet", "-b", "main", "base"],
+            &["merge", "--no-edit", "side"],
+        ),
+    };
+    begin.push(from);
+    begin.extend(ours);
+    begin.push(&["commit", "--quiet", "-m", "main"]);
+    begin.push(stops);
+    Stopped::new(&[("file", "start", "base\n", false)], kind, &begin)
+}
+
+/// Git moves this side's file aside for the submodule, and aborting puts it
+/// back.
+#[test]
+fn an_abort_does_not_delete_a_submodule_in_conflict_with_a_file() {
+    for kind in [
+        OperationKind::Merge,
+        OperationKind::CherryPick,
+        OperationKind::Revert,
+    ] {
+        let stopped = stopped_at_submodule(
+            kind,
+            &[
+                &["rm", "--quiet", "--cached", "lib"],
+                &["checkout", "--quiet", "file", "--", "lib"],
+            ],
+        );
+        stopped.nest();
+        stopped.refused_until_moved("lib", |work| {
+            HistoryMutations::new(&service()).abort_operation(work, kind, &CancellationToken::new())
+        });
+    }
+}
+
+/// Git leaves the submodule's folder as it is then.
+#[test]
+fn an_abort_goes_through_where_both_sides_moved_a_submodule() {
+    const THIRD: &str = "160000,3333333333333333333333333333333333333333,lib";
+    for kind in [
+        OperationKind::Merge,
+        OperationKind::CherryPick,
+        OperationKind::Revert,
+    ] {
+        let stopped = stopped_at_submodule(kind, &[&["update-index", "--cacheinfo", THIRD]]);
+        stopped.nest();
+        let work = stopped.work();
+        let outcome = HistoryMutations::new(&service())
+            .abort_operation(&work, kind, &CancellationToken::new())
+            .unwrap();
+        assert!(
+            matches!(outcome, MutationOutcome::Applied { .. }),
+            "{kind:?}: {outcome:?}"
+        );
+        assert!(work.join("lib/.git").exists());
+    }
+}
