@@ -1717,6 +1717,9 @@ fn initialize_serving_host(
         }
     };
     collect_transcript_caches(&paths.directory);
+    if let Err(error) = crate::terminal::sweep_stale_report_sockets(&paths.directory) {
+        tracing::warn!(%error, "stale terminal report sockets could not be swept");
+    }
     look_for_damage();
     // Git may take long over it on a slow disk.
     let creations = host.services().worktree_creations();

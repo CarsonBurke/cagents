@@ -3484,7 +3484,7 @@ impl HostState {
                 last_exit: record
                     .last_exit
                     .as_ref()
-                    .or_else(|| record.handle.completed_without_status())
+                    .or_else(|| record.handle.completed_exit())
                     .cloned(),
             }
         };
@@ -3912,8 +3912,10 @@ impl HostState {
                 false,
             ));
         }
-        session.resume_hint =
-            crate::model::agent_recovery::observed_hint_from_launch(&session.launch);
+        if !handle.was_adopted() {
+            session.resume_hint =
+                crate::model::agent_recovery::observed_hint_from_launch(&session.launch);
+        }
         self.inventory_changed();
         self.retired_terminals.remove(&terminal_id);
         self.terminal_completions.watch(terminal_id, &handle);
