@@ -605,7 +605,7 @@ impl Cagents {
             ModalLayer::ChatClose => format!(
                 "dialog.layer.{layer:?}.{:?}.{:?}",
                 self.chat_close_asking(),
-                self.chat_close_question()
+                self.chat_close_asks()
             ),
             ModalLayer::TerminalClose => format!(
                 "dialog.layer.{layer:?}.{:?}",
@@ -1215,6 +1215,7 @@ mod tests {
                 true,
             )
         };
+        crate::interaction::outwait_double_click();
         let at = iced::Point::new(20.0, 16.0);
         let mut app = crate::app::tests::context_inspector_test_app(true);
         app.settings_ui.reset_confirm = true;

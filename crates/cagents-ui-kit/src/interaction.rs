@@ -67,8 +67,8 @@ mod reveal_start;
 pub use reveal_start::reveal_start;
 mod second_press;
 pub use second_press::closes_whole;
-#[cfg(test)]
-pub(crate) use second_press::outwait_double_click;
+#[cfg(any(test, feature = "test-support"))]
+pub use second_press::outwait_double_click;
 mod keycap;
 pub use keycap::{CHORD_GAP, KeyChord, chords_caps, key_caps, key_hints, key_hints_height};
 mod rich_tip;

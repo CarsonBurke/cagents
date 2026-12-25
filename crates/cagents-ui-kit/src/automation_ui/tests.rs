@@ -7557,6 +7557,7 @@ fn a_double_click_on_run_now_runs_once_and_selects_no_other_automation() {
     };
     let mut measure = crate::ui_controls::accessibility_probe::headless_renderer();
 
+    crate::interaction::outwait_double_click();
     let owner = automation();
     let mut rows = list_refresh_rows(20);
     rows.insert(0, owner.summary(None));

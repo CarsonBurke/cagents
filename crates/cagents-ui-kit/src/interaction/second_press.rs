@@ -157,8 +157,11 @@ fn now() -> Instant {
 }
 
 /// Lets the time in which a press goes on from the last one pass.
-#[cfg(test)]
-pub(crate) fn outwait_double_click() {
+///
+/// Presses in one place otherwise go on from each other, even one test's from
+/// another's on the same thread.
+#[cfg(any(test, feature = "test-support"))]
+pub fn outwait_double_click() {
     NOW.set(
         NOW.get()
             .map(|last| last + std::time::Duration::from_millis(400)),
@@ -168,22 +171,32 @@ pub(crate) fn outwait_double_click() {
 /// What a question says of itself to [`asks`].
 struct Question(Id);
 
+/// Like the container it stands around, it adds nothing to the widget tree: a
+/// question that becomes its outcome in place keeps the state of the controls
+/// they share, the keyboard among it.
 struct Asked<'a, Message> {
     question: Question,
     content: Element<'a, Message>,
 }
 
-struct AskedTag;
-
 impl<Message> Widget<Message, Theme, Renderer> for Asked<'_, Message> {
     fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<AskedTag>()
+        self.content.as_widget().tag()
+    }
+    fn state(&self) -> tree::State {
+        self.content.as_widget().state()
     }
     fn children(&self) -> Vec<Tree> {
-        vec![Tree::new(&self.content)]
+        self.content.as_widget().children()
     }
     fn diff(&mut self, tree: &mut Tree) {
-        tree.diff_children(std::slice::from_mut(&mut self.content));
+        self.content.as_widget_mut().diff(tree);
+    }
+    fn id(&self) -> Option<Id> {
+        self.content.as_widget().id()
+    }
+    fn set_id(&mut self, id: Id) {
+        self.content.as_widget_mut().set_id(id);
     }
     fn size(&self) -> Size<Length> {
         self.content.as_widget().size()
@@ -197,9 +210,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Asked<'_, Message> {
         renderer: &Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        self.content
-            .as_widget_mut()
-            .layout(&mut tree.children[0], renderer, limits)
+        self.content.as_widget_mut().layout(tree, renderer, limits)
     }
     fn operate(
         &mut self,
@@ -211,7 +222,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Asked<'_, Message> {
         operation.custom(None, layout.bounds(), &mut self.question);
         self.content
             .as_widget_mut()
-            .operate(&mut tree.children[0], layout, renderer, operation);
+            .operate(tree, layout, renderer, operation);
     }
     fn update(
         &mut self,
@@ -231,13 +242,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Asked<'_, Message> {
         } else {
             let verdict = judge(event, cursor, layout.bounds(), |question| {
                 self.question.0 == *question
-                    || asks(
-                        &mut self.content,
-                        &mut tree.children[0],
-                        layout,
-                        renderer,
-                        question,
-                    )
+                    || asks(&mut self.content, tree, layout, renderer, question)
             });
             match verdict {
                 Verdict::Stray => {
@@ -248,7 +253,10 @@ impl<Message> Widget<Message, Theme, Renderer> for Asked<'_, Message> {
             }
         };
         // A question inside this one notes the press after it.
-        if UNDER_WAY.get() && !shell.is_event_captured() && cursor.is_over(layout.bounds()) {
+        if UNDER_WAY.get()
+            && !shell.is_event_captured()
+            && super::press_position(event, cursor).is_some_and(|at| layout.bounds().contains(at))
+        {
             LAST.with_borrow_mut(|last| {
                 if let Some(last) = last {
                     last.question = Some(self.question.0.clone());
@@ -256,14 +264,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Asked<'_, Message> {
             });
         }
         self.content.as_widget_mut().update(
-            &mut tree.children[0],
-            event,
-            layout,
-            cursor,
-            renderer,
-            clipboard,
-            shell,
-            viewport,
+            tree, event, layout, cursor, renderer, clipboard, shell, viewport,
         );
     }
     fn mouse_interaction(
@@ -274,13 +275,9 @@ impl<Message> Widget<Message, Theme, Renderer> for Asked<'_, Message> {
         viewport: &Rectangle,
         renderer: &Renderer,
     ) -> mouse::Interaction {
-        self.content.as_widget().mouse_interaction(
-            &tree.children[0],
-            layout,
-            cursor,
-            viewport,
-            renderer,
-        )
+        self.content
+            .as_widget()
+            .mouse_interaction(tree, layout, cursor, viewport, renderer)
     }
     fn draw(
         &self,
@@ -292,15 +289,9 @@ impl<Message> Widget<Message, Theme, Renderer> for Asked<'_, Message> {
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        self.content.as_widget().draw(
-            &tree.children[0],
-            renderer,
-            theme,
-            style,
-            layout,
-            cursor,
-            viewport,
-        );
+        self.content
+            .as_widget()
+            .draw(tree, renderer, theme, style, layout, cursor, viewport);
     }
     fn overlay<'b>(
         &'b mut self,
@@ -310,18 +301,12 @@ impl<Message> Widget<Message, Theme, Renderer> for Asked<'_, Message> {
         viewport: &Rectangle,
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
-        self.content.as_widget_mut().overlay(
-            &mut tree.children[0],
-            layout,
-            renderer,
-            viewport,
-            translation,
-        )
+        self.content
+            .as_widget_mut()
+            .overlay(tree, layout, renderer, viewport, translation)
     }
     fn a11y_nodes(&self, layout: Layout<'_>, tree: &Tree, cursor: mouse::Cursor) -> A11yTree {
-        self.content
-            .as_widget()
-            .a11y_nodes(layout, &tree.children[0], cursor)
+        self.content.as_widget().a11y_nodes(layout, tree, cursor)
     }
     fn drag_destinations(
         &self,
@@ -330,12 +315,9 @@ impl<Message> Widget<Message, Theme, Renderer> for Asked<'_, Message> {
         renderer: &Renderer,
         destinations: &mut cosmic::iced::advanced::clipboard::DndDestinationRectangles,
     ) {
-        self.content.as_widget().drag_destinations(
-            &tree.children[0],
-            layout,
-            renderer,
-            destinations,
-        );
+        self.content
+            .as_widget()
+            .drag_destinations(tree, layout, renderer, destinations);
     }
 }
 
@@ -387,6 +369,7 @@ mod tests {
 
     #[test]
     fn a_double_click_on_an_answer_reaches_nothing_that_takes_its_place() {
+        outwait_double_click();
         assert_eq!(click(window(question("answer")), AT), ["answer"]);
         // Neither the second press nor a third, a pixel off.
         assert!(click(window(button("row")), AT).is_empty());
@@ -400,12 +383,14 @@ mod tests {
 
     #[test]
     fn a_press_elsewhere_works_however_soon_it_comes() {
+        outwait_double_click();
         assert_eq!(click(window(question("answer")), AT), ["answer"]);
         let elsewhere = Point::new(AT.x + 60.0, AT.y);
         assert_eq!(click(window(button("row")), elsewhere), ["row"]);
         // One that closed nothing goes on in the question as before.
         assert_eq!(click(window(question("answer")), AT), ["answer"]);
         assert_eq!(click(window(question("answer")), AT), ["answer"]);
+        outwait_double_click();
     }
 
     #[test]
@@ -418,13 +403,41 @@ mod tests {
             outwait_double_click();
             assert_eq!(click(surface(question("next")), AT), ["next"]);
         }
+        outwait_double_click();
+    }
+
+    /// Its controls then keep their state, the keyboard among it, when what
+    /// they asked becomes its outcome in place.
+    #[test]
+    fn a_question_adds_nothing_to_the_widget_tree() {
+        fn same(asked: &Tree, plain: &Tree) -> bool {
+            asked.tag == plain.tag
+                && asked.id.is_some() == plain.id.is_some()
+                && asked.children.len() == plain.children.len()
+                && asked
+                    .children
+                    .iter()
+                    .zip(&plain.children)
+                    .all(|(asked, plain)| same(asked, plain))
+        }
+        let contents: [fn() -> View; 3] = [
+            || button("answer"),
+            || cosmic::widget::column::with_children(vec![button("answer")]).into(),
+            || cosmic::widget::Space::new().into(),
+        ];
+        for content in contents {
+            let asked = closes_whole(Id::new("asked"), content());
+            assert!(same(&Tree::new(&asked), &Tree::new(content())));
+        }
     }
 
     /// A dialog without a surface of its own is drawn over the window, which
     /// hears nothing of a press in it.
     #[test]
     fn a_dialog_over_the_window_closes_whole_too() {
+        outwait_double_click();
         assert_eq!(click(question("answer"), AT), ["answer"]);
         assert!(click(window(button("row")), AT).is_empty());
+        outwait_double_click();
     }
 }

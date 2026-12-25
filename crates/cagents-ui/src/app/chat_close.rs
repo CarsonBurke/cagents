@@ -58,7 +58,7 @@ impl Cagents {
     }
 
     /// What the open question asks, of which a close can ask several in turn.
-    pub(super) fn chat_close_question(&self) -> Option<dialog_ui::Question> {
+    pub(super) fn chat_close_asks(&self) -> Option<dialog_ui::Question> {
         self.dialogs
             .chat_close_confirm
             .as_ref()
