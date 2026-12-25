@@ -1469,16 +1469,26 @@ fn a_running_turn_its_agent_takes_messages_into_has_them_steered_in() {
 }
 
 /// What cagents itself says is never put into a running turn, alone or with
-/// a message that is.
+/// a message that is, and holds back no message written after it.
 #[test]
 fn a_message_from_cagents_waits_for_the_turn_to_end() {
+    for older in [false, true] {
+        a_message_from_cagents_waits(older);
+    }
+}
+
+fn a_message_from_cagents_waits(older: bool) {
     let mut fixture = Delivering::new(&["First"]);
     let _chats = fixture.records_chats();
     let told = Message {
         id: MessageId::new(),
         from: Party::cagents(),
         body: "Pull request #7 conflicts with main".into(),
-        created_ms: fixture.messages[0].created_ms + 1,
+        created_ms: if older {
+            fixture.messages[0].created_ms - 1
+        } else {
+            fixture.messages[0].created_ms + 1
+        },
         ..fixture.messages[0].clone()
     };
     let registry = fixture.registry.clone();
@@ -1924,6 +1934,58 @@ fn an_accepted_handover_does_not_wait_for_the_registry_lock() {
         .unwrap();
     fixture.courier.retry_claim_settlements(due);
     assert_eq!(fixture.courier.deferred_deadline(due), None);
+    fixture
+        .registry
+        .lock()
+        .unwrap()
+        .recover_conversation_claims(uuid::Uuid::new_v4())
+        .unwrap();
+    assert_eq!(fixture.states(), fixture.all(State::Delivered));
+}
+
+#[test]
+fn a_courier_that_stops_settles_what_a_conversation_took() {
+    assert_settled_at_the_end(|fixture| {
+        fixture.courier.0.state.lock().unwrap().stopped = true;
+    });
+}
+
+#[test]
+fn a_courier_whose_host_is_gone_settles_what_a_conversation_took() {
+    assert_settled_at_the_end(|fixture| {
+        fixture.host = crate::host::service::test_host();
+        assert!(fixture.courier.0.host.upgrade().is_none());
+    });
+}
+
+/// The courier saves what a conversation took also where `end` ends it before
+/// storage that was busy is asked again.
+fn assert_settled_at_the_end(end: impl FnOnce(&mut Delivering)) {
+    let mut fixture = Delivering::new(&["Accepted"]);
+    let now = super::super::now();
+    let claim = fixture
+        .registry
+        .lock()
+        .unwrap()
+        .deliver_messages(
+            &[fixture.messages[0].id],
+            fixture.session,
+            now,
+            fixture.courier.0.claim_epoch,
+        )
+        .unwrap();
+    let settlement = ClaimSettlement {
+        claim,
+        outcome: ClaimOutcome::KeepDelivered,
+    };
+    fixture
+        .courier
+        .queue_claim_retries([settlement], true, now + 60_000);
+    end(&mut fixture);
+    fixture.courier.run_with(
+        || Ok(()),
+        |_| panic!("a courier that ended delivers nothing"),
+    );
     fixture
         .registry
         .lock()
