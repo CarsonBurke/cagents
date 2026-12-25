@@ -1103,6 +1103,113 @@ fn a_message_that_resumed_an_agent_or_was_answered_says_so_beside_its_finish() {
     );
 }
 
+/// A prompt an agent took was sent, whatever the command that waited for its
+/// answer ended with: "Not sent" has it sent, and paid for, again.
+#[test]
+fn a_waited_prompt_whose_wait_fails_still_reads_as_sent() {
+    let failed = |id: &str, command: &str, said: &str| {
+        let mut item = running_command(id, command);
+        if let ItemContent::Command {
+            status,
+            exit_code,
+            output,
+            ..
+        } = &mut item.content
+        {
+            *status = ToolStatus::Failed;
+            *exit_code = Some(4);
+            *output = said.into();
+        }
+        item
+    };
+    let read =
+        |item: &chat::Item| Coordinated::of(chat::coordination::recognize(item, Provider::Claude));
+    let prompt = "cagents agent send 1a2b3c4d --wait 'Fix the build'";
+    let id = "1a2b3c4d-0000-4000-8000-000000000001";
+    let lost = format!(
+        "cagents: The background service closed the connection{}{id} run {id} with idempotency key \"k\"; recover with cagents agent wait {id}",
+        crate::control::transcript_output::WORK_ACCEPTED
+    );
+    let run = "agent 1a2b3c4d (codex) run 5e6f7a8b";
+    for (output, text, tone) in [
+        (
+            format!("{run} Failed\n\nThe build is broken."),
+            "Failed",
+            Tone::Error,
+        ),
+        (
+            format!("{run} Running (wait timed out)"),
+            "No answer yet",
+            Tone::Warning,
+        ),
+        (
+            format!(
+                "{run} Running\n\nMessages arrived while waiting:\n\nab12  from the user\n  hi"
+            ),
+            "No answer yet",
+            Tone::Warning,
+        ),
+        (
+            format!("{run} Waiting"),
+            "Waiting for an answer",
+            Tone::Plain,
+        ),
+        (lost.clone(), "No answer yet", Tone::Warning),
+    ] {
+        let item = failed("waited", prompt, &output);
+        let coordinated = read(&item);
+        let step = coordinated.step();
+        let Kind::Message(message) = &step.reading.kind else {
+            panic!("a message");
+        };
+        let (status, printed) = reported(&item, step);
+        assert_eq!(status, ToolStatus::Failed);
+        let state = message_state(&step.reading, message, status, printed);
+        assert_eq!((state.text.as_ref(), state.tone), (text, tone), "{output}");
+    }
+
+    // Folded with others, a run that failed is not a message that didn't go.
+    let items = [
+        failed("failed", prompt, &format!("{run} Failed\n\nNo.")),
+        failed("late", prompt, &format!("{run} Running (wait timed out)")),
+        failed("refused", prompt, "cagents: No such agent 1a2b3c4d"),
+    ];
+    let sent: Vec<Coordinated> = items.iter().map(read).collect();
+    let group = MessageRun::of(
+        items
+            .iter()
+            .zip(&sent)
+            .map(|(item, coordinated)| (item, coordinated.step())),
+        &|_| None,
+    )
+    .expect("messages");
+    assert!(group.count.starts_with("2 of 3"), "{}", group.count);
+    assert_eq!(group.state.text, "1 failed · 1 no answer yet");
+    assert_eq!(group.status, Some(disclosure::Status::PartlyFailed));
+
+    // An agent started and waited for is at work once the wait gives up.
+    let (runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
+    for output in [format!("{run} Running (wait timed out)"), lost] {
+        let item = failed(
+            "spawned",
+            "cagents agent spawn --wait 'Fix the build'",
+            &output,
+        );
+        let coordinated = read(&item);
+        let step = coordinated.step();
+        let Kind::Spawn(spawn) = &step.reading.kind else {
+            panic!("a launch");
+        };
+        let (status, printed) = reported(&item, step);
+        let row = runtime.spawn_row(step, spawn, status, printed);
+        assert_eq!(
+            (row.verb.as_ref(), row.state.text.as_ref()),
+            ("Started", "No answer yet"),
+            "{output}"
+        );
+    }
+}
+
 /// #8210: a folded group of messages counts how the messages that went
 /// stand, in whole counts that fit a row's state, the verb counting the
 /// one not sent and the leading glyph marking it; its accessible name

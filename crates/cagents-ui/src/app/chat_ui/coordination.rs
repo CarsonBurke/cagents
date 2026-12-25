@@ -955,6 +955,8 @@ impl MessageRun {
         let mut bodies = Vec::new();
         let mut agents: Vec<Agent> = Vec::new();
         let mut states = Vec::new();
+        // Those the verb does not already count as not sent.
+        let mut rest = Vec::new();
         let mut each = Vec::new();
         // How many messages did not go and how many agents they were for.
         let (mut unsent, mut missed) = (0, 0);
@@ -973,8 +975,12 @@ impl MessageRun {
             let state = unreached(step, status, output, behind)
                 .unwrap_or_else(|| message_state(reading, message, status, output));
             going = Some((&item.id, behind || status == ToolStatus::Running));
-            let gone = went(&state);
+            // A run that failed had its message all the same.
+            let gone = left_run(reading).is_some() || went(&state);
             each.push((recipient(message, reading, listed).plain(), state.clone()));
+            if gone || state.tone != Tone::Error {
+                rest.push(state.clone());
+            }
             states.push(state);
             // Compared whole, as the agent wrote them: messages that open
             // alike and differ further on are not one message.
@@ -1091,12 +1097,7 @@ impl MessageRun {
         // them, so the state's words go to how the rest stand; the tooltip
         // says which went to whom.
         let state = if status == Some(disclosure::Status::PartlyFailed) {
-            rollup(
-                states
-                    .into_iter()
-                    .filter(|state| state.tone != Tone::Error)
-                    .collect(),
-            )
+            rollup(rest)
         } else {
             rollup(states)
         };
@@ -1231,6 +1232,28 @@ fn count_terms(counted: &[(RowStatus, usize)]) -> impl Iterator<Item = String> +
     })
 }
 
+/// The run a `cagents` command of `reading` started or addressed, by which its
+/// message reached the agent whatever the command itself ended with.
+fn left_run(reading: &Coordination) -> Option<&Run> {
+    reading.outcome.run.as_ref().filter(|_| reading.cli)
+}
+
+/// How `run` stands once the command that waited on it failed with `output`:
+/// as the run does, but for one still at work, on which only the wait ended.
+fn after_wait(run: &Run, reading: &Coordination, output: &str) -> RowStatus {
+    match run.state {
+        None | Some(State::Accepted | State::Running) => RowStatus {
+            detail: Some("The wait ended before the agent answered; its work goes on.".to_owned()),
+            ..RowStatus::warning("No answer yet")
+        },
+        Some(State::Failed) => RowStatus {
+            detail: Some(failure(reading, output).to_owned()).filter(|why| !why.is_empty()),
+            ..run_status(run)
+        },
+        Some(_) => run_status(run),
+    }
+}
+
 /// How a message stands, as its row's status: sending, waiting for an
 /// answer, how it arrived, or why it was not sent.
 fn message_state(
@@ -1264,9 +1287,13 @@ fn message_state(
             detail: Some(failure(reading, output).to_owned()).filter(|why| !why.is_empty()),
             ..RowStatus::plain("Denied", disclosure::Mark::Denied)
         },
-        (ToolStatus::Failed | ToolStatus::Stopped, _) => RowStatus {
-            detail: Some(failure(reading, output).to_owned()).filter(|why| !why.is_empty()),
-            ..RowStatus::error("Not sent")
+        (ToolStatus::Failed | ToolStatus::Stopped, _) => match left_run(reading) {
+            // The agent has it; what failed is its work, or the wait for it.
+            Some(run) => after_wait(run, reading, output),
+            None => RowStatus {
+                detail: Some(failure(reading, output).to_owned()).filter(|why| !why.is_empty()),
+                ..RowStatus::error("Not sent")
+            },
         },
         // It went, and there is an answer to read: the word says so beside
         // the finish, as "delivered" would not.
@@ -2632,7 +2659,9 @@ impl Runtime {
         };
         // A session the CLI refused to send to may not exist, so there is
         // no way into it; the row's detail gives the reason and the command.
-        let refused = status == ToolStatus::Failed && reading.outcome.receipt.is_none();
+        let refused = status == ToolStatus::Failed
+            && reading.outcome.receipt.is_none()
+            && left_run(reading).is_none();
         let open = match (listed.as_slice(), &recipient_whole.session) {
             ([agent], _) => Some(Opens::Subagent(agent.id.clone())),
             (_, Some(session)) if recipient_whole.live && !refused => {
@@ -3200,9 +3229,13 @@ impl Runtime {
                     }),
                     ..RowStatus::error("")
                 },
-                ToolStatus::Failed => RowStatus {
-                    detail: Some(failure(reading, output).to_owned()).filter(|why| !why.is_empty()),
-                    ..RowStatus::error("Failed").quiet()
+                ToolStatus::Failed => match left_run(reading) {
+                    Some(run) => after_wait(run, reading, output),
+                    None => RowStatus {
+                        detail: Some(failure(reading, output).to_owned())
+                            .filter(|why| !why.is_empty()),
+                        ..RowStatus::error("Failed").quiet()
+                    },
                 },
                 // Completing the launch does not complete the agent it left
                 // running: say how it stands, or, where nothing tells, only

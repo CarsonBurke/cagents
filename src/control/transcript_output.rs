@@ -35,7 +35,24 @@ fn read_placed_in(named: &str) -> Option<PlacedIn> {
 }
 /// The heading of the messages that ended a wait early.
 pub const ARRIVED: &str = "Messages arrived while waiting:";
-/// The run in the acceptance or status line printed by the CLI.
+/// What a failed wait for an accepted run says of it, after why it failed:
+/// `…; work was accepted as agent AGENT run RUN …`.
+pub const WORK_ACCEPTED: &str = "; work was accepted as agent ";
+
+/// The run a failed wait left behind, whose error is `line`.
+#[cfg(any(test, feature = "ui", feature = "test-support"))]
+fn read_work_accepted(line: &str) -> Option<crate::chat::coordination::Run> {
+    let (_, accepted) = line.split_once(WORK_ACCEPTED)?;
+    let (agent, _) = accepted.split_once(" run ")?;
+    let agent: crate::model::AgentId = agent.parse().ok()?;
+    Some(crate::chat::coordination::Run {
+        agent: crate::agent_execution::mailbox::short(agent),
+        ..Default::default()
+    })
+}
+
+/// The run in the acceptance or status line printed by the CLI, or in the
+/// error of a wait that lost it.
 #[cfg(any(test, feature = "ui", feature = "test-support"))]
 pub fn read_run(output: &str) -> Option<crate::chat::coordination::Run> {
     let head = output.lines().next()?;
@@ -58,6 +75,9 @@ pub fn read_run(output: &str) -> Option<crate::chat::coordination::Run> {
             placed_in,
             ..Default::default()
         });
+    }
+    if let Some(lost) = read_work_accepted(head) {
+        return Some(lost);
     }
     let (agent, rest_of_head) = head.strip_prefix("agent ")?.split_once(' ')?;
     let (provider, after_run) = rest_of_head.split_once(" run ")?;

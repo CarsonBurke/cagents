@@ -271,6 +271,13 @@ fn accepted_wait_recovery_keeps_device_routing_and_original_error_details() {
             );
             assert_eq!(error.kind, "protocol");
             assert!(error.message.starts_with("original observation failure;"));
+            // A chat showing the command reads back that the work went ahead.
+            let read = read_run(&format!("cagents: {}", error.message)).unwrap();
+            assert_eq!(
+                read.agent,
+                cagents::agent_execution::mailbox::short(accepted.agent.id)
+            );
+            assert_eq!(read.state, None);
             let details = error.details.unwrap();
             assert_eq!(details["acceptance"]["device"], device);
             assert_eq!(details["acceptance"]["run"], json!(accepted.run));

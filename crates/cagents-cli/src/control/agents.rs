@@ -3,7 +3,7 @@ use super::*;
 use cagents::control::grammar::agents::*;
 #[cfg(test)]
 use cagents::control::transcript_output::read_run;
-use cagents::control::transcript_output::{ARRIVED, PLACED_IN, PlacedIn};
+use cagents::control::transcript_output::{ARRIVED, PLACED_IN, PlacedIn, WORK_ACCEPTED};
 use cagents::{
     agent_execution::{
         Accepted, Agent, Authority, Control, Destination, HostedSession, Operation, Placement,
@@ -2858,7 +2858,7 @@ fn accepted_wait_error(
     );
     error.details = Some(Value::Object(details));
     error.message = format!(
-        "{}; work was accepted as agent {} run {} with idempotency key {key:?}; recover with cagents --device={device} agent wait {}; repeat the submission only with the same idempotency key",
+        "{}{WORK_ACCEPTED}{} run {} with idempotency key {key:?}; recover with cagents --device={device} agent wait {}; repeat the submission only with the same idempotency key",
         error.message, accepted.agent.id, accepted.run.id, accepted.run.id
     );
     error
