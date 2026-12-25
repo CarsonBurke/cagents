@@ -2593,6 +2593,17 @@ class Evidence(EvidenceFixture):
         self.run_tool("drive", "click", "Undo")
         self.assertFalse(failed.exists())
 
+    def test_text_found_before_the_whole_window_is_read_counts_as_found(self) -> None:
+        self.built()
+        self.run_tool("start", "after")
+        (self.logs / "observe-large").touch()
+        # Like `grep -q`, this stops reading long before the end.
+        looked = subprocess.run(["bash", "-o", "pipefail", "-c", '"$@" drive observe | head -c 9', "look",
+                                 str(SCRIPT), "--task", str(self.task)],
+                                env=self.env, capture_output=True, text=True, timeout=HANG_GUARD)
+        self.assertEqual((looked.returncode, looked.stdout, looked.stderr), (0, '{"window"', ""))
+        self.run_tool("stop")
+
     def test_start_names_every_busy_slot(self) -> None:
         self.built()
         second = Path(f"{self.native_lock}.1")
@@ -2658,6 +2669,7 @@ class Evidence(EvidenceFixture):
         self.assertEqual(self.run_tool("shot", "bad/name", check=False).returncode, 2)
         self.run_tool("shot", "empty-state")
         self.assertEqual(len((self.task / "shots" / "manifest.tsv").read_text().splitlines()), 1)
+        self.assertEqual((self.task / "session" / "taken").read_text(), "after-empty-state.webp\n" * 2)
         self.assertIn("-quality 92", (self.logs / "magick").read_text().splitlines()[-1])
         self.run_tool("shot", "edges", "--lossless")
         self.assertIn("-define webp:lossless=true",
@@ -2761,6 +2773,27 @@ class Evidence(EvidenceFixture):
         self.run_tool("start", "before")
         self.assertTrue((fixture / "home" / "seeded").exists())
         self.assertFalse((fixture / "home" / "changed-during-after").exists())
+
+    def test_a_seed_that_cannot_be_copied_leaves_the_last_one(self) -> None:
+        self.built("before")
+        self.run_tool("start", "before")
+        (self.task / "fixture" / "home" / "seeded").write_text("data")
+        self.run_tool("stop")
+        self.run_tool("save-seed")
+        # A disk that fills up partway.
+        write_executable(self.bin / "cp", """
+            #!/bin/sh
+            for destination; do :; done
+            mkdir -p "$destination"
+            echo "cp: No space left on device" >&2
+            exit 1
+        """, self.logs)
+        failed = self.run_tool("save-seed", check=False)
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        self.assertIn("any seed saved before is still there", failed.stderr)
+        self.assertEqual((self.task / "fixture-seed" / "home" / "seeded").read_text(), "data")
+        self.assertTrue((self.task / "fixture-seed.home").read_text().strip())
+        self.assertFalse((self.task / "fixture-seed.new").exists())
 
     def test_seed_device_gives_one_device_a_workspace_and_keeps_the_rest(self) -> None:
         checkout = self.checkout("after")
@@ -3715,7 +3748,9 @@ REMOTE_TOOL = """
                 sleep 0.2; echo "native slots: 3 free of 3" ;;
         shot) printf '%s\\n' "$*" > "$task/shot-arguments"
               printf 'webp' > "$task/shots/$(cat "$task/side")-$2.webp"
-              printf '%s\\tREV\\n' "$(cat "$task/side")-$2.webp" >> "$task/shots/manifest.tsv" ;;
+              printf '%s\\tREV\\n' "$(cat "$task/side")-$2.webp" >> "$task/shots/manifest.tsv"
+              mkdir -p "$task/session"
+              printf '%s\\n' "$(cat "$task/side")-$2.webp" >> "$task/session/taken" ;;
         build) [ ! -e "$task/build-fails" ] || exit 1
                if [ "$2" = before ] && [ -p "$STUB_LOG/hold-before" ]; then
                    echo 'before build ready'
@@ -4718,6 +4753,27 @@ class RemoteEvidence(unittest.TestCase):
         self.assertEqual(local.read_text(), "masked")
         self.assertEqual((self.task / "shots" / "before-home.webp").read_text(), "webp")
 
+    def test_a_pair_says_which_pictures_it_did_not_take(self) -> None:
+        checkout = self.checkout("after", {"src.rs": "\n"})
+        steps = self.root / "steps.sh"
+        shots = self.task / "shots"
+        arguments = ("pair", "--before", str(checkout), "--after", str(checkout), "--steps", str(steps))
+        steps.write_text("evidence shot menu\nevidence shot list\n")
+        self.assertIn(f"shots in {shots}; taken by this run: after-list.webp, after-menu.webp, before-list.webp, "
+                      "before-menu.webp\n", self.run_tool(*arguments).stdout)
+        # The same picture taken again is this run's; one edited since is not.
+        (shots / "before-list.webp").write_text("masked")
+        steps.write_text("evidence shot list\n")
+        self.assertIn(f"shots in {shots}; taken by this run: after-list.webp; from before it: after-menu.webp, "
+                      "before-list.webp, before-menu.webp\n", self.run_tool(*arguments).stdout)
+        self.assertEqual((shots / "before-list.webp").read_text(), "masked")
+        self.assertTrue((shots / "after-menu.webp").exists(), "another steps file's shots stay")
+        steps.write_text("exit 3\n")
+        failed = self.run_tool(*arguments, check=False)
+        self.assertEqual(failed.returncode, 3)
+        self.assertIn(f"shots in {shots}; taken by this run: none; from before it: after-list.webp, after-menu.webp, "
+                      "before-list.webp, before-menu.webp\n", failed.stderr)
+
     def test_cli_arguments_name_the_fixture_on_the_host(self) -> None:
         checkout = self.checkout("after", {"src.rs": "\n"})
         self.run_tool("build", "after", str(checkout))
@@ -4773,9 +4829,20 @@ class RemoteEvidence(unittest.TestCase):
                          {"after-first.webp", "after-steps-stopped.webp", "before-first.webp", "before-last.webp"})
         self.assertEqual((self.task / "shots" / "steps.tsv").read_text(),
                          "after\t1\tclick missing button\nbefore\t0\t\n")
-        # The next run reports only its own shots.
+        # The next run reports only its own shots, and keeps one edited here,
+        # which it says it didn't take.
+        shots = self.task / "shots"
+        (shots / "before-first.webp").write_text("masked")
         steps.write_text("evidence shot last\n")
-        self.run_tool(*arguments)
+        self.assertIn(f"shots in {shots}; taken by this run: after-last.webp, before-last.webp; "
+                      "from before it: before-first.webp\n", self.run_tool(*arguments).stdout)
+        self.assertEqual({path.name for path in shots.glob("*.webp")},
+                         {"after-last.webp", "before-first.webp", "before-last.webp"})
+        self.assertEqual((shots / "before-first.webp").read_text(), "masked")
+        earlier, = (self.task / "earlier").iterdir()
+        self.assertEqual({path.name for path in (earlier / "shots").glob("*.webp")},
+                         {"after-first.webp", "after-steps-stopped.webp", "before-last.webp"})
+        self.assertEqual((earlier / "raw" / "before-first.webp").read_text(), "webp")
         self.assertEqual((self.task / "shots" / "steps.tsv").read_text(), "after\t0\t\nbefore\t0\t\n")
         self.assertEqual((self.task / "shots" / "manifest.tsv").read_text(),
                          "after-last.webp\tREV\nbefore-last.webp\tREV\n")
@@ -5195,6 +5262,9 @@ class RemoteEvidence(unittest.TestCase):
         refused = self.run_tool(*arguments, check=False)
         self.assertIn("another pair is running", refused.stderr)
         source.write_text("old\n")
+        # And the same pair compiled otherwise.
+        refused = self.run_tool(*arguments, check=False, extra={"RUSTFLAGS": "-C force-frame-pointers=yes"})
+        self.assertIn("another pair is running", refused.stderr)
         again = subprocess.Popen(
             [str(SCRIPT), "--remote", "buildhost", "--task", str(self.task), *arguments],
             env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)

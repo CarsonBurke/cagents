@@ -1087,24 +1087,34 @@ fn accepted_wait_errors_retain_original_receipts_without_resubmission() {
             None,
             Some("same key 'quoted' \"double\" $(literal); `data`"),
         ] {
-            for behavior in [AcceptedWait::CodedError, AcceptedWait::Disconnect] {
-                let (output, acceptance) =
-                    accepted_wait_output(spawn, supplied_key, true, behavior);
-                assert_eq!(output.exit_code, Some(1));
-                assert!(output.stdout.is_empty());
-                let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
-                assert_eq!(error["ok"], false);
-                assert_eq!(error["error"]["details"]["acceptance"], acceptance);
-                let expected_kind = if matches!(behavior, AcceptedWait::CodedError) {
-                    assert_eq!(error["error"]["details"]["code"], "invalid_request");
-                    assert_eq!(error["error"]["details"]["retryable"], true);
-                    "protocol"
-                } else {
-                    "connection"
-                };
-                assert_eq!(error["error"]["kind"], expected_kind);
-            }
+            let (output, acceptance) =
+                accepted_wait_output(spawn, supplied_key, true, AcceptedWait::CodedError);
+            assert_eq!(output.exit_code, Some(1));
+            assert!(output.stdout.is_empty());
+            let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+            assert_eq!(error["ok"], false);
+            assert_eq!(error["error"]["details"]["acceptance"], acceptance);
+            assert_eq!(error["error"]["details"]["code"], "invalid_request");
+            assert_eq!(error["error"]["details"]["retryable"], true);
+            assert_eq!(error["error"]["kind"], "protocol");
         }
+    }
+}
+
+/// The daemon may only be on its way back, and the work goes on without it.
+#[test]
+fn an_accepted_wait_that_loses_its_daemon_ends_at_its_own_timeout() {
+    for spawn in [false, true] {
+        let (output, acceptance) =
+            accepted_wait_output(spawn, None, true, AcceptedWait::Disconnect);
+        assert_eq!(output.exit_code, Some(3));
+        let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(response["data"]["timed_out"], true);
+        assert_eq!(response["data"]["run"]["id"], acceptance["run"]["id"]);
+        assert_eq!(
+            response["data"]["idempotency_key"],
+            acceptance["idempotency_key"]
+        );
     }
 }
 

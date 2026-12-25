@@ -119,7 +119,7 @@ pub(in crate::host) struct LimitWait {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::host) struct AutomationWait {
     pub cause: Cause,
-    /// When a provider without capacity is asked again.
+    /// When a provider without capacity, or out of reach, is asked again.
     pub again_ms: Option<u64>,
 }
 
@@ -153,6 +153,13 @@ impl LimitWait {
     pub(in crate::host) fn waits_for_usage(&self) -> bool {
         self.automation
             .is_none_or(|automation| automation.cause == Cause::Usage)
+    }
+
+    /// Whether it goes on under its own account whatever the others have left,
+    /// as what stopped it would stop it under any.
+    pub(in crate::host) fn stays_on_account(&self) -> bool {
+        self.automation
+            .is_some_and(|automation| automation.cause == Cause::Connection)
     }
 
     /// When the conversation can go on, as far as that is known.

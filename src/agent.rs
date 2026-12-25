@@ -18,7 +18,7 @@ pub use claude::transcript_exists as claude_transcript_exists;
 pub use claude::{
     TranscriptError as ClaudeTranscriptError, transcript_for_start as claude_transcript_for_start,
 };
-mod codex;
+pub mod codex;
 #[cfg(feature = "host")]
 pub use codex::archived_rollout as codex_archived_rollout;
 #[cfg(any(feature = "ui", feature = "host"))]

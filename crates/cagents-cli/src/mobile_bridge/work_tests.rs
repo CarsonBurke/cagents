@@ -1899,7 +1899,7 @@ fn the_remembered_model_is_offered_only_while_the_provider_lists_it() {
     let offered = claude(&computer);
     assert_eq!((offered.model, offered.reasoning), (None, None));
     let said = offered.model_replaced.unwrap();
-    assert!(said.contains("no longer offers opus"), "{said}");
+    assert!(said.contains("doesn't list opus"), "{said}");
 }
 
 /// The phone offers what the account it would start on lists, not whichever

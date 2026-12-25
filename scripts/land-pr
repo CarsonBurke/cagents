@@ -2,7 +2,16 @@
 """Squash-merge a reviewed pull request.
 
   scripts/land-pr PR [-R OWNER/REPO] [--expect-head SHA | --update] [--dry-run] [--allow-restore]
-                  [--allow-red-main]
+                  [--allow-red-main] [--allow-same-name] [--during-hold NAME]
+
+While landings are held, it refuses and says why. A hold is a setting of this
+repository, which all its worktrees share:
+
+  git config --local cagents.landingHold "ui-build: main's UI doesn't compile; only its repair lands"
+  git config --local --unset-all cagents.landingHold
+
+Its name is what stands before the first colon. --during-hold ui-build lands a
+PR the reason lets through; a later hold needs its own name.
 
 No CI runs on pull requests, and nothing here waits for any: main is what CI
 builds and tests, several landings at once when they come quickly. What this
@@ -13,7 +22,8 @@ the current main must also pass scripts/check-older-clients and, when it changes
 what they cover, scripts/check-protocol-contract against that main: main's own
 runs skip commits, so they could miss a protocol number that two PRs both took.
 Nor may it add a link that scripts/check-docs-links finds broken, which would
-stop the website deploying. Nor may it add a problem that scripts/script-contracts
+stop the website deploying. Nor may it define a Rust item twice, as two PRs that add the same name do,
+unless --allow-same-name says the two can't meet. Nor may it add a problem that scripts/script-contracts
 verify, the fixture home inventory or scripts/check-credential-guard reports and
 main doesn't have. These three run from the merged tree, so this executes the
 branch's version of them, with --dry-run too: without this shell's tokens or
@@ -58,6 +68,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import signal
 import stat
@@ -72,6 +83,7 @@ SCRIPTS = str(Path(__file__).resolve().parent)
 if SCRIPTS not in sys.path:
     sys.path.insert(0, SCRIPTS)
 import landing_checks
+import rust_items
 import script_loader
 import script_reads
 
@@ -100,6 +112,8 @@ LINK_SETTLE = 5
 # How far back in main's history a PR's content counts as a restore.
 RESTORE_WINDOW = 300
 CONFLICT, HEAD_MOVED, REFUSED = 3, 4, 5
+# The setting that holds every landing from this repository: "NAME: why".
+HOLD = "cagents.landingHold"
 # Variables that would point git at another repository than the one asked for.
 GIT_LOCATION = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
                 "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX")
@@ -187,6 +201,21 @@ def origin_repository(root):
     url = git(root, "remote", "get-url", "origin", check=False).stdout.strip()
     match = re.search(r"github\.com[:/]([\w.-]+)/([\w.-]+?)(\.git)?/?$", url)
     return f"{match[1]}/{match[2]}" if match else None
+
+
+def check_hold(root, during=None):
+    """Refuse while landings are held, unless DURING names that hold."""
+    # The repository's own configuration, which linked worktrees read too.
+    read = git(root, "config", "--local", "--get", HOLD, check=False)
+    if read.returncode not in (0, 1):  # 1: not set.
+        raise Stop(1, f"cannot read {HOLD}: {read.stderr.strip()}")
+    why = " ".join(read.stdout.split())
+    name = why.partition(":")[0].strip()
+    if not why or during == name:
+        return
+    other = f", not {during}" if during is not None else ""
+    raise Stop(REFUSED, f"landings are held{other}: {why}\n"
+               f"Land when the hold is gone. If its reason lets this PR through, pass --during-hold {shlex.quote(name)}")
 
 
 # ---- Commit message -------------------------------------------------------
@@ -1113,6 +1142,66 @@ def docs_problems(root, tree, base):
     return [problem for problem in found if problem not in known]
 
 
+def defined_twice(root, tree, base):
+    """The Rust items that TREE defines twice and main's BASE doesn't.
+
+    Two PRs that add the same name merge cleanly, so only the merged tree shows
+    it. See scripts/rust_items.py for what this can tell."""
+    paths = [path for path in git(root, "diff-tree", "-r", "-z", "--name-only", "--diff-filter=d", base, tree, "--",
+                                  "src/*.rs", "crates/*.rs").stdout.split("\0") if path]
+    after, before = (tree_files(root, revision, paths) for revision in (tree, base))
+    said = []
+    added = collections.defaultdict(lambda: collections.defaultdict(set))  # crate -> type -> the methods added
+    for path, text in list(after.items()):
+        known = before.get(path, "")
+        for same in rust_items.repeated(known, text):
+            said.append(f"`{same[0].name}` at {path}:{' and '.join(str(item.line) for item in same)}")
+        if crate := re.match(r"(?:crates/[^/]+/)?src/", path):
+            had = rust_items.methods(known)
+            for key, lines in rust_items.methods(text).items():
+                if len(lines) > len(had.get(key, ())):
+                    added[crate[0]][key[1]].add(key[2])
+
+    def read(*paths):
+        missing = [path for path in paths if path not in after]
+        after.update(dict.fromkeys(missing, "") | tree_files(root, tree, missing))
+        return [after[path] for path in paths]
+
+    def files_by_name(crate, pattern):
+        """The crate's files with a match of PATTERN, by the last word in the match."""
+        found = collections.defaultdict(set)
+        for line in git(root, "grep", "-aHoE", "--null", pattern, tree, "--", f"{crate}*.rs", check=False).stdout.splitlines():
+            path, _, match = line.partition("\0")
+            found[re.findall(r"\w+", match)[-1]].add(path.partition(":")[2])
+        return found
+
+    for crate, types in sorted(added.items()):
+        blocks = files_by_name(crate, r"^ *impl (\w+::)*\w+ \{")
+        definitions = files_by_name(crate, r"\b(struct|enum|union|type) (r#)?\w+")
+        for owner, names in sorted(types.items()):
+            paths = sorted(blocks[owner])
+            one_of = re.compile(rf"\b({'|'.join(sorted(names))})\b")
+            places = collections.defaultdict(list)  # (where the type is, method) -> where it stands
+            homes = None
+            for path, text in zip(paths, read(*paths)):
+                for (inner, type_name, name), lines in rust_items.methods(text).items() if one_of.search(text) else ():
+                    if type_name != owner or name not in names:
+                        continue
+                    if homes is None:
+                        files = sorted(definitions[owner])
+                        homes = {rust_items.module(file, within) for file, text in zip(files, read(*files))
+                                 for within in rust_items.types(text, owner)}
+                    home = rust_items.home(rust_items.module(path, inner), homes)
+                    if home is not None:
+                        places[home, name] += ((path, line) for line in lines)
+            for (_, name), at in sorted(places.items()):
+                # Files that a cfg may leave out one without the other needn't meet.
+                if len(at) > 1 and len({frozenset(rust_items.conditional_modules(path, lambda parent: read(parent)[0]))
+                                        for path, _ in at}) == 1:
+                    said.append(f"`{owner}::{name}` at {' and '.join(f'{path}:{line}' for path, line in at)}")
+    return said
+
+
 def sweep_trees():
     """Remove this user's trees that a killed landing couldn't."""
     for left in Path(TREE_DIRECTORY).glob("land-pr-tree-*"):
@@ -1261,7 +1350,7 @@ def check_whole_tree(root, number, tree, base):
                    "in, mend this and push:\n" + "\n".join(refusals))
 
 
-def check_merged_tree(root, number, target):
+def check_merged_tree(root, number, target, allow_same_name=False):
     base = fetch_main(root)
     tree, _ = merged_tree(root, target, base)
     if tree is None:
@@ -1279,6 +1368,11 @@ def check_merged_tree(root, number, target):
         raise Stop(REFUSED, f"#{number} merged with the current {BASE} breaks a link or section of the guides, "
                    "which stops the website deploying: "
                    f"{'; '.join(problems)}")
+    twice = [] if allow_same_name else defined_twice(root, tree, base)
+    if twice:
+        raise Stop(REFUSED, f"#{number} merged with the current {BASE} defines the same name twice, which doesn't "
+                   f"compile: {'; '.join(twice)}. Merge {BASE} into the branch and rename or reuse one. If they can't "
+                   "meet, as for two systems, pass --allow-same-name")
     check_whole_tree(root, number, tree, base)
     return None
 
@@ -1411,7 +1505,8 @@ def merge(repository, number, head, title, body):
     return json.loads(result.stdout).get("sha", "")
 
 
-def merge_after_base_moved(root, repository, number, head, title, body, error):
+def merge_after_base_moved(root, repository, number, head, title, body, error, during_hold=None,
+                           allow_same_name=False):
     """Merge once more after main moved during the merge, still pinned to HEAD.
 
     None when the PR now conflicts with main, for the conflict path to handle.
@@ -1426,9 +1521,10 @@ def merge_after_base_moved(root, repository, number, head, title, body, error):
     if pr.get("mergeable_state") == "dirty":
         say(f"#{number} now conflicts with {BASE}")
         return None
-    if check_merged_tree(root, number, head) == "conflict":
+    if check_merged_tree(root, number, head, allow_same_name) == "conflict":
         say(f"#{number} now conflicts with {BASE}")
         return None
+    check_hold(root, during_hold)
     try:
         return merge(repository, number, head, title, body)
     except BaseMoved as again:
@@ -1442,7 +1538,8 @@ def merge_after_base_moved(root, repository, number, head, title, body, error):
 
 
 def land(root, repository, number, update=False, dry_run=False, allow_restore=False,
-         expect_head=None, allow_red_main=False):
+         expect_head=None, allow_red_main=False, during_hold=None, allow_same_name=False):
+    check_hold(root, during_hold)
     superseded = set()
     fixes = []
     with landing_lock(root, repository, number):
@@ -1465,6 +1562,7 @@ def land(root, repository, number, update=False, dry_run=False, allow_restore=Fa
                 check_accounts(number, pr.get("body") or "", {
                     issue: read for issue, read in closing.items() if issue not in kept})
             dirty = pr.get("mergeable_state") == "dirty"
+            check_hold(root, during_hold)  # Before anything is pushed.
             target = sync(root, branch, head, expect_head is None and (update or dirty), dry_run)
             if dirty and expect_head is not None:
                 raise Stop(CONFLICT, f"GitHub reports #{number} at {head[:12]} conflicting with {BASE}, though Git "
@@ -1477,17 +1575,19 @@ def land(root, repository, number, update=False, dry_run=False, allow_restore=Fa
             if not dry_run and target != head:
                 superseded.add(head)
                 settled(repository, number, target, superseded)
-            if check_merged_tree(root, number, target) == "conflict":
+            if check_merged_tree(root, number, target, allow_same_name) == "conflict":
                 continue
             if dry_run:
                 say(f"dry run: would merge {target[:12]} as:")
                 print(f"\n{title}\n\n{body}\n", flush=True)
                 return 0
+            check_hold(root, during_hold)  # The checks take a while.
             reword_description(repository, number, kept)
             try:
                 merged = merge(repository, number, target, title, body)
             except BaseMoved as error:
-                merged = merge_after_base_moved(root, repository, number, target, title, body, error)
+                merged = merge_after_base_moved(root, repository, number, target, title, body, error,
+                                                during_hold, allow_same_name)
             if merged is None:
                 continue  # Conflicts with the new main: bring it in next round.
             git(root, "fetch", "--quiet", "--no-tags", "origin",
@@ -1515,6 +1615,10 @@ def main(argv=None, root=ROOT):
                         help="land even though it puts back content main replaced or deletes what main added")
     parser.add_argument("--allow-red-main", action="store_true",
                         help="land even though main's tests fail in a lane this PR changes")
+    parser.add_argument("--allow-same-name", action="store_true",
+                        help="land even though it seems to define a Rust item twice, which scripts/rust_items.py can misjudge")
+    parser.add_argument("--during-hold", metavar="NAME",
+                        help="land though landings are held under this name, for a PR the hold's reason lets through")
     args = parser.parse_args(argv)
     if args.number < 1:
         parser.error("PR must be positive")
@@ -1530,7 +1634,8 @@ def main(argv=None, root=ROOT):
         if origin and origin.lower() != repository.lower():
             raise Stop(REFUSED, f"origin is {origin}, not {repository}; run from a checkout of {repository}")
         return land(root, repository, args.number, args.update, args.dry_run,
-                    args.allow_restore, expect_head=args.expect_head, allow_red_main=args.allow_red_main)
+                    args.allow_restore, expect_head=args.expect_head, allow_red_main=args.allow_red_main,
+                    during_hold=args.during_hold, allow_same_name=args.allow_same_name)
     except Stop as stop:
         print(f"land-pr: {stop}", file=sys.stderr, flush=True)
         return stop.status

@@ -595,6 +595,50 @@ fn stops_close_together_are_carried_on_only_so_often() {
     }
 }
 
+/// An agent whose requests vanish tries for many minutes before it gives up,
+/// and is still stopped by one trouble. One over its account is another.
+#[test]
+fn lost_connections_are_one_trouble_however_long_each_try_took() {
+    const MINUTE: u64 = 60 * 1000;
+    let last = |cause, stops| Stopped {
+        stopped_ms: 0,
+        stops,
+        cause: Some(cause),
+        result: ResultSummary::default(),
+        prompt: None,
+        cut: false,
+        counted: true,
+        updated: false,
+    };
+    let lost = last(Cause::Connection, 6);
+    assert!(Cause::Connection.recurs(&lost, (30 + 59) * MINUTE));
+    assert!(!Cause::Connection.recurs(&lost, (30 + 60) * MINUTE));
+    assert!(Cause::Capacity.recurs(&lost, 39 * MINUTE));
+    assert!(!Cause::Usage.recurs(&lost, MINUTE));
+    assert!(!Cause::Connection.recurs(&last(Cause::SignIn, 1), MINUTE));
+}
+
+/// What a provider printed before it crashed may be about something else it
+/// connects to.
+#[test]
+fn a_crash_is_no_lost_connection() {
+    let of = |diagnostic: &str| {
+        let result = ResultSummary {
+            diagnostic: Some(diagnostic.into()),
+            ..Default::default()
+        };
+        Cause::of(Provider::Claude, &result)
+    };
+    let refused = "connect: connection refused";
+    assert_eq!(of(refused), Some(Cause::Connection));
+    assert_eq!(
+        of(&format!(
+            "The provider exited with status 3{LAST_ERROR_OUTPUT}{refused}"
+        )),
+        None
+    );
+}
+
 /// What was sent to carry a run on may have reached its provider, so the next
 /// daemon asks the agent to look at what it did instead of sending it again.
 #[test]
