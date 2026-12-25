@@ -1227,6 +1227,7 @@ mod tests {
                 .read_repository(
                     Path::new("/sidebar-offline/checkout"),
                     &remotes,
+                    &[],
                     false,
                     &CancellationToken::new(),
                 )
