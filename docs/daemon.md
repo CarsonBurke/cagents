@@ -795,11 +795,18 @@ runs could go on after it, is found out on copies before an update is offered:
 
 1. The new version's `cagentsd --try-out DIR` copies the databases, opens the
    copies as a start would, and reads what a start and the windows read. It also
-   saves a copy of the accounts. The daemon that runs goes on; its files are only
-   read.
+   saves a copy of the accounts. Then a daemon of that version starts on the
+   copies, twice, and has to serve a window each time. The daemon that runs goes
+   on; its files are only read.
 2. The installed version's `cagentsd --try-out DIR --back` then opens what the
-   new one left there, reads it, and tries its own changes on further copies of
-   it.
+   new one left there, reads it, tries its own changes on further copies of it,
+   and starts on it in the same way.
+
+A daemon on the copies is `cagentsd --start-in DIR`. The copies name helpers,
+schedules, mail and computers that are real, so it takes no notice of them: what
+would act on them isn't built there. It is killed as soon as it has served. If
+the path of its socket would be too long, it isn't started, which counts against
+no version.
 
 Three databases in the data directory aren't tried:
 `pull-request-memory.sqlite3`, `update-resume.sqlite3`, and the
@@ -811,7 +818,7 @@ the room the databases take, and apart from the data directory. It holds:
 | Path | What |
 |------|------|
 | `DIR/data` | The copies, laid out as in the data directory, and `accounts.toml` from the settings as the version that tried it last saves it. That file is missing if the new version can't read the accounts |
-| `DIR/run` | Reserved for the runtime directory of a start on the copies |
+| `DIR/run` | The runtime directory of a daemon on the copies |
 | `DIR/try-out.json` | Empty until the new version has tried the copies to the end; then its version, the databases it copied (`stores`), those of them it can't open (`unopened`), and the rows its lists leave out because it can't read them, by table and id (`left_out`) |
 
 `--back` needs that file complete and every database it lists. It refuses a new

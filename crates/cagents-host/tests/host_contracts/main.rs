@@ -44,5 +44,6 @@ mod store_maintenance_contract;
 mod switch_contract;
 mod terminal_load_contract;
 mod terminal_metadata_contract;
+mod try_out_contract;
 mod upgrade_inspection_contract;
 mod work_removal_contract;
