@@ -229,6 +229,11 @@ fn argument_limit() -> io::Result<usize> {
 /// `KERN_PROCARGS2` is the argument count, the executable's path, NUL
 /// padding, then `argc` NUL-terminated arguments and the NUL-terminated
 /// environment, which ends at an empty entry or the end of the record.
+///
+/// The kernel reads the arguments from the process's own memory. A program
+/// that renames itself, as Node does for `process.title`, writes the name over
+/// them and fills what is left with NULs, so more empty entries than arguments
+/// can stand before an environment that is still there.
 pub fn parse_arguments(record: &[u8]) -> Option<Arguments> {
     let count = usize::try_from(i32::from_ne_bytes(record.get(..4)?.try_into().ok()?)).ok()?;
     let rest = record.get(4..)?;
@@ -251,7 +256,9 @@ pub fn parse_arguments(record: &[u8]) -> Option<Arguments> {
     if arguments.len() != count {
         return None;
     }
+    let renamed = arguments.last().is_some_and(Vec::is_empty);
     let environment = entries
+        .skip_while(|entry| renamed && entry.is_empty())
         .take_while(|entry| !entry.is_empty())
         .map(<[u8]>::to_vec)
         .collect();
@@ -439,6 +446,26 @@ mod tests {
                 environment: Vec::new(),
             })
         );
+    }
+
+    #[test]
+    fn a_renamed_process_keeps_its_environment() {
+        // `node /opt/bin/claude` after `process.title = "claude"`.
+        let mut record = 2_i32.to_ne_bytes().to_vec();
+        record.extend_from_slice(b"/opt/bin/node\0\0\0");
+        record.extend_from_slice(b"claude\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
+        record.extend_from_slice(b"HOME=/h\0PATH=/bin\0\0\0");
+        let read = parse_arguments(&record).unwrap();
+        assert_eq!(read.arguments, [b"claude".to_vec(), Vec::new()]);
+        assert_eq!(
+            read.environment,
+            [b"HOME=/h".to_vec(), b"PATH=/bin".to_vec()]
+        );
+
+        // An environment the kernel withheld is still not there.
+        let end = record.len() - b"HOME=/h\0PATH=/bin\0\0\0".len();
+        let read = parse_arguments(&record[..end]).unwrap();
+        assert!(read.environment.is_empty());
     }
 
     #[test]

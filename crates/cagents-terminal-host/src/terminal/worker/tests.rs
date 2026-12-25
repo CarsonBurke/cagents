@@ -4857,6 +4857,44 @@ fn foreground_sampling_discovers_shell_exec_without_a_process_group_change() {
     worker.run();
 }
 
+/// Claude under Node writes its title over its arguments, where Darwin reads
+/// them from, and must still be recognized.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_agent_that_renames_its_process_is_recognized() {
+    let directory = tempdir().unwrap();
+    let executable = directory.path().join("claude");
+    agent_sleep_fixture(&executable);
+    let (mut worker, _) = capture_worker_for(LaunchRecipe {
+        unset_environment: Default::default(),
+        program: executable.to_str().unwrap().into(),
+        arguments: vec!["10".into(), "rename".into()],
+        working_directory: directory.path().into(),
+        environment: BTreeMap::new(),
+    });
+    let renamed = |worker: &Worker| {
+        worker
+            .foreground_group()
+            .and_then(|group| crate::process::program_of(group.unsigned_abs()).ok())
+            .is_some_and(|(_, arguments)| arguments.starts_with(b"claude\0"))
+    };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    // Look only once it is renamed: before that it is any other agent.
+    while !renamed(&worker) || worker.observe_agent_process().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "the renamed agent was never recognized; {}",
+            foreground_evidence(&worker)
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(
+        worker.agent_process.as_ref().unwrap().provider,
+        crate::agent::Provider::Claude
+    );
+    worker.run();
+}
+
 #[cfg(target_os = "linux")]
 fn agent_sleep_fixture(path: &std::path::Path) {
     symlink("/bin/sleep", path).unwrap();
@@ -4866,13 +4904,22 @@ fn agent_sleep_fixture(path: &std::path::Path) {
 fn agent_sleep_fixture(path: &std::path::Path) {
     // Darwin hides the environment of its own sleep, and kills a copy signed
     // here: system programs are arm64e, which only Apple may sign. Rust links
-    // with the system compiler, so one is present to build a stand-in.
+    // with the system compiler, so one is present to build a stand-in. Given
+    // a second argument it renames itself `claude`, as Node does for
+    // `process.title`: over its arguments, with NULs for the rest.
     const SOURCE: &str = r#"
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 int main(int argc, char **argv) {
     double seconds = argc > 1 ? atof(argv[1]) : 0;
     struct timespec left = {(time_t)seconds, (long)((seconds - (time_t)seconds) * 1e9)};
+    if (argc > 2) {
+        char title[] = "claude";
+        char *end = argv[argc - 1] + strlen(argv[argc - 1]);
+        memset(argv[0], 0, end - argv[0]);
+        memcpy(argv[0], title, sizeof title);
+    }
     return nanosleep(&left, NULL);
 }
 "#;
