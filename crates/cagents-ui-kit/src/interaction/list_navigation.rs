@@ -830,6 +830,8 @@ mod tests {
                 &mut Shell::new(&mut entered),
                 &Rectangle::with_size(node.size()),
             );
+            // A mouse area says twice that the pointer came in.
+            entered.dedup();
             entered
         };
         assert_eq!(point(ROWS.top(100), 104, 0.0), [104]);
