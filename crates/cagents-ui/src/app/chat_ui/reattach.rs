@@ -1606,6 +1606,37 @@ mod tests {
         }
     }
 
+    /// A daemon the window can use takes the place of one it can't, as after
+    /// Update on a device: it is asked once for the chats, whether its answer
+    /// or its place in the window is heard first.
+    #[test]
+    fn a_usable_daemon_after_an_incompatible_one_is_asked_for_chats_once() {
+        for bound_first in [false, true] {
+            let mut app = test_app();
+            let card = live_chat(&mut app, Some("thread"));
+            attach_only(&mut app, card);
+            bind(&mut app, "first");
+            lose(&mut app, card, Instant::now());
+            drop(app.update(Message::DaemonHealth(Health::Incompatible {
+                since: std::time::SystemTime::now(),
+                actual: 1,
+            })));
+            let due = app.chat_ui.reattach.due(card).expect("an attempt to come");
+            drop(app.pump_reattach(due));
+            assert_eq!(attempt(&app, card), None, "it can't be asked");
+            if bound_first {
+                bind(&mut app, "second");
+                assert_eq!(attempt(&app, card), None);
+                assert_eq!(app.chat_ui.reattach.due(card), None, "the answer asks");
+            }
+            drop(app.update(Message::DaemonHealth(Health::Responsive)));
+            make_attempt(&mut app, card);
+            refuse(&mut app, card, chat::Recovery::DaemonStopped);
+            bind(&mut app, "second");
+            assert!(app.chat_ui.reattach.gave_up(card), "asked once");
+        }
+    }
+
     /// Once the window gave up rejoining a device's chat because the device
     /// is back without its daemon, the reader's Reconnect is a start of
     /// their own: it may start the daemon, unlike the window's attach-only
