@@ -184,6 +184,8 @@ pub(in crate::host) fn install_claude(path: &Path) {
     std::fs::write(path, r#"#!/bin/sh
 set -eu
 printf 'spawn\n' >> "$HOME/../spawns"
+# The account of each, where it isn't the one of the CLI's own home.
+printf '%s\n' "${CLAUDE_CONFIG_DIR:-}" >> "$HOME/../spawn-accounts"
 # The latest provider, which a test can end as a crash ends it.
 printf '%s\n' "$$" > "$HOME/../provider-pid"
 pwd -P >> "$HOME/../directories"
@@ -301,8 +303,13 @@ while IFS= read -r frame; do
             result='{"rate_limits_available":false}'
           fi
           ;;
-        # Records each permission mode it is given.
+        # Records each permission mode it is given. Ends instead under an
+        # account a test spoils, which can't start another from then on.
         *'"subtype":"set_permission_mode"'*)
+          if [ -e "${CLAUDE_CONFIG_DIR:-/nonexistent}/end-at-mode" ]; then
+            mv "$CLAUDE_CONFIG_DIR/end-at-mode" "$CLAUDE_CONFIG_DIR/refuse-start"
+            exit 4
+          fi
           mode=${frame#*'"mode":"'}
           printf '%s\n' "${mode%%'"'*}" >> "$HOME/../permission-modes"
           ;;

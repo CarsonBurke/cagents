@@ -1056,6 +1056,12 @@ impl Registry {
         may_go_on(&self.db, &agent).map_err(Into::into)
     }
 
+    /// Whether a run of `agent` that a usage limit stops would be
+    /// [held](Self::agent_run_is_held), rather than end there.
+    pub(in crate::host) fn agent_goes_on_by_itself(&self, agent: &Agent) -> Result<bool, String> {
+        may_go_on(&self.db, agent).map_err(Into::into)
+    }
+
     /// Whether `agent` has a [held](Self::agent_run_is_held) run.
     pub(in crate::host) fn agent_waits_at_limit(&self, agent: AgentId) -> Result<bool, String> {
         self.db
@@ -1137,13 +1143,44 @@ impl Registry {
         Ok(true)
     }
 
-    /// Ends the held `run` as the usage limit stopped it, or saying that the
-    /// person put its agent away or its automation was paused. False where it
-    /// ended, or went on, meanwhile.
+    /// Ends the held `run` as the usage limit stopped it, with `why` nothing
+    /// could carry it on where that is known, or saying that the person put its
+    /// agent away or its automation was paused. False where it ended, or went
+    /// on, meanwhile.
     pub(in crate::host) fn give_up_held_run(
         &mut self,
         run: RunId,
+        why: Option<&str>,
         now_ms: u64,
+    ) -> Result<bool, String> {
+        self.fail_held_run(run, now_ms, why, |limit, why| match limit {
+            Some(limit) => {
+                let limit = limit.trim().trim_end_matches('.');
+                format!("{limit}. {CUT_NOT_CARRIED_ON}: {why}")
+            }
+            None => format!("{NOT_CARRIED_ON}: {why}"),
+        })
+    }
+
+    /// As [`Self::give_up_held_run`], saying only `why` it can't go on, unless
+    /// someone put its agent away.
+    pub(in crate::host) fn end_held_run(
+        &mut self,
+        run: RunId,
+        why: &str,
+        now_ms: u64,
+    ) -> Result<bool, String> {
+        self.fail_held_run(run, now_ms, Some(why), |_, why| why.into())
+    }
+
+    /// Ends the held `run`. `says` makes what it says of the limit that stopped
+    /// it and of `why` it can't go on.
+    fn fail_held_run(
+        &mut self,
+        run: RunId,
+        now_ms: u64,
+        why: Option<&str>,
+        says: impl FnOnce(Option<&str>, &str) -> String,
     ) -> Result<bool, String> {
         let agent = read_agent(&self.db, super::read_agent_run(&self.db, run)?.agent)?;
         let put_away = self.how_put_away(&agent)?;
@@ -1155,28 +1192,34 @@ impl Registry {
             return Ok(false);
         }
         let over = why_over(&tx, &agent)?;
-        let (settler, diagnostic) = match stopped(&tx, run)? {
-            // One cut off mid-work still needs someone to look at what it did.
-            Some(stopped) if stopped.cut => (Settler::Daemon, over.map(String::from)),
-            stopped => {
-                let said = put_away.map(String::from).or_else(|| {
-                    let why = over?;
-                    let cause = stopped.as_ref().and_then(|stopped| stopped.cause);
-                    let said = stopped
-                        .as_ref()
-                        .and_then(|stopped| stopped.result.diagnostic.as_deref());
-                    Some(format!(
-                        "{}: {}",
-                        not_carried_on(cause),
-                        with_report(why, said)
-                    ))
-                });
-                let settler = match said {
-                    Some(_) => Settler::PutAway,
-                    None => Settler::Daemon,
-                };
-                (settler, said)
-            }
+        let stopped = stopped(&tx, run)?;
+        let limit = stopped
+            .as_ref()
+            .and_then(|stopped| stopped.result.diagnostic.as_deref());
+        let (settler, diagnostic) = if stopped.as_ref().is_some_and(|stopped| stopped.cut) {
+            // One cut off mid-work still needs someone to look at what it did,
+            // which it says before `why`.
+            let why = over.or(why.filter(|_| put_away.is_none()));
+            (Settler::Daemon, why.map(String::from))
+        } else {
+            let said = if let Some(put_away) = put_away {
+                Some(put_away.to_owned())
+            } else if let Some(over) = over {
+                let cause = stopped.as_ref().and_then(|stopped| stopped.cause);
+                Some(format!(
+                    "{}: {}",
+                    not_carried_on(cause),
+                    with_report(over, limit)
+                ))
+            } else {
+                why.map(|why| says(limit, why))
+            };
+            let settler = if said.is_some() {
+                Settler::PutAway
+            } else {
+                Settler::Daemon
+            };
+            (settler, said)
         };
         let revision = super::read_agent_run(&tx, run)?.revision;
         advance_agent_run_in(

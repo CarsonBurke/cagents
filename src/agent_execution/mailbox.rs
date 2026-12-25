@@ -309,6 +309,11 @@ pub enum Taken {
     Unconfirmed,
 }
 
+/// Why an agent that a usage limit stops can't take a message as a run. Its
+/// sender is told of the limit itself instead.
+pub const HELD_AT_LIMIT: &str =
+    "A usage limit stops its conversation; it receives the message once the limit resets";
+
 /// How an agent cagents hosts takes a message: as its next run, so its owner
 /// sees the work and its outcome like any prompt.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

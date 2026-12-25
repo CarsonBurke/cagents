@@ -6,13 +6,13 @@ use std::{
 
 use crate::{
     account::{
-        Account, AccountId,
+        Account, AccountId, Identity, UsageStatus,
         cache::{Cache, RoutingEntry},
         capacity, forecasts,
         home::Homes,
-        observations::CatalogObservation,
+        observations::{CatalogObservation, passed_over},
         probe,
-        registry::{Registry, Store, released_sign_in},
+        registry::{ArchiveState, Choosable, Registered, Registry, Store, released_sign_in},
         reported_limits::ReportedLimits,
         routing::{self, AdmissionBlock, Hold, Proposal, Reach},
         workload,
@@ -650,10 +650,13 @@ pub(in crate::host) fn selected_account(spec: &Spec) -> Result<Account, String> 
     AccountSelection::installation()?.select(spec)
 }
 
-/// Where the conversation `chat` runs as can go on once its account is out.
-pub(in crate::host) fn reach(host: &SharedHost, chat: &chat::Session) -> Result<Reach, String> {
-    let accounts = AccountSelection::installation()?;
-    let (repository, asked) = match super::registry(host) {
+/// The project the conversation `chat` belongs to, if any, and how firmly it
+/// was asked to hold to its account.
+fn placed(
+    host: &SharedHost,
+    chat: &chat::Session,
+) -> Result<(Option<std::path::PathBuf>, Option<Hold>), String> {
+    Ok(match super::registry(host) {
         Ok(registry) => {
             let store = registry.lock().unwrap_or_else(|p| p.into_inner());
             // Its project may be closed by now, and its worktree gone.
@@ -671,7 +674,13 @@ pub(in crate::host) fn reach(host: &SharedHost, chat: &chat::Session) -> Result<
         // Conversations work without it. The window that asks has checked
         // the projects it shows.
         Err(_) => Default::default(),
-    };
+    })
+}
+
+/// Where the conversation `chat` runs as can go on once its account is out.
+pub(in crate::host) fn reach(host: &SharedHost, chat: &chat::Session) -> Result<Reach, String> {
+    let accounts = AccountSelection::installation()?;
+    let (repository, asked) = placed(host, chat)?;
     Ok(accounts.registry.reach(
         repository.as_deref(),
         chat.launch.provider,
@@ -754,6 +763,18 @@ impl AccountSelection {
         let (provider, handle) = host.chat_presentation().provider_and_handle(chat.id)?;
         super::account_info::Candidates::new(self.registry.all_accounts(self.homes.as_ref()))
             .select_running(provider, &handle)
+    }
+
+    /// Whether the project of the conversation `chat` chose `account`.
+    pub(in crate::host) fn chosen_by_project(
+        &self,
+        host: &SharedHost,
+        chat: &chat::Session,
+        account: &Account,
+    ) -> Result<bool, String> {
+        let (repository, _) = placed(host, chat)?;
+        Ok(repository
+            .is_some_and(|repository| self.registry.is_project_default(&repository, account)))
     }
 
     /// Where new work of `spec` that would start on `account` can go instead,
@@ -1052,37 +1073,142 @@ impl AccountSelection {
         self.of(provider).find(|account| account.id() == *id)
     }
 
-    /// The account `id` of a conversation that is on it. It goes on there also
-    /// once the reader has archived that account, which takes no other work.
-    pub(in crate::host) fn own(&self, provider: Provider, id: &AccountId) -> Option<Account> {
-        self.with_archived(provider)
-            .find(|account| account.id() == *id)
+    /// `provider`'s accounts with the archived ones, which stopped work can
+    /// still be on.
+    fn ever_of(&self, provider: Provider) -> impl Iterator<Item = Account> {
+        self.registry
+            .all_accounts(self.homes.as_ref())
+            .into_iter()
+            .filter(move |account| account.provider == provider)
     }
 
-    /// The account whose home `launch` opens its provider in, also while no
-    /// process runs it, and also an archived one.
-    pub(in crate::host) fn bound(&self, launch: &crate::chat::Launch) -> Option<Account> {
-        let recipe = &launch.recipe;
-        self.with_archived(launch.provider).find(|account| {
-            let mut bound = recipe.clone();
-            account.bind_home(&mut bound).is_ok() && bound == *recipe
+    /// As [`Self::account`], also where that one was archived since.
+    pub(in crate::host) fn known_account(
+        &self,
+        provider: Provider,
+        id: &AccountId,
+    ) -> Option<Account> {
+        self.ever_of(provider).find(|account| account.id() == *id)
+    }
+
+    /// Whether `account` was removed, or is being removed: nothing starts on
+    /// it again. A duplicate that was archived still takes what it had.
+    pub(in crate::host) fn is_removed(&self, account: &Account) -> bool {
+        let state = account
+            .registry_key()
+            .and_then(|key| self.registry.archive_state(key));
+        matches!(
+            state,
+            Some(ArchiveState::SignOutPending | ArchiveState::SignedOut)
+        )
+    }
+
+    /// Whether the account `id`, which work stopped on, is no longer among the
+    /// accounts at all. Removing a linked one leaves nothing of it here. A
+    /// managed one whose files are still there was only lost with the list, and
+    /// comes back.
+    pub(in crate::host) fn is_gone(&self, provider: Provider, id: &AccountId) -> bool {
+        let key = id
+            .as_str()
+            .split_once('/')
+            .and_then(|(_, key)| uuid::Uuid::parse_str(key).ok());
+        let (Some(key), Some(homes)) = (key, &self.homes) else {
+            return false;
+        };
+        self.known_account(provider, id).is_none()
+            && (!homes.is_kept(provider, key)
+                || homes.sign_in_was_released(&self.registry, provider, key))
+    }
+
+    pub(in crate::host) fn is_archived(&self, account: &Account) -> bool {
+        account
+            .registry_key()
+            .is_some_and(|key| self.registry.is_archived(key))
+    }
+
+    fn is_duplicate(&self, account: &Account) -> bool {
+        let state = account
+            .registry_key()
+            .and_then(|key| self.registry.archive_state(key));
+        state == Some(ArchiveState::Duplicate)
+    }
+
+    /// The account with the same login that was kept where `account` was
+    /// archived as a duplicate, by all that is known of it. The list doesn't
+    /// say which one that was, so there is none where several could be.
+    pub(in crate::host) fn entry_for(&self, account: &Account) -> Option<Account> {
+        if !self.is_duplicate(account) {
+            return None;
+        }
+        let login = self
+            .recorded_login(account)
+            .or_else(|| self.reading(account)?.identity().cloned())?;
+        let mut same = self
+            .of(account.provider)
+            .filter(|other| !other.is_brokered())
+            .filter(|other| {
+                self.last_login(other)
+                    .is_some_and(|other| other.same_login(&login))
+            });
+        let entry = same.next()?;
+        same.next().is_none().then_some(entry)
+    }
+
+    /// As [`Self::entry_for`], where a current reading proves that it is
+    /// signed in to that login. An API key names none, and is billed.
+    pub(in crate::host) fn kept_for(&self, account: &Account) -> Option<Account> {
+        self.entry_for(account).filter(|entry| {
+            self.reading(entry).is_some_and(|reading| {
+                let snapshot = reading.snapshot();
+                let identity = reading.identity();
+                routing::fresh(snapshot, self.now)
+                    && probe::confirms_login(identity, snapshot.status)
+                    && identity.is_some_and(|identity| identity.email.is_some())
+            })
         })
     }
 
-    /// `provider`'s accounts, those the reader archived last: one of them can
-    /// have the home of a listed one.
-    fn with_archived(&self, provider: Provider) -> impl Iterator<Item = Account> {
-        self.of(provider).chain(
-            self.registry
-                .all_accounts(self.homes.as_ref())
-                .into_iter()
-                .filter(move |account| account.provider == provider),
-        )
+    /// Whether `account` was archived as a duplicate and nothing here has its
+    /// login now, so that signing in elsewhere doesn't bring it back.
+    pub(in crate::host) fn lacks_entry(&self, account: &Account) -> bool {
+        self.is_duplicate(account) && self.entry_for(account).is_none()
+    }
+
+    /// The login `account` was added with.
+    fn recorded_login(&self, account: &Account) -> Option<Identity> {
+        account
+            .registry_key()
+            .and_then(|key| self.registry.find(key))
+            .map(Registered::identity)
+            .filter(|login| login.email.is_some())
+    }
+
+    /// The login `account` had when it was last read signed in, or else the
+    /// one it was added with. Only a reading says that of the system's.
+    fn last_login(&self, account: &Account) -> Option<Identity> {
+        self.reading(account)
+            .filter(|reading| reading.snapshot().status != UsageStatus::NeedsLogin)
+            .and_then(RoutingEntry::identity)
+            .cloned()
+            .or_else(|| self.recorded_login(account))
+    }
+
+    /// The account whose home `launch` opens its provider in, also while no
+    /// process runs it or the account was archived.
+    pub(in crate::host) fn bound(&self, launch: &crate::chat::Launch) -> Option<Account> {
+        let recipe = &launch.recipe;
+        let binds = |account: &Account| {
+            let mut bound = recipe.clone();
+            account.bind_home(&mut bound).is_ok() && bound == *recipe
+        };
+        self.of(launch.provider)
+            .find(binds)
+            .or_else(|| self.ever_of(launch.provider).find(binds))
     }
 
     /// The name the reader gave the account `id`, if any.
     pub(in crate::host) fn label_of(&self, provider: Provider, id: &AccountId) -> Option<&str> {
-        self.registry.label(&self.account(provider, id)?)
+        self.registry.label(&self.known_account(provider, id)?)
     }
 
     /// Whether `account` was read since `since_ms` and takes this work now.
@@ -1126,6 +1252,38 @@ impl AccountSelection {
                 .then(|| routing::back_at(reading.snapshot(), reading.snapshot().observed_at))
                 .flatten()
         })
+    }
+
+    /// Those of `others` that could take the work of `current` once they have
+    /// usage again: not one that is signed out, nor one known not to offer
+    /// `model` where another is known to.
+    pub(in crate::host) fn could_take<'a>(
+        &self,
+        others: &'a [Account],
+        current: Option<&Account>,
+        model: Option<&str>,
+        reasoning_effort: Option<&str>,
+    ) -> Vec<&'a Account> {
+        let offers: Vec<_> = others
+            .iter()
+            .chain(current)
+            .map(|account| self.reading(account)?.offers(model?, self.now))
+            .collect();
+        others
+            .iter()
+            .zip(passed_over(&offers))
+            .filter(|(account, passed_over)| {
+                !passed_over
+                    && self.block_for(account, model, reasoning_effort)
+                        != Some(AdmissionBlock::LoginNeeded)
+            })
+            .map(|(account, _)| account)
+            .collect()
+    }
+
+    /// What decides which of these work may go to, to tell when that changes.
+    pub(in crate::host) fn choosable(&self) -> Choosable {
+        self.registry.choosable()
     }
 
     /// Provider reads that could show `account` itself, also an archived one,
@@ -1244,6 +1402,20 @@ impl AccountSelection {
         } else {
             Cause::Usage
         })
+    }
+
+    /// Whether nothing read of `account` says that it can't take this work,
+    /// also where that is too long ago to go by.
+    pub(in crate::host) fn may_take(
+        &self,
+        account: &Account,
+        model: Option<&str>,
+        reasoning_effort: Option<&str>,
+    ) -> bool {
+        self.stops(account, model, reasoning_effort).is_none()
+            && self
+                .stopped_when_read(account, model, reasoning_effort)
+                .is_none()
     }
 
     /// A read of `account`, which was signed out when it stopped a run at
@@ -1589,7 +1761,7 @@ impl RoutingRefresh {
 pub(in crate::host) mod tests {
     use super::*;
     use crate::{
-        account::{UsageSnapshot, UsageStatus, cache::Entry, registry::Registered},
+        account::{UsageSnapshot, cache::Entry},
         agent_execution::{Authority, Destination, Operation, Reply, Submit},
         host::{
             agent_execution::{
@@ -1661,6 +1833,28 @@ pub(in crate::host) mod tests {
             };
             accounts.edit(|registry| registry.set_default(&accounts.default));
             accounts
+        }
+
+        /// Has the list name the home of `account` as one the person linked,
+        /// which cagents doesn't own.
+        pub(in crate::host) fn link(&self, account: &Account) -> Account {
+            let key = account.registry_key().unwrap();
+            let home = account.resolved_home().unwrap();
+            let linked = uuid::Uuid::new_v4();
+            self.edit(|registry| {
+                let entry = registry.unregister(key).unwrap();
+                registry
+                    .register(
+                        Registered {
+                            key: linked,
+                            linked_home: Some(home.clone()),
+                            ..entry
+                        },
+                        &[],
+                    )
+                    .unwrap();
+            });
+            Account::linked(account.provider, linked, home)
         }
 
         /// One more account of the same provider.
@@ -1848,7 +2042,9 @@ pub(in crate::host) mod tests {
         });
         let selection = AccountSelection::installation().unwrap();
         let archived = accounts.default.id();
-        let own = selection.own(Accounts::PROVIDER, &archived).unwrap();
+        let own = selection
+            .known_account(Accounts::PROVIDER, &archived)
+            .unwrap();
         let reads = |refresh: Option<RoutingRefresh>| {
             let candidates = refresh.map(|refresh| refresh.candidates);
             let ids: Vec<_> = candidates.iter().flatten().map(Account::id).collect();
@@ -1861,6 +2057,153 @@ pub(in crate::host) mod tests {
         let elsewhere =
             selection.prepare_refresh_elsewhere(&host, Accounts::PROVIDER, &BTreeSet::new(), None);
         assert!(!reads(elsewhere).contains(&archived));
+    }
+
+    /// Work that stopped on an account before it was archived still has it, and
+    /// nothing new does.
+    #[test]
+    fn stopped_work_finds_its_account_once_that_is_archived() {
+        if isolated("stopped_work_finds_its_account_once_that_is_archived").is_none() {
+            return;
+        }
+        let accounts = Accounts::new();
+        let Accounts { default, other, .. } = &accounts;
+        let key = |account: &Account| account.registry_key().unwrap();
+        let id = default.id();
+        let provider = Accounts::PROVIDER;
+        accounts.edit(|registry| {
+            registry.set_label(default, Some("Personal".into()));
+            let login = registry.find(key(other)).unwrap().identity();
+            assert!(registry.adopt_identity(key(default), &login));
+            assert!(registry.archive_duplicate(key(default), other));
+        });
+        accounts.keep(other, UsageStatus::Ok, 0.0);
+        let selection = AccountSelection::installation().unwrap();
+        assert_eq!(selection.account(provider, &id), None);
+        assert_eq!(
+            selection.known_account(provider, &id).as_ref(),
+            Some(default)
+        );
+        assert_eq!(selection.label_of(provider, &id), Some("Personal"));
+        assert_eq!(selection.kept_for(default).as_ref(), Some(other));
+        assert_eq!(selection.kept_for(other), None);
+        assert!(!selection.is_removed(default));
+
+        accounts.edit(|registry| registry.record_sign_out_pending(key(default)));
+        let selection = AccountSelection::installation().unwrap();
+        assert_eq!(
+            selection.known_account(provider, &id).as_ref(),
+            Some(default)
+        );
+        assert_eq!(selection.kept_for(default), None);
+        assert!(selection.is_removed(default));
+        assert!(!selection.is_removed(other));
+    }
+
+    /// Work goes on under the entry that was kept only while a reading proves
+    /// that it still has the login the work had.
+    #[test]
+    fn a_duplicate_has_only_the_entry_that_proves_its_login() {
+        if isolated("a_duplicate_has_only_the_entry_that_proves_its_login").is_none() {
+            return;
+        }
+        let accounts = Accounts::new();
+        let Accounts { default, other, .. } = &accounts;
+        let key = |account: &Account| account.registry_key().unwrap();
+        let login = Identity {
+            email: Some(format!("{}@example.invalid", key(other))),
+            ..Default::default()
+        };
+        accounts.edit(|registry| {
+            assert!(registry.adopt_identity(key(default), &login));
+            assert!(registry.archive_duplicate(key(default), other));
+        });
+        let reads = |account: &Account, identity: Identity, status, after| {
+            Cache::installation()
+                .unwrap()
+                .store_account(
+                    account,
+                    Entry {
+                        identity: Some(identity),
+                        snapshot: UsageSnapshot::state(status, "", accounts.now + after),
+                        inventory_observed_at: None,
+                    },
+                )
+                .unwrap();
+        };
+        let kept = || {
+            let selection = AccountSelection::installation().unwrap();
+            (selection.kept_for(default), selection.lacks_entry(default))
+        };
+        assert_eq!(kept(), (None, false), "nothing has read it yet");
+        reads(other, login.clone(), UsageStatus::Ok, 1);
+        assert_eq!(kept(), (Some(other.clone()), false));
+        reads(other, Identity::default(), UsageStatus::NeedsLogin, 2);
+        assert_eq!(kept(), (None, false), "someone can sign in to it again");
+        reads(other, Identity::default(), UsageStatus::Unavailable, 3);
+        assert_eq!(kept(), (None, true), "an API key is no login");
+        let another = Identity {
+            email: Some("another@example.invalid".into()),
+            ..Default::default()
+        };
+        reads(other, another, UsageStatus::Ok, 4);
+        assert_eq!(kept(), (None, true), "it has another login now");
+
+        let of = |organization: &str| Identity {
+            organization: Some(organization.into()),
+            ..login.clone()
+        };
+        let third = accounts.another();
+        reads(other, of("Home"), UsageStatus::Ok, 5);
+        reads(&third, of("Team"), UsageStatus::Ok, 5);
+        assert_eq!(kept(), (None, true), "either could be the one kept");
+    }
+
+    /// Removing a linked account leaves nothing of it in the list. A managed
+    /// one whose files are still there was lost with the list, and comes back.
+    #[test]
+    fn an_account_is_gone_once_nothing_here_has_it() {
+        if isolated("an_account_is_gone_once_nothing_here_has_it").is_none() {
+            return;
+        }
+        let accounts = Accounts::new();
+        let provider = Accounts::PROVIDER;
+        let linked = accounts.link(&accounts.other);
+        let gone = |account: &Account| {
+            AccountSelection::installation()
+                .unwrap()
+                .is_gone(provider, &account.id())
+        };
+        let all = [
+            Account::system(provider),
+            accounts.default.clone(),
+            linked.clone(),
+        ];
+        assert_eq!(all.each_ref().map(gone), [false; 3]);
+        accounts.edit(|registry| {
+            for account in [&accounts.default, &linked] {
+                registry.unregister(account.registry_key().unwrap());
+            }
+        });
+        assert_eq!(all.each_ref().map(gone), [false, false, true]);
+    }
+
+    /// Nothing but the list tells of a linked account, so where the list itself
+    /// is lost that one reads as removed. A managed one comes back.
+    #[test]
+    fn only_a_linked_account_is_gone_with_a_lost_list() {
+        if isolated("only_a_linked_account_is_gone_with_a_lost_list").is_none() {
+            return;
+        }
+        let accounts = Accounts::new();
+        let provider = Accounts::PROVIDER;
+        let linked = accounts.link(&accounts.other);
+        std::fs::remove_file(Store::installation().unwrap().path()).unwrap();
+        let selection = AccountSelection::installation().unwrap();
+        let gone = |account: &Account| selection.is_gone(provider, &account.id());
+        assert!(!gone(&Account::system(provider)));
+        assert!(!gone(&accounts.default));
+        assert!(gone(&linked));
     }
 
     /// An automation held for its ChatGPT login doesn't go on by itself on an
@@ -2122,6 +2465,39 @@ pub(in crate::host) mod tests {
         lists(other, &["old"]);
         let refused = started().1.unwrap_err();
         assert_eq!(refused.message, routing::NO_ALTERNATE_LISTS_MODEL);
+    }
+
+    /// The reset of an account that is signed out, or lacks a model another
+    /// has, brings back no work, so nothing waits for it.
+    #[test]
+    fn work_waits_only_for_an_account_that_could_take_it() {
+        if isolated("work_waits_only_for_an_account_that_could_take_it").is_none() {
+            return;
+        }
+        let (host, _, _) = fixture();
+        let accounts = Accounts::new();
+        let default = &accounts.default;
+        let (lacking, signed_out) = (accounts.another(), accounts.another());
+        let others = [lacking.clone(), signed_out.clone(), accounts.other.clone()];
+        for account in [default, &lacking, &accounts.other] {
+            accounts.keep(account, UsageStatus::Limited, 1.0);
+        }
+        accounts.keep(&signed_out, UsageStatus::NeedsLogin, 0.0);
+        Accounts::lists(default, &["new"], accounts.now);
+        Accounts::lists(&lacking, &["old"], accounts.now);
+        let could_take = |model| {
+            let selection = AccountSelection::current(&host).unwrap();
+            let could = selection.could_take(&others, Some(default), model, None);
+            could.into_iter().map(Account::id).collect::<Vec<_>>()
+        };
+        let (lacking, other) = (lacking.id(), accounts.other.id());
+        assert_eq!(could_take(Some("new")), std::slice::from_ref(&other));
+        // No list decides where nobody lists the model, or none is named.
+        assert_eq!(
+            could_take(Some("full-name")),
+            [lacking.clone(), other.clone()]
+        );
+        assert_eq!(could_take(None), [lacking, other]);
     }
 
     /// A default that was out when it was last read, too long ago to go by,
@@ -3452,6 +3828,60 @@ done
         assert_eq!(on(true), Ok(other.id()));
         let start = take(&host, &Work::Start(&spec), true).unwrap();
         assert_eq!(start.account.id(), other.id());
+    }
+
+    /// Each use of an API key is billed, so work that every plan has run out
+    /// for waits for the first plan to be back. The key can be the system's own
+    /// sign-in, which nobody added to the accounts.
+    #[test]
+    fn work_at_a_limit_never_goes_on_under_an_api_key() {
+        if isolated("work_at_a_limit_never_goes_on_under_an_api_key").is_none() {
+            return;
+        }
+        let (host, ..) = fixture();
+        let accounts = Accounts::new();
+        let Accounts { default, other, .. } = &accounts;
+        let key = Account::system(Accounts::PROVIDER);
+        accounts.edit(|registry| registry.set_automatic(Accounts::PROVIDER));
+        for account in [default, other] {
+            accounts.keep(account, UsageStatus::Limited, 1.0);
+        }
+        let left = BTreeSet::from([default.id()]);
+        let on = |unattended| {
+            let work = Work::GoOn {
+                provider: Accounts::PROVIDER,
+                left: &left,
+                model: None,
+                reasoning_effort: None,
+            };
+            take(&host, &work, unattended).map(|taken| taken.account.id())
+        };
+        for read_at in [accounts.now - 9 * 3_600_000, accounts.now] {
+            // What a probe makes of a login that is no plan's.
+            let entry = Entry {
+                identity: Some(Default::default()),
+                snapshot: UsageSnapshot::state(UsageStatus::Unavailable, "", read_at),
+                inventory_observed_at: None,
+            };
+            let cache = Cache::installation().unwrap();
+            cache.store_account(&key, entry).unwrap();
+            for unattended in [false, true] {
+                assert!(on(unattended).is_err(), "{read_at} {unattended}");
+            }
+        }
+        let selection = AccountSelection::current(&host).unwrap();
+        assert!(
+            selection
+                .of(Accounts::PROVIDER)
+                .any(|account| account == key)
+        );
+        assert!(selection.back(other, None, None).is_some());
+        assert_eq!(selection.back(&key, None, None), None);
+
+        accounts.keep(other, UsageStatus::Ok, 0.5);
+        for unattended in [false, true] {
+            assert_eq!(on(unattended), Ok(other.id()));
+        }
     }
 
     /// Two accounts that refused work, and can't be read since, don't hand an

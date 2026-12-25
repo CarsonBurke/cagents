@@ -158,6 +158,15 @@ pub enum ArchiveState {
     SignedOut,
 }
 
+/// What of the registry decides which accounts work may go to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Choosable {
+    /// Each with its login, whose allowance is the one it has.
+    accounts: BTreeMap<Uuid, (Identity, Option<ArchiveState>)>,
+    defaults: BTreeMap<String, String>,
+    project_defaults: BTreeMap<String, BTreeMap<String, String>>,
+}
+
 /// The whole registry.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Registry {
@@ -432,6 +441,20 @@ impl Registry {
 
     pub fn registered(&self) -> &[Registered] {
         &self.records.accounts
+    }
+
+    pub fn choosable(&self) -> Choosable {
+        let accounts = self.records.accounts.iter();
+        Choosable {
+            accounts: accounts
+                .map(|account| {
+                    let state = self.archive_state(account.key);
+                    (account.key, (account.identity(), state))
+                })
+                .collect(),
+            defaults: self.defaults.clone(),
+            project_defaults: self.project_defaults.clone(),
+        }
     }
 
     pub fn find(&self, key: Uuid) -> Option<&Registered> {

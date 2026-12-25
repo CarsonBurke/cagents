@@ -42,7 +42,8 @@ use std::{collections::BTreeSet, sync::Arc, time::Duration};
 const OFFLINE_RETRY: Duration = Duration::from_secs(3 * 60 * 60);
 
 /// Why a run left an account over `cause`. None does over a lost connection,
-/// which it would not have under another either.
+/// which it would not have under another either: one that leaves meanwhile does
+/// because its account was removed.
 fn left_because(cause: Cause) -> Option<LeftBecause> {
     match cause {
         Cause::Usage => Some(LeftBecause::Usage),
@@ -297,7 +298,15 @@ pub(in crate::host) fn route(host: &SharedHost, definition: &Definition) -> Resu
         name: accounts.label(&account),
         every: !others.is_empty() && barred.is_empty(),
         until: until(
-            first_back(&accounts, others.iter().chain([&account]), model, effort),
+            first_back(
+                &accounts,
+                accounts
+                    .could_take(&others, Some(&account), model, effort)
+                    .into_iter()
+                    .chain([&account]),
+                model,
+                effort,
+            ),
             &Calendar::now(),
         ),
     };
@@ -365,6 +374,49 @@ impl AutomationWait {
 }
 
 impl LimitWait {
+    /// The account the conversation has, also where that was archived since.
+    pub(super) fn own(&self, accounts: &AccountSelection) -> Option<Account> {
+        accounts.known_account(self.session.launch.provider, self.on.as_ref()?)
+    }
+
+    /// The account to tell the person of: its own, or the entry that was kept
+    /// where its own was archived as a duplicate. The `original` process, while
+    /// it runs, keeps the login it has.
+    pub(super) fn stands_on(&self, accounts: &AccountSelection, original: bool) -> Option<Account> {
+        let own = self.own(accounts)?;
+        let kept = (!original).then(|| accounts.entry_for(&own)).flatten();
+        Some(kept.unwrap_or(own))
+    }
+
+    /// Whether its project chose the account it has. `None` where that isn't
+    /// listed any more, which cleared the choice.
+    pub(super) fn chosen_by_project(
+        &self,
+        host: &SharedHost,
+        accounts: &AccountSelection,
+    ) -> Result<Option<bool>, String> {
+        self.own(accounts)
+            .filter(|own| !accounts.is_archived(own))
+            .map(|own| accounts.chosen_by_project(host, &self.session, &own))
+            .transpose()
+    }
+
+    /// Whether an automation's run waits for a sign-in to `own` that can't
+    /// come: that was archived as a duplicate, and nothing else here has its
+    /// login.
+    pub(super) fn is_stranded(
+        &self,
+        accounts: &AccountSelection,
+        own: &Account,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> bool {
+        self.automation.is_some_and(|automation| {
+            automation.cause == Cause::SignIn
+                || accounts.stops(own, model, effort) == Some(Cause::SignIn)
+        }) && accounts.lacks_entry(own)
+    }
+
     /// Whether what stopped an automation's run on `own` has passed. `None`
     /// where the usage of that account decides, as for any conversation.
     pub(super) fn passed(
@@ -401,6 +453,12 @@ impl LimitWait {
             ),
             Cause::Usage => stopped.then_some(false),
         }
+    }
+
+    /// Whether an automation's run that lost its connection can be asked again,
+    /// under whatever account that is.
+    pub(super) fn is_connected(&self, accounts: &AccountSelection) -> bool {
+        self.stays_on_account() && self.passed(accounts, None, None, None) == Some(true)
     }
 }
 
@@ -442,7 +500,7 @@ impl Continuations {
         };
         if !runs && session.launch.session_id.is_none() {
             // Nothing says which conversation to open again.
-            give_up(host, held.run);
+            give_up(host, held.run, None);
             return Ok(None);
         }
         let accounts = AccountSelection::installation()?;
@@ -505,7 +563,7 @@ impl Attempt<'_> {
     /// have changed since it was stopped: an account signed in again may be
     /// out of usage.
     pub(super) fn note_cause(&mut self) -> Result<(), String> {
-        let Some(automation) = &mut self.wait.automation else {
+        let Some(automation) = self.wait.automation else {
             return Ok(());
         };
         let provider = self.wait.session.launch.provider;
@@ -514,21 +572,39 @@ impl Attempt<'_> {
             provider,
             self.wait.kept.model.clone(),
         );
+        let (model, effort) = (model.as_deref(), self.wait.kept.reasoning.as_deref());
         let stops = self
             .wait
-            .on
-            .as_ref()
-            .and_then(|on| accounts.own(provider, on))
+            .stands_on(&accounts, self.begin.original)
             .and_then(|own| {
-                accounts.stops(&own, model.as_deref(), self.wait.kept.reasoning.as_deref())
+                if accounts.is_removed(&own)
+                    || !self.begin.original && self.wait.is_stranded(&accounts, &own, model, effort)
+                {
+                    // It waits for the usage of the others now, not for a
+                    // sign-in. A lost connection has to be back first.
+                    let connected =
+                        !self.wait.stays_on_account() || self.wait.is_connected(&accounts);
+                    return connected.then_some(Cause::Usage);
+                }
+                accounts.stops(&own, model, effort)
             });
         if let Some(cause) = stops
             && cause != automation.cause
         {
-            *automation = AutomationWait {
+            self.wait.automation = Some(AutomationWait {
                 cause,
                 again_ms: None,
-            };
+            });
+        }
+        Ok(())
+    }
+
+    /// Notes whether the project of the conversation chose the account it has,
+    /// for once that is removed.
+    pub(super) fn note_choice(&mut self) -> Result<(), String> {
+        let accounts = AccountSelection::installation()?;
+        if let Some(chosen) = self.wait.chosen_by_project(self.host, &accounts)? {
+            self.wait.project_chose = chosen;
         }
         Ok(())
     }
@@ -540,24 +616,20 @@ impl Attempt<'_> {
         };
         let provider = self.wait.session.launch.provider;
         let said = AccountSelection::installation().map(|accounts| {
-            let own = self
-                .wait
-                .on
-                .as_ref()
-                .and_then(|on| accounts.label_of(provider, on));
+            let own = self.wait.stands_on(&accounts, self.begin.original);
             AccountWait {
                 why: Stop {
                     cause: automation.cause,
                     provider,
-                    name: own,
+                    name: own.as_ref().and_then(|own| accounts.label(own)),
                     every: !waits.own,
                     until: until(waits.until_ms, &Calendar::now()),
                 }
                 .waiting(Run::Stopped),
-                sign_in: self
-                    .wait
-                    .on
-                    .clone()
+                sign_in: own
+                    .as_ref()
+                    .map(Account::id)
+                    .or_else(|| self.wait.on.clone())
                     .filter(|_| automation.cause == Cause::SignIn),
             }
         });

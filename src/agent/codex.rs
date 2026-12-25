@@ -241,13 +241,15 @@ pub fn rollout(home: &std::path::Path, id: &str) -> Result<PathBuf, String> {
     let mut budget = ROLLOUT_SCAN;
     let mut found = Vec::new();
     for day in creation_days(id) {
-        find_rollouts(&sessions.join(day), 1, &suffix, &mut budget, &mut found)?;
+        find_rollouts(&sessions.join(day), 1, &suffix, &mut budget, &mut found)
+            .map_err(|error| error.to_string())?;
     }
     if !found.is_empty() {
         return one_rollout(found);
     }
     let mut found = Vec::new();
-    find_rollouts(&sessions, 4, &suffix, &mut budget, &mut found)?;
+    find_rollouts(&sessions, 4, &suffix, &mut budget, &mut found)
+        .map_err(|error| error.to_string())?;
     one_rollout(found)
 }
 
@@ -264,8 +266,43 @@ pub fn archived_rollout(home: &std::path::Path, id: &str) -> Result<PathBuf, Str
         &suffix,
         &mut budget,
         &mut found,
-    )?;
+    )
+    .map_err(|error| error.to_string())?;
     one_rollout(found)
+}
+
+/// Every rollout file under a Codex home, live and archived, relative to it.
+/// Unlike [`rollout`] this includes compressed ones and those a thread that
+/// went back to an earlier message has besides. The archive itself may be a
+/// link, as to another disk, and one that can't be read counts as empty: few
+/// threads need it. Other links inside the home aren't followed.
+#[cfg(feature = "host")]
+pub fn rollout_files(home: &std::path::Path) -> std::io::Result<Vec<PathBuf>> {
+    let home = match home.canonicalize() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        home => home?,
+    };
+    let mut budget = ROLLOUT_SCAN;
+    let mut live = Vec::new();
+    find_rollouts(&home.join("sessions"), 4, "", &mut budget, &mut live)?;
+    let mut archived = Vec::new();
+    if let Ok(archive) = home.join("archived_sessions").canonicalize()
+        && let Err(error) = find_rollouts(&archive, 1, "", &mut budget, &mut archived)
+    {
+        if budget == 0 {
+            return Err(error);
+        }
+        tracing::warn!(%error, "cannot read the Codex archive");
+    }
+    let live = live
+        .iter()
+        .filter_map(|file| file.strip_prefix(&home).ok())
+        .map(PathBuf::from);
+    let archived = archived
+        .iter()
+        .filter_map(|file| file.file_name())
+        .map(|name| std::path::Path::new("archived_sessions").join(name));
+    Ok(live.chain(archived).collect())
 }
 
 /// The Codex home with its links resolved, or a missing history when there
@@ -329,22 +366,24 @@ fn find_rollouts(
     suffix: &str,
     budget: &mut usize,
     found: &mut Vec<PathBuf>,
-) -> Result<(), String> {
+) -> std::io::Result<()> {
     if depth == 0 {
         return Ok(());
     }
-    crate::secure_file::reject_symlink_components(root).map_err(|error| error.to_string())?;
+    crate::secure_file::reject_symlink_components(root)?;
     let entries = match std::fs::read_dir(root) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        entries => entries.map_err(|error| error.to_string())?,
+        entries => entries?,
     };
     for entry in entries {
         if *budget == 0 {
-            return Err("The Codex history is too large to search".into());
+            return Err(std::io::Error::other(
+                "The Codex history is too large to search",
+            ));
         }
         *budget -= 1;
-        let entry = entry.map_err(|error| error.to_string())?;
-        let kind = entry.file_type().map_err(|error| error.to_string())?;
+        let entry = entry?;
+        let kind = entry.file_type()?;
         if kind.is_dir() {
             find_rollouts(&entry.path(), depth - 1, suffix, budget, found)?;
         } else if kind.is_file() && entry.file_name().to_string_lossy().ends_with(suffix) {

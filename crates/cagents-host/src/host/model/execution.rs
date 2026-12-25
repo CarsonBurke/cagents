@@ -4543,9 +4543,10 @@ enum Settler {
     /// its provider never reported starting, so the prompt is not sent
     /// again.
     Lost { requeue: bool },
-    /// The person closed the agent or what it was in, or paused its automation,
-    /// while the run waited to go on, as its diagnostic says. That ended it,
-    /// whatever it waited for.
+    /// The run waited to go on and doesn't, as its diagnostic says: the person
+    /// closed the agent or what it was in, paused its automation or archived
+    /// its account, or nothing could carry it on. That ended it, whatever it
+    /// waited for.
     PutAway,
 }
 

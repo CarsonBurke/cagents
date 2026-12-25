@@ -905,6 +905,14 @@ pub(in crate::host) fn chat_limit(
     account: impl FnOnce() -> Option<SessionAccount>,
     now_ms: u64,
 ) -> Option<UsageLimit> {
+    let account = || {
+        let account = account()?;
+        Some(if provider == Provider::Antigravity {
+            on_antigravity_pool(account, running_model(handle).as_deref())
+        } else {
+            account
+        })
+    };
     stopping_limit(
         provider,
         handle.turn_accepted(),
@@ -913,6 +921,39 @@ pub(in crate::host) fn chat_limit(
         account,
         now_ms,
     )
+}
+
+/// The model `handle`'s conversation runs on, where one was chosen or reported.
+pub(in crate::host) fn running_model(handle: &crate::chat::runtime::Handle) -> Option<String> {
+    handle
+        .local_model_settings()
+        .map(|(model, _)| model)
+        .unwrap_or_else(|| handle.snapshot(None)?.selected_model)
+}
+
+/// An Antigravity account as a conversation on `model` finds it. Each pool of
+/// models has allowances of its own, while the account counts as usable for as
+/// long as any of them has some left. Where the pool can't be told, no window
+/// dates a limit, and only an account with nothing spent lifts one.
+fn on_antigravity_pool(mut account: SessionAccount, model: Option<&str>) -> SessionAccount {
+    let spent = |account: &SessionAccount| {
+        account
+            .remaining
+            .iter()
+            .any(|window| window.remaining_fraction <= 0.0)
+    };
+    let any_spent = spent(&account);
+    crate::account::routing::keep_antigravity_pool(model, &mut account.remaining);
+    let out = if account.remaining.is_empty() {
+        any_spent
+    } else {
+        spent(&account)
+    };
+    account.ordinary_usage_allowed = None;
+    if out {
+        account.status = Some(UsageStatus::Limited);
+    }
+    account
 }
 
 /// The usage limit that stops a conversation whose provider last reported
@@ -1450,6 +1491,61 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn an_antigravity_limit_goes_by_the_pool_its_model_draws_on() {
+        use crate::account::WindowKind;
+        let failed_at = 1_000_000_000;
+        let now = failed_at + 120_000;
+        let (gemini_reset, third_party_reset) = (1_007_200, 1_009_000);
+        let limit = |model, gemini_used, third_party_used| {
+            let mut account = account_reading(
+                UsageStatus::Warning,
+                failed_at + 60_000,
+                &[
+                    (
+                        "gemini-weekly",
+                        WindowKind::Scoped,
+                        gemini_used,
+                        gemini_reset,
+                    ),
+                    (
+                        "3p-weekly",
+                        WindowKind::Scoped,
+                        third_party_used,
+                        third_party_reset,
+                    ),
+                ],
+                now,
+            );
+            // As it is reported while any pool has some left.
+            account.ordinary_usage_allowed = Some(true);
+            for (window, pool) in account.remaining.iter_mut().zip(["gemini", "other"]) {
+                window.window.key = format!("agy:{pool}:{}", window.window.key);
+            }
+            usage_limit(
+                Provider::Antigravity,
+                "5-hour usage limit reached",
+                Some(failed_at),
+                Some(&on_antigravity_pool(account, model)),
+                now,
+            )
+            .map(|limit| limit.resets_at)
+        };
+        let gemini = Some("gemini-3-pro");
+        let claude = Some("claude-opus-4-6");
+        assert_eq!(limit(gemini, 1.0, 0.2), Some(Some(gemini_reset)));
+        assert_eq!(limit(claude, 0.2, 1.0), Some(Some(third_party_reset)));
+        // Each is dated by its own, also where both ran out.
+        assert_eq!(limit(gemini, 1.0, 1.0), Some(Some(gemini_reset)));
+        // The other pool's spent window doesn't keep it stopped.
+        assert_eq!(limit(claude, 1.0, 0.2), None);
+        // Rather no time than one of the wrong pool.
+        for unknown in [None, Some("a-new-model")] {
+            assert_eq!(limit(unknown, 1.0, 0.2), Some(None));
+            assert_eq!(limit(unknown, 0.2, 0.2), None);
+        }
     }
 
     #[test]

@@ -10,6 +10,8 @@ use std::{collections::BTreeMap, fmt, time::Duration};
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "host")]
+use super::info::RemainingWindow;
 use super::{
     AccountId, UsageSnapshot, UsageStatus, UsageWindow, WindowKind, capacity, claude, codex, omp,
     schedule,
@@ -579,7 +581,7 @@ fn command_basis(
         if !offers(models, model, variant.effort) {
             return Err(RoutingRefusal::ModelNotOffered);
         }
-        let Some(group) = pool.group(snapshot) else {
+        let Some(group) = pool.group(&snapshot.windows) else {
             return unmeasured(UsageGap::Incomplete);
         };
         Some(group)
@@ -1695,6 +1697,20 @@ pub struct Selected {
     pub decision: Option<super::forecasts::Decision>,
 }
 
+/// Keeps only the allowances that `model` draws on of an Antigravity account's
+/// `windows`: none where that can't be told.
+#[cfg(feature = "host")]
+pub fn keep_antigravity_pool(model: Option<&str>, windows: &mut Vec<RemainingWindow>) {
+    let group = model
+        .and_then(AntigravityPool::for_model)
+        .and_then(|pool| pool.group(windows.iter().map(|window| &window.window)))
+        .map(str::to_owned);
+    windows.retain(|window| {
+        AntigravityPool::bucket(&window.window)
+            .is_some_and(|(name, _)| Some(name) == group.as_deref())
+    });
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum AntigravityPool {
     Gemini,
@@ -1712,22 +1728,23 @@ impl AntigravityPool {
         }
     }
 
-    pub(super) fn group(self, snapshot: &UsageSnapshot) -> Option<&str> {
+    pub(super) fn group<'a>(
+        self,
+        windows: impl IntoIterator<Item = &'a UsageWindow>,
+    ) -> Option<&'a str> {
         // The provider's bucket IDs identify the group. All windows in
         // that group apply, including periods added by the provider.
-        let mut groups =
-            snapshot
-                .windows
-                .iter()
-                .filter_map(Self::bucket)
-                .filter_map(|(group, id)| {
-                    matches!(
-                        (self, id),
-                        (Self::Gemini, "gemini-5h" | "gemini-weekly")
-                            | (Self::ClaudeAndGpt, "3p-5h" | "3p-weekly")
-                    )
-                    .then_some(group)
-                });
+        let mut groups = windows
+            .into_iter()
+            .filter_map(Self::bucket)
+            .filter_map(|(group, id)| {
+                matches!(
+                    (self, id),
+                    (Self::Gemini, "gemini-5h" | "gemini-weekly")
+                        | (Self::ClaudeAndGpt, "3p-5h" | "3p-weekly")
+                )
+                .then_some(group)
+            });
         let group = groups.next()?;
         groups.all(|other| other == group).then_some(group)
     }
@@ -1769,7 +1786,7 @@ impl AntigravityPool {
         self,
         snapshot: &UsageSnapshot,
     ) -> Option<impl Iterator<Item = &super::UsageWindow>> {
-        let group = self.group(snapshot)?;
+        let group = self.group(&snapshot.windows)?;
         Some(
             snapshot
                 .windows
