@@ -8789,12 +8789,15 @@ fn a_channel_this_window_deleted_is_never_adopted_back() {
     let published = intercept_publishes(&mut app);
 
     let _ = app.delete_channel(id);
-    assert!(!app.durable.channels.iter().any(|channel| channel.id == id));
     assert!(
         drain(&published)
             .iter()
             .any(|edit| matches!(edit, ModelEdit::DeleteChannel { id: deleted } if *deleted == id))
     );
+    let deleted = test_server::channel_deleted(&app.workspace_model, id);
+    let _ = app.apply_workspace_model_update(deleted);
+    assert!(!app.durable.channels.iter().any(|channel| channel.id == id));
+    drain(&published);
 
     let _ = app.reconcile_workspace_model();
     let _ = app.apply_workspace_model_update(ModelUpdate::Read(model));

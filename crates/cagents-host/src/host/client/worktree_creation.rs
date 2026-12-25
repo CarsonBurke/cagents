@@ -18,16 +18,25 @@ const MAX_REPLY_BYTES: usize = crate::terminal_ipc::MAX_FRAME_BYTES - 64 * 1024;
 /// Admitted as the ordinary device operation that does the same to the same
 /// repository, so whoever may not create a worktree there may not here.
 fn baseline(request: &Request, root: &Path) -> ClientRequest {
+    if request.changes() {
+        return changing(root);
+    }
     ClientRequest::DeviceOperation {
         operation: device_service::Operation::Git {
             root: root.to_owned(),
-            operation: if request.changes() {
-                GitOperation::CreateWorktree {
-                    name: String::new(),
-                    branch: String::new(),
-                }
-            } else {
-                GitOperation::Worktrees
+            operation: GitOperation::Worktrees,
+        },
+    }
+}
+
+/// [`baseline`] of a request that changes the repository at `root`.
+pub(super) fn changing(root: &Path) -> ClientRequest {
+    ClientRequest::DeviceOperation {
+        operation: device_service::Operation::Git {
+            root: root.to_owned(),
+            operation: GitOperation::CreateWorktree {
+                name: String::new(),
+                branch: String::new(),
             },
         },
     }
@@ -112,9 +121,17 @@ pub(super) fn answer(
                 })))
             }
         }
-        // Runs to its end without its window, since half of it would be left
-        // for a person to sort out.
-        Request::Trust { .. } | Request::ReconcilePullRequest(_) => {
+        // Both run to their end without their window, since half of either
+        // would be left for a person to sort out.
+        Request::Trust { .. } => carry_out(request, &CancellationToken::new()),
+        // From a window that can't cancel one; see `repository_changes`.
+        Request::ReconcilePullRequest(_) => {
+            let _checkout = {
+                let gate = control_gate(host);
+                let _shared = gate.shared();
+                admit_shared_request(host, client_id, &baseline)?;
+                host.services().repository_changes().check_out()
+            };
             carry_out(request, &CancellationToken::new())
         }
         Request::Project { .. }

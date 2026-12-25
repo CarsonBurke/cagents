@@ -2,6 +2,28 @@ use super::*;
 use crate::model::{BootId, HostIncarnation, HostSessionId, LaunchRecipe, TerminalContinuity};
 use std::{collections::BTreeMap, io::Write};
 
+/// The first part comes only after the device has read the whole file, however
+/// large it is; no later part has that to wait for.
+#[test]
+fn a_device_gets_time_to_hash_a_file_before_its_first_part() {
+    use crate::device_service::{Operation, file_download::PartRequest};
+    let part = |offset| {
+        device_operation_patience(&Operation::ReadFilePart(PartRequest {
+            download: uuid::Uuid::new_v4(),
+            root: "/".into(),
+            path: "/device/disk.img".into(),
+            offset,
+        }))
+    };
+    // 40 GB at the 40 MB/s of a memory card.
+    assert!(part(0) >= Duration::from_secs(40_000 / 40));
+    assert_eq!(part(1), DEVICE_OPERATION_DEADLINE);
+    assert_eq!(
+        device_operation_patience(&Operation::AccountsRead),
+        DEVICE_OPERATION_DEADLINE
+    );
+}
+
 /// A client reads an update source's frames as that source wrote them,
 /// and leaves its decode scope however the read ends.
 #[test]

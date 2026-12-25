@@ -10361,6 +10361,56 @@ fn a_focused_terminal_keeps_shell_keys_as_the_setting_says() {
     }
 }
 
+/// A shell that ends takes its chords with it only a moment later or once
+/// something is pressed: Ctrl+W typed for it closes no pane, and Ctrl+P opens
+/// no saved commands for the Enter that follows to run.
+#[test]
+fn a_terminal_that_has_just_ended_keeps_the_keys_its_shell_had() {
+    use keyboard::{Modifiers, key::Named};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    app.set_residency(card, Residency::Hot);
+    app.cards.insert(
+        card,
+        CardRuntime::Terminal(unconnected_surface(directory.path(), TerminalId::new())),
+    );
+    let press = |app: &mut Cagents, key: KeyPress| drop(app.update(key.message(false)));
+    let control = |character| KeyPress::character(character).modifiers(Modifiers::CTRL);
+    press(&mut app, KeyPress::named(Named::Shift));
+    assert!(!app.shell_just_ended());
+
+    let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
+        unreachable!("a terminal");
+    };
+    session.continuity = TerminalContinuity::Exited {
+        last_exit: TerminalExit {
+            code: Some(0),
+            signal: None,
+            occurred_at_unix_ms: 1,
+        },
+    };
+    press(&mut app, KeyPress::named(Named::Shift));
+    assert!(app.shell_just_ended());
+    let until = app.ended_shell_until();
+    for character in ["w", "p"] {
+        press(&mut app, control(character));
+        assert!(!app.pane_close_owned(card), "Ctrl+{character}");
+        assert!(!app.palette.is_open(), "Ctrl+{character}");
+    }
+    assert_eq!(
+        app.ended_shell_until(),
+        until,
+        "pressing again doesn't put off the close"
+    );
+
+    drop(app.update(Message::Landing(keyboard_focus::LandingEvent::Pressed)));
+    assert!(!app.shell_just_ended());
+    press(&mut app, control("p"));
+    assert!(app.palette.is_open(), "it is the window's again");
+}
+
 #[test]
 fn find_in_pane_opens_the_focused_work_boards_card_filter() {
     let mut app = context_inspector_test_app(true);
@@ -16143,6 +16193,7 @@ impl<'a> Keyboard<'a> {
             .get(&control.to_string())
             .unwrap_or_else(|| panic!("{control} is in the window"))
             .center();
+        let landing = self.app.has_landing();
         let (messages, _) = self.events(
             &[
                 iced::Event::Mouse(mouse::Event::CursorMoved { position: at }),
@@ -16151,7 +16202,9 @@ impl<'a> Keyboard<'a> {
             ],
             mouse::Cursor::Available(at),
         );
-        for message in messages {
+        // The window hears of a press as well while the keyboard waits.
+        let heard = landing.then_some(Message::Landing(keyboard_focus::LandingEvent::Pressed));
+        for message in messages.into_iter().chain(heard) {
             self.update(message);
         }
     }
@@ -20005,6 +20058,7 @@ fn closing_a_chain_of_pages_steps_back_to_where_it_began() {
             drop(app.update(Message::CommitClose(page)));
             assert!(!app.card_state(page).unwrap().existence.is_open());
             assert_eq!(app.workspace.focused(), Some(back));
+            assert!(!app.has_landing(), "the next chord closes the next one");
         }
         assert_eq!(app.workspace.order().collect::<Vec<_>>(), ids);
     }

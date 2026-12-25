@@ -800,6 +800,56 @@ fn hidden_submodule_edits_refuse_checkout_advance_without_changing_display_prefe
     }
 }
 
+#[test]
+fn a_submodule_the_pr_replaces_with_a_file_keeps_its_repository() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::",
+        stringify!(a_submodule_the_pr_replaces_with_a_file_keeps_its_repository)
+    )) {
+        return;
+    }
+    let fixture = Fixture::new(true);
+    // A repository added in place keeps its history in its own folder.
+    let child = fixture.root.join("module");
+    fs::create_dir(&child).unwrap();
+    run_git(&child, &["init", "--initial-branch=main"]);
+    fs::write(child.join("tracked"), "child\n").unwrap();
+    run_git(&child, &["add", "tracked"]);
+    run_git(&child, &["commit", "-qm", "child"]);
+    fs::write(
+        fixture.root.join(".gitmodules"),
+        "[submodule \"module\"]\n\tpath = module\n\turl = ./module\n",
+    )
+    .unwrap();
+    run_git(&fixture.root, &["add", ".gitmodules", "module"]);
+    run_git(&fixture.root, &["commit", "-qm", "add child"]);
+    run_git(&fixture.root, &["push", "origin", "feature"]);
+    let original = git_text(&fixture.root, &["rev-parse", "HEAD"]);
+    let new = fixture.advance(|root| {
+        run_git(root, &["rm", "-q", "module"]);
+        fs::write(root.join("module"), "a file\n").unwrap();
+    });
+    let request = fixture.request(new.clone());
+
+    let failure = fixture.apply(&fixture.prepare(&request)).unwrap_err();
+    assert_eq!(failure.kind, PrCheckoutFailureKind::Refused, "{failure:?}");
+    assert!(
+        failure.detail.contains("replaces the submodule module"),
+        "{failure:?}"
+    );
+    assert_eq!(git_text(&fixture.root, &["rev-parse", "HEAD"]), original);
+    assert!(child.join(".git").is_dir());
+
+    let moved = fixture.temporary.path().join("moved");
+    fs::rename(&child, &moved).unwrap();
+    fs::create_dir(&child).unwrap();
+    let verified = fixture.apply(&fixture.prepare(&request)).unwrap();
+    assert_eq!(verified.head(), &new);
+    assert_eq!(fs::read(&child).unwrap(), b"a file\n");
+    assert!(moved.join(".git").is_dir());
+}
+
 // Both the root and intermediate repository deliberately hide child changes.
 // Only an explicit status in the selected populated leaf can observe them.
 fn hidden_nested_checkout(fixture: &Fixture, linked: bool) -> (PathBuf, PathBuf) {
@@ -1665,11 +1715,11 @@ exec /usr/bin/git "$@"
 }
 
 #[test]
-fn cancellation_after_native_index_publication_retains_partial_state() {
+fn cancelling_once_the_checkout_is_being_updated_lets_it_finish() {
     if isolated_fixture_case(concat!(
         module_path!(),
         "::",
-        stringify!(cancellation_after_native_index_publication_retains_partial_state)
+        stringify!(cancelling_once_the_checkout_is_being_updated_lets_it_finish)
     )) {
         return;
     }
@@ -1707,12 +1757,12 @@ printf paused > "$CAGENTS_PR_GITDIR_FD/checkout-paused"
         );
         cancel.cancel();
         fs::write(fixture.root.join(".git/release-checkout"), b"release").unwrap();
-        let failure = worker.join().unwrap().unwrap_err();
-        assert_eq!(failure.kind, PrCheckoutFailureKind::PartialOrUnknown);
+        let receipt = worker.join().unwrap().unwrap();
+        assert_eq!(receipt.head(), &new);
     });
     assert_eq!(
         git_text(&fixture.root, &["rev-parse", "HEAD"]),
-        fixture.original.as_str()
+        new.as_str()
     );
     assert_eq!(
         git_text(&fixture.root, &["symbolic-ref", "HEAD"]),
@@ -1722,6 +1772,153 @@ printf paused > "$CAGENTS_PR_GITDIR_FD/checkout-paused"
         fs::read(fixture.root.join("file")).unwrap(),
         b"native new\n"
     );
+    assert_eq!(git_text(&fixture.root, &["status", "--porcelain"]), "");
+}
+
+/// Cancels a checkout held up in a hook as it prepares to write `reference`.
+/// With `leaves_a_program`, the hook has started one by then that the cancel
+/// can't reach.
+fn cancelled_while_a_hook_holds(reference: &str, leaves_a_program: bool) {
+    let fixture = Fixture::new(true);
+    let new = fixture.advance(|root| fs::write(root.join("file"), "new\n").unwrap());
+    // Another checkout's, which isn't this one's to remove.
+    let kept = "refs/cagents/pr-checkout/another/head";
+    run_git(&fixture.root, &["update-ref", kept, "HEAD"]);
+    let plan = fixture.prepare(&fixture.request(new));
+    let entries = || {
+        let mut entries = fs::read_dir(fixture.root.join(".git"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        entries.sort();
+        entries
+    };
+    let state = || {
+        (
+            git_text(&fixture.root, &["for-each-ref"]),
+            git_text(&fixture.root, &["status", "--porcelain=v2", "--branch"]),
+            fs::read(fixture.root.join(".git/config")).unwrap(),
+            fs::read(fixture.root.join("file")).unwrap(),
+        )
+    };
+    let hook = fixture.root.join(".git/hooks/reference-transaction");
+    let ran = fixture.root.join(".git/hook-ran");
+    let script = r#"#!/bin/sh
+[ "$1" = prepared ] && /usr/bin/grep -qF ' REFERENCE' || exit 0
+LEAVE
+echo $$ > 'RAN.new'
+/bin/mv 'RAN.new' 'RAN'
+exec /bin/sleep 90
+"#;
+    // In a session of its own, still holding what it inherited. It ends by
+    // itself, so a failing test leaves nothing behind.
+    let left = |name: &str| fixture.root.join(".git/hooks").join(name);
+    let leave = r#"/usr/bin/python3 -c 'import os,sys; os.setsid(); os.execv(sys.argv[1],sys.argv[1:])' /bin/sh -c '
+: > "$1/left-started"
+turns=0
+while [ ! -e "$1/left-release" ] && [ "$turns" -lt 600 ]; do
+ /bin/sleep 0.1
+ turns=$((turns + 1))
+done
+: > "$1/left-ended"
+' left 'HOOKS' </dev/null >/dev/null 2>&1 &
+while [ ! -e 'HOOKS/left-started' ]; do /bin/sleep 0.02; done"#
+        .replace("HOOKS", fixture.root.join(".git/hooks").to_str().unwrap());
+    fs::write(
+        &hook,
+        script
+            .replace("LEAVE", if leaves_a_program { &leave } else { ":" })
+            .replace("REFERENCE", reference)
+            .replace("RAN", ran.to_str().unwrap()),
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
+    let (before, held) = (state(), entries());
+
+    let cancel = CancellationToken::default();
+    let failure = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            if leaves_a_program {
+                effect::LEFTOVER_WAIT_IN_TEST.set(Duration::from_millis(200));
+            }
+            fixture
+                .service
+                .reconcile_existing_pr_checkout(&plan, &cancel)
+        });
+        let deadline = Instant::now() + crate::test_timing::EVENTUALLY;
+        while !ran.exists() && !worker.is_finished() {
+            assert!(Instant::now() < deadline, "the hook was never reached");
+            thread::sleep(Duration::from_millis(5));
+        }
+        cancel.cancel();
+        worker.join().unwrap().unwrap_err()
+    });
+    assert_eq!(
+        failure,
+        PrCheckoutFailure::cancelled(&fixture.root.canonicalize().unwrap(), leaves_a_program)
+    );
+    assert_eq!(
+        failure
+            .detail
+            .contains("is still running and wasn't stopped"),
+        leaves_a_program
+    );
+    if leaves_a_program {
+        assert!(
+            !left("left-ended").exists(),
+            "the cancel must neither wait for the program nor stop it"
+        );
+        fs::write(left("left-release"), b"").unwrap();
+        let deadline = Instant::now() + crate::test_timing::EVENTUALLY;
+        while !left("left-ended").exists() {
+            assert!(Instant::now() < deadline, "it was stopped after all");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    fs::remove_file(&ran).unwrap();
+    assert_eq!(state(), before);
+    assert_eq!(entries(), held, "the operation left something behind");
+    let references = fs::read_dir(fixture.root.join(".git/refs/cagents/pr-checkout")).unwrap();
+    assert_eq!(references.count(), 1, "only the other checkout's is kept");
+}
+
+#[test]
+fn cancelling_a_fetch_leaves_the_checkout_and_nothing_else() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::",
+        stringify!(cancelling_a_fetch_leaves_the_checkout_and_nothing_else)
+    )) {
+        return;
+    }
+    cancelled_while_a_hook_holds("refs/cagents/pr-checkout/", false);
+}
+
+/// By then the pull request has been fetched, and Git holds the branch.
+#[test]
+fn cancelling_before_the_checkout_is_updated_removes_what_was_fetched() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::",
+        stringify!(cancelling_before_the_checkout_is_updated_removes_what_was_fetched)
+    )) {
+        return;
+    }
+    cancelled_while_a_hook_holds("refs/heads/feature", false);
+}
+
+/// What is left running holds the operation's lease, which says nothing about
+/// whether the checkout was changed: by then it hadn't been.
+#[test]
+fn cancelling_while_a_program_a_hook_left_runs_still_changes_nothing() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::",
+        stringify!(cancelling_while_a_program_a_hook_left_runs_still_changes_nothing)
+    )) {
+        return;
+    }
+    cancelled_while_a_hook_holds("refs/heads/feature", true);
 }
 
 #[test]
@@ -2213,6 +2410,39 @@ fn unsupported_native_transaction_refuses_before_any_checkout_effect() {
     );
 }
 
+/// Maintenance goes on in the background after the fetch that started it, and
+/// would hold the lease that says whether the checkout is over.
+#[test]
+fn updating_a_checkout_starts_no_maintenance() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::updating_a_checkout_starts_no_maintenance"
+    )) {
+        return;
+    }
+    let fixture = Fixture::new(true);
+    let new = fixture.advance(|root| fs::write(root.join("file"), "new\n").unwrap());
+    let plan = fixture.prepare(&fixture.request(new.clone()));
+    let fetches = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&fetches);
+    fixture.intercept(move |command| {
+        if command.arguments.iter().any(|argument| argument == "fetch") {
+            seen.lock().unwrap().push(command.arguments.clone());
+        }
+    });
+    assert_eq!(fixture.apply(&plan).unwrap().head(), &new);
+    let fetches = fetches.lock().unwrap();
+    assert!(!fetches.is_empty());
+    for fetch in fetches.iter() {
+        assert!(
+            fetch
+                .iter()
+                .any(|argument| argument == "--no-auto-maintenance"),
+            "{fetch:?}"
+        );
+    }
+}
+
 #[test]
 fn detached_policy_descendant_keeps_operation_running_and_protected_through_cancellation() {
     if isolated_fixture_case(concat!(
@@ -2336,6 +2566,92 @@ fn detached_policy_descendant_is_retained_through_settlement(cancelled: bool) {
         git_text(&fixture.root, &["rev-parse", "HEAD"]),
         new.as_str()
     );
+}
+
+#[test]
+fn a_program_a_hook_leaves_running_does_not_hold_the_checkout_open() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::",
+        stringify!(a_program_a_hook_leaves_running_does_not_hold_the_checkout_open)
+    )) {
+        return;
+    }
+    let fixture = Fixture::new(true);
+    let new = fixture.advance(|root| fs::write(root.join("file"), "new\n").unwrap());
+    let policy = fixture.root.join(".git/leftover-policy");
+    fs::create_dir(&policy).unwrap();
+    run_git(
+        &fixture.root,
+        &["config", "core.hooksPath", policy.to_str().unwrap()],
+    );
+    let hook = policy.join("post-index-change");
+    // In the hook's own process group, as a hook starts one with `&`. It ends
+    // by itself, so a failing test leaves nothing behind.
+    fs::write(
+        &hook,
+        r#"#!/bin/sh
+[ "${CAGENTS_PR_MODE:-}" = effect ] || exit 0
+/bin/sh -c '
+ printf started > "$CAGENTS_PR_PRIVATE/leftover-started"
+ turns=0
+ while [ ! -e "$CAGENTS_PR_PRIVATE/release-leftover" ] && [ "$turns" -lt 600 ]; do
+  /bin/sleep 0.1
+  turns=$((turns + 1))
+ done
+ printf ended > "$CAGENTS_PR_PRIVATE/leftover-ended"
+' </dev/null >/dev/null 2>&1 &
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
+    let plan = fixture.prepare(&fixture.request(new.clone()));
+    effect::LEFTOVER_WAIT_IN_TEST.set(Duration::from_millis(200));
+    let failure = fixture.apply(&plan).unwrap_err();
+
+    let operation = fs::read_dir(fixture.root.join(".git"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.join("leftover-started").exists())
+        .expect("the operation's evidence is kept");
+    assert!(
+        !operation.join("leftover-ended").exists(),
+        "the checkout must neither wait for the program nor stop it"
+    );
+    assert_eq!(failure.kind, PrCheckoutFailureKind::PartialOrUnknown);
+    assert!(
+        failure.detail.contains("is still running"),
+        "{}",
+        failure.detail
+    );
+    assert_eq!(
+        git_text(&fixture.root, &["rev-parse", "HEAD"]),
+        new.as_str()
+    );
+    assert_eq!(fs::read(fixture.root.join("file")).unwrap(), b"new\n");
+    let removable = || {
+        cagents_os::worktree_protection::acquire(
+            &cagents_os::user_runtime::runtime_directory().unwrap(),
+            &fixture.root.canonicalize().unwrap(),
+            true,
+        )
+        .is_ok()
+    };
+    assert!(
+        !removable(),
+        "the worktree stays protected while the program runs in it"
+    );
+
+    fs::write(operation.join("release-leftover"), b"release").unwrap();
+    let deadline = Instant::now() + crate::test_timing::EVENTUALLY;
+    while !removable() {
+        assert!(
+            Instant::now() < deadline,
+            "the program's exit frees the worktree"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(operation.join("leftover-ended").exists());
 }
 
 #[test]
@@ -3320,6 +3636,58 @@ fn new_pr_creation_refuses_remote_advance_before_any_worktree_effect() {
                 .unwrap()[0]
                 .state,
             WorktreeOperationState::NotCreated
+        );
+    }
+}
+
+#[test]
+#[cfg(feature = "ui")]
+fn new_pr_creation_follows_a_rewritten_branch() {
+    if isolated_fixture_case(concat!(
+        module_path!(),
+        "::new_pr_creation_follows_a_rewritten_branch"
+    )) {
+        return;
+    }
+    for track in [true, false] {
+        let fixture = Fixture::new(false);
+        run_git(&fixture.root, &["fetch", "origin"]);
+        assert_eq!(
+            git_text(&fixture.root, &["rev-parse", "origin/feature"]),
+            fixture.original.as_str()
+        );
+        let producer = fixture.temporary.path().join("producer");
+        run_git(
+            fixture.temporary.path(),
+            &[
+                "clone",
+                fixture.bare.to_str().unwrap(),
+                producer.to_str().unwrap(),
+            ],
+        );
+        run_git(&producer, &["commit", "--amend", "-qm", "rewritten"]);
+        run_git(&producer, &["push", "--force"]);
+        let head = git_text(&producer, &["rev-parse", "HEAD"]);
+        assert_ne!(head, fixture.original.as_str());
+
+        let (mut request, _, store) = creation_request(&fixture, track);
+        if !track {
+            request.base = BaseRevision::object_id(&head).unwrap();
+        }
+        let consent = PrWorktreeCreationConsent::new(
+            GitHubRepoKey::new("fixture.invalid", None, "owner", "repo").unwrap(),
+            ValidatedBranchName::parse("feature").unwrap(),
+            Oid::parse_object(head.clone()).unwrap(),
+            "origin".into(),
+            track,
+        )
+        .unwrap();
+        let report = create_reviewed(&fixture, &request, &consent, &store);
+        assert_eq!(report.state, WorktreeOperationState::Created, "{report:?}");
+        assert_eq!(git_text(&request.destination, &["rev-parse", "HEAD"]), head);
+        assert_eq!(
+            git_text(&fixture.root, &["rev-parse", "feature"]),
+            fixture.original.as_str()
         );
     }
 }

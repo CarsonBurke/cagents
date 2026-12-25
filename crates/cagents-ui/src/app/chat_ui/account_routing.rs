@@ -1502,7 +1502,10 @@ impl Cagents {
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&target.card) else {
             return Task::none();
         };
-        if runtime.target != target {
+        if runtime.target != target
+            || runtime.revision != send.revision
+            || runtime.snapshot.turn_generation != send.turn_generation
+        {
             // Such as one the daemon moved to another account meanwhile.
             let target = runtime.target;
             if !runtime.composer_has_draft() {
@@ -1513,11 +1516,6 @@ impl Cagents {
                 SendRefusal::StaleComposer,
                 "The chat changed while checking usage. Your message is kept. Press Send again.",
             );
-        }
-        if runtime.revision != send.revision
-            || runtime.snapshot.turn_generation != send.turn_generation
-        {
-            return Task::none();
         }
         if runtime.chosen_permission_mode() != send.settings.permission_mode.as_deref() {
             return self.decline_send(
@@ -1551,7 +1549,7 @@ impl Cagents {
                 "An update is being prepared. Your message is kept; send it again afterwards.",
             );
         }
-        if self.modal_is_open() {
+        if self.modal_holds_sends() {
             return self.decline_send(target, SendRefusal::DialogOpen, DIALOG_OPEN_REFUSAL);
         }
         let mode = PromptMode::Send;
@@ -1658,6 +1656,7 @@ impl Cagents {
             cancel: cancel.clone(),
         };
         self.chat_ui.capacity_routes.insert(target, route);
+        self.note_send_waits(target.card, true);
         cosmic::task::future(async move {
             let outcome = tokio::task::spawn_blocking(move || {
                 use crate::control::ControlError;
@@ -1851,6 +1850,7 @@ impl Cagents {
             .capacity_routes
             .remove(&target)
             .expect("matching route");
+        self.note_send_waits(target.card, false);
         let Some(runtime) = self.chat_runtime(target) else {
             return Task::none();
         };
@@ -1891,7 +1891,7 @@ impl Cagents {
                 "An update is being prepared. Your message is kept; send it again afterwards.",
             );
         }
-        if self.modal_is_open() {
+        if self.modal_holds_sends() {
             return self.decline_send(target, SendRefusal::DialogOpen, DIALOG_OPEN_REFUSAL);
         }
         if self.chat_submit_blocked(&Action::Submit(target, PromptMode::Send))
@@ -2366,8 +2366,8 @@ impl Cagents {
         Task::none()
     }
 
-    /// Tells the daemon whether `card`'s message waits for an account, so it
-    /// asks the conversation nothing ahead of it.
+    /// Notes whether `card`'s message waits for an account, and tells the
+    /// daemon, so it asks the conversation nothing ahead of it.
     fn note_send_waits(&mut self, card: CardId, waits: bool) {
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card)
             && runtime.send_waits != waits

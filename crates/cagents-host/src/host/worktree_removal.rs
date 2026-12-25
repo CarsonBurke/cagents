@@ -631,8 +631,9 @@ fn scopes(host: &SharedHost) -> Vec<Arc<Scope>> {
         .collect()
 }
 
-/// Refuses a daemon upgrade or shutdown while a removal, a restore or a
-/// creation runs: any of them would end Git's work partway through.
+/// Refuses a daemon upgrade or shutdown while a removal, a restore, a creation
+/// or a pull request's checkout runs: any of them would end Git's work partway
+/// through.
 pub(super) fn admit(
     host: &SharedHost,
     request: &crate::terminal_ipc::ClientRequest,
@@ -655,6 +656,10 @@ pub(super) fn admit(
         } else if host.services().worktree_creations().running() {
             return Err(refusal(
                 "A worktree is still being created. Wait for it before shutting down or upgrading this daemon.",
+            ));
+        } else if host.services().repository_changes().checking_out() {
+            return Err(refusal(
+                "A pull request is still being checked out. Wait for it before shutting down or upgrading this daemon.",
             ));
         } else {
             return Ok(());

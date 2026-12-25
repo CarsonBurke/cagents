@@ -194,8 +194,14 @@ pub(super) fn lock_at(root: &fs_safety::Root, relative: &Path) -> Result<GitFile
     })
 }
 
+/// How long an operation waits for what its commands left running. Past this
+/// it is a program that means to stay, such as one a hook started on purpose
+/// or Git's credential cache, which can live for hours.
+const LEFTOVER_WAIT: Duration = Duration::from_secs(10);
+
 #[cfg(test)]
 thread_local! {
+    pub(super) static LEFTOVER_WAIT_IN_TEST: std::cell::Cell<Duration> = const { std::cell::Cell::new(LEFTOVER_WAIT) };
     pub(super) static RECONCILIATION_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(&str)>>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -206,6 +212,13 @@ fn test_phase(_phase: &str) {
             hook(_phase);
         }
     });
+}
+
+fn leftover_wait() -> Duration {
+    #[cfg(test)]
+    return LEFTOVER_WAIT_IN_TEST.get();
+    #[cfg(not(test))]
+    LEFTOVER_WAIT
 }
 
 fn unchanged_source(
@@ -409,6 +422,11 @@ fn transaction<E: ProcessExecutor>(
             include_bytes!("check_new_paths.sh"),
         )
         .map_err(|error| error.to_string())?;
+        fs::write(
+            private.join("check-retyped-paths"),
+            include_bytes!("check_retyped_paths.sh"),
+        )
+        .map_err(|error| error.to_string())?;
     }
     fs::write(private.join("config-expected"), &plan.config).map_err(|error| error.to_string())?;
     if probe && private.join("probe").exists() {
@@ -533,24 +551,112 @@ fn transaction<E: ProcessExecutor>(
     Ok(())
 }
 
-/// Keep accepted-operation ownership until every holder has closed the original
-/// flock description. Cancellation requests do not mean detached children exited.
+/// Runs `transaction` with a token that `cancellation` cancels only until the
+/// transaction begins to change the checkout. Its script and this decide which
+/// came first by creating the same directory, so a checkout that has begun is
+/// never cut short, and a cancelled one never begins.
+fn until_effects(
+    cancellation: &CancellationToken,
+    private: &Path,
+    transaction: impl FnOnce(&CancellationToken) -> Result<(), String>,
+) -> Result<(), String> {
+    let stop = CancellationToken::default();
+    let (wake, woken) = std::sync::mpsc::sync_channel(1);
+    std::thread::scope(|scope| {
+        let stop = &stop;
+        // Holds the only sender, so dropping it ends the watch.
+        let watched = cancellation.register_signal(wake);
+        std::thread::Builder::new()
+            .name("checkout-cancel".into())
+            .spawn_scoped(scope, move || {
+                while !cancellation.is_cancelled() {
+                    if woken.recv().is_err() {
+                        return;
+                    }
+                }
+                if fs::create_dir(private.join("decided")).is_ok() {
+                    stop.cancel();
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        let result = transaction(stop);
+        drop(watched);
+        result
+    })
+}
+
+/// How long removing what a cancelled checkout fetched may take, repository
+/// policy included.
+const DISCARD_WITHIN: Duration = Duration::from_secs(10);
+
+/// Removes the reference a cancelled checkout fetched the pull request into,
+/// if it got that far.
+fn discard_fetched<E: ProcessExecutor>(
+    service: &RepositoryService<E>,
+    pinned: &PinnedDirectories,
+    private_ref: &str,
+) -> Result<(), String> {
+    let settling = CancellationToken::default();
+    let listed =
+        pinned
+            .command(service, true)?
+            .args(["for-each-ref", "--format=%(refname)", private_ref]);
+    let listed = service
+        .run_checked(&listed, &settling)
+        .map_err(|error| error.reported_detail())?;
+    if !listed.stdout.is_empty() {
+        let delete = pinned
+            .command(service, false)?
+            .args(["update-ref", "-d", private_ref])
+            .timeout(DISCARD_WITHIN);
+        service
+            .run_checked(&delete, &settling)
+            .map_err(|error| error.reported_detail())?;
+    }
+    // A fetch that ended before it wrote the reference leaves its directory.
+    if let (Ok(common), Some(directory)) = (pinned.path(2), Path::new(private_ref).parent()) {
+        let _ = fs::remove_dir(common.join(directory));
+    }
+    Ok(())
+}
+
+/// What became of the operation's lease once its own commands had returned.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LeaseSettlement {
+    Free,
+    /// Something held it for a while after them.
+    Released,
+    /// Something they started holds it still.
+    Held,
+}
+
+/// Waits at most `patience` for every holder to close the original flock
+/// description. Cancellation requests do not mean detached children exited.
 /// A flock cannot attribute the holder: an unrelated fork can inherit this
-/// CLOEXEC descriptor until exec. Unknown holders still require a refusal.
-fn settle_lease(observer: &fs::File) -> bool {
+/// CLOEXEC descriptor until exec. Unknown holders still require a refusal, so
+/// waiting longer could never turn into a success.
+fn settle_lease(observer: &fs::File, patience: Duration) -> LeaseSettlement {
+    let deadline = Instant::now() + patience;
     let mut observed_holder = false;
     loop {
         // SAFETY: observer is an independent, owned open description of the
         // original lease inode, retained before any subprocess can replace it.
         if unsafe { libc::flock(observer.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-            return observed_holder;
+            return if observed_holder {
+                LeaseSettlement::Released
+            } else {
+                LeaseSettlement::Free
+            };
         }
         if !observed_holder {
             test_phase("retained_lease_observed");
             observed_holder = true;
         }
-        // A noncooperating policy child deliberately leaves this operation
-        // unsettled. Do not clear UI busy/close guards or directory protection.
+        // It is left running, and keeps the worktree from being removed: it
+        // inherited the protection's locks along with this lease.
+        if Instant::now() >= deadline {
+            return LeaseSettlement::Held;
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
 }
@@ -596,6 +702,8 @@ fn fetch_captured_head<E: ProcessExecutor>(
             "--no-tags".into(),
             "--no-recurse-submodules".into(),
             "--no-write-fetch-head".into(),
+            // It would outlive this command and hold the operation's lease.
+            "--no-auto-maintenance".into(),
             "--refmap=".into(),
             "--end-of-options".into(),
             alias.clone().into(),
@@ -649,11 +757,15 @@ pub(super) fn reconcile<E: ProcessExecutor>(
     cancellation: &CancellationToken,
 ) -> Result<VerifiedPrCheckout, PrCheckoutFailure> {
     let refuse = |detail: String| PrCheckoutFailure::refused(confirmed.path(), detail);
-    let plan = &service.recheck_existing_pr_checkout(
-        confirmed.request(),
-        confirmed.disposition(),
-        cancellation,
-    )?;
+    let plan = &service
+        .recheck_existing_pr_checkout(confirmed.request(), confirmed.disposition(), cancellation)
+        .map_err(|failure| {
+            if cancellation.is_cancelled() {
+                PrCheckoutFailure::cancelled(confirmed.path(), false)
+            } else {
+                failure
+            }
+        })?;
     if plan.plan().map_err(refuse)? != *confirmed {
         return Err(refuse(
             "The checkout changed after confirmation; refresh and review its new state".into(),
@@ -716,7 +828,9 @@ pub(super) fn reconcile<E: ProcessExecutor>(
     let private_ref = format!("refs/cagents/pr-checkout/{}/head", Uuid::new_v4());
     let mut changed = false;
     let mut expected_final = plan.clone();
-    let attempt = (|| -> Result<(), String> {
+    // For what follows the first change, which a cancel no longer stops.
+    let settling = CancellationToken::default();
+    let mut attempt = (|| -> Result<(), String> {
         // Effect-free capability proof: no repository policy or checkout runs.
         transaction(
             service,
@@ -743,7 +857,7 @@ pub(super) fn reconcile<E: ProcessExecutor>(
                 &mut changed,
             )?;
             let current = service
-                .recheck_existing_pr_checkout(&plan.request, plan.disposition, cancellation)
+                .recheck_existing_pr_checkout(&plan.request, plan.disposition, &settling)
                 .map_err(|error| error.to_string())?;
             if current.disposition != PrCheckoutDisposition::OpenPreservingLocal
                 || current.worktree != plan.worktree
@@ -763,7 +877,7 @@ pub(super) fn reconcile<E: ProcessExecutor>(
                 private.path(),
                 &lease,
                 true,
-                cancellation,
+                &settling,
             )?;
             expected_final = current;
             return Ok(());
@@ -833,7 +947,11 @@ pub(super) fn reconcile<E: ProcessExecutor>(
             )?;
         }
         let settled = service
-            .recheck_existing_pr_checkout(&plan.request, plan.disposition, cancellation)
+            .recheck_existing_pr_checkout(
+                &plan.request,
+                plan.disposition,
+                if changed { &settling } else { cancellation },
+            )
             .map_err(|error| error.to_string())?;
         // Repair intentionally changes only tracking configuration. Every
         // physical identity and the exact original commit must still match.
@@ -847,15 +965,22 @@ pub(super) fn reconcile<E: ProcessExecutor>(
         {
             return Err("The checkout changed while its upstream was configured; inspect the retained operation".into());
         }
-        transaction(
-            service,
-            &settled,
-            &pinned,
-            private.path(),
-            &lease,
-            false,
-            cancellation,
-        )?;
+        let update = |cancellation: &CancellationToken| {
+            transaction(
+                service,
+                &settled,
+                &pinned,
+                private.path(),
+                &lease,
+                false,
+                cancellation,
+            )
+        };
+        if changed {
+            update(&settling)?;
+        } else {
+            until_effects(cancellation, private.path(), update)?;
+        }
         changed = true;
         // Cleanup is also a Git mutation that can invoke repository policy.
         // Keep its descendants inside the operation lease and perform final
@@ -870,14 +995,12 @@ pub(super) fn reconcile<E: ProcessExecutor>(
             ])
             .inherit_file(lease.clone())
             .map_err(|error| error.to_string())?;
-        service
-            .run_checked(&cleanup, cancellation)
-            .map_err(|error| {
-                format!("Checkout updated, but private-ref cleanup was refused: {error}")
-            })?;
+        service.run_checked(&cleanup, &settling).map_err(|error| {
+            format!("Checkout updated, but private-ref cleanup was refused: {error}")
+        })?;
         drop(cleanup);
         let current = service
-            .recheck_existing_pr_checkout(&plan.request, plan.disposition, cancellation)
+            .recheck_existing_pr_checkout(&plan.request, plan.disposition, &settling)
             .map_err(|error| error.to_string())?;
         pinned.check(plan)?;
         if current.disposition != PrCheckoutDisposition::AlreadyCurrent
@@ -897,7 +1020,7 @@ pub(super) fn reconcile<E: ProcessExecutor>(
             private.path(),
             &lease,
             true,
-            cancellation,
+            &settling,
         )?;
         expected_final = current;
         Ok(())
@@ -908,12 +1031,7 @@ pub(super) fn reconcile<E: ProcessExecutor>(
         .join(private_name);
     drop(lease);
     test_phase("before_lease_observation");
-    let observed_holder = settle_lease(&lease_observer);
-    let lease_settlement = if observed_holder {
-        Err("The operation lease remained held after its command and has now been released. Its holder could not be identified; a policy or Git descendant, or an unrelated child before exec, may have inherited it. Refresh and inspect the checkout before continuing".to_owned())
-    } else {
-        Ok(())
-    };
+    let settlement = settle_lease(&lease_observer, leftover_wait());
     let state = || -> String {
         match service.recheck_existing_pr_checkout(
             &plan.request,
@@ -932,7 +1050,38 @@ pub(super) fn reconcile<E: ProcessExecutor>(
     let effects = changed
         || private.path().join("checkout-started").exists()
         || private.path().join("ref-committed").exists();
-    if let Err(detail) = attempt.and(lease_settlement) {
+    // Decided by the commands' own result. None of them had begun to change
+    // the checkout, and what they started is no reason to call it unknown.
+    if !effects
+        && cancellation.is_cancelled()
+        && let Err(detail) = attempt
+    {
+        match discard_fetched(service, &pinned, &private_ref) {
+            Ok(()) => {
+                return Err(PrCheckoutFailure::cancelled(
+                    plan.path(),
+                    settlement == LeaseSettlement::Held,
+                ));
+            }
+            Err(error) => {
+                attempt = Err(format!(
+                    "{detail}. What it had fetched could not be removed: {error}"
+                ));
+            }
+        }
+    }
+    let attempt = match settlement {
+        LeaseSettlement::Free => attempt,
+        LeaseSettlement::Released => attempt.and(Err("The operation lease remained held after its command and has now been released. Its holder could not be identified; a policy or Git descendant, or an unrelated child before exec, may have inherited it. Refresh and inspect the checkout before continuing".to_owned())),
+        LeaseSettlement::Held => {
+            const LEFT_RUNNING: &str = "Something this checkout started is still running, such as a program left by a Git hook or Git's credential cache. It was not stopped, and may still change the worktree. Refresh and inspect the checkout before continuing";
+            Err(match attempt {
+                Ok(()) => LEFT_RUNNING.to_owned(),
+                Err(detail) => format!("{detail}. {LEFT_RUNNING}"),
+            })
+        }
+    };
+    if let Err(detail) = attempt {
         let current = state();
         let detail = format!(
             "{detail}. {current}. Operation evidence: {}",
@@ -940,7 +1089,7 @@ pub(super) fn reconcile<E: ProcessExecutor>(
         );
         let _retained_path = private.keep();
         return Err(PrCheckoutFailure {
-            kind: if effects || observed_holder {
+            kind: if effects || settlement != LeaseSettlement::Free {
                 PrCheckoutFailureKind::PartialOrUnknown
             } else {
                 PrCheckoutFailureKind::Refused
@@ -951,7 +1100,7 @@ pub(super) fn reconcile<E: ProcessExecutor>(
         });
     }
     // The prior native proof may precede the last owned policy child's
-    // effects. Re-read only after all inherited leases have truly retired,
+    // effects. Reached only once all inherited leases have truly retired,
     // including children that exited before the first observer flock.
     let final_state = service.recheck_existing_pr_checkout(
         &plan.request,

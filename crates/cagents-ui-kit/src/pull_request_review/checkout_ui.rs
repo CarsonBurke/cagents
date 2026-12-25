@@ -1,12 +1,16 @@
 //! An existing checkout is offered, reconciled on a worker, then opened from
 //! a verified receipt. Merely finding a similarly named branch grants nothing.
 use super::*;
-use crate::repository::{ExistingPrCheckoutPlan, PrCheckoutDisposition, VerifiedPrCheckout};
+use crate::repository::{
+    CHECKOUT_CANCELLED, ExistingPrCheckoutPlan, PrCheckoutDisposition, VerifiedPrCheckout,
+};
 
 const STALE_EXISTING_CHECKOUT_NOTICE: &str =
     "The PR branch, source or head changed. Prepare checkout again.";
 const STALE_EXISTING_CHECKOUT_CANCEL_NOTICE: &str =
     "Cancellation requested because the PR changed; waiting for the checkout outcome.";
+const STALE_EXISTING_CHECKOUT_RUNNING_NOTICE: &str =
+    "The PR changed; waiting for the checkout outcome.";
 const STALE_EXISTING_CHECKOUT_SETTLED_NOTICE: &str = "The pull request changed while it was being checked out. The checkout was kept; prepare checkout again once the review updates.";
 const STALE_EXISTING_CHECKOUT_OPEN_NOTICE: &str =
     "The checkout no longer matches this review. Prepare checkout again.";
@@ -30,6 +34,9 @@ pub(super) struct Confirmation {
     plan: Option<ExistingPrCheckoutPlan>,
     notice: Option<String>,
     cancellation: Option<CancellationToken>,
+    /// Why the running checkout can't be cancelled, where its device is too
+    /// old for it.
+    runs_to_its_end: Option<String>,
     completed: Option<VerifiedPrCheckout>,
     error: Option<String>,
     accepted: bool,
@@ -37,6 +44,18 @@ pub(super) struct Confirmation {
 impl Confirmation {
     pub(super) fn busy(&self) -> bool {
         self.cancellation.is_some()
+    }
+    /// Whether a checkout runs that Cancel checkout stops.
+    pub(super) fn cancellable(&self) -> bool {
+        self.busy() && self.runs_to_its_end.is_none()
+    }
+    /// Whether the checkout ended in a way that has to be looked into before
+    /// it is tried again, unlike one cancelled in time.
+    fn needs_inspection(&self) -> bool {
+        self.accepted
+            && !self.busy()
+            && self.completed.is_none()
+            && self.error.as_deref() != Some(CHECKOUT_CANCELLED)
     }
     pub(super) fn reset(&mut self) {
         if let Some(cancel) = self.cancellation.take() {
@@ -46,6 +65,7 @@ impl Confirmation {
         self.target = None;
         self.plan = None;
         self.notice = None;
+        self.runs_to_its_end = None;
         self.completed = None;
         self.error = None;
         self.accepted = false;
@@ -89,13 +109,19 @@ impl State {
         if !stale {
             return;
         }
-        let busy = self.existing_checkout.cancellation.is_some();
+        let busy = self.existing_checkout.busy();
+        let cancellable = self.existing_checkout.cancellable();
         if let Some(cancel) = &self.existing_checkout.cancellation {
             cancel.cancel();
         }
         let had_completed = self.existing_checkout.completed.take().is_some();
         if busy {
-            self.existing_checkout.error = Some(STALE_EXISTING_CHECKOUT_CANCEL_NOTICE.into());
+            let notice = if cancellable {
+                STALE_EXISTING_CHECKOUT_CANCEL_NOTICE
+            } else {
+                STALE_EXISTING_CHECKOUT_RUNNING_NOTICE
+            };
+            self.existing_checkout.error = Some(notice.into());
         } else if had_completed
             || !self.existing_checkout.accepted
             || self.existing_checkout.error.is_none()
@@ -251,6 +277,10 @@ impl State {
     pub(super) fn update_existing_checkout(&mut self, action: Action) -> ActionTask {
         match action {
             Action::Cancel => {
+                if self.existing_checkout.runs_to_its_end.is_some() && self.existing_checkout.busy()
+                {
+                    return ActionTask::none();
+                }
                 if let Some(cancel) = &self.existing_checkout.cancellation {
                     cancel.cancel();
                     self.existing_checkout.error =
@@ -281,6 +311,8 @@ impl State {
                 }
                 let cancellation = CancellationToken::new();
                 self.existing_checkout.cancellation = Some(cancellation.clone());
+                self.existing_checkout.runs_to_its_end =
+                    crate::worktree_creation::checkout_runs_to_its_end();
                 self.existing_checkout.completed = None;
                 self.existing_checkout.error = None;
                 self.existing_checkout.accepted = true;
@@ -397,6 +429,7 @@ impl State {
                 Some(
                     STALE_EXISTING_CHECKOUT_NOTICE
                         | STALE_EXISTING_CHECKOUT_CANCEL_NOTICE
+                        | STALE_EXISTING_CHECKOUT_RUNNING_NOTICE
                         | STALE_EXISTING_CHECKOUT_SETTLED_NOTICE
                         | STALE_EXISTING_CHECKOUT_OPEN_NOTICE
                 )
@@ -404,10 +437,13 @@ impl State {
         {
             rows.push(design::caption(STALE_EXISTING_CHECKOUT_NOTICE).into());
         }
+        if busy && let Some(reason) = &self.existing_checkout.runs_to_its_end {
+            rows.push(design::caption(reason).into());
+        }
         if let Some(error) = &self.existing_checkout.error {
             rows.push(design::caption(error).into());
         }
-        if self.existing_checkout.accepted && !busy && self.existing_checkout.completed.is_none() {
+        if self.existing_checkout.needs_inspection() {
             rows.push(
                 design::caption(
                     "Inspect this outcome, then prepare checkout again before retrying.",
@@ -448,7 +484,10 @@ impl State {
                 crate::ui_controls::button::quiet("Dismiss")
                     .id(self.question_ids.offer_dismiss.clone())
                     .instead("Cancel checkout", busy)
-                    .on_press_maybe((!modal_open).then(|| action(Action::Cancel)))
+                    .on_press_maybe(
+                        (!modal_open && (!busy || self.existing_checkout.cancellable()))
+                            .then(|| action(Action::Cancel)),
+                    )
                     .into(),
             ])
             .spacing(space::S)
@@ -1088,6 +1127,77 @@ pub(crate) mod tests {
             state.take_effects().is_empty(),
             "refused or stale receipts never open a worktree"
         );
+    }
+
+    fn pending_checkout(runs_to_its_end: Option<&str>) -> (State, u64) {
+        let mut state = State::new(
+            Arc::new(crate::github::GitHubService::system("gh")),
+            RepositoryService::system("git"),
+        );
+        let ticket = state.fixture_existing_checkout_pending();
+        state.existing_checkout.runs_to_its_end = runs_to_its_end.map(Into::into);
+        (state, ticket)
+    }
+
+    fn finish(state: &mut State, ticket: u64, error: &str) {
+        let generation = state.generation;
+        drop(
+            state.update(super::super::Action::ExistingCheckout(Action::Finished {
+                generation,
+                ticket,
+                result: Err(error.into()),
+            })),
+        );
+    }
+
+    /// Cancel checkout never claims to stop one that its device runs to its
+    /// end, nor does what waits for it send the person to that button.
+    #[test]
+    fn a_checkout_its_device_cannot_stop_is_not_cancelled() {
+        let (mut state, _) = pending_checkout(None);
+        assert!(state.existing_checkout.cancellable());
+        assert!(state.block_discussion_navigation());
+        assert!(state.notice.as_deref().unwrap().contains("Cancel checkout"));
+
+        let (mut state, ticket) = pending_checkout(Some("too old"));
+        assert!(!state.existing_checkout.cancellable());
+        assert!(state.block_discussion_navigation());
+        let blocked = state.notice.as_deref().unwrap();
+        assert!(blocked.contains("still being checked out"), "{blocked}");
+        assert!(!blocked.contains("Cancel checkout"), "{blocked}");
+        drop(state.update(super::super::Action::ExistingCheckout(Action::Cancel)));
+        assert!(
+            !state
+                .existing_checkout_cancellation()
+                .unwrap()
+                .is_cancelled()
+        );
+        assert_eq!(state.existing_checkout_error(), None);
+
+        // Over, it is dismissed as any other is.
+        finish(&mut state, ticket, "refused");
+        drop(state.update(super::super::Action::ExistingCheckout(Action::Cancel)));
+        assert_eq!(state.existing_checkout_error(), None);
+    }
+
+    #[test]
+    fn a_cancelled_checkout_is_told_as_its_device_reported_it() {
+        for (outcome, inspect) in [
+            (CHECKOUT_CANCELLED, false),
+            (
+                "The daemon closed the connection. The checkout may or may not have finished.",
+                true,
+            ),
+        ] {
+            let (mut state, ticket) = pending_checkout(None);
+            drop(state.update(super::super::Action::ExistingCheckout(Action::Cancel)));
+            let waiting = state.existing_checkout_error().unwrap().to_owned();
+            assert!(waiting.contains("waiting"), "{waiting}");
+            assert!(state.existing_checkout.busy());
+            finish(&mut state, ticket, outcome);
+            assert_eq!(state.existing_checkout_error(), Some(outcome));
+            assert_eq!(state.existing_checkout.needs_inspection(), inspect);
+        }
     }
 
     #[test]

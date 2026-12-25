@@ -7,7 +7,13 @@ use crate::{
     control::{ControlClient, ControlError, DEVICE_OPERATION_DEADLINE},
     device_service::{self, Operation},
     process::CancellationToken,
-    terminal_ipc::{ProtocolErrorCode, capabilities::Capability, named::RepositoryChange},
+    repository::{ExistingPrCheckoutPlan, VerifiedPrCheckout},
+    terminal_ipc::{
+        ProtocolErrorCode,
+        capabilities::Capability,
+        named::{RepositoryChange, WorktreeCreation},
+    },
+    worktree_creation,
 };
 use std::{
     net::Shutdown,
@@ -23,19 +29,15 @@ use std::{
 };
 use uuid::Uuid;
 
-/// How long the device has to end a cancelled change and say what became of
-/// it. A pull may take ten seconds to finish joining the branches and more to
-/// undo that.
-const ANSWER_WITHIN: Duration = Duration::from_secs(45);
-
 /// How long one attempt to cancel waits for the device.
 const CANCEL_WITHIN: Duration = Duration::from_secs(10);
 
 /// Between attempts that didn't reach the device.
 const RETRY: Duration = Duration::from_secs(2);
 
-/// Whether the selected device can stop a change, as it said when it was last
-/// asked for one. A window works with one device for as long as it is open.
+/// Whether the selected device can stop a change, as it said when a window last
+/// connected to it for one or for a step of a checkout. A window works with one
+/// device for as long as it is open.
 static STOPS_CHANGES: AtomicBool = AtomicBool::new(false);
 
 /// Whether cancelling reaches the selected device. A change learns it as it
@@ -43,6 +45,14 @@ static STOPS_CHANGES: AtomicBool = AtomicBool::new(false);
 /// hadn't been asked before, or was updated since.
 pub fn device_stops_changes() -> bool {
     STOPS_CHANGES.load(Ordering::Relaxed)
+}
+
+/// Learns from a connection to the selected device whether it can stop a
+/// change, and says so.
+pub(in crate::device_service) fn learn(client: &ControlClient) -> bool {
+    let stops = client.supports(Capability::RepositoryChange);
+    STOPS_CHANGES.store(stops, Ordering::Relaxed);
+    stops
 }
 
 /// Why [`change`] has no answer.
@@ -56,6 +66,100 @@ pub enum Failure {
     Unknown(String),
 }
 
+/// A change as it is asked of the device.
+trait Change {
+    type Answer;
+
+    /// How long the device has for all of it.
+    const WITHIN: Duration;
+
+    /// How long the device has to end it once it is cancelled, and to say what
+    /// became of it.
+    const ENDS_WITHIN: Duration;
+
+    fn request(self, operation: Uuid) -> Request;
+
+    fn answer(reply: Reply) -> Option<Self::Answer>;
+
+    /// Asks a device that can't stop it, which runs it to its end.
+    fn ask_older(self, client: &mut ControlClient) -> Result<Self::Answer, Failure>;
+}
+
+/// A stoppable [`RepositoryRequest`](crate::repository::RepositoryRequest) as
+/// JSON.
+struct Command(String);
+
+impl Change for Command {
+    type Answer = String;
+    const WITHIN: Duration = DEVICE_OPERATION_DEADLINE;
+    /// A pull may take ten seconds to finish joining the branches and more to
+    /// undo that.
+    const ENDS_WITHIN: Duration = Duration::from_secs(45);
+
+    fn request(self, operation: Uuid) -> Request {
+        Request::Run {
+            operation,
+            request: self.0,
+        }
+    }
+
+    fn answer(reply: Reply) -> Option<String> {
+        match reply {
+            Reply::Answered(reply) => Some(reply),
+            _ => None,
+        }
+    }
+
+    fn ask_older(self, client: &mut ControlClient) -> Result<String, Failure> {
+        whole_through(client, self.0)
+    }
+}
+
+/// Checking a pull request out into a worktree that exists.
+struct Checkout(ExistingPrCheckoutPlan);
+
+impl Change for Checkout {
+    type Answer = VerifiedPrCheckout;
+    /// Fetches from the forge.
+    const WITHIN: Duration = Duration::from_secs(10 * 60);
+    /// One that has begun to change the checkout finishes first, for which Git
+    /// has two minutes.
+    const ENDS_WITHIN: Duration = Duration::from_secs(150);
+
+    fn request(self, operation: Uuid) -> Request {
+        Request::CheckOut {
+            operation,
+            plan: Box::new(self.0),
+        }
+    }
+
+    fn answer(reply: Reply) -> Option<VerifiedPrCheckout> {
+        match reply {
+            Reply::CheckedOut(receipt) => Some(*receipt),
+            _ => None,
+        }
+    }
+
+    fn ask_older(self, client: &mut ControlClient) -> Result<VerifiedPrCheckout, Failure> {
+        let request = worktree_creation::Request::ReconcilePullRequest(Box::new(self.0))
+            .encode()
+            .map_err(Failure::Failed)?;
+        let reply = client
+            .request_named_until(WorktreeCreation(request), Instant::now() + Self::WITHIN)
+            .map_err(failure)?
+            .ok_or_else(|| {
+                Failure::Failed(device_service::device_outdated(
+                    crate::device::selected().map(|device| device.name.as_str()),
+                    worktree_creation::CANNOT_CHECK_OUT,
+                ))
+            })?;
+        match worktree_creation::Reply::decode(&reply) {
+            Ok(worktree_creation::Reply::Reconciled(receipt)) => Ok(*receipt),
+            _ => Err(unreadable()),
+        }
+    }
+}
+
 type Connect = Arc<dyn Fn() -> Result<ControlClient, String> + Send + Sync>;
 
 /// Has the selected device carry out `request`, a stoppable
@@ -64,8 +168,25 @@ type Connect = Arc<dyn Fn() -> Result<ControlClient, String> + Send + Sync>;
 /// still waits for what became of it. A device that predates cancelling runs
 /// it to its end.
 pub fn change(request: String, cancel: &CancellationToken) -> Result<String, Failure> {
+    change_on_device(Command(request), cancel)
+}
+
+/// Has the selected device check a pull request out as `plan` was confirmed.
+/// Cancelling is as for [`change`], except that a checkout that has begun to
+/// change the worktree finishes.
+pub fn check_out(
+    plan: &ExistingPrCheckoutPlan,
+    cancel: &CancellationToken,
+) -> Result<VerifiedPrCheckout, Failure> {
+    change_on_device(Checkout(plan.clone()), cancel)
+}
+
+fn change_on_device<C: Change>(
+    change: C,
+    cancel: &CancellationToken,
+) -> Result<C::Answer, Failure> {
     change_through(
-        request,
+        change,
         cancel,
         connect,
         Arc::new(|| {
@@ -116,12 +237,12 @@ fn selected_socket() -> Result<PathBuf, String> {
 
 /// Asks over the connection `connect` makes, and cancels over those of
 /// `connect_to_cancel`.
-fn change_through(
-    request: String,
+fn change_through<C: Change>(
+    change: C,
     cancel: &CancellationToken,
     connect: impl FnOnce() -> Result<ControlClient, String>,
     connect_to_cancel: Connect,
-) -> Result<String, Failure> {
+) -> Result<C::Answer, Failure> {
     let unless_cancelled = || {
         if cancel.is_cancelled() {
             Err(Failure::Failed("It was cancelled before it began.".into()))
@@ -131,30 +252,35 @@ fn change_through(
     };
     unless_cancelled()?;
     let mut client = connect().map_err(Failure::Failed)?;
-    let stops = client.supports(Capability::RepositoryChange);
-    STOPS_CHANGES.store(stops, Ordering::Relaxed);
+    let stops = learn(&client);
     unless_cancelled()?;
     if !stops {
-        return whole_through(&mut client, request);
+        return change.ask_older(&mut client);
     }
     let operation = Uuid::new_v4();
-    let run = Request::Run { operation, request }
+    let request = change
+        .request(operation)
         .encode()
         .map_err(Failure::Failed)?;
     let connection = client
         .connection()
         .map_err(|error| Failure::Failed(error.to_string()))?;
-    let stopper = Stopper::watch(operation, cancel, connection, connect_to_cancel)
-        .map_err(|error| Failure::Failed(format!("Couldn't start a thread: {error}")))?;
+    let stopper = Stopper::watch(
+        operation,
+        cancel,
+        connection,
+        connect_to_cancel,
+        C::ENDS_WITHIN,
+    )
+    .map_err(|error| Failure::Failed(format!("Couldn't start a thread: {error}")))?;
     let answer = client
-        .request_named_until(
-            RepositoryChange(run),
-            Instant::now() + DEVICE_OPERATION_DEADLINE,
-        )
+        .request_named_until(RepositoryChange(request), Instant::now() + C::WITHIN)
         .map_err(failure)
-        .and_then(|reply| match reply.as_deref().map(Reply::decode) {
-            Some(Ok(Reply::Answered(reply))) => Ok(reply),
-            _ => Err(unreadable()),
+        .and_then(|reply| {
+            reply
+                .and_then(|reply| Reply::decode(&reply).ok())
+                .and_then(C::answer)
+                .ok_or_else(unreadable)
         });
     if !matches!(answer, Err(Failure::Unknown(_))) {
         stopper.nothing_left_to_stop();
@@ -198,12 +324,14 @@ struct Stopper {
 
 impl Stopper {
     /// Watches from threads of its own, which outlive this for as long as a
-    /// stalled link holds them: the report must not wait for that.
+    /// stalled link holds them: the report must not wait for that. Once it is
+    /// cancelled, the change's answer has `ends_within` to come.
     fn watch(
         operation: Uuid,
         cancel: &CancellationToken,
         connection: UnixStream,
         connect: Connect,
+        ends_within: Duration,
     ) -> std::io::Result<Self> {
         let (wake, woken) = mpsc::sync_channel(1);
         let settled = Arc::new(AtomicBool::new(false));
@@ -224,7 +352,7 @@ impl Stopper {
                     }
                     let _ = woken.recv();
                 }
-                let deadline = Instant::now() + ANSWER_WITHIN;
+                let deadline = Instant::now() + ends_within;
                 if let Err(error) = thread::Builder::new()
                     .name("device-git-stop".into())
                     .spawn(move || stop(operation, &connect, &over, deadline))
