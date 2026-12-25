@@ -2098,7 +2098,7 @@ fn retained_text(device: Option<&str>) -> String {
         ),
     };
     format!(
-        "{update} couldn't reopen some chats and terminals{there}. They are still running, and nothing was closed or deleted. You can start new ones meanwhile. To get the earlier ones back, let them finish or close them, then run {stop}, which also closes the new ones."
+        "{update} couldn't reopen some chats and terminals{there}. Any that were still running were left running, and nothing was deleted. You can start new ones meanwhile. To open the earlier ones again, first let those still running finish, or close them. Then run {stop}, which also closes the new ones."
     )
 }
 

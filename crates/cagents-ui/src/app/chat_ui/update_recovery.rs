@@ -40,7 +40,7 @@ pub(super) const HELD_TITLE: &str = "Not reopened after the update";
 const RESTORING: &str = "cagents is still reopening chats after the update.";
 /// The hold lasts as long as the daemon that holds it, so nothing here says
 /// it ends by itself.
-const HELD: &str = "The update couldn't reopen some chats. They are still running, and nothing was closed or deleted.";
+const HELD: &str = "The update couldn't reopen some chats. Any that were still running were left running, and nothing was deleted.";
 
 /// How the reader ends a hold. A pane may learn of it after the window's
 /// retained notice is gone, so it carries the same steps. In a window showing
@@ -86,7 +86,7 @@ impl UpdateWait {
                 "Your message is kept here, and you can send it once that finishes."
             }
             (Self::Held, false) => {
-                "The update couldn't reopen some chats, and this is one of them. Nothing was closed or deleted, and any unsent message is kept here. You can start new chats meanwhile."
+                "The update couldn't reopen some chats, and this is one of them. Nothing was deleted, and any unsent message is kept here. You can start new chats meanwhile."
             }
             (Self::Held, true) => {
                 "Your message wasn't sent and is kept here: the update couldn't reopen some chats, and this one can't start until that is settled."

@@ -90,9 +90,13 @@ fn describe(review: &Review) -> String {
         (false, _) => "The background service isn't running; a restart only starts it".into(),
         (true, None) => "The background service didn't say what it runs. Restarting it closes every chat and terminal and stops their agents. You can resume a chat afterwards if its agent saved it. Files and drafts are kept".into(),
         (true, Some(sessions)) => format!(
-            "Restarting closes {} and stops their agents, with {} background subagents at work. You can resume a chat afterwards if its agent saved it. Files and drafts are kept",
+            "Restarting closes {} and stops their agents{}. You can resume a chat afterwards if its agent saved it. Files and drafts are kept",
             cagents::control::chats_and_terminals(sessions),
-            review.background_subagents.unwrap_or_default()
+            match review.background_subagents.unwrap_or_default() {
+                0 => String::new(),
+                1 => ", with a background subagent at work".into(),
+                subagents => format!(", with {subagents} background subagents at work"),
+            }
         ),
     }
 }

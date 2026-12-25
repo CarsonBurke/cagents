@@ -756,7 +756,7 @@ pub(super) fn device_layouts_restore_notice(unread: usize) -> Option<TransientNo
 pub(super) fn chat_return_unsaved_notice(card: CardId) -> TransientNotice {
     TransientNotice::error(Raised::Background, "This pane's switch back to a terminal isn't saved yet")
         .with_details(
-            "The terminal is still running. Fix what keeps cagents from saving, and leave this pane open until then.",
+            "The terminal is still running. Leave this pane open until cagents can save again; Notices says what is stopping it.",
         )
         .with_key(NoticeKey::ChatReturn(card))
 }

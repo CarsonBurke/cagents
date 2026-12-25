@@ -2410,7 +2410,7 @@ fn stop_daemon_at(
                 eprintln!("{commands}.");
             }
             eprint!(
-                "Stop the background service and end {} with all background subagents ({} currently running or waiting on their own background work; includes pending spawns and unconfirmed provider work)? Type yes to confirm: ",
+                "Stop the background service? That closes {} and stops their agents, with {} background subagents at work or about to start. Type yes to confirm: ",
                 cagents::control::chats_and_terminals(preflight.capability.live_terminals),
                 preflight.capability.background_subagents
             );
