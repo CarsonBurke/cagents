@@ -1523,6 +1523,9 @@ impl State {
         for item in self.visible() {
             columns[column_index(item.column)].push(item);
         }
+        if self.filtering() && columns.iter().all(Vec::is_empty) {
+            return self.no_match();
+        }
         let gutter = space::L * 2.0 + space::S * 4.0;
         let fits = width - gutter >= COLUMN_MIN_WIDTH * Column::ALL.len() as f32;
         let column_width = if fits {
@@ -1579,8 +1582,14 @@ impl State {
         .padding([space::XS, CARD_LIST_INSET + space::S]);
         let body: Element<'a, Action> = if items.is_empty() {
             widget::container(
-                design::caption(empty_lane(column))
-                    .class(cosmic::theme::Text::Custom(design::muted_text)),
+                // Cards the filter hides are still there, so only an
+                // unfiltered lane can say what it is empty of.
+                design::caption(if self.filtering() {
+                    "No matches"
+                } else {
+                    empty_lane(column)
+                })
+                .class(cosmic::theme::Text::Custom(design::muted_text)),
             )
             // On the lane name's column.
             .padding(
@@ -1675,19 +1684,24 @@ impl State {
             .map(|card| card_key(&card.project, &card.key))
     }
 
+    /// Whether the filter holds words, which may hide cards.
+    fn filtering(&self) -> bool {
+        !self.filter.query().trim().is_empty()
+    }
+
     fn no_match(&self) -> Element<'_, Action> {
-        if self.filter.query().trim().is_empty() {
-            placeholder("No work in progress")
-                .icon(Icon::Branch.handle())
-                .detail("Worktrees, branches with commits and your open pull requests appear here.")
-                .into()
-        } else {
+        if self.filtering() {
             placeholder("No cards match")
                 .icon(Icon::Search.handle())
                 .detail(format!(
                     "Nothing in scope mentions “{}”.",
                     self.filter.query().trim()
                 ))
+                .into()
+        } else {
+            placeholder("No work in progress")
+                .icon(Icon::Branch.handle())
+                .detail("Worktrees, branches with commits and your open pull requests appear here.")
                 .into()
         }
     }

@@ -554,6 +554,41 @@ fn scope_and_query_filter_cards_and_a_closed_project_leaves_scope() {
     assert_eq!(state.scope, None);
 }
 
+/// A lane whose cards the filter hides says that none match, never that there
+/// is no such work.
+#[test]
+fn a_filtered_lane_does_not_claim_there_is_no_such_work() {
+    let mut state = State::default();
+    let mut review = item("feat/board", "cagents");
+    review.column = Column::InReview;
+    connected(
+        &mut state,
+        1,
+        board(vec![review, item("fix/login", "cagents")]),
+    );
+    let drawn = |state: &State| texts(state.board_view(1600.0));
+    let says = |drawn: &[String], text: &str| drawn.iter().any(|drawn| drawn == text);
+    let unfiltered = drawn(&state);
+    assert!(says(&unfiltered, empty_lane(Column::Stale)));
+    assert!(!says(&unfiltered, "No matches"));
+
+    state.update(Action::Filter(SearchEvent::Input("login".into())));
+    let some = drawn(&state);
+    assert_eq!(
+        some.iter().filter(|text| *text == "No matches").count(),
+        Column::ALL.len() - 1,
+        "{some:?}"
+    );
+    for column in Column::ALL {
+        assert!(!says(&some, empty_lane(column)), "{some:?}");
+    }
+
+    state.update(Action::Filter(SearchEvent::Input("nowhere".into())));
+    let none = drawn(&state);
+    assert!(says(&none, "No cards match"), "{none:?}");
+    assert!(!says(&none, "No matches"), "{none:?}");
+}
+
 /// Each focusable control the header lays out `width` wide, by id.
 fn header_controls(state: &State, width: f32) -> HashMap<String, iced::Rectangle> {
     let shortcuts = crate::settings::KeyboardShortcuts::default();
