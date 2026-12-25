@@ -133,7 +133,7 @@ pub(super) use native_cleanup::{NativeClose, close_retained as close_retained_na
 pub(in crate::host) use native_recovery::reconcile_reopened_authority;
 pub(super) use native_recovery::restore_orphaned_native;
 pub(super) use native_recovery::restore_orphaned_native_preserving;
-pub(super) use native_recovery::{AdoptionFailures, reconnect_held_agent};
+pub(super) use native_recovery::{AdoptionFailures, reattach_left, reconnect_held_agent};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, Weak},

@@ -1,4 +1,6 @@
 mod carried;
+#[cfg(feature = "ui")]
+mod carried_files;
 #[cfg(any(feature = "ui", test))]
 mod chat_terminal_handoff;
 #[cfg(feature = "ui")]
@@ -47,7 +49,7 @@ use save::{CARD_WRITES_BUILT, save_prior_terminal_output};
 use save::{
     CarriedMark, PayloadIdentity, SNAPSHOT_ABSENCE_REASON, adopt_chat_identity_transaction,
     backfill_peer_prior_terminal_output, backfill_prior_terminal_output, is_explicit_close,
-    nullable_chat_content, open_chat_sessions, replace_chat_identity_transaction,
+    nullable_chat_content, replace_chat_identity_transaction,
     replace_terminal_identity_transaction, save_card, save_workspace_transaction,
 };
 pub use save::{chat_identity_change, chat_may_return, is_snapshot_absence};
@@ -74,6 +76,9 @@ use transcripts::{
 };
 
 include!("core.rs");
+
+#[cfg(feature = "ui")]
+pub use carried_files::{CarriedFile, CarriedFiles};
 
 #[cfg(test)]
 mod tests;

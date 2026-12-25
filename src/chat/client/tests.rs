@@ -407,8 +407,8 @@ fn only_the_daemons_busy_refusal_is_typed_busy() {
     );
 }
 
-/// A window asks again by itself only for the refusal that says the daemon is
-/// still bringing the chat up.
+/// A window asks again by itself only for the refusals that say the daemon is
+/// still bringing the chat up or taking it over.
 #[test]
 fn only_a_chat_coming_up_is_worth_asking_for_again_unasked() {
     use super::super::OWNERSHIP_CHANGING;
@@ -423,6 +423,7 @@ fn only_a_chat_coming_up_is_worth_asking_for_again_unasked() {
         .is_ownership_changing()
     };
     assert!(refused(OWNERSHIP_CHANGING, true));
+    assert!(refused(ipc::DAEMON_TAKING_OVER, true));
     assert!(!refused(OWNERSHIP_CHANGING, false));
     assert!(!refused("Exact native chat not found", true));
 }

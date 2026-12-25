@@ -1081,6 +1081,10 @@ impl Cagents {
             carried = carried_state::State::open(&session.operation_store(), workspace.id);
             carried.put_back_typed(workspace);
             carried.put_back_editor_places(workspace);
+            let unrestored = (bootstrap.restore_warnings.iter())
+                .map(|warning| warning.card)
+                .collect();
+            carried.put_back_chats(workspace, &unrestored);
             // The same view as the saved one or a newer one: it is written as
             // it changes.
             carried_view = carried.take_view(workspace);
@@ -1985,6 +1989,8 @@ impl Application for Cagents {
         app.sidebar_state
             .restore_unread_updates(app.durable.agent_updates.clone());
         app.restore_unsent_text(app.durable.unsent_text.clone());
+        app.restore_carets();
+        app.restore_owed_to_devices();
         app.sidebar_model
             .apply_project_order(&app.durable.project_order);
         app.sidebar_state

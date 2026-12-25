@@ -349,7 +349,9 @@ pub(super) fn return_terminal(
     {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         owners.require_locked(&state, &closing)?;
-        state.recovery_independence.extend(chat_id, terminal_id);
+        // The chat was this daemon's to stop, so whatever is still being taken
+        // up has no part in its terminal.
+        state.recovery_independence.insert(terminal_id);
         // The terminal resumes this chat's conversation under its
         // claim, which refuses any other's (see
         // `reserve_spawn_for_view_reserved`).

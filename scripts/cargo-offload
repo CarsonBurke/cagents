@@ -3953,7 +3953,7 @@ class Offload:
                                       in forwarded_environment(self.environment).items()
                                       if not name.startswith(("CAGENTS_", "CARGO_TERM_"))
                                       and name not in ("RUST_BACKTRACE", "RUST_LIB_BACKTRACE",
-                                                       "RUST_LOG"))])
+                                                       "RUST_LOG", "RUST_MIN_STACK"))])
         return hashlib.sha256(identity.encode()).hexdigest()[:24]
 
     def lease_kind(self):
