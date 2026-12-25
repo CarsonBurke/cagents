@@ -212,7 +212,7 @@ fn a_file_takes_the_highlight_unless_it_was_moved() {
 
     let (mut app, _) = worktree_app();
     typed(&mut app, "settings");
-    drop(app.step_palette_selection(false));
+    drop(app.step_palette_selection(ListStep::Next));
     let chosen = app.palette.selected.clone();
     assert!(chosen.is_some());
     list(&mut app, &paths);
@@ -279,7 +279,7 @@ fn a_waiting_enter_is_forgotten_once_something_else_is_done() {
 
     drop(app.update(submit()));
     assert!(app.palette.enter_waits());
-    drop(app.step_palette_selection(false));
+    drop(app.step_palette_selection(ListStep::Next));
     assert!(!app.palette.enter_waits(), "the highlight was moved");
 
     typed(&mut app, "zq main.rs");
