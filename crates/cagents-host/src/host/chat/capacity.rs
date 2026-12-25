@@ -316,11 +316,7 @@ fn spare(state: &HostState, id: TerminalId, record: &Record) -> Option<Spare> {
     {
         return None;
     }
-    let finished_at = if outdated {
-        handle.finished_at().unwrap_or(0)
-    } else {
-        handle.finished_at()?
-    };
+    let finished_at = handle.finished_at()?;
     Some(Spare {
         id,
         handle: handle.clone(),
@@ -391,7 +387,8 @@ pub(in crate::host) fn is_handed_work(state: &HostState, id: TerminalId, record:
 
 /// `id`'s agent, if any, when stopping it holds up nothing the daemon owes
 /// it; `Err` when it is an automation's, its agent has a run or launch
-/// unfinished, a message waits for it, or the registry can't say.
+/// unfinished or could not start again before a newer version is back, a
+/// message waits for it, or the registry can't say.
 pub(in crate::host) fn owes_nothing(
     registry: &super::super::model::Registry,
     id: TerminalId,
@@ -420,7 +417,8 @@ pub(in crate::host) fn owes_nothing(
         || registry
             .pending_agent_launch(agent.id)
             .map_err(owed)?
-            .is_some();
+            .is_some()
+        || registry.agent_waits_for_newer(agent.id).map_err(owed)?;
     if busy { Err(()) } else { Ok(Some(agent.id)) }
 }
 

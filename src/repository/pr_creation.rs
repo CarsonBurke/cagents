@@ -4,6 +4,9 @@ use crate::github::{GitHubRepoKey, remote_repository_key};
 
 /// Immutable consent for a new PR checkout. It does not authorize opening an
 /// existing, different local commit or changing the selected PR source.
+///
+/// Read whole or not at all: a later version may have asked the person about
+/// something this one doesn't know, and would go on without.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PrWorktreeCreationConsent {

@@ -71,6 +71,34 @@ const LONGEST_BACK_OFF: Duration = Duration::from_secs(60 * 60);
 /// How often in a row a conversation that can't be opened is tried again.
 const MOST_REOPENS: u16 = (OVERDUE.as_secs() / REOPEN.as_secs()) as u16;
 const WAITS_NO_MORE: &str = "This conversation no longer waits for usage.";
+pub(super) const NEEDS_NEWER: &str =
+    "This needs a newer version of cagents, and goes on once that is installed.";
+
+/// Whether this version leaves `wait` alone for a later one, by its run or by
+/// the agent of its conversation.
+fn waits_for_newer(registry: &Registry, wait: &LimitWait) -> Result<bool, String> {
+    if let Some(run) = wait.run {
+        return registry.agent_run_waits_for_newer(run);
+    }
+    lineage_waits_for_newer(registry, wait.lineage)
+}
+
+fn lineage_waits_for_newer(registry: &Registry, lineage: Lineage) -> Result<bool, String> {
+    match registry.lineage_agent(lineage)? {
+        Some(agent) => registry.agent_waits_for_newer(agent.id),
+        None => Ok(false),
+    }
+}
+
+/// Whether this version leaves the conversation in `chat` alone for a later
+/// one, stopped or not.
+pub(super) fn chat_waits_for_newer(registry: &Registry, chat: TerminalId) -> Result<bool, String> {
+    let lineage = registry.session_lineage(chat)?.unwrap_or(Lineage(chat));
+    match registry.limit_wait(lineage)? {
+        Some(wait) => waits_for_newer(registry, &wait),
+        None => lineage_waits_for_newer(registry, lineage),
+    }
+}
 
 /// What only this daemon knows of a [`LimitWait`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -364,12 +392,20 @@ impl Continuations {
         now: u64,
     ) -> Result<Look, String> {
         if let Some(run) = wait.run {
-            match held.values().find(|held| held.run == run) {
+            let held = held.values().find(|held| held.run == run);
+            if held.is_none() && with_registry(host, |registry| registry.agent_run_is_held(run))? {
+                // `held` leaves out one this version can't read, which still
+                // waits.
+                return Ok(Look::At(Some(after(now, RETRY))));
+            }
+            match held {
                 Some(held) if held.waits_for_newer => return Ok(Look::At(None)),
                 Some(held) if held.may_go_on => {}
                 // Whoever ended it, or took the agent over, decides what is next.
                 _ => return Ok(Look::Over(wait.into(), None)),
             }
+        } else if with_registry(host, |registry| waits_for_newer(registry, &wait))? {
+            return Ok(Look::At(None));
         }
         let live = match hosted(host, &wait)? {
             Some((_, Availability::Retiring, _)) => {
@@ -1716,6 +1752,9 @@ pub(super) fn wait_again(
         let Some(wait) = wait.take() else {
             break;
         };
+        if with_registry(host, |registry| waits_for_newer(registry, &wait))? {
+            return Err(NEEDS_NEWER.into());
+        }
         if continuations.moving_lineage(host, lineage)? {
             // cagents can also be finding out by itself whether it can go on,
             // as it does just after the stop, and tries it for the person next.
@@ -1758,15 +1797,19 @@ fn views(host: &SharedHost, chats: &[TerminalId]) -> Result<LimitWaitsReply, Str
     let now = now();
     let waits = with_registry(host, |registry| {
         if chats.is_empty() {
-            return Ok(registry
-                .limit_waits()?
-                .into_iter()
-                .map(|wait| (wait.session.id, wait))
-                .collect::<Vec<_>>());
+            let mut waits = Vec::new();
+            for wait in registry.limit_waits()? {
+                let newer = waits_for_newer(registry, &wait)?;
+                waits.push((wait.session.id, wait, newer));
+            }
+            return Ok(waits);
         }
         let mut waits = Vec::new();
         for chat in chats {
-            waits.extend(registry.limit_wait_of(*chat)?.map(|wait| (*chat, wait)));
+            if let Some(wait) = registry.limit_wait_of(*chat)? {
+                let newer = waits_for_newer(registry, &wait)?;
+                waits.push((*chat, wait, newer));
+            }
         }
         Ok(waits)
     })?;
@@ -1776,11 +1819,13 @@ fn views(host: &SharedHost, chats: &[TerminalId]) -> Result<LimitWaitsReply, Str
     let accounts = AccountSelection::installation()?;
     let courier = host.services().mailbox();
     let mut views = Vec::new();
-    for (chat, wait) in waits {
+    for (chat, wait, newer) in waits {
         // Until it waits for something, it is about to go on, or the person
-        // stopped it before it did. One that may have been asked needs them.
+        // stopped it before it did. One that may have been asked needs them,
+        // and one left for a later version goes on with nothing.
         let waits_for = wait.waits_for.as_ref();
-        if waits_for.is_none() && wait.phase != WaitPhase::Asking || !wait.waits_for_usage() {
+        let about_to = waits_for.is_none() && wait.phase != WaitPhase::Asking && !newer;
+        if about_to || !wait.waits_for_usage() {
             continue;
         }
         let going = match &courier {
@@ -1794,6 +1839,8 @@ fn views(host: &SharedHost, chats: &[TerminalId]) -> Result<LimitWaitsReply, Str
         views.push(LimitWaitView {
             chat,
             state: match wait.phase {
+                // Why is said once the person has it go on.
+                _ if newer => LimitWaitState::Ended,
                 _ if going => LimitWaitState::Waiting,
                 WaitPhase::Waiting if overdue(&wait, now) => LimitWaitState::Overdue,
                 WaitPhase::Waiting => LimitWaitState::Waiting,
@@ -1802,7 +1849,7 @@ fn views(host: &SharedHost, chats: &[TerminalId]) -> Result<LimitWaitsReply, Str
             },
             until_ms: wait.until_ms(),
             back: wait.until_ms().is_some_and(|until| now >= until),
-            own: waits_for.is_some_and(|waits| waits.own),
+            own: waits_for.map_or(newer, |waits| waits.own),
             account: waits_for
                 .and_then(|waits| waits.account.as_ref())
                 .and_then(|account| {

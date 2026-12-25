@@ -16,7 +16,7 @@ use std::{
         unix::net::UnixStream,
     },
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 
@@ -161,7 +161,13 @@ impl Word {
 
 /// Says words, whole ones from any thread.
 #[derive(Clone)]
-pub struct Speaker(Arc<Mutex<UnixStream>>);
+pub struct Speaker(Arc<Line>);
+
+struct Line {
+    socket: UnixStream,
+    /// Held while a word is said.
+    turn: Mutex<()>,
+}
 
 impl fmt::Debug for Speaker {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -187,27 +193,32 @@ impl Speaker {
                 "a window has too much to say",
             ));
         }
-        let socket = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
-        send_with_fds_until(&socket, &bytes, descriptors, Instant::now() + PATIENCE).map_err(
-            |error| {
-                let _ = socket.shutdown(std::net::Shutdown::Both);
-                io::Error::other(error)
-            },
-        )
+        let _turn = self.turn();
+        let until = Instant::now() + PATIENCE;
+        send_with_fds_until(&self.0.socket, &bytes, descriptors, until).map_err(|error| {
+            self.hang_up();
+            io::Error::other(error)
+        })
     }
 
     /// This end of the conversation, for another process to go on with. What a
     /// [`Listener`] has read by then, heard or not, stays with it.
     pub fn share(&self) -> io::Result<UnixStream> {
-        let socket = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
-        socket.try_clone()
+        let _turn = self.turn();
+        self.0.socket.try_clone()
     }
 
     /// Ends the conversation: the other end hears nothing more, and
-    /// [`Listener::hear`] here ends too.
+    /// [`Listener::hear`] here ends too. A word that is being said is cut off.
     pub fn hang_up(&self) {
-        let socket = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
-        let _ = socket.shutdown(std::net::Shutdown::Both);
+        let _ = self.0.socket.shutdown(std::net::Shutdown::Both);
+    }
+
+    fn turn(&self) -> MutexGuard<'_, ()> {
+        self.0
+            .turn
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 }
 
@@ -238,7 +249,10 @@ pub fn pair() -> io::Result<(UnixStream, UnixStream)> {
 
 /// Both halves of one end.
 pub fn on(socket: UnixStream) -> io::Result<(Speaker, Listener)> {
-    let speaker = Speaker(Arc::new(Mutex::new(socket.try_clone()?)));
+    let speaker = Speaker(Arc::new(Line {
+        socket: socket.try_clone()?,
+        turn: Mutex::new(()),
+    }));
     Ok((
         speaker,
         Listener {
@@ -321,8 +335,10 @@ impl Listener {
             Ok(None) => return false,
             Ok(Some(0)) => self.ended = true,
             Ok(Some(count)) => {
-                self.unread.extend_from_slice(&buffer[..count]);
-                if self.unread.len() > MOST_BYTES {
+                let read = &buffer[..count];
+                self.unread.extend_from_slice(read);
+                // A word that has ended may have the next ones behind it.
+                if self.unread.len() > MOST_BYTES && !read.contains(&b'\n') {
                     tracing::warn!("a window's words don't end");
                     self.ended = true;
                 }
@@ -668,6 +684,44 @@ mod tests {
         assert!(speaker.say(Word::Gone(facts)).is_err());
         speaker.say(Word::Closing).unwrap();
         assert_eq!(heard(&mut listener).0, Word::Closing);
+    }
+
+    #[test]
+    fn hanging_up_cuts_off_a_word_nobody_hears() {
+        let (one, _other) = pair().unwrap();
+        let (speaker, _) = on(one).unwrap();
+        let stalled = speaker.clone();
+        let facts = Facts::from_iter([("undo".to_owned(), "x".repeat(8 << 20).into())]);
+        let says = std::thread::spawn(move || stalled.say(Word::Gone(facts)));
+        // More than a socket takes, so it's still being said.
+        while !says.is_finished() && speaker.0.turn.try_lock().is_ok() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let since = Instant::now();
+        speaker.hang_up();
+        assert!(says.join().unwrap().is_err());
+        assert!(since.elapsed() < PATIENCE);
+    }
+
+    #[test]
+    fn a_word_as_large_as_may_be_doesnt_end_the_words() {
+        let (one, other) = pair().unwrap();
+        let (_, mut listener) = on(other).unwrap();
+        let empty = Facts::from_iter([("undo".to_owned(), "".into())]);
+        let most = MOST_BYTES - Word::Gone(empty).line(0).unwrap().len();
+        let facts = Facts::from_iter([("undo".to_owned(), "x".repeat(most).into())]);
+        let mut line = Word::Gone(facts.clone()).line(0).unwrap();
+        assert_eq!(line.len(), MOST_BYTES);
+        line.extend(Word::Ready.line(0).unwrap());
+        let says = std::thread::spawn(move || {
+            (&one).write_all(&line).unwrap();
+            one
+        });
+        assert_eq!(heard(&mut listener).0, Word::Gone(facts));
+        assert_eq!(heard(&mut listener).0, Word::Ready);
+        let (speaker, _) = on(says.join().unwrap()).unwrap();
+        speaker.say(Word::Show).unwrap();
+        assert_eq!(heard(&mut listener).0, Word::Show);
     }
 
     #[test]
