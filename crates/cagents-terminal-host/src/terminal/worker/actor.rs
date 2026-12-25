@@ -565,7 +565,10 @@ impl Worker {
         } else {
             (
                 transcript_options
-                    .map(|options| options.start(session.id, &published))
+                    .map(|options| {
+                        let printed = recorder.as_ref().map(crash_history::Recorder::printed);
+                        options.start(session.id, &published, printed)
+                    })
                     .transpose()?,
                 None,
             )
@@ -752,7 +755,11 @@ impl Worker {
                 tracing::warn!(terminal = %self.terminal_id, %error, "surviving terminal could not be asked to redraw");
             }
             if let Some(options) = effects.transcript {
-                match options.start(self.terminal_id, &self.published) {
+                let printed = self
+                    .crash_history
+                    .as_ref()
+                    .map(crash_history::Recorder::printed);
+                match options.start(self.terminal_id, &self.published, printed) {
                     Ok(transcript) => {
                         let _ = transcript.send_size(self.applied_parser_size);
                         self.transcript = Some(transcript);

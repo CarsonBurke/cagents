@@ -37,6 +37,7 @@ impl LocalHandle {
         assert!(retained.is_none());
         *retained = Some(holder);
         *self.0.failure.lock().unwrap() = Some(reason);
+        self.0.provider_stopped.store(false, Ordering::Release);
         self.0.completed.store(false, Ordering::Release);
     }
 
@@ -335,6 +336,7 @@ impl LocalHandle {
         let release_native = Arc::new(AtomicBool::new(false));
         let retain_cleanup_receipt = Arc::new(AtomicBool::new(false));
         let provider_parked = Arc::new(AtomicBool::new(false));
+        let provider_stopped = Arc::new(AtomicBool::new(false));
         let detached_work = Arc::new(DetachedDecision::default());
         let codex_parked_launch = captured_scope
             .as_ref()
@@ -402,6 +404,7 @@ impl LocalHandle {
             release_native: release_native.clone(),
             retain_cleanup_receipt: retain_cleanup_receipt.clone(),
             provider_parked: provider_parked.clone(),
+            provider_stopped: provider_stopped.clone(),
             detached_work: detached_work.clone(),
             #[cfg(target_os = "macos")]
             completed_descendants: completed_descendants.clone(),
@@ -925,6 +928,9 @@ impl LocalHandle {
                 let without_usage = actor.adapter.execution_without_usage_at_exit();
                 let last_error =
                     super::execution::last_error_line(actor.stderr.make_contiguous());
+                if closed {
+                    provider_stopped.store(true, Ordering::Release);
+                }
                 for (run, update) in actor.execution.ended(
                     cancelled,
                     exit,
@@ -1767,6 +1773,29 @@ impl LocalHandle {
         let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
         super::super::notification::waiting_content(state.title.as_deref(), state.open_requests())
     }
+    /// Current activity, leading pending request ID, waiting notification
+    /// content, and resident generation sampled atomically under the
+    /// resident-state lock.
+    pub(crate) fn attention_state(
+        &self,
+    ) -> (
+        crate::agent::ActivityState,
+        Option<String>,
+        Option<crate::notifications::Content>,
+        u64,
+    ) {
+        let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        let activity = state.activity();
+        let leading_request_id =
+            crate::chat::leading_request(state.open_requests()).map(|request| request.id.clone());
+        let content = activity.waits_on_user().then(|| {
+            super::super::notification::notification_content(
+                &state,
+                crate::notifications::Kind::Waiting,
+            )
+        });
+        (activity, leading_request_id, content, state.generation)
+    }
     /// Bounded resident metadata only; never reads or hydrates transcript pages.
     #[cfg(test)]
     pub(crate) fn notification_content(
@@ -1834,6 +1863,15 @@ impl LocalHandle {
             .answers
             .get(action)
             .copied()
+    }
+    /// Whether the provider read `action` as declining pending request
+    /// `request_id` when it asked it, or `None` when no reading was recorded.
+    pub(crate) fn answer_declines(&self, request_id: &str, action: &str) -> Option<bool> {
+        let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .request_declines
+            .get(request_id)
+            .map(|declines| declines.iter().any(|id| id == action))
     }
 
     pub fn snapshot(&self, after: Option<u64>) -> Option<Snapshot> {
@@ -2163,6 +2201,10 @@ impl LocalHandle {
         self.0.completed.load(Ordering::Acquire)
     }
 
+    pub(crate) fn provider_confirmed_stopped(&self) -> bool {
+        !self.is_read_only_history() && self.0.provider_stopped.load(Ordering::Acquire)
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn native_exit_pending(&self) -> bool {
         self.0.native_installed.load(Ordering::Acquire)
@@ -2272,6 +2314,7 @@ impl LocalHandle {
         }
         // A provider that outlived its worker might have consumed its queue.
         // Do not recover the actor's last unconfirmed copy of that input.
+        self.0.provider_stopped.store(true, Ordering::Release);
         self.0.completed.store(true, Ordering::Release);
         self.0.native_exit_pending.store(false, Ordering::Release);
         // As after the worker's own exit: whoever read the chat before those
@@ -2861,6 +2904,7 @@ impl LocalHandle {
                     .to_owned();
             // Even if the panic happened after the completion publication,
             // repeated closes must preserve the uncertain teardown outcome.
+            self.0.provider_stopped.store(false, Ordering::Release);
             self.0.completed.store(false, Ordering::Release);
             *self.0.failure.lock().unwrap_or_else(|p| p.into_inner()) = Some(error.clone());
             return Err(error);
@@ -2893,6 +2937,7 @@ impl LocalHandle {
                     state.generation += 1;
                     state.generation
                 });
+                self.0.provider_stopped.store(true, Ordering::Release);
                 self.0.completed.store(true, Ordering::Release);
                 generation
             } else {
@@ -2911,6 +2956,7 @@ impl LocalHandle {
                     self.0.detached_work.holder(),
                 )?;
                 detached.take();
+                self.0.provider_stopped.store(true, Ordering::Release);
             }
         }
         if let Some(generation) = parked_generation {

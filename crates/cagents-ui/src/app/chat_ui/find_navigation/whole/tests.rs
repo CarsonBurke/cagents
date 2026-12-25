@@ -902,6 +902,28 @@ fn listed_authors_tracks_only_authors_in_the_current_listing() {
 }
 
 #[test]
+fn retarget_clears_an_in_flight_daemon_search_so_future_epochs_can_ask() {
+    let mut whole = typed(&[]);
+    let now = Instant::now();
+    let ask = whole.ask(EPOCH, 1, None, now).expect("initial search asks");
+    assert_eq!(ask.from, Start::Newest);
+    assert!(whole.has_asked());
+    assert!(whole.ask(EPOCH + 1, 1, None, now).is_none());
+
+    // Restarting alone keeps the in-flight search marker; retarget clears it.
+    whole.restart();
+    assert!(whole.has_asked());
+    assert!(whole.ask(EPOCH + 1, 1, None, now).is_none());
+
+    whole.retarget();
+    assert!(!whole.has_asked());
+    let next = whole
+        .ask(EPOCH + 1, 1, None, now)
+        .expect("retargeted search asks again");
+    assert_eq!(next.from, Start::Newest);
+}
+
+#[test]
 fn listed_timed_tracks_whether_any_listed_match_has_a_recorded_time() {
     let at_time = |index: u64, author, at| Match {
         author,

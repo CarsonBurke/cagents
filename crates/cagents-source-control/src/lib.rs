@@ -11,6 +11,8 @@ mod discard_recovery;
 mod files;
 mod history_mutations;
 mod index;
+#[cfg(feature = "ui")]
+mod pull_request;
 mod replaced_folders;
 mod stash;
 pub mod upstream;
@@ -32,6 +34,10 @@ pub use device_review::{
 };
 pub use history_mutations::HistoryMutations;
 pub use index::{DiscardedFile, Index};
+#[cfg(feature = "ui")]
+pub use pull_request::{
+    BranchPush, NotPublished, PullRequestBranch, Sends, publish_branch, read_pull_request_branch,
+};
 
 use cagents::github::{
     BranchHead, BranchPullRequest, GitHubAvailability, GitHubRepoKey, GitHubService, PullRequest,
@@ -258,8 +264,18 @@ fn run<E: ProcessExecutor>(
         RepositoryRequest::PushRemote { worktree, branch } => {
             RepositoryReply::PushRemote(service.push_remote(&worktree, &branch, cancellation)?)
         }
-        RepositoryRequest::PushPreview { request, commit } => {
-            RepositoryReply::PushPreview(service.push_preview(&request, &commit, cancellation)?)
+        RepositoryRequest::PushPreview {
+            request,
+            commit,
+            default_branch,
+        } => {
+            let mut preview = service.push_preview(&request, &commit, cancellation)?;
+            if default_branch {
+                preview.default_branch = preview.address.as_deref().and_then(|address| {
+                    service.default_branch_at(&request.worktree, address, cancellation)
+                });
+            }
+            RepositoryReply::PushPreview(preview)
         }
     })
 }
@@ -321,19 +337,15 @@ fn read_github<E: ProcessExecutor, G: ProcessExecutor>(
         .iter()
         .map(|(_, branch)| branch.as_str())
         .collect::<Vec<_>>();
-    let (remotes, mut availability) = match service.remotes(worktree, cancellation) {
-        Ok(remotes) => (
-            Some(remotes.iter().map(|remote| remote.name.clone()).collect()),
+    let mut availability = match service.remotes(worktree, cancellation) {
+        Ok(remotes) => {
             github
                 .read_repository(worktree, &remotes, &checked_out, revalidate, cancellation)
-                .availability,
-        ),
-        Err(error) => (
-            None,
-            GitHubAvailability::Failed {
-                detail: error.to_string(),
-            },
-        ),
+                .availability
+        }
+        Err(error) => GitHubAvailability::Failed {
+            detail: error.to_string(),
+        },
     };
     let sources = branches
         .iter()
@@ -369,7 +381,6 @@ fn read_github<E: ProcessExecutor, G: ProcessExecutor>(
     GitHubRead {
         availability,
         head_repositories,
-        remotes,
     }
 }
 

@@ -391,8 +391,7 @@ mod tests {
                 Ok((terminal == r1_id && kind == Kind::Terminal).then_some(4242))
             },
         )
-        .err()
-        .expect("live Terminal holder for recovery-origin sibling must refuse relaunch");
+        .expect_err("live Terminal holder for recovery-origin sibling must refuse relaunch");
         assert!(err.contains("PID 4242"), "{err}");
         assert!(
             checked
@@ -424,8 +423,7 @@ mod tests {
                 Ok((terminal == spawning_r1_id && kind == Kind::Terminal).then_some(5151))
             },
         )
-        .err()
-        .expect("holder for in-flight forward successor must refuse relaunch");
+        .expect_err("holder for in-flight forward successor must refuse relaunch");
         assert!(err.contains("PID 5151"), "{err}");
 
         // Case 3: Held-agent siblings — both one with `recovery_origin` and one
@@ -496,8 +494,7 @@ mod tests {
                 proc_root.path(),
                 |terminal, kind| Ok((terminal == target_id && kind == Kind::Native).then_some(pid)),
             )
-            .err()
-            .expect("live Native holder for held-agent sibling must refuse relaunch");
+            .expect_err("live Native holder for held-agent sibling must refuse relaunch");
             assert!(err.contains(&format!("PID {pid}")), "{err}");
         }
     }

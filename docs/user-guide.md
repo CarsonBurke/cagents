@@ -608,12 +608,21 @@ action buttons on hover. **Untracked** leaves out ignored files. Lists and
 counts update by themselves; where cagents can't watch the files, as on a
 network drive, they can be a minute behind.
 
+### Create a pull request
+
+**Open or create pull request…** on a worktree publishes its branch first when
+GitHub doesn't have it, or pushes its new commits. The dialog says how many, and
+the button says so. It never pushes the branch your work lands on. If you
+committed there, choose **New worktree from this branch…** in the same menu
+first: the new branch has your commits. If the branch was published but the pull
+request wasn't created, cagents says so.
+
 ### If creating a pull request fails
 
 Your title, description, branches and draft setting are kept, so you can correct
-what is wrong and try again. Often the branch isn't on GitHub yet: push it first.
-If GitHub's answer was lost, check there, then tick **I checked GitHub; no pull request
-was created** to try again, so you don't open it twice.
+what is wrong and try again. If GitHub's answer was lost, check there, then tick
+**I checked GitHub; no pull request was created** to try again, so you don't open
+it twice.
 
 ## Pull request review
 
@@ -860,8 +869,10 @@ what you typed as the branch instead. Without a key, or when Linear can't be
 reached, the dialog says so and the branch is the ID, with the title from a URL.
 
 The dialog says what it will create: a new branch and what that starts from, or
-a branch that exists already, here or on a remote. A base such as `main` means
-your local branch. If it is behind its remote copy, as last fetched, the dialog
+a branch that exists already, here or on a remote. **Base branch** is only for a
+new branch. For an existing one the dialog says it isn't used and keeps it.
+**Clear base branch** empties it. A base such as `main` means your local branch.
+If it is behind its remote copy, as last fetched, the dialog
 says by how many commits and offers the remote one. A branch that starts from a
 remote one, as a new branch does by default, starts from what the remote has at
 that moment, if your repository fetches that branch. If the remote can't be
@@ -1601,6 +1612,13 @@ name is at the top of its form instead. Left empty, the name is made from how
 the instructions begin. These settings open by themselves when one of them was
 chosen or still has to be.
 
+If cagents can't tell whether a save went through, the form stays open with what
+you wrote. Choose **Save** again: an automation that was already made is not made
+a second time, unless the background service is still an older version. If it was
+removed in the meantime, the form says so, and saving once more adds it as a new
+one. An automation you open from a chat while another is being saved or changed
+opens once that is done.
+
 The account starts as **Auto**: cagents picks each run's account by the usage
 each has left. Your default account, if you set one, comes first until it is out
 of usage or signed out. If an account is set for the project, every new chat
@@ -1717,6 +1735,12 @@ have resumed the automation by then. A run you start with
 **Run now…** while the automation is paused still goes on after its wait,
 also when you enable the automation meanwhile.
 
+If the waiting run was cut off in the middle of its work, such as by a restart, it
+may have left something half done. Pausing the automation then ends that run with an
+uncertain outcome, and the automation can't be enabled again until you have ended
+the run's agent. One that answers permission prompts, or works through the steward
+queue, can.
+
 ### Keep one chat across runs
 
 Each run has a chat of its own, which closes when the run is done. With
@@ -1814,9 +1838,26 @@ terminal for an agent in one. The sidebar marks that chat as waiting for you. If
 chat isn't open, the request has its own row under its project. You get one
 notification, unless you turned those off. **Review request** opens **Approve
 scheduled work?** with the prompt, schedule, directory, channel, account, model,
-permissions and any command it runs first. Hidden characters are written out, such
-as `\u{200b}`. **Approve and enable** creates the automation; **Decline** creates
-nothing. The agent is told which you chose.
+permissions and any command it runs first. It also says when runs won't show in
+the window by themselves. Hidden characters are written out, such as `\u{200b}`.
+**Approve and enable** creates the automation; **Decline** creates nothing. The agent
+is told which you chose.
+
+You can also answer from a terminal:
+
+```sh
+cagents automation proposals
+cagents automation proposals REQUEST_ID
+cagents automation approve REQUEST_ID --revision REVISION
+cagents automation decline REQUEST_ID --revision REVISION
+```
+
+The first lists the unanswered requests of every open project. With an ID it
+shows all that one request would run: its instructions, shell precheck, schedule
+and timezone, directory, channel, account, model and permissions, and the chat
+that asked. `approve` and `decline` take the revision shown there. If the request
+is at another revision, nothing is decided and you are told to look at it again.
+Agents can't use these commands to list or answer requests.
 
 ### Automations that answer permission prompts
 
@@ -2005,8 +2046,9 @@ A saved command is instructions you start an agent on again and again, such as
 on them. Choose one and press **Enter**. When it needs a pull request or an issue,
 it takes the one open in the focused pane, also in a browser pane. A pull request
 of another of your projects runs in that project. With none open there, the command
-runs in the current project, on the pull request of the current worktree when it
-needs one. A command that needs something
+runs in the current project, or the open pull request's or focused pull-request
+list's project when none is selected, on the pull request of the current worktree
+when it needs one. A command that needs something
 the palette cannot tell from where you are, such as an issue number
 or a note you type, asks for it in the palette first.
 
@@ -2228,6 +2270,13 @@ the moment an alert is sent can lose or repeat it.
   use **Ctrl+click** or **F12** for its definition, and **Shift+F12** for references.
   **Alt+Shift+F**, or **Format file** in the context menu, lays the file out the way
   its language server does.
+- **Shift+F6**, or **Rename symbol** in the context menu, renames the symbol at
+  the caret wherever its language server finds it. In ceditor **F2** does too; in
+  cagents that key renames the pane. **Ctrl+.**, or **Quick fix**, lists what the
+  server offers for the caret, the selection or a problem on the line. A change
+  that reaches other files is made in all of them or in none: it is refused if
+  one of them is read-only, has unsaved edits in another pane or changes
+  meanwhile. **Undo** in the line under the editor puts every one back.
 - **Alt+Left** (**Cmd+Ctrl+Left** on macOS), or the mouse's back button, returns
   to where you were before a definition, a line or another file took you away,
   and **Alt+Right** (**Cmd+Ctrl+Right** on macOS) goes forward again. **Ctrl+G**
