@@ -14,33 +14,38 @@ const LINE: usize = 4 * 1024;
 const GAP: &str = "\u{22ef} The middle is not shown \u{22ef}";
 
 /// Cuts `item` down to what a subagent's transcript can hold, or to about one
-/// part in `share` of that.
-pub(super) fn shorten(item: &mut Item, share: usize) {
+/// part in `share` of that, and says whether it cut anything.
+pub(super) fn shorten(item: &mut Item, share: usize) -> bool {
     let mut limit = MAX_SUBAGENT_HISTORY_BYTES;
-    match &mut item.content {
+    let cut = match &mut item.content {
         ItemContent::Text { text, .. } | ItemContent::Delivery { body: text, .. } => {
-            prose(text, HEAD / share, TAIL / share);
+            prose(text, HEAD / share, TAIL / share)
         }
         ItemContent::Command {
             command, output, ..
         } => {
-            printed(command, INPUT / share, INPUT / share);
-            printed(output, HEAD / share, TAIL / share);
+            printed(command, INPUT / share, INPUT / share)
+                | printed(output, HEAD / share, TAIL / share)
         }
         ItemContent::Tool { input, output, .. } => {
-            printed(input, INPUT / share, INPUT / share);
-            printed(output, HEAD / share, TAIL / share);
+            printed(input, INPUT / share, INPUT / share)
+                | printed(output, HEAD / share, TAIL / share)
         }
         // Nothing of it can be cut.
-        _ => limit /= share,
-    }
+        _ => {
+            limit /= share;
+            false
+        }
+    };
     if item.content.byte_len() > limit {
         item.content = ItemContent::Text {
             text: "This step is too long to show here.".into(),
             thinking: false,
             phase: Phase::Commentary,
         };
+        return true;
     }
+    cut
 }
 
 /// How far from a cut to look for the line it can fall between, so that one
@@ -79,19 +84,20 @@ fn whole_lines(text: &str) -> &str {
 }
 
 /// A step's input or output, cut between lines where it has any.
-fn printed(text: &mut String, head: usize, tail: usize) {
+fn printed(text: &mut String, head: usize, tail: usize) -> bool {
     let Some((start, cut, end)) = ends(text, head, tail) else {
-        return;
+        return false;
     };
     let kept = &text[..start];
     let kept = if cut { kept } else { whole_lines(kept) };
     *text = format!("{kept}\n{GAP}\n{}", &text[end..]);
+    true
 }
 
 /// Markdown, cut so that what is left of it reads as it did.
-fn prose(text: &mut String, head: usize, tail: usize) {
+fn prose(text: &mut String, head: usize, tail: usize) -> bool {
     let Some((start, cut, end)) = ends(text, head, tail) else {
-        return;
+        return false;
     };
     let (kept, rest) = (&text[..start], &text[end..]);
     let before = open_fence(kept);
@@ -112,7 +118,7 @@ fn prose(text: &mut String, head: usize, tail: usize) {
                 reopened(after)
             )
         };
-        return;
+        return true;
     }
     let kept = if cut {
         kept.into()
@@ -120,6 +126,7 @@ fn prose(text: &mut String, head: usize, tail: usize) {
         crate::chat::cut_markdown::cut(text, start)
     };
     *text = format!("{}\n\n{GAP}\n\n{}{rest}", kept.trim_end(), reopened(after));
+    true
 }
 
 /// The line that opens again the code the end begins within.

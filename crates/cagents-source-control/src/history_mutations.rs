@@ -254,24 +254,25 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
         if operation != OperationKind::Rebase {
             return Ok(false);
         }
-        let [no_ext_diff, no_textconv] = cagents::repository::git_read::PLAIN_DIFF;
+        // `diff` leaves out what only a clean filter removes, which a reset
+        // throws away too.
         let command = self.repository.git_read(
             worktree,
             [
-                "diff",
-                no_ext_diff,
-                no_textconv,
-                "--quiet",
+                "status",
+                "--porcelain=v1",
+                "--no-renames",
+                "--untracked-files=no",
                 // A reset leaves what a submodule has checked out.
                 "--ignore-submodules=all",
+                "-z",
             ],
         );
         let output = self.repository.run(&command, cancellation)?;
-        match output.exit_code {
-            Some(0) => Ok(false),
-            Some(1) => Ok(true),
-            _ => Err(git_failure(&command, output).into()),
+        if !output.success {
+            return Err(git_failure(&command, output).into());
         }
+        Ok(!output.stdout.is_empty())
     }
 
     /// Runs a command that advances a stopped operation. One that exits
