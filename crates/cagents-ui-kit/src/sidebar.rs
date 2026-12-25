@@ -4296,6 +4296,8 @@ pub struct SidebarState {
     failures: BTreeMap<CardId, Failure>,
     /// Cards whose agent asked for scheduled work the user has not decided.
     approval_requests: BTreeSet<CardId>,
+    /// Browser panes out of view whose page waits for an answer.
+    page_dialogs: BTreeSet<CardId>,
     /// Cards whose agent goes on by itself once its account has usage again.
     /// The background service keeps the wait, so it outlasts the process that
     /// met the limit.
