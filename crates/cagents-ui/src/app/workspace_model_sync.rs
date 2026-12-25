@@ -2260,6 +2260,7 @@ fn channels_absent_from_model(
 
 mod app_sync;
 mod unsent_changes;
+pub(in crate::app) use unsent_changes::START_UPDATE_AGAIN;
 
 /// Whether `checkout` still claims to be one of `repository`'s linked
 /// worktrees, though the two no longer name each other: its `.git` file points

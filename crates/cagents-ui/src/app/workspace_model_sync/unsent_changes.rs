@@ -17,6 +17,21 @@ const NAMED: usize = 5;
 /// reads at most 4 KiB.
 const REFUSAL_CHARS: usize = 800;
 
+/// How much of a name the question shows, so that it fits all it names.
+const NAME_CHARS: usize = 80;
+
+/// Ends the refusal of an update that would lose changes. The window that
+/// shows it finds it by this, and can be another build than the one that
+/// refused, so it stays as released.
+pub(in crate::app) const START_UPDATE_AGAIN: &str = "To go ahead anyway, start the update again.";
+
+fn shown_name(name: &str) -> std::borrow::Cow<'_, str> {
+    match name.char_indices().nth(NAME_CHARS) {
+        Some((end, _)) => format!("{}…", &name[..end]).into(),
+        None => name.into(),
+    }
+}
+
 /// A change the person made that only its request holds: the request carries
 /// this wherever it waits, and drops it once the registry took or refused it.
 #[derive(Debug)]
@@ -77,20 +92,22 @@ impl Change {
 
     fn describe(&self) -> String {
         match self {
-            Self::ChannelNamed { name, .. } => format!("naming a channel “{name}”"),
+            Self::ChannelNamed { name, .. } => format!("naming a channel “{}”", shown_name(name)),
             Self::ChannelNameRemoved { name, .. } if name.is_empty() => {
                 "removing a channel's name".into()
             }
             Self::ChannelNameRemoved { name, .. } => {
-                format!("removing the channel name “{name}”")
+                format!("removing the channel name “{}”", shown_name(name))
             }
             Self::ChannelDeleted { name, .. } if name.is_empty() => {
                 "deleting an unnamed channel".into()
             }
-            Self::ChannelDeleted { name, .. } => format!("deleting the channel “{name}”"),
+            Self::ChannelDeleted { name, .. } => {
+                format!("deleting the channel “{}”", shown_name(name))
+            }
             Self::ProjectsReordered => "reordering the projects".into(),
             Self::SidebarReordered { project, .. } => {
-                format!("reordering the contents of “{project}”")
+                format!("reordering the contents of “{}”", shown_name(project))
             }
         }
     }
@@ -247,9 +264,7 @@ impl Cagents {
             lost.truncate(end);
             lost.push('…');
         }
-        Some(format!(
-            "{lost} To go ahead anyway, start the update again."
-        ))
+        Some(format!("{lost} {START_UPDATE_AGAIN}"))
     }
 }
 
@@ -491,6 +506,8 @@ mod tests {
         }
         let refused = app.refuse_update_for_unsent_changes().unwrap();
         assert!(refused.len() < 4096 && !refused.contains('\n'));
-        assert!(refused.ends_with("start the update again."));
+        assert!(refused.ends_with(START_UPDATE_AGAIN));
+        assert_eq!(refused.matches("naming a channel").count(), NAMED);
+        assert!(!refused.contains("……"), "{refused}");
     }
 }
