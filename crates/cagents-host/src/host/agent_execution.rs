@@ -1574,7 +1574,7 @@ fn start_with_interrupt(
             drop(store);
             return Err(fail(format!("Not started: {error}")));
         }
-        if !store.take_agent_slot(id)? {
+        if !store.take_agent_slot(id, now())? {
             return Ok((Start::Queued { behind: None }, None));
         }
         run = store.agent_run(id)?;

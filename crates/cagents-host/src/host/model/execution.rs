@@ -7809,7 +7809,7 @@ pub(super) fn process_ended(tx: &Connection, agent: AgentId) -> Result<bool, Str
 /// An accepted run no dispatcher has claimed: its prompt is proved unsent, so
 /// it waits in its agent's queue, survives a restart, and a stop or a
 /// resumption leaves it waiting. Expects the run's table alias `r`.
-const UNSENT: &str = "r.state = 'accepted'
+pub(super) const UNSENT: &str = "r.state = 'accepted'
     AND NOT EXISTS(SELECT 1 FROM agent_dispatches d WHERE d.run = r.id)";
 
 /// A run that what its agent has behind it waits for. In a state only a later
