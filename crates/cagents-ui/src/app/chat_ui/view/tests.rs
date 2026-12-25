@@ -16563,12 +16563,14 @@ fn composer_is_one_row_and_offers_stop_while_busy_with_an_empty_draft() {
     }
 }
 
-/// The label and description of everything `runtime` shows.
-fn described(runtime: &Runtime) -> Vec<(String, String)> {
+/// The label and description of every accessible node inside `element`.
+fn described_element(
+    element: &mut Element<'_, Message>,
+    size: iced::Size,
+) -> Vec<(String, String)> {
     use iced::advanced::Layout;
     let renderer = crate::app::tests::headless_renderer();
-    let mut element = view_at(runtime, 960.0);
-    let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(960.0, 900.0));
+    let (tree, node) = laid_out(element, &renderer, size);
     let accessible =
         element
             .as_widget()
@@ -16581,6 +16583,11 @@ fn described(runtime: &Runtime) -> Vec<(String, String)> {
             )
         })
         .collect()
+}
+
+/// The label and description of everything `runtime` shows.
+fn described(runtime: &Runtime) -> Vec<(String, String)> {
+    described_element(&mut view_at(runtime, 960.0), iced::Size::new(960.0, 900.0))
 }
 
 /// Where the provider spares background subagents, Stop asks nothing and

@@ -1396,16 +1396,9 @@ impl Runtime {
             .count();
         let leaving = self
             .commands
-            .unconfirmed()
-            .iter()
-            .filter(|unconfirmed| !unconfirmed.outgoing.in_transcript())
+            .unsent()
+            .filter(|outgoing| !outgoing.in_transcript())
             .count()
-            + self
-                .commands
-                .accepted()
-                .chain(self.commands.unsent())
-                .filter(|outgoing| !outgoing.in_transcript())
-                .count()
             + self
                 .followups
                 .iter()
