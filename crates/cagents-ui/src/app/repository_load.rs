@@ -358,7 +358,7 @@ pub(super) fn project_path_error(
             unread_repository(&shown)
         }
         std::io::ErrorKind::NotFound => format!(
-            "{shown} isn't there. If it's on another drive, connect the drive, then try again."
+            "{shown} isn't there. If you moved or renamed it, move it back. If it's on another drive, connect the drive, then try again."
         ),
         // What macOS answers for a folder its privacy settings protect, where
         // changing the folder's permissions wouldn't help.

@@ -569,7 +569,17 @@ fn an_unavailable_shared_project_is_removed_through_the_same_confirmation() {
     // that it stays on disk (#7465).
     assert_eq!(
         app.project_removal_kept(removal),
-        "Couldn’t read this project. No folder found at /mnt/docs. Any project files stay on disk."
+        "Couldn’t read this project. No folder found at /mnt/docs. Any project files stay on disk. \
+         Opening the folder again won’t bring back the project’s channel."
+    );
+    let without_channels = ProjectRemoval {
+        channels: BTreeSet::new(),
+        ..removal.clone()
+    };
+    assert_eq!(
+        app.project_removal_kept(&without_channels),
+        "Couldn’t read this project. No folder found at /mnt/docs. Any project files stay on disk.",
+        "a project without channels has none to lose"
     );
 
     // The checkout loads while the dialog is open.

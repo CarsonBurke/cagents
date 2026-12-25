@@ -728,7 +728,7 @@ mod tests {
             assert_eq!(
                 project_path_error(path, kind, std::io::ErrorKind::NotFound.into()),
                 format!(
-                    "{} isn't there. If it's on another drive, connect the drive, then try again.",
+                    "{} isn't there. If you moved or renamed it, move it back. If it's on another drive, connect the drive, then try again.",
                     folder.display()
                 ),
                 "{kind:?}"
