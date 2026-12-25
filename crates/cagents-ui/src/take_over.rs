@@ -201,6 +201,8 @@ pub struct Succession {
     pub(crate) me: Program,
     /// See [`cagents::window_words::TRIED`].
     pub(crate) tried: Option<u32>,
+    /// See [`cagents::window_words::AFTER_CRASH`].
+    pub(crate) after_crash: Option<String>,
     /// With whoever is there to host the window, a keeper from the first
     /// program on, and otherwise only for the first moments of one that took
     /// the window over.
@@ -214,6 +216,7 @@ impl Succession {
         hold: std::sync::Arc<Hold>,
         opening: Option<Opening>,
         tried: Option<u32>,
+        after_crash: Option<String>,
         words: Option<Words>,
         facts: Facts,
     ) -> std::io::Result<Self> {
@@ -231,6 +234,7 @@ impl Succession {
             opening,
             me,
             tried,
+            after_crash,
             words,
             facts,
         })
