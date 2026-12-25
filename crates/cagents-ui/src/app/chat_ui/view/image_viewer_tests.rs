@@ -565,7 +565,7 @@ fn the_viewer_lets_go_of_the_pixels_the_transcript_sheds() {
     // the place it steps to.
     let shed: [(fn(&mut Runtime), (usize, usize)); 2] = [
         (
-            |runtime| assert_eq!(images::evict_ready(runtime, usize::MAX), usize::MAX - 8),
+            |runtime| assert_eq!(images::make_room([runtime], usize::MAX), usize::MAX - 8),
             (2, 2),
         ),
         // Released caches hold no grouping either, so until the pane shows
@@ -686,6 +686,39 @@ fn a_whole_picture_waiting_for_memory_displaces_other_panes_previews_first() {
     );
 }
 
+/// Making that room takes the previews nobody sees first, wherever they are:
+/// one on screen in another pane stays while there are others to take.
+#[test]
+fn a_whole_picture_takes_the_room_of_previews_out_of_view_first() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let other = live_chat(&mut app, Some("other"));
+    let other_target = chat_runtime(&app, other).target;
+    let runtime = app.chat_runtime_mut(other_target).unwrap();
+    runtime.visible.store(true, Ordering::Relaxed);
+    let elsewhere = show_images(runtime, 2);
+    // The older one, which would go first by age, is the one on screen.
+    runtime.scroll_memory.save_window(None, &[&elsewhere[0].0]);
+    let (card, target, images) = viewing(&mut app);
+    let host = ViewerHost::Pane(target);
+    let (serial, id) = app.image_viewer(host).unwrap().awaiting();
+    // Two 1x1 previews' pixels.
+    drop(app.update(Message::ChatUi(Action::ViewerLoaded(
+        host,
+        serial,
+        id,
+        images::Loaded::Deferred(images::Pressure::on_pixels(8)).into(),
+    ))));
+    let cache = &chat_runtime(&app, other).cache;
+    assert!(cache[&elsewhere[0].0].image.is_some(), "still on screen");
+    assert!(cache[&elsewhere[1].0].image.is_none());
+    let cache = &chat_runtime(&app, card).cache;
+    assert!(
+        cache[&images[0].0].image.is_none(),
+        "the viewer's own pane gives up what is out of view too"
+    );
+    assert!(cache[&images[1].0].image.is_some());
+}
+
 /// The shown image keeps its pixels through memory pressure only while it is
 /// shown: stepping off it lets them go, so they don't hold the budget a
 /// newer image's decode waits on.
@@ -696,7 +729,7 @@ fn stepping_off_an_evicted_image_lets_its_pixels_go() {
     let host = ViewerHost::Pane(target);
     // The oldest image, the one shown, is the first to go.
     let runtime = app.chat_runtime_mut(target).unwrap();
-    assert_eq!(images::evict_ready(runtime, 1), 0);
+    assert_eq!(images::make_room([&mut *runtime], 1), 0);
     assert!(runtime.cache[&images[0].0].image.is_none());
     assert_eq!(
         shown(&app, target),

@@ -1140,12 +1140,36 @@ fn pixel_bytes(cached: &CachedItem) -> usize {
         _ => 0,
     }
 }
-/// Retire the oldest application owners only until the requested admission
-/// can fit. Retained trees may still hold those bytes; the waiter observes the
-/// actual semaphore rather than treating this estimate as released capacity.
-pub(super) fn evict_ready(runtime: &mut Runtime, mut missing: usize) -> usize {
+/// Has the previews of `panes` make room for a picture the reader asked for,
+/// until `missing` bytes are free: first those scrolled out of view in any
+/// pane, then those on screen, each pane after the one before it. Returns how
+/// many bytes are still missing.
+pub(super) fn make_room<'a>(
+    panes: impl IntoIterator<Item = &'a mut Runtime>,
+    mut missing: usize,
+) -> usize {
+    let mut panes: Vec<_> = panes.into_iter().collect();
+    for on_screen in [false, true] {
+        for runtime in &mut panes {
+            if missing == 0 {
+                return 0;
+            }
+            missing = evict_ready(runtime, missing, on_screen);
+        }
+    }
+    missing
+}
+/// Retire the oldest application owners, of those `on_screen` or of the others,
+/// only until the requested admission can fit. Retained trees may still hold
+/// those bytes; the waiter observes the actual semaphore rather than treating
+/// this estimate as released capacity.
+fn evict_ready(runtime: &mut Runtime, mut missing: usize, on_screen: bool) -> usize {
+    let reading = runtime
+        .scroll_memory
+        .reading_rows(runtime.selected_subagent.as_deref());
     let order: Vec<_> = interest(runtime)
         .into_iter()
+        .filter(|item| reading.contains(&item.id) == on_screen)
         .map(|item| runtime.cache_key(item).to_owned())
         .collect();
     let mut evicted = false;
@@ -2659,22 +2683,16 @@ impl Cagents {
                         ViewerHost::Pane(target) => Some(target),
                         ViewerHost::Dialog => None,
                     };
-                    let mut missing = pressure.missing();
                     let mut panes: Vec<_> = self
                         .cards
                         .values_mut()
                         .filter_map(|card| match card {
-                            CardRuntime::Chat(runtime) => Some(runtime),
+                            CardRuntime::Chat(runtime) => Some(&mut **runtime),
                             _ => None,
                         })
                         .collect();
                     panes.sort_by_key(|runtime| Some(runtime.target) == own);
-                    for runtime in panes {
-                        if missing == 0 {
-                            break;
-                        }
-                        missing = evict_ready(runtime, missing);
-                    }
+                    make_room(panes, pressure.missing());
                 }
                 Some(
                     self.image_viewer_mut(host)

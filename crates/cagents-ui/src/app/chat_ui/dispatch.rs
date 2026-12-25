@@ -3895,20 +3895,17 @@ impl Cagents {
                 let explicit_pressure = self
                     .chat_runtime_mut(target)
                     .and_then(|runtime| images::complete(runtime, &item, attempt, loaded));
-                if let Some(mut missing) = explicit_pressure {
+                if let Some(missing) = explicit_pressure {
                     // Explicit reader interest outranks automatic previews in
                     // other panes too. Their live widget/gallery clones keep
                     // their leases until redraw or close actually retires them.
-                    for card in self.cards.values_mut() {
-                        if let CardRuntime::Chat(runtime) = card
-                            && runtime.target != target
-                        {
-                            missing = images::evict_ready(runtime, missing);
-                            if missing == 0 {
-                                break;
-                            }
+                    let others = self.cards.values_mut().filter_map(|card| match card {
+                        CardRuntime::Chat(runtime) if runtime.target != target => {
+                            Some(&mut **runtime)
                         }
-                    }
+                        _ => None,
+                    });
+                    images::make_room(others, missing);
                 }
             }
             Action::OpenImageExternally(target, row) => {
