@@ -3140,7 +3140,7 @@ struct SourceLineAnchor {
 }
 
 /// Scroll coordinates only: the selected document remains the sole live buffer.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 struct FileViewportAnchors {
     editor: text_editor::ScrollPosition,
     /// Whether the reader has moved the editor since it was last placed for
@@ -3148,7 +3148,26 @@ struct FileViewportAnchors {
     /// they do, entering Diff keeps the comparison's own place.
     editor_moved: bool,
     preview: f32,
+    /// The comparison `diff` belongs to. Diff anchors name model rows and
+    /// change indices of that comparison, so opening the same path on another
+    /// basis must not apply them.
+    diff_basis: Option<DiffBasis>,
     diff: [Option<DiffViewportAnchor>; 2],
+}
+
+impl FileViewportAnchors {
+    /// Discards diff anchors unless they belong to `basis`, leaving editor and
+    /// preview scroll coordinates intact.
+    fn retain_diff_for_basis(&mut self, basis: &DiffBasis) {
+        if self.diff_basis.as_ref() != Some(basis) {
+            self.clear_diff();
+        }
+    }
+
+    fn clear_diff(&mut self) {
+        self.diff_basis = None;
+        self.diff = [None; 2];
+    }
 }
 
 /// The files of a pull request that have a discussion or an open draft.
