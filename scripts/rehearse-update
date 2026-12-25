@@ -103,6 +103,9 @@ DIR holds one private user. Its path must be short (sockets live below it).
                        read it as CAGENTS_UPDATE_FEED; for a published build
                        the private user's curl answers github.com's release
                        URLs from it. That curl refuses other URLs.
+  feed --github [REPO] Allow the private user's curl to reach published
+                       GitHub Releases under REPO (default CarsonBurke/cagents)
+                       directly, with no file feed override. Refuses other URLs.
   compare A B          Compare record names, directories or snapshot JSON.
   cleanup              Stop everything and remove this marked root.
   launch [--restore-existing-only] [main|NAME]
@@ -399,6 +402,37 @@ cmd_init() {
 # not a sandbox.
 cmd_feed() {
     require_init
+    if [ "${1:-}" = --github ]; then
+        local repo=${2:-CarsonBurke/cagents}
+        [ "$#" -le 2 ] || die 'feed --github takes at most one repository argument' 2
+        [[ $repo =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || die "invalid GitHub repository: $repo" 2
+        require_fixture_home 'rehearsal feed' "$root/feed"
+        require_fixture_home 'rehearsal curl' "$bin/curl"
+        rm -f -- "$root/feed"
+        local tmp_curl
+        tmp_curl=$(mktemp "$bin/.curl.XXXXXX")
+        { printf '#!/bin/bash\ngithub=https://github.com/%s/releases/\n' "$repo"; cat <<'CURL'
+# Allow only published release downloads for this repository on github.com.
+for argument do
+    case $argument in
+        *..*|-K|--config|--config=*) refused=1 ;;
+        "$github"*[%?#]*) refused=1 ;;
+        "$github"*) ;;
+        *://*) refused=1 ;;
+    esac
+    if [ -n "${refused-}" ]; then
+        echo "curl: (7) the canary reads only $github: $argument" >&2
+        exit 7
+    fi
+done
+exec /usr/bin/curl "$@"
+CURL
+        } >"$tmp_curl"
+        chmod 755 "$tmp_curl"
+        mv -f -- "$tmp_curl" "$bin/curl"
+        printf 'updates now come from https://github.com/%s/releases\n' "$repo"
+        return 0
+    fi
     local feed
     feed=$(resolve_path -e "${1:?feed needs a directory}") || die 'feed directory not found' 2
     [ -d "$feed/latest/download" ] || die "not a release feed (no latest/download): $feed" 2
