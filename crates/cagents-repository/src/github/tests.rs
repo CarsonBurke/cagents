@@ -601,7 +601,7 @@ fn auth_status_reports_unsupported_json_without_authorizing_a_repository() {
     let availability = GitHubAvailability::from_error(error);
     assert_eq!(availability, GitHubAvailability::UnsupportedCli);
     assert!(availability.repository_key().is_none());
-    assert!(availability.guidance().contains("Upgrade gh"));
+    assert!(availability.guidance().contains("too old for cagents"));
     assert!(!availability.guidance().contains("connection"));
     assert_eq!(fake.commands.lock().unwrap().len(), 1);
 }
@@ -1170,6 +1170,39 @@ fn conversation_paginates_replies_and_issue_comments_independently() {
     assert!(!conversation.truncated);
     assert!(!conversation.threads[0].truncated);
 }
+
+/// What is read as two accounts is neither's discussion.
+#[test]
+fn a_conversation_says_whose_it_is() {
+    let read = |viewers: [Option<&str>; 3]| {
+        let pages = ["reviewThreads", "comments", "reviews"]
+            .into_iter()
+            .zip(viewers)
+            .map(|(section, viewer)| {
+                let mut page = serde_json::json!({"data":{"repository":{"pullRequest":{
+                    section:{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}
+                }}}});
+                if let Some(viewer) = viewer {
+                    page["data"]["viewer"] = serde_json::json!({ "login": viewer });
+                }
+                success(page.to_string().as_bytes())
+            })
+            .collect();
+        let fake = Arc::new(FakeExecutor::with_outputs(pages));
+        let read = GitHubService::new("gh", fake.clone())
+            .conversation(&pull_request_key(), &CancellationToken::new());
+        for command in fake.commands.lock().unwrap().iter() {
+            let asked = argument_strings(command);
+            assert!(asked.iter().any(|it| it.contains("viewer{login}")));
+        }
+        read
+    };
+    assert_eq!(read([Some("me"); 3]).unwrap().viewer.as_deref(), Some("me"));
+    assert_eq!(read([None; 3]).unwrap().viewer, None);
+    let error = read([Some("me"), Some("me"), Some("other")]).unwrap_err();
+    assert!(error.to_string().contains("account changed"), "{error}");
+}
+
 fn pull_request_key() -> PullRequestKey {
     PullRequestKey::new(repository(), 7).unwrap()
 }

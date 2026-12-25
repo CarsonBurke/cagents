@@ -105,6 +105,7 @@ pub(super) fn check(
     proof: &HostSessionProof,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
     use crate::account::{cache::Cache, probe};
+    use crate::terminal_ipc::named::SignIn;
 
     let request = payload::<AccountCheck>(frame)?;
     let gate = control_gate(host);
@@ -123,10 +124,15 @@ pub(super) fn check(
         .map_err(|message| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false))?;
     // As for a routing read, nothing waits while the provider answers.
     drop(shared);
-    let outcome = crate::host::account_refresh::run_foreground(
-        host,
-        probe::run(account, cache, request.force),
-    )?;
+    let force = request.force;
+    let after_sign_in = force && request.sign_in != SignIn::Unknown;
+    let outcome = crate::host::account_refresh::run_foreground(host, async move {
+        if after_sign_in {
+            probe::run_after_sign_in(account, cache).await
+        } else {
+            probe::run(account, cache, force).await
+        }
+    })?;
     let checked = AccountCheckReply(AccountChecked::new(outcome));
     reply::<AccountCheck>(frame, proof, checked, Vec::new())
 }
