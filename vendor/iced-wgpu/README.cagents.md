@@ -182,6 +182,6 @@ Only the first compositor picks which Vulkan drivers are loaded. That goes
 through environment variables, which can't be changed safely once other
 threads run. The tests in `window::compositor::tests` need an adapter, and are
 skipped without one. Every test here that opens a device holds `gpu_test`, so
-one runs at a time: with seven at once the test program has crashed on a null
-function, most likely a graphics driver's. Remove this when the pinned
-dependency reports a lost device.
+one runs at a time: the Vulkan loader calls a null function when two threads
+ask it for its instance extensions at once, as creating a `wgpu::Instance`
+does. Remove this when the pinned dependency reports a lost device.

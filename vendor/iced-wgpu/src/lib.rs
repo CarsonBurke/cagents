@@ -56,8 +56,9 @@ use iced_graphics::text::Raw;
 
 pub use wgpu;
 
-/// Held by each test that opens a graphics device, for as long as it has one:
-/// the test program has crashed with several opened at once.
+/// Held by each test that opens a graphics device, for as long as it has one.
+/// The Vulkan loader (1.4.341) crashes when two threads ask it for its
+/// instance extensions at once, as `wgpu::Instance::new` does.
 #[cfg(test)]
 fn gpu_test() -> std::sync::MutexGuard<'static, ()> {
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
