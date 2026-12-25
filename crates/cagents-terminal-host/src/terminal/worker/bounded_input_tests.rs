@@ -943,7 +943,7 @@ fn aggregate_credits_bound_interrupt_stash_while_producers_try_to_refill() {
     };
     handle.input(b"old generation".to_vec()).unwrap();
     handle.focus(true).unwrap();
-    assert!(worker.published.request_interrupt(None));
+    assert!(worker.published.request_interrupt(None, None));
     handle.input(b"new generation".to_vec()).unwrap();
     worker.interrupt_input();
     assert_eq!(
@@ -974,7 +974,7 @@ fn aggregate_credits_bound_interrupt_stash_while_producers_try_to_refill() {
     assert_eq!(handle.command_budget().used(), 2);
     handle.focus(false).unwrap();
     for _ in 0..64 {
-        assert!(worker.published.request_interrupt(None));
+        assert!(worker.published.request_interrupt(None, None));
         worker.interrupt_input();
         assert!(worker.retained_commands.len() <= 3);
         assert!(handle.command_budget().used() <= 3);
@@ -1026,7 +1026,7 @@ fn aggregate_command_credit_follows_actual_encoded_backlog_until_cancellation() 
         "bytes retain the consumed command's aggregate credit"
     );
     assert_eq!(handle.focus(true), Err(TerminalSendError::Full));
-    worker.published.request_interrupt(None);
+    worker.published.request_interrupt(None, None);
     worker.interrupt_input();
     assert_eq!(handle.command_budget().used(), 0);
     handle.focus(true).unwrap();

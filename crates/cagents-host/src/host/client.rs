@@ -647,8 +647,10 @@ fn serve_connection_inner<R: Into<Answer>>(
                     cursor.event_sequence = 0;
                 }
             }
-            // Resume continues to negotiate only identity, when explicitly offered.
-            let identity = Capabilities::only(Capability::DeviceIdentity);
+            // A client that resumes is answered only what it goes on with.
+            let resumable = Capabilities::only(Capability::DeviceIdentity)
+                .with(Capability::DaemonLeaving)
+                .with(Capability::TerminalTyping);
             let capabilities = if older.is_none() && resume.is_empty() {
                 let Ok(offer) = offer else {
                     let _ = push_error(
@@ -665,7 +667,7 @@ fn serve_connection_inner<R: Into<Answer>>(
                 };
                 offer.map(|offer| Capabilities::supported().intersect(offer))
             } else if older.is_none() {
-                offer.ok().flatten().map(|offer| identity.intersect(offer))
+                offer.ok().flatten().map(|offer| resumable.intersect(offer))
             } else {
                 // An offer shows that the client reads what follows a reply.
                 offer.ok().flatten().map(|_| Capabilities::default())
@@ -1924,6 +1926,44 @@ fn admit_shared_request_after_sandbox_approval(
     super::worktree_removal::admit(host, request)
 }
 
+/// Admits `request`, which holds `shared`, after asking the person where a
+/// sandboxed session needs their go-ahead. What that session opens stays
+/// admitted by the token this returns.
+fn admit_shared_request_or_ask<'gate>(
+    host: &SharedHost,
+    client_id: ClientId,
+    gate: &'gate ControlGate,
+    shared: &mut Option<Shared<'gate>>,
+    request: &ClientRequest,
+    stream: Option<&UnixStream>,
+) -> Result<Option<uuid::Uuid>, WireFailure> {
+    use super::agent_execution::terminals::AdmissionOutcome;
+    match admit_shared_request_or_challenge(host, client_id, request)? {
+        AdmissionOutcome::Admitted => Ok(None),
+        // The calling process was proved unconfined outside its provider's
+        // sandbox (for example, after provider-side escalation). Mint a
+        // single-connection approval token so a browser CDP endpoint
+        // stays admitted across the 1-second recheck while the session lives.
+        AdmissionOutcome::AdmittedOutsideSandbox => Ok(Some(uuid::Uuid::new_v4())),
+        AdmissionOutcome::NeedsSandboxApproval(challenge) => {
+            // Release control admission while waiting on the person so shutdown,
+            // updates, and unrelated requests proceed unimpeded.
+            drop(shared.take());
+            await_sandbox_approval(host, client_id, stream, challenge)?;
+            *shared = Some(if terminal_io_request(request) {
+                gate.terminal_io()
+            } else {
+                gate.shared()
+            });
+            if stream.is_some_and(|stream| request_abandoned(stream, false)) {
+                return Err(WireFailure::Abandoned);
+            }
+            admit_shared_request_after_sandbox_approval(host, client_id, request)?;
+            Ok(Some(uuid::Uuid::new_v4()))
+        }
+    }
+}
+
 const SANDBOX_APPROVAL_POLL: Duration = Duration::from_millis(100);
 
 /// Presents `challenge` on the session's native chat pane and waits without
@@ -2247,33 +2287,8 @@ fn answer_wire_request(
         }
         None => (None, Some(gate.shared())),
     };
-    let mut sandbox_approval = None;
-    match admit_shared_request_or_challenge(host, client_id, &request)? {
-        super::agent_execution::terminals::AdmissionOutcome::Admitted => {}
-        super::agent_execution::terminals::AdmissionOutcome::AdmittedOutsideSandbox => {
-            // The calling process was proved unconfined outside its provider's
-            // sandbox (for example, after provider-side escalation). Mint a
-            // single-connection approval token so a browser CDP endpoint
-            // stays admitted across the 1-second recheck while the session lives.
-            sandbox_approval = Some(uuid::Uuid::new_v4());
-        }
-        super::agent_execution::terminals::AdmissionOutcome::NeedsSandboxApproval(challenge) => {
-            // Release control admission while waiting on the person so shutdown,
-            // updates, and unrelated requests proceed unimpeded.
-            drop(shared.take());
-            await_sandbox_approval(host, client_id, stream, challenge)?;
-            shared = Some(if terminal_io_request(&request) {
-                gate.terminal_io()
-            } else {
-                gate.shared()
-            });
-            if stream.is_some_and(|stream| request_abandoned(stream, false)) {
-                return Err(WireFailure::Abandoned);
-            }
-            admit_shared_request_after_sandbox_approval(host, client_id, &request)?;
-            sandbox_approval = Some(uuid::Uuid::new_v4());
-        }
-    }
+    let sandbox_approval =
+        admit_shared_request_or_ask(host, client_id, &gate, &mut shared, &request, stream)?;
     if let ClientRequest::Agent {
         authority,
         operation: crate::agent_execution::Operation::Submit(submit),
