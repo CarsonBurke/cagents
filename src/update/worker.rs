@@ -52,7 +52,7 @@ pub fn run_worker(job_id: &str) -> Result<(), UpdateError> {
         &mut survivors,
     );
     let outcome = finish_worker(&state, &mut job, result, &mut survivors);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     takeover::forget(job_id);
     #[cfg(target_os = "macos")]
     if outcome.is_err() {
@@ -157,7 +157,7 @@ pub(super) fn completion_message(
             let message = match handoff {
                 Handoff::NoDaemon => NO_DAEMON_INSTALLED.into(),
                 Handoff::Served => updated(job),
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 Handoff::Replaced => updated(job),
             };
             match pane_notes {

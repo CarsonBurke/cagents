@@ -470,6 +470,22 @@ fn validate_actor_source(
     Ok(())
 }
 
+/// Separates an actor-local guard or validation refusal from a SQLite storage
+/// failure so reconciliation can isolate one bad row without swallowing
+/// database-wide write or I/O errors.
+pub(in crate::host) enum ActorMutationError {
+    ActorLocal(String),
+    Storage(String),
+}
+
+impl ActorMutationError {
+    pub(in crate::host) fn into_message(self) -> String {
+        match self {
+            Self::ActorLocal(error) | Self::Storage(error) => error,
+        }
+    }
+}
+
 impl Registry {
     /// Remove only the private census entry of a helper that the original
     /// waiter proved reaped without installation. Any installed, journaled,
@@ -479,11 +495,20 @@ impl Registry {
         identity: &chat::runtime::ActorIdentity,
         source: &chat::Session,
     ) -> Result<(), String> {
+        self.forget_uninstalled_native_actor_checked(identity, source)
+            .map_err(ActorMutationError::into_message)
+    }
+
+    pub(in crate::host) fn forget_uninstalled_native_actor_checked(
+        &mut self,
+        identity: &chat::runtime::ActorIdentity,
+        source: &chat::Session,
+    ) -> Result<(), ActorMutationError> {
         let actor = identity.instance.to_string();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| ActorMutationError::Storage(error.to_string()))?;
         let encoded: Option<String> = tx
             .query_row(
                 "SELECT ownership FROM native_actor_ownerships WHERE actor=?1",
@@ -491,19 +516,23 @@ impl Registry {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| ActorMutationError::Storage(error.to_string()))?;
         if let Some(encoded) = encoded {
             if encoded.len() > MAX_RECEIPT_BYTES {
-                return Err("Stored actor census exceeds its metadata bound".into());
+                return Err(ActorMutationError::ActorLocal(
+                    "Stored actor census exceeds its metadata bound".into(),
+                ));
             }
-            let entry: NativeActorOwnership =
-                serde_json::from_str(&encoded).map_err(|error| error.to_string())?;
+            let entry: NativeActorOwnership = serde_json::from_str(&encoded)
+                .map_err(|error| ActorMutationError::ActorLocal(error.to_string()))?;
             if entry.actor != identity.instance
                 || !entry.owner.same_holder(&identity.record)
                 || !entry.source.names_same_chat(source)
                 || !entry.is_pending()
             {
-                return Err("A different or installed actor holds this census entry".into());
+                return Err(ActorMutationError::ActorLocal(
+                    "A different or installed actor holds this census entry".into(),
+                ));
             }
             let removed = tx
                 .execute(
@@ -513,12 +542,15 @@ impl Registry {
                  AND NOT EXISTS(SELECT 1 FROM console_relaunches WHERE actor=?1)",
                     [&actor],
                 )
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| ActorMutationError::Storage(error.to_string()))?;
             if removed != 1 {
-                return Err("A durable outcome still needs its exact actor census entry".into());
+                return Err(ActorMutationError::ActorLocal(
+                    "A durable outcome still needs its exact actor census entry".into(),
+                ));
             }
         }
-        tx.commit().map_err(|error| error.to_string())
+        tx.commit()
+            .map_err(|error| ActorMutationError::Storage(error.to_string()))
     }
 
     /// Publish after authenticating installation/adoption and before exposing
@@ -532,7 +564,9 @@ impl Registry {
         source: &chat::Session,
         scope: Result<&LaunchAccountScope, &str>,
     ) -> Result<(), String> {
-        self.register_native_actor_phase(actor, owner, source, scope, NativeActorPhase::Installed)
+        let prepared =
+            PreparedNativeActorOwnership::prepare_installed(actor, owner, source, scope)?;
+        self.register_prepared_native_actor_ownership(&prepared)
     }
 
     /// Publish an already-prepared ownership row after authenticating
@@ -560,18 +594,39 @@ impl Registry {
         source: &chat::Session,
         scope: Result<&LaunchAccountScope, &str>,
     ) -> Result<(), String> {
-        self.register_native_actor_phase(actor, owner, source, scope, NativeActorPhase::Pending)
-    }
-
-    fn register_native_actor_phase(
-        &mut self,
-        actor: Uuid,
-        owner: &Record,
-        source: &chat::Session,
-        scope: Result<&LaunchAccountScope, &str>,
-        phase: NativeActorPhase,
-    ) -> Result<(), String> {
-        let prepared = PreparedNativeActorOwnership::prepare(actor, owner, source, scope, phase)?;
+        let prepared = PreparedNativeActorOwnership::prepare(
+            actor,
+            owner,
+            source,
+            scope,
+            NativeActorPhase::Pending,
+        )?;
+        let ownership = &prepared.ownership;
+        // An already-installed, unretired row matching (owner, source, scope)
+        // identically is a no-op under Pending registration; satisfy it in one
+        // read snapshot without opening a BEGIN IMMEDIATE write transaction.
+        let existing: Option<(String, bool)> = self
+            .db
+            .query_row(
+                "SELECT o.ownership, EXISTS(SELECT 1 FROM native_actor_retirements r WHERE r.actor = o.actor) \
+                 FROM native_actor_ownerships o WHERE o.actor = ?1",
+                [actor.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some((encoded, retired)) = existing
+            && !retired
+            && encoded.len() <= MAX_RECEIPT_BYTES
+            && let Ok(existing) = serde_json::from_str::<NativeActorOwnership>(&encoded)
+            && !existing.is_pending()
+            && existing.actor == actor
+            && existing.owner == ownership.owner
+            && existing.source == ownership.source
+            && existing.scope == ownership.scope
+        {
+            return Ok(());
+        }
         self.register_prepared_native_actor_ownership(&prepared)
     }
 
@@ -848,6 +903,18 @@ impl Registry {
         scope: Result<&LaunchAccountScope, &str>,
         confirmed_session: Option<&str>,
     ) -> Result<(), String> {
+        self.commit_native_actor_retirement_checked(actor, owner, source, scope, confirmed_session)
+            .map_err(ActorMutationError::into_message)
+    }
+
+    pub(in crate::host) fn commit_native_actor_retirement_checked(
+        &mut self,
+        actor: Uuid,
+        owner: &Record,
+        source: &chat::Session,
+        scope: Result<&LaunchAccountScope, &str>,
+        confirmed_session: Option<&str>,
+    ) -> Result<(), ActorMutationError> {
         let scope = scope
             .cloned()
             .map_err(|reason| reason.chars().take(4096).collect::<String>());
@@ -866,7 +933,7 @@ impl Registry {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| ActorMutationError::Storage(e.to_string()))?;
         let known: Option<String> = tx
             .query_row(
                 "SELECT ownership FROM native_actor_ownerships WHERE actor=?1",
@@ -874,28 +941,36 @@ impl Registry {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(|e| e.to_string())?;
-        let known =
-            known.ok_or("The retiring actor has no authenticated durable census registration")?;
+            .map_err(|e| ActorMutationError::Storage(e.to_string()))?;
+        let known = known.ok_or_else(|| {
+            ActorMutationError::ActorLocal(
+                "The retiring actor has no authenticated durable census registration".into(),
+            )
+        })?;
         if known.len() > MAX_RECEIPT_BYTES {
-            return Err("Stored actor census exceeds its metadata bound".into());
+            return Err(ActorMutationError::ActorLocal(
+                "Stored actor census exceeds its metadata bound".into(),
+            ));
         }
-        let known: NativeActorOwnership =
-            serde_json::from_str(&known).map_err(|e| e.to_string())?;
+        let known: NativeActorOwnership = serde_json::from_str(&known)
+            .map_err(|e| ActorMutationError::ActorLocal(e.to_string()))?;
         receipt.phase = known.phase;
-        receipt.validate()?;
-        let encoded = serde_json::to_string(&receipt).map_err(|e| e.to_string())?;
+        receipt.validate().map_err(ActorMutationError::ActorLocal)?;
+        let encoded = serde_json::to_string(&receipt)
+            .map_err(|e| ActorMutationError::ActorLocal(e.to_string()))?;
         if encoded.len() > MAX_RECEIPT_BYTES {
-            return Err("Retained actor retirement exceeds its metadata bound".into());
+            return Err(ActorMutationError::ActorLocal(
+                "Retained actor retirement exceeds its metadata bound".into(),
+            ));
         }
         if known.actor != actor
             || !known.owner.same_holder(owner)
             || !compatible_source(&known.source, source)
             || !same_scope(&known.scope, &receipt.scope)
         {
-            return Err(
+            return Err(ActorMutationError::ActorLocal(
                 "The retirement proof changed its registered helper or physical account".into(),
-            );
+            ));
         }
         let existing: Option<String> = tx
             .query_row(
@@ -904,23 +979,23 @@ impl Registry {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| ActorMutationError::Storage(e.to_string()))?;
         if let Some(existing) = existing {
             // Another version may have written it, and in other words.
             if serde_json::from_str::<NativeActorRetirement>(&existing)
-                .map_err(|e| e.to_string())?
+                .map_err(|e| ActorMutationError::ActorLocal(e.to_string()))?
                 != receipt
             {
-                return Err(
+                return Err(ActorMutationError::ActorLocal(
                     "Retained actor retirement changed an already committed exact proof".into(),
-                );
+                ));
             }
         } else {
             tx.execute(
                 "INSERT INTO native_actor_retirements(actor,receipt) VALUES (?1,?2)",
                 params![actor.to_string(), encoded],
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| ActorMutationError::Storage(e.to_string()))?;
         }
         // Exact provider retirement also ends a pending view replacement.
         // Its console intent must never revive an explicitly closed agent.
@@ -928,8 +1003,9 @@ impl Registry {
             "DELETE FROM console_relaunches WHERE actor=?1",
             [actor.to_string()],
         )
-        .map_err(|e| e.to_string())?;
-        tx.commit().map_err(|e| e.to_string())
+        .map_err(|e| ActorMutationError::Storage(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| ActorMutationError::Storage(e.to_string()))
     }
 
     /// Evidence for this exact actor only. The caller still needs a mutation
@@ -2243,5 +2319,129 @@ pub(super) mod tests {
                 .register_native_actor_ownership(actor, &owner, &source, Ok(&scope))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn pending_registration_takes_read_only_fast_path_for_installed_actor_and_rejects_retired() {
+        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        let path = directory.path().join("registry");
+        let mut registry = Registry::at(&path).unwrap();
+        let (actor, owner, source, scope) = fixture(directory.path());
+        registry
+            .register_native_actor_ownership(actor, &owner, &source, Ok(&scope))
+            .unwrap();
+        let (pending_actor, pending_owner, pending_source, pending_scope) =
+            fixture(directory.path());
+        registry
+            .register_pending_native_actor_ownership(
+                pending_actor,
+                &pending_owner,
+                &pending_source,
+                Ok(&pending_scope),
+            )
+            .unwrap();
+        let (missing_actor, missing_owner, missing_source, missing_scope) =
+            fixture(directory.path());
+
+        // Hold SQLite's WAL write lock from another connection with zero busy
+        // timeout on `registry`: any BEGIN IMMEDIATE fails immediately, while a
+        // read-only snapshot SELECT succeeds.
+        registry.db.execute_batch("PRAGMA busy_timeout=0;").unwrap();
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let changes_before = registry.db.total_changes();
+        let version_before: i64 = registry
+            .db
+            .pragma_query_value(None, "data_version", |row| row.get(0))
+            .unwrap();
+        registry
+            .register_pending_native_actor_ownership(actor, &owner, &source, Ok(&scope))
+            .expect("already-installed actor must take the read-only fast path");
+        assert_eq!(registry.db.total_changes(), changes_before);
+        let version_after: i64 = registry
+            .db
+            .pragma_query_value(None, "data_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version_after, version_before);
+
+        // Pending, missing, and mismatched rows still fall through to BEGIN IMMEDIATE.
+        assert!(
+            registry
+                .register_pending_native_actor_ownership(
+                    pending_actor,
+                    &pending_owner,
+                    &pending_source,
+                    Ok(&pending_scope),
+                )
+                .unwrap_err()
+                .contains("locked"),
+            "pending row must not bypass BEGIN IMMEDIATE"
+        );
+        assert!(
+            registry
+                .register_pending_native_actor_ownership(
+                    missing_actor,
+                    &missing_owner,
+                    &missing_source,
+                    Ok(&missing_scope),
+                )
+                .unwrap_err()
+                .contains("locked"),
+            "missing row must not bypass BEGIN IMMEDIATE"
+        );
+        let mut wrong_owner = owner.clone();
+        wrong_owner.root.start += 1;
+        assert!(
+            registry
+                .register_pending_native_actor_ownership(actor, &wrong_owner, &source, Ok(&scope))
+                .unwrap_err()
+                .contains("locked"),
+            "mismatched owner must not bypass BEGIN IMMEDIATE"
+        );
+        let mut wrong_source = source.clone();
+        wrong_source
+            .launch
+            .recipe
+            .arguments
+            .push("--changed".into());
+        assert!(
+            registry
+                .register_pending_native_actor_ownership(actor, &owner, &wrong_source, Ok(&scope))
+                .unwrap_err()
+                .contains("locked"),
+            "mismatched source must not bypass BEGIN IMMEDIATE"
+        );
+
+        // Release the write lock, retire the installed actor, and confirm that
+        // Pending registration still rejects it (never bypassing retirement).
+        writer.execute_batch("ROLLBACK;").unwrap();
+        let mut wrong_scope = scope.clone();
+        wrong_scope.inode += 1;
+        assert!(
+            registry
+                .register_pending_native_actor_ownership(actor, &owner, &source, Ok(&wrong_scope))
+                .unwrap_err()
+                .contains("captured physical account")
+        );
+        registry
+            .commit_native_actor_retirement(actor, &owner, &source, Ok(&scope), None)
+            .unwrap();
+        let refusal = registry
+            .register_pending_native_actor_ownership(actor, &owner, &source, Ok(&scope))
+            .unwrap_err();
+        assert!(
+            refusal.contains("finally retired"),
+            "unexpected refusal: {refusal}"
+        );
+        writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        assert!(
+            registry
+                .register_pending_native_actor_ownership(actor, &owner, &source, Ok(&scope))
+                .unwrap_err()
+                .contains("locked"),
+            "retired installed actor must fall through to BEGIN IMMEDIATE"
+        );
+        writer.execute_batch("ROLLBACK;").unwrap();
     }
 }

@@ -1987,7 +1987,10 @@ fn a_reader_goes_on_with_the_journal_that_replaced_the_one_it_read() {
     let mut reader = Reader::default();
     assert!(reader.at(&path).is_err());
     let damaged = Journal::open(&path).unwrap();
-    assert_eq!(reader.at(&path).unwrap().latest_ordinal().unwrap(), 0);
+    let opened = reader.at(&path).unwrap();
+    assert!(!opened.replaced);
+    assert!(!opened.lineage_changed);
+    assert_eq!(opened.journal.latest_ordinal().unwrap(), 0);
     drop(damaged);
 
     let mut journal = Journal::open(&repaired).unwrap();
@@ -2000,7 +2003,108 @@ fn a_reader_goes_on_with_the_journal_that_replaced_the_one_it_read() {
         let _ = std::fs::remove_file(directory.path().join(log));
     }
     std::fs::rename(&repaired, &path).unwrap();
-    assert_eq!(reader.at(&path).unwrap().latest_ordinal().unwrap(), 1);
+    let opened = reader.at(&path).unwrap();
+    assert!(opened.replaced);
+    assert!(opened.lineage_changed);
+    assert_eq!(opened.journal.latest_ordinal().unwrap(), 1);
+    let reopened = reader.at(&path).unwrap();
+    assert!(!reopened.replaced);
+    assert!(!reopened.lineage_changed);
+}
+
+#[test]
+fn reader_reset_retains_identity_across_transient_errors_and_repair() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("attention.sqlite3");
+    let mut writer = Journal::open(&path).unwrap();
+    let first = writer
+        .record(event(TerminalId::new(), "before-repair"), false)
+        .unwrap()
+        .unwrap();
+    let first_lineage = writer.lineage().unwrap().unwrap();
+    assert_eq!(writer.sequence_watermark().unwrap(), 1);
+    // Retiring the newest notice lowers `latest_ordinal` without lowering
+    // `sequence_watermark`.
+    writer.retire(first.event.target()).unwrap();
+    assert_eq!(writer.latest_ordinal().unwrap(), 0);
+    assert_eq!(writer.sequence_watermark().unwrap(), 1);
+    writer
+        .0
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        .unwrap();
+    drop(writer);
+
+    let mut reader = Reader::default();
+    let opened = reader.at(&path).unwrap();
+    assert!(!opened.replaced);
+    assert!(!opened.lineage_changed);
+    assert_eq!(
+        opened.journal.lineage().unwrap().as_deref(),
+        Some(first_lineage.as_str())
+    );
+    assert_eq!(opened.journal.sequence_watermark().unwrap(), 1);
+
+    // Reopening the same file after a transient read error is not a replacement.
+    reader.reset();
+    let opened = reader.at(&path).unwrap();
+    assert!(!opened.replaced);
+    assert!(!opened.lineage_changed);
+
+    // Salvaged repair preserves the journal's lineage across an inode swap.
+    {
+        let db = Connection::open(&path).unwrap();
+        let page: usize = db
+            .query_row(
+                "SELECT rootpage FROM sqlite_schema WHERE name = 'attention_notices_ordinal'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        drop(db);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let page_size = usize::from(u16::from_be_bytes([bytes[16], bytes[17]]));
+        let offset = (page - 1) * page_size;
+        bytes[offset..offset + 512].fill(0xff);
+        std::fs::write(&path, &bytes).unwrap();
+    }
+    crate::damaged_database::note(&path);
+    let salvaged = Journal::open_or_repair(&path).unwrap();
+    drop(salvaged);
+    let opened = reader.at(&path).unwrap();
+    assert!(opened.replaced);
+    assert!(!opened.lineage_changed);
+    assert_eq!(
+        opened.journal.lineage().unwrap().as_deref(),
+        Some(first_lineage.as_str())
+    );
+    assert_eq!(opened.journal.sequence_watermark().unwrap(), 1);
+
+    // A transient open error before an unrecoverable rebuild completes must
+    // retain both the pre-replace identity and lineage.
+    reader.reset();
+    std::fs::write(&path, b"corrupt notification journal").unwrap();
+    assert!(reader.at(&path).is_err());
+
+    let mut repaired = Journal::open_or_repair(&path).unwrap();
+    let opened = reader.at(&path).unwrap();
+    assert!(opened.replaced);
+    assert!(opened.lineage_changed);
+    assert_ne!(
+        opened.journal.lineage().unwrap().as_deref(),
+        Some(first_lineage.as_str())
+    );
+    assert_eq!(opened.journal.latest_ordinal().unwrap(), 0);
+    assert_eq!(opened.journal.sequence_watermark().unwrap(), 0);
+
+    repaired
+        .record(event(TerminalId::new(), "after-repair"), false)
+        .unwrap()
+        .unwrap();
+    let opened = reader.at(&path).unwrap();
+    assert!(!opened.replaced);
+    assert!(!opened.lineage_changed);
+    assert_eq!(opened.journal.latest_ordinal().unwrap(), 1);
+    assert_eq!(opened.journal.sequence_watermark().unwrap(), 1);
 }
 
 #[test]
@@ -2032,4 +2136,153 @@ fn a_request_still_unread_after_many_turns_is_known_as_told() {
     }
     assert_eq!(journal.list().unwrap()[0].id, asked.id);
     assert_eq!(journal.has_told(&[session], &asks.evidence), Ok(true));
+}
+
+#[test]
+fn newer_release_notice_variants_are_skipped_and_unknown_fields_are_kept() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("attention.sqlite3");
+    let mut journal = Journal::open(&path).unwrap();
+    let session = TerminalId::new();
+    let mut known = event(session, "known-turn");
+    known.content = Some(crate::notifications::Content {
+        conversation: "Chat".into(),
+        preview: "Secret preview".into(),
+        request: None,
+    });
+    let mut saved = journal.record(known, false).unwrap().unwrap();
+
+    // Simulate a newer release adding an unknown field on the known notice,
+    // plus a second notice with a future Target/Kind variant and a preview.
+    let future_id = Uuid::new_v4().to_string();
+    let future_event = serde_json::json!({
+        "target": { "FutureFeature": { "id": "x" } },
+        "source_session": null,
+        "provider": null,
+        "directory": null,
+        "destination": null,
+        "evidence": { "key": "future:1", "kind": "FutureKind" },
+        "content": { "conversation": "Future", "preview": "Hide me" },
+        "future_field": "keep-me"
+    })
+    .to_string();
+    journal
+        .0
+        .execute(
+            "UPDATE attention_notices
+             SET event = json_set(event, '$.future_field', 'from-0.2.21')
+             WHERE id = ?1",
+            [saved.id.to_string()],
+        )
+        .unwrap();
+    journal
+        .0
+        .execute(
+            "INSERT INTO attention_notices(session, id, event, delivered, acknowledged, ordinal)
+             VALUES ('future:1', ?1, ?2, 0, 0, 999)",
+            params![future_id, future_event],
+        )
+        .unwrap();
+
+    // Listing skips the unknown variant instead of failing all notifications.
+    let listed = journal.list().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, saved.id);
+
+    // Clearing previews removes content from both without losing future_field.
+    journal.clear_content().unwrap();
+    let known_raw: String = journal
+        .0
+        .query_row(
+            "SELECT event FROM attention_notices WHERE id = ?1",
+            [saved.id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let known_json: serde_json::Value = serde_json::from_str(&known_raw).unwrap();
+    assert!(known_json.get("content").is_none());
+    assert_eq!(known_json["future_field"], "from-0.2.21");
+
+    let future_raw: String = journal
+        .0
+        .query_row(
+            "SELECT event FROM attention_notices WHERE id = ?1",
+            [&future_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let future_json: serde_json::Value = serde_json::from_str(&future_raw).unwrap();
+    assert!(future_json.get("content").is_none());
+    assert_eq!(future_json["future_field"], "keep-me");
+
+    // Restating the known notice preserves future_field as well.
+    saved.event.content = None;
+    saved.event.directory = Some(PathBuf::from("/updated"));
+    journal.restate(&saved).unwrap();
+    let restated_raw: String = journal
+        .0
+        .query_row(
+            "SELECT event FROM attention_notices WHERE id = ?1",
+            [saved.id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let restated_json: serde_json::Value = serde_json::from_str(&restated_raw).unwrap();
+    assert_eq!(restated_json["directory"], "/updated");
+    assert_eq!(restated_json["future_field"], "from-0.2.21");
+
+    // Unreadable future variants on a known session or automation target do not
+    // fail acknowledge_waiting() or automation_notice().
+    let future_session = TerminalId::new();
+    let future_session_event = serde_json::json!({
+        "target": { "Session": future_session },
+        "source_session": future_session,
+        "provider": null,
+        "directory": null,
+        "destination": null,
+        "evidence": { "key": "future:wait", "kind": "FutureWaiting" }
+    })
+    .to_string();
+    journal
+        .0
+        .execute(
+            "INSERT INTO attention_notices(session, id, event, delivered, acknowledged, ordinal)
+             VALUES (?1, ?2, ?3, 0, 0, 1000)",
+            params![
+                future_session.to_string(),
+                Uuid::new_v4().to_string(),
+                future_session_event,
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        journal
+            .acknowledge_waiting(&Target::Session(future_session), |_| true)
+            .unwrap(),
+        None
+    );
+
+    let future_automation = Uuid::new_v4();
+    let future_automation_event = serde_json::json!({
+        "target": { "Automation": { "id": future_automation, "sequence": 1 } },
+        "source_session": null,
+        "provider": null,
+        "directory": null,
+        "destination": null,
+        "evidence": { "key": "future:auto", "kind": "FutureKind" }
+    })
+    .to_string();
+    journal
+        .0
+        .execute(
+            "INSERT INTO attention_notices(session, id, event, delivered, acknowledged, ordinal)
+             VALUES (?1, ?2, ?3, 0, 0, 1001)",
+            params![
+                format!("automation:{future_automation}"),
+                Uuid::new_v4().to_string(),
+                future_automation_event,
+            ],
+        )
+        .unwrap();
+    assert_eq!(journal.automation_notice(future_automation).unwrap(), None);
 }

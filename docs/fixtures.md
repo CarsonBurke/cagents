@@ -1253,7 +1253,10 @@ terminal as Codex. `codex PROMPT` starts on that prompt: a turn for it in
 `home/.codex/fixture-terminal-turns.json` draws its steps and stays working,
 with its rollout held open and the turn unfinished, which is what cagents
 reads a Codex terminal's activity from, and it names the terminal after the
-turn's `title`; any other prompt gets an invented reply and finishes.
+turn's `title`; any other prompt gets an invented reply and finishes, and a
+chat that then takes the conversation over shows that turn.
+[`codex-by-hand-to-chat.sh`](../tests/fixtures/codex-by-hand-to-chat.sh) switches
+such a Codex to chat, run from a `pair` with `--codex tool-rows` at 1500x900.
 
 ```sh
 scripts/native-evidence --remote fw16 --task ~/.local/state/cev/pr1234-rows \
@@ -1421,8 +1424,9 @@ the peer also keeps its last finished turn beside the rollout, as
 as Codex replays a rollout: after the daemon is killed and its Codex servers
 with it, a reconnected conversation shows what it had said. It replays only that
 last turn unless `fixture-thread-history` is also in the home; then it keeps the
-thread's every finished turn and serves them all, newest first, as Codex pages
-a resumed thread, so a restarted conversation reads back from its first prompt. A turn still under
+thread's every finished turn and serves them newest first, as many at once as it
+is asked for, as Codex pages a resumed thread, so a restarted conversation reads
+back to its first prompt, page by page. A turn still under
 way then is not kept. Each finished turn is also appended to the rollout as Codex
 records it, with an `apply_patch` call and a `FileChange` item for each edit,
 so what reads the rollout alone, such as a finished automation run's history,

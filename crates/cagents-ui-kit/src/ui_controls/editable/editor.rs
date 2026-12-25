@@ -102,7 +102,11 @@ impl<'a, Message: Clone + 'static> TextEditor<'a, Message> {
     /// since what it edits is the text, not a choice among the suggestions.
     /// See [`super::listbox`].
     pub fn suggestions(mut self, listbox: Id, active: Option<Id>) -> Self {
-        self.suggestions = Some(Combobox { listbox, active });
+        self.suggestions = Some(Combobox {
+            listbox,
+            active,
+            expanded: true,
+        });
         self
     }
     pub fn id(mut self, id: Id) -> Self {
@@ -677,7 +681,10 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
         let mut ids = state.lines.borrow_mut();
         ids.resize_with(self.content.line_count(), Id::unique);
         let mut node = Node::new(Role::MultilineTextInput);
-        if let Some(Combobox { listbox, active }) = &self.suggestions {
+        if let Some(Combobox {
+            listbox, active, ..
+        }) = &self.suggestions
+        {
             node.set_controls(vec![A11yId::from(listbox.clone()).into()]);
             if let Some(active) = active {
                 node.set_active_descendant(A11yId::from(active.clone()).into());

@@ -1876,9 +1876,19 @@ impl Cagents {
                 return None;
             }
             // One a save only left out is mounted again like one never shown.
+            let returning_as_chat = matches!(
+                &agent.session,
+                Some(crate::agent_execution::HostedSession::Chat(chat)) if chat.id == session
+            );
             return self
                 .closed_pane(CardId::from_uuid(agent.id.as_uuid()))
-                .filter(|card| !cagents_window_store::chat_may_return(card));
+                .filter(|card| {
+                    !(if returning_as_chat {
+                        cagents_window_store::card_may_return_as_chat(card)
+                    } else {
+                        cagents_window_store::chat_may_return(card)
+                    })
+                });
         }
         // Until the registry is read, an agent may yet turn out to have it.
         if self.workspace_model.identity == crate::workspace_model::NO_REGISTRY {
@@ -1950,11 +1960,21 @@ impl Cagents {
         let existing = if let Some(activation) = &managed {
             let canonical = CardId::from_uuid(activation.agent.id.as_uuid());
             // One a save only left out is mounted again like one never shown.
+            let returning_as_chat = matches!(
+                activation.owner(),
+                crate::agent_execution::HostedSession::Chat(_)
+            );
             self.durable
                 .cards
                 .iter()
                 .find(|card| card.id == canonical)
-                .filter(|card| !cagents_window_store::chat_may_return(card))
+                .filter(|card| {
+                    !(if returning_as_chat {
+                        cagents_window_store::card_may_return_as_chat(card)
+                    } else {
+                        cagents_window_store::chat_may_return(card)
+                    })
+                })
         } else {
             // Inventory-only aliases have no model AgentId yet. An open exact
             // session is usable; an older closed alias must not shadow it.

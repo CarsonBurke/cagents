@@ -7,15 +7,12 @@ mod relayed;
 use hosted::hosted_sessions;
 #[cfg(test)]
 pub(in crate::host) use hosted::tests::add_chat as fixture_chat;
-pub(in crate::host) use hosted::{Live, everything_live, live_session, live_sessions, tally};
+pub(in crate::host) use hosted::{Live, everything_live, live_session, live_sessions};
 pub(super) use relayed::relayed;
 
-use super::{SharedHost, caller, registry};
+use super::{SharedHost, caller, continuation, registry};
 use crate::chat::runtime::ProviderState;
-use crate::host::{
-    model::{Registry, SessionDirectorySnapshot},
-    unfinished::Known,
-};
+use crate::host::{model::SessionDirectorySnapshot, unfinished::Known};
 use crate::workspace_model::views::Scope as ViewScope;
 use crate::{
     account::{UsageStatus, UsageWindow, info::RemainingWindow},
@@ -301,7 +298,8 @@ pub(super) fn full_listing_count() -> usize {
 /// channel's title, a fallback elsewhere, would label every member alike.
 /// With `standing`, each chat member also reports the account it runs on,
 /// which costs a read of the account registry and cache. Every listing reports
-/// the usage limit that stops a chat, and reads those only once one does.
+/// the usage limit that stops a chat, and reads those only once one does. A
+/// chat opened again since its limit is stopped by the wait saved for it.
 pub(super) fn list(
     host: &SharedHost,
     authority: &Authority,
@@ -314,12 +312,11 @@ pub(super) fn list(
     // Reading confers nothing, so a capability whose session has ended reads
     // as a caller outside cagents rather than failing the whole listing.
     let (caller_origin, caller) = caller(host, authority).unwrap_or((Origin::User, None));
+    let now = super::now();
     let mut live = hosted_sessions(host, members);
-    let without_a_turn = without_a_turn(&live);
     use crate::agent_execution::directory::PanePlacement;
     let mut saved = HashMap::new();
     let mut placement = BTreeMap::new();
-    let now = super::now();
     let (
         model,
         agents,
@@ -329,8 +326,7 @@ pub(super) fn list(
         succession,
         channel_history,
         names,
-        limited_until,
-        mut saved_limits,
+        out_of_usage,
     ) = {
         let registry = registry(host)?;
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -420,12 +416,7 @@ pub(super) fn list(
                 .iter()
                 .map(|entry| Ok((entry.id, registry.saved_names(entry.id)?)))
                 .collect::<Result<HashMap<_, _>, String>>()?;
-            let limited_until = if live.iter().any(|entry| entry.failure.is_some()) {
-                registry.limited_until()?
-            } else {
-                BTreeMap::new()
-            };
-            let saved_limits = saved_limits(&registry, &without_a_turn, now);
+            let out_of_usage = continuation::out_of_usage(&registry, now)?;
             Ok((
                 model,
                 agents,
@@ -435,8 +426,7 @@ pub(super) fn list(
                 succession,
                 channel_history,
                 names,
-                limited_until,
-                saved_limits,
+                out_of_usage,
             ))
         })?
     };
@@ -613,8 +603,10 @@ pub(super) fn list(
         let mut account = standing
             .then(|| account_of(live.chat.as_ref(), live.provider))
             .flatten();
+        let out = out_of_usage.get(&lineage(live.id));
+        let running = live.provider.filter(|_| !live.exited);
         let finished_at = live.chat.as_ref().and_then(|chat| chat.finished_at());
-        let mut limit = live.provider.filter(|_| !live.exited).and_then(|provider| {
+        let mut limit = running.and_then(|provider| {
             stopping_limit(
                 provider,
                 live.chat.as_ref().is_some_and(|chat| chat.turn_accepted()),
@@ -628,17 +620,16 @@ pub(super) fn list(
                 now,
             )
         });
-        if let Some(limit) = &mut limit
-            && let Some(until) = limited_until.get(&lineage(live.id))
-        {
-            until_it_goes_on(limit, *until);
-        }
         let mut stopped_at = finished_at;
         if limit.is_none()
-            && let Some((saved, at)) = saved_limits.remove(&live.id)
+            && let Some(((provider, out), chat)) = running.zip(out).zip(live.chat.as_ref())
+            && out.stops(chat)
         {
-            limit = Some(saved);
-            stopped_at = Some(at);
+            limit = Some(out_of_usage_limit(provider));
+            stopped_at = Some(out.stopped_ms);
+        }
+        if let Some((limit, until)) = limit.as_mut().zip(out.and_then(|out| out.until_ms)) {
+            until_it_goes_on(limit, until);
         }
         // Allowance read before the provider refused a turn is no basis for a
         // plan: the refusal is newer evidence.
@@ -693,7 +684,7 @@ pub(super) fn list(
             failure: live.failure.map(|failure| {
                 let mut failure = match live.provider {
                     Some(provider) => {
-                        crate::chat::failure::summary(provider, &failure).into_owned()
+                        crate::chat::failure::standing_summary(provider, &failure).into_owned()
                     }
                     None => failure,
                 };
@@ -879,38 +870,6 @@ fn saved_chats(
     Ok(saved.into_values().collect())
 }
 
-/// The live chats whose process has begun no turn and reports no failure, as
-/// one opened again since a usage limit stopped its conversation.
-fn without_a_turn(live: &[Live]) -> Vec<TerminalId> {
-    live.iter()
-        .filter(|entry| {
-            !entry.exited
-                && entry.failure.is_none()
-                && entry
-                    .chat
-                    .as_ref()
-                    .is_some_and(|chat| chat.turn_generation() == 0 && !chat.turn_accepted())
-        })
-        .map(|entry| entry.id)
-        .collect()
-}
-
-/// The usage limits `chats` still wait out by what is saved of them, and when
-/// each stopped its conversation.
-fn saved_limits(
-    registry: &Registry,
-    chats: &[TerminalId],
-    now: u64,
-) -> BTreeMap<TerminalId, (UsageLimit, u64)> {
-    chats
-        .iter()
-        .filter_map(|chat| {
-            let saved = super::continuation::saved_limit(registry, *chat, now)?;
-            Some((*chat, saved))
-        })
-        .collect()
-}
-
 /// What every hosted agent is doing, by everything the daemon knows of it. A
 /// plain shell is no agent, and has no entry.
 pub(super) fn standings(host: &SharedHost) -> Vec<(TerminalId, Standing)> {
@@ -939,14 +898,7 @@ fn evidence_of(host: &SharedHost, live: &[Live]) -> Vec<(TerminalId, Evidence)> 
         .services()
         .unfinished()
         .map(|unfinished| unfinished.known());
-    let without_a_turn = without_a_turn(live);
-    let saved_limits = match registry(host) {
-        Ok(registry) if !without_a_turn.is_empty() => {
-            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            saved_limits(&registry, &without_a_turn, now)
-        }
-        _ => BTreeMap::new(),
-    };
+    let out_of_usage = continuation::chats_out_of_usage(host, now);
     // Read only once a provider reports a limit.
     let accounts = std::cell::OnceCell::new();
     let requests = undecided_requests(host);
@@ -955,20 +907,24 @@ fn evidence_of(host: &SharedHost, live: &[Live]) -> Vec<(TerminalId, Evidence)> 
             let provider = entry.provider?;
             let evidence = match &entry.chat {
                 Some(handle) => {
-                    let reported = !entry.exited
-                        && chat_limit(
-                            provider,
-                            handle,
-                            || {
-                                accounts
-                                    .get_or_init(|| super::account_info::Accounts::load(host, now))
-                                    .as_ref()
-                                    .and_then(|accounts| accounts.of(provider, handle))
-                            },
-                            now,
-                        )
-                        .is_some();
-                    let limited = reported || saved_limits.contains_key(&entry.id);
+                    let limited = !entry.exited
+                        && (out_of_usage
+                            .get(&entry.id)
+                            .is_some_and(|out| out.stops(handle))
+                            || chat_limit(
+                                provider,
+                                handle,
+                                || {
+                                    accounts
+                                        .get_or_init(|| {
+                                            super::account_info::Accounts::load(host, now)
+                                        })
+                                        .as_ref()
+                                        .and_then(|accounts| accounts.of(provider, handle))
+                                },
+                                now,
+                            )
+                            .is_some());
                     let known = recorded.as_ref().map_or_else(
                         // With no record kept, what its provider said is all
                         // that is known of a failure. Losing touch with it
@@ -997,6 +953,20 @@ fn evidence_of(host: &SharedHost, live: &[Live]) -> Vec<(TerminalId, Evidence)> 
             Some((entry.id, evidence))
         })
         .collect()
+}
+
+/// The hosted agents the tray counts, each as its row in the window counts it.
+pub(in crate::host) fn tally(host: &SharedHost) -> crate::tray::AgentTally {
+    let mut tally = crate::tray::AgentTally::default();
+    for (_, standing) in standings(host) {
+        match standing {
+            Standing::Working | Standing::Stopping => tally.working += 1,
+            Standing::Limited => tally.limited += 1,
+            standing if standing.waits_on_user() => tally.waiting += 1,
+            _ => {}
+        }
+    }
+    tally
 }
 
 fn chat_evidence(
@@ -1130,6 +1100,16 @@ fn stopping_limit(
     usage_limit(provider, failure, failed_at, account().as_ref(), now_ms)
 }
 
+/// The usage limit of a conversation opened again since, whose process reports
+/// none. Which of the account's limits it was isn't saved.
+fn out_of_usage_limit(provider: Provider) -> UsageLimit {
+    UsageLimit {
+        summary: crate::chat::failure::summary(provider, "usage limit reached").into_owned(),
+        reset: None,
+        resets_at: None,
+    }
+}
+
 /// Dates `limit` by when its conversation goes on by itself, `until_ms`,
 /// rather than by when the account it ran out on is back.
 pub(in crate::host) fn until_it_goes_on(limit: &mut UsageLimit, until_ms: u64) {
@@ -1152,8 +1132,9 @@ pub(in crate::host) fn until_it_goes_on(limit: &mut UsageLimit, until_ms: u64) {
 /// shows the account with allowance again, even though the failure itself
 /// stays until the next turn starts. That reading is newer evidence than the
 /// failure however old it grows, and outranks the windows' dates, since a
-/// provider can permit usage with a window used up. `failed_at` is when the turn that
-/// reported it finished, in Unix milliseconds, where known.
+/// provider can permit usage with a window used up. A provider that counts
+/// down to the reset dates it itself, from the failure. `failed_at` is when
+/// the turn that reported it finished, in Unix milliseconds, where known.
 pub(in crate::host) fn usage_limit(
     provider: Provider,
     failure: &str,
@@ -1165,13 +1146,20 @@ pub(in crate::host) fn usage_limit(
     if failure.kind != crate::chat::failure::FailureKind::AccountLimit {
         return None;
     }
-    let mut summary = failure.summary;
-    if let Some(reset) = &failure.reset {
-        let suffix = format!(" · resets {reset}");
-        if let Some(stripped) = summary.strip_suffix(&suffix) {
-            summary.truncate(stripped.len());
-        }
-    }
+    let summary = failure.without_reset().to_owned();
+    // Listings read these words for as long as the limit holds. What only
+    // counted down from the failure is kept as the moment it named.
+    let (reset, counted_down_to) = match failure.reset {
+        Some(reset) if crate::chat::failure::counts_down(&reset) => (
+            None,
+            failed_at
+                .zip(crate::chat::failure::countdown(&reset))
+                .and_then(|(failed, left)| {
+                    i64::try_from((failed / 1000).checked_add(left.as_secs())?).ok()
+                }),
+        ),
+        reset => (reset, None),
+    };
     let after_failure = |at_ms: u64| failed_at.is_none_or(|failed| at_ms > failed);
     // A window used up until after the failure that bears on it. One whose
     // reset has since passed still counts: that reset is what ends the limit.
@@ -1192,12 +1180,14 @@ pub(in crate::host) fn usage_limit(
             .flat_map(|account| account.remaining.iter())
             .filter(spent_past_failure)
     };
-    let resets_at = spent().filter_map(|window| window.window.resets_at).max();
+    let spent_until = spent().filter_map(|window| window.window.resets_at).max();
     let model_spent = spent().any(|window| scope(provider, &window.window).is_some());
     let limit = UsageLimit {
         summary,
-        reset: failure.reset,
-        resets_at,
+        reset,
+        // A countdown is of the very limit that refused the turn. A spent
+        // window may be of other models.
+        resets_at: counted_down_to.or(spent_until),
     };
     if limit.has_reset(now_ms) {
         return None;
@@ -1213,7 +1203,7 @@ pub(in crate::host) fn usage_limit(
         && account.is_some_and(|account| {
             account.observed_at.is_some_and(after_failure)
                 && account.ordinary_usage_allowed.unwrap_or(
-                    limit.resets_at.is_none()
+                    spent_until.is_none()
                         && matches!(account.status, Some(UsageStatus::Ok | UsageStatus::Warning)),
                 )
         });
@@ -1234,14 +1224,22 @@ fn scope(provider: Provider, window: &UsageWindow) -> Option<&str> {
 /// when the limit's summary names that model, as "Claude Opus limit reached"
 /// names the Opus weekly window. An account-wide window bears on an unnamed
 /// limit or one naming its own window kind, so a spent session window does not
-/// date a weekly limit refusal.
+/// date a weekly limit refusal. A pool window without a separate model scope
+/// (Antigravity's `WindowKind::Scoped` pools, already narrowed to the model's
+/// pool) bears on either kind.
 fn bears_on(summary: &str, kind: crate::account::WindowKind, scope: Option<&str>) -> bool {
     if let Some(scope) = scope {
         return summary.to_lowercase().contains(&scope.to_lowercase());
     }
     match crate::chat::failure::named_limit(summary) {
-        Some("session") => kind == crate::account::WindowKind::Session,
-        Some("weekly") => kind == crate::account::WindowKind::Weekly,
+        Some("session") => matches!(
+            kind,
+            crate::account::WindowKind::Session | crate::account::WindowKind::Scoped
+        ),
+        Some("weekly") => matches!(
+            kind,
+            crate::account::WindowKind::Weekly | crate::account::WindowKind::Scoped
+        ),
         _ => true,
     }
 }
@@ -1728,6 +1726,54 @@ mod tests {
         );
     }
 
+    /// Antigravity says how long is left rather than when it resets, which no
+    /// listing may repeat hours later.
+    #[test]
+    fn a_countdown_dates_a_limit_from_its_failure_and_is_never_repeated() {
+        use crate::account::{UsageStatus, WindowKind};
+        let failure = "You've reached your weekly quota limit. Resets in 3h 59m.";
+        let failed_at = 1_000_000_000;
+        let resets_at = 1_000_000 + 3 * 3_600 + 59 * 60;
+        let limit = |failed_at, account: Option<&SessionAccount>, now| {
+            usage_limit(Provider::Antigravity, failure, failed_at, account, now)
+        };
+        let later = failed_at + 2 * 3_600_000;
+        let held = limit(Some(failed_at), None, later).unwrap();
+        assert_eq!(held.summary, "Antigravity weekly limit reached");
+        assert_eq!((held.reset, held.resets_at), (None, Some(resets_at)));
+        assert_eq!(
+            limit(Some(failed_at), None, resets_at as u64 * 1000),
+            None,
+            "it lifts once that time has passed"
+        );
+        // Without the failure's time the words name none.
+        let undated = limit(None, None, later).unwrap();
+        assert_eq!((undated.reset, undated.resets_at), (None, None));
+
+        // The spent quota of other models doesn't date it instead, and a
+        // newer reading that shows allowance still lifts it.
+        let read = |used| {
+            account_reading(
+                UsageStatus::Ok,
+                failed_at + 60_000,
+                &[(
+                    "Claude · Weekly",
+                    WindowKind::Scoped,
+                    used,
+                    resets_at + 86_400,
+                )],
+                later,
+            )
+        };
+        assert_eq!(
+            limit(Some(failed_at), Some(&read(1.0)), later)
+                .unwrap()
+                .resets_at,
+            Some(resets_at)
+        );
+        assert_eq!(limit(Some(failed_at), Some(&read(0.5)), later), None);
+    }
+
     #[test]
     fn an_antigravity_limit_goes_by_the_pool_its_model_draws_on() {
         use crate::account::WindowKind;
@@ -2043,9 +2089,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let host = crate::host::service::test_host();
         let proof = host.lock().unwrap().proof().clone();
-        host.lock()
-            .unwrap()
-            .install_model(Registry::at(&root.path().join("model.db")).unwrap());
+        host.lock().unwrap().install_model(
+            crate::host::model::Registry::at(&root.path().join("model.db")).unwrap(),
+        );
 
         let (finished_chat, _finished_helper) = add_scripted_chat(&host, &proof, |script| {
             script.finished_at = Some(1_700_000_200_000);

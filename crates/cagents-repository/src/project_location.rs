@@ -7,6 +7,8 @@ use std::{
 
 use cagents_os::{fs_safety, git_marker};
 
+use crate::git_read::is_git_directory;
+
 pub const GIT_REPOSITORY_ENVIRONMENT: [&str; 4] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -36,8 +38,7 @@ pub fn git_directories(checkout: &Path) -> Option<GitDirectories> {
     let private = if fs::metadata(&marker).ok()?.is_dir() {
         fs::canonicalize(&marker).ok()?
     } else {
-        let content = git_marker_text(&marker).ok()?;
-        fs::canonicalize(checkout.join(line(content.strip_prefix("gitdir: ")?))).ok()?
+        fs::canonicalize(named_git_directory(&marker)?).ok()?
     };
     let common = match git_marker_text(&private.join("commondir")) {
         Ok(common) => fs::canonicalize(private.join(line(&common))).ok()?,
@@ -47,6 +48,17 @@ pub fn git_directories(checkout: &Path) -> Option<GitDirectories> {
     Some(GitDirectories { private, common })
 }
 
+/// The Git directory that the file `marker` names, as a linked worktree's
+/// does. It may be missing, or closed to the account.
+pub fn named_git_directory(marker: &Path) -> Option<PathBuf> {
+    let content = git_marker_text(marker).ok()?;
+    Some(
+        marker
+            .parent()?
+            .join(line(content.strip_prefix("gitdir: ")?)),
+    )
+}
+
 /// Whether Git has written the files of the linked worktree at `checkout`. It
 /// names a new worktree's branch before them, and writes its index after them
 /// and before it runs the hook that may set the worktree up.
@@ -54,9 +66,71 @@ pub fn files_written(checkout: &Path) -> bool {
     git_directories(checkout).is_some_and(|directories| directories.private.join("index").is_file())
 }
 
-/// The common directory of the project at `project`, which is one of its
-/// checkouts or, as projects are saved, the common directory itself.
-pub fn common_directory(project: &Path) -> Option<PathBuf> {
+/// The `.git` directly inside `folder`, when that is the whole of its
+/// repository's metadata: not a linked worktree's, a submodule's, a separate
+/// Git directory's or an enclosing repository's.
+pub fn own_git_directory(folder: &Path) -> Option<PathBuf> {
+    let own = folder.join(".git");
+    git_directories(folder)
+        .is_some_and(|directories| directories.private == own && directories.common == own)
+        .then_some(own)
+}
+
+/// The common Git directory of the project kept under `key`. That is the key
+/// itself, or the `.git` inside it when the project was opened as a folder
+/// before Git was set up there: such a project keeps the key it had.
+pub fn common_directory(key: &Path) -> PathBuf {
+    own_git_directory(key).unwrap_or_else(|| key.to_path_buf())
+}
+
+/// The common Git directory of the Git project kept under `key`, never of a
+/// repository around it. `None` when the key is a folder without a repository
+/// of its own, as one is again after its `.git` was removed. An error when that
+/// can't be told: the folder is out of reach, or its `.git` is no repository.
+pub fn recorded_repository(key: &Path) -> io::Result<Option<PathBuf>> {
+    if key.file_name().is_some_and(|name| name == ".git") || is_git_directory(key) {
+        return Ok(Some(key.to_path_buf()));
+    }
+    let own = key.join(".git");
+    match fs::symlink_metadata(&own) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            fs::read_dir(key)?;
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    }
+    match git_directories(key) {
+        Some(found) if found.private != own || found.common != own => Ok(None),
+        Some(_) if is_git_directory(&own) => Ok(Some(own)),
+        _ => Err(io::Error::other(format!(
+            "{} is not a Git repository",
+            own.display()
+        ))),
+    }
+}
+
+/// The common Git directory `checkout` belongs to. One that is gone is given as
+/// the checkout's `.git` file spells it: the repository a linked worktree was
+/// made in, else the very directory named, such as one kept apart or a
+/// submodule's.
+pub fn claimed_repository(checkout: &Path) -> Option<PathBuf> {
+    if let Some(found) = git_directories(checkout) {
+        return Some(found.common);
+    }
+    let content = git_marker_text(&checkout.join(".git")).ok()?;
+    let private = checkout.join(line(content.strip_prefix("gitdir: ")?));
+    let common = private
+        .parent()
+        .filter(|parent| parent.ends_with("worktrees"))
+        .and_then(Path::parent)
+        .map(Path::to_path_buf);
+    Some(common.unwrap_or(private))
+}
+
+/// Looks up the common Git directory of `project`, given as one of its
+/// checkouts or as the key it is saved under. `None` when there is none.
+pub fn find_common_directory(project: &Path) -> Option<PathBuf> {
     git_directories(project)
         .map(|directories| directories.common)
         .or_else(|| {
@@ -156,5 +230,42 @@ mod tests {
         // Git requires the prefix exactly.
         fs::write(linked.join(".git"), "gitdir:../repository/.git\n").unwrap();
         assert_eq!(git_directories(&linked), None);
+    }
+
+    #[test]
+    fn a_folder_key_names_only_the_repository_inside_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let git_directory = |path: &Path| {
+            fs::create_dir_all(path.join("objects")).unwrap();
+            fs::create_dir_all(path.join("refs")).unwrap();
+            fs::write(path.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        };
+        git_directory(&root.join(".git"));
+        let folder = root.join("notes");
+        let own = folder.join(".git");
+        fs::create_dir(&folder).unwrap();
+        assert_eq!(recorded_repository(&folder).unwrap(), None);
+        git_directory(&own);
+        assert_eq!(
+            recorded_repository(&folder).unwrap().as_deref(),
+            Some(own.as_path())
+        );
+        fs::remove_file(own.join("HEAD")).unwrap();
+        assert!(recorded_repository(&folder).is_err());
+        fs::remove_dir_all(&own).unwrap();
+        assert_eq!(recorded_repository(&folder).unwrap(), None);
+
+        // The repository of another folder is not this one's.
+        fs::write(&own, "gitdir: ../.git\n").unwrap();
+        assert_eq!(recorded_repository(&folder).unwrap(), None);
+        assert!(recorded_repository(&root.join("missing")).is_err());
+
+        // A Git directory is its own key, there or not.
+        let bare = root.join("bare.git");
+        git_directory(&bare);
+        for key in [bare, root.join(".git"), root.join("missing/.git")] {
+            assert_eq!(recorded_repository(&key).unwrap(), Some(key));
+        }
     }
 }

@@ -548,12 +548,7 @@ impl Codex {
     pub(super) fn trusts_project(&self) -> bool {
         self.trust
             .as_ref()
-            .and_then(|trust| trust.projects.as_object())
-            .is_some_and(|projects| {
-                projects
-                    .values()
-                    .any(|project| project["trust_level"] == "trusted")
-            })
+            .is_some_and(crate::project_trust::CodexTrust::trusts)
     }
 
     pub(super) fn list_left_queue(&mut self, step: &mut Step) -> Result<(), String> {

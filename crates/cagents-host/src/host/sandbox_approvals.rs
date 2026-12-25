@@ -137,6 +137,8 @@ struct PendingEntry {
     id: String,
     request: Request,
     reading: RequestReading,
+    /// Unix milliseconds when this approval prompt was created, when known.
+    asked_at_ms: Option<u64>,
     /// Whether a notice has told of it. The thread that began it does so
     /// first; only then can it be announced again.
     announced: bool,
@@ -186,7 +188,12 @@ impl ChatOverlay {
             Some(&entry.reading),
         );
         // The journal drops a key it has seen, so this needs its own.
-        let key = format!("sandbox:{}:{}", entry.id, uuid::Uuid::new_v4());
+        let key = format!(
+            "{}{}:{}",
+            super::notifications::SANDBOX_WAIT_PREFIX,
+            entry.id,
+            uuid::Uuid::new_v4()
+        );
         notifications.record(approval_event(session, key, summary));
         self.notice = Notice::Approval(entry.id.clone());
     }
@@ -254,6 +261,7 @@ impl SandboxApprovals {
             id: id.clone(),
             request: request.clone(),
             reading,
+            asked_at_ms: chat::now_ms(),
             announced: false,
         });
         (id, generation, request)
@@ -522,11 +530,27 @@ impl SandboxApprovals {
             return (false, None);
         };
         let has_pending = !overlay.pending.is_empty();
-        let summary = overlay
-            .pending
-            .first()
-            .and_then(|entry| entry.request.summary(directory, Some(&entry.reading)));
+        let summary = overlay.pending.first().and_then(|entry| {
+            let mut summary = entry.request.summary(directory, Some(&entry.reading))?;
+            summary.asked_at_ms = entry.asked_at_ms;
+            Some(summary)
+        });
         (has_pending, summary)
+    }
+
+    /// Unix milliseconds when each currently pending sandbox approval was
+    /// created, across all chats.
+    pub(in crate::host) fn pending_asked_at(&self) -> Vec<(TerminalId, String, u64)> {
+        let inner = self.lock();
+        let mut times = Vec::new();
+        for (&chat_id, overlay) in &inner.chats {
+            for entry in &overlay.pending {
+                if let Some(asked_at_ms) = entry.asked_at_ms {
+                    times.push((chat_id, entry.id.clone(), asked_at_ms));
+                }
+            }
+        }
+        times
     }
 
     /// Atomically reads `(overlay_generation, has_pending, added_summary)` for
@@ -686,9 +710,14 @@ impl SandboxApprovals {
             return 0;
         }
         snapshot.generation = snapshot.generation.saturating_add(overlay.generation);
-        snapshot
-            .requests
-            .extend(overlay.pending.iter().map(|entry| entry.request.clone()));
+        for entry in &overlay.pending {
+            snapshot.requests.push(entry.request.clone());
+            if let Some(asked_at_ms) = entry.asked_at_ms {
+                snapshot
+                    .request_asked_at
+                    .insert(entry.id.clone(), asked_at_ms);
+            }
+        }
         add_to_error(&mut snapshot.error, overlay.mode_untaken.as_deref());
         overlay.generation
     }
@@ -782,7 +811,7 @@ pub(in crate::host) fn notify_chat_changed(
         );
         if let Some(notifications) = host.services().notifications() {
             if let (Some(request_id), Some(summary)) = (added_request_id, added_summary) {
-                let key = format!("sandbox:{request_id}");
+                let key = format!("{}{request_id}", super::notifications::SANDBOX_WAIT_PREFIX);
                 notifications.record(approval_event(&stream.session, key, summary));
             } else {
                 settle_approvals(&approvals, &stream, &notifications);
@@ -1525,5 +1554,41 @@ mod tests {
             },
         );
         assert!(!applied);
+    }
+
+    #[test]
+    fn pending_sandbox_approval_records_and_exposes_asked_at_ms() {
+        let approvals = SandboxApprovals::default();
+        let chat_id = TerminalId::new();
+        let prepared = SandboxApprovals::prepare_prompt(
+            &SandboxRequest::BrowserOpen {
+                url: "https://example.com".into(),
+            },
+            "inside Claude's sandbox",
+        )
+        .unwrap();
+        let (request_id, _, _) = approvals.begin(chat_id, Lineage(chat_id), prepared);
+
+        let times = approvals.pending_asked_at();
+        assert_eq!(times.len(), 1);
+        assert_eq!(times[0].0, chat_id);
+        assert_eq!(times[0].1, request_id);
+        let asked_at_ms = times[0].2;
+
+        let (has_pending, summary) = approvals.directory_overlay(chat_id, None);
+        assert!(has_pending);
+        assert_eq!(summary.unwrap().asked_at_ms, Some(asked_at_ms));
+
+        let mut snapshot = chat::Snapshot::default();
+        approvals.apply_to_snapshot(chat_id, &mut snapshot);
+        assert_eq!(
+            snapshot.request_asked_at.get(&request_id),
+            Some(&asked_at_ms)
+        );
+
+        approvals
+            .answer_by_id(chat_id, &request_id, ACTION_ALLOW)
+            .unwrap();
+        assert!(approvals.pending_asked_at().is_empty());
     }
 }

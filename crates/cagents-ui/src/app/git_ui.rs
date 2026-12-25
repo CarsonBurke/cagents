@@ -5,6 +5,7 @@ use crate::{
     git_watch,
     model::WorktreeId,
     repository::{HeadState, TrackingState},
+    sidebar::ReviewScope,
 };
 
 const LOCAL_WORKERS: usize = 2;
@@ -69,8 +70,6 @@ pub struct Snapshot {
     repository: RepositoryInfo,
     /// As [`SidebarProject::primary`].
     primary: Option<PathBuf>,
-    /// As [`SidebarProject::default_remote`].
-    default_remote: Option<String>,
     worktrees: Vec<(WorktreeRecord, Option<StatusSnapshot>)>,
     unavailable_checkouts: BTreeSet<PathBuf>,
     status_reads: HashMap<WorktreeId, git_watch::StatusRead>,
@@ -387,7 +386,7 @@ pub(super) struct State {
     ///
     /// [`Interest::Active`]: git_watch::Interest::Active
     /// [`Interest::Shown`]: git_watch::Interest::Shown
-    work: BTreeMap<(ProjectId, WorktreeId), git_watch::Interest>,
+    pub(super) work: BTreeMap<(ProjectId, WorktreeId), git_watch::Interest>,
     /// The checkout rows in view, as of the last update, while some project
     /// relies on reads rather than the watcher; empty otherwise, so that a
     /// project which loses its watch reads its stale rows in view once.
@@ -661,14 +660,6 @@ impl State {
         }
     }
 
-    /// Records the latest preferred configured remote read by Source Control
-    /// so a subsequent local Git pass cannot overwrite it with an older value.
-    pub(super) fn note_default_remote(&mut self, project: ProjectId, remote: Option<String>) {
-        if let Some(entry) = self.entries.get_mut(&project) {
-            entry.snapshot.default_remote = remote;
-        }
-    }
-
     fn configure(&self) {
         if let Some(watch) = &self.watch {
             watch.monitor.configure(
@@ -825,7 +816,6 @@ impl State {
         }
         if change.worktrees.is_empty()
             && !change.references
-            && !change.configuration
             && !change.topology
             && !change.membership
         {
@@ -856,6 +846,10 @@ pub enum Action {
         result: Result<RemoteRead, String>,
     },
     Changed,
+    /// A `.git` appeared in an open folder, or went.
+    FolderGitChanged,
+    /// The open folders that gained or lost a repository of their own.
+    FoldersChanged(Vec<(ProjectId, PathBuf)>),
     Read {
         project: ProjectId,
         generation: u64,
@@ -884,22 +878,20 @@ pub struct LocalRead {
     plan_retry: Option<BTreeSet<WorktreeId>>,
     error: Option<String>,
     failed_worktrees: BTreeSet<WorktreeId>,
-    /// Whether this read refreshed `snapshot.default_remote` from Git config.
-    remotes_read: bool,
 }
 
 impl Cagents {
     pub(super) fn observe_git_repository(&mut self, loaded: &LoadedRepository, generation: u64) {
-        let Some(repository) = &loaded.repository else {
-            return;
-        };
         let project = loaded.project.id;
         let state = &mut self.refresh_ui.git;
         let old = state.entries.remove(&project);
+        if let Some(cancel) = old.as_ref().and_then(|old| old.cancellation.as_ref()) {
+            cancel.cancel();
+        }
+        let Some(repository) = &loaded.repository else {
+            return;
+        };
         if let Some(old) = &old {
-            if let Some(cancel) = &old.cancellation {
-                cancel.cancel();
-            }
             // A reload replaces the listing wholesale, so what it dropped is
             // settled here rather than by the read that follows it.
             if let Some(session) = &self.session {
@@ -929,7 +921,6 @@ impl Cagents {
             Snapshot {
                 repository: repository.clone(),
                 primary: loaded.primary.clone(),
-                default_remote: loaded.default_remote.clone(),
                 worktrees: loaded.worktrees.clone(),
                 unavailable_checkouts: BTreeSet::new(),
                 status_reads: HashMap::new(),
@@ -1006,7 +997,8 @@ impl Cagents {
         // A Changes panel listing untracked files has its checkout report
         // paths the index does not track, too. Mark every open inspector's
         // worktree (primary and secondary) once, deduplicated by key.
-        if self.workspace_shown() && self.source_control_reads_untracked() {
+        let reads_untracked = self.source_control_reads_untracked();
+        if reads_untracked && self.workspace_shown() {
             if let Some(source) = self.sidebar_model.source_control.as_ref() {
                 work.insert(
                     (source.key.project_id, source.key.worktree_id),
@@ -1018,6 +1010,20 @@ impl Cagents {
                     (key.project_id, key.worktree_id),
                     git_watch::Interest::Inspected,
                 );
+            }
+        }
+        // So does one whose untracked files a diff steps through by itself.
+        if reads_untracked {
+            for (card, _) in self.workspace.mounted_visibility() {
+                if self.workspace.stays_visible(card)
+                    && let Some((key, ReviewScope::Changes(ChangeArea::Untracked), _)) =
+                        self.review_position(card)
+                {
+                    work.insert(
+                        (key.project_id, key.worktree_id),
+                        git_watch::Interest::Inspected,
+                    );
+                }
             }
         }
         self.refresh_ui.git.set_work(work);
@@ -1256,16 +1262,28 @@ impl Cagents {
                 self.status = Some(git_watch_unavailable(project, &name, error));
             }
             if let Some(untracked_only) = self.source_control_watch_change(project, &change) {
-                self.refresh_ui
-                    .source_reload
-                    .owe(Instant::now(), untracked_only);
+                if self.source_control_on_screen() {
+                    self.refresh_ui
+                        .source_reload
+                        .owe(Instant::now(), untracked_only);
+                } else {
+                    self.refresh_ui.source_missed = true;
+                }
             }
             if let Some(untracked_only) =
                 self.mark_secondary_inspector_watch_changes(project, &change)
             {
                 self.refresh_ui
                     .source_reload
-                    .owe(Instant::now(), untracked_only);
+                    .owe_others(Instant::now(), untracked_only);
+            }
+            if self.mark_changed_panes(|key| {
+                key.project_id == project
+                    && refresh_ui::checkout_change(&change, key.worktree_id) == Some(false)
+            }) {
+                self.refresh_ui
+                    .source_reload
+                    .owe_others(Instant::now(), false);
             }
             self.refresh_ui.git.changed(project, change);
         }
@@ -1274,6 +1292,8 @@ impl Cagents {
 
     pub(super) fn update_git(&mut self, action: Action) -> Task<Message> {
         match action {
+            Action::FolderGitChanged => return self.check_project_folders(),
+            Action::FoldersChanged(changed) => return self.read_changed_folders(changed),
             Action::Remote {
                 project,
                 generation,
@@ -1332,15 +1352,6 @@ impl Cagents {
                 };
                 row.github_ready = availability.repository_key().is_some();
                 row.github_refusal = availability.refusal();
-                if let Some(binding) = binding.as_deref() {
-                    row.default_remote.clone_from(&binding.default_remote);
-                    if let Some(entry) = self.refresh_ui.git.entries.get_mut(&project) {
-                        entry
-                            .snapshot
-                            .default_remote
-                            .clone_from(&binding.default_remote);
-                    }
-                }
                 if let GitHubAvailability::Ready {
                     pull_requests,
                     read,
@@ -1441,7 +1452,6 @@ impl Cagents {
                         plan_retry,
                         error,
                         failed_worktrees,
-                        remotes_read,
                     }) => {
                         let mut snapshot = *snapshot;
                         if !entry.failed_worktrees.is_empty() {
@@ -1490,11 +1500,6 @@ impl Cagents {
                                     incoming.untracked_overflow = noted.untracked_overflow;
                                 }
                             }
-                        }
-                        if !remotes_read {
-                            snapshot
-                                .default_remote
-                                .clone_from(&entry.snapshot.default_remote);
                         }
                         let previous = std::mem::replace(&mut entry.snapshot, snapshot.clone());
                         let removed =
@@ -1614,24 +1619,15 @@ impl Cagents {
         self.refresh_ui.gone.insert(project, false);
         // The Changes panels read the folder once more, to say so themselves
         // rather than keep showing what was there.
-        let workspace_shown = self.workspace_shown();
-        let mut shown = Vec::new();
-        if let Some(source) = self.sidebar_model.source_control.as_ref()
-            && (workspace_shown || self.worktree_has_mounted_diff(&source.key.canonical_path))
-            && source.key.project_id == project
-            && !source.busy()
-        {
-            shown.push(source.key.clone());
-        }
-        for entry in self.inspector_sources.entries.values() {
-            if (workspace_shown || self.worktree_has_mounted_diff(&entry.model.key.canonical_path))
-                && entry.model.key.project_id == project
-                && !entry.model.busy()
-                && !shown.contains(&entry.model.key)
-            {
-                shown.push(entry.model.key.clone());
-            }
-        }
+        let bound = (self.sidebar_model.source_control.as_ref())
+            .filter(|_| self.source_control_on_screen());
+        let others = self.inspector_sources.entries.values();
+        let shown: HashSet<_> = bound
+            .into_iter()
+            .chain(others.map(|entry| &entry.model))
+            .filter(|source| source.key.project_id == project && !source.busy())
+            .map(|source| source.key.clone())
+            .collect();
         Task::batch(
             shown
                 .into_iter()
@@ -1674,8 +1670,12 @@ impl Cagents {
                 entry.last_full_scan = Instant::now();
             }
             running += 1;
+            // A project kept under its folder outlives the `.git` in it.
+            let root = self.sidebar_model.project(project).map_or_else(
+                || snapshot.repository.common_dir.clone(),
+                |row| row.repository.clone(),
+            );
             tasks.push(cosmic::task::future(async move {
-                let root = snapshot.repository.common_dir.clone();
                 let (result, gone) = tokio::task::spawn_blocking(move || {
                     let result = read_local_snapshot(
                         project,
@@ -1819,21 +1819,6 @@ fn read_local_snapshot(
             })
             .collect();
         snapshot.unavailable_checkouts = unavailable_checkouts;
-    }
-    let mut remotes_read = false;
-    if change.configuration || change.topology {
-        let remote_root = snapshot
-            .worktrees
-            .iter()
-            .find(|(record, _)| !record.bare)
-            .map_or(snapshot.repository.common_dir.as_path(), |(record, _)| {
-                record.path.as_path()
-            });
-        if let Ok(remotes) = git.remotes(remote_root, &cancellation) {
-            snapshot.default_remote =
-                crate::repository::preferred_remote(&remotes).map(str::to_owned);
-            remotes_read = true;
-        }
     }
     // A shared-ref change can only move a worktree's head or its upstream
     // comparison. One ref read for the whole repository says which, so below
@@ -2060,7 +2045,6 @@ fn read_local_snapshot(
         plan_retry,
         error,
         failed_worktrees,
-        remotes_read,
     })
 }
 
@@ -2313,7 +2297,6 @@ fn apply_local_with_panels(
     // have been staged.
     let project_id = project.id;
     project.primary.clone_from(&snapshot.primary);
-    project.default_remote.clone_from(&snapshot.default_remote);
     let mut previous = std::mem::take(&mut project.worktrees)
         .into_iter()
         .map(|row| (row.id, row))
