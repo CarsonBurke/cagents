@@ -111,7 +111,12 @@ fun conversationTimeline(rows: List<TranscriptRow>, state: ConversationState): L
     } else {
         null
     }
-    state.error?.takeIf { it.isNotBlank() }?.let { out += TimelineRow.Failure(it) }
+    state.error?.takeIf { it.isNotBlank() }?.let { error ->
+        // The computer also writes what ended the turn where it happened; the closing row says it instead.
+        val lastTurn = out.indexOfLast { it is TimelineRow.Prompt } + 1
+        (lastTurn..out.lastIndex).lastOrNull { (out[it] as? TimelineRow.Prose)?.item?.reports(error) == true }?.let(out::removeAt)
+        out += TimelineRow.Failure(error)
+    }
     // The computer has already told a failure from a notice, such as a
     // message that wasn't sent, in the outcome; an error standing beside it
     // doesn't change how the turn ended.
@@ -125,6 +130,12 @@ private val STOP_NOTICES = setOf("You stopped this turn", "cagents stopped this 
 /** What [this] says of a stop, when that is all it is. */
 val Item.stopNotice: String?
     get() = (body as? ItemBody.Delivery)?.takeIf { it.delivery == DeliveryKind.Notice && it.body.isBlank() }?.summary?.takeIf { it in STOP_NOTICES }
+
+/** Whether [this] is how the computer writes [error] into a conversation, as `mark_provider_error` in src/chat/failure.rs does. */
+private fun Item.reports(error: String): Boolean {
+    val notice = (body as? ItemBody.Delivery)?.takeIf { it.delivery == DeliveryKind.Notice && it.summary == "Provider request failed" }
+    return notice != null && notice.body.isNotBlank() && if (notice.clipped) error.startsWith(notice.body) else error == notice.body
+}
 
 /**
  * What the closing row says while a turn works, as the desktop's

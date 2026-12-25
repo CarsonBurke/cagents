@@ -276,6 +276,24 @@ class TimelineTest {
     }
 
     @Test
+    fun aFailedTurnSaysWhyOnce() {
+        val why = "Selected model is at capacity. Please try a different model."
+        fun report(body: String, clipped: Boolean = false) =
+            Item(id(), Role.System, ItemBody.Delivery(DeliveryKind.Notice, summary = "Provider request failed", body = body, clipped = clipped))
+        val state = ConversationState(error = why, finished = TurnEnd(TurnOutcome.Failed, 1))
+        val closing = listOf(TimelineRow.Failure(why), TimelineRow.Ended(TurnOutcome.Failed, 1))
+        assertEquals(closing, conversationTimeline(rows(user("Go"), report(why)), state).drop(1))
+        assertEquals(closing, conversationTimeline(rows(user("Go"), report(why.take(20), clipped = true)), state).drop(1))
+        // Another error doesn't take its place, and an earlier turn's stays where it happened.
+        val other = report("Something else")
+        assertEquals(listOf(TimelineRow.Prose(other)) + closing, conversationTimeline(rows(user("Go"), other), state).drop(1))
+        val earlier = report(why)
+        assertEquals(TimelineRow.Prose(earlier), conversationTimeline(rows(user("Go"), earlier, user("Again")), state)[1])
+        // Once the error no longer stands, the conversation still has it.
+        assertEquals(TimelineRow.Prose(earlier), conversationTimeline(rows(user("Go"), earlier), state.copy(error = null))[1])
+    }
+
+    @Test
     fun theMemoKeepsRowsThatDidNotChange() {
         val memo = TimelineMemo()
         val prompt = user("Go")
