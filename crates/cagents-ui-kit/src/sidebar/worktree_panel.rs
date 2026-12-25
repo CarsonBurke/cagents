@@ -1938,6 +1938,7 @@ fn files_section_parts<'a>(
             Some(action),
             selected,
             modal_open,
+            None,
         );
         let row_button = if row.directory {
             crate::interaction::expanded(row_button, expanded)
@@ -2942,6 +2943,7 @@ fn branch_changes_section<'a>(
                         },
                         !folded,
                         modal_open,
+                        file.innermost.display(),
                     ),
                     review_row_mark(
                         &source.key,
@@ -3002,6 +3004,7 @@ fn branch_changes_section<'a>(
                     && head == &branch.head && merge_base == &branch.merge_base
             ),
             modal_open,
+            Some(Cow::Borrowed(&*row.label)),
         );
         rows.push(crate::sticky_tree::Row {
             depth: file.depth,
@@ -3072,6 +3075,7 @@ fn change_group_view<'a>(
                         },
                         !folded,
                         modal_open,
+                        file.innermost.display(),
                     ),
                     change_row_mark(
                         &source.key,
@@ -3218,6 +3222,7 @@ fn change_row_view<'a>(
         }),
         selected,
         modal_open,
+        Some(Cow::Borrowed(&*chrome.label)),
     );
     let identity = if modal_open {
         identity
@@ -5021,7 +5026,7 @@ fn commit_changes_section<'a>(
                     0,
                     widget::row::with_children(vec![
                         crate::file_icon::icon(entry.path.as_path()).into(),
-                        crate::ui_controls::file_label(label)
+                        crate::ui_controls::file_label(label.clone())
                             .width(Length::Fill)
                             .into(),
                         semantic_caption(change_kind_label(entry.kind), tone),
@@ -5040,6 +5045,7 @@ fn commit_changes_section<'a>(
                     }),
                     matches!(&state.panel_selection, Some(PanelSelection { path, basis: Some(DiffBasis::CommitToParent { oid, .. }) }) if oid == &commit.oid && path == &entry.path),
                     modal_open,
+                    Some(Cow::Owned(label)),
                 );
                 column = column.push(RowInteraction::listed(
                     button,
@@ -5206,6 +5212,7 @@ fn panel_row<'a>(
     action: Option<SidebarAction>,
     selected: bool,
     modal_open: bool,
+    tooltip: Option<Cow<'a, str>>,
 ) -> Element<'a, SidebarAction> {
     styled_panel_row(
         name,
@@ -5215,6 +5222,7 @@ fn panel_row<'a>(
         sidebar_button_style(selected),
         selected,
         modal_open,
+        tooltip,
     )
 }
 
@@ -5227,6 +5235,7 @@ fn panel_folder_row<'a>(
     action: SidebarAction,
     open: bool,
     modal_open: bool,
+    tooltip: impl Into<Cow<'a, str>>,
 ) -> Element<'a, SidebarAction> {
     let row = styled_panel_row(
         name,
@@ -5236,6 +5245,7 @@ fn panel_folder_row<'a>(
         pinning_row_style(false),
         false,
         modal_open,
+        Some(tooltip.into()),
     );
     crate::interaction::expanded(row, open)
 }
@@ -5249,28 +5259,35 @@ fn styled_panel_row<'a>(
     style: theme::Button,
     selected: bool,
     modal_open: bool,
+    tooltip: Option<Cow<'a, str>>,
 ) -> Element<'a, SidebarAction> {
     let indent = u16::try_from(depth).unwrap_or(u16::MAX).saturating_mul(12);
-    crate::interaction::keyboard_list_row(
-        button::custom(
-            widget::row::with_children(vec![
-                cosmic::iced::widget::Space::new()
-                    .width(Length::Fixed(f32::from(indent)))
-                    .into(),
-                content.into(),
-            ])
-            .align_y(Alignment::Center)
-            .height(Length::Fill),
-        )
-        .class(style)
-        .name(name)
-        .selected(selected)
-        .current(selected)
-        .padding([0.0, space::XS])
-        .height(Length::Fixed(PANEL_ROW_HEIGHT))
-        .width(Length::Fill)
-        .on_press_maybe(action.and_then(|action| gated(action, modal_open))),
+    let row: Element<'a, SidebarAction> = button::custom(
+        widget::row::with_children(vec![
+            cosmic::iced::widget::Space::new()
+                .width(Length::Fixed(f32::from(indent)))
+                .into(),
+            content.into(),
+        ])
+        .align_y(Alignment::Center)
+        .height(Length::Fill),
     )
+    .class(style)
+    .name(name)
+    .selected(selected)
+    .current(selected)
+    .padding([0.0, space::XS])
+    .height(Length::Fixed(PANEL_ROW_HEIGHT))
+    .width(Length::Fill)
+    .on_press_maybe(action.and_then(|action| gated(action, modal_open)))
+    .into();
+    // Each row's accessible name already states the path, so the tooltip's
+    // spoken description stays empty instead of reading it twice.
+    let row = match tooltip {
+        Some(tip) => crate::interaction::tooltip_described(row, tip, ""),
+        None => row,
+    };
+    crate::interaction::keyboard_list_row(row)
 }
 
 /// Names the first few of `paths` and counts the rest.
