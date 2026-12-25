@@ -73,6 +73,18 @@ fn runtime(body: &str) -> (Cagents, Target, Arc<ClientHandle>) {
         .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
     (app, target, handle)
 }
+/// A chat opened at something said in it goes there, with the matches put
+/// away as after Enter.
+#[test]
+fn finding_the_first_match_goes_to_it_and_lists_nothing() {
+    let (mut app, target, _handle) = runtime("before the needle and after");
+    let task = app.find_first(target, "needle".into());
+    drop(finish_raw_find_for_test(&mut app, target, task));
+    let runtime = app.chat_runtime(target).unwrap();
+    assert_eq!(runtime.find.as_deref(), Some("needle"));
+    assert!(lands_on_for_test(runtime, "source"));
+    assert!(runtime.find_navigation.list == List::Taken);
+}
 fn finish_highlight(app: &mut Cagents, target: Target, id: u64) {
     use iced::futures::StreamExt;
     let executor = tokio::runtime::Builder::new_current_thread()

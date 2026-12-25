@@ -969,20 +969,43 @@ impl<'a> Search<'a> {
         Some((by_reader[index], passage))
     }
 
+    /// What to look for in `row` to come to what was said in it that it was
+    /// found by: the query where one message has all of it, else the words of
+    /// it that the message with the most of them has.
+    pub(super) fn words_said(&self, row: &Row) -> Option<String> {
+        let said = self.said(row);
+        let (index, _) = self.query.passage_of(&row.keys, &said, &[], ROW_LEAD)?;
+        let message = said[index].to_lowercase();
+        let words: Vec<_> = self
+            .text
+            .split_whitespace()
+            .filter(|word| message.contains(&word.to_lowercase()))
+            .collect();
+        (!words.is_empty()).then(|| words.join(" "))
+    }
+
+    /// The messages known of `row`.
+    fn said<'r>(&self, row: &'r Row) -> Vec<&'r str>
+    where
+        'a: 'r,
+    {
+        // Last, so of lines that say as much a row keeps the one it had once
+        // the daemon answers.
+        let heard = self.heard.passages(row).iter();
+        let summary = row.summary.as_deref();
+        summary
+            .into_iter()
+            .flat_map(said)
+            .chain(heard.map(|passage| passage.text.as_str()))
+            .collect()
+    }
+
     /// What was said in `row`, or else which of its facts, the search found
     /// it by, when its title and place don't say why it is listed.
     pub(super) fn passage(&self, row: &Row) -> Option<String> {
         let passage = |texts: &[&str]| self.query.passage(&row.keys, texts, &[], ROW_LEAD);
         let summary = row.summary.as_deref();
-        let heard = self.heard.passages(row).iter();
-        // Last, so of lines that say as much a row keeps the one it had once
-        // the daemon answers.
-        let said: Vec<_> = summary
-            .into_iter()
-            .flat_map(said)
-            .chain(heard.map(|passage| passage.text.as_str()))
-            .collect();
-        passage(&said).or_else(|| {
+        passage(&self.said(row)).or_else(|| {
             passage(&[
                 &resume_identity(row).join(" · "),
                 summary

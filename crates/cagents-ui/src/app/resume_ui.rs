@@ -14,6 +14,7 @@ use cagents_conversation_history::{
 use cosmic::iced::futures::StreamExt;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
+mod arrive;
 mod heard;
 mod view;
 
@@ -99,6 +100,8 @@ pub(super) struct State {
     selected: Option<usize>,
     /// The conversation listed first, and since when.
     top: Option<(CardId, std::time::Instant)>,
+    /// Where the chat last picked opens, until it has.
+    destination: Option<arrive::Destination>,
     /// The chosen conversation's last reply, parsed for its preview.
     preview: Option<view::Preview>,
     /// What earlier openings read, so reopening reads only what changed.
@@ -1346,6 +1349,7 @@ impl Cagents {
         }
         self.resume_ui.open = true;
         self.resume_ui.on_page = false;
+        self.resume_ui.destination = None;
         let listing = self.list_conversations(scope);
         Some(Task::batch([
             iced::widget::operation::focus(focus_id()).map(cosmic::Action::App),
@@ -1769,6 +1773,7 @@ impl Cagents {
         };
         let read_history = entry.session.launch.reads_history_once_gone()
             && self.resume_ui.missing.contains(&row.directory);
+        self.resume_ui.destination = arrive::Destination::of(&self.resume_ui, row);
         self.resume_saved_conversation_with_intent(entry, read_history)
     }
 
@@ -4029,6 +4034,7 @@ impl Cagents {
 
     fn resume_error(&mut self, error: &str) {
         self.resume_ui.error = Some(error.into());
+        self.resume_ui.destination = None;
         if !self.resume_ui.open {
             self.status = Some(TransientNotice::error(Raised::Asked, error));
         }
