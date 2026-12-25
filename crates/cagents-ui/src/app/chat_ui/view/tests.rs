@@ -869,7 +869,7 @@ fn saved_history_composer_offers_attachment_in_its_actions_without_enabling_send
         // menu starts keyboard focus on it.
         runtime.composer_actions = true;
         assert_eq!(
-            runtime.composer_action_rows(transitioning),
+            runtime.composer_action_rows(transitioning, false),
             [(ComposerRow::Attach, !transitioning)]
         );
         let mut element = runtime.view(
@@ -1217,6 +1217,110 @@ fn a_question_offers_a_box_to_type_in_only_where_the_agent_takes_typed_text() {
             ["allow", "deny", "Deny with a note"]
         };
         assert_eq!(buttons, expected);
+    }
+}
+
+/// Unchosen answers without a mark read as plain text, and nothing told one
+/// answer from several.
+#[test]
+fn every_answer_carries_a_mark_and_stays_one_control() {
+    use iced::advanced::{
+        Layout, mouse,
+        widget::{Operation, operation::Focusable},
+    };
+    use iced_accessibility::accesskit::Role;
+
+    /// How many controls Tab stops at.
+    #[derive(Default)]
+    struct Stops(usize);
+    impl Operation for Stops {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn focusable(
+            &mut self,
+            _: Option<&widget::Id>,
+            _: iced::Rectangle,
+            state: &mut dyn Focusable,
+        ) {
+            self.0 += usize::from(state.is_focus_stop());
+        }
+    }
+
+    /// The squares the size of a mark in `layout`.
+    fn marks(layout: Layout<'_>) -> usize {
+        let size = f32::from(design::ROW_ICON_SIZE);
+        if layout.bounds().size() == iced::Size::new(size, size) {
+            return 1;
+        }
+        layout.children().map(marks).sum()
+    }
+
+    let answer = |id: &str| chat::Choice {
+        id: id.into(),
+        label: format!("The {id} one"),
+        description: "What it means.".into(),
+    };
+    let target = Target {
+        card: CardId::new(),
+        generation: 1,
+    };
+    let context = AnswerContext::fixture(TerminalId::new());
+    let renderer = crate::app::tests::headless_renderer();
+    for multiple in [false, true] {
+        let request = chat::Request {
+            kind: chat::RequestKind::Question,
+            id: "ask".into(),
+            title: "Questions".into(),
+            description: String::new(),
+            fields: vec![chat::Field {
+                id: "color".into(),
+                label: "Color".into(),
+                description: String::new(),
+                choices: ["green", "red", "blue"].map(answer).to_vec(),
+                multiple,
+                secret: false,
+                initial: String::new(),
+                choices_only: true,
+            }],
+            actions: vec![],
+            subject: None,
+        };
+        for chosen in [None, Some("red")] {
+            let answers: Answers = chosen
+                .map(|id| {
+                    let answer = FieldValue {
+                        chosen: vec![id.to_owned()],
+                        typed: String::new(),
+                    };
+                    (("ask".to_owned(), "color".to_owned()), answer)
+                })
+                .into_iter()
+                .collect();
+            let mut element = field_view(target, &context, &request, 0, &answers, true, true);
+            let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(520.0, 600.0));
+            let case = format!("several: {multiple}, chosen: {chosen:?}");
+            assert_eq!(marks(Layout::new(&node)), 3, "{case}");
+
+            let stops = operated(&mut element, &mut tree, &node, &renderer, Stops::default());
+            assert_eq!(stops.0, 3, "{case}");
+
+            let heard = element.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            let controls: Vec<_> = a11y_nodes(&heard)
+                .map(|node| node.node().role())
+                .filter(|role| matches!(role, Role::Button | Role::CheckBox | Role::RadioButton))
+                .collect();
+            let row = if multiple {
+                Role::Button
+            } else {
+                Role::RadioButton
+            };
+            assert_eq!(controls, [row; 3], "{case}");
+        }
     }
 }
 
@@ -1746,6 +1850,114 @@ fn a_chat_shown_again_catches_up_with_what_it_missed() {
     }
 }
 
+/// The window follows what arrives, and would push out what a reader reads.
+/// One left at the first line of an answer takes it over with the first notch
+/// from there, whichever way, and further notches cost the model nothing.
+#[test]
+fn a_reader_left_at_an_answer_says_once_that_they_read_on() {
+    let long = "One line of a long answer.\n\n".repeat(80);
+    for (y, expected) in [(-40.0, Page::Newer), (40.0, Page::Earlier)] {
+        let mut reader = NativeReader::new(&[
+            said("before", chat::Role::Assistant, long.clone()),
+            said("prompt", chat::Role::User, "Why?"),
+            said("answer", chat::Role::Assistant, long.clone()),
+        ]);
+        reader.drain();
+        drop(reader.fresh_frame());
+        reader.lay_out();
+        let rest = reader.runtime().scroll_memory.resting();
+        assert_eq!(rest.expect("rests at its first line").message, "answer");
+
+        let mut frame = reader.frame();
+        let over = iced::mouse::Cursor::Available(frame.read().viewport.center());
+        let mut notch = || {
+            let wheel = iced::mouse::Event::WheelScrolled {
+                delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y },
+            };
+            let messages = frame.update(iced::Event::Mouse(wheel), over);
+            messages
+                .into_iter()
+                .filter_map(|message| match message {
+                    Message::ChatUi(Action::Scrolled(_, None, _, direction)) => direction,
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(notch(), [expected]);
+        assert!(notch().is_empty());
+    }
+}
+
+/// Behind a subagent's transcript the conversation is as much out of sight as
+/// behind another chat, until the reader is back at it. A window held where
+/// they read is as they left it.
+#[test]
+fn one_back_from_a_subagent_catches_up_with_what_they_missed() {
+    use crate::app::chat_ui::tests::subagent;
+
+    let show = |reader: &mut NativeReader, id: Option<&str>| {
+        let runtime = reader.runtime_mut();
+        runtime.select_subagent(id.map(str::to_owned));
+        // One comes that says nothing new.
+        runtime.refresh();
+    };
+    let shown_again = |reader: &mut NativeReader| {
+        reader.runtime_mut().set_visible(false).unwrap();
+        reader.runtime_mut().set_visible(true).unwrap();
+        reader.handle.deliver_unchanged_for_test();
+        reader.runtime_mut().refresh();
+    };
+    let steps: [(&str, bool, &dyn Fn(&mut NativeReader)); 7] = [
+        ("at a subagent", true, &|_| {}),
+        ("at one from a held window", false, &|_| {}),
+        (
+            "at one from a held window, shown again",
+            false,
+            &shown_again,
+        ),
+        ("at another", true, &|reader| show(reader, Some("other"))),
+        ("at one in a chat shown again", true, &shown_again),
+        ("back before it", false, &|reader| show(reader, None)),
+        ("back as the subagent is gone", false, &|reader| {
+            reader.publish(|snapshot| snapshot.subagents.clear());
+        }),
+    ];
+    for (place, missed, step) in steps {
+        let long = "One line of a long answer.\n\n".repeat(80);
+        let mut reader = NativeReader::new(&[
+            said("prompt", chat::Role::User, "Why?"),
+            said("answer", chat::Role::Assistant, long),
+        ]);
+        reader.publish(|snapshot| {
+            snapshot.subagents = ["scout", "other"]
+                .map(|id| {
+                    let asked = Arc::new(said("asked", chat::Role::User, "Look into it"));
+                    subagent(id, chat::ToolStatus::Running, vec![asked])
+                })
+                .into();
+        });
+        reader.drain();
+        drop(reader.fresh_frame());
+        reader.lay_out();
+        let rest = reader.runtime().scroll_memory.resting();
+        assert_eq!(rest.expect("rests at its first line").message, "answer");
+
+        reader.runtime_mut().window_held = place.contains("held window");
+        show(&mut reader, Some("scout"));
+        step(&mut reader);
+        reader.publish(|snapshot| {
+            let reply = said("reply", chat::Role::User, "And then?");
+            snapshot.items.push(Arc::new(reply));
+        });
+        show(&mut reader, None);
+        assert_eq!(
+            reader.runtime().scroll_memory.catching_up(),
+            missed,
+            "{place}"
+        );
+    }
+}
+
 /// A reply or prompt shorter than its Copy and time keeps those on one line,
 /// as wide as they are drawn alone, rather than wrapping them into the
 /// message's own width over the message (#7686): a prompt's beneath it, at
@@ -2077,6 +2289,8 @@ fn native_cost_estimates_are_labeled_and_partial_coverage_is_explicit() {
     });
     assert_eq!(label, "$0.03 est.");
     assert!(tooltip.contains("ChatGPT plan usage is not billed per token"));
+    let checked = format!("Rates checked {}.", crate::chat::pricing::RATES_CHECKED);
+    assert!(tooltip.contains(&checked), "{tooltip}");
     let (label, tooltip) = cost_estimate_label(crate::chat::pricing::CostEstimate {
         microusd: 1_000,
         partial: true,
@@ -2378,9 +2592,14 @@ fn a_turn_without_an_outcome_reads_as_unknown_not_finished() {
     runtime.finished_stamp.as_mut().unwrap().outcome = TurnOutcome::Finished;
     let mut published = (*runtime.snapshot).clone();
     published.generation += 1;
-    published.detail = "Turn failed".into();
+    published.detail = "Codex reported a system error".into();
     runtime.install_snapshot(Arc::new(published.clone()), None);
     assert_eq!(runtime.finished_outcome().label(), "Finished");
+    published.generation += 1;
+    published.detail = chat::TURN_FAILED.into();
+    runtime.install_snapshot(Arc::new(published.clone()), None);
+    assert_eq!(runtime.finished_outcome().label(), "Failed");
+    runtime.finished_stamp.as_mut().unwrap().outcome = TurnOutcome::Finished;
     published.generation += 1;
     published.detail = chat::TURN_OUTCOME_UNKNOWN.into();
     runtime.install_snapshot(Arc::new(published), None);
@@ -7376,6 +7595,20 @@ fn lay_out_with_status_bar(
     accounts: Option<ChatAccounts>,
     roles: &[&str],
 ) -> Laid {
+    lay_out_in_transition(runtime, false, width, place, status_bar, accounts, roles)
+}
+
+/// [`lay_out_with_status_bar`], while the session connects or switches where
+/// `transitioning`.
+fn lay_out_in_transition(
+    runtime: &Runtime,
+    transitioning: bool,
+    width: f32,
+    place: Place,
+    status_bar: crate::settings::ComposerStatusBar,
+    accounts: Option<ChatAccounts>,
+    roles: &[&str],
+) -> Laid {
     use iced::advanced::{
         Layout,
         widget::{Operation, operation::Focusable},
@@ -7414,7 +7647,7 @@ fn lay_out_with_status_bar(
     let shortcuts = crate::settings::KeyboardShortcuts::default();
     let mut element = runtime.view_with_resets(
         None,
-        false,
+        transitioning,
         true,
         crate::settings::default_context_usage_display(),
         status_bar,
@@ -7546,8 +7779,8 @@ fn fixture_accounts() -> ChatAccounts<'static> {
 }
 
 /// A draft says why it won't start on the reader's default only while Send
-/// may choose its account: one that names a skill or a command starts on the
-/// account it shows, and a started chat has its account already.
+/// may choose its account: one that is a command starts on the account it
+/// shows, and a started chat has its account already.
 #[test]
 fn a_draft_says_why_it_leaves_the_default_while_send_may_choose() {
     let (mut runtime, _handle) = furnished_runtime();
@@ -7566,7 +7799,7 @@ fn a_draft_says_why_it_leaves_the_default_while_send_may_choose() {
     for (draft, said) in [
         ("", accounts.rerouted),
         ("Fix the layout", accounts.rerouted),
-        ("/review the layout", None),
+        ("/review the layout", accounts.rerouted),
         ("/resume layout", None),
     ] {
         runtime.replace_draft(text_editor::Content::with_text(draft));
@@ -7674,7 +7907,7 @@ fn a_stop_waiting_for_confirmation_keeps_its_place_and_says_what_it_stops() {
         );
         let says = |laid: &Laid| {
             laid.text.iter().any(|text| {
-                text == "Press Stop or Esc again to cancel the turn and stop 2 background subagents"
+                text == "Press Stop or Esc again to stop the turn and its 2 background subagents"
             })
         };
         assert!(!says(&first));
@@ -7687,7 +7920,7 @@ fn a_stop_waiting_for_confirmation_keeps_its_place_and_says_what_it_stops() {
     assert!(!laid.controls.contains_key("chat-stop"));
     assert!(
         laid.text.iter().any(|text| {
-            text == "Press Esc again to cancel the turn and stop 2 background subagents"
+            text == "Press Esc again to stop the turn and its 2 background subagents"
         }),
         "{:?}",
         laid.text
@@ -7835,7 +8068,7 @@ fn narrow_footer_keeps_its_controls_on_one_line_without_an_overflow() {
         // A ring alone says nothing about whose allowance it is, so the
         // account is named down to a split pane.
         assert_eq!(text.contains("Synthetic account"), roomy, "{text}");
-        assert_eq!(text.contains("Claude Sonnet 4.5"), roomy, "{text}");
+        assert!(text.contains("Claude Sonnet 4.5"), "{text}");
         assert_eq!(text.contains("42% used"), roomy, "{text}");
         // Dollar spend is hidden by default until the user enables Cost in the
         // composer status bar settings.
@@ -8041,6 +8274,183 @@ fn composer_status_bar_hides_branch_cost_and_schedule_by_default_and_toggles_eve
     assert_eq!(custom_menu.len(), ComposerStatusBarItem::ALL.len() + 2);
 }
 
+/// Under a split pane's width the model is still named, in the room the
+/// account's ring, the permission mode and the context ring leave it, and its
+/// name is the first thing cut.
+#[test]
+fn the_tightest_footer_names_the_model_where_it_has_room() {
+    let roles = [
+        "chat-account-picker",
+        "chat-model-picker",
+        "chat-permission-picker",
+    ];
+    let lay = |width: f32| {
+        let (mut runtime, _handle) = furnished_runtime();
+        runtime.connection = Connection::Draft;
+        let snapshot = Arc::make_mut(&mut runtime.snapshot);
+        snapshot.models[0].id = "default".into();
+        snapshot.models[0].label = "Default (Opus 5.5)".into();
+        snapshot.selected_model = Some("default".into());
+        snapshot.active_model = None;
+        snapshot.reasoning = None;
+        lay_out(&runtime, width, Some(fixture_accounts()), &roles)
+    };
+    // How much of the model's name is drawn. A default is named by what it
+    // resolves to, which is what a cut would take.
+    let named = |laid: &Laid| {
+        laid.placed_text
+            .iter()
+            .find(|(bounds, text)| text == "Opus 5.5" && laid.footer.contains(bounds.center()))
+            .map(|(bounds, _)| bounds.width)
+            .expect("the footer names the model")
+    };
+    let whole = named(&lay(439.0));
+    assert!(whole > FOOTER_NAME_LEAST, "{whole}");
+    for width in [439.0_f32, 400.0, 380.0, 340.0, 320.0, 300.0, 280.0] {
+        assert_eq!(FooterFit::for_width(width), FooterFit::Tight);
+        let laid = lay(width);
+        let name = named(&laid);
+        if width >= 380.0 {
+            assert!((name - whole).abs() <= 0.5, "{name} of {whole} at {width}");
+        }
+        assert!(
+            name == 0.0 || name >= FOOTER_NAME_LEAST - 0.5,
+            "a sliver of the name at {width}: {name}"
+        );
+        let [account, model, permissions] = roles.map(|role| laid.controls[role]);
+        assert!(
+            account.x + account.width <= model.x + 0.5
+                && model.x + model.width <= permissions.x + 0.5,
+            "nothing overlaps at {width}: {account:?} {model:?} {permissions:?}"
+        );
+        assert!(
+            model.width >= TIGHT_MODEL_LEAST - 0.5 && permissions.width >= 64.0,
+            "both stay in reach at {width}: {model:?} {permissions:?}"
+        );
+        // Said whole, however it is drawn.
+        assert!(
+            laid.footer_names
+                .iter()
+                .any(|name| name == "Choose a model, now Default (Opus 5.5)"),
+            "{:?}",
+            laid.footer_names
+        );
+    }
+}
+
+/// A pane that works in another project says so in the tightest footer too,
+/// where that name gives way before the account's ring and chevron do.
+#[test]
+fn a_projects_name_never_takes_the_accounts_room() {
+    let roles = [
+        "chat-account-picker",
+        "chat-model-picker",
+        "chat-permission-picker",
+    ];
+    let lay = |width: f32, works_in: Option<&str>| {
+        let (mut runtime, _handle) = furnished_runtime();
+        runtime.connection = Connection::Draft;
+        lay_out_with_status_bar(
+            &runtime,
+            width,
+            Place {
+                works_in: works_in.map(Into::into),
+                ..Place::default()
+            },
+            crate::settings::ComposerStatusBar::default(),
+            Some(fixture_accounts()),
+            &roles,
+        )
+    };
+    for width in [439.0_f32, 380.0, 320.0, 280.0] {
+        let alone = lay(width, None).controls["chat-account-picker"];
+        for project in ["api · main", "a-project-with-a-long-name · dev"] {
+            let laid = lay(width, Some(&format!("Works in {project}")));
+            let [account, model, permissions] = roles.map(|role| laid.controls[role]);
+            assert!(
+                (account.width - alone.width).abs() <= 0.5,
+                "the account keeps its width beside {project} at {width}: {account:?}"
+            );
+            assert!(
+                account.x + account.width <= model.x + 0.5
+                    && model.x + model.width <= permissions.x + 0.5
+                    && permissions.x + permissions.width <= laid.footer.x + laid.footer.width,
+                "nothing overlaps at {width}: {account:?} {model:?} {permissions:?}"
+            );
+            let place = laid
+                .placed_text
+                .iter()
+                .find(|(bounds, text)| text == project && laid.footer.contains(bounds.center()))
+                .map(|(bounds, _)| *bounds)
+                .expect("the footer names the project");
+            // A short place can be read down to here.
+            if project == "api · main" && width >= 380.0 {
+                assert!(place.width >= 40.0, "{place:?} at {width}");
+            }
+            assert!(
+                laid.footer_names.contains(&format!("Works in {project}")),
+                "{:?}",
+                laid.footer_names
+            );
+            assert!(place.x + place.width <= account.x + 0.5, "{place:?}");
+        }
+    }
+}
+
+/// While a session connects or changes account, the footer's names stay as
+/// they were, on the one line they were on.
+#[test]
+fn a_transition_leaves_the_tightest_footer_as_it_was() {
+    for width in [439.0_f32, 320.0, 280.0] {
+        let lay = |transitioning: bool| {
+            let (mut runtime, _handle) = furnished_runtime();
+            let snapshot = Arc::make_mut(&mut runtime.snapshot);
+            snapshot.models[0].id = "default".into();
+            snapshot.models[0].label = "Default (Opus 5.5)".into();
+            snapshot.selected_model = Some("default".into());
+            snapshot.active_model = None;
+            snapshot.reasoning = None;
+            lay_out_in_transition(
+                &runtime,
+                transitioning,
+                width,
+                Place::default(),
+                crate::settings::ComposerStatusBar::default(),
+                Some(fixture_accounts()),
+                &[],
+            )
+        };
+        let (idle, moving) = (lay(false), lay(true));
+        assert_eq!(
+            moving.footer.height, idle.footer.height,
+            "the footer keeps its height at {width}"
+        );
+        for name in ["Opus 5.5", "Auto-accept edits"] {
+            assert!(
+                moving.footer_text.iter().any(|text| text == name),
+                "{name} at {width}: {:?}",
+                moving.footer_text
+            );
+        }
+    }
+}
+
+#[test]
+fn a_default_is_named_by_its_model_where_room_is_short() {
+    for (label, short) in [
+        ("Default (Opus 5.5)", "Opus 5.5"),
+        ("Default (Opus 5.5) · High", "Opus 5.5 · High"),
+        (
+            "Default (Opus (1M context)) · Fast",
+            "Opus (1M context) · Fast",
+        ),
+        ("Default model", "Default model"),
+        ("Opus 5.5 · High", "Opus 5.5 · High"),
+    ] {
+        assert_eq!(without_default(label.into()), short);
+    }
+}
+
 /// In a split pane the account's name is what gives way as the pane
 /// narrows: the model, the permission mode and a blocked permission's
 /// control keep their width, and the name, cut short and then left out as
@@ -8108,7 +8518,7 @@ fn a_split_pane_cuts_the_account_name_before_the_controls_beside_it() {
             );
             // Never a sliver: drawn in its least room, or left out.
             assert!(
-                name == 0.0 || name >= ACCOUNT_NAME_LEAST - 0.5,
+                name == 0.0 || name >= FOOTER_NAME_LEAST - 0.5,
                 "a sliver of the name at {width} (blocked {blocked}): {name}"
             );
             // A blocked-permission action takes room of its own, so the
@@ -9483,7 +9893,7 @@ fn actual_web_search_find_indexes_visible_result_snippet() {
         target,
         "WEB_SEARCH_FIND_NEEDLE".into(),
     ));
-    drop(app.handle_chat_ui(Action::FindNext(target, true)));
+    drop(find_navigation::step_for_test(&mut app, target, true));
     let task = app.resume_current_find(target, false);
     let reply = find_navigation::finish_indexing_for_test(&mut app, task);
     drop(app.handle_chat_ui(reply));
@@ -9797,6 +10207,108 @@ fn multistep_card_detail_stays_prepared_across_external_item_toggle() {
             .is_some_and(|out| out.text.contains("9c0ffee1")),
         "shared call output must remain prepared while step 1 is open"
     );
+}
+
+/// A selection and Find take from an opened call what its detail draws, and
+/// not the parts it leaves out as already said or meant only for the model.
+#[test]
+fn an_opened_call_selects_only_what_it_draws() {
+    use chat::ToolStatus::{Failed, Succeeded};
+    let question = r#"{"questions":[{"question":"Which port?","options":[{"label":"8080"}]}]}"#;
+    let plan = r##"{"plan":"# Retry uploads"}"##;
+    let states = r#"{"thread-a":{"status":{"type":"completed"},"message":"Docs checked"}}"#;
+    for (provider, name, input, output, status, drawn) in [
+        (
+            Provider::Claude,
+            "AskUserQuestion",
+            question,
+            "Which port? 8080",
+            Succeeded,
+            (false, true),
+        ),
+        (
+            Provider::Claude,
+            "AskUserQuestion",
+            question,
+            "Skipped",
+            Succeeded,
+            (true, true),
+        ),
+        (
+            Provider::Claude,
+            "ExitPlanMode",
+            plan,
+            "Approved · auto-accept edits",
+            Succeeded,
+            (false, false),
+        ),
+        (
+            Provider::Claude,
+            "ExitPlanMode",
+            plan,
+            "You are not in plan mode.",
+            Failed,
+            (false, true),
+        ),
+        (
+            Provider::Claude,
+            "EnterPlanMode",
+            "{}",
+            "Entered plan mode. Explore the codebase first.",
+            Succeeded,
+            (false, false),
+        ),
+        (
+            Provider::Claude,
+            "EnterPlanMode",
+            "{}",
+            "Plan mode is unavailable.",
+            Failed,
+            (false, true),
+        ),
+        (
+            Provider::Codex,
+            "wait",
+            r#"{"timeout_ms":5000}"#,
+            states,
+            Succeeded,
+            (true, false),
+        ),
+    ] {
+        let item = chat::Item {
+            id: "call".into(),
+            role: chat::Role::Assistant,
+            content: ItemContent::Tool {
+                name: name.into(),
+                input: input.into(),
+                output: output.into(),
+                status,
+            },
+            started_at: None,
+            at: None,
+        };
+        let (runtime, _handle) = frame_cost::live_runtime_of(provider, std::slice::from_ref(&item));
+        let target = runtime.target;
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.cards
+            .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
+        // The row, and the call a card keeps folded beneath it.
+        drop(app.handle_chat_ui(Action::Toggle(target, "call".into())));
+        drop(app.handle_chat_ui(Action::Unfold(target, "call".into(), "call".into())));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        preparation::drain_fixture(runtime);
+        assert!(runtime.row_expanded(&item));
+        let cached = &runtime.cache[&item.id];
+        assert!(cached.tool_input.is_some() && cached.tool_output.is_some());
+        let mut catalog = selection::Source::default();
+        runtime.selection_item(&mut catalog, &item, turn::Slot::Card, true);
+        let blocks = catalog.build(None).search_blocks();
+        let holds = |path: u32| {
+            let identity = selection::logical_identity(&item.id, &[path]);
+            blocks.iter().any(|(block, _)| *block == identity)
+        };
+        assert_eq!((holds(4), holds(5)), drawn, "{name}: {output}");
+    }
 }
 
 #[test]
@@ -10229,6 +10741,218 @@ fn monitor_event_output_remains_visible_and_selectable_without_expanding() {
         catalog.build(None).retained_plain_bytes() > 0,
         "visible event has selection geometry"
     );
+}
+
+/// Text drawn with a place in the selection, in the order drawn.
+#[derive(Default)]
+struct PlacedInSelection(Vec<(u64, String)>);
+
+impl iced::advanced::widget::Operation for PlacedInSelection {
+    fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation)) {
+        visit(self);
+    }
+    fn custom(
+        &mut self,
+        _: Option<&widget::Id>,
+        _: iced::Rectangle,
+        state: &mut dyn std::any::Any,
+    ) {
+        if let Some(prose) = state.downcast_ref::<selectable_prose::State>()
+            && let Some(logical) = &prose.logical
+        {
+            self.0.push((logical.identity, prose.plain.to_string()));
+        }
+    }
+}
+
+/// A delivered message's heading goes on beneath its row where it has more
+/// lines, or a first line longer than the row carries. Each is selected in
+/// its place above the message.
+#[test]
+fn an_opened_deliverys_heading_is_selected_as_drawn() {
+    let long = "long ".repeat(300);
+    let long = long.trim_end();
+    for (kind, summary, heading) in [
+        (
+            chat::DeliveryKind::Message,
+            "Suite passes\nTwo were slow\nOne was skipped".to_owned(),
+            vec!["Two were slow\nOne was skipped".to_owned()],
+        ),
+        (
+            chat::DeliveryKind::Message,
+            format!("{long}\nlater"),
+            vec!["later".to_owned(), format!("Message from tester: {long}")],
+        ),
+        (
+            chat::DeliveryKind::Notice,
+            long.to_owned(),
+            vec![long.to_owned()],
+        ),
+        (
+            chat::DeliveryKind::Message,
+            "Suite passes".to_owned(),
+            vec![],
+        ),
+    ] {
+        let mut item = frame_cost::transcript(1).remove(0);
+        item.id = "delivery".into();
+        item.content = ItemContent::Delivery {
+            kind,
+            from: "tester".into(),
+            sender: "tester-session".into(),
+            summary,
+            body: "All the details.".into(),
+        };
+        let (mut runtime, _handle) = frame_cost::live_runtime(&[item]);
+        let item = runtime.snapshot.items[0].clone();
+        let selected = |runtime: &Runtime| {
+            let mut catalog = selection::Source::default();
+            runtime.selection_item(&mut catalog, &item, turn::Slot::Prose, true);
+            catalog
+                .build(None)
+                .search_blocks()
+                .into_iter()
+                .map(|(identity, text)| (identity, text.to_string()))
+                .collect::<Vec<_>>()
+        };
+        assert!(selected(&runtime).is_empty(), "closed, it shows none of it");
+        runtime.expanded.edit().insert(item.id.clone());
+        let selected = selected(&runtime);
+        let mut expected = heading;
+        expected.push("All the details.".into());
+        assert_eq!(
+            selected.iter().map(|(_, text)| text).collect::<Vec<_>>(),
+            expected.iter().collect::<Vec<_>>()
+        );
+        let settings = design::markdown_settings(&cosmic::Theme::dark(), design::TEXT_TRANSCRIPT);
+        let renderer = crate::app::tests::headless_renderer();
+        let mut view = runtime.delivery_view(&item, &runtime.cache[&item.id], settings);
+        let (mut tree, node) = laid_out(&mut view, &renderer, iced::Size::new(600.0, 4000.0));
+        let drawn = operated(
+            &mut view,
+            &mut tree,
+            &node,
+            &renderer,
+            PlacedInSelection::default(),
+        );
+        assert_eq!(drawn.0, selected);
+    }
+}
+
+/// An open launch is selected as its detail draws it: a brief its agents
+/// share above their prompts, then what came back, but for the reason a
+/// refused launch gives, which its row says.
+#[test]
+fn an_open_launch_is_selected_as_drawn() {
+    use chat::ToolStatus::{Failed, Succeeded};
+    let audit = r#"{"description":"Audit","prompt":"Audit it."}"#;
+    let shared = r#"{"context":"Shared notes","tasks":[{"name":"Docs","agent":"task","task":"Write docs"},{"name":"Tests","agent":"task","task":"Write tests"}]}"#;
+    let refusal = "Agent type 'reviewer' not found";
+    for (provider, name, input, output, status, expected) in [
+        (
+            Provider::Claude,
+            "Agent",
+            audit,
+            refusal,
+            Failed,
+            vec!["Audit it."],
+        ),
+        (
+            Provider::Claude,
+            "Agent",
+            audit,
+            "All clear.",
+            Succeeded,
+            vec!["Audit it.", "All clear."],
+        ),
+        (
+            Provider::Omp,
+            "task",
+            shared,
+            "",
+            Succeeded,
+            vec!["Shared notes", "Write docs", "Write tests"],
+        ),
+    ] {
+        let item = chat::Item {
+            id: "launch".into(),
+            role: chat::Role::Assistant,
+            content: ItemContent::Tool {
+                name: name.into(),
+                input: input.into(),
+                output: output.into(),
+                status,
+            },
+            started_at: None,
+            at: None,
+        };
+        let (mut runtime, _handle) =
+            frame_cost::live_runtime_of(provider, std::slice::from_ref(&item));
+        runtime.expanded.edit().insert(item.id.clone());
+        let mut catalog = selection::Source::default();
+        runtime.selection_item(&mut catalog, &item, turn::Slot::Card, true);
+        let selected: Vec<_> = catalog
+            .build(None)
+            .search_blocks()
+            .into_iter()
+            .map(|(identity, text)| (identity, text.to_string()))
+            .collect();
+        assert_eq!(
+            selected.iter().map(|(_, text)| text).collect::<Vec<_>>(),
+            expected
+        );
+        let settings = design::markdown_settings(&cosmic::Theme::dark(), design::TEXT_TRANSCRIPT);
+        let renderer = crate::app::tests::headless_renderer();
+        let cached = &runtime.cache[&item.id];
+        let coordinated = cached.coordination.as_deref().expect("a launch");
+        let mut card = runtime.coordination_card(&item, cached, coordinated, settings);
+        let (mut tree, node) = laid_out(&mut card, &renderer, iced::Size::new(600.0, 4000.0));
+        let drawn = operated(
+            &mut card,
+            &mut tree,
+            &node,
+            &renderer,
+            PlacedInSelection::default(),
+        );
+        assert_eq!(drawn.0, selected);
+    }
+}
+
+/// A command that only waited for an agent draws the messages that arrived
+/// above its output, and leaves the agent's answer to the output.
+#[test]
+fn a_lone_waits_result_is_selected_in_its_output() {
+    let item = chat::Item {
+        id: "wait".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Command {
+            label: String::new(),
+            command: "cagents agent wait 1a2b3c4d".into(),
+            working_directory: "/project".into(),
+            action: chat::CommandAction::Run,
+            status: chat::ToolStatus::Succeeded,
+            exit_code: Some(0),
+            duration_ms: None,
+            output: "agent 1a2b3c4d (codex) run 5e6f7a8b Succeeded\n\nAll green.\n\n\n\
+                     Messages arrived while waiting:\n\nab12  from the user\n  hi\n\n\
+                     hint: `cagents reply ab12 MESSAGE` answers it; \
+                     `cagents agent wait 1a2b3c4d` waits again"
+                .into(),
+        },
+        started_at: None,
+        at: None,
+    };
+    let (mut runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
+    runtime.expanded.edit().insert(item.id.clone());
+    let coordinated = runtime.cache[&item.id].coordination.as_deref().unwrap();
+    assert!(!coordinated.is_card());
+    assert_eq!(coordinated.contents().count(), 2);
+    let mut catalog = selection::Source::default();
+    runtime.selection_item(&mut catalog, &item, turn::Slot::Card, true);
+    let blocks = catalog.build(None).search_blocks();
+    let holds = |said: &str| blocks.iter().any(|(_, text)| text.as_ref() == said);
+    assert!(holds("hi"));
+    assert!(!holds("All green."));
 }
 
 #[test]
@@ -13011,6 +13735,113 @@ fn a_question_is_split_only_where_the_provider_drew_a_boundary() {
     );
 }
 
+/// What a request in the conversation shows of `description`, above its
+/// answers.
+fn request_texts(description: &str) -> Vec<String> {
+    let (mut runtime, handle) = frame_cost::live_runtime(&[]);
+    publish_working(&mut runtime, &handle, |snapshot| {
+        snapshot.requests = vec![chat::Request {
+            kind: chat::RequestKind::Consent,
+            id: "asked".into(),
+            title: "Asked".into(),
+            description: description.into(),
+            fields: vec![],
+            actions: vec![choice("accept"), choice("decline")],
+            subject: None,
+        }];
+    });
+    let renderer = crate::app::tests::headless_renderer();
+    let mut element = runtime.requests_view(true, 960.0, 900.0, None);
+    let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(960.0, 900.0));
+    operated(
+        &mut element,
+        &mut tree,
+        &node,
+        &renderer,
+        TextsAndProse::default(),
+    )
+    .0
+}
+
+/// Only a language cagents writes is markup. Whatever else a fence's line
+/// says, and a fence around nothing, is shown as it was sent.
+#[test]
+fn a_request_shows_its_text_whole() {
+    for description in [
+        "Continue?\n```production\nok\n```",
+        "Continue?\n```sh then restart\nok\n```",
+        "Continue?\n```text production\n```",
+        "Continue?\n```sh\n```",
+        "Continue?\n```\n  \n```",
+        "Continue?\n```production\nok",
+        "Continue?\n```production\nok\n```\nThen:\n```sh\nls\n```",
+        "Continue?\n\n```production\nfirst\n\nsecond\n```",
+        "```production\nok\n```",
+    ] {
+        let shown = request_texts(description);
+        assert!(
+            shown.iter().any(|text| text == description),
+            "{description:?}: {shown:?}"
+        );
+    }
+}
+
+/// A block whose fence names a language cagents writes, or none, is set
+/// apart without its fence, and holds everything down to the last one.
+#[test]
+fn a_request_sets_its_fenced_block_apart() {
+    for (description, block) in [
+        ("Continue?\n\n```sh\nls -a\n```", "ls -a"),
+        ("Continue?\n```diff\n-old\n+new\n```", "-old\n+new"),
+        ("Continue?\n```text\nname: a\n```", "name: a"),
+        ("Continue?\n``` SH \r\nls -a\n```", "ls -a"),
+        ("Continue?\n```\nls -a\n```", "ls -a"),
+        ("Continue?\n```sh\nls -a", "ls -a"),
+        ("Continue?\n```sh\necho ```", "echo ```"),
+        ("Continue?\n```text\n  a:\n    b\n```", "  a:\n    b"),
+        ("Continue?\r\n```text\r\n\r\n  a\r\n```\r\n", "  a"),
+        (
+            "Continue?\n```sh\nls\n```\nThen:\n```production\nrm a\n```",
+            "ls\n```\nThen:\n```production\nrm a",
+        ),
+    ] {
+        let shown = request_texts(description);
+        for part in ["Continue?", block] {
+            assert!(
+                shown.iter().any(|text| text == part),
+                "{description:?}: {shown:?}"
+            );
+        }
+    }
+}
+
+/// What comes with an authorization page is written out as a request is.
+#[test]
+fn an_authorization_page_spells_out_its_instructions() {
+    let (mut runtime, handle) = frame_cost::live_runtime(&[]);
+    publish_working(&mut runtime, &handle, |snapshot| {
+        snapshot.open_url = Some((
+            "https://example.com/authorize".into(),
+            "Sign in\u{200b} to go on".into(),
+        ));
+    });
+    let renderer = crate::app::tests::headless_renderer();
+    let mut element = view_at(&runtime, 960.0);
+    let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(960.0, 900.0));
+    let shown = operated(
+        &mut element,
+        &mut tree,
+        &node,
+        &renderer,
+        TextsAndProse::default(),
+    )
+    .0;
+    assert!(
+        shown.iter().any(|text| text == "Sign in\\u{200b} to go on"),
+        "{shown:?}"
+    );
+}
+
 fn choice(id: &str) -> chat::Choice {
     chat::Choice {
         id: id.into(),
@@ -14961,6 +15792,53 @@ fn switching_review_and_fork_popover_keeps_the_composer_visible_at_600px() {
     }
 }
 
+/// The keyboard stays in the `+` menu's search while the arrows mark a row,
+/// so the search names that row to a screen reader.
+#[test]
+fn the_composer_menu_search_names_the_marked_row_to_assistive_technologies() {
+    use iced_accessibility::{
+        A11yId, IdEq,
+        accesskit::{NodeId, Role},
+    };
+    let renderer = crate::app::tests::headless_renderer();
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.ready = true;
+    snapshot.commands = ["/review", "/status"]
+        .map(|name| chat::SlashCommand {
+            name: name.into(),
+            description: String::new(),
+        })
+        .into();
+    runtime.composer_actions = true;
+    runtime.composer_search_focused = true;
+    let row = runtime
+        .step_composer_menu(false, false, false)
+        .expect("a second row to mark");
+    let marked = {
+        let entries = runtime.composer_menu(false, false);
+        runtime.composer_menu_controls(&entries)[row].clone()
+    };
+    let marked = NodeId::from(A11yId::from(marked));
+    let mut menu = runtime.composer_menu_view(false, false);
+    let (tree, node) = laid_out(&mut menu, &renderer, iced::Size::new(500.0, 600.0));
+    let accessible = menu.as_widget().a11y_nodes(
+        iced::advanced::Layout::new(&node),
+        &tree,
+        iced::mouse::Cursor::Unavailable,
+    );
+    let search = a11y_nodes(&accessible)
+        .find(|node| node.node().role() == Role::EditableComboBox)
+        .expect("the search reads as a combo box");
+    assert_eq!(search.node().active_descendant(), Some(marked));
+    let id = A11yId::from(marked);
+    let option = a11y_nodes(&accessible)
+        .find(|node| IdEq::eq(node.id(), &id))
+        .expect("the marked row is in the tree");
+    assert_eq!(option.node().role(), Role::ListBoxOption);
+    assert_eq!(option.node().is_selected(), Some(true));
+}
+
 /// The composer is one row, `+ | draft | send | stop`, at every width.
 /// Send is offered only for a draft, and a busy conversation always
 /// offers Stop after it.
@@ -14991,7 +15869,7 @@ fn composer_is_one_row_and_offers_stop_while_busy_with_an_empty_draft() {
                             "Attach files and more actions",
                             "Message",
                             "Send message",
-                            "Cancel active turn",
+                            "Stop the turn",
                             "Send while it works",
                             "Send when it's done",
                         ]
@@ -15017,7 +15895,7 @@ fn composer_is_one_row_and_offers_stop_while_busy_with_an_empty_draft() {
                 let send = find("Send message")
                     .or_else(|| find("Send while it works"))
                     .or_else(|| find("Send when it's done"));
-                let stop = find("Cancel active turn");
+                let stop = find("Stop the turn");
                 let trailing = match (busy, draft.is_empty()) {
                     (false, true) => {
                         assert!(stop.is_none(), "{state}: idle has nothing to stop");
@@ -15127,17 +16005,17 @@ fn stop_says_which_subagents_keep_running() {
             });
         let nodes = described(&runtime);
         assert!(
-            nodes.iter().any(
-                |(label, description)| label.starts_with("Cancel active turn")
-                    && description.ends_with(says)
-            ),
+            nodes
+                .iter()
+                .any(|(label, description)| label.starts_with("Stop the turn")
+                    && description.ends_with(says)),
             "{nodes:?}"
         );
     }
 }
 
 /// Stop and Send now are the two ways to reach a working turn, and each
-/// says how it differs from the other: Stop cancels the turn and what it
+/// says how it differs from the other: Stop ends the turn and what it
 /// started, Send now cancels nothing.
 #[test]
 fn stop_and_send_now_each_say_what_the_other_does() {
@@ -15151,7 +16029,7 @@ fn stop_and_send_now_each_say_what_the_other_does() {
     let nodes = described(&runtime);
     let stop = nodes
         .iter()
-        .find(|(label, _)| label.starts_with("Cancel active turn"))
+        .find(|(label, _)| label.starts_with("Stop the turn"))
         .unwrap_or_else(|| panic!("Stop: {nodes:?}"));
     assert!(
         stop.1.ends_with(
@@ -15165,7 +16043,7 @@ fn stop_and_send_now_each_say_what_the_other_does() {
         .find(|(label, _)| label == "Send the queued message now")
         .unwrap_or_else(|| panic!("Send now: {nodes:?}"));
     assert!(
-        send_now.1.contains("keep running") && send_now.1.contains("Stop cancels the turn"),
+        send_now.1.contains("keep running") && send_now.1.contains("Stop ends the turn"),
         "{send_now:?}"
     );
 }
@@ -17227,6 +18105,7 @@ fn repeated_completions_are_distinct_options() {
     let row = completion::Candidate {
         kind: completion::Kind::Command,
         name: "review",
+        also: &[],
         insertion: Cow::Borrowed("/review"),
         description: "",
     };
@@ -17972,9 +18851,9 @@ fn a_stop_on_its_way_says_so_and_is_not_offered_again() {
                     node.is_disabled(),
                 )
             })
-            .find(|(label, _)| label.starts_with("Cancel active turn") || label == "Stopping…")
+            .find(|(label, _)| label.starts_with("Stop the turn") || label == "Stopping…")
     };
-    assert_eq!(stop(&app), Some(("Cancel active turn".into(), false)));
+    assert_eq!(stop(&app), Some(("Stop the turn".into(), false)));
     drop(app.handle_chat_ui(Action::Interrupt(target)));
     assert!(chat_runtime(&app, target.card).commands.stopping());
     assert_eq!(stop(&app), Some(("Stopping…".into(), true)));
@@ -18320,16 +19199,33 @@ fn succeeded_edits_appear_once_as_canonical_edit_cards_and_never_as_patch_blocks
     let (mut runtime, _handle) = frame_cost::live_runtime(&[read, edit.clone(), cmd]);
     runtime.tool_groups_expanded = true;
     let turn = &runtime.turns[0];
-    // The strip contains only non-carded steps (Read + Run); the edit lives
+    // The strip contains only the non-carded step (Read); the edit lives
     // solely in TurnPart::Edits with zero duplication.
     let strip_steps = runtime.strip_steps(turn);
-    assert_eq!(strip_steps.len(), 2);
+    assert_eq!(strip_steps.len(), 1);
     assert!(
         strip_steps
             .iter()
             .all(|placed| runtime.snapshot.items[placed.index].id != "e1")
     );
     assert!(runtime.turn_has_edits(turn));
+    // The command ran after the edit, so its row is drawn beneath the card.
+    let mut drawn = Vec::new();
+    for turn in runtime.turns.iter() {
+        runtime.for_each_turn_part(turn, |placement| {
+            if let Placement::Row(part, _) = placement {
+                drawn.push((runtime.turn_part_first(turn, part), part));
+            }
+        });
+    }
+    assert_eq!(
+        drawn,
+        [
+            (0, TurnPart::Steps),
+            (1, TurnPart::Edits),
+            (2, TurnPart::Steps)
+        ]
+    );
     // Even if `step_detail` is rendered for an ItemContent::Changes item,
     // the deleted plain-code-block "Patch" renderer is gone.
     let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
@@ -18892,6 +19788,65 @@ fn flat_single_step_with_thought_carries_open_state_when_second_step_arrives() {
     assert!(runtime.group_open(&runtime.turns[0]));
     assert!(runtime.steps_shown(&runtime.turns[0]));
     assert!(runtime.item_expanded("c1"));
+}
+
+/// A command Claude is still writing after an edit has no row until it is
+/// whole. The closing line says work is under way meanwhile, and leaves that
+/// to the row once there is one.
+#[test]
+fn the_closing_line_spins_for_a_command_with_no_row_yet() {
+    let item = |id: &str, content| chat::Item {
+        id: id.into(),
+        role: chat::Role::Assistant,
+        content,
+        started_at: None,
+        at: None,
+    };
+    let edit = item(
+        "e1",
+        ItemContent::Changes {
+            changes: vec![chat::FileChange {
+                path: "/project/src/a.rs".into(),
+                kind: chat::ChangeKind::Updated,
+                diff: "@@ -1,1 +1,2 @@\n fn a() {}\n+fn b() {}\n".into(),
+                lines: chat::LineOrigin::default(),
+                patch_too_large: false,
+            }],
+            status: chat::ToolStatus::Succeeded,
+        },
+    );
+    let (mut runtime, handle) = frame_cost::live_runtime(&[edit]);
+    for (written, directory, groups) in [("", "", 1), ("mak", "", 1), ("make", "/project", 2)] {
+        let mut snapshot = (*handle.snapshot()).clone();
+        snapshot.generation += 1;
+        snapshot.busy = true;
+        snapshot.items.truncate(1);
+        snapshot.items.push(Arc::new(item(
+            "c1",
+            ItemContent::Command {
+                label: String::new(),
+                command: written.into(),
+                working_directory: directory.into(),
+                action: chat::CommandAction::Run,
+                status: chat::ToolStatus::Running,
+                exit_code: None,
+                duration_ms: None,
+                output: String::new(),
+            },
+        )));
+        handle.publish_delta_snapshot_for_test(snapshot);
+        runtime.refresh();
+        preparation::drain_fixture(&mut runtime);
+        assert_eq!(runtime.turns.len(), groups, "{written}");
+        assert_eq!(runtime.work_shown(None), groups == 2, "{written}");
+        let (glyph, label) = runtime
+            .timeline_activity(false, None)
+            .expect("the agent is working");
+        let spins = runtime
+            .closing_line(glyph, label, false, None)
+            .is_some_and(|(lead, _)| lead == TurnStateGlyph::Spinner);
+        assert_eq!(spins, groups == 1, "{written}");
+    }
 }
 
 #[test]

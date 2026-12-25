@@ -516,6 +516,62 @@ fn an_unreadable_project_is_listed_but_takes_no_chat() {
     assert!(note(&app, card).contains("can't be read"));
 }
 
+/// A folder named as its project says nothing new. It is written where it
+/// tells two projects apart, where it has another name, where the search found
+/// the project by it, and in place of a project that can't be read.
+#[test]
+fn a_projects_folder_is_shown_where_its_name_does_not_say_it() {
+    let Fixture {
+        mut app,
+        shop,
+        card,
+        ..
+    } = new_chat();
+    add_project(&mut app, "docs", "/workspace/handbook");
+    let shown = |app: &Cagents, query: &str| {
+        let rows = app.scope_rows(chat_runtime(app, card), ScopeKind::Project);
+        rows.iter()
+            .map(|row| row.shown_detail(&rows, query).map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    let docs = Some("/workspace/handbook".to_owned());
+    assert_eq!(shown(&app, ""), [None, None, docs.clone()]);
+    assert_eq!(
+        shown(&app, "Web shop"),
+        [Some(API.into()), None, docs.clone()]
+    );
+    assert_eq!(
+        shown(&app, "workspace"),
+        [Some(API.into()), Some(SHOP.into()), docs.clone()]
+    );
+    let other = "/elsewhere/acme-api";
+    let namesake = add_project(&mut app, "acme-api", other);
+    assert_eq!(
+        shown(&app, ""),
+        [Some(API.into()), None, docs.clone(), Some(other.into())]
+    );
+    // Names that differ only in case are as hard to tell apart.
+    let cased = "/elsewhere/Acme-API";
+    app.sidebar_model
+        .projects
+        .retain(|project| project.id != namesake);
+    add_project(&mut app, "Acme-API", cased);
+    assert_eq!(
+        shown(&app, ""),
+        [Some(API.into()), None, docs.clone(), Some(cased.into())]
+    );
+    app.sidebar_model
+        .projects
+        .iter_mut()
+        .find(|project| project.id == shop)
+        .unwrap()
+        .unreachable = Some("gone".into());
+    assert_eq!(
+        shown(&app, "")[1].as_deref(),
+        Some("Can't be read right now")
+    );
+}
+
 #[test]
 fn a_long_project_list_is_searched_and_walked_by_keyboard() {
     let Fixture {
@@ -641,7 +697,7 @@ fn attachments_not_received_go_with_a_chat_to_another_project() {
     assert!(
         !app.notices
             .recent()
-            .any(|entry| entry.notice.message.contains("Unsent chat work kept"))
+            .any(|entry| entry.notice.message.contains("Resume chat"))
     );
 }
 

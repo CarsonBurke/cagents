@@ -55,6 +55,18 @@ impl Codex {
         }
     }
 
+    /// Has Codex end `turn` of this thread.
+    pub(super) fn send_interrupt(&mut self, turn: String, step: &mut Step) -> Result<(), String> {
+        self.call(
+            step,
+            "turn/interrupt",
+            json!({"threadId":self.thread,"turnId":turn}),
+            Pending::Interrupt(turn.clone()),
+        )?;
+        self.interrupted_turn = Some(turn);
+        Ok(())
+    }
+
     pub(super) fn confirmed_turn(&self) -> Option<&str> {
         self.turn_boundary
             .current()
@@ -1173,6 +1185,7 @@ impl Codex {
         self.queue_inputs.clear();
         self.queue_cursors.clear();
         self.queue_stale = false;
+        self.queue_empty = false;
         self.call(
             step,
             "thread/queue/list",
@@ -1403,6 +1416,7 @@ impl Codex {
         } else if self.queue_stale {
             self.read_queue(step)?;
         } else {
+            self.queue_empty = self.queue_listing.is_empty();
             self.submissions
                 .listed(std::mem::take(&mut self.queue_inputs));
             step.events
@@ -1568,6 +1582,21 @@ impl Codex {
         let cwd = self.cwd.clone();
         self.call(step, "skills/list", json!({"cwds":[cwd]}), Pending::Skills)
     }
+    /// The effort chosen with `model`, or the one its catalog entry names.
+    pub(super) fn chosen_reasoning(&self, model: &str) -> Option<String> {
+        self.reasoning
+            .clone()
+            .or_else(|| self.default_reasoning.get(model).cloned())
+    }
+    /// Says that the chosen model waits for a turn the reader starts.
+    pub(super) fn choice_waits(&self) -> Event {
+        Event::Status {
+            busy: self.activity.is_busy(),
+            detail:
+                "Model/reasoning selection will apply to your next new turn, not the running turn"
+                    .into(),
+        }
+    }
     /// Asks for the chosen model and effort in the running turn as well.
     ///
     /// The choice is staged for the next turn whatever comes of this: Codex
@@ -1581,10 +1610,7 @@ impl Codex {
         ) else {
             return;
         };
-        let reasoning = self
-            .reasoning
-            .clone()
-            .or_else(|| self.default_reasoning.get(&model).cloned());
+        let reasoning = self.chosen_reasoning(&model);
         // Codex reads no effort as the one the turn has, so a default it
         // hasn't named can't be asked for.
         if reasoning.is_none()

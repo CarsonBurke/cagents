@@ -999,7 +999,7 @@ impl Runtime {
             queued
                 .admission
                 .as_ref()
-                .map(|hold| hold.waiting())
+                .map(|hold| (hold.waiting(), hold.reason()))
                 .hash(&mut hasher);
             self.is_draft().hash(&mut hasher);
             self.snapshot.ready.hash(&mut hasher);
@@ -2132,6 +2132,27 @@ mod tests {
             scans_before,
             "steady idle frames must skip Anchored::layout's full ItemBounds scan"
         );
+    }
+
+    #[test]
+    fn a_pass_that_changes_nothing_keeps_the_fast_path() {
+        fn draw(runtime: &Runtime) -> (usize, usize) {
+            let shortcuts = crate::settings::KeyboardShortcuts::default();
+            let renderer = crate::app::tests::headless_renderer();
+            let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(720.0, 600.0));
+            let mut element = super::super::tests::view_with(runtime, &shortcuts, 720.0);
+            let mut tree = Tree::new(&element);
+            let _ = element
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &limits);
+            let memo = runtime.transcript_memo.borrow();
+            (memo.turn_rebuilds, memo.fast_hits)
+        }
+        let (mut runtime, _handle) = frame_cost::live_runtime(&seeded_turns(8));
+        let (rebuilds, hits) = draw(&runtime);
+        let snapshot = runtime.snapshot.clone();
+        drop(runtime.prepare_transcript_cache(&snapshot));
+        assert_eq!(draw(&runtime), (rebuilds, hits + 1));
     }
 
     #[test]
@@ -3548,6 +3569,31 @@ mod tests {
             super::transcript_subtree_retained_builds() - before,
             1,
             "replacing queued LocalPrompt must invalidate RetainedSubtree"
+        );
+
+        // A held message comes to say why it waits, and nothing else moves.
+        let hold = |runtime: &Runtime, reason| {
+            super::super::super::held_first_send::Hold::for_test(runtime.session.clone(), reason)
+        };
+        let waiting = hold(&runtime, None);
+        runtime.queued.as_mut().unwrap().admission = Some(waiting);
+        {
+            let mut elem = super::super::tests::view_with(&runtime, &shortcuts, 720.0);
+            tree.diff(elem.as_widget_mut());
+            let _ = elem.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        }
+        let before = super::transcript_subtree_retained_builds();
+        let explained = hold(&runtime, Some("This channel is taking a while to load."));
+        runtime.queued.as_mut().unwrap().admission = Some(explained);
+        {
+            let mut elem = super::super::tests::view_with(&runtime, &shortcuts, 720.0);
+            tree.diff(elem.as_widget_mut());
+            let _ = elem.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        }
+        assert_eq!(
+            super::transcript_subtree_retained_builds() - before,
+            1,
+            "a held message's new reason must invalidate RetainedSubtree"
         );
     }
 

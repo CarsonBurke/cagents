@@ -2122,7 +2122,7 @@ fn the_keyboard_scrolls_the_list_it_builds_to_the_selection() {
         press(&mut app, keyboard::key::Named::PageDown);
     }
     let selected = app.resume_ui.selected_index();
-    assert_eq!(selected, 320);
+    assert_eq!(selected, 40 * view::ROWS.page(viewport));
     let scroll = app.resume_ui.results.offset();
     let top = view::ROWS.top(selected);
     assert!(
@@ -2326,6 +2326,7 @@ fn preparation_rechecks_a_conversation_opened_while_waiting() {
         closed_at_unix_ms: unix_millis(),
         ..Default::default()
     };
+    closed_with(&mut app, &entry, "");
     Arc::make_mut(&mut app.durable)
         .kept_chat_drafts
         .insert(source, kept);
@@ -2363,7 +2364,7 @@ fn preparation_rechecks_a_conversation_opened_while_waiting() {
     assert!(!app.chat_start_began(card));
     assert!(!app.chat_close_owned(existing));
     // The placeholder was never the conversation's pane: there is nothing
-    // of it to reopen, and the kept draft stays where it was.
+    // of it to reopen, and it keeps no draft of its own.
     assert!(
         app.recently_closed
             .iter()
@@ -2393,18 +2394,17 @@ fn preparation_rechecks_a_conversation_opened_while_waiting() {
     )));
     drop(app.update(Message::CommitClose(repeated)));
     assert_eq!(app.chat_waiting_to_save(existing).messages, [still_held]);
+    // The person asked for this chat, so what they had not sent in it is in
+    // the pane they were taken to, once and in the order it was written.
     assert_eq!(
         app.chat_composer_text(existing).unwrap().trim(),
-        "Held text\nAlready working here"
+        "Unsent question\nHeld text\nAlready working here"
     );
     assert_eq!(
         app.persistent_workspace().chat_draft_attachments[&existing],
         unseen.attachments
     );
-    assert_eq!(
-        app.durable.kept_chat_drafts[&source].text,
-        "Unsent question"
-    );
+    assert!(app.durable.kept_chat_drafts[&source].text.is_empty());
 }
 
 #[test]
@@ -2856,6 +2856,55 @@ fn direct_history_resume_starts_an_ordinary_successor_when_the_local_daemon_is_s
             assert!(app.reopen_failed(card), "{case}");
             assert!(!app.chat_start_began(card), "{case}");
         }
+    }
+}
+
+/// Reopening a chat whose agent the service may still hold starts a stopped
+/// service on this computer. A device's service isn't this one's to start.
+#[test]
+fn a_kept_chat_reopened_while_the_local_service_is_stopped_starts_it() {
+    for local in [true, false] {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = crate::daemon::RuntimePaths {
+            directory: directory.path().into(),
+            socket: directory.path().join("daemon.sock"),
+            lock: directory.path().join("cagentsd.lock"),
+        };
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        drop(app.resume_saved_conversation(retained(directory.path())));
+        let (card, _) = reopening(&app);
+        assert!(!app.resume_ui.reopening[&card].direct_history);
+
+        let (asked, started) = std::sync::mpsc::channel();
+        let expected = paths.socket.clone();
+        let task = app.prepare_reopening_at(
+            card,
+            move || Ok((paths.socket.clone(), local.then_some(paths))),
+            move |socket| {
+                asked.send(socket.to_path_buf()).unwrap();
+                Err("The service did not start".into())
+            },
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut output = iced::runtime::task::into_stream(task).unwrap();
+        let message = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), output.next())
+                .await
+                .unwrap()
+                .unwrap()
+        });
+        let iced::runtime::Action::Output(cosmic::Action::App(Message::ResumeConversation(action))) =
+            message
+        else {
+            panic!("expected the result of the preparation");
+        };
+        drop(app.update_resume(action));
+        assert_eq!(started.try_recv().ok(), local.then_some(expected));
+        assert!(app.reopen_failed(card));
+        assert!(!app.chat_start_began(card));
     }
 }
 
@@ -3341,10 +3390,11 @@ fn the_keyboard_reaches_every_row() {
         (0..120).map(|_| saved(directory.path())).collect(),
     );
     assert_eq!(app.resume_ui.visible.len(), 120);
-    for _ in 0..12 {
+    let page = view::ROWS.page(view::FIRST_VIEW);
+    for _ in 0..10 {
         press(&mut app, Named::PageDown);
     }
-    assert_eq!(app.resume_ui.selected_index(), 12 * PAGE_STEP);
+    assert_eq!(app.resume_ui.selected_index(), 10 * page);
     while app.resume_ui.selected_index() < 110 {
         press(&mut app, Named::ArrowDown);
     }
@@ -3353,10 +3403,18 @@ fn the_keyboard_reaches_every_row() {
     }
     assert_eq!(app.resume_ui.selected_index(), 119, "and stops at the last");
     press(&mut app, Named::PageUp);
-    assert_eq!(app.resume_ui.selected_index(), 119 - PAGE_STEP);
+    assert_eq!(app.resume_ui.selected_index(), 119 - page);
     press(&mut app, Named::ArrowDown);
     press(&mut app, Named::ArrowUp);
-    assert_eq!(app.resume_ui.selected_index(), 119 - PAGE_STEP);
+    assert_eq!(app.resume_ui.selected_index(), 119 - page);
+    // With nothing typed, Home and End are the list's; with text, the field's.
+    press(&mut app, Named::Home);
+    assert_eq!(app.resume_ui.selected_index(), 0);
+    press(&mut app, Named::End);
+    assert_eq!(app.resume_ui.selected_index(), 119);
+    app.resume_ui.query = "typed".into();
+    press(&mut app, Named::Home);
+    assert_eq!(app.resume_ui.selected_index(), 119);
 }
 
 /// Focus stays in the search while the keys move the selection, so the
@@ -3447,7 +3505,10 @@ fn the_search_names_the_chosen_conversation_to_assistive_technologies() {
     press(&mut app, Named::PageDown);
     press(&mut app, Named::PageDown);
     press(&mut app, Named::ArrowDown);
-    assert_eq!(app.resume_ui.selected_index(), 2 * PAGE_STEP + 1);
+    assert_eq!(
+        app.resume_ui.selected_index(),
+        2 * view::ROWS.page(400.0) + 1
+    );
     check(&app);
 }
 
@@ -3607,6 +3668,141 @@ fn an_empty_list_denies_no_chat_while_chats_are_still_being_read() {
     assert_eq!(app.resume_empty_reason(), "No chats match “zzzz”.");
     let _ = app.update_resume(Action::Query(String::new()));
     assert_eq!(app.resume_empty_reason(), "No chats in shop yet.");
+}
+
+/// Choosing a chat that runs in a terminal of this window goes to that
+/// terminal, so its row says it is open, however the row was found. One whose
+/// agent ended there is not.
+#[test]
+fn a_chat_running_in_a_terminal_here_is_listed_as_open() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let entry = saved(directory.path());
+    let mut seed = entry.session.clone();
+    seed.launch.session_id = None;
+    let mut transcript = found(directory.path(), "Found", 5);
+    let mut summary = (*transcript.summary).clone();
+    summary.id = entry.session.launch.session_id.clone().unwrap();
+    transcript.summary = Arc::new(summary);
+    let recipe = entry.session.launch.terminal_recipe().unwrap();
+    let source = crate::app::terminal_session_with_id(recipe, TerminalId::new());
+    drop(app.insert_terminal_card(source, None));
+    let terminal = app.workspace.focused().unwrap();
+    app.cards.insert(terminal, CardRuntime::Completed);
+    app.set_presence(terminal, Exposure::Visible, Residency::Hibernated);
+
+    for ended in [false, true] {
+        if ended {
+            let CardKind::Terminal(session) = &mut app.card_state_mut(terminal).unwrap().kind
+            else {
+                unreachable!();
+            };
+            session.continuity = TerminalContinuity::Exited {
+                last_exit: crate::model::TerminalExit {
+                    code: Some(0),
+                    signal: None,
+                    occurred_at_unix_ms: 1,
+                },
+            };
+        }
+        assert_eq!(
+            app.existing_conversation_card(&entry.session, None),
+            (!ended).then_some(terminal)
+        );
+        for from_history in [false, true] {
+            let generation = reopen(&mut app);
+            let entries = if from_history {
+                Vec::new()
+            } else {
+                vec![entry.clone()]
+            };
+            let _ = app.update_resume(Action::Indexed(
+                generation,
+                Progress::saved(entries, vec![seed.clone()]),
+            ));
+            if from_history {
+                let _ = app.update_resume(Action::Indexed(
+                    generation,
+                    Progress::Found {
+                        conversations: vec![transcript.clone()],
+                        titles: Vec::new(),
+                        matched: Vec::new(),
+                        read: 1,
+                    },
+                ));
+            }
+            let [row] = &app.resume_ui.rows[..] else {
+                panic!("one row lists the chat")
+            };
+            assert_eq!(row.open, !ended, "from history: {from_history}");
+            assert!(!row.elsewhere);
+        }
+    }
+}
+
+/// Choosing a chat whose waiting messages were kept opens them as a new draft,
+/// so its row doesn't say open while a terminal runs the conversation itself.
+#[test]
+fn a_kept_queue_is_not_listed_as_open_beside_its_running_terminal() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let kept = retained(directory.path());
+    let queued = chat::QueuedMessage::new("archived".into(), "Review the saved change".into());
+    assert!(app.keep_reopened_queue(
+        kept.card,
+        &kept.session,
+        &chat::ExitedQueue {
+            messages: vec![queued],
+            account_scope: None,
+            confirmed_session: kept.session.launch.session_id.clone(),
+        },
+    ));
+    let ordinary = saved(directory.path());
+    let recipe = ordinary.session.launch.terminal_recipe().unwrap();
+    let source = crate::app::terminal_session_with_id(recipe, TerminalId::new());
+    drop(app.insert_terminal_card(source, None));
+    let terminal = app.workspace.focused().unwrap();
+    app.cards.insert(terminal, CardRuntime::Completed);
+    app.set_presence(terminal, Exposure::Visible, Residency::Hibernated);
+
+    let mut seed = ordinary.session.clone();
+    seed.launch.session_id = None;
+    let generation = reopen(&mut app);
+    let _ = app.update_resume(Action::Indexed(
+        generation,
+        Progress::saved(vec![kept.clone(), ordinary.clone()], vec![seed]),
+    ));
+    let open = |card| {
+        app.resume_ui
+            .rows
+            .iter()
+            .find(|row| row.card == card)
+            .expect("both are listed")
+            .open
+    };
+    assert!(!open(kept.card));
+    assert!(open(ordinary.card));
+}
+
+/// Two chats in one folder that their agent hasn't named are two chats:
+/// reopening one never goes to the other.
+#[test]
+fn an_unnamed_chat_is_open_only_in_its_own_pane() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let open = super::super::chat_ui::tests::live_chat_in(
+        &mut app,
+        Provider::Claude,
+        directory.path(),
+        None,
+    );
+    let CardKind::Chat(unnamed) = app.card_state(open).unwrap().kind.clone() else {
+        unreachable!()
+    };
+    assert_eq!(app.existing_conversation_card(&unnamed, None), Some(open));
+    let mut other = unnamed;
+    other.id = TerminalId::new();
+    assert_eq!(app.existing_conversation_card(&other, None), None);
 }
 
 /// Resuming a chat another window has open is refused, so its row says where
@@ -3771,7 +3967,7 @@ fn a_chosen_loose_match_stays_chosen_when_a_chat_with_the_word_arrives() {
     assert_eq!(app.resume_ui.counts, [0, 1, 1]);
 
     arrives(&mut app, row(here, "Open a prt file", 4));
-    assert_eq!(listed(&app), ["Open a prt file", "Part of the plan"]);
+    assert_eq!(listed(&app), ["Part of the plan", "Open a prt file"]);
     assert_eq!(chosen(&app), "Part of the plan");
     assert_eq!(app.resume_ui.counts, [0, 2, 2]);
 
@@ -3823,6 +4019,8 @@ fn hears(app: &mut Cagents, heard: Vec<Heard>, reading: bool) {
         failed: false,
     };
     let question = app.resume_ui.listening.question();
+    // As if the list had been looked at since the last answer.
+    app.resume_ui.top = None;
     let _ = app.update_resume(Action::Heard(question, Ok(messages)));
 }
 
@@ -3874,6 +4072,122 @@ fn a_chat_is_found_by_what_was_said_in_the_middle_of_it() {
     assert!(listed(&app).is_empty());
     let _ = app.update_resume(Action::Query(String::new()));
     assert_eq!(listed(&app), ["Sweep warnings", "Port a rewrite"]);
+}
+
+/// A chat opens at the words that were said in it. Its title and place are
+/// not in its messages, so their words would find nothing there.
+#[test]
+fn a_chat_is_opened_at_the_words_said_in_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = searching(directory.path(), &["Port a rewrite"]);
+    let words = |app: &Cagents| {
+        let search = Search::of(&app.resume_ui)?;
+        search.words_said(&app.resume_ui.rows[0])
+    };
+    assert_eq!(words(&app), None);
+    let line = "The marmalade clause fails";
+    let (first, last) = ("Here the marmalade is missing", "and a clause is left over");
+    for (query, lines, together, opens_at) in [
+        (
+            "Marmalade  clause",
+            vec![line],
+            true,
+            Some("Marmalade clause"),
+        ),
+        (
+            "clause marmalade",
+            vec![line],
+            true,
+            Some("clause marmalade"),
+        ),
+        // Lines of one long message, then of two messages.
+        (
+            "marmalade clause",
+            vec![first, last],
+            true,
+            Some("marmalade clause"),
+        ),
+        (
+            "marmalade left",
+            vec![first, last],
+            false,
+            Some("marmalade"),
+        ),
+        ("port marmalade", vec![line], false, Some("marmalade")),
+        ("port rewrite", vec![line], false, None),
+        ("claude", vec![line], false, None),
+    ] {
+        let _ = app.update_resume(Action::Query(query.into()));
+        let mut told = said_in(&app, "Port a rewrite", 0, "");
+        told.whole = false;
+        told.together = together;
+        told.passages = lines
+            .iter()
+            .map(|&text| Passage {
+                by_reader: false,
+                text: text.into(),
+            })
+            .collect();
+        hears(&mut app, vec![told], false);
+        assert_eq!(words(&app).as_deref(), opens_at, "{query} in {lines:?}");
+    }
+}
+
+/// The picked chat goes to those words once it shows its messages, and only
+/// the once. Opening the picker again gives that up.
+#[test]
+fn a_picked_chat_goes_to_what_it_was_found_by_once_it_shows() {
+    use super::super::chat_ui::tests::live_chat_in;
+    use super::super::chat_ui::{found_for_test, show_chat_snapshot_for_test};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let mut entry = saved(directory.path());
+    let conversation = entry.session.launch.session_id.clone().unwrap();
+    let card = live_chat_in(
+        &mut app,
+        Provider::Claude,
+        directory.path(),
+        Some(&conversation),
+    );
+    let CardKind::Chat(session) = &app.card_state(card).unwrap().kind else {
+        panic!("the chat is open");
+    };
+    entry.session = session.clone();
+    let title = entry.title.clone();
+    app.resume_ui.open = true;
+    list(&mut app, 0, vec![entry]);
+    let _ = app.update_resume(Action::Query("marmalade".into()));
+    let told = said_in(&app, &title, 1, "The marmalade clause fails");
+    hears(&mut app, vec![told], false);
+    drop(app.update_resume(Action::Submit));
+    assert!(!app.resume_ui.open);
+
+    // It has nothing to look through yet.
+    drop(app.arrive_from_resume());
+    assert_eq!(found_for_test(&app, card), None);
+    assert!(app.resume_ui.destination.is_some());
+
+    let shown = |text: &str| chat::Snapshot {
+        ready: true,
+        session_id: Some(conversation.clone()),
+        items: vec![Arc::new(chat::Item {
+            id: "said".into(),
+            role: chat::Role::Assistant,
+            content: chat::ItemContent::Text {
+                text: text.into(),
+                thinking: false,
+                phase: chat::Phase::Final,
+            },
+            at: None,
+            started_at: None,
+        })],
+        ..chat::Snapshot::default()
+    };
+    show_chat_snapshot_for_test(&mut app, card, shown("The marmalade clause fails"));
+    drop(app.arrive_from_resume());
+    assert_eq!(found_for_test(&app, card), Some("marmalade"));
+    assert!(app.resume_ui.destination.is_none());
 }
 
 /// More is found while the daemon still reads, but the chat the reader has
@@ -3948,6 +4262,66 @@ fn an_answer_ranks_the_chats_around_the_one_highlighted() {
     hears(&mut app, vec![late], false);
     assert_eq!(listed(&app), [titles[1], titles[2], titles[0]]);
     assert_eq!(chosen(&app), titles[1]);
+
+    // Nor does a better match move it that is read, or listed by an agent,
+    // after that.
+    let selected = app.resume_ui.selection_to_keep();
+    let found = found(directory.path(), "Claude's settings", 200);
+    let row = Row::found(found, Provider::Claude, String::new(), "project".into());
+    app.resume_ui.rows.push(row);
+    app.resume_rows_changed(selected);
+    assert_eq!(
+        listed(&app),
+        [titles[1], "Claude's settings", titles[2], titles[0]]
+    );
+    assert_eq!(chosen(&app), titles[1]);
+}
+
+/// Transcripts are read, and agents list their chats, on their own time. Once
+/// the reader can have looked at the list, a better match among those comes
+/// after the row they see highlighted, though they chose none.
+#[test]
+fn a_chat_read_later_leaves_the_highlighted_one_on_top() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = searching(directory.path(), &["Port a rewrite"]);
+    app.resume_ui.seeds = Arc::from([saved(directory.path()).session]);
+    app.resume_ui.seed_accounts = vec![String::new()];
+    app.resume_ui.seed_homes = vec![(Account::system(Provider::Claude), None)];
+    let generation = app.resume_ui.generation;
+    let read = |app: &mut Cagents, title: &str, at| {
+        let _ = app.update_resume(Action::Indexed(
+            generation,
+            Progress::Found {
+                conversations: vec![found(directory.path(), title, at)],
+                titles: Vec::new(),
+                matched: Vec::new(),
+                read: 1,
+            },
+        ));
+    };
+    for query in ["claude", "c"] {
+        let _ = app.update_resume(Action::Query(query.into()));
+        assert!(app.resume_ui.listening.typed.is_some());
+    }
+    let _ = app.update_resume(Action::Query("claude".into()));
+    // At once, however slow the test runs.
+    app.resume_ui.listening.typed = Some(Instant::now() + std::time::Duration::from_secs(60));
+    read(&mut app, "Claude's settings", 200);
+    assert_eq!(listed(&app), ["Claude's settings", "Port a rewrite"]);
+
+    // One just listed has not been looked at, whenever they typed.
+    app.resume_ui.listening.typed = None;
+    app.resume_ui.top.as_mut().unwrap().1 = Instant::now() + std::time::Duration::from_secs(60);
+    read(&mut app, "Claude", 300);
+    assert_eq!(listed(&app)[0], "Claude");
+
+    app.resume_ui.top = None;
+    read(&mut app, "Claude 5", 400);
+    assert_eq!(
+        listed(&app),
+        ["Claude", "Claude 5", "Claude's settings", "Port a rewrite"]
+    );
+    assert_eq!(app.resume_ui.selected_row().unwrap().title, "Claude");
 }
 
 /// What was found stays listed while the daemon can't be asked.
@@ -4396,7 +4770,9 @@ fn an_agent_lists_its_conversations_and_says_which_are_held() {
     // Active this very moment, but held by nothing: no warning.
     assert_eq!(
         resume_warning(&state.rows[0], now, false).as_deref(),
-        Some("Antigravity has it open in another window or terminal now.")
+        Some(
+            "Antigravity is using this chat now, perhaps in another terminal. Resuming it may not work until that ends."
+        )
     );
     assert_eq!(resume_warning(&state.rows[1], now, false), None);
     let outside = state.rows[0].card;
@@ -4676,4 +5052,492 @@ fn pointing_at_a_row_selects_it_and_leaving_keeps_preview_and_highlight_together
         crate::app::terminal_output_tests::projections(),
         projections
     );
+}
+
+/// Lists what `app` keeps, as opening the picker does, up to the providers'
+/// own histories.
+fn list_kept(app: &mut Cagents) {
+    app.resume_ui.open = true;
+    let task = app.list_conversations(None);
+    let generation = app.resume_ui.generation;
+    let mut actions = cosmic::iced::runtime::task::into_stream(task).unwrap();
+    loop {
+        let action = cosmic::iced::futures::executor::block_on(actions.next())
+            .expect("the listing says how much there is to read");
+        let cosmic::iced::runtime::Action::Output(cosmic::Action::App(
+            Message::ResumeConversation(Action::Indexed(_, progress)),
+        )) = action
+        else {
+            continue;
+        };
+        let progress = match progress {
+            Progress::Counted(_) => break,
+            // Without seeds no agent is asked for its conversations.
+            Progress::Saved { entries, error, .. } => Progress::Saved {
+                entries,
+                seeds: Arc::from([]),
+                homes: Vec::new(),
+                error,
+            },
+            progress => progress,
+        };
+        drop(app.update_resume(Action::Indexed(generation, progress)));
+    }
+    drop(app.update_resume(Action::Indexed(generation, Progress::Finished)));
+}
+
+/// A closed chat of `app` with `text` kept for it.
+fn closed_with(app: &mut Cagents, entry: &SavedConversation, text: &str) {
+    let durable = Arc::make_mut(&mut app.durable);
+    durable.cards.push(CardState {
+        id: entry.card,
+        generation: durable.generation,
+        title: entry.title.clone(),
+        width_fraction: 0.5,
+        existence: project_ui::removed_existence("closed by user"),
+        kind: CardKind::Chat(entry.session.clone()),
+    });
+    if !text.is_empty() {
+        durable.kept_chat_drafts.insert(
+            entry.card,
+            crate::model::KeptChatDraft {
+                text: text.into(),
+                closed_at_unix_ms: unix_millis(),
+                ..Default::default()
+            },
+        );
+    }
+}
+
+fn never_started(directory: &Path) -> SavedConversation {
+    let mut entry = saved(directory);
+    entry.session.launch.session_id = None;
+    entry.session.proof = None;
+    entry.title = "New chat".into();
+    assert!(entry.session.is_unstarted());
+    entry
+}
+
+fn row_label(app: &Cagents, card: CardId) -> Option<&'static str> {
+    let row = app.resume_ui.rows.iter().find(|row| row.card == card)?;
+    app.row_state(row).map(|(label, _)| label)
+}
+
+#[test]
+fn a_closed_chat_says_it_has_an_unsent_message_and_is_found_by_its_words() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let entry = saved(directory.path());
+    closed_with(&mut app, &entry, "Ask about the zeppelin invoice");
+    // The same conversation, closed again later with nothing unsent.
+    let again = SavedConversation {
+        card: CardId::new(),
+        ..entry.clone()
+    };
+    closed_with(&mut app, &again, "");
+
+    list_kept(&mut app);
+    assert_eq!(app.resume_ui.rows.len(), 1, "one conversation is one row");
+    assert_eq!(row_label(&app, entry.card), Some("Unsent message"));
+    assert_eq!(app.resume_ui.rows[0].title, entry.title);
+    let _ = app.update_resume(Action::Query("ZEPPELIN".into()));
+    assert_eq!(app.resume_ui.visible.len(), 1);
+
+    drop(app.update_resume(Action::Resume(entry.card)));
+    let card = app.workspace.focused().unwrap();
+    assert_eq!(
+        app.held_chat_draft(card).map(str::trim),
+        Some("Ask about the zeppelin invoice")
+    );
+    assert!(app.kept_chat_entry(entry.card).is_none());
+}
+
+/// A chat found by what it had not sent stays where it was left: its words
+/// are in the composer, and those a sent message shares aren't what was
+/// looked for.
+#[test]
+fn a_chat_found_by_its_unsent_words_opens_at_no_message() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let entry = saved(directory.path());
+    closed_with(&mut app, &entry, "Ask about the zeppelin invoice");
+    list_kept(&mut app);
+    for (query, opens_at) in [
+        ("about the zeppelin", None),
+        ("the parser path invoice", Some("the parser path")),
+    ] {
+        let _ = app.update_resume(Action::Query(query.into()));
+        let mut told = said_in(&app, &entry.title, 0, "The parser takes another path");
+        told.whole = false;
+        told.together = false;
+        hears(&mut app, vec![told], false);
+        let search = Search::of(&app.resume_ui).unwrap();
+        let words = search.words_said(&app.resume_ui.rows[0]);
+        assert_eq!(words.as_deref(), opens_at, "{query}");
+    }
+}
+
+#[test]
+fn chats_never_started_are_rows_that_open_with_their_text_unsent() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let first = never_started(directory.path());
+    let second = never_started(directory.path());
+    closed_with(&mut app, &first, "\n  Plan the garden\nthen the shed");
+    closed_with(&mut app, &second, "Compare the two quotes");
+    // Nothing was kept for this one, so there is nothing to list.
+    closed_with(&mut app, &never_started(directory.path()), "");
+
+    list_kept(&mut app);
+    let mut titles: Vec<_> = app
+        .resume_ui
+        .rows
+        .iter()
+        .map(|row| row.title.as_str())
+        .collect();
+    titles.sort_unstable();
+    assert_eq!(titles, ["Compare the two quotes", "Plan the garden"]);
+    assert_eq!(row_label(&app, first.card), Some("Unsent message"));
+
+    drop(app.update_resume(Action::Resume(first.card)));
+    let card = app.workspace.focused().unwrap();
+    assert_eq!(
+        app.chat_composer_text(card).unwrap().trim(),
+        "Plan the garden\nthen the shed"
+    );
+    assert!(!app.chat_start_began(card), "nothing is sent or started");
+    assert!(app.kept_chat_entry(first.card).is_none());
+    assert!(app.kept_chat_entry(second.card).is_some());
+
+    // The other one still opens as itself beside the one just reopened.
+    list_kept(&mut app);
+    assert_eq!(row_label(&app, first.card), None);
+    drop(app.update_resume(Action::Resume(second.card)));
+    let other = app.workspace.focused().unwrap();
+    assert_ne!(other, card);
+    assert_eq!(
+        app.chat_composer_text(other).unwrap().trim(),
+        "Compare the two quotes"
+    );
+}
+
+#[test]
+fn unsent_text_opens_in_the_open_project_once_its_folder_is_gone() {
+    let root = tempfile::tempdir().unwrap();
+    let gone = root.path().join("gone");
+    let here = root.path().join("here");
+    std::fs::create_dir(&here).unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let entry = saved(&gone);
+    closed_with(&mut app, &entry, "Text from the removed folder");
+
+    app.active_workspace = None;
+    list_kept(&mut app);
+    assert!(app.resume_ui.missing.contains(&gone));
+    let row = &app.resume_ui.rows[0];
+    assert_eq!(
+        resume_warning(row, unix_millis(), true).as_deref(),
+        Some("Its folder no longer exists, so its unsent message opens in a new chat.")
+    );
+    drop(app.update_resume(Action::Resume(entry.card)));
+    assert!(app.resume_ui.open && app.resume_ui.error.is_some());
+    assert!(app.kept_chat_entry(entry.card).is_some(), "still kept");
+
+    app.active_workspace = Some(here.clone());
+    drop(app.update_resume(Action::Resume(entry.card)));
+    let card = app.workspace.focused().unwrap();
+    assert_eq!(
+        app.chat_composer_text(card).unwrap().trim(),
+        "Text from the removed folder"
+    );
+    assert_eq!(
+        saved_chat(&app, card)
+            .unwrap()
+            .launch
+            .recipe
+            .working_directory,
+        here
+    );
+    assert!(!app.chat_start_began(card));
+}
+
+#[test]
+fn unsent_text_stays_kept_while_the_agent_of_a_gone_folder_would_not_stop() {
+    use super::super::chat_ui::tests::{live_chat_in, write};
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let [runtime, checkout, here] = ["runtime", "checkout", "here"].map(|name| root.join(name));
+    for path in [&runtime, &checkout, &here] {
+        std::fs::create_dir(path).unwrap();
+    }
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.worktree_protections.use_fixture_runtime(runtime);
+    let card = live_chat_in(
+        &mut app,
+        Provider::Claude,
+        &checkout,
+        Some("7c50b3a3-6f7c-4a41-b4f9-cab5307e692a"),
+    );
+    write(&mut app, card, "Only once");
+    drop(app.update(Message::CloseCard(card)));
+    let stop = app.background_close_for_test(card).unwrap();
+    drop(app.update(Message::ChatUi(chat_ui::Action::Retired(
+        stop,
+        Err("Stop was refused".into()),
+    ))));
+    std::fs::remove_dir(&checkout).unwrap();
+    app.active_workspace = Some(here);
+
+    list_kept(&mut app);
+    assert_eq!(row_label(&app, card), Some("Unsent message"));
+    let shown = picker_texts(&mut app, 1100.0).join("\n");
+    assert!(
+        shown.contains("opens read-only. Its unsent message stays kept."),
+        "{shown}"
+    );
+    assert!(!shown.contains("opens in a new chat"), "{shown}");
+
+    drop(app.update_resume(Action::Resume(card)));
+    let reader = app.workspace.focused().unwrap();
+    assert_ne!(reader, card);
+    assert!(
+        app.durable.local_only_cards.contains(&reader),
+        "it opened to read"
+    );
+    assert_eq!(app.held_chat_draft(reader), None);
+    assert_eq!(app.durable.kept_chat_drafts[&card].text, "Only once");
+}
+
+/// What the picker says on screen in a window `width` wide.
+fn picker_texts(app: &mut Cagents, width: f32) -> Vec<String> {
+    (app.window_geometry.width, app.window_geometry.height) = (width, 900.0);
+    super::super::chat_ui::tests::texts(
+        app.resume_dialog().expect("the picker is open"),
+        iced::Size::new(width, 900.0),
+    )
+}
+
+fn count_of(shown: &[String], said: &str) -> usize {
+    shown.iter().filter(|text| text.contains(said)).count()
+}
+
+/// The row says that a message was not sent, and the preview, or the lines
+/// under a narrow list, shows the message without saying either again.
+#[test]
+fn an_unsent_message_is_said_once_beside_its_row() {
+    let directory = tempfile::tempdir().unwrap();
+    for (entry, wide, narrow, new_chat) in [
+        // Listed by how its message begins, with all of it in the preview.
+        (never_started(directory.path()), 2, 1, 1),
+        (saved(directory.path()), 1, 1, 0),
+    ] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        closed_with(&mut app, &entry, "Plan the garden\nthen the shed");
+        list_kept(&mut app);
+        let shown = picker_texts(&mut app, 1100.0);
+        assert_eq!(count_of(&shown, "Unsent message"), 1, "{shown:?}");
+        assert_eq!(count_of(&shown, "Plan the garden"), wide, "{shown:?}");
+        assert_eq!(count_of(&shown, "then the shed"), 1, "{shown:?}");
+        assert_eq!(count_of(&shown, "New chat"), new_chat, "{shown:?}");
+        let shown = picker_texts(&mut app, 600.0);
+        assert_eq!(count_of(&shown, "Unsent message"), 1, "{shown:?}");
+        assert_eq!(count_of(&shown, "Plan the garden"), narrow, "{shown:?}");
+    }
+}
+
+#[test]
+fn unsent_text_past_its_time_is_not_offered() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let old = never_started(directory.path());
+    closed_with(&mut app, &old, "Too old");
+    Arc::make_mut(&mut app.durable)
+        .kept_chat_drafts
+        .get_mut(&old.card)
+        .unwrap()
+        .closed_at_unix_ms = unix_millis() - crate::model::KeptChatDraft::RETENTION_MS - 1;
+
+    list_kept(&mut app);
+    assert!(app.resume_ui.rows.is_empty());
+}
+
+/// What was written in a pane closed here is found on the row of the pane
+/// that has the chat now, even where `/resume` was typed in that one, and
+/// going there brings it back.
+#[test]
+fn unsent_text_of_a_chat_open_again_is_found_on_its_row() {
+    use super::super::chat_ui::tests::live_chat_in;
+
+    let directory = tempfile::tempdir().unwrap();
+    for asked_there in [false, true] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let id = Some("f0e49307-af96-4edd-b23f-60b185fe4fea");
+        let open = live_chat_in(&mut app, Provider::Claude, directory.path(), id);
+        let mut entry = SavedConversation {
+            session: saved_chat(&app, open).unwrap(),
+            ..saved(directory.path())
+        };
+        let here = SavedConversation {
+            card: open,
+            open: true,
+            ..entry.clone()
+        };
+        entry.session.id = TerminalId::new();
+        closed_with(&mut app, &entry, "Ask about the zeppelin invoice");
+
+        if asked_there {
+            app.resume_ui.open = true;
+            app.resume_ui.asked_from = Some(open);
+            let generation = app.resume_ui.generation;
+            list(&mut app, generation, vec![here]);
+        } else {
+            list_kept(&mut app);
+        }
+        assert_eq!(app.resume_ui.rows.len(), 1);
+        assert_eq!(row_label(&app, open), Some("Unsent message"));
+        let _ = app.update_resume(Action::Query("zeppelin".into()));
+        assert_eq!(app.resume_ui.visible.len(), 1);
+
+        let panes = app.workspace.order().count();
+        drop(app.update_resume(Action::Resume(open)));
+        assert_eq!(app.workspace.order().count(), panes);
+        assert_eq!(
+            app.chat_composer_text(open).unwrap().trim(),
+            "Ask about the zeppelin invoice"
+        );
+        assert!(app.kept_chat_entry(entry.card).is_none());
+    }
+}
+
+/// The notice that kept them sends the reader here, so a chat nobody started
+/// is listed for a file alone, and so is a conversation that has one.
+#[test]
+fn a_file_a_device_never_received_is_found_with_its_closed_chat() {
+    let directory = tempfile::tempdir().unwrap();
+    for started in [false, true] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let entry = if started {
+            saved(directory.path())
+        } else {
+            never_started(directory.path())
+        };
+        closed_with(&mut app, &entry, "");
+        app.keep_undelivered_file(entry.card);
+
+        list_kept(&mut app);
+        assert_eq!(app.resume_ui.rows.len(), 1, "started: {started}");
+        assert_eq!(row_label(&app, entry.card), Some("Unsent message"));
+        let work = app.resume_ui.rows[0].unsent.as_ref().unwrap();
+        assert_eq!(work.files, ["first.txt"]);
+        assert_eq!(work.beginning().as_deref(), Some("first.txt"));
+        let _ = app.update_resume(Action::Query("first.txt".into()));
+        assert_eq!(app.resume_ui.visible.len(), 1);
+    }
+}
+
+/// This window can't go to a chat another one has open, but it has the words
+/// written for it here: choosing the chat copies them, and they stay kept.
+#[test]
+fn unsent_text_of_a_chat_open_in_another_window_is_found_and_copied() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let earlier = saved(directory.path());
+    closed_with(&mut app, &earlier, "Ask about the zeppelin\nand its price");
+    let later = SavedConversation {
+        card: CardId::new(),
+        ..earlier.clone()
+    };
+    closed_with(&mut app, &later, "Then the shed");
+    Arc::make_mut(&mut app.durable)
+        .kept_chat_drafts
+        .get_mut(&earlier.card)
+        .unwrap()
+        .closed_at_unix_ms -= 60_000;
+    let before = app.durable.kept_chat_drafts.clone();
+    let there = SavedConversation {
+        card: CardId::new(),
+        open: true,
+        ..earlier.clone()
+    };
+    app.resume_ui.open = true;
+    let generation = app.resume_ui.generation;
+    list(&mut app, generation, vec![there.clone()]);
+    assert_eq!(row_label(&app, there.card), Some("Unsent message"));
+    let shown = picker_texts(&mut app, 1100.0);
+    assert_eq!(count_of(&shown, "Choose it to copy this message."), 1);
+    let _ = app.update_resume(Action::Query("zeppelin".into()));
+    assert_eq!(app.resume_ui.visible.len(), 1);
+
+    let panes = app.workspace.order().count();
+    let task = app.update_resume(Action::Resume(there.card));
+    let mut actions = cosmic::iced::runtime::task::into_stream(task).unwrap();
+    let action = cosmic::iced::futures::executor::block_on(actions.next());
+    let Some(iced::runtime::Action::Clipboard(iced::runtime::clipboard::Action::Write {
+        contents,
+        ..
+    })) = action
+    else {
+        panic!("the words are copied");
+    };
+    assert_eq!(
+        contents,
+        "Ask about the zeppelin\nand its price\nThen the shed"
+    );
+    // The words stay, but may since have been sent in the other window.
+    let mut copied = before;
+    for draft in copied.values_mut() {
+        draft.sending = true;
+        draft.sent_after = crate::model::SentAfter::Unseen;
+    }
+    assert_eq!(app.durable.kept_chat_drafts, copied);
+    assert_eq!(app.workspace.order().count(), panes);
+    assert!(!app.resume_ui.open);
+    let said = &app.status.as_ref().unwrap().message;
+    assert!(said.contains("its unsent message was copied"), "{said}");
+    assert!(said.ends_with("It stays kept here too."), "{said}");
+
+    app.resume_ui.open = true;
+    let generation = app.resume_ui.generation;
+    list(&mut app, generation, vec![there.clone()]);
+    assert_eq!(row_label(&app, there.card), Some("May not have been sent"));
+}
+
+#[test]
+fn unsent_work_counts_the_queue_and_files_and_says_when_it_may_have_gone() {
+    let mut draft = crate::model::KeptChatDraft {
+        waiting: vec![chat::QueuedMessage::new(
+            "one".into(),
+            "Then the tests".into(),
+        )],
+        attachments: vec![chat::Attachment::file("/work/plan.txt")],
+        ..Default::default()
+    };
+    let work = unsent::Unsent::of(&[&draft], false, Vec::new()).unwrap();
+    assert_eq!(work.messages, ["Then the tests"]);
+    assert_eq!(work.files, ["plan.txt"]);
+    assert_eq!(
+        work.label(),
+        "May not have been sent",
+        "nobody saw what became of the queue"
+    );
+    let returned = unsent::Unsent::of(&[&draft], true, Vec::new()).unwrap();
+    assert!(returned.messages.is_empty(), "its queue already went back");
+    assert_eq!(returned.beginning().as_deref(), Some("plan.txt"));
+    assert_eq!(returned.label(), "Unsent message");
+    draft.text = "Go".into();
+    draft.sending = true;
+    let work = unsent::Unsent::of(&[&draft], true, Vec::new()).unwrap();
+    assert_eq!(work.messages, ["Go"]);
+    assert_eq!(work.label(), "May not have been sent");
+    draft.text = "long ".repeat(1_000_000);
+    let work = unsent::Unsent::of(&[&draft], true, Vec::new()).unwrap();
+    let kept: usize = work
+        .messages
+        .iter()
+        .chain(&work.words)
+        .map(String::len)
+        .sum();
+    assert!(kept < 4_000, "the preview and search hold {kept} bytes");
+    assert!(unsent::Unsent::of(&[&Default::default()], false, Vec::new()).is_none());
 }

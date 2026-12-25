@@ -274,7 +274,10 @@ impl Acp {
                     {
                         return Err(format!("{label} does not offer the mode {mode:?}."));
                     }
-                    // The new process records the choice once it confirms it.
+                    if mode != BYPASS {
+                        self.save_awaited_mode(&mode)?;
+                    }
+                    // The new process records Always proceed once it runs so.
                     self.restart_to = Some(mode);
                     if self.restart_waits() {
                         step.events.extend(self.restart_status());
@@ -294,6 +297,14 @@ impl Acp {
                 }
                 self.chosen_mode = Some(mode.clone());
                 if self.bypass {
+                    self.save_antigravity_mode(BYPASS, &mut step);
+                    // The conversation can have left the mode that goes with
+                    // the switch, as `/plan` does; choosing again returns.
+                    let own = crate::agent::antigravity::BYPASS_SESSION_MODE;
+                    if self.config.offers_mode(own) && self.config.current_mode() != Some(own) {
+                        self.settings.push_back(Setting::Mode(own.into()));
+                        self.advance_settings(&mut step);
+                    }
                     return Ok(step);
                 }
                 let own = self.profile.own_mode(&mode).to_owned();
@@ -661,10 +672,7 @@ impl Adapter for Acp {
         self.setting_in_flight
             || !self.settings.is_empty()
             || self.restart_to.is_some()
-            || self
-                .pending
-                .values()
-                .any(|pending| !matches!(pending, Pending::ListTitle { .. }))
+            || self.reply_pending()
     }
 
     fn mode_pending(&self) -> bool {

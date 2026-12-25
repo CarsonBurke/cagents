@@ -1677,7 +1677,6 @@ fn reconnect_managed_codex(by: Reconnected) {
                 crate::chat::Intent::RestoreExisting,
                 None,
                 false,
-                None,
                 |_| {},
             )
             .err()
