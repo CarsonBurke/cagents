@@ -1080,20 +1080,23 @@ pub(super) fn unreported_list<'a>(
                     .is_some_and(|(id, _)| *id == account.id);
                 let problem = problem(state, account, now);
                 let failed_check = failed_check(state, account, problem.as_ref());
-                let (words, height) = if renaming {
-                    (account_cell(app, account, project), ROW_HEIGHT)
+                let (words, cells, height) = if renaming {
+                    (account_cell(app, account, project), Vec::new(), ROW_HEIGHT)
                 } else {
-                    (
-                        unreported_words(state, account, problem, several, layout, project),
-                        AUTOMATIC_ROW_HEIGHT,
-                    )
+                    let (words, state_words) =
+                        unreported_words(state, account, problem, several, layout, project);
+                    let cells = state_words
+                        .map(|words| (layout.meters_width(), words))
+                        .into_iter()
+                        .collect();
+                    (words, cells, AUTOMATIC_ROW_HEIGHT)
                 };
                 let line = line(
                     widget::icon(crate::ui_controls::provider_icon(provider))
                         .size(design::ROW_ICON_SIZE)
                         .into(),
                     words,
-                    Vec::new(),
+                    cells,
                     actions(app, account, project, Some(provider)),
                     ACTIONS_WIDTH,
                     height,
@@ -1109,7 +1112,8 @@ pub(super) fn unreported_list<'a>(
 
 /// What a line of [`unreported_list`] says of its account: the provider,
 /// which has no heading here, with the account's name where it was given one
-/// or there are several, and what stands in its figures' place.
+/// or there are several, and what stands in its figures' place. The latter is
+/// apart in a wide list, where it goes in the meters' room.
 fn unreported_words<'a>(
     state: &State,
     account: &AccountState,
@@ -1117,7 +1121,7 @@ fn unreported_words<'a>(
     several: bool,
     layout: &Layout,
     project: Option<(crate::model::ProjectId, &'a str, &'a Path)>,
-) -> Element<'a, Message> {
+) -> (Element<'a, Message>, Option<Element<'a, Message>>) {
     let provider = account.account.provider;
     let name = if several || state.registry.label(&account.account).is_some() {
         format!("{} · {}", provider.label(), state.display_name(account))
@@ -1138,21 +1142,17 @@ fn unreported_words<'a>(
     };
     // A long name gives way to what follows it, the remedy above all.
     let name = crate::ui_controls::fade_text(name);
+    let name = match used {
+        Some(used) => crate::ui_controls::trailing(name, used, space::S),
+        None => name.into(),
+    };
     if layout.stacked {
-        let name = match used {
-            Some(used) => crate::ui_controls::trailing(name, used, space::S),
-            None => name.into(),
-        };
-        widget::column::with_children(vec![name, state_words])
+        let words = widget::column::with_children(vec![name, state_words])
             .spacing(1)
-            .into()
+            .into();
+        (words, None)
     } else {
-        let state_words = widget::container(state_words).width(Length::Shrink);
-        let trail =
-            widget::row::with_children(used.into_iter().chain(std::iter::once(state_words.into())))
-                .spacing(space::S)
-                .align_y(Alignment::Center);
-        crate::ui_controls::trailing(name, trail, space::S)
+        (name, Some(state_words))
     }
 }
 

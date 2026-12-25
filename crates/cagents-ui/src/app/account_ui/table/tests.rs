@@ -250,20 +250,21 @@ fn a_long_name_leaves_a_provider_without_figures_its_remedy() {
     let width = 640.0;
     let layout = layout(width);
     assert!(!layout.stacked);
-    let mut retry_width = |name: &str| {
+    let mut retry = |name: &str| {
         app.choose_accounts_for_test(|registry| registry.set_label(&muse, Some(name.into())));
         let list = unreported_list(&app, &[Provider::Muse], &layout, Some(project))
             .expect("Muse has a row");
         accessible(list, iced::Size::new(width, 200.0))
             .into_iter()
             .filter(|(label, ..)| label == "Try again")
-            .map(|(_, bounds, _)| bounds.width)
-            .fold(0.0, f32::max)
+            .map(|(_, bounds, _)| bounds)
+            .find(|bounds| bounds.width > 0.0)
+            .expect("the check can be tried again")
     };
-    let short = retry_width("Me");
-    assert!(short > 0.0);
+    // It stands in the same place on every row, as the other accounts' do.
+    let short = retry("Me");
     assert_eq!(
-        retry_width("a-very-long-login-name-for-one-person@a-long-domain.example.test"),
+        retry("a-very-long-login-name-for-one-person@a-long-domain.example.test"),
         short
     );
 }
