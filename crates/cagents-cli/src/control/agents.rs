@@ -243,7 +243,7 @@ pub(super) fn state_label(state: cagents::agent_execution::State) -> &'static st
         cagents::agent_execution::State::Succeeded => "Succeeded",
         cagents::agent_execution::State::Failed => "Failed",
         cagents::agent_execution::State::Cancelled => "Cancelled",
-        cagents::agent_execution::State::Interrupted => "Outcome uncertain",
+        cagents::agent_execution::State::Interrupted => "Outcome unknown",
     }
 }
 
@@ -2767,7 +2767,8 @@ fn provider_line(member: &Member) -> Option<&'static str> {
 }
 
 /// Whether an account's standing is worth a line in a run's status: its
-/// allowance is past the warning mark, used up, or needs a new sign-in.
+/// allowance is past the warning mark, used up, or needs a new sign-in, or
+/// its provider still refuses it.
 /// Once one of the reading's windows has reset, its Warning or Limited
 /// counts only while a window that has not reset is still past the warning
 /// mark: the old status no longer says anything about the allowance. A
@@ -2781,6 +2782,9 @@ fn account_needs_attention(account: &cagents::agent_execution::directory::Sessio
                     && window.remaining_fraction < 1.0 - cagents::account::WARNING_FRACTION
             })
     };
+    if account.standing() == Some(UsageStatus::Limited) {
+        return true;
+    }
     match account.status {
         Some(UsageStatus::NeedsLogin) => true,
         Some(UsageStatus::Warning | UsageStatus::Limited) => still_spent(),
