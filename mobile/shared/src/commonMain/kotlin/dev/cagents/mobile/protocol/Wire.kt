@@ -418,8 +418,17 @@ sealed class Call(val op: String) {
     }
     data class LoadEarlier(override val session: String) : OnSession("conversation.load_earlier")
 
-    /** Shows the newest items again where [ConversationState.hasLater] says they are left out. */
-    data class ShowLatest(override val session: String) : OnSession("conversation.latest")
+    /**
+     * Shows the newest items again where [ConversationState.hasLater] says
+     * they are left out. [following] says the app asks by itself, which moves
+     * no window that others read.
+     */
+    data class ShowLatest(override val session: String, val following: Boolean = false) : OnSession("conversation.latest") {
+        override fun params() = buildJsonObject {
+            put("session", session)
+            if (following) put("following", true)
+        }
+    }
     data class Interrupt(override val session: String) : OnSession("conversation.interrupt")
     data class SendQueuedNow(override val session: String) : OnSession("conversation.send_queued_now")
     data class Compact(override val session: String) : OnSession("conversation.compact")

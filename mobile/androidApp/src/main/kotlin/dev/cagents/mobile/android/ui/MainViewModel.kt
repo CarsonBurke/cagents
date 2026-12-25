@@ -653,6 +653,9 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
     fun loadEarlier(session: String) = act { controller.loadEarlier(session) }
     fun showLatest(session: String) = act { controller.showLatest(session) }
 
+    /** As [showLatest], for someone who didn't ask, so a failure isn't said either. */
+    fun followLatest(session: String) = viewModelScope.launch { failureOf { controller.showLatest(session, following = true) } }
+
     /**
      * Answers a request; [done] says whether the computer took it. Once it
      * has, [settled] is kept for the transcript, as long as the computer

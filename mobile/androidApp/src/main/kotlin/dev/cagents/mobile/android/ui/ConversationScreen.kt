@@ -77,13 +77,13 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.Conversation
 import dev.cagents.mobile.client.Decision
-import dev.cagents.mobile.client.FollowedEnd
 import dev.cagents.mobile.client.RemoteState
 import dev.cagents.mobile.client.SettledRequest
 import dev.cagents.mobile.client.TimelineMemo
 import dev.cagents.mobile.client.TimelineRow
 import dev.cagents.mobile.client.allowPicturesHint
 import dev.cagents.mobile.client.conversationTimeline
+import dev.cagents.mobile.client.leavesBehind
 import dev.cagents.mobile.client.pictureHint
 import dev.cagents.mobile.client.sendNowCaption
 import dev.cagents.mobile.client.sendQueueNowLabel
@@ -414,9 +414,10 @@ private fun Transcript(
     // The end of what is shown isn't the newest message where the computer
     // left newer ones out, so it is asked for those too.
     val hasLater by rememberUpdatedState(conversation.state.hasLater)
-    val end = remember(session) { FollowedEnd(conversation.state.hasLater) }
-    LaunchedEffect(end, hasLater) {
-        if (end.lost(conversation.state, follow)) vm.showLatest(session)
+    var leftOut by rememberSaveable(session) { mutableStateOf(hasLater) }
+    LaunchedEffect(session, hasLater) {
+        if (conversation.state.leavesBehind(leftOut, follow)) vm.followLatest(session)
+        leftOut = hasLater
     }
     val currentOnFollow by rememberUpdatedState(onFollow)
     val toNewest: () -> Unit = remember(vm, session, listState, scope) {

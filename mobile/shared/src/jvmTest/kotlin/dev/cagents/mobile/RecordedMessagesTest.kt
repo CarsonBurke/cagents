@@ -844,6 +844,7 @@ class RecordedMessagesTest {
             "conversation.read" to Call.ReadConversation(session, "1d79da8a-cd02-454c-a74e-411012875f33"),
             "conversation.load_earlier" to Call.LoadEarlier(session),
             "conversation.latest" to Call.ShowLatest(session),
+            "conversation.latest following" to Call.ShowLatest(session, following = true),
             "conversation.send" to Call.Send(session, "Run the tests", SendMode.Steer),
             "conversation.output" to Call.ReadDetail(session, "c", DetailKind.Output),
             "conversation.diff" to Call.ReadDetail(session, "edit", DetailKind.Diff, "src/lib.rs", "next"),

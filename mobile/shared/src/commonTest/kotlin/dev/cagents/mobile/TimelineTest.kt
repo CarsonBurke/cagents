@@ -1,6 +1,5 @@
 package dev.cagents.mobile
 
-import dev.cagents.mobile.client.FollowedEnd
 import dev.cagents.mobile.client.StepGlyph
 import dev.cagents.mobile.client.TimelineMemo
 import dev.cagents.mobile.client.TimelineRow
@@ -8,6 +7,7 @@ import dev.cagents.mobile.client.TranscriptRow
 import dev.cagents.mobile.client.ago
 import dev.cagents.mobile.client.conversationTimeline
 import dev.cagents.mobile.client.elapsed
+import dev.cagents.mobile.client.leavesBehind
 import dev.cagents.mobile.client.stepLine
 import dev.cagents.mobile.client.timeline
 import dev.cagents.mobile.protocol.ChangeKind
@@ -291,15 +291,11 @@ class TimelineTest {
     fun onlySomeoneAtTheEndIsTakenOnToTheNewestMessages() {
         val whole = ConversationState()
         val full = ConversationState(hasLater = true)
-        val end = FollowedEnd(leftOut = false)
-        assertFalse(end.lost(whole, following = true))
-        assertTrue(end.lost(full, following = true))
-        assertFalse(end.lost(full, following = true), "asked for once")
-        assertFalse(end.lost(whole, following = false))
-        assertFalse(end.lost(full, following = false), "reading further up")
-        assertFalse(end.lost(full, following = true), "back at the end of a place that moved back")
-        assertFalse(FollowedEnd(leftOut = true).lost(full, following = true))
-        assertFalse(FollowedEnd(leftOut = false).lost(full.copy(exited = true), following = true))
+        // Sending follows the end again, and then the message finds no room.
+        assertFalse(whole.leavesBehind(leftOut = false, following = true))
+        assertTrue(full.leavesBehind(leftOut = false, following = true))
+        assertFalse(full.leavesBehind(leftOut = true, following = true), "asked for once, or a place that moved back")
+        assertFalse(full.leavesBehind(leftOut = false, following = false), "scrolled up since")
     }
 
     @Test

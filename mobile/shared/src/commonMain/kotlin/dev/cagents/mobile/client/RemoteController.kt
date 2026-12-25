@@ -776,7 +776,7 @@ class RemoteController(
     suspend fun setFastMode(session: String, enabled: Boolean) = call(Call.SetFastMode(session, enabled))
     suspend fun compact(session: String) = call(Call.Compact(session))
     suspend fun loadEarlier(session: String) = call(Call.LoadEarlier(session))
-    suspend fun showLatest(session: String) = call(Call.ShowLatest(session))
+    suspend fun showLatest(session: String, following: Boolean = false) = call(Call.ShowLatest(session, following))
     suspend fun answer(session: String, request: String, action: String, answers: List<FieldAnswer>, note: String = "") =
         call(Call.Answer(session, request, action, answers, note))
 
