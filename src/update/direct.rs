@@ -31,12 +31,24 @@ impl Answer {
 /// Starts the update to `version`, or to the newest release, or joins the one
 /// that already runs. A version that is installed but doesn't run yet goes
 /// first, without asking the release server. `None` means that there is nothing
-/// newer.
-pub fn start(version: Option<&str>) -> Result<Option<UpdateJob>, UpdateError> {
+/// newer. Nothing starts any more once `given_up`: finding a release can outlast
+/// whoever asked for it.
+pub fn start(
+    version: Option<&str>,
+    given_up: impl Fn() -> bool,
+) -> Result<Option<UpdateJob>, UpdateError> {
+    let wanted = || {
+        if given_up() {
+            Err(UpdateError::Cancelled)
+        } else {
+            Ok(())
+        }
+    };
     if let Some(job) = running(version)? {
         return Ok(Some(job));
     }
     if installed_waits(version)? {
+        wanted()?;
         return apply_installed_from(None).map(Some);
     }
     let release = match version {
@@ -66,8 +78,10 @@ pub fn start(version: Option<&str>) -> Result<Option<UpdateJob>, UpdateError> {
             }
         },
     };
+    let installation = Installation::detect()?;
+    wanted()?;
     start_job(
-        &Installation::detect()?,
+        &installation,
         &release.version.clone(),
         &UpdateRequest::ReleaseFromTerminal(release),
     )
@@ -78,7 +92,7 @@ pub fn start(version: Option<&str>) -> Result<Option<UpdateJob>, UpdateError> {
 /// standard error empty.
 pub fn run(version: Option<&str>, silent: bool) -> Result<Answer, UpdateError> {
     let _interrupt = cancellation::Interrupt::install()?;
-    match start(version)? {
+    match start(version, cancellation::requested)? {
         Some(job) => drive(job, silent),
         None => Ok(Answer::Newest),
     }
@@ -149,13 +163,16 @@ fn installed_waits(version: Option<&str>) -> Result<bool, UpdateError> {
     {
         return Ok(false);
     }
-    // A build installed for its own command to switch to isn't served yet. An
-    // earlier version than the running one is meant only by its name.
+    // A build installed for its own command to switch to isn't served yet.
     Ok(candidate != served
-        || installed_daemon_owner(&layout)?.is_some_and(|owner| {
-            owner.version_root != served
-                && (version.is_some() || !is_newer(&owner.version_root, &served))
-        }))
+        || installed_daemon_owner(&layout)?
+            .is_some_and(|owner| waits(&served, &owner.version_root, version.is_some())))
+}
+
+/// Whether the `served` version waits for the one `running` to go. An earlier
+/// one than that is meant only by its name.
+fn waits(served: &Path, running: &Path, named: bool) -> bool {
+    running != served && (named || !is_newer(running, served))
 }
 
 /// Whether the service of the version in `running` went ahead of `served`: a
@@ -233,6 +250,11 @@ mod tests {
         assert!(!is_newer(rebuilt, new));
         assert!(!is_newer(unknown, old));
         assert!(!is_newer(new, unknown));
+
+        assert!(waits(new, old, false));
+        assert!(!waits(old, old, true));
+        assert!(!waits(old, new, false));
+        assert!(waits(old, new, true));
     }
 
     #[test]

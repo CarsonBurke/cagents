@@ -152,7 +152,7 @@ impl Button {
 }
 
 /// Whether `version` came out before `other`.
-fn precedes(version: &str, other: &str) -> bool {
+pub fn precedes(version: &str, other: &str) -> bool {
     let read = |version: &str| semver::Version::parse(version).ok();
     read(version)
         .zip(read(other))

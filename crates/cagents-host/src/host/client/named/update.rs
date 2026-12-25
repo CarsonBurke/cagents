@@ -8,10 +8,12 @@ use crate::{
 
 /// Starts an update for the person or an agent with Full approvals. The worker
 /// carries no session's authority and isn't below this service, which would
-/// take it for a session. It outlives both the service and whoever asked.
+/// take it for a session. It outlives both the service and whoever asked, but
+/// isn't started for somebody who gave up before it could be.
 pub(super) fn start(
     host: &SharedHost,
     client_id: ClientId,
+    stream: &UnixStream,
     frame: &NamedEnvelope,
     proof: &HostSessionProof,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
@@ -34,7 +36,9 @@ pub(super) fn start(
         // offers it: `Here::back` names none.
         Answer::Failed("There is no earlier version on this computer to go back to".into())
     } else {
-        Answer::of(direct::start(request.version.as_deref()))
+        Answer::of(abandonment::while_connected(stream, |hung_up| {
+            direct::start(request.version.as_deref(), || hung_up.is_cancelled())
+        }))
     };
     act.end(match &answer {
         Answer::Started(_) | Answer::Switching(_) | Answer::Newest => Outcome::Done,

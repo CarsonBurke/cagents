@@ -260,7 +260,7 @@ fn dispatch(
         Some(WorkHolders::CAPABILITY) => work::holders(host, client_id, frame, proof),
         Some(WorkSentBack::CAPABILITY) => work::sent_back(host, client_id, frame, proof),
         Some(MergePullRequest::CAPABILITY) => work::merge(host, client_id, frame, proof),
-        Some(StartUpdate::CAPABILITY) => update::start(host, client_id, frame, proof),
+        Some(StartUpdate::CAPABILITY) => update::start(host, client_id, stream, frame, proof),
         Some(UpdateStatus::CAPABILITY) => update::status(host, client_id, stream, frame, proof),
         Some(WorkShow::CAPABILITY) => work::show(host, client_id, frame, proof),
         Some(TerminalHookActivity::CAPABILITY) => {

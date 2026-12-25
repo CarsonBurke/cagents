@@ -6,7 +6,7 @@ use cagents::{
     update::{
         UpdateError,
         direct::{self, Answer},
-        face::{Here, Question, Status},
+        face::{Here, Question, Status, precedes},
     },
 };
 
@@ -44,7 +44,7 @@ impl Asked {
 pub(super) fn execute(version: Option<String>, back: bool) -> Result<CommandOutput, AppError> {
     let hosted = std::env::var_os(cagents::agent_execution::AUTHORITY_ENV).is_some();
     let asked = if back {
-        Some(go_back()?)
+        Some(go_back(&mut service()?)?)
     } else {
         let request = StartUpdateRequest {
             version: version.clone(),
@@ -73,6 +73,11 @@ pub(super) fn execute(version: Option<String>, back: bool) -> Result<CommandOutp
         Answer::Started(job) => Ok(output(&job.version, true, job.message.clone())),
         Answer::Switching(version) => follow(&version, back),
         Answer::Newest => Ok(match version {
+            Some(version) if precedes(&version, &running) => output(
+                &running,
+                false,
+                format!("cagents {running} is running, which is newer than {version}"),
+            ),
             Some(version) => output(
                 &version,
                 false,
@@ -124,9 +129,8 @@ fn start_in_service(request: StartUpdateRequest) -> Result<Asked, AppError> {
 
 /// Goes back to the version that the service names. Naming it keeps a second
 /// request from going on to yet another one.
-fn go_back() -> Result<Asked, AppError> {
+fn go_back(client: &mut ControlClient) -> Result<Asked, AppError> {
     let older = || older_than_this("It can't go back to an earlier version");
-    let mut client = service()?;
     let status = client
         .update_status(Question::default())
         .map_err(protocol_error)?
@@ -153,7 +157,7 @@ fn go_back() -> Result<Asked, AppError> {
 
 /// Asks the service that runs: only it knows whether it has just switched, or
 /// can switch by itself. `None` if no service can tell, because none runs, or
-/// it speaks another protocol, doesn't know the question or doesn't answer.
+/// it is older than this command, doesn't know the question or doesn't answer.
 fn ask_running(request: &StartUpdateRequest) -> Result<Option<Asked>, AppError> {
     let socket = daemon_socket_path().map_err(|error| AppError::new("socket_path", error))?;
     ask_at(&socket, request)
@@ -171,6 +175,9 @@ fn ask_at(socket: &Path, request: &StartUpdateRequest) -> Result<Option<Asked>, 
                 }
                 Err(_) => return Ok(underway(socket, request)),
             },
+            Err(ControlError::UnsupportedVersion { .. }) => {
+                return Ok(by_name(socket).and_then(|here| gone_on(here, request)));
+            }
             Err(error) => error,
         };
         // While one service takes over from another, somebody holds the lease,
@@ -187,20 +194,30 @@ fn ask_at(socket: &Path, request: &StartUpdateRequest) -> Result<Option<Asked>, 
 /// Whether the service took the request, although its answer didn't arrive or
 /// couldn't be read.
 fn underway(socket: &Path, request: &StartUpdateRequest) -> Option<Asked> {
-    let status = stands(socket, &Authority::default(), Question::default()).ok()??;
+    let here = match stands(socket, &Authority::default(), Question::default()) {
+        Ok(status) => status?.here,
+        Err(ControlError::UnsupportedVersion { .. }) => by_name(socket)?,
+        Err(_) => return None,
+    };
+    gone_on(here, request)
+}
+
+/// Whether this computer goes on to what `request` asks for, or a later
+/// version, or already went there: this command may still be the version from
+/// before.
+fn gone_on(here: Here, request: &StartUpdateRequest) -> Option<Asked> {
+    let own = cagents::version();
+    let wanted = request.version.as_deref().unwrap_or(own);
+    let does = |version: &String| !precedes(version, own) && !precedes(version, wanted);
     let Here {
         running, updating, ..
-    } = status.here;
-    let version = updating.filter(|version| {
-        request
-            .version
-            .as_ref()
-            .is_none_or(|wanted| wanted == version)
-    })?;
-    Some(Asked {
-        answer: Answer::Switching(version),
-        running,
-    })
+    } = here;
+    let answer = match updating.filter(does) {
+        Some(version) => Answer::Switching(version),
+        None if does(&running) && precedes(own, &running) => Answer::Newest,
+        None => return None,
+    };
+    Some(Asked { answer, running })
 }
 
 fn older_than_this(rest: &str) -> AppError {
@@ -218,8 +235,17 @@ fn follow(version: &str, back: bool) -> Result<CommandOutput, AppError> {
         eprintln!("{what} to cagents {version}");
     }
     let socket = daemon_socket_path().map_err(|error| AppError::new("socket_path", error))?;
-    let authority = effective_authority();
+    follow_at(&socket, &effective_authority(), version, back)
+}
+
+fn follow_at(
+    socket: &Path,
+    authority: &Authority,
+    version: &str,
+    back: bool,
+) -> Result<CommandOutput, AppError> {
     let mut known = None;
+    // When a service last served, and since when it goes nowhere.
     let mut heard = Instant::now();
     let mut idle: Option<Instant> = None;
     loop {
@@ -233,7 +259,27 @@ fn follow(version: &str, back: bool) -> Result<CommandOutput, AppError> {
             told: None,
             hold_seconds: hold.as_secs(),
         };
-        match stands(&socket, &authority, question) {
+        let said = stands(socket, authority, question);
+        if let Err(ControlError::UnsupportedVersion { .. }) = &said
+            && let Some(Here {
+                running,
+                updating: None,
+                ..
+            }) = by_name(socket)
+        {
+            heard = Instant::now();
+            if running == version {
+                return Ok(output(
+                    version,
+                    true,
+                    format!("cagents {version} is running"),
+                ));
+            }
+            if idle.get_or_insert(heard).elapsed() >= UNDECIDED {
+                return Err(goes_on(&running));
+            }
+        }
+        match said {
             Ok(Some(status)) => {
                 heard = Instant::now();
                 match status.arrived(version) {
@@ -242,10 +288,13 @@ fn follow(version: &str, back: bool) -> Result<CommandOutput, AppError> {
                     None if status.here.updating.is_some() => idle = None,
                     None if idle.get_or_insert(heard).elapsed() < UNDECIDED => {}
                     None => {
-                        let reason = status.here.trouble.unwrap_or_else(|| {
-                            format!("cagents {} goes on running", status.here.running)
-                        });
-                        return Err(AppError::new("update", reason));
+                        let Here {
+                            running, trouble, ..
+                        } = status.here;
+                        return Err(trouble.map_or_else(
+                            || goes_on(&running),
+                            |trouble| AppError::new("update", trouble),
+                        ));
                     }
                 }
                 known = Some(status.revision);
@@ -273,6 +322,10 @@ fn follow(version: &str, back: bool) -> Result<CommandOutput, AppError> {
     }
 }
 
+fn goes_on(running: &str) -> AppError {
+    AppError::new("update", format!("cagents {running} goes on running"))
+}
+
 /// What the service behind `socket` says, whichever serves by now. None is
 /// started for it.
 fn stands(
@@ -280,32 +333,21 @@ fn stands(
     authority: &Authority,
     question: Question,
 ) -> Result<Option<Status>, ControlError> {
-    let mut client = match ControlClient::connect(socket) {
-        Err(ControlError::UnsupportedVersion { actual }) => {
-            return by_name(socket)
-                .map(Some)
-                .ok_or(ControlError::UnsupportedVersion { actual });
-        }
-        client => client?,
-    };
+    let mut client = ControlClient::connect(socket)?;
     if authority.token().is_some() {
         client.authenticate(authority.clone())?;
     }
     client.update_status(question)
 }
 
-/// A service of another protocol, as the next version's often is, still says
-/// which version it is and whether it serves.
-fn by_name(socket: &Path) -> Option<Status> {
+/// A service of another protocol still says which version it is and whether it
+/// serves yet, but not whether that version has proven itself.
+fn by_name(socket: &Path) -> Option<Here> {
     let hello = any_version::hello(socket, Instant::now() + GREETING).ok()?;
-    let here = Here {
+    Some(Here {
         updating: (!hello.serving).then(|| hello.version.clone()),
         running: hello.version,
         ..Here::default()
-    };
-    Some(Status {
-        here,
-        ..Status::default()
     })
 }
 
@@ -329,151 +371,344 @@ mod tests {
             FrameCodec, MAX_FRAME_BYTES, ProtocolError,
             any_version::Hello,
             capabilities::Capabilities,
-            named::{Frame, NamedEnvelope, Operation as _, StartUpdate, StartUpdateReply},
+            named::{
+                Frame, NamedEnvelope, Operation, StartUpdate, StartUpdateReply, UpdateStatus,
+                UpdateStatusReply,
+            },
         },
     };
-    use std::fs::{self, File};
+    use std::{
+        fs::{self, File},
+        os::unix::net::UnixStream,
+    };
 
-    enum Service {
-        /// Is from before updates were asked for.
-        Unaware,
-        Answers(Answer),
-        Refuses(ProtocolErrorCode),
+    /// Later than whatever version this command is.
+    const NEXT: &str = "999.0.1";
+
+    /// One connection, as the service sees it.
+    struct Wire {
+        stream: UnixStream,
+        /// The request that wants an answer.
+        request: u64,
     }
 
-    /// Serves one connection for each of `services`, then nobody listens.
-    fn serve(socket: &Path, services: Vec<Service>) -> thread::JoinHandle<()> {
+    impl Wire {
+        fn proof() -> HostSessionProof {
+            HostSessionProof {
+                host_session_id: "session".into(),
+                boot_id: "boot".into(),
+                host_incarnation: "incarnation".into(),
+            }
+        }
+
+        fn envelope(&self, version: u16, message: ServerMessage) -> ServerEnvelope {
+            ServerEnvelope {
+                version,
+                request_id: Some(self.request),
+                proof: Self::proof(),
+                message,
+            }
+        }
+
+        fn met(&mut self) {
+            let hello = read_frame::<ClientEnvelope>(&mut self.stream);
+            self.request = hello.unwrap().unwrap().request_id;
+        }
+
+        /// Lets the client in and says what else it can ask.
+        fn greet(&mut self, offers: Capabilities) {
+            self.met();
+            let response = ServerResponse::Connected {
+                proof: Self::proof(),
+                resumed: Vec::new(),
+            };
+            let welcome = self.envelope(PROTOCOL_VERSION, ServerMessage::Response { response });
+            write_frame(&mut self.stream, &offers.with_frame(welcome)).unwrap();
+        }
+
+        fn asked<R: Operation>(&mut self) -> R {
+            let Some(Frame::Named(request)) = FrameCodec::new(MAX_FRAME_BYTES)
+                .read_decoding(&mut self.stream, Frame::<ClientEnvelope>::decode)
+                .unwrap()
+            else {
+                panic!("only updates are asked about");
+            };
+            self.request = request.request_id;
+            request.decode_payload().unwrap()
+        }
+
+        fn answer<R: Operation>(&mut self, payload: impl serde::Serialize) {
+            let reply = NamedEnvelope::new(
+                PROTOCOL_VERSION,
+                self.request,
+                Self::proof(),
+                R::CAPABILITY,
+                payload,
+            );
+            write_frame(&mut self.stream, &reply.unwrap().wire()).unwrap();
+        }
+
+        fn refuse(&mut self, version: u16, code: ProtocolErrorCode) {
+            let error = ProtocolError::new(code, "Not now", false);
+            let refusal = self.envelope(version, ServerMessage::Error(error));
+            write_frame(&mut self.stream, &refusal).unwrap();
+        }
+    }
+
+    type Connection = Box<dyn FnOnce(&mut Wire) + Send>;
+
+    /// Serves `connections` one after the other, then nobody listens.
+    fn serve(socket: &Path, connections: Vec<Connection>) -> thread::JoinHandle<()> {
         let listener = cagents::descriptor::bind(socket).unwrap();
         let socket = socket.to_owned();
         thread::spawn(move || {
-            for service in services {
-                let (mut wire, _) = cagents::descriptor::accept(&listener).unwrap();
-                wire.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-                let proof = HostSessionProof {
-                    host_session_id: "session".into(),
-                    boot_id: "boot".into(),
-                    host_incarnation: "incarnation".into(),
-                };
-                let envelope = |request_id, message| ServerEnvelope {
-                    version: PROTOCOL_VERSION,
-                    request_id: Some(request_id),
-                    proof: proof.clone(),
-                    message,
-                };
-                let hello = read_frame::<ClientEnvelope>(&mut wire).unwrap().unwrap();
-                let response = ServerResponse::Connected {
-                    proof: proof.clone(),
-                    resumed: Vec::new(),
-                };
-                let welcome = envelope(hello.request_id, ServerMessage::Response { response });
-                let offer = match service {
-                    Service::Unaware => Capabilities::default(),
-                    _ => Capabilities::only(StartUpdate::CAPABILITY),
-                };
-                write_frame(&mut wire, &offer.with_frame(welcome)).unwrap();
-                if matches!(service, Service::Unaware) {
-                    continue;
-                }
-                let Some(Frame::Named(request)) = FrameCodec::new(MAX_FRAME_BYTES)
-                    .read_decoding(&mut wire, Frame::<ClientEnvelope>::decode)
-                    .unwrap()
-                else {
-                    panic!("only an update is asked for");
-                };
-                assert_eq!(request.decode_payload::<StartUpdate>().unwrap(), asked());
-                match service {
-                    Service::Unaware => unreachable!(),
-                    Service::Answers(answer) => {
-                        let reply = NamedEnvelope::new(
-                            PROTOCOL_VERSION,
-                            request.request_id,
-                            proof.clone(),
-                            StartUpdate::CAPABILITY,
-                            StartUpdateReply(answer),
-                        );
-                        write_frame(&mut wire, &reply.unwrap().wire()).unwrap();
-                    }
-                    Service::Refuses(code) => {
-                        let error = ProtocolError::new(code, "Not now", false);
-                        let refusal = envelope(request.request_id, ServerMessage::Error(error));
-                        write_frame(&mut wire, &refusal).unwrap();
-                    }
-                }
+            for connection in connections {
+                let (stream, _) = cagents::descriptor::accept(&listener).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                connection(&mut Wire { stream, request: 0 });
             }
             fs::remove_file(socket).unwrap();
         })
     }
 
-    fn asked() -> StartUpdate {
-        StartUpdate(StartUpdateRequest {
-            version: Some("0.2.21".into()),
+    fn asked() -> StartUpdateRequest {
+        StartUpdateRequest {
+            version: Some("999.0.0".into()),
             back: false,
+        }
+    }
+
+    /// Takes the request to update, and does `then`.
+    fn takes(then: impl FnOnce(&mut Wire) + Send + 'static) -> Connection {
+        Box::new(|wire| {
+            wire.greet(Capabilities::only(StartUpdate::CAPABILITY));
+            assert_eq!(wire.asked::<StartUpdate>().0, asked());
+            then(wire);
         })
+    }
+
+    fn answers(answer: Answer) -> Connection {
+        takes(|wire| wire.answer::<StartUpdate>(StartUpdateReply(answer)))
+    }
+
+    fn refuses(code: ProtocolErrorCode) -> Connection {
+        takes(move |wire| wire.refuse(PROTOCOL_VERSION, code))
+    }
+
+    /// Is from before updates were asked for.
+    fn unaware() -> Connection {
+        Box::new(|wire| wire.greet(Capabilities::default()))
+    }
+
+    /// Answers in a way this command can't read.
+    fn mumbles() -> Connection {
+        takes(|wire| wire.answer::<StartUpdate>(0_u8))
+    }
+
+    fn stands_at(here: Here) -> Connection {
+        Box::new(|wire| {
+            wire.greet(Capabilities::only(UpdateStatus::CAPABILITY));
+            wire.asked::<UpdateStatus>();
+            let status = Status {
+                here,
+                ..Status::default()
+            };
+            wire.answer::<UpdateStatus>(UpdateStatusReply(status));
+        })
+    }
+
+    /// A service that speaks another protocol turns the client away.
+    fn foreign() -> Connection {
+        Box::new(|wire| {
+            wire.met();
+            wire.refuse(PROTOCOL_VERSION + 1, ProtocolErrorCode::UnsupportedVersion);
+        })
+    }
+
+    /// Any service says who it is.
+    fn named(version: &str, serving: bool) -> Connection {
+        let hello = Hello {
+            version: version.into(),
+            serving,
+            ..Hello::default()
+        };
+        Box::new(|wire| {
+            let question = FrameCodec::new(MAX_FRAME_BYTES)
+                .read_decoding(&mut wire.stream, |payload| {
+                    Ok(any_version::is_any_version(payload))
+                });
+            assert_eq!(question.unwrap(), Some(true));
+            let answer = any_version::Answer {
+                hello: Some(hello),
+                ..any_version::Answer::default()
+            };
+            any_version::write_any_version(&mut wire.stream, &answer).unwrap();
+        })
+    }
+
+    /// What `ask` learns from a service that takes exactly `connections`.
+    fn learns<T>(socket: &Path, connections: Vec<Connection>, ask: impl FnOnce() -> T) -> T {
+        let served = (!connections.is_empty()).then(|| serve(socket, connections));
+        let learned = ask();
+        if let Some(served) = served {
+            served.join().unwrap();
+        }
+        learned
+    }
+
+    fn switching(version: &str) -> Option<Answer> {
+        Some(Answer::Switching(version.into()))
     }
 
     #[test]
     fn a_service_that_can_tell_decides_and_any_other_is_left_out() {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("cagentsd.sock");
-        let ask = |services: Vec<Service>| {
-            let served = (!services.is_empty()).then(|| serve(&socket, services));
-            let answer = ask_at(&socket, &asked().0);
-            if let Some(served) = served {
-                served.join().unwrap();
-            }
-            answer.map(|asked| asked.map(|asked| asked.answer))
+        let ask = |connections| {
+            learns(&socket, connections, || ask_at(&socket, &asked()))
+                .map(|asked| asked.map(|asked| asked.answer))
         };
-        let switching = || Answer::Switching("0.2.21".into());
 
         assert_eq!(ask(vec![]).unwrap(), None);
-        assert_eq!(ask(vec![Service::Unaware]).unwrap(), None);
-        assert_eq!(
-            ask(vec![Service::Answers(switching())]).unwrap(),
-            Some(switching())
-        );
-        let refused = ask(vec![Service::Refuses(ProtocolErrorCode::PermissionDenied)]).unwrap_err();
+        assert_eq!(ask(vec![unaware()]).unwrap(), None);
+        let accepted = ask(vec![answers(Answer::Switching(NEXT.into()))]);
+        assert_eq!(accepted.unwrap(), switching(NEXT));
+        let refused = ask(vec![refuses(ProtocolErrorCode::PermissionDenied)]).unwrap_err();
         assert_eq!(refused.message, "Not now");
         // It stops for good: nobody holds its lease.
-        let stopping = || Service::Refuses(ProtocolErrorCode::DaemonShutdownCommitted);
+        let stopping = || refuses(ProtocolErrorCode::DaemonShutdownCommitted);
         assert_eq!(ask(vec![stopping()]).unwrap(), None);
 
         let lease = File::create(directory.path().join("cagentsd.lock")).unwrap();
         lease.try_lock().unwrap();
+        let next = ask(vec![stopping(), answers(Answer::Newest)]);
+        assert_eq!(next.unwrap(), Some(Answer::Newest));
+    }
+
+    #[test]
+    fn an_update_goes_on_although_its_answer_was_lost() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("cagentsd.sock");
+        let ask = |connections| {
+            learns(&socket, connections, || ask_at(&socket, &asked()))
+                .unwrap()
+                .map(|asked| asked.answer)
+        };
+        let here = |running: &str, updating: Option<&str>| {
+            stands_at(Here {
+                running: running.into(),
+                updating: updating.map(Into::into),
+                ..Here::default()
+            })
+        };
+        let own = cagents::version();
+
+        // The service takes it further than it was asked to.
+        assert_eq!(ask(vec![mumbles(), here(own, Some(NEXT))]), switching(NEXT));
+        assert_eq!(ask(vec![mumbles(), here(NEXT, None)]), Some(Answer::Newest));
+        // It goes elsewhere, or nowhere.
+        assert_eq!(ask(vec![mumbles(), here(own, Some("0.0.1"))]), None);
+        assert_eq!(ask(vec![mumbles(), here(own, None)]), None);
+
+        // The next version speaks another protocol.
+        let lease = File::create(directory.path().join("cagentsd.lock")).unwrap();
+        lease.try_lock().unwrap();
+        let gone = || takes(|_| ());
         assert_eq!(
-            ask(vec![stopping(), Service::Answers(Answer::Newest)]).unwrap(),
+            ask(vec![gone(), foreign(), named(NEXT, false)]),
+            switching(NEXT)
+        );
+        assert_eq!(
+            ask(vec![gone(), foreign(), named(NEXT, true)]),
             Some(Answer::Newest)
         );
     }
+
     #[test]
-    fn a_service_of_another_protocol_arrives_once_it_serves() {
+    fn a_service_from_before_this_command_does_not_decide() {
         let directory = tempfile::tempdir().unwrap();
         let socket = directory.path().join("cagentsd.sock");
-        let listener = cagents::descriptor::bind(&socket).unwrap();
-        let served = thread::spawn(move || {
-            for serving in [false, true] {
-                let (mut wire, _) = cagents::descriptor::accept(&listener).unwrap();
-                wire.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-                let question = FrameCodec::new(MAX_FRAME_BYTES)
-                    .read_decoding(&mut wire, |payload| {
-                        Ok(any_version::is_any_version(payload))
-                    });
-                assert_eq!(question.unwrap(), Some(true));
-                let hello = Hello {
-                    version: "0.2.21".into(),
-                    serving,
-                    ..Hello::default()
-                };
-                let answer = any_version::Answer {
-                    hello: Some(hello),
-                    ..any_version::Answer::default()
-                };
-                any_version::write_any_version(&mut wire, &answer).unwrap();
-            }
+        for serving in [false, true] {
+            let connections = vec![foreign(), named("0.0.1", serving)];
+            let answer = learns(&socket, connections, || ask_at(&socket, &asked()));
+            assert_eq!(answer.unwrap(), None);
+        }
+        // Before 0.2.20 none says who it is.
+        let silent: Connection = Box::new(|_| ());
+        let answer = learns(&socket, vec![foreign(), silent], || {
+            ask_at(&socket, &asked())
         });
-        let arrived = || by_name(&socket).unwrap().arrived("0.2.21");
-        assert_eq!(arrived(), None);
-        assert_eq!(arrived(), Some(Ok(())));
-        served.join().unwrap();
-        assert_eq!(by_name(&socket), None);
+        assert_eq!(answer.unwrap(), None);
+    }
+
+    #[test]
+    fn a_switch_to_another_protocol_ends_once_that_version_serves() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("cagentsd.sock");
+        let connections = vec![foreign(), named(NEXT, false), foreign(), named(NEXT, true)];
+        let arrived = learns(&socket, connections, || {
+            follow_at(&socket, &Authority::default(), NEXT, false)
+        })
+        .unwrap();
+        // Whether it stays isn't known yet, so nothing says that it does.
+        assert_eq!(arrived.human, format!("cagents {NEXT} is running"));
+        assert_eq!(arrived.data["updated"], true);
+    }
+
+    #[test]
+    fn going_back_names_the_version_that_the_service_would_go_back_to() {
+        let directory = tempfile::tempdir().unwrap();
+        let socket = directory.path().join("cagentsd.sock");
+        let service = |back: Option<&'static str>, then: fn(&mut Wire)| -> Connection {
+            Box::new(move |wire| {
+                let offers = Capabilities::only(UpdateStatus::CAPABILITY);
+                wire.greet(offers.with(StartUpdate::CAPABILITY));
+                wire.asked::<UpdateStatus>();
+                let here = Here {
+                    running: NEXT.into(),
+                    back: back.map(Into::into),
+                    ..Here::default()
+                };
+                wire.answer::<UpdateStatus>(UpdateStatusReply(Status {
+                    here,
+                    ..Status::default()
+                }));
+                if let Some(back) = back {
+                    let request = wire.asked::<StartUpdate>().0;
+                    assert_eq!(request.version.as_deref(), Some(back));
+                    assert!(request.back);
+                    then(wire);
+                }
+            })
+        };
+        let go = |connection| {
+            learns(&socket, vec![connection], || {
+                go_back(&mut ControlClient::connect(&socket).unwrap())
+            })
+        };
+
+        let accepted = go(service(Some("999.0.0"), |wire| {
+            let answer = Answer::Switching("999.0.0".into());
+            wire.answer::<StartUpdate>(StartUpdateReply(answer));
+        }));
+        let expected = Asked {
+            answer: Answer::Switching("999.0.0".into()),
+            running: NEXT.into(),
+        };
+        assert_eq!(accepted.unwrap(), expected);
+        // The service was gone before it could answer.
+        let lost = go(service(Some("999.0.0"), |_| ()));
+        assert_eq!(lost.unwrap(), expected);
+        let refused = go(service(Some("999.0.0"), |wire| {
+            wire.refuse(PROTOCOL_VERSION, ProtocolErrorCode::PermissionDenied);
+        }));
+        assert_eq!(refused.unwrap_err().message, "Not now");
+        let nothing = go(service(None, |_| ()));
+        assert_eq!(
+            nothing.unwrap_err().message,
+            "There is no earlier version on this computer to go back to"
+        );
     }
 }
