@@ -1886,14 +1886,18 @@ fn status_detail(status: &Value) -> String {
 /// Where the person stopped turn `turn`: one marker, whether the turn is
 /// seen ending or read back from history.
 fn stopped_marker(turn: &str) -> Item {
-    crate::chat::stopped_notice(format!("codex-stopped:{turn}"))
+    crate::chat::stopped_notice(stopped_id(turn))
+}
+
+fn stopped_id(turn: &str) -> String {
+    format!("codex-stopped:{turn}")
 }
 
 /// What turn `turn` failed on: one item, whether the turn is seen failing or
 /// read back from history.
 fn failed_marker(turn: &str, text: String) -> Item {
     let mut failure = Item {
-        id: format!("codex-notice:failed:{turn}"),
+        id: failed_id(turn),
         role: Role::System,
         content: ItemContent::Text {
             text,
@@ -1905,6 +1909,10 @@ fn failed_marker(turn: &str, text: String) -> Item {
     };
     chat::failure::mark_provider_error(crate::agent::Provider::Codex, &mut failure);
     failure
+}
+
+fn failed_id(turn: &str) -> String {
+    format!("codex-notice:failed:{turn}")
 }
 
 /// A turn status as a line a reader can act on.
