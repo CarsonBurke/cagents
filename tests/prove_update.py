@@ -250,6 +250,16 @@ class Ending(unittest.TestCase):
         self.assertEqual(self.after_a_switch(says=unread), [("window_unread", 1), ("window_unread", None)])
         self.assertEqual(self.after_a_switch(no_picture=True), [("window_unread", 1), ("window_unread", None)])
 
+    def test_a_press_without_an_answer_is_written_down_and_the_run_goes_on(self):
+        for strikes, failures in ((0, [("request_failed", 4)]), (3, [])):
+            run, seen = object.__new__(proof.Proof), []
+            run.options, run.legs, run.socket_path = SimpleNamespace(strikes=strikes), [{"leg": 4}], Path("socket")
+            run.versions = {"next": Path("next/bin")}
+            run.record_failure = lambda kind, area, detail, kill_index=None: seen.append((kind, kill_index))
+            with patch.object(proof, "ask", side_effect=ConnectionError("closed")):
+                self.assertEqual(run.press("next")[1], 1)
+            self.assertEqual(seen, failures)
+
     def test_a_chat_that_comes_later_is_waited_for_and_gets_a_picture(self):
         self.after_a_switch(watcher_ends=0.0)
         at_once = self.waited
