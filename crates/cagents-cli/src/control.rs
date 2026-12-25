@@ -11,10 +11,11 @@ use std::{
 };
 
 use cagents::control::{
-    ControlClient, ControlError, StartPolicy, TAKEOVER, Unserved, connect_control_socket,
+    ControlClient, ControlError, StartPolicy, Unserved, connect_control_socket,
     daemon_autostart_disabled,
     grammar::{standard_input, *},
-    io_timeout, is_timeout_error, remote_display, spawn_ui_process, unexpected_response,
+    io_timeout, is_timeout_error, remote_display, spawn_ui_process, takeover_time,
+    unexpected_response,
 };
 #[cfg(test)]
 use clap::Parser;
@@ -3044,7 +3045,7 @@ fn terminal_output(
         }
         TerminalCommand::Snapshot { terminal_id } => {
             let terminal_id = channels::terminal_id(&mut client, terminal_id)?;
-            let until = Some(Instant::now() + TAKEOVER);
+            let until = Some(Instant::now() + takeover_time());
             let snapshot =
                 patience::patiently(&mut client, until, |client| client.snapshot(terminal_id))
                     .map_err(protocol_error)?;
