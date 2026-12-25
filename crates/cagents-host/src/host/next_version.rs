@@ -148,7 +148,11 @@ enum Doing {
 struct Shared {
     wake: Wake,
     asked: AtomicBool,
+    /// The version somebody wants to have ready here, until that was tried.
+    first: Mutex<Option<String>>,
     doing: Mutex<Doing>,
+    /// Tells whoever watches that the answers of [`Handle`] may be others.
+    changed: Wake,
     /// The process that is at it. Whoever holds this may end it: it is not
     /// waited for before it is taken out.
     process: Mutex<Option<libc::pid_t>>,
@@ -171,8 +175,17 @@ impl Shared {
         self.doing.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn first(&self) -> MutexGuard<'_, Option<String>> {
+        self.first.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set(&self, doing: Doing) {
+        *self.doing() = doing;
+        self.changed.notify();
+    }
+
     fn say(&self, event: Event) {
-        *self.doing() = Doing::Said(event);
+        self.set(Doing::Said(event));
     }
 }
 
@@ -181,21 +194,18 @@ impl Shared {
 pub(in crate::host) struct Handle(Arc<Shared>);
 
 impl Handle {
-    /// Looks now, whatever the settings say; for `version`, if somebody wants
-    /// that one. The error is a sentence for whoever asked.
+    /// Looks now, whatever the settings say; for `version` before others, if
+    /// that one is to be ready here. It only gets ready, unless
+    /// [`install::State::wanted`] says that somebody wants to run it. The error
+    /// is a sentence for whoever asked.
     pub(in crate::host) fn ask(&self, version: Option<&str>) -> Result<(), String> {
         if let Some(version) = version {
             if !cagents_stage::is_version(version) {
                 return Err(format!("{version:?} is not a version of cagents"));
             }
-            let want = || -> install::Result<()> {
-                let (install, _) = Install::of_running()?;
-                let lock = install.lock()?;
-                install.update_state(&lock, |state| state.want(version, None))
-            };
-            want().map_err(|error| error.to_string())?;
+            *self.0.first() = Some(version.to_owned());
         }
-        *self.0.doing() = Doing::Looking;
+        self.0.set(Doing::Looking);
         self.0.asked.store(true, Ordering::Release);
         self.0.wake.notify();
         Ok(())
@@ -209,6 +219,13 @@ impl Handle {
             version: next.version().to_owned(),
             tree: next.root().to_owned(),
         })
+    }
+
+    /// Wakes whenever [`Handle::next`] or [`Handle::preparing`] may answer
+    /// something else, and stops with the service.
+    #[cfg_attr(not(test), expect(dead_code, reason = "for the other computers"))]
+    pub(in crate::host) fn changed(&self) -> &Wake {
+        &self.0.changed
     }
 
     /// How far it is with getting one ready.
@@ -277,6 +294,7 @@ impl Keeper {
 impl Drop for Keeper {
     fn drop(&mut self) {
         self.0.0.wake.stop();
+        self.0.0.changed.stop();
         self.0.0.end_process();
     }
 }
@@ -381,8 +399,10 @@ fn wait(shared: &Shared, observed: u64, limit: Duration) -> Turn {
 
 /// Lets a process of its own look once, and passes on what it says.
 fn look(shared: &Shared, program: &Path) -> Looked {
+    let first = shared.first().clone();
     let mut child = match Command::new(program)
         .arg(PREPARE)
+        .args(first.iter().flat_map(|first| ["--first", first]))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -415,6 +435,16 @@ fn look(shared: &Shared, program: &Path) -> Looked {
     }
     *shared.process() = None;
     let ended = child.wait();
+    if matches!(
+        last,
+        Some(Event::Ready { .. } | Event::Current | Event::Failed { .. })
+    ) {
+        // Unless somebody has asked for another one meanwhile.
+        let mut asked = shared.first();
+        if *asked == first {
+            *asked = None;
+        }
+    }
     match last {
         Some(Event::Ready { version, .. }) => {
             tracing::info!(version, "a new version is ready");
@@ -467,8 +497,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let program = program(
             folder.path(),
-            r#"[ "$*" = --prepare-update ] || exit 1
-echo >> "${0%/*}/looks"
+            r#"echo "$*" >> "${0%/*}/looks"
 echo '{"event":"found","version":"0.2.21","size":5}'
 echo 'not an event'
 echo '{"event":"of another version"}'
@@ -476,15 +505,26 @@ echo '{"event":"ready","version":"0.2.21","tree":"/x/versions/0.2.21-1"}'"#,
         );
         let keeper = keep(program, || false).unwrap();
         assert_eq!(keeper.handle().preparing(), None);
-        keeper.handle().ask(None).unwrap();
         let ready = Doing::Said(Event::Ready {
             version: "0.2.21".into(),
             tree: "/x/versions/0.2.21-1".into(),
         });
-        until("it never looked", || *keeper.0.0.doing() == ready);
+        let looks = || fs::read_to_string(folder.path().join("looks")).unwrap_or_default();
+        let changed = keeper.0.0.changed.generation().unwrap();
+        for (version, expected) in [
+            (Some("0.2.21"), "--prepare-update --first 0.2.21\n"),
+            (None, "--prepare-update --first 0.2.21\n--prepare-update\n"),
+        ] {
+            keeper.handle().ask(version).unwrap();
+            until("it never looked", || {
+                looks() == expected && *keeper.0.0.doing() == ready
+            });
+            // It forgets the version only after it has said so.
+            until("it still wants it", || keeper.0.0.first().is_none());
+        }
+        assert!(keeper.handle().changed().wait(changed, None));
         assert!(keeper.handle().ask(Some("../0.2.21")).is_err());
-        let looks = fs::read_to_string(folder.path().join("looks")).unwrap();
-        assert_eq!(looks.lines().count(), 1);
+        assert_eq!(looks().lines().count(), 2);
     }
 
     #[test]

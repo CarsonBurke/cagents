@@ -173,7 +173,7 @@ fn in_json(path: PathBuf) -> Option<PathBuf> {
     path.to_str().is_some().then_some(path)
 }
 
-/// Gets the newest version ready, or the one that is wanted.
+/// Gets the newest version ready, or `version` first.
 fn prepare(host: &SharedHost, version: Option<&str>) -> Result<(), Refused> {
     let Some(handle) = host.services().next_version() else {
         return Err(Refused::because(

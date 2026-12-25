@@ -67,8 +67,8 @@ pub struct Ask {
     /// With [`STOP`]: also when something is at work, which it ends.
     #[serde(skip_serializing_if = "is_false")]
     pub anyway: bool,
-    /// With [`PREPARE`]: the version that is wanted, also before it is offered
-    /// to everybody. Without it, the newest one offered.
+    /// With [`PREPARE`]: the version to get ready first, also before it is
+    /// offered to everybody. Without it, the newest one offered.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
 }
