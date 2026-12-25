@@ -35,6 +35,9 @@ impl Asked {
     fn stand(&self) -> Stand {
         match &self.outcome {
             Some(chat::TaskStop::Taken) if self.gone => Stand::Stopped,
+            Some(chat::TaskStop::Refused(reason)) if reason == chat::TASK_NOT_RUNNING => {
+                Stand::NotRunning
+            }
             Some(chat::TaskStop::Refused(reason)) => Stand::Refused(reason.clone()),
             Some(chat::TaskStop::Unanswered) => Stand::NotYet,
             Some(chat::TaskStop::Taken) | None if self.overdue => Stand::NotYet,
@@ -103,6 +106,8 @@ pub(in crate::app::chat_ui) enum Stand {
     Running,
     Stopping,
     Stopped,
+    /// There was nothing left to stop, though the agent still lists it.
+    NotRunning,
     Refused(String),
     NotYet,
 }
@@ -126,6 +131,7 @@ impl TaskLine {
             Stand::Running => name,
             Stand::Stopping => format!("Stopping {name}…"),
             Stand::Stopped => format!("Stopped {name}"),
+            Stand::NotRunning => format!("{name} is no longer running"),
             Stand::Refused(reason) => format!("Couldn't stop {name}: {reason}"),
             Stand::NotYet => format!("{name} hasn't stopped yet"),
         }
@@ -170,7 +176,7 @@ impl Runtime {
                     stop: task
                         .item
                         .clone()
-                        .filter(|_| !matches!(stand, Stand::Stopping)),
+                        .filter(|_| !matches!(stand, Stand::Stopping | Stand::NotRunning)),
                     stand,
                 }
             }));
@@ -530,6 +536,32 @@ mod tests {
         assert_eq!(server(&app), not_yet);
 
         // It ended after all, and nobody knows whether this did it.
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.left_running = left(&[(Some("log"), "tail -f log")]);
+        });
+        assert_eq!(said(&app, card), lines(&[("tail -f log", true)]));
+    }
+
+    /// A command that had ended before its Stop arrived is not one that
+    /// couldn't be stopped, and there is nothing left of it to press.
+    #[test]
+    fn a_stop_that_finds_the_command_ended_is_not_a_failure() {
+        let (mut app, card, target, handle) = left_app(true);
+        drop(app.handle_chat_ui(Action::StopTask(target, "server".into())));
+        let at = pressed(&app, card, "server");
+        drop(app.handle_chat_ui(Action::TaskStopFinished(
+            target,
+            "server".into(),
+            at,
+            chat::TaskStop::Refused(chat::TASK_NOT_RUNNING.into()),
+        )));
+        assert_eq!(
+            said(&app, card),
+            lines(&[
+                ("npm run dev is no longer running", false),
+                ("tail -f log", true)
+            ])
+        );
         publish(&mut app, target, &handle, |snapshot| {
             snapshot.left_running = left(&[(Some("log"), "tail -f log")]);
         });

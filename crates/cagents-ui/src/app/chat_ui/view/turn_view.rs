@@ -2003,7 +2003,10 @@ impl Runtime {
                 let ends = QueueRowEnds {
                     place: (waits && !mixed).then_some(place),
                     status: says.then(|| row.timing.words().into()),
-                    reason: None,
+                    // One wording for what is late, on the heading and here.
+                    reason: (row.timing == QueueTiming::Overdue)
+                        .then(|| self.send_now_waits())
+                        .flatten(),
                     action: None,
                     width,
                 };

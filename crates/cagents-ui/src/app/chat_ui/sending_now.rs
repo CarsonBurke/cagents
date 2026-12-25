@@ -41,12 +41,13 @@ impl Runtime {
     }
 
     /// What the queue says of overdue messages, in its few words: first that
-    /// they haven't gone, as a narrow pane cuts the end. A provider that left
+    /// they haven't gone, as a narrow pane cuts the end. Without a connection
+    /// nobody here can say even that, so it says only what is known. A provider that left
     /// the Send now unanswered may not answer a Stop either, so that is only
     /// something to try.
     pub(super) fn overdue_words(&self) -> String {
         if !self.connected() {
-            return "may not have gone".into();
+            return "not connected".into();
         }
         match self.overdue_try() {
             Some(stop) => format!("not gone yet · try {stop}"),
@@ -60,7 +61,7 @@ impl Runtime {
         let it = if one { "it" } else { "them" };
         if !self.connected() {
             return format!(
-                "This chat isn't connected, so {} may not have gone.",
+                "This chat isn't connected, so nobody can say whether {} went.",
                 if one { "it" } else { "they" }
             );
         }
@@ -229,10 +230,10 @@ mod tests {
         let runtime = app.chat_runtime_mut(target).unwrap();
         runtime.stopped_turn = None;
         runtime.disconnected = true;
-        assert_eq!(runtime.queue_title(1), "Queued · 1 · may not have gone");
+        assert_eq!(runtime.queue_title(1), "Queued · 1 · not connected");
         assert_eq!(
             runtime.send_now_waits().as_deref(),
-            Some("This chat isn't connected, so it may not have gone.")
+            Some("This chat isn't connected, so nobody can say whether it went.")
         );
     }
 

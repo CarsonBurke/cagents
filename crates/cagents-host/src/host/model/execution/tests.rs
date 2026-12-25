@@ -6302,16 +6302,17 @@ fn a_turn_an_update_stopped_ends_as_stopped_where_it_cannot_carry_on() {
                     stopping: true
                 }
             );
-            // The update's mark stays, so the run still ends as the
-            // update's, but nothing carries it on.
+            // The update's mark stays, so the run still ends without an
+            // unexplained loss, but nothing carries it on and it says that
+            // someone stopped it.
             assert_eq!(
                 update_suspension(&registry.db, head.run.id).unwrap(),
                 Some(UpdateSuspension::Stopped)
             );
             Some(if interrupted {
-                STOPPED_FOR_UPDATE_UNCONFIRMED
+                STOPPED_ON_REQUEST_AT_UPDATE_UNCONFIRMED
             } else {
-                STOPPED_FOR_UPDATE_BRIEF
+                STOPPED_ON_REQUEST_AT_UPDATE
             })
         } else {
             registry
@@ -6501,7 +6502,7 @@ fn a_continuation_lost_before_it_started_is_sent_again() {
 /// A run a dispatcher already claimed to carry on its turn is that
 /// dispatcher's to end: forgoing it tells the dispatcher to send nothing.
 /// A daemon lost while its owner's interrupt stopped a turn the update
-/// stopped too still settles that run as the update's.
+/// stopped too still settles that run, as the stop someone asked for.
 #[test]
 fn forgoing_a_claimed_or_lost_continuation_keeps_the_queue_going() {
     let (mut registry, _directory, spawn) = fixture();
@@ -6572,11 +6573,46 @@ fn forgoing_a_claimed_or_lost_continuation_keeps_the_queue_going() {
     assert_eq!(ended.state, State::Cancelled, "{ended:?}");
     assert_eq!(
         ended.result.diagnostic.as_deref(),
-        Some(STOPPED_FOR_UPDATE_UNCONFIRMED)
+        Some(STOPPED_ON_REQUEST_AT_UPDATE_UNCONFIRMED)
     );
     assert!(!registry.agent_has_unverified_run(head.agent.id).unwrap());
     assert!(registry.agent_run_is_queued(queued).unwrap());
     assert_eq!(registry.run_ahead_of(queued).unwrap(), None);
+
+    // Its process stopping under another update, as it waits to go on or in
+    // the turn the update stopped: only the latter ended because of the stop.
+    for waiting in [true, false] {
+        let (mut registry, _directory, spawn) = fixture();
+        let (head, queued, source) = turn_an_update_stopped(&mut registry, &spawn);
+        if waiting {
+            registry.interrupt_unproven_agent_runs(5).unwrap();
+            let claim = Accepted {
+                agent: registry.agent(head.agent.id).unwrap(),
+                run: registry.agent_run(head.run.id).unwrap(),
+                created: true,
+            };
+            assert!(registry.claim_agent_dispatch(&claim, 6).unwrap());
+            assert_eq!(
+                registry.mark_update_suspension(head.agent.id, 7).unwrap(),
+                Some(head.run.id)
+            );
+        }
+        registry
+            .forgo_update_continuations(head.agent.id, 8)
+            .unwrap();
+        assert!(registry.stop_agent_process(&source, 9).unwrap());
+        let ended = registry.agent_run(head.run.id).unwrap();
+        assert_eq!(ended.state, State::Cancelled, "{ended:?}");
+        assert_eq!(
+            ended.result.diagnostic.as_deref(),
+            Some(if waiting {
+                STOPPED_FOR_UPDATE_UNCONFIRMED
+            } else {
+                STOPPED_ON_REQUEST_AT_UPDATE_UNCONFIRMED
+            })
+        );
+        assert!(registry.agent_run_is_queued(queued).unwrap());
+    }
 
     // Closing the agent promises nothing of what was queued.
     let (mut registry, _directory, spawn) = fixture();

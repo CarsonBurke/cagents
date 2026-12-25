@@ -519,7 +519,7 @@ fn a_terminal_spawning_codex_on_the_conversation_keeps_the_refusal() {
         .reserve_spawn_of(&terminal)
         .unwrap();
     let refusal = close_retained_from_pane(&fixture.host, &fixture.source).unwrap_err();
-    assert!(refusal.contains("elsewhere in Cagents"), "{refusal}");
+    assert!(refusal.contains("elsewhere in cagents"), "{refusal}");
     assert!(fixture.socket().parent().unwrap().exists());
     fixture.host.lock().unwrap().cancel_spawn(terminal.id);
     // Under the Close's claim, the terminal cannot spawn.

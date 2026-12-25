@@ -2437,9 +2437,6 @@ impl Cagents {
         {
             runtime.error = Some(match failure.recovery {
                 chat::Recovery::Busy => chat::failure::delivery::ACCOUNT_SWITCH_BUSY.to_owned(),
-                chat::Recovery::Unresponsive => {
-                    chat::failure::delivery::ACCOUNT_SWITCH_UNANSWERED.to_owned()
-                }
                 chat::Recovery::NotAdmitted => chat::failure::account_switch_refused(
                     if failure.message == crate::workspace_model::WORKSPACE_WRITER_UNAVAILABLE {
                         SWITCH_WAITED_FOR_WORKSPACE

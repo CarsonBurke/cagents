@@ -210,18 +210,18 @@ pub(super) enum Holds {
 pub(super) fn lost_execution_refusal(session: &Session, holds: Holds) -> String {
     let provider = session.launch.provider.label();
     match holds {
-        Holds::InProgress => "This conversation is still starting, moving or closing elsewhere in Cagents. Close it again once that finishes.".into(),
+        Holds::InProgress => "This conversation is still starting, moving or closing elsewhere in cagents. Close it again once that finishes.".into(),
         Holds::LaunchUnconfirmed => format!(
             "{LOST_EXECUTION_UNPROVED}. Its agent's launch never confirmed whether {provider} started or stopped, so it and its agent were kept rather than leave {provider} running unseen."
         ),
         Holds::Running => format!(
-            "{provider} is still running for this conversation, but the Cagents helper that controlled it is gone, so the conversation was kept rather than leave {provider} running unseen."
+            "{provider} is still running for this conversation, but the cagents helper that controlled it is gone, so the conversation was kept rather than leave {provider} running unseen."
         ),
         Holds::Starting => {
-            "A program on this computer was still starting, so Cagents can't yet tell whether this conversation stopped. Close it again in a moment.".into()
+            "A program on this computer was still starting, so cagents can't yet tell whether this conversation stopped. Close it again in a moment.".into()
         }
         Holds::Unproved => format!(
-            "{LOST_EXECUTION_UNPROVED}. Its Cagents helper is gone, and Cagents can't tell whether its {provider} process stopped, so it was kept rather than leave {provider} running unseen. After the computer restarts nothing of it can run, so closing it will work."
+            "{LOST_EXECUTION_UNPROVED}. Its cagents helper is gone, and cagents can't tell whether its {provider} process stopped, so it was kept rather than leave {provider} running unseen. After the computer restarts nothing of it can run, so closing it will work."
         ),
     }
 }
@@ -426,7 +426,7 @@ pub(super) fn shown(
 
 /// Why [`lost_processes`] ends nothing for a conversation whose helper runs.
 pub(super) const HELPER_STILL_RUNS: &str =
-    "This conversation's Cagents helper is still running, so closing it stops it as usual.";
+    "This conversation's cagents helper is still running, so closing it stops it as usual.";
 
 /// The start of what a Close says when nothing proves a conversation whose
 /// owner is gone stopped.

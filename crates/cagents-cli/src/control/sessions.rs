@@ -826,13 +826,16 @@ fn omitted_line(omitted: &[&Member]) -> Option<String> {
 
 /// A listed session as `--json` reports it: its directory entry, with its
 /// usage limit and account, and its prompt cache where a message would find
-/// it cold. Its `state` reads `Limited` while a usage limit stops it,
-/// whatever activity the provider last reported.
+/// it cold. Its `state` is its provider's, except that a wait for the
+/// person that only cagents knows of comes first, as in a listing, and then
+/// `Limited` while a usage limit stops it.
 pub(super) fn session_json(member: &Member, now: u64) -> Value {
     let mut value = json!(member.session);
     value["lineage_channel"] = json!(member.session.lineage_channel);
-    if member.limit.is_some() {
-        value["state"] = json!("Limited");
+    match member.shown() {
+        Some(Shown::Limited) if member.limit.is_some() => value["state"] = json!("Limited"),
+        Some(Shown::Reported(state)) if state.waits_on_user() => value["state"] = json!(state),
+        _ => {}
     }
     value["limit"] = json!(member.limit);
     value["account"] = json!(member.account);
@@ -902,8 +905,9 @@ pub(super) fn listing_json<'a>(
 /// A listed session as `--json` reports it, with only the facts it has.
 /// `relation` is `me`, `parent` or `child`, and left out for a peer.
 /// `surface` is left out for a chat. `state` is the one a listing shows:
-/// `limited`, how it failed or `exited` outrank the provider's last activity,
-/// and a live terminal with no observed agent has none. `exited` is left out
+/// a wait on the person comes first, then `limited`, how it failed or `exited`
+/// outrank the provider's last activity, and a live terminal with no observed
+/// agent has none. `exited` is left out
 /// where the state says it, so one with it was stopped by what its state
 /// names. `background` says, for a person,
 /// what an agent at rest left running or when it runs again. `project`

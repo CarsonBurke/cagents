@@ -4,7 +4,7 @@ use super::{
 };
 use crate::agent_execution::{CompactionOutcome, MAX_DIAGNOSTIC_BYTES};
 use crate::chat::activity::{ActivityStamp, ParentActivity, RunActivity, TurnBoundary};
-use crate::chat::omp_rpc::{self, chunks, model_id};
+use crate::chat::omp_rpc::{self, STOPPED_PREPARATION_GRACE, chunks, model_id, slash_name};
 use crate::chat::{
     self, Answer, ChangeKind, Choice, Command, CommandAction, Event, Field, FileChange, Item,
     ItemContent, Launch, Phase, PromptMode, Request, Role, ToolStatus,
@@ -40,10 +40,6 @@ const HISTORY_RECOVERY_TIMEOUT: Duration = Duration::from_secs(60);
 /// 18.2.9 answers an abort without proving that the prompt is gone, and
 /// reports nothing further of one it dropped.
 const STOPPED_PROMPT_GRACE: Duration = Duration::from_secs(5);
-/// The same for a prompt that OMP prepares first. 18.2.9 describes images for
-/// a model that can't see them, and runs a slash command, without noticing an
-/// abort; it then starts the loop as though nobody had stopped it.
-const STOPPED_PREPARATION_GRACE: Duration = Duration::from_secs(30);
 
 pub fn create(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
     create_reading(launch, true)

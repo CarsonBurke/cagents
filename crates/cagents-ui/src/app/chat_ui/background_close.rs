@@ -330,7 +330,7 @@ pub(super) enum SharedChatClose {
 const KEPT_RUNNING: &str = "You kept it running rather than wait for its computer.";
 
 /// Why a stop the last window never got to send wasn't made.
-const NEVER_SENT: &str = "The window closed before Cagents could stop it.";
+const NEVER_SENT: &str = "The window closed before cagents could stop it.";
 
 /// Why a stop wasn't made of a conversation that another process runs now.
 const RUNS_ELSEWHERE: &str = "What you ended was gone already, so nothing was stopped.";
@@ -3179,7 +3179,7 @@ impl Cagents {
         let on = crate::app::device_refusals::computer_name(device);
         let mut message = if stopping.stopped {
             format!(
-                "{} stopped. Once {on} answers, Cagents will check whether it runs again.",
+                "{} stopped. Once {on} answers, cagents will check whether it runs again.",
                 named(&stopping.title, "The chat")
             )
         } else {
@@ -5059,20 +5059,15 @@ mod tests {
     /// isn't said to be a failed stop either.
     #[test]
     fn a_stop_the_service_lost_track_of_is_not_said_to_have_failed() {
-        let interrupted =
-            "The background service stopped before it recorded whether this chat closed.";
+        let unrecorded =
+            "The background service has no usable record of whether this chat stopped.";
         for (reason, unknown, details) in [
-            (ChatCloseOutcome::INTERRUPTED, true, interrupted),
+            (ChatCloseOutcome::UNRECORDED, true, unrecorded),
             // As older services say it.
             (
                 "The daemon stopped before it recorded whether this chat closed.",
                 true,
-                interrupted,
-            ),
-            (
-                ChatCloseOutcome::UNREADABLE,
-                true,
-                ChatCloseOutcome::UNREADABLE,
+                unrecorded,
             ),
             (
                 "The provider refused to stop",

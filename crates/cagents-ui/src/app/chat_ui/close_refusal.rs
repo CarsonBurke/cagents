@@ -339,7 +339,7 @@ fn refusal_panel(refusal: &CloseRefusal, target: Target) -> Element<'_, Message>
         if !left_rest.is_empty() {
             rows.push(
                 design::caption(format!(
-                    "{} more Cagents can't prove are this chat's, so it leaves them running: {}",
+                    "{} more cagents can't prove are this chat's, so it leaves them running: {}",
                     left_rest.len(),
                     named_together(left_rest.iter().copied())
                 ))

@@ -290,7 +290,7 @@ impl Journal {
                 if let Some(receipt) = self.load(id)? {
                     let result = receipt
                         .result
-                        .unwrap_or_else(|| Err(ChatCloseOutcome::INTERRUPTED.into()));
+                        .unwrap_or_else(|| Err(ChatCloseOutcome::UNRECORDED.into()));
                     return Ok(ChatCloseOutcome::Finished(result));
                 }
                 if state.missing.contains(&id) {
@@ -385,7 +385,7 @@ impl Journal {
                 tracing::error!(%id, %error, "a chat close receipt is damaged");
                 Ok(Some(Receipt {
                     chat: None,
-                    result: Some(Err(ChatCloseOutcome::UNREADABLE.into())),
+                    result: Some(Err(ChatCloseOutcome::UNRECORDED.into())),
                 }))
             }
         }
@@ -811,7 +811,7 @@ mod tests {
             let id = Uuid::new_v4();
             let path = journal.directory.join(id.to_string());
             fs::write(&path, damaged).unwrap();
-            let unknown = ChatCloseOutcome::Finished(Err(ChatCloseOutcome::UNREADABLE.into()));
+            let unknown = ChatCloseOutcome::Finished(Err(ChatCloseOutcome::UNRECORDED.into()));
 
             assert_eq!(journal.read(id).unwrap(), unknown, "{damaged:?}");
             journal.acknowledge(id).unwrap();

@@ -1,6 +1,6 @@
 //! What becomes of a run a usage limit stopped.
 use super::super::{
-    UpdateSuspension,
+    STOPPED_ON_REQUEST_AT_UPDATE, STOPPED_ON_REQUEST_AT_UPDATE_UNCONFIRMED, UpdateSuspension,
     tests::{agent_in_a_turn, assert_carries_on, fixture, follow_up, message_run, message_state},
 };
 use super::*;
@@ -593,6 +593,13 @@ fn a_run_asked_to_stop_does_not_go_on_after_an_update() {
             assert_eq!(ended.state, State::Cancelled, "{case}");
             if end == "limit" {
                 assert_eq!(ended.result, limited(), "{case}");
+            } else {
+                let says = if end == "stopped" {
+                    STOPPED_ON_REQUEST_AT_UPDATE
+                } else {
+                    STOPPED_ON_REQUEST_AT_UPDATE_UNCONFIRMED
+                };
+                assert_eq!(ended.result.diagnostic.as_deref(), Some(says), "{case}");
             }
             assert!(!registry.agent_run_is_held(run).unwrap(), "{case}");
             assert!(!registry.agent_run_resumes_after_update(run).unwrap());

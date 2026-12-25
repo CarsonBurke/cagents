@@ -1,15 +1,5 @@
 use super::*;
 
-pub(super) fn slash_name(prompt: &str) -> Option<&str> {
-    // OMP splits command arguments at the first literal space.
-    let command = prompt.strip_prefix('/')?;
-    let name = command.split_once(' ').map_or(command, |(name, _)| name);
-    // OMP matches that whole word against command names, so a prompt that
-    // starts with a path such as `/tmp/log.txt` reaches the model as written.
-    // MCP prompt commands are named `server:prompt` and may contain a slash.
-    (!name.contains('/') || name.contains(':')).then_some(name)
-}
-
 pub(super) fn has_diagnostic(reason: &str) -> bool {
     !reason[..reason.floor_char_boundary(MAX_DIAGNOSTIC_BYTES)]
         .trim()
