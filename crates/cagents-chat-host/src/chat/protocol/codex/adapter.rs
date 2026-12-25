@@ -73,6 +73,11 @@ impl Adapter for Codex {
         self.stop_with_goal(stopped, "user")
     }
 
+    fn interrupt_for_close(&mut self) -> Result<Step, String> {
+        self.closing = true;
+        self.command(Command::Interrupt)
+    }
+
     fn interrupt_for_daemon(&mut self) -> Result<Step, String> {
         let stopped = self.command(Command::Interrupt);
         self.stop_with_goal(stopped, "automatic")
@@ -111,9 +116,8 @@ impl Adapter for Codex {
             .filter(|execution| execution.run == run)
             .ok_or(inactive)?;
         let mut step = Step::default();
-        if let Some(turn) = execution.turn.as_deref() {
-            let params = json!({"threadId":self.thread,"turnId":turn});
-            self.call(&mut step, "turn/interrupt", params, Pending::Other)?;
+        if let Some(turn) = execution.turn.clone() {
+            self.send_interrupt(turn, &mut step)?;
         } else if self.starting_turn() {
             self.held_stop = HeldStop::Waiting;
         } else {
@@ -246,8 +250,9 @@ impl Adapter for Codex {
 
     fn courier_steers(&self) -> bool {
         // A turn Codex has named, with nothing about to start or compact
-        // ahead of the message. Once it answers `turn/steer`, it records
-        // what it took into that turn even if the turn then ends.
+        // ahead of the message. Once it answers `turn/steer`, it records what
+        // it took before that turn ends by itself; one stopped first drops it
+        // unread.
         let Some(turn) = self.confirmed_turn() else {
             return false;
         };
@@ -282,10 +287,10 @@ impl Adapter for Codex {
             &mut step,
             "turn/steer",
             json!({"threadId":self.thread,"expectedTurnId":turn,"clientUserMessageId":client,"input":input}),
-            Pending::CourierSteer { turn },
+            Pending::CourierSteer { turn: turn.clone() },
         )?;
         self.submissions
-            .sent(client, sent_request(&step, "turn/steer")?, None);
+            .steered(turn, client, sent_request(&step, "turn/steer")?, None);
         Ok(step)
     }
 
@@ -293,12 +298,11 @@ impl Adapter for Codex {
         self.pending
             .values()
             .any(|pending| matches!(pending, Pending::CourierSteer { .. }))
+            || self.submissions.courier_unread()
     }
 
     fn take_courier_steer(&mut self) -> Option<Result<(), crate::chat::runtime::Rejection>> {
-        self.courier_steer
-            .take()
-            .map(|outcome| outcome.map_err(crate::chat::runtime::Rejection::Refused))
+        self.courier_steer.take()
     }
 
     fn compaction_admission_pending(&self) -> bool {
@@ -412,7 +416,7 @@ impl Adapter for Codex {
             Command::Interrupt => {
                 self.goals.keep_turn();
                 match self.turn().map(str::to_owned) {
-                    Some(turn) => self.call(&mut step, "turn/interrupt", json!({"threadId":self.thread,"turnId":turn}), Pending::Other)?,
+                    Some(turn) => self.send_interrupt(turn, &mut step)?,
                     None if self.starting_turn() => self.held_stop = HeldStop::Waiting,
                     // The turn has stopped, and what was written since is
                     // about to start the next.
@@ -583,6 +587,13 @@ impl Adapter for Codex {
     fn held_stop(&self) -> HeldStop {
         self.held_stop
     }
+    fn unstopped_turn_runs(&self) -> bool {
+        // A held stop goes by itself once its turn is named.
+        self.held_stop != HeldStop::Waiting
+            && self
+                .turn()
+                .is_some_and(|turn| self.interrupted_turn.as_deref() != Some(turn))
+    }
     fn receive(&mut self, frame: Value) -> Result<Step, String> {
         let reply = frame.get("id").is_some() && frame.get("method").is_none();
         let mut step = self.receive_frame(frame)?;
@@ -633,7 +644,6 @@ impl Codex {
             return Err("This Codex thread does not advertise direct input support".into());
         }
         let input = self.input(text, attachments.clone())?;
-        let steered = matches!(mode, PromptMode::Steer);
         let mode = match mode {
             PromptMode::Send if self.activity.is_busy() => {
                 return Err("A Codex turn is active; explicitly steer or queue instead".into());
@@ -690,15 +700,12 @@ impl Codex {
                         tier: self.service_tier.clone(),
                         early: BTreeMap::new(),
                         terminal_ids_overflowed: false,
-                        steered,
                     },
                 )?;
                 let request = sent_request(step, "turn/start")?;
-                self.submissions.sent(client, request.clone(), Some(input));
+                self.submissions.sent(client, request.clone(), input);
                 self.goals.turn_prompted();
-                if steered {
-                    step.prompt_acknowledgement = Some(PromptAcknowledgement::Pending(request));
-                }
+                step.prompt_acknowledgement = Some(PromptAcknowledgement::Pending(request));
                 self.activity.set_reserved(true);
                 self.turn_boundary.retire();
                 step.notification_preview = Some(Default::default());
@@ -709,10 +716,12 @@ impl Codex {
             PromptMode::Steer => {
                 let turn = self
                     .turn()
-                    .ok_or("There is no known active Codex turn to steer")?;
+                    .ok_or("There is no known active Codex turn to steer")?
+                    .to_owned();
                 self.call(step, "turn/steer", json!({"threadId":self.thread,"expectedTurnId":turn,"clientUserMessageId":client,"input":input}), Pending::Steer)?;
                 let request = sent_request(step, "turn/steer")?;
-                self.submissions.sent(client, request.clone(), Some(input));
+                self.submissions
+                    .steered(turn, client, request.clone(), Some(input));
                 step.prompt_acknowledgement = Some(PromptAcknowledgement::Pending(request));
             }
             PromptMode::Queue => {
@@ -726,6 +735,7 @@ impl Codex {
                     step,
                     "thread/queue/add",
                 )?));
+                step.prompt_queued = true;
                 if let Some(stopped) = &mut self.stopped {
                     stopped.written.push(client);
                 }
