@@ -706,7 +706,7 @@ fn to_agent(
         if store.agent_has_unverified_run(agent.id)? {
             return Ok(AgentDelivery::Managed(Some(Handoff::Held {
                 agent: agent.id,
-                reason: "A run was interrupted without proof of its outcome. Only the agent's owner can acknowledge it and continue".into(),
+                reason: "A run was interrupted without proof of its outcome. The message follows once the agent's owner goes on with it, as with `cagents agent send`".into(),
             })));
         }
         let request = message_run(agent.id, message, seal);

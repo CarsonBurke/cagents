@@ -7113,7 +7113,7 @@ fn continuation_replaces_the_uncertain_slot_and_keeps_the_old_run() {
         refuse.contains("interrupted without proof of its outcome"),
         "{refuse}"
     );
-    assert!(refuse.contains(&format!("--acknowledge-interrupted {}", interrupted.id)));
+    assert!(refuse.contains(&interrupted.id.to_string()), "{refuse}");
 
     let submit = |registry: &mut Registry, origin: &Origin, acknowledges| {
         registry.submit_agent_with_spec(
@@ -7204,7 +7204,9 @@ fn continuation_replaces_the_uncertain_slot_and_keeps_the_old_run() {
     let retry = submit(&mut registry, &Origin::User, interrupted.id).unwrap();
     assert!(!retry.created);
     assert_eq!(retry.run, accepted.run);
-    assert!(registry.submit_agent(&Origin::User, &request, 18).is_err());
+    let unnamed = registry.submit_agent(&Origin::User, &request, 18).unwrap();
+    assert!(!unnamed.created);
+    assert_eq!(unnamed.run, accepted.run);
 
     finish_capacity_run(&mut registry, &accepted);
     assert!(
@@ -7249,11 +7251,15 @@ fn an_old_acknowledgment_cannot_clear_a_new_interruption() {
         ..follow_up.clone()
     };
     let stale = continue_run(&mut registry, &different, first.run.id).unwrap_err();
-    assert!(
-        stale
-            .to_string()
-            .contains(&format!("--acknowledge-interrupted {}", second.run.id))
-    );
+    assert!(stale.to_string().contains(&second.run.id.to_string()));
+    // A retry that names no run finds what was accepted; one that names
+    // another run asks for something else.
+    let unnamed = registry
+        .previous_agent_acceptance(&Origin::User, &follow_up)
+        .unwrap()
+        .unwrap();
+    assert_eq!(unnamed.run.id, second.run.id);
+    assert!(continue_run(&mut registry, &follow_up, second.run.id).is_err());
     let third = continue_run(&mut registry, &different, second.run.id).unwrap();
     drop(registry);
     let db = directory.path().join("model.sqlite3");

@@ -2110,7 +2110,8 @@ fn an_agent_cut_off_after_its_run_says_so() {
     assert_eq!(row["stopped"], why);
     entry.state = cagents::agent_execution::State::Interrupted;
     assert!(
-        !list_human(std::slice::from_ref(&entry), &[], &stopped, &[], "cagents").contains("send")
+        list_human(std::slice::from_ref(&entry), &[], &[], &[], "cagents")
+            .contains("`cagents agent send abcdef00 PROMPT` goes on with one that stopped")
     );
     entry.state = cagents::agent_execution::State::Running;
     assert!(!list_human(&[entry], &[], &stopped, &[], "cagents").contains("STOPPED"));
@@ -2119,20 +2120,15 @@ fn an_agent_cut_off_after_its_run_says_so() {
         "Agent a: Succeeded\nStopped\nDone"
     );
 
-    // An uncertain run goes on only once its owner names it.
-    let (_, Reply::Status { agent, mut run }) = running() else {
+    let (_, Reply::Status { agent, .. }) = running() else {
         unreachable!()
     };
-    run.state = cagents::agent_execution::State::Interrupted;
     assert_eq!(
-        go_on(&agent, &run, true, false, "cagents").unwrap(),
-        format!(
-            "cagents agent send {} --acknowledge-interrupted {} PROMPT",
-            agent.id, run.id
-        )
+        go_on(&agent, true, false, "cagents").unwrap(),
+        format!("cagents agent send {} PROMPT", agent.id)
     );
     // Nobody else's agent, with no conversation to reopen.
-    assert_eq!(go_on(&agent, &run, false, false, "cagents"), None);
+    assert_eq!(go_on(&agent, false, false, "cagents"), None);
 
     // One the caller didn't start has no row of its own to say it in.
     let other = "00000000-0000-4000-8000-000000000009".parse().unwrap();

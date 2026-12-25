@@ -443,8 +443,7 @@ fn list_human(
         ));
     }
     if let Some(agent) = handle(&|summary| {
-        // An uncertain run is continued by its own ID, as the refusal says.
-        summary.state != State::Interrupted && stopped_note(summary, stopped).is_some()
+        summary.state == State::Interrupted || stopped_note(summary, stopped).is_some()
     }) {
         steps.push((
             format!("{program} agent send {agent} PROMPT"),
@@ -502,25 +501,17 @@ fn other_stopped<'a>(summaries: &[Summary], stopped: &'a [AgentLost]) -> Vec<&'a
         .collect()
 }
 
-/// The command that goes on with an agent that stopped after `run`: its
+/// The command that goes on with an agent that stopped: its
 /// owner's next message, or reopening its conversation for anyone else, unless
 /// it is `open` already and goes on in its pane.
-fn go_on(agent: &Agent, run: &Run, own: bool, open: bool, program: &str) -> Option<String> {
+fn go_on(agent: &Agent, own: bool, open: bool, program: &str) -> Option<String> {
     if !own {
         let HostedSession::Chat(session) = agent.session.as_ref().filter(|_| !open)? else {
             return None;
         };
         return Some(format!("{program} resume {}", session.id));
     }
-    let uncertain = if run.state == State::Interrupted {
-        format!(" --acknowledge-interrupted {}", run.id)
-    } else {
-        String::new()
-    };
-    Some(format!(
-        "{program} agent send {}{uncertain} PROMPT",
-        agent.id
-    ))
+    Some(format!("{program} agent send {} PROMPT", agent.id))
 }
 
 /// A status with `line` after its first, before what the run printed.
@@ -556,6 +547,9 @@ fn taken_over_note(agents: &[String]) -> Option<String> {
         agents.join(", ")
     ))
 }
+
+/// Said of a prompt to an agent whose last run was interrupted.
+const WENT_ON: &str = "Its last run was cut off, and some of that work may already be done. This prompt goes on from there.";
 
 /// How long naming an accepted run may wait on the agent list.
 const HANDLES_TIMEOUT: Duration = Duration::from_millis(500);
@@ -1976,6 +1970,11 @@ pub(super) fn execute_with_context(
                         super::sessions::cache_json(member, read_at, Detail::Sparse),
                     ))
                 });
+            let cut_off = session
+                .summaries()?
+                .iter()
+                .find(|summary| summary.agent.id == agent && summary.state == State::Interrupted)
+                .map(|summary| summary.run);
             let request = Submit {
                 name: None,
                 destination: Destination::Existing(agent),
@@ -1993,6 +1992,10 @@ pub(super) fn execute_with_context(
                 wait,
                 show,
             )?;
+            if let Some(run) = cut_off {
+                output.human = format!("{}\n{WENT_ON}", output.human);
+                output.data["continues"] = json!(run);
+            }
             if let Some(limit) = limit {
                 let notice = format!(
                     "Its provider last stopped at a usage limit ({}). While that holds, a Claude or Codex agent goes on under another account or once there is usage again. Any other, or one a person took over, is sent the prompt at the reset; without a known reset it is sent now and may fail. A turn of the person's that the limit stopped goes on first.",
@@ -2053,13 +2056,9 @@ pub(super) fn execute_with_context(
                                 .any(|summary| summary.agent.id == status.agent.id);
                             let open = member.is_some_and(|member| !member.exited);
                             let mut line = format!("Stopped: {}", super::format::plain(&lost.why));
-                            if let Some(command) = go_on(
-                                &status.agent,
-                                &status.run,
-                                own,
-                                open,
-                                &super::format::program(),
-                            ) {
+                            if let Some(command) =
+                                go_on(&status.agent, own, open, &super::format::program())
+                            {
                                 line.push_str(&format!("\nGo on with `{command}`"));
                             }
                             human = with_second_line(&human, &line);
@@ -2756,7 +2755,7 @@ fn limit_message(
         .any(|holder| holder.state == State::Interrupted)
     {
         text.push_str(&format!(
-            " Use `{program} agent close --interrupted` to close your interrupted agents, or inspect a chat and transfer its slot to a new run with `{program} agent send AGENT --acknowledge-interrupted RUN PROMPT`."
+            " Use `{program} agent close --interrupted` to close your interrupted agents, or go on with one, in the slot it holds, with `{program} agent send AGENT PROMPT`."
         ));
     }
     text

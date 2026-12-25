@@ -525,7 +525,16 @@ impl Registry {
 
     /// Whether an unacknowledged interruption blocks further work.
     pub(crate) fn agent_has_unverified_run(&self, agent: AgentId) -> Result<bool, String> {
-        Ok(unacknowledged_interruption(&self.db, agent)?.is_some())
+        Ok(self.unacknowledged_interruption(agent)?.is_some())
+    }
+
+    /// The run of `agent` that was interrupted without proof of its outcome
+    /// and that no later prompt has gone on from.
+    pub(crate) fn unacknowledged_interruption(
+        &self,
+        agent: AgentId,
+    ) -> Result<Option<RunId>, String> {
+        unacknowledged_interruption(&self.db, agent)
     }
 
     pub(crate) fn validate_agent_follow_up(
@@ -811,7 +820,7 @@ fn validate_follow_up(
     }
     if acknowledge_interrupted != Some(run) {
         return Err(format!(
-            "Run {run} was interrupted without proof of its outcome. Inspect the conversation, then continue with cagents agent send {id} --acknowledge-interrupted {run} PROMPT"
+            "Run {run} was interrupted without proof of its outcome. `cagents transcript {id}` shows what it did; its owner goes on from there with `cagents agent send {id} PROMPT`"
         ));
     }
     Ok(agent)
@@ -951,6 +960,9 @@ fn same_callers_acceptance(
     Ok(None)
 }
 
+/// What `origin` submitted as `request` before. A request that names the
+/// interrupted run it goes on from must name the one it was accepted for; one
+/// that names none was accepted for whichever there was.
 fn previous_acceptance(
     db: &Connection,
     origin: &Origin,
@@ -988,7 +1000,9 @@ fn previous_acceptance(
         // A run found under the caller's key as another of its lineage's
         // sessions, or an older daemon, kept it is this request's own.
         stored.idempotency_key.clone_from(&request.idempotency_key);
-        if stored != *request || interrupted != acknowledge_interrupted.map(|id| id.to_string()) {
+        let same_run = acknowledge_interrupted
+            .is_none_or(|run| interrupted.as_deref() == Some(run.to_string().as_str()));
+        if stored != *request || !same_run {
             return Err("The idempotency key already identifies a different agent request".into());
         }
         let run: Run = decode(&run)?;

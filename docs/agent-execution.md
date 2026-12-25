@@ -291,18 +291,20 @@ whether their provider still runs.
 
 If a daemon restart loses proof of a prompt's outcome and the run can't go on,
 as when its conversation can't be reopened or its earlier process may still be
-writing it, the run becomes `Interrupted`. Its effects may already have happened. `agent send` refuses a
-new prompt and shows the full interrupted run ID. Inspect the conversation with
-`cagents transcript AGENT`. If the stopped conversation requires an explicit
-resume, run `cagents resume AGENT` first. Then give the same agent a fresh prompt:
+writing it, the run becomes `Interrupted`. Its effects may already have happened,
+and the agent does nothing more until its owner's next prompt or a person's
+message in its chat. `cagents transcript AGENT` shows what it did. A prompt goes
+on from there in the same conversation:
 
 ```sh
-cagents agent send AGENT --acknowledge-interrupted RUN 'Continue from the work already present' --wait
+cagents agent send AGENT 'Check what is already done, then finish the rest' --wait
 ```
 
-RUN is the interrupted run's ID, or at least four characters of it, as `agent
-list` shows it. Use a fresh idempotency key if you supply one, and the whole run
-ID to retry with that key. Acceptance transfers the reserved slot to the new run. `agent status` and
+The output says that the last run was cut off, and `data.continues` names it.
+If the stopped conversation requires an explicit resume, run
+`cagents resume AGENT` first. `--acknowledge-interrupted RUN` sends the prompt
+only if RUN, its ID or at least four characters of it, is the run that was cut
+off. The new run takes the slot the interrupted one held. `agent status` and
 `agent wait AGENT` then follow the new run, and `agent wait RUN_ID` still shows
 the original interrupted result. Prompts previously queued behind the
 interruption are marked unsent. Pending mailbox messages can follow the new run.
@@ -314,7 +316,7 @@ reports that descriptor. Inspect or close it before deciding how to proceed.
 
 ### Concurrent runs
 
-A run holds an agent slot while it is accepted, running or waiting. An interrupted run keeps its slot until its owner acknowledges it with a new prompt or closes the agent. Runs queued behind their agent's current run hold none until it finishes. A computer has one slot for each GiB of its memory, at least 32 and at most 128, which everyone shares: a computer with 64 GB allows about 62 runs at once. The limit stops agents that start agents without end from using up the computer's memory. It is the daemon's own, separate from a provider's limit on its subagents. An automation started by permission prompts, such as the Permission reviewer, starts past it: the agents holding the slots may be stopped on the prompts it answers. It still runs once at a time.
+A run holds an agent slot while it is accepted, running or waiting. An interrupted run keeps its slot until its owner goes on with a new prompt or closes the agent. Runs queued behind their agent's current run hold none until it finishes. A computer has one slot for each GiB of its memory, at least 32 and at most 128, which everyone shares: a computer with 64 GB allows about 62 runs at once. The limit stops agents that start agents without end from using up the computer's memory. It is the daemon's own, separate from a provider's limit on its subagents. An automation started by permission prompts, such as the Permission reviewer, starts past it: the agents holding the slots may be stopped on the prompts it answers. It still runs once at a time.
 
 A new agent, or a follow-up for an idle one, submitted while every slot is taken is accepted and waits, unsent and without a slot. It starts once one is free, and `cagents agent status` says that is what it waits for. A free slot goes first to what a person started from their own shells or the app, then to the session with the least unfinished work, and then to what has waited longest, so an agent that starts others without end can't keep a person or another agent waiting behind its own. The daemon looks when a run ends and about every 15 seconds, so a raised limit starts what waits too. What is submitted just as a slot frees may take it first. `cagents agent interrupt` withdraws a run that waits, and an update leaves it for the daemon that serves next. A new agent whose channel is deleted while it waits fails instead of starting. With `--interrupt`, nothing is stopped for a prompt that has no slot. `agent spawn --wait --json` and `agent send --wait --json` print nothing until the run ends or the wait times out; meanwhile the run's `result.diagnostic` in `agent status --json` says that it waits for a slot.
 
@@ -326,7 +328,7 @@ Yours:
   1a2b3c4d  reviewer  running
   5e6f7a8b  interrupted
   and 30 held by other callers
-Retry once one finishes (`cagents agent wait AGENT`), or close one you no longer need (`cagents agent close AGENT`). Use `cagents agent close --interrupted` to close your interrupted agents, or inspect a chat and transfer its slot to a new run with `cagents agent send AGENT --acknowledge-interrupted RUN PROMPT`.
+Retry once one finishes (`cagents agent wait AGENT`), or close one you no longer need (`cagents agent close AGENT`). Use `cagents agent close --interrupted` to close your interrupted agents, or go on with one, in the slot it holds, with `cagents agent send AGENT PROMPT`.
 ```
 
 With `--json`, `error.details` has `running`, `limit`, `retryable: true`, `yours` (how many of the runs are the caller's) and `holders`: up to 64 of the caller's own runs, each with its `agent`, `run` and `state`. The daemon sends the refusal as `QueueFull` with `retryable: true`, and its message carries the same fields, so an older client still sees a refusal it can retry.
