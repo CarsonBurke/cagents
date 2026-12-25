@@ -515,6 +515,15 @@ where
 
                                 let visible = settings.visible;
                                 let maximized = settings.maximized;
+                                let restored_fullscreen =
+                                    if platform_specific::is_x11() {
+                                        visibility::X11RestoredFullscreen::new(
+                                            settings.fullscreen,
+                                            settings.position,
+                                        )
+                                    } else {
+                                        visibility::X11RestoredFullscreen::None
+                                    };
 
                                 #[cfg(target_arch = "wasm32")]
                                 let target =
@@ -623,6 +632,7 @@ where
                                         exit_on_close_request,
                                         make_visible: visible,
                                         maximized,
+                                        restored_fullscreen,
                                         on_open,
                                         resize_border,
                                     }),
@@ -669,6 +679,11 @@ where
                             Control::WindowHidden { id, hidden } => {
                                 self.sender
                                     .start_send(Event::WindowHidden { id, hidden })
+                                    .unwrap();
+                            }
+                            Control::WindowWmState { id, fill } => {
+                                self.sender
+                                    .start_send(Event::WindowWmState { id, fill })
                                     .unwrap();
                             }
                             #[cfg(feature = "a11y")]
@@ -951,6 +966,7 @@ enum Event<Message: 'static> {
         exit_on_close_request: bool,
         make_visible: bool,
         maximized: bool,
+        restored_fullscreen: visibility::X11RestoredFullscreen,
         on_open: oneshot::Sender<window::Id>,
         resize_border: u32,
     },
@@ -963,6 +979,10 @@ enum Event<Message: 'static> {
     WindowHidden {
         id: window::Id,
         hidden: bool,
+    },
+    WindowWmState {
+        id: window::Id,
+        fill: visibility::X11FillState,
     },
     #[cfg(feature = "a11y")]
     Accessibility(window::Id, iced_accessibility::accesskit::ActionRequest),
@@ -1007,6 +1027,11 @@ enum Control {
     WindowHidden {
         id: window::Id,
         hidden: bool,
+    },
+    #[allow(dead_code)]
+    WindowWmState {
+        id: window::Id,
+        fill: visibility::X11FillState,
     },
     #[cfg(feature = "a11y")]
     Accessibility(window::Id, iced_accessibility::accesskit::ActionRequest),
@@ -1181,6 +1206,7 @@ async fn run_instance<P>(
                 exit_on_close_request,
                 make_visible,
                 maximized,
+                restored_fullscreen,
                 on_open,
                 resize_border,
             } => {
@@ -1241,6 +1267,7 @@ async fn run_instance<P>(
                     system_theme,
                     resize_border,
                 );
+                window.restored_fullscreen = restored_fullscreen;
 
                 window.raw.set_theme(conversion::window_theme(
                     window.state.theme_mode(),
@@ -1271,6 +1298,8 @@ async fn run_instance<P>(
                 );
                 let _ = ui_caches.remove(&id);
 
+                x11_visibility.watch(id, window.raw.as_ref());
+
                 // X11 window managers disregard what a window asked for before
                 // it was shown.
                 let maximize_when_shown =
@@ -1284,7 +1313,6 @@ async fn run_instance<P>(
                     window.visibility.withhold();
                     window.maximize_when_shown = maximize_when_shown;
                 }
-                x11_visibility.watch(id, window.raw.as_ref());
 
                 events.push((
                     Some(id),
@@ -1859,6 +1887,21 @@ async fn run_instance<P>(
                     winit::event::WindowEvent::SurfaceResized(_) => {
                         window.request_frame();
                     }
+                    winit::event::WindowEvent::PointerButton {
+                        state: winit::event::ElementState::Pressed,
+                        ..
+                    }
+                    | winit::event::WindowEvent::KeyboardInput {
+                        event:
+                            winit::event::KeyEvent {
+                                state: winit::event::ElementState::Pressed,
+                                ..
+                            },
+                        is_synthetic: false,
+                        ..
+                    } => {
+                        window.restored_fullscreen.cancel_pending();
+                    }
                     winit::event::WindowEvent::Occluded(occluded) => {
                         log::debug!(
                             target: "iced::winit::visibility",
@@ -2287,6 +2330,33 @@ async fn run_instance<P>(
                             status: core::event::Status::Ignored,
                         });
                     }
+                }
+            }
+            Event::WindowWmState { id, fill } => {
+                if let Some(window) = window_manager.get_mut(id) {
+                    if let Some(corner) =
+                        window.restored_fullscreen.on_fill(fill)
+                        && window
+                            .raw
+                            .current_monitor()
+                            .and_then(|monitor| {
+                                conversion::monitor_bounds(&monitor)
+                            })
+                            .is_some_and(|bounds| bounds.contains(corner))
+                    {
+                        window.raw.set_outer_position(
+                            winit::dpi::LogicalPosition {
+                                x: corner.x,
+                                y: corner.y,
+                            }
+                            .into(),
+                        );
+                    }
+                    runtime.broadcast(subscription::Event::Interaction {
+                        window: id,
+                        event: core::Event::Window(window::Event::StateChanged),
+                        status: core::event::Status::Ignored,
+                    });
                 }
             }
             Event::Dnd(e) => {
@@ -3094,6 +3164,7 @@ where
             }
             window::Action::Move(id, position) => {
                 if let Some(window) = window_manager.get_mut(id) {
+                    window.restored_fullscreen.clear();
                     window.raw.set_outer_position(
                         winit::dpi::LogicalPosition {
                             x: position.x,

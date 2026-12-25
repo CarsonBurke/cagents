@@ -2272,15 +2272,25 @@ impl Cagents {
                     geometry.observe_position(position, ui_scale);
                 })
             }
+            Message::WindowStateChanged(window) => {
+                projection = Projection::Unchanged;
+                if self.core.main_window_id() != Some(window) {
+                    return Task::none();
+                }
+                self.query_window_filled()
+            }
             Message::WindowFilled {
                 window,
                 fill,
                 asked_at,
+                generation,
             } => {
                 if self.core.main_window_id() != Some(window) {
                     return Task::none();
                 }
-                self.window_observed(|geometry, _| geometry.observe_queried_fill(fill, asked_at))
+                self.window_observed(|geometry, _| {
+                    geometry.observe_queried_fill(fill, asked_at, generation);
+                })
             }
             Message::WindowResized { window, size } => {
                 // A popup is sized to its menu: taken for the window, it
@@ -2314,7 +2324,7 @@ impl Cagents {
                         filled,
                         measured(),
                         macos_window::after_transition(Task::batch([
-                            self.query_window_filled(),
+                            Task::done(cosmic::Action::App(Message::WindowStateChanged(window))),
                             measured(),
                         ])),
                     ])

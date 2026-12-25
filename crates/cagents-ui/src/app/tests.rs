@@ -7679,6 +7679,7 @@ fn content_stays_out_of_the_resize_border_of_a_free_right_edge() {
             fullscreen: false,
         },
         asked_at: None,
+        generation: 0,
     };
     // An answer the state has overtaken.
     let _ = app.update(filled(main, false));
@@ -7709,17 +7710,23 @@ fn resizes_query_the_window_state_only_until_wayland_reports_it() {
         })
         .units()
     };
-    // A popup's size asks nothing of the main window.
+    let state_change =
+        |app: &mut Cagents, window| app.update(Message::WindowStateChanged(window)).units();
+    // A popup's size or state change asks nothing of the main window.
     let without_query = resize(&mut app, window::Id::unique());
-    // X11 sends no window states, so every resize asks the backend.
+    let without_state_query = state_change(&mut app, window::Id::unique());
+    // X11 sends no Wayland window states, so resizes and `_NET_WM_STATE`
+    // changes ask the backend.
     assert!(resize(&mut app, main) > without_query);
     assert!(resize(&mut app, main) > without_query);
+    assert!(state_change(&mut app, main) > without_state_query);
 
     let state = iced::Event::PlatformSpecific(PlatformSpecific::Wayland(wayland::Event::Window(
         wayland::WindowEvent::WindowState(WindowState::ACTIVATED),
     )));
     let _ = app.update(window_edge_message(&state, main).expect("window state event"));
     assert_eq!(resize(&mut app, main), without_query);
+    assert_eq!(state_change(&mut app, main), without_state_query);
 }
 
 #[test]
