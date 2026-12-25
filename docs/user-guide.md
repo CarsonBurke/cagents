@@ -787,7 +787,8 @@ If a worktree can't be created, a notice names the branch and says why, wherever
 you are in the window. **Edit…** in it, or on the failed row, opens the dialog
 again with what you typed. When a checkout failed, or **Cancel** stopped it, Git
 removes its folder and keeps the branch it made; the message says so, and
-creating the worktree again uses that branch.
+creating the worktree again uses that branch. If Git couldn't finish that, the
+message says to check the folder, and to use another name.
 
 If cagents stops while a worktree is being made, it checks what was created when
 it starts again, and never repeats the command by itself. If it can't tell what
@@ -1236,8 +1237,8 @@ judges what removal would lose:
   an open pull request known to cagents merges into.
 - **Commits kept**: nothing uncommitted would be lost, and a branch or tag
   still holds the commits.
-- **Unsaved**: changes that are in no landing target, or commits that no
-  branch or tag holds. Removal needs `--snapshot` or `--discard`.
+- **Unsaved**: changes that landed nowhere, or commits that no branch or tag
+  holds. Removal needs `--snapshot` or `--discard`.
 - **Refused**: for example, the primary or a locked worktree, a merge or
   rebase in progress, a submodule with untracked files, another file system
   mounted inside it, or more than 1 GiB of untracked files. If a merge set
@@ -1386,10 +1387,17 @@ default one, so name `node_modules` and the others you want in it too.
 
 The daemon looks every 10 minutes and deletes one worktree at a time, with a
 rest after each. One that changed lately isn't read again until its day is up.
-Turning the setting off stops it before the next one. Before a worktree goes,
-the daemon writes the time, its path, its branch and its last commit in
-`${XDG_STATE_HOME:-$HOME/.local/state}/cagents/deleted-worktrees.log`. If it
-can't write there, the worktree stays.
+Turning the setting off stops it before the next one.
+
+While the setting is on, the line beneath it says how many finished worktrees
+the last look left, and unfolds to why each one stayed. Until the first look, it
+says when to come back. In a window that works with a device, it speaks of the
+device, which follows its own setting. `cagents work rm --landed --dry-run` adds the daemon's reasons where
+they differ from its own.
+
+Before a worktree goes, the daemon writes the time, its path, its branch and its
+last commit in `${XDG_STATE_HOME:-$HOME/.local/state}/cagents/deleted-worktrees.log`.
+If it can't write there, the worktree stays.
 
 Everything is checked again right before the deletion, and once more after the
 folder has been taken away: if anything was written in it meanwhile, the worktree

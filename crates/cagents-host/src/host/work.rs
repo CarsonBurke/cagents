@@ -1004,6 +1004,8 @@ struct Inner {
     holders: holders::Holders,
     /// Sends problems of pull requests back to the agents that hold them.
     send_back: send_back::Shared,
+    /// Why the last look for finished worktrees left the landed ones.
+    finished: finished::LastLook,
     #[cfg(target_os = "linux")]
     dead_locks: dead_locks::Held,
     cancellation: CancellationToken,
@@ -1465,6 +1467,7 @@ impl Handle {
             unmeasured: Jobs::default(),
             holders: holders::Holders::new(store.is_some()),
             send_back: send_back::Shared::default(),
+            finished: finished::LastLook::default(),
             #[cfg(target_os = "linux")]
             dead_locks: dead_locks::Held::default(),
             store: Mutex::new(store),

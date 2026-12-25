@@ -250,7 +250,7 @@ fn a_clearing_plan_leaves_what_a_person_might_miss() {
         handle.clearing_plan(&fixture.host, &request).unwrap().stays
     };
     assert_eq!(stays("landed"), None);
-    assert!(stays("feature").unwrap().contains("no landing target"));
+    assert!(stays("feature").unwrap().contains("landed nowhere"));
 
     git(
         &fixture.repository,
@@ -587,6 +587,57 @@ fn work_that_landed_in_a_fork_alone_stays() {
     assert_eq!(stays("acme", serde_json::Value::Null), None);
 }
 
+/// A daemon that is about to stop or to be updated doesn't look, but what it
+/// found before still holds.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_look_is_forgotten_only_once_the_setting_is_off() {
+    use crate::work::Staying;
+
+    let Some(root) = isolated("a_look_is_forgotten_only_once_the_setting_is_off") else {
+        return;
+    };
+    let fixture = Fixture::new(&root);
+    let host = &fixture.host;
+    let handle = fixture.service.handle();
+    host.services().set_work(Some(handle.clone()));
+    let look = || super::super::finished::tests::look(host).unwrap();
+    let looked = || match handle.staying().unwrap() {
+        Staying::Off => panic!("the setting is on"),
+        Staying::NotLooked => false,
+        Staying::Left(_) => true,
+    };
+    let settings = crate::instance::settings_path().unwrap();
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let set = |on: bool| {
+        std::fs::write(&settings, format!("delete_finished_worktrees = {on}\n")).unwrap();
+    };
+
+    set(true);
+    let stopping = |stops| host.lock().unwrap().set_shutting_down(stops);
+    stopping(true);
+    look();
+    assert!(!looked());
+    stopping(false);
+    look();
+    assert!(looked());
+
+    stopping(true);
+    look();
+    assert!(looked(), "forgotten by a daemon about to stop");
+    stopping(false);
+    let update = crate::instance::UiUpdateGuard::acquire().unwrap();
+    look();
+    assert!(looked(), "forgotten during an update");
+    drop(update);
+
+    set(false);
+    look();
+    assert_eq!(handle.staying(), Ok(Staying::Off));
+    set(true);
+    assert!(!looked(), "kept though the setting was off");
+}
+
 #[cfg(target_os = "linux")] // Success requires the live checkout-process census.
 #[test]
 fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
@@ -598,6 +649,16 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
     let handle = fixture.service.handle();
     let board = handle.board(&fixture.host, &Scope::All, false).unwrap();
     let card = Handle::card(&board, "landed").unwrap();
+
+    // Whoever asks why it is there hears nothing until the setting is on.
+    use crate::work::Staying;
+    let settings = crate::instance::settings_path().unwrap();
+    assert_eq!(handle.staying(), Ok(Staying::Off));
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(&settings, "delete_finished_worktrees = true\n").unwrap();
+    assert_eq!(handle.staying(), Ok(Staying::NotLooked));
+    std::fs::remove_file(&settings).unwrap();
+
     let judged = std::cell::Cell::new(0);
     // The daemon stops at this judgement, if it comes to that.
     let stops_at = std::cell::Cell::new(None);

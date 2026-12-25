@@ -361,6 +361,13 @@ impl Operation for JudgeWorktree {
     type Reply = JudgedWorktree;
 }
 
+/// Says why landed worktrees are still there with the setting to delete
+/// finished ones on. It only reads what the last look found.
+impl Operation for crate::work::StayingWorktrees {
+    const CAPABILITY: Capability = Capability::StayingWorktrees;
+    type Reply = crate::work::Staying;
+}
+
 /// Makes a removed worktree again from the snapshot its removal kept.
 impl Operation for crate::work::Restore {
     const CAPABILITY: Capability = Capability::WorktreeRestore;
@@ -5992,6 +5999,26 @@ mod tests {
             unread: vec!["/other/.git".into()],
         };
         exchange_matches_its_recording(329, &request, &reply);
+    }
+
+    #[test]
+    fn staying_worktrees_frames_match_the_recording() {
+        use crate::work::{Staying, StayingWorktree, StayingWorktrees};
+
+        let staying = |item: &str, reason: Option<&str>| StayingWorktree {
+            project: "/project".into(),
+            item: item.into(),
+            reason: reason.map(str::to_owned),
+        };
+        let reply = Staying::Left(vec![
+            staying("feature", Some("it is locked")),
+            staying("other", None),
+        ]);
+        exchange_matches_its_recording(329, &StayingWorktrees, &reply);
+        // The answers without a list are one byte each, in this order.
+        for (answer, byte) in [(Staying::Off, 0), (Staying::NotLooked, 1)] {
+            assert_eq!(postcard::to_allocvec(&answer).unwrap(), [byte]);
+        }
     }
 
     #[test]

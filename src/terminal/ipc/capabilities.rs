@@ -98,6 +98,7 @@ pub enum Capability {
     SearchFiles,
     WorktreeJudgement,
     FinishedDeletions,
+    StayingWorktrees,
 }
 
 impl Capability {
@@ -185,6 +186,7 @@ impl Capability {
         Self::SearchFiles,
         Self::WorktreeJudgement,
         Self::FinishedDeletions,
+        Self::StayingWorktrees,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -274,6 +276,7 @@ impl Capability {
             Self::SearchFiles => "device.files.search.v1",
             Self::WorktreeJudgement => "worktree.judgement.v1",
             Self::FinishedDeletions => "worktree.finished.v1",
+            Self::StayingWorktrees => "worktree.staying.v1",
         }
     }
 

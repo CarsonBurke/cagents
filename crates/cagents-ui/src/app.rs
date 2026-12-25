@@ -189,6 +189,7 @@ mod standing;
 mod start_ui;
 mod startup_gate;
 mod startup_restore;
+mod staying_worktrees;
 mod steward_ui;
 mod terminal_adoption;
 mod terminal_close;

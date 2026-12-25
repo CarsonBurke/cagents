@@ -244,6 +244,37 @@ pub(super) fn finished_deletions(
     reply::<crate::work::FinishedDeletions>(frame, proof, deletions, Vec::new())
 }
 
+/// Admitted as reading the Work board is, which shows the same worktrees.
+pub(super) fn staying(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let crate::work::StayingWorktrees = payload(frame)?;
+    {
+        let gate = control_gate(host);
+        let _shared = gate.shared();
+        admit_shared_request(
+            host,
+            client_id,
+            &ClientRequest::Work(crate::work::Request::Board {
+                scope: crate::work::Scope::All,
+                fresh: false,
+            }),
+        )?;
+    }
+    let invalid =
+        |message: String| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false);
+    let staying = host
+        .services()
+        .work()
+        .ok_or_else(|| invalid("The Work board is unavailable".into()))?
+        .staying()
+        .map_err(invalid)?;
+    reply::<crate::work::StayingWorktrees>(frame, proof, staying, Vec::new())
+}
+
 /// Admitted as a removal is: it writes outside every checkout there is, which
 /// an agent has its own shell for.
 pub(super) fn restore(

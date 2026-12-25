@@ -33,7 +33,8 @@ type PullRequests = Result<Option<std::sync::Arc<forge::Snapshot>>, &'static str
 const UNREAD: &str = "its pull requests haven't been read";
 
 const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-const CHANGED: &str = "The worktree changed since its removal plan; review the new plan and retry";
+pub(super) const CHANGED: &str =
+    "The worktree changed since its removal plan; review the new plan and retry";
 /// Removal reads and deletes branches by their UTF-8 name, so it refuses one
 /// whose name has other bytes rather than act on a lossy look-alike.
 const INVALID_BRANCH_NAME: &str = "This branch's name is not valid UTF-8; remove it with Git";

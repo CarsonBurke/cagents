@@ -292,6 +292,33 @@ pub struct ClearingPlan {
     pub stays: Option<String>,
 }
 
+/// Asks why landed worktrees are still there although the setting to delete
+/// finished ones is on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StayingWorktrees;
+
+/// The answer to [`StayingWorktrees`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Staying {
+    /// The setting is off, or this computer can't delete any.
+    Off,
+    /// The daemon hasn't looked for finished worktrees yet.
+    NotLooked,
+    /// The landed worktrees its last look left, over every open project.
+    Left(Vec<StayingWorktree>),
+}
+
+/// A landed worktree that is still there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StayingWorktree {
+    /// The card's project, as its `project` on the board.
+    pub project: PathBuf,
+    /// The card's text form, as the command line names it.
+    pub item: String,
+    /// `None` until the daemon has read what it holds.
+    pub reason: Option<String>,
+}
+
 impl RemovalPlan {
     /// What removal keeps and loses, in a sentence.
     pub fn summary(&self) -> String {
@@ -314,7 +341,7 @@ impl RemovalPlan {
             } => {
                 let mut losses = Vec::new();
                 if *uncommitted {
-                    losses.push("changes that are in no landing target");
+                    losses.push("changes that landed nowhere");
                 }
                 if *unreachable {
                     losses.push("commits no branch or tag holds");
