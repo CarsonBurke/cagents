@@ -351,6 +351,51 @@ mod tests {
     }
 
     #[test]
+    fn everything_is_remembered() {
+        let (fixture, _) = Fixture::new(&["0.2.20"]);
+        let all = State {
+            staged: Some(Staged {
+                tree: "0.2.22-0123456789ab".into(),
+                version: "0.2.22".into(),
+                verified: true,
+                tried: true,
+                asked: true,
+            }),
+            wanted: Some(Wanted {
+                version: "0.2.22".into(),
+                by: Some("a laptop".into()),
+                press: Some("a".into()),
+            }),
+            presses: vec!["a".into()],
+            failed: vec![Failed {
+                tree: "0.2.21-0123456789ab".into(),
+                version: "0.2.21".into(),
+                reason: "it did not open".into(),
+                at: 5,
+                retry: Some(6),
+            }],
+            withdrawn: vec![Withdrawn {
+                version: "0.2.19".into(),
+                reason: "it is slow".into(),
+                go_back: true,
+            }],
+            candidate: Some("0.2.23".into()),
+            status_number: 7,
+            checked: Some(Checked {
+                at: 8,
+                version: Some("0.2.22".into()),
+                error: Some("offline".into()),
+            }),
+            other: Map::new(),
+        };
+        fixture
+            .install
+            .update_state(&fixture.lock(), |state| *state = all.clone())
+            .unwrap();
+        assert_eq!(fixture.install.state(), all);
+    }
+
+    #[test]
     fn a_file_that_cannot_be_read_just_now_is_not_forgotten() {
         let (fixture, _) = Fixture::new(&["0.2.20"]);
         let path = fixture.install.prefix().join(STATE);
@@ -411,6 +456,9 @@ mod tests {
         assert!(refused(Some(Duration::from_secs(24 * 60 * 60))));
         assert!(!refused(Some(Duration::ZERO)));
         assert!(refused(Some(Duration::MAX)));
+        // Written while the clock was a year ahead.
+        let ahead = install.update_state(&lock, |state| state.failed[0].at += 365 * 24 * 60 * 60);
+        assert!(!ahead.unwrap().refuses(trees[1].name(), "0.2.21"));
         assert!(refused(None));
         // Unless somebody asks for it.
         let want = |press: Option<&str>| {
@@ -439,6 +487,23 @@ mod tests {
         install.keep(&lock, &trees[1]).unwrap();
         assert_eq!(install.state().wanted, None);
         assert_eq!(install.state().presses, ["a", "b"]);
+    }
+
+    #[test]
+    fn a_version_that_is_not_here_can_be_refused() {
+        let (fixture, trees) = Fixture::new(&["0.2.20", "0.2.21"]);
+        let (install, lock) = (&fixture.install, fixture.lock());
+        install.set_next(&lock, Some(&trees[1])).unwrap();
+        let tree = "0.2.22-0123456789ab";
+        for _ in 0..2 {
+            install
+                .refuse_named(&lock, tree, "0.2.22", "it needs more space", None)
+                .unwrap();
+        }
+        assert!(install.state().refuses(tree, "0.2.22"));
+        assert_eq!(install.state().failed.len(), 1);
+        // The one that waits is another one.
+        assert!(install.next().unwrap().is_some());
     }
 
     #[test]
