@@ -135,6 +135,12 @@ impl State {
         true
     }
 
+    /// `tree` is selected, also if it did not work here on another day.
+    pub(crate) fn worked(&mut self, tree: &Tree) {
+        self.settled(tree.version());
+        self.failed.retain(|failed| failed.tree != tree.name());
+    }
+
     /// `version` is selected, or did not work: nobody waits for it any more.
     pub(crate) fn settled(&mut self, version: &str) {
         self.wanted.take_if(|wanted| wanted.version == version);
