@@ -35,8 +35,8 @@ use crate::model::TerminalExit;
 #[cfg(test)]
 use cagents_terminal_client::HostedTerminalHandle;
 use cagents_terminal_client::TerminalSurface;
+use cagents_ui_kit::command_text;
 use cagents_ui_terminal::TerminalWidget;
-use cagents_ui_transcript::command_text;
 mod computer_wake;
 mod context_sections;
 mod daemon_health_ui;
