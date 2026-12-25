@@ -796,13 +796,15 @@ pub(super) fn save_card(
     };
     // A chat an earlier snapshot only left out, as the pane of an automation's
     // finished run is when its next run takes the place, was closed by nobody,
-    // so the window can show it again.
+    // so the window can show it again. A left-out or retracted terminal may
+    // likewise return as a chat, subject to `validate_card_conversion` below.
     let returns = stored.is_some_and(|stored| {
         card.existence.is_open()
             && stored.snapshot_absence
             && !stored.unreadable
-            && stored.kind == PersistedCardKind::Chat
             && kind == PersistedCardKind::Chat
+            && (stored.kind == PersistedCardKind::Chat
+                || (stored.kind == PersistedCardKind::Terminal && !stored.has_content))
     });
     if let Some(stored) = stored {
         if stored.existence == StoredExistence::Closed
@@ -820,7 +822,17 @@ pub(super) fn save_card(
             });
         }
         if stored.kind != kind {
-            validate_card_conversion(transaction, card, stored)?;
+            validate_card_conversion(transaction, card, stored)
+                // A closed terminal that cannot become this chat stays closed,
+                // which fails no save barrier, rather than being refused as an
+                // edit.
+                .map_err(|error| {
+                    if returns && error.refuses_content() {
+                        resurrection()
+                    } else {
+                        error
+                    }
+                })?;
         }
     } else if expected != 0 {
         return Err(StoreError::StaleGeneration {
@@ -1019,7 +1031,8 @@ fn save_closed_card(
     }
 }
 
-pub(super) const SNAPSHOT_ABSENCE_REASON: &str = "absent from a newer workspace snapshot";
+/// Why a card a snapshot left out is closed, for [`is_snapshot_absence`].
+pub const SNAPSHOT_ABSENCE_REASON: &str = "absent from a newer workspace snapshot";
 
 /// Whether a window snapshot omitted this card without a close operation.
 pub fn is_snapshot_absence(existence: &Existence) -> bool {
@@ -1035,6 +1048,14 @@ pub fn is_snapshot_absence(existence: &Existence) -> bool {
 /// it, so it may be shown again under its own identity, and storage takes it.
 pub fn chat_may_return(card: &CardState) -> bool {
     matches!(card.kind, CardKind::Chat(_)) && is_snapshot_absence(&card.existence)
+}
+
+/// Whether `card` is a chat or terminal left out of a snapshot (or whose close
+/// was retracted) that may return as an open chat, subject to conversion checks
+/// in storage.
+pub fn card_may_return_as_chat(card: &CardState) -> bool {
+    matches!(card.kind, CardKind::Chat(_) | CardKind::Terminal(_))
+        && is_snapshot_absence(&card.existence)
 }
 
 pub(super) fn is_explicit_close(existence: &Existence) -> bool {
@@ -2095,6 +2116,54 @@ pub(super) fn adopt_chat_identity_transaction(
     transaction.execute(
         "UPDATE cards SET content_json = ?1, updated_at_unix_ms = ?2 WHERE card_id = ?3",
         params![to_json(canonical)?, now_unix_ms(), card_id.to_string()],
+    )?;
+    transaction.execute(INVALIDATE_CARD_HASH, [card_id.to_string()])?;
+    Ok(())
+}
+
+/// Turns a closed chat or non-archived terminal card's stored close into the
+/// one a snapshot that left the card out would have stored, so a returning
+/// chat can reopen it (still subject to `validate_card_conversion`). The
+/// generation stays, as with an adopted identity: it is the base the next
+/// snapshot is written against.
+pub(super) fn retract_chat_close_transaction(
+    transaction: &Transaction<'_>,
+    card_id: CardId,
+) -> Result<()> {
+    let Some((kind, existence, has_content)) = transaction
+        .query_row(
+            "SELECT kind_tag, existence_json, content_json IS NOT NULL FROM cards WHERE card_id = ?1",
+            [card_id.to_string()],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, bool>(2)?,
+                ))
+            },
+        )
+        .optional()?
+    else {
+        // The snapshot following this operation stores the card as it is.
+        return Ok(());
+    };
+    let kind = PersistedCardKind::parse(&kind)?;
+    let eligible =
+        kind == PersistedCardKind::Chat || (kind == PersistedCardKind::Terminal && !has_content);
+    if !eligible || StoredExistence::parse(&existence)? != StoredExistence::Closed {
+        return Ok(());
+    }
+    let timestamp = now_unix_ms();
+    let left_out = Existence::Closed {
+        tombstone: Tombstone {
+            operation_id: None,
+            closed_at_unix_ms: timestamp,
+            reason: Some(SNAPSHOT_ABSENCE_REASON.into()),
+        },
+    };
+    transaction.execute(
+        "UPDATE cards SET existence_json = ?1, updated_at_unix_ms = ?2 WHERE card_id = ?3",
+        params![to_json(&left_out)?, timestamp, card_id.to_string()],
     )?;
     transaction.execute(INVALIDATE_CARD_HASH, [card_id.to_string()])?;
     Ok(())

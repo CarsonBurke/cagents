@@ -1514,6 +1514,21 @@ impl Cagents {
         })
     }
 
+    /// Whether this window keeps `id` closed when a shared view offers it as
+    /// `incoming`. A chat or terminal left out of a snapshot (or whose close
+    /// was retracted) may return as an open chat, subject to conversion checks
+    /// in storage.
+    pub(super) fn closed_here_for(&self, id: CardId, incoming: &CardKind) -> bool {
+        if matches!(incoming, CardKind::Chat(_))
+            && self
+                .card_state(id)
+                .is_some_and(cagents_window_store::card_may_return_as_chat)
+        {
+            return false;
+        }
+        self.closed_here(id)
+    }
+
     /// The title a notice names `card` by, open or closed, when it has one.
     pub(in crate::app) fn pane_notice_title(&self, card: CardId) -> Option<String> {
         self.card_state(card)
@@ -1823,6 +1838,72 @@ impl Cagents {
         durable.pending_chat_admissions.remove(&id);
         durable.worktree_focus.retain(|_, focused| *focused != id);
         self.worktree_owners.remove(&id);
+    }
+
+    /// Lets a closed pane back in once a newer revision of the view that
+    /// retired it lists it again as a chat, as when an automation's agent
+    /// waits anew after its pane was closed. Only a newer revision of that
+    /// same view shows this; any other listing may be older than the close.
+    pub(in crate::app) fn admit_reopened_panes(&mut self, views: &[View]) {
+        let reopened: Vec<CardId> = views
+            .iter()
+            .filter_map(|view| {
+                let held = self
+                    .workspace_model
+                    .views
+                    .iter()
+                    .find(|held| held.scope == view.scope && held.revision < view.revision)?;
+                Some((held, view))
+            })
+            .flat_map(|(held, view)| {
+                view.panes
+                    .iter()
+                    .filter(|pane| matches!(pane.kind, CardKind::Chat(_)))
+                    .map(|pane| pane.id)
+                    .filter(move |id| held.retired.contains(id) && !view.retired.contains(id))
+            })
+            .filter(|id| self.shared_views.closed.contains(id) || self.closed_here(*id))
+            .collect();
+        for id in reopened {
+            self.shared_views.closed.remove(&id);
+            if self.closed_here(id) {
+                self.let_closed_card_return(id);
+            }
+        }
+    }
+
+    /// Lets the pane of a card closed here be admitted again, because a new
+    /// wait or the person asks for it.
+    ///
+    /// Storage holds the close and never reopens it on a snapshot's word, so
+    /// what is typed in the pane would not be saved. A closed chat or terminal
+    /// is therefore recorded as reopened and kept as one a save left out,
+    /// which storage takes back as a chat (subject to conversion checks);
+    /// [`Self::return_detached_chat`] still needs any conversation it held.
+    pub(in crate::app) fn let_closed_card_return(&mut self, id: CardId) {
+        if !matches!(
+            self.card_state(id).map(|card| &card.kind),
+            Some(CardKind::Chat(_) | CardKind::Terminal(_))
+        ) {
+            self.forget_closed_card(id);
+            return;
+        }
+        if let Some(card) = self.card_state_mut(id) {
+            card.existence = super::super::project_ui::removed_existence(
+                cagents_window_store::SNAPSHOT_ABSENCE_REASON,
+            );
+        }
+        // Its admission lists it in its channel again.
+        self.remove_shared_channel_member(id);
+        self.shared_views.chat_returns.insert(id);
+    }
+
+    /// Drops the record of a closed card, so its pane is admitted as new.
+    pub(in crate::app) fn forget_closed_card(&mut self, id: CardId) {
+        Arc::make_mut(&mut self.durable)
+            .cards
+            .retain(|card| card.id != id);
+        self.remove_shared_channel_member(id);
     }
 
     /// Lets a hidden run's chat return as `kind` holds it now, which may be

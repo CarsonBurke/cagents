@@ -158,6 +158,10 @@ impl SessionStore for FakeStore {
         self.write()
     }
 
+    fn retract_chat_close(&self, _card_id: CardId) -> Result<(), StoreError> {
+        self.write()
+    }
+
     fn save_workspace(
         &self,
         _state: &WorkspaceState,
@@ -2696,6 +2700,10 @@ impl SessionStore for CatalogStore {
         Ok(())
     }
 
+    fn retract_chat_close(&self, _card_id: CardId) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     fn save_workspace(
         &self,
         _state: &WorkspaceState,
@@ -3219,6 +3227,9 @@ fn retained_copy_explicit_retry_commits_real_bytes_after_its_initial_error() {
             canonical: &crate::chat::Session,
         ) -> Result<(), StoreError> {
             self.store.adopt_chat_identity(card, expected, canonical)
+        }
+        fn retract_chat_close(&self, card: CardId) -> Result<(), StoreError> {
+            self.store.retract_chat_close(card)
         }
         fn save_workspace(
             &self,
@@ -4193,6 +4204,58 @@ fn a_closed_pane_offered_open_again_stays_closed_and_fails_no_barrier() {
     runtime.shutdown();
     let store = StateStore::open(&path, boot).unwrap();
     assert!(!store.recovery_report().dirty_shutdown);
+}
+
+#[test]
+fn staging_a_chat_return_reopens_a_closed_agent_console_as_a_chat_ahead_of_the_snapshot() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("closed-console-returns.sqlite3");
+    let boot = BootId::new("boot-closed-console-returns");
+    let timeout = Duration::from_secs(5);
+    let (mut runtime, _) = SessionRuntime::open(&path, boot.clone()).unwrap();
+    let health = runtime.health_receiver();
+
+    let mut state = workspace();
+    let card = state.cards[0].id;
+    let agent = crate::model::AgentId::from_uuid(card.as_uuid());
+    if let CardKind::Terminal(terminal) = &mut state.cards[0].kind {
+        terminal.launch.program = "/fixture/bin/cagents".into();
+        terminal.launch.arguments = vec!["agent".into(), "console".into(), agent.to_string()];
+    }
+    state.focused = Some(card);
+    runtime.snapshot(Arc::new(state.clone()));
+    runtime.flush(timeout).unwrap();
+
+    state.cards.get_mut(0).unwrap().existence = Existence::Closed {
+        tombstone: Tombstone {
+            operation_id: None,
+            closed_at_unix_ms: 1,
+            reason: Some("closed by user".into()),
+        },
+    };
+    state.focused = None;
+    runtime.snapshot(Arc::new(state.clone()));
+    runtime.flush(timeout).unwrap();
+
+    let chat = staged_chat(&state);
+    state.cards.get_mut(0).unwrap().existence = Existence::Open;
+    state.cards.get_mut(0).unwrap().kind = CardKind::Chat(chat.clone());
+    state.focused = Some(card);
+    state.chat_drafts.insert(card, "unsent reply".into());
+    runtime.stage_chat_returns([card]);
+    runtime.snapshot(Arc::new(state));
+    runtime.flush(timeout).unwrap();
+    assert!(runtime.last_error().is_none());
+    assert!(latest_health(&health).quarantined.is_empty());
+
+    runtime.shutdown();
+    let (mut reopened, restored) = SessionRuntime::open(&path, boot).unwrap();
+    assert!(!reopened.operation_store().recovery_report().dirty_shutdown);
+    let restored = restored.expect("reopened workspace");
+    assert!(restored.cards[0].existence.is_open());
+    assert_eq!(restored.cards[0].kind, CardKind::Chat(chat));
+    assert_eq!(restored.chat_drafts[&card], "unsent reply");
+    reopened.shutdown();
 }
 
 #[test]

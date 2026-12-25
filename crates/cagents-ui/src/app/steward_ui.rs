@@ -257,7 +257,7 @@ impl Cagents {
                         let card_id = CardId::from_uuid(agent.id.as_uuid());
                         if let Some(closed) = self
                             .closed_pane(card_id)
-                            .filter(|card| !cagents_window_store::chat_may_return(card))
+                            .filter(|card| !cagents_window_store::card_may_return_as_chat(card))
                             .cloned()
                         {
                             if active || self.steward_run_is_active(agent.id) {
@@ -336,7 +336,7 @@ impl Cagents {
         if run_active {
             if let Some(closed) = self
                 .closed_pane(card_id)
-                .filter(|card| !cagents_window_store::chat_may_return(card))
+                .filter(|card| !cagents_window_store::card_may_return_as_chat(card))
                 .cloned()
             {
                 if let Some(why) = self.session_link_held() {
