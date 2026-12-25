@@ -2160,7 +2160,7 @@ impl Runtime {
                 cached.image_source.is_some(),
                 cached.image_wait.is_some(),
                 cached.image_unavailable,
-                cached.image_unreadable,
+                (cached.image_unreadable, cached.image_passing),
                 self.preview_requested(item),
             )
                 .hash(&mut revision);
