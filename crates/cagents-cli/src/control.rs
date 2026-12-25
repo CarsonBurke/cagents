@@ -3557,7 +3557,7 @@ fn close_project(
     repository: PathBuf,
     confirmed: bool,
 ) -> Result<CommandOutput, AppError> {
-    let mut closing = closing::Closing::new(Authority::from_environment(), confirmed);
+    let mut closing = closing::Closing::new(effective_authority(), confirmed);
     remove_project(client, &mut closing, repository, confirmed).map_err(|error| closing.told(error))
 }
 
@@ -4009,7 +4009,7 @@ fn channel_output(
         ResolvedChannel::Close {
             channel_id,
             confirmed,
-        } => closing::close_channel(client, Authority::from_environment(), channel_id, confirmed),
+        } => closing::close_channel(client, effective_authority(), channel_id, confirmed),
     }
 }
 
