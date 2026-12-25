@@ -8480,3 +8480,68 @@ fn earlier_pictures_come_from_where_the_launch_keeps_its_data() {
         )
     );
 }
+
+/// Neither what was asked in the middle nor what is asked next opened it.
+#[test]
+fn a_compacted_conversation_is_named_by_its_first_message() {
+    use crate::chat::OpeningTitle;
+
+    let asked = |at: i64, words: &str| json!({"role":"user","timestamp":at,"content":words});
+    let first = "Fix the lighthouse door";
+    let mut session = SavedSession::new();
+    session.message(&asked(1, first));
+    for number in 2..=150 {
+        session.message(&asked(number, "Fix the harbour wall"));
+    }
+    session.message(&numbered(900));
+    let context = [
+        session.compaction_with(1000, json!({"firstKeptEntryId":"entry-151"})),
+        numbered(900),
+    ];
+
+    let mut reopened = session.reopen(&context);
+    reopened.stored.apply(vec![Event::Item(Item {
+        id: "next:0".into(),
+        role: Role::User,
+        content: ItemContent::Text {
+            text: "Fix the boat house".into(),
+            thinking: false,
+            phase: Phase::Final,
+        },
+        started_at: None,
+        at: None,
+    })]);
+    assert_eq!(reopened.stored.snapshot.opening_title, None);
+    assert!(reopened.earlier().1);
+    assert_eq!(reopened.stored.snapshot.opening_title, None);
+    assert!(!reopened.earlier().1);
+    let title = reopened.stored.snapshot.opening_title.clone();
+    assert!(title.is_some());
+    assert_eq!(title, OpeningTitle::from_text(first));
+}
+
+#[test]
+fn leaving_for_a_branch_ends_the_wait_for_an_earlier_page() {
+    let mut session = SavedSession::new();
+    session.message(&numbered(1));
+    let summary = session.compaction(1000);
+    for waits in [false, true] {
+        let mut adapter = session.reopen(std::slice::from_ref(&summary)).adapter;
+        if waits {
+            adapter.command(Command::LoadEarlier).unwrap();
+        }
+        let branch = adapter
+            .command(Command::Branch {
+                id: Some("entry-1".into()),
+            })
+            .unwrap();
+        let left = adapter
+            .receive(
+                json!({"type":"response","id":branch.writes[0]["id"],"command":"branch",
+                "success":true,"data":{"text":"Message 1"}}),
+            )
+            .unwrap();
+        assert_eq!(left.events.contains(&Event::HistoryLoading(false)), waits);
+        assert!(adapter.command(Command::LoadEarlier).is_err());
+    }
+}

@@ -705,7 +705,7 @@ impl Adapter for Omp {
                             self.reader_abort_accepted = false;
                             self.legacy_pause = false;
                             self.ready = false;
-                            self.clear_history();
+                            self.clear_history(&mut step);
                             if let Some(saved) = &mut self.saved_outcome {
                                 saved.switch_session();
                             }
@@ -974,7 +974,7 @@ impl Adapter for Omp {
                         if data["cancelled"] != true {
                             self.ready = false;
                             step.events.push(Event::Ready(false));
-                            self.clear_history();
+                            self.clear_history(&mut step);
                             self.branch_request = None;
                             self.clear_children();
                             step.writes.push(self.request("get_state"));
@@ -1025,10 +1025,16 @@ impl Adapter for Omp {
                             }
                             self.offer_earlier(&mut step);
                             if let Some(opening) = self.history_opening.take() {
+                                // Unless what was kept names the conversation,
+                                // the first message does, once it is read.
+                                let complete = self.earlier.is_none()
+                                    || opening.as_ref().is_some_and(|title| !title.provisional());
                                 if let Some(title) = opening {
                                     step.events.push(Event::OpeningTitle(title));
                                 }
-                                step.events.push(Event::OpeningHistoryComplete);
+                                if complete {
+                                    step.events.push(Event::OpeningHistoryComplete);
+                                }
                             }
                             let error = self.history_error.take().flatten();
                             if let (Some(saved), Some(session)) =

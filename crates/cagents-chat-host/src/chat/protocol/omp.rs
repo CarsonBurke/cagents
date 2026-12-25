@@ -1640,7 +1640,7 @@ impl Omp {
         request
     }
 
-    fn clear_history(&mut self) {
+    fn clear_history(&mut self, step: &mut Step) {
         self.history_request = None;
         self.history_retry = None;
         self.history_recovery_deadline = None;
@@ -1648,7 +1648,13 @@ impl Omp {
         self.history_opening = None;
         self.history_messages = MessageOccurrences::default();
         self.compacted_at = None;
-        self.earlier = None;
+        if self
+            .earlier
+            .take()
+            .is_some_and(|earlier| earlier.wanted.is_some())
+        {
+            step.events.push(Event::HistoryLoading(false));
+        }
         if let Some(saved) = &mut self.saved_outcome {
             saved.clear_history();
         }
