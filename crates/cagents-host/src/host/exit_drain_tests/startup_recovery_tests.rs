@@ -1235,6 +1235,12 @@ fn a_terminal_left_with_its_holder_comes_back_while_clients_are_served() {
 
     assert!(silent.signal(libc::SIGCONT).unwrap());
     wait_for(|| attach(&mut rpc, &originals[0]).is_ok());
+    // It can be attached to before its worker has recorded its holder.
+    wait_for(|| {
+        let state = host.lock().unwrap();
+        let back = state.terminals.get(&originals[0].session.id);
+        back.is_some_and(|record| record.handle.holder_identity().is_some())
+    });
     let handles = originals
         .iter()
         .map(|original| same_original(&host, original))
