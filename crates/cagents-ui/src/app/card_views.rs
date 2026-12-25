@@ -260,14 +260,13 @@ impl Cagents {
         toggle: Element<'a, Message>,
     ) -> Element<'a, Message> {
         let modal_open = self.modal_is_open();
-        let sections = review.description_control(modal_open);
         let start: Element<'a, pull_request_review::Action> = if collapsed {
             let preparing = self.preparing_pr_checkouts.contains_key(&id);
-            review.header_with(sections, modal_open, preparing)
+            review.header_with(true, modal_open, preparing)
         } else {
             widget::row::with_capacity(2)
                 .push(design::heading("Description").width(Length::Fill))
-                .push_maybe(sections)
+                .push_maybe(review.description_control(modal_open))
                 .align_y(Alignment::Center)
                 .padding(Padding::ZERO.left(design::TOOLBAR_INSET))
                 .into()
@@ -1044,9 +1043,9 @@ impl Cagents {
                         crate::ui_controls::activity_spinner(24.0, design::accent_color),
                         design::title(labels.starting).into(),
                         design::caption(if self.waits_for_disk_space(id) {
-                            "The disk is full. This opens once there is space."
+                            format!("{} This opens once there is space.", Self::full_disk())
                         } else {
-                            "Preparing this pane…"
+                            "Preparing this pane…".to_owned()
                         })
                             .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                             .into(),

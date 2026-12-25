@@ -224,6 +224,7 @@ impl RepositoryRuntime {
             }
             RepositoryAction::StageSelected { .. }
             | RepositoryAction::StageHunk { .. }
+            | RepositoryAction::ResolveConflict { .. }
             | RepositoryAction::StageLines { .. }
             | RepositoryAction::LinesRefused { .. } => Task::none(),
             RepositoryAction::RevertLines { card, lines } => self.revert_lines(card, &lines),
@@ -691,6 +692,10 @@ impl RepositoryRuntime {
             RepositoryAction::FileLoaded { identity, result } => {
                 if !self.accepts_selected(&identity) {
                     return Task::none();
+                }
+                match &result {
+                    Ok(_) => crate::ui_trace::arrived("file shown"),
+                    Err(_) => crate::ui_trace::forget("file shown"),
                 }
                 if let Some(input) = self.reload_input.take() {
                     self.last_editor_input = input;

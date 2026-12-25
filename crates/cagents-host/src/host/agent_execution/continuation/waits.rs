@@ -17,6 +17,7 @@
 //! ends the wait: each changes the row only as they last read it.
 
 use super::{
+    super::directory,
     Asked, Attempt, Continuations, FOLLOW_UP_FIRST, Kept, Lineage, MODE_NOT_SAVED, NEAR_RESET,
     Outcome, RECENT, RECHECK, RETRY, Registry, SETTINGS_ON_THE_WAY, SETTLING, SharedHost, State,
     Stop, Turn, Who,
@@ -43,6 +44,7 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
     time::Duration,
 };
 
@@ -1383,12 +1385,71 @@ pub(in crate::host) fn waits_for_usage_until(
         tracing::warn!(%lineage, %error, "cannot read whether a conversation waits for usage");
         None
     })?;
-    let at_most = if wait.automation.is_none() && wait.until_ms().is_none() {
+    holds_messages_until(&wait, now)
+}
+
+fn holds_messages_until(wait: &LimitWait, now: u64) -> Option<u64> {
+    let at_most = held_for_until(wait);
+    (goes_on_with_usage(wait, now) && now <= at_most).then_some(at_most)
+}
+
+/// The usage limit that stopped the conversation of `chat`, for a process
+/// opened since, which reports none, and when it did. `None` where messages
+/// don't wait for the conversation, until a look found no account with room,
+/// and once the usage it waits for is due back.
+pub(in crate::host) fn saved_limit(
+    registry: &Registry,
+    chat: TerminalId,
+    now: u64,
+) -> Option<(UsageLimit, u64)> {
+    let wait = registry.limit_wait_of(chat).unwrap_or_else(|error| {
+        tracing::warn!(%chat, %error, "cannot read whether a conversation waits for usage");
+        None
+    })?;
+    holds_messages_until(&wait, now)?;
+    let until = wait.waits_for.as_ref()?.until_ms;
+    if until.is_some_and(|until| until <= now) {
+        return None;
+    }
+    // Which limit it was isn't saved.
+    let mut limit = directory::usage_limit(
+        wait.session.launch.provider,
+        "Usage limit reached",
+        Some(wait.stopped_ms),
+        None,
+        now,
+    )?;
+    if let Some(until) = until {
+        directory::until_it_goes_on(&mut limit, until);
+    }
+    Some((limit, wait.stopped_ms))
+}
+
+/// Until when other work waits at most for `wait` to be over.
+fn held_for_until(wait: &LimitWait) -> u64 {
+    if wait.automation.is_none() && wait.until_ms().is_none() {
         after(wait.stopped_ms, OVERDUE)
     } else {
-        overdue_after(&wait).unwrap_or(u64::MAX)
-    };
-    (goes_on_with_usage(&wait, now) && now <= at_most).then_some(at_most)
+        overdue_after(wait).unwrap_or(u64::MAX)
+    }
+}
+
+/// The folders of the stopped conversations that go on by themselves, whether
+/// or not they have a process now, so that no other agent is started there in
+/// the meantime. Like a message, that waits no longer than a day where nobody
+/// knows when usage is back.
+pub(in crate::host) fn folders_waited_in(
+    registry: &Registry,
+    now: u64,
+) -> Result<Vec<PathBuf>, String> {
+    Ok(registry
+        .limit_waits()?
+        .into_iter()
+        .filter(|wait| {
+            wait.phase == WaitPhase::Waiting && !overdue(wait, now) && now <= held_for_until(wait)
+        })
+        .map(|wait| wait.session.launch.recipe.working_directory)
+        .collect())
 }
 
 /// The person interrupted `chat`, so it doesn't go on by itself. An agent's

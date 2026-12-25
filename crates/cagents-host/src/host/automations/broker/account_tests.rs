@@ -906,6 +906,48 @@ fn a_signed_out_account_makes_one_notice() {
     assert_ne!(again.evidence_key(), told.evidence_key());
 }
 
+/// Two automations wait for one account, and the notice is filed under the
+/// first. Renaming that one withdraws it, though neither can go on yet.
+#[test]
+fn a_change_to_one_automation_leaves_no_wait_for_a_sign_in_untold() {
+    if isolated("host::automations::broker::account_tests::a_change_to_one_automation_leaves_no_wait_for_a_sign_in_untold").is_some() {
+        return;
+    }
+    let fixture = Fixture::pinned("Read the owned fixture");
+    let default = &fixture.accounts.default;
+    fixture.accounts.keep(default, UsageStatus::NeedsLogin, 0.0);
+    let another = {
+        let mut definition = fixture.automation.definition.clone();
+        definition.name = "Another".into();
+        service::create(&fixture.host, definition).unwrap()
+    };
+    fixture.fire();
+    fixture.fire_of(&another);
+    let registry = || fixture.handle.0.registry.lock().unwrap();
+    let rename = |name: &str| {
+        let owner = registry().automation(fixture.automation.id).unwrap();
+        let mut definition = owner.definition;
+        definition.name = name.into();
+        service::edit(&fixture.host, owner.id, owner.revision, definition).unwrap();
+    };
+
+    let told = fixture.untold().expect("the reader is told");
+    registry().told_of_wait(&told).unwrap();
+    assert_eq!(fixture.untold(), None);
+    rename("Renamed");
+    assert!(fixture.is_over(&told));
+    let again = fixture.untold().expect("the reader is told again");
+    assert_ne!(again.evidence_key(), told.evidence_key());
+
+    // This one was changed before the journal's answer came.
+    rename("Renamed again");
+    registry().told_of_wait(&again).unwrap();
+    let last = fixture.untold().expect("a settled notice told nobody");
+    registry().told_of_wait(&last).unwrap();
+    assert_eq!(fixture.untold(), None);
+    assert!(!fixture.is_over(&last));
+}
+
 #[test]
 fn a_run_its_sign_in_stopped_goes_on_once_signed_in() {
     if isolated("host::automations::broker::account_tests::a_run_its_sign_in_stopped_goes_on_once_signed_in").is_some() {

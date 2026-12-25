@@ -1191,13 +1191,14 @@ pub(super) fn change_kind_label(kind: ChangeKind) -> String {
     }
 }
 
+/// Not Git's "us" and "them", which a rebase swaps.
 pub(super) fn conflict_label(conflict: ConflictKind) -> String {
     match conflict {
         ConflictKind::BothDeleted => "both deleted",
-        ConflictKind::AddedByUs => "added by us",
-        ConflictKind::DeletedByThem => "deleted by them",
-        ConflictKind::AddedByThem => "added by them",
-        ConflictKind::DeletedByUs => "deleted by us",
+        ConflictKind::AddedByUs => "added on one side",
+        ConflictKind::DeletedByThem => "deleted on one side",
+        ConflictKind::AddedByThem => "added on one side",
+        ConflictKind::DeletedByUs => "deleted on one side",
         ConflictKind::BothAdded => "both added",
         ConflictKind::BothModified => "both modified",
     }
