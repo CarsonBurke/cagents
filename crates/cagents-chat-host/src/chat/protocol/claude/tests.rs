@@ -19116,18 +19116,30 @@ fn exact_activity_allows_idle_recovery_before_claude_confirms_start() {
 }
 
 #[test]
-fn only_an_accepted_reader_stop_labels_claudes_idle_without_a_result() {
-    use crate::chat::runtime::history_test::HistoryHarness;
+fn an_accepted_stop_cancels_the_turn_claude_goes_idle_in_without_a_result() {
+    use crate::{
+        agent_execution::ProviderEvent, chat::runtime::history_test::HistoryHarness, model::RunId,
+        notifications::Kind,
+    };
 
-    for accepted in [false, true] {
+    // The person's Stop refused and accepted, and one of the daemon's own.
+    for (reader, accepted) in [(true, false), (true, true), (false, true)] {
         let mut adapter = Claude {
             ready: true,
             async_input: true,
             ..Default::default()
         };
         let mut live = HistoryHarness::default();
+        let run = RunId::new();
         let sent = adapter
-            .send_prompt("Check the report".into(), Vec::new(), PromptMode::Send)
+            .command_for_run(
+                run,
+                Command::Prompt {
+                    text: "Check the report".into(),
+                    attachments: Vec::new(),
+                    mode: PromptMode::Send,
+                },
+            )
             .unwrap();
         let id = sent.writes[0]["uuid"].clone();
         live.apply_step(sent);
@@ -19139,7 +19151,12 @@ fn only_an_accepted_reader_stop_labels_claudes_idle_without_a_result() {
                 .unwrap(),
         );
 
-        let stop = adapter.interrupt_by_reader().unwrap();
+        let stop = if reader {
+            adapter.interrupt_by_reader()
+        } else {
+            adapter.command(Command::Interrupt)
+        }
+        .unwrap();
         let request = stop.writes[0]["request_id"].as_str().unwrap().to_owned();
         live.apply_step(stop);
         let response = if accepted {
@@ -19157,14 +19174,46 @@ fn only_an_accepted_reader_stop_labels_claudes_idle_without_a_result() {
                 }))
                 .unwrap(),
         );
-        live.apply_step(
-            adapter
-                .expire_outcome(adapter.outcome_deadline().unwrap())
-                .unwrap(),
+        let ended = adapter
+            .expire_outcome(adapter.outcome_deadline().unwrap())
+            .unwrap();
+        let outcome = if accepted {
+            Kind::Cancelled
+        } else {
+            Kind::Interrupted
+        };
+        assert!(ended.events.contains(&Event::Execution {
+            run,
+            event: ProviderEvent::Finished { outcome },
+        }));
+        // A run cannot end before what it did is settled.
+        let settled = Event::Execution {
+            run,
+            event: ProviderEvent::Settled,
+        };
+        assert_eq!(ended.events.contains(&settled), accepted);
+        assert!(
+            !accepted
+                || !ended
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, Event::Error { .. }))
         );
+        live.apply_step(ended);
 
-        assert_eq!(live.detail, chat::TURN_OUTCOME_UNKNOWN);
-        assert_eq!(live.unknown_turn_stopped_by_reader, accepted);
+        let detail = if accepted {
+            chat::TURN_INTERRUPTED
+        } else {
+            chat::TURN_OUTCOME_UNKNOWN
+        };
+        assert_eq!(live.detail, detail);
+        assert!(!live.unknown_turn_stopped_by_reader);
+        let notices = live
+            .items
+            .iter()
+            .filter(|item| item.id.ends_with(":stopped"))
+            .count();
+        assert_eq!(notices, usize::from(accepted));
     }
 }
 
