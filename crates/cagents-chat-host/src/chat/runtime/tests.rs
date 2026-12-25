@@ -9851,6 +9851,71 @@ fn provider_exit_during_a_write_reports_its_exit_status_not_the_broken_pipe() {
     );
 }
 
+/// Whether a stopped chat can start again is known only once its exit is
+/// proved, so a reader that saw the exit first is told to read once more.
+#[test]
+fn a_proved_failure_publishes_after_the_exit_it_followed() {
+    struct Holding {
+        exited: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+    impl Adapter for Holding {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+        // Asked once, between the exit and its proof.
+        fn permission_mode_settled(&self) -> bool {
+            let _ = self.exited.send(());
+            let _ = self.release.recv_timeout(Duration::from_secs(10));
+            true
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/sh".into(),
+        arguments: vec!["-c".into(), "exit 75".into()],
+        working_directory: directory.path().into(),
+        environment: BTreeMap::new(),
+    };
+    let (exited, seen) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let mut adapter: Box<dyn Adapter> = Box::new(Holding {
+        exited,
+        release: held,
+    });
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+    seen.recv_timeout(Duration::from_secs(10)).unwrap();
+    let before = handle.snapshot(None).unwrap();
+    assert!(before.exited && before.error.is_some());
+    assert!(!handle.is_completed());
+    release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while handle
+        .snapshot(None)
+        .is_none_or(|snapshot| snapshot.generation == before.generation)
+    {
+        assert!(Instant::now() < deadline, "the proof was not published");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(handle.is_completed());
+    handle.close().unwrap();
+}
+
 #[test]
 fn direct_provider_non_reaping_observation_preserves_exit_status() {
     for script in ["exit 7", "kill -TERM $$"] {

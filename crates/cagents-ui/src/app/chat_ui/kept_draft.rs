@@ -1440,6 +1440,38 @@ mod tests {
         );
     }
 
+    /// Resuming a crashed Codex takes its queue out before the chat runs
+    /// again, so should it then not run, only the window still has it.
+    #[test]
+    fn a_queue_outlives_a_failed_resume_and_the_closing_of_its_tab() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let project = tempfile::tempdir().unwrap();
+        let card = live_chat_in(&mut app, Provider::Codex, project.path(), Some("kept"));
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        let mut snapshot = (*handle.snapshot()).clone();
+        snapshot.generation += 1;
+        snapshot.exited = true;
+        snapshot.error = Some(format!("{}exit status: 3", chat::failure::PROVIDER_EXITED));
+        snapshot.resumes_after_stop = true;
+        snapshot.queued_messages = vec![queued("q-1", "queued with Codex")];
+        handle.publish_snapshot_for_test(snapshot);
+        let target = chat_runtime(&app, card).target;
+        app.chat_runtime_mut(target).unwrap().refresh();
+
+        drop(app.update(Message::ChatUi(Action::Reconnect(target))));
+        let attempt = app.chat_ui.attempt(card).expect("Resume starts").target;
+        answer_start(
+            &mut app,
+            attempt,
+            Err(chat::StartFailure::retry("fixture: Codex did not start")),
+        );
+        close(&mut app, card);
+        assert_eq!(
+            app.durable.kept_chat_drafts[&card].waiting,
+            [queued("q-1", "queued with Codex")]
+        );
+    }
+
     /// A message the reopened conversation's history shows arrived is not
     /// offered again.
     #[test]
