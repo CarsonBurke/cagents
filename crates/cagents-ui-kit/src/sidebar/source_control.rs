@@ -402,7 +402,7 @@ impl SourceControlModel {
     /// True once a page has been asked for and landed for this binding, and
     /// then for as long as the panel stays bound to this worktree.
     ///
-    /// Expanding `History` is the only thing that ever asks for a page, and the
+    /// Showing `History` is the only thing that ever asks for a page, and the
     /// count is a walk from `HEAD` that a commit invalidates. So a section the
     /// user opened and closed again would lose its count at the next commit and
     /// never get it back - and a closed section's count is the only thing
@@ -1013,7 +1013,9 @@ pub enum MutationOperation {
     MarkResolved,
     Unstage,
     Discard,
+    /// Undoing a discard, or the choice of a conflict's side.
     RestoreDiscarded,
+    ResolveConflict,
     Commit,
     Push,
     Fetch,
@@ -1034,6 +1036,7 @@ impl MutationOperation {
             Self::Unstage => "Unstaging",
             Self::Discard => "Discard",
             Self::RestoreDiscarded => "Undo",
+            Self::ResolveConflict => "Resolving the conflict",
             Self::Commit => "Commit",
             Self::Push => "Push",
             Self::Fetch => "Fetch",
@@ -1408,7 +1411,10 @@ impl MutationReport {
                     MutationOperation::Unstage => format!("Couldn't unstage changes{in_loc}."),
                     MutationOperation::Discard => format!("Couldn't discard changes{in_loc}."),
                     MutationOperation::RestoreDiscarded => {
-                        format!("Couldn't restore the discarded files{in_loc}.")
+                        format!("Couldn't put the files back{in_loc}.")
+                    }
+                    MutationOperation::ResolveConflict => {
+                        format!("Couldn't resolve the conflict{in_loc}.")
                     }
                     MutationOperation::Commit => format!("Couldn't commit{in_loc}."),
                     MutationOperation::Push => format!("Couldn't push{in_loc}."),
@@ -1461,7 +1467,9 @@ impl MutationReport {
                 applied,
                 failed_paths,
             } => {
-                if *applied > 0 {
+                if self.operation == MutationOperation::ResolveConflict {
+                    format!("Resolving the conflict{in_loc} didn't finish cleanly.")
+                } else if *applied > 0 {
                     if let Some(failed) = failed_paths {
                         let total = applied.saturating_add(*failed);
                         match self.operation {
@@ -1557,7 +1565,8 @@ impl MutationReport {
                 | MutationOperation::Pull
                 | MutationOperation::Stash
                 | MutationOperation::RestoreStash
-                | MutationOperation::DropStash => format!(
+                | MutationOperation::DropStash
+                | MutationOperation::ResolveConflict => format!(
                     "{}{in_loc} may or may not have finished. Checking what Git holds now.",
                     self.operation.noun()
                 ),
@@ -1574,7 +1583,7 @@ impl MutationReport {
                     "Discarding changes{in_loc} may or may not have finished. Checking what Git holds now."
                 ),
                 MutationOperation::RestoreDiscarded => format!(
-                    "Restoring the discarded files{in_loc} may or may not have finished. Checking what Git holds now."
+                    "Putting the files back{in_loc} may or may not have finished. Checking what Git holds now."
                 ),
                 MutationOperation::Abort(kind) => format!(
                     "Aborting the {}{in_loc} may or may not have finished. Checking what Git holds now.",

@@ -18,7 +18,7 @@
 use std::{
     collections::VecDeque,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{Receiver, Sender},
     },
@@ -46,6 +46,12 @@ const MIN_PARTIAL_AUDIO: u64 = SAMPLE_RATE as u64 / 2;
 
 /// The least new audio between partials.
 const MIN_PARTIAL_GAP: Duration = Duration::from_millis(400);
+
+/// How long the microphone stays open after Stop. What is said reaches the
+/// session late: it waits for the device, the sound server's cycle and a
+/// block to fill (see `audio`), so the last word is still on its way when
+/// Stop comes.
+const LINGER: Duration = Duration::from_millis(250);
 
 /// Finds utterances. A wrapper over Silero VAD in the helper; a script in
 /// tests.
@@ -305,7 +311,9 @@ impl Meter {
 /// What a session's two threads share.
 #[derive(Debug, Default)]
 pub struct Control {
-    pub stop: AtomicBool,
+    /// When the session was told to stop. Capture ends `LINGER` later.
+    pub stop: OnceLock<Instant>,
+    /// Capture ends at once.
     pub cancel: AtomicBool,
     /// The recognizer could not load: capture should end. The recognizer
     /// thread reports why once capture has.
@@ -317,11 +325,12 @@ pub struct Control {
 }
 
 impl Control {
+    /// Closed once stopping: the final is next, and would wait for a partial.
     fn gate(&self) -> PartialGate {
         let decode = Duration::from_micros(self.partial_micros.load(Ordering::Relaxed));
         let gap = MIN_PARTIAL_GAP.max(decode * 2);
         PartialGate {
-            open: !self.partial_busy.load(Ordering::Acquire),
+            open: self.stop.get().is_none() && !self.partial_busy.load(Ordering::Acquire),
             gap: (gap.as_secs_f64() * f64::from(SAMPLE_RATE)) as u64,
         }
     }
@@ -389,9 +398,12 @@ pub fn capture(
         if control.failed.load(Ordering::Acquire) {
             break End::Abandoned;
         }
-        if control.stop.load(Ordering::Acquire) {
-            break End::Stopped { audio_ms: 0 };
-        }
+        // Decided before the read, so that a session told to stop while its
+        // input was still opening keeps what the input has heard since.
+        let last = control
+            .stop
+            .get()
+            .is_some_and(|stopped| stopped.elapsed() >= LINGER);
         raw.clear();
         let more = match source.read(&mut raw) {
             Ok(more) => more,
@@ -401,7 +413,7 @@ pub fn capture(
         meter.push(session, &samples, emit);
         segmenter.push(&samples, control.gate(), &mut jobs);
         send(session, &mut jobs, control, work);
-        if !more {
+        if last || !more {
             break End::Stopped { audio_ms: 0 };
         }
     };
@@ -812,6 +824,128 @@ mod tests {
         assert_eq!(signals, vec![false, true]);
     }
 
+    /// A microphone whose blocks arrive at set times after it opened.
+    struct Blocks {
+        opened: Instant,
+        due: VecDeque<(Duration, Vec<f32>)>,
+    }
+
+    impl Source for Blocks {
+        fn sample_rate(&self) -> u32 {
+            SAMPLE_RATE
+        }
+        fn name(&self) -> String {
+            "blocks".to_owned()
+        }
+        fn read(&mut self, out: &mut Vec<f32>) -> Result<bool, CaptureError> {
+            std::thread::sleep(Duration::from_millis(1));
+            while let Some((_, block)) = self
+                .due
+                .pop_front_if(|(due, _)| *due <= self.opened.elapsed())
+            {
+                out.extend(block);
+            }
+            Ok(true)
+        }
+    }
+
+    /// Runs a capture of `source` to its end; the work it hands over.
+    fn run_capture(source: impl Source + 'static, control: &Control) -> Vec<Work> {
+        let (work, handed) = mpsc::channel();
+        capture(
+            1,
+            Box::new(source),
+            &mut <[f32]>::to_vec,
+            Box::new(LoudnessDetector::default()),
+            control,
+            &work,
+            &|_| {},
+        );
+        drop(work);
+        handed.into_iter().collect()
+    }
+
+    /// Asserts that `work` is one utterance of at least `samples`, then the
+    /// end of a stopped session.
+    fn assert_heard(work: &[Work], samples: usize) {
+        let [
+            Work::Job {
+                job:
+                    Job::Final {
+                        segment: 0,
+                        samples: heard,
+                    },
+                ..
+            },
+            Work::End {
+                end: End::Stopped { audio_ms },
+                ..
+            },
+        ] = work
+        else {
+            panic!("not one final and a stop: {} pieces of work", work.len());
+        };
+        assert!(heard.len() >= samples, "{} of {samples}", heard.len());
+        assert!(*audio_ms >= samples as u64 * 1000 / u64::from(SAMPLE_RATE));
+    }
+
+    #[test]
+    fn words_still_on_their_way_when_dictation_stops_are_kept() {
+        let control = Control::default();
+        let source = Blocks {
+            opened: Instant::now(),
+            due: VecDeque::from([
+                (Duration::ZERO, audio(true, 0.5)),
+                (Duration::from_millis(50), audio(true, 0.5)),
+            ]),
+        };
+        control.stop.set(Instant::now()).unwrap();
+        assert_heard(&run_capture(source, &control), SAMPLE_RATE as usize);
+    }
+
+    #[test]
+    fn a_stop_long_before_the_input_opened_keeps_what_it_heard() {
+        let control = Control::default();
+        control.stop.set(Instant::now() - LINGER).unwrap();
+        let source = Blocks {
+            opened: Instant::now(),
+            due: VecDeque::from([(Duration::ZERO, audio(true, 1.0))]),
+        };
+        assert_heard(&run_capture(source, &control), SAMPLE_RATE as usize);
+    }
+
+    /// A microphone during whose first read the session is cancelled.
+    struct CancelledMeanwhile(Arc<Control>);
+
+    impl Source for CancelledMeanwhile {
+        fn sample_rate(&self) -> u32 {
+            SAMPLE_RATE
+        }
+        fn name(&self) -> String {
+            "cancelled".to_owned()
+        }
+        fn read(&mut self, out: &mut Vec<f32>) -> Result<bool, CaptureError> {
+            let cancelled = self.0.cancel.swap(true, Ordering::AcqRel);
+            assert!(!cancelled, "the microphone was read after Cancel");
+            out.extend(audio(true, 1.0));
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn cancel_closes_the_microphone_at_once_even_while_stopping() {
+        let control = Arc::new(Control::default());
+        control.stop.set(Instant::now()).unwrap();
+        let work = run_capture(CancelledMeanwhile(control.clone()), &control);
+        assert!(matches!(
+            work[..],
+            [Work::End {
+                end: End::Cancelled,
+                ..
+            }]
+        ));
+    }
+
     struct Counting(Arc<Mutex<Vec<usize>>>);
 
     impl Recognizer for Counting {
@@ -987,7 +1121,7 @@ mod tests {
         // Stop, then Cancel before capture's last finals were transcribed.
         let heard = Arc::new(Mutex::new(Vec::new()));
         let control = Arc::new(Control::default());
-        control.stop.store(true, Ordering::Release);
+        control.stop.set(Instant::now()).unwrap();
         control.cancel.store(true, Ordering::Release);
         let events = run_worker(
             &heard,
@@ -1005,7 +1139,7 @@ mod tests {
         // before the next session's begin, and are all reported.
         let heard = Arc::new(Mutex::new(Vec::new()));
         let first = Arc::new(Control::default());
-        first.stop.store(true, Ordering::Release);
+        first.stop.set(Instant::now()).unwrap();
         let second = Arc::new(Control::default());
         let events = run_worker(
             &heard,

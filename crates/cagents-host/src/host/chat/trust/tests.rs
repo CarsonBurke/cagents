@@ -201,6 +201,14 @@ fn an_untrusted_chat_says_what_is_off() {
             panic!("the row is not a notice");
         };
         assert!(body.contains(brought), "{provider:?}: {body}");
+        // Another computer's window shows this chat too.
+        let computer = crate::mobile::host_name()
+            .map(|name| format!(" on {name}"))
+            .unwrap_or_default();
+        assert!(
+            body.contains(&format!("in Settings{computer}, under Projects")),
+            "{provider:?}: {body}"
+        );
     }
     fs::remove_file(fixture.project.join(".claude/settings.json")).unwrap();
     assert_eq!(

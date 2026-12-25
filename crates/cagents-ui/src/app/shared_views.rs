@@ -7,6 +7,7 @@ mod reconcile;
 pub(super) mod seed_refusal;
 mod settled_publication;
 mod settlement;
+mod strip_move;
 mod sync;
 mod view_index;
 
@@ -19,6 +20,7 @@ use crate::workspace_model::{
     views::{self, Change, Pane, PendingPaneClose, Scope, View},
 };
 mod removal;
+pub(super) use strip_move::StripMove;
 /// What became of a pane closed before its views answered, once they have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DeferredCapture {
@@ -217,13 +219,12 @@ pub(super) enum FirstSendAdmission {
 
 /// Why a saved channel's checkout was not shared.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(in crate::app) enum CheckoutRefusal {
-    /// This window found something at the saved path that is not one of
-    /// the project's worktrees.
+pub enum CheckoutRefusal {
+    /// Something at the saved path is not one of the project's worktrees.
     Occupied,
     /// The checkout couldn't be confirmed, here or by the daemon, for
-    /// `error`, the most precise reason known. `present` when this window
-    /// found something at the saved path, which then wasn't removed.
+    /// `error`, the most precise reason known. `present` when something
+    /// is at the saved path, which then wasn't removed.
     Failed { error: String, present: bool },
 }
 
