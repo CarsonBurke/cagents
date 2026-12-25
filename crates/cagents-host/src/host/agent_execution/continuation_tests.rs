@@ -13035,7 +13035,7 @@ impl ScriptedAsking {
             native_continuity: session.native_continuity.clone(),
             items: vec![Arc::new(chat::Item {
                 started_at: None,
-                id: "turn-1:0".into(),
+                id: "11111111-1111-4111-8111-111111111111:0".into(),
                 role: chat::Role::User,
                 content: chat::ItemContent::Text {
                     text: "Finish the task.".into(),
