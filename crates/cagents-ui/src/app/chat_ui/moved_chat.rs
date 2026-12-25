@@ -15,6 +15,11 @@ const RUN_BY_AUTOMATION: &str =
 pub(super) const WORKSPACE_LOADING: &str =
     "cagents is still loading your workspace. Try again in a moment.";
 
+/// What a pane says in place of [`WORKSPACE_LOADING`] where the window makes
+/// the start again (see `retry_starts_refused_while_loading`).
+pub(super) const CONNECTS_ONCE_LOADED: &str =
+    "cagents is still loading your workspace. This chat will connect once it has loaded.";
+
 /// What a refused start looks for.
 pub(super) struct MovedChat {
     source: chat::Session,
@@ -130,8 +135,8 @@ impl Cagents {
     }
 
     /// Makes each start again that was refused only because the workspace was
-    /// still loading ([`WORKSPACE_LOADING`]), as its pane's own button would.
-    /// Once the workspace has loaded, or can't, a start isn't refused for that.
+    /// still loading ([`WORKSPACE_LOADING`]). Once the workspace has loaded, or
+    /// can't, a start isn't refused for that.
     pub(in crate::app) fn retry_starts_refused_while_loading(&mut self) -> Task<Message> {
         if self.chat_ui.refused_while_loading.is_empty()
             || self.shared_registry_connecting()
@@ -143,18 +148,48 @@ impl Cagents {
         Task::batch(
             refused
                 .into_iter()
-                .map(|card| match self.cards.get(&card) {
-                    Some(CardRuntime::Chat(runtime))
-                        if runtime.disconnected || runtime.resume_failed =>
-                    {
-                        let target = runtime.target;
-                        self.handle_chat_ui(Action::Reconnect(target))
-                    }
-                    Some(CardRuntime::Failed(_)) => self.retry_card(card),
-                    _ => Task::none(),
-                })
+                .map(|card| self.start_again_once_loaded(card))
                 .collect::<Vec<_>>(),
         )
+    }
+
+    /// Starts `card` as its pane's own button would. Only the daemon starts an
+    /// open agent's provider, so that agent's pane just joins it.
+    fn start_again_once_loaded(&mut self, card: CardId) -> Task<Message> {
+        match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime)) if runtime.disconnected => {
+                let (target, session) = (runtime.target, runtime.session.clone());
+                let attaching_files = runtime.reconnect_attachment_refusal().is_some();
+                let agents = self.chat_runs_as_open_agent(card, &session);
+                if (agents || attaching_files)
+                    && let Some(task) = self.reattach_afresh(card, Instant::now())
+                {
+                    return task;
+                }
+                if agents {
+                    return self.start_chat(
+                        card,
+                        session,
+                        chat::Intent::RestoreExisting,
+                        None,
+                        false,
+                    );
+                }
+                self.handle_chat_ui(Action::Reconnect(target))
+            }
+            Some(CardRuntime::Chat(runtime)) if runtime.resume_failed => {
+                let target = runtime.target;
+                self.handle_chat_ui(Action::Reconnect(target))
+            }
+            Some(CardRuntime::Failed(_)) => {
+                let agents = self.card_state(card).is_some_and(|state| {
+                    matches!(&state.kind, CardKind::Chat(session)
+                        if self.chat_runs_as_open_agent(card, session))
+                });
+                self.retry_card_as(card, agents.then_some(chat::Intent::RestoreExisting))
+            }
+            _ => Task::none(),
+        }
     }
 
     /// Whether what the closed pane `card` leaves running isn't settled yet.
@@ -935,7 +970,7 @@ mod tests {
         let service = lists_running(running, 2);
         app.chat_runtime_mut(target).unwrap().set_disconnected(true);
         for (identity, says) in [
-            (crate::workspace_model::NO_REGISTRY, WORKSPACE_LOADING),
+            (crate::workspace_model::NO_REGISTRY, CONNECTS_ONCE_LOADED),
             (uuid::Uuid::new_v4(), RUN_BY_AUTOMATION),
         ] {
             app.workspace_model.identity = identity;
@@ -999,6 +1034,10 @@ mod tests {
                 refuse(&mut app, WORKSPACE_LOADING);
             } else {
                 refuse(&mut app, WORKSPACE_LOADING);
+                assert_eq!(
+                    chat_runtime(&app, card).error.as_deref(),
+                    Some(CONNECTS_ONCE_LOADED)
+                );
                 drop(app.release_held_terminals());
                 assert!(!app.chat_start_pending(card), "it still loads");
                 end_loading(&mut app);
@@ -1010,6 +1049,68 @@ mod tests {
             drop(app.release_held_terminals());
             assert!(!app.chat_start_pending(card), "that refusal stands");
         }
+    }
+
+    /// Only the daemon starts an open agent's provider. Which panes are
+    /// agents' is known once the workspace has loaded, and one of them then
+    /// joins what runs, by the window's own reconnecting.
+    #[test]
+    fn an_agents_pane_refused_while_the_workspace_loaded_only_joins() {
+        let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+        let source = chat_runtime(&app, card).session.clone();
+        app.workspace_model.identity = crate::workspace_model::NO_REGISTRY;
+        app.shared_views.registry_unavailable = false;
+        drop(app.start_chat(card, source.clone(), chat::Intent::Restore, None, false));
+        let attempt = chat_runtime_attempt(&app, card);
+        answer_start(
+            &mut app,
+            attempt,
+            Err(chat::StartFailure::retry(WORKSPACE_LOADING)),
+        );
+
+        app.workspace_model.identity = uuid::Uuid::new_v4();
+        app.workspace_model
+            .agents
+            .push(crate::app::channel_ui::close_tests::agent(&source));
+        drop(app.release_held_terminals());
+
+        let attempt = app.chat_ui.attempt(card).expect("the pane joins its agent");
+        assert_eq!(attempt.intent, chat::Intent::RestoreExisting);
+        assert!(app.chat_ui.reattach.attaching(attempt.target));
+    }
+
+    /// The window can't repeat a choice of another account, so the pane
+    /// doesn't say that it will.
+    #[test]
+    fn a_choice_of_account_refused_while_the_workspace_loaded_is_left_to_the_person() {
+        let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+        let source = chat_runtime(&app, card).session.clone();
+        app.workspace_model.identity = crate::workspace_model::NO_REGISTRY;
+        app.shared_views.registry_unavailable = false;
+        let chosen = running_elsewhere(&source, "/other-account");
+        drop(app.start_chat(card, chosen, chat::Intent::Restore, None, false));
+        let Some(Phase::Starting(attempt)) = app.chat_ui.phases.get_mut(&card) else {
+            panic!("the chosen account starts");
+        };
+        attempt.recovery = Some(AccountRecovery {
+            source,
+            committed: false,
+            submit: None,
+        });
+        let attempt = attempt.target;
+        answer_start(
+            &mut app,
+            attempt,
+            Err(chat::StartFailure::retry(WORKSPACE_LOADING)),
+        );
+        assert_eq!(
+            chat_runtime(&app, card).error.as_deref(),
+            Some(WORKSPACE_LOADING)
+        );
+
+        app.workspace_model.identity = uuid::Uuid::new_v4();
+        drop(app.release_held_terminals());
+        assert!(!app.chat_start_pending(card));
     }
 
     /// An automation can turn out to run the chat while the pane looks for

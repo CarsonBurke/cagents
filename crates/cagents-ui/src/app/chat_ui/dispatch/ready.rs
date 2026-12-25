@@ -1037,6 +1037,9 @@ impl Cagents {
                 // A choice of account stays the person's to make again.
                 let while_loading =
                     account_source.is_none() && failure.message == moved_chat::WORKSPACE_LOADING;
+                if while_loading {
+                    failure.message = moved_chat::CONNECTS_ONCE_LOADED.into();
+                }
                 // Starting over would give up the agent's card, so its
                 // conversation is refused for good, with Close to end it.
                 let unnamed_agent = failure.recovery == chat::Recovery::Fresh
