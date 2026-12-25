@@ -184,6 +184,8 @@ mod tests {
         let mut loaded = test_support::loaded(Vec::new(), Vec::new());
         loaded.merging = standing;
         test_support::finish_load(&mut state, loaded);
+        // Merging leads only on the reader's own.
+        state.context.as_mut().unwrap().viewer_is_author = true;
         state
     }
 
@@ -219,10 +221,10 @@ mod tests {
         assert_eq!(unsaid.merge_notes().len(), 1);
         assert!(!held.merging_leads() && !settling.merging_leads() && !unsaid.merging_leads());
         let mut ready = reviewing(Some(standing(Vec::new(), None)));
-        assert!(!ready.merging_leads(), "another's is there to be reviewed");
-        ready.context.as_mut().unwrap().viewer_is_author = true;
         assert!(ready.merging_leads());
         assert!(ready.merge_notes().is_empty());
+        ready.context.as_mut().unwrap().viewer_is_author = false;
+        assert!(!ready.merging_leads(), "another's is there to be reviewed");
     }
 
     #[test]
