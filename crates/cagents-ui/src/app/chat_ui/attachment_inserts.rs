@@ -420,19 +420,6 @@ impl Pending {
         all
     }
 
-    /// Keeps everything a device is still being sent for a draft that stays
-    /// while the chat it is addressed to reopens, which ends the transfers.
-    /// A message waiting for them waits to be sent with them again.
-    pub(super) fn keep_reopened(&mut self) {
-        if self.sources.is_empty() {
-            return;
-        }
-        let send = self.admission.pending_send_mode();
-        self.admission.cancel_send();
-        let sources = self.sources.drain().map(|(_, source)| source).collect();
-        self.keep_unsent(sources, unsent::REOPENED.into(), send);
-    }
-
     /// What a device hasn't received of a draft whose pane is being replaced,
     /// for the next one to offer. What is still on its way ends with the pane.
     pub(super) fn left_unsent(&self) -> Option<Unsent> {
@@ -1452,6 +1439,21 @@ impl Runtime {
             .or_else(|| self.dictated_send_mode())
     }
 
+    /// Keeps everything a device is still being sent for a draft that stays
+    /// while the chat it is addressed to reopens, which ends the transfers.
+    /// A message waiting for them waits to be sent with them again.
+    pub(super) fn keep_reopened_attachments(&mut self) {
+        if self.attachment_inserts.sources.is_empty() {
+            return;
+        }
+        let send = self.attachment_send_mode();
+        self.cancel_deferred_send();
+        let sources = self.attachment_inserts.sources.drain();
+        let sources = sources.map(|(_, source)| source).collect();
+        self.attachment_inserts
+            .keep_unsent(sources, unsent::REOPENED.into(), send);
+    }
+
     /// Stops every attachment still loading, and the Send waiting for them.
     /// The draft stays as it is, and what a device transfer was made from
     /// stays to be sent again.
@@ -1815,9 +1817,8 @@ impl Cagents {
         if let Some(Stopped { files, error }) = again {
             // A Send still waiting goes with these files, once they are sent
             // again. One stopped by what was left out above does not.
-            let admission = &mut runtime.attachment_inserts.admission;
-            let send = admission.pending_send_mode();
-            admission.cancel_send();
+            let send = runtime.attachment_send_mode();
+            runtime.cancel_deferred_send();
             runtime.attachment_inserts.keep_unsent(
                 vec![Source::Files(files)],
                 sentence(error.to_string()),
@@ -2571,6 +2572,7 @@ impl Cagents {
 
 #[cfg(test)]
 pub(super) mod tests {
+    use super::super::dictation::tests::{SESSION, hear, listen_in, stopped};
     use super::super::tests::{
         chat_runtime, draft_chat_for_provider, live_chat_for_provider, write,
     };
@@ -3389,7 +3391,8 @@ pub(super) mod tests {
     }
 
     /// Files that may arrive if they are sent again wait beside the draft
-    /// with the Send. Ones the device refused are named instead.
+    /// with the Send, also with one that waits for the last dictated words.
+    /// Ones the device refused are named instead.
     #[test]
     fn a_waiting_send_does_not_go_without_the_files_a_drop_stopped_at() {
         use clipboard_image::StagingError::{Failed, Refused};
@@ -3400,11 +3403,13 @@ pub(super) mod tests {
         .into_iter()
         .enumerate()
         {
-            a_drop_stopped_at(case, error);
+            for dictated in [false, true] {
+                a_drop_stopped_at(case, error.clone(), dictated);
+            }
         }
     }
 
-    fn a_drop_stopped_at(case: usize, error: clipboard_image::StagingError) {
+    fn a_drop_stopped_at(case: usize, error: clipboard_image::StagingError, dictated: bool) {
         let _admission = attachment_draft::test_admission();
         let directory = tempfile::tempdir().unwrap();
         let sent = directory.path().join("sent.txt");
@@ -3419,7 +3424,11 @@ pub(super) mod tests {
         Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot)
             .capabilities
             .attachments = true;
-        write(&mut app, card, "Read these");
+        if dictated {
+            listen_in(&mut app, card, SESSION, "Read these", 10);
+        } else {
+            write(&mut app, card, "Read these");
+        }
         let task = app.handle_attachment_drop(
             target,
             file_drop::Payload::new(
@@ -3429,6 +3438,10 @@ pub(super) mod tests {
             chat::attachable_size,
         );
         drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        assert_eq!(
+            chat_runtime(&app, card).has_deferred_dictation_send(),
+            dictated
+        );
         let answer = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
@@ -3453,6 +3466,9 @@ pub(super) mod tests {
             Arc::new(text),
             Ok(attachments),
         ))));
+        if dictated {
+            hear(&mut app, stopped(SESSION));
+        }
         let runtime = chat_runtime(&app, card);
         assert_eq!(runtime.attachments, [Attachment::file(&sent)]);
         assert_eq!(runtime.composer.text(), "Read these ");
@@ -3598,6 +3614,40 @@ pub(super) mod tests {
         assert_eq!(
             pending.unsent.as_ref().unwrap().caption(),
             format!("{} The file wasn't attached.", unsent::REOPENED)
+        );
+    }
+
+    /// A Send that still waited for the last dictated words as the chat
+    /// reconnected goes with what a device is sent again.
+    #[test]
+    fn a_reconnected_chat_keeps_a_dictated_send_with_what_was_being_sent() {
+        let _admission = attachment_draft::test_admission();
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_for_provider(&mut app, Provider::Claude, Some("reconnected"));
+        let old = listen_in(&mut app, card, SESSION, "Read this", 9);
+        let runtime = app.chat_runtime_mut(old).unwrap();
+        let id = runtime.begin_attachment_insert().id();
+        let files = vec![PathBuf::from("/fixture/first.txt")];
+        let pending = &mut runtime.attachment_inserts;
+        pending.sources.insert(id, Source::Files(files));
+        drop(app.update(Message::ChatUi(Action::Submit(old, PromptMode::Send))));
+        assert!(chat_runtime(&app, card).has_deferred_dictation_send());
+
+        let target = app.chat_ui.next_target(card);
+        app.chat_runtime_mut(old).unwrap().retarget(target);
+        hear(&mut app, stopped(SESSION));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle(), "nothing goes without the file");
+        assert_eq!(runtime.composer.text(), "Read this");
+        assert_eq!(runtime.composer_note(), None, "the row says it once");
+        let unsent = runtime.attachment_inserts.unsent.as_ref().unwrap();
+        assert_eq!(unsent.send, Some(PromptMode::Send));
+        assert_eq!(
+            unsent.caption(),
+            format!(
+                "{} The file wasn't sent, so neither was your message.",
+                unsent::REOPENED
+            )
         );
     }
 

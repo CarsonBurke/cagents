@@ -1983,7 +1983,7 @@ impl Runtime {
             self.end_colour_waits();
             self.selection_document.get_mut().retarget();
             self.file_suggestions.clear();
-            self.attachment_inserts.keep_reopened();
+            self.keep_reopened_attachments();
             // The draft stays as it is, and so does a Send waiting for the
             // last dictated words, unless something it was to carry goes.
             self.follow_draft_change(draft_input::Mutation::Replace(target.into()));
