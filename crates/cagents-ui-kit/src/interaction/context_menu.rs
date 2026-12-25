@@ -626,6 +626,13 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for PointerAwareMenu<'_
         if *self.escaped {
             return;
         }
+        // A key held on an item chooses once: its repeats neither choose from
+        // the submenu it opened nor go on into a field it opened. The menu
+        // takes the release too, which ends a Space press here.
+        if super::repeats_space_press(event) || super::is_held_activation(event) {
+            shell.capture_event();
+            return;
+        }
         // Escape closes the innermost menu, before anything behind it, such as
         // a message box beside the menu's row, can take the key for its own.
         let restated;
@@ -729,7 +736,10 @@ impl<Message> overlay::Overlay<Message, Theme, Renderer> for PointerAwareMenu<'_
         self.inner
             .as_overlay_mut()
             .update(event, layout, cursor, renderer, clipboard, shell);
-        if matches!(event, Event::Keyboard(_)) {
+        if let Event::Keyboard(key) = event {
+            if super::is_space(key) && shell.is_event_captured() {
+                super::note_space_press();
+            }
             // A key came before the menu's first frame. Measuring it for that
             // frame captures its own motion, which says nothing of the key.
             if motion.is_layout_invalid() {

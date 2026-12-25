@@ -505,6 +505,113 @@ fn a_menu_a_key_opened_belongs_to_the_control_it_is_of() {
     }
 }
 
+/// Space or Enter held on a menu's item chooses it once: its repeats neither
+/// choose from the submenu it opened nor go on into what the item opened. The
+/// window hears that a Space was a press, and that it ended in the menu.
+#[test]
+fn a_key_held_on_a_menu_item_chooses_once() {
+    use cosmic::iced::advanced::{
+        clipboard,
+        widget::{Id, operation::focusable},
+    };
+    use cosmic::iced::keyboard::{self, Key, key::Named};
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Point, Size, event::Status, mouse, window};
+    use cosmic::widget::menu::Item;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct Rename;
+    impl cosmic::widget::menu::Action for Rename {
+        type Message = u8;
+        fn message(&self) -> u8 {
+            2
+        }
+    }
+
+    let physical_key =
+        keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified);
+    let press = |key: &Key, repeat| {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key.clone(),
+            physical_key,
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat,
+        })
+    };
+    let release = |key: &Key| {
+        Event::Keyboard(keyboard::Event::KeyReleased {
+            key: key.clone(),
+            modified_key: key.clone(),
+            physical_key,
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+        })
+    };
+    let row = Id::new("channel");
+    let space = Key::Character(" ".into());
+    for key in [space.clone(), Key::Named(Named::Enter)] {
+        for folder in [false, true] {
+            let rename = || Item::Button("Rename", None, Rename);
+            let items = if folder {
+                vec![Item::Folder("More", vec![rename()])]
+            } else {
+                vec![rename()]
+            };
+            let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+            let mut ui = UserInterface::build(
+                super::window_input(
+                    super::context_menu(
+                        cosmic::widget::button::custom(
+                            cosmic::iced::widget::Space::new().width(100).height(40),
+                        )
+                        .id(row.clone())
+                        .on_press(1_u8),
+                        cosmic::widget::menu::items(&std::collections::HashMap::new(), items),
+                    ),
+                    true,
+                ),
+                Size::new(800.0, 400.0),
+                Cache::new(),
+                &mut renderer,
+            );
+            ui.operate(&renderer, &mut focusable::focus::<()>(row.clone()));
+            let mut published = Vec::new();
+            let mut send = |event| {
+                let (_, statuses) = ui.update(
+                    &[event],
+                    mouse::Cursor::Available(Point::new(790.0, 390.0)),
+                    &mut renderer,
+                    &mut clipboard::Null,
+                    &mut published,
+                );
+                (statuses == [Status::Captured], published.len())
+            };
+            let case = format!("{key:?}, in a submenu: {folder}");
+            send(press(&Key::Named(Named::ContextMenu), false));
+            send(Event::Window(window::Event::RedrawRequested(
+                std::time::Instant::now(),
+            )));
+            send(press(&Key::Named(Named::ArrowDown), false));
+            let chosen = usize::from(!folder);
+            assert_eq!(send(press(&key, false)), (true, chosen), "{case}");
+            assert_eq!(super::space_press_held(), key == space, "{case}");
+            for _ in 0..2 {
+                assert_eq!(send(press(&key, true)), (true, chosen), "{case}, held");
+            }
+            send(release(&key));
+            assert!(!super::space_press_held(), "{case}, let go");
+            if folder {
+                assert_eq!(send(press(&key, false)), (true, 1), "{case}, again");
+                send(release(&key));
+            }
+            assert_eq!(published, [2], "{case}");
+        }
+    }
+}
+
 /// Space presses the focused button wherever it is in the window, once however
 /// long it is held, and stays a space in a field. Its repeats type nothing
 /// where the press took the keyboard.
