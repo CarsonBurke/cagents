@@ -1786,10 +1786,12 @@ impl Server {
                 revents: 0,
             }];
             if !self.installed {
-                // Hangup is always reported; no other startup event matters.
+                // XNU only registers the read filter when a read or hangup
+                // event is requested; Linux ignores POLLHUP in `events` and
+                // always reports hangup in `revents`.
                 events.push(libc::pollfd {
                     fd: startup.as_raw_fd(),
-                    events: 0,
+                    events: libc::POLLHUP,
                     revents: 0,
                 });
             }

@@ -732,10 +732,13 @@ fn create_inner(
                 socket.display()
             )));
         }
-        // Linux sun_path is 108 bytes. The symlink resolves to this exact
-        // verified socket, not a discovered/newest daemon or a different
-        // CODEX_HOME.
-        let connect_socket = if socket.as_os_str().as_encoded_bytes().len() >= 108 {
+        // Unix `sockaddr_un::sun_path` holds `OWNED_LISTENER_PATH_CAPACITY`
+        // bytes including the trailing NUL (108 on Linux, 104 on macOS). The
+        // symlink resolves to this exact verified socket, not a
+        // discovered/newest daemon or a different CODEX_HOME.
+        let connect_socket = if socket.as_os_str().as_encoded_bytes().len()
+            >= OWNED_LISTENER_PATH_CAPACITY
+        {
             let directory = PathBuf::from("/tmp")
                 .join(format!("cagents-codex-{}", uuid::Uuid::new_v4().simple()));
             std::fs::DirBuilder::new()
