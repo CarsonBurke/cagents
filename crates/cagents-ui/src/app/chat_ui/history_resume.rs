@@ -355,12 +355,18 @@ mod tests {
     fn checkpointed_history_resume_proceeds_while_earlier_history_loads() {
         // Explicit Resume while LoadEarlier is in flight and history_loading is true.
         let mut reader = local_saved_history_reader();
-        drop(reader.app.chat_send(reader.target, Command::LoadEarlier, false));
+        drop(
+            reader
+                .app
+                .chat_send(reader.target, Command::LoadEarlier, false),
+        );
         publish(&mut reader.app, reader.target, &reader.handle, |snapshot| {
             snapshot.history_loading = true;
         });
         assert!(!chat_runtime(&reader.app, reader.card).commands.is_idle());
-        let save = reader.app.handle_chat_ui(Action::ResumeSaved(reader.target));
+        let save = reader
+            .app
+            .handle_chat_ui(Action::ResumeSaved(reader.target));
         assert!(matches!(
             reader.app.chat_ui.phases.get(&reader.card),
             Some(Phase::SavingHistoryResume(_))
@@ -419,7 +425,9 @@ mod tests {
     fn checkpointed_history_resume_rolls_back_when_file_chooser_opens_mid_save() {
         let _admission = attachment_draft::test_admission();
         let mut reader = local_saved_history_reader();
-        let save = reader.app.handle_chat_ui(Action::ResumeSaved(reader.target));
+        let save = reader
+            .app
+            .handle_chat_ui(Action::ResumeSaved(reader.target));
         assert!(matches!(
             reader.app.chat_ui.phases.get(&reader.card),
             Some(Phase::SavingHistoryResume(_))
