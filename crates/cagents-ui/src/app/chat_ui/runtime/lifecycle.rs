@@ -13,6 +13,7 @@ impl Runtime {
     }
 
     pub(in crate::app) fn restore_find_disclosures(&mut self) {
+        self.find_navigation.revealed = None;
         self.restore_failure_find();
         let mut collapsed =
             self.find_disclosure

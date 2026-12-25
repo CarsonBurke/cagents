@@ -1691,7 +1691,7 @@ fn selected_group_survives_small_metadata_publication_and_next_advances() {
     app.chat_runtime_mut(target).unwrap().refresh();
     let runtime = app.chat_runtime_mut(target).unwrap();
     assert_eq!(runtime.find_matches[runtime.find_index], last);
-    drop(app.handle_chat_ui(Action::FindNext(target, true)));
+    drop(step_for_test(&mut app, target, true));
     assert_eq!(app.chat_runtime_mut(target).unwrap().find_index, 0);
 }
 #[test]
@@ -2002,56 +2002,82 @@ fn stepping_from_a_match_in_a_quote_folds_it() {
     assert!(landed.contains(&true) && landed.contains(&false));
 }
 
-/// A question that holds the text once, and `answer` under it.
+/// `answer`, and a question that holds the text once above it.
 fn asked_and_answered(answer: &str) -> (Cagents, Target, Arc<ClientHandle>) {
+    asked_before(&["Where is the needle?"], answer)
+}
+/// `answer`, and the `questions` above it. They are numbered upwards from it,
+/// as Next goes through them, so that the last one is `question-0`.
+fn asked_before(questions: &[&str], answer: &str) -> (Cagents, Target, Arc<ClientHandle>) {
     let (mut app, target, handle) = runtime(answer);
     let mut snapshot = (*handle.snapshot()).clone();
     snapshot.generation += 1;
-    let mut question = (*snapshot.items[0]).clone();
-    question.id = "question".into();
-    question.role = chat::Role::User;
-    if let ItemContent::Text { text, .. } = &mut question.content {
-        *text = "Where is the needle?".into();
+    for (index, asked) in questions.iter().rev().enumerate() {
+        let mut question = (*snapshot.items[0]).clone();
+        question.id = format!("question-{index}");
+        question.role = chat::Role::User;
+        if let ItemContent::Text { text, .. } = &mut question.content {
+            *text = (*asked).into();
+        }
+        snapshot.items.insert(0, Arc::new(question));
     }
-    snapshot.items.insert(0, Arc::new(question));
     handle.publish_snapshot_for_test(snapshot);
     let runtime = app.chat_runtime_mut(target).unwrap();
     runtime.refresh();
     preparation::drain_fixture(runtime);
     (app, target, handle)
 }
-/// Adds `more` to the answer, as an agent that is still writing does.
-fn write_on(app: &mut Cagents, target: Target, handle: &ClientHandle, more: &str) {
+/// Adds `more` to the answer, as an agent does that is `busy` with it still
+/// or has just ended it, and has the row they are at searched where it is due.
+fn write_on(app: &mut Cagents, target: Target, handle: &ClientHandle, more: &str, busy: bool) {
     let mut snapshot = (*handle.snapshot()).clone();
     snapshot.generation += 1;
-    let answer = snapshot.items.last_mut().unwrap();
-    let mut longer = (**answer).clone();
-    if let ItemContent::Text { text, .. } = &mut longer.content {
-        text.push_str(more);
+    snapshot.busy = busy;
+    if !more.is_empty() {
+        let answer = snapshot.items.last_mut().unwrap();
+        let mut longer = (**answer).clone();
+        if let ItemContent::Text { text, .. } = &mut longer.content {
+            text.push_str(more);
+        }
+        *answer = Arc::new(longer);
     }
-    *answer = Arc::new(longer);
     handle.publish_snapshot_for_test(snapshot);
     let runtime = app.chat_runtime_mut(target).unwrap();
     runtime.refresh();
     preparation::drain_fixture(runtime);
-    drop(settle_current_find_for_test(app, target));
-}
-/// Has the row the reader goes to searched for the match they go to.
-fn search_row(app: &mut Cagents, target: Target) {
     preparation::retirement_barrier();
+    let task = settle_current_find_for_test(app, target);
     let runtime = app.chat_runtime_mut(target).unwrap();
-    let intent = runtime.find_navigation.guard();
-    let task = app.resume_find_navigation(target, intent, false);
-    let reply = finish_indexing_for_test(app, task);
-    drop(app.handle_chat_ui(reply));
+    if runtime.find_navigation.pending() {
+        let reply = finish_indexing_for_test(app, task);
+        drop(app.handle_chat_ui(reply));
+    }
+}
+/// Presses Next, or Previous where `back`, as often as it says and before any
+/// row is searched.
+fn press(app: &mut Cagents, target: Target, presses: &[bool]) {
+    for back in presses {
+        drop(app.handle_chat_ui(Action::FindNext(target, *back)));
+    }
 }
 /// The match the reader comes to: its item, its byte in the paragraph it is
-/// in, and what the bar says of the others there.
+/// in, and which it is of how many there. Presses that wait take them through
+/// more than one row.
 fn come_to(app: &mut Cagents, target: Target) -> (String, usize, Option<String>) {
-    search_row(app, target);
-    let runtime = app.chat_runtime_mut(target).unwrap();
-    let (item, _, byte) = runtime.find_navigation.current_hit().expect("a match");
-    (item.to_owned(), byte, runtime.find_here())
+    for _ in 0..8 {
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        if let Some((item, _, byte)) = runtime.find_navigation.current_hit() {
+            let here = runtime.find_here();
+            let here = here.map(|(at, of)| format!("{at} of {of}"));
+            return (item.to_owned(), byte, here);
+        }
+        preparation::drain_fixture(runtime);
+        preparation::retirement_barrier();
+        let task = app.resume_current_find(target, false);
+        let reply = finish_indexing_for_test(app, task);
+        drop(app.handle_chat_ui(reply));
+    }
+    panic!("the reader comes to a match");
 }
 fn place(item: &str, byte: usize, here: Option<&str>) -> (String, usize, Option<String>) {
     (item.to_owned(), byte, here.map(str::to_owned))
@@ -2063,22 +2089,22 @@ fn place(item: &str, byte: usize, here: Option<&str>) -> (String, usize, Option<
 fn find_goes_through_each_match_of_a_message_and_on_to_the_next() {
     let (mut app, target, _handle) = asked_and_answered("The needle.\n\nA needle and a needle.");
     drop(find_for_test(&mut app, target, "needle".into()));
-    let first = place("source", 4, Some("1 of 3 here"));
-    let second = place("source", 2, Some("2 of 3 here"));
-    let third = place("source", 15, Some("3 of 3 here"));
-    let question = place("question", 13, None);
+    let first = place("source", 4, Some("1 of 3"));
+    let second = place("source", 2, Some("2 of 3"));
+    let third = place("source", 15, Some("3 of 3"));
+    let question = place("question-0", 13, None);
     assert_eq!(come_to(&mut app, target), first);
     for (back, wanted, count) in [
-        (false, &second, "1 of 2"),
-        (false, &third, "1 of 2"),
-        (false, &question, "2 of 2"),
-        (false, &first, "1 of 2"),
-        (true, &question, "2 of 2"),
-        (true, &third, "1 of 2"),
-        (true, &second, "1 of 2"),
-        (true, &first, "1 of 2"),
+        (false, &second, "2 of 3 in message 1 of 2"),
+        (false, &third, "3 of 3 in message 1 of 2"),
+        (false, &question, "message 2 of 2"),
+        (false, &first, "1 of 3 in message 1 of 2"),
+        (true, &question, "message 2 of 2"),
+        (true, &third, "3 of 3 in message 1 of 2"),
+        (true, &second, "2 of 3 in message 1 of 2"),
+        (true, &first, "1 of 3 in message 1 of 2"),
     ] {
-        drop(app.handle_chat_ui(Action::FindNext(target, back)));
+        press(&mut app, target, &[back]);
         assert_eq!(&come_to(&mut app, target), wanted);
         let runtime = app.chat_runtime_mut(target).unwrap();
         assert_eq!(runtime.find_count(), count);
@@ -2092,12 +2118,88 @@ fn find_goes_through_each_match_of_a_message_and_on_to_the_next() {
             assert_eq!(strong, 1..2);
         }
     }
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert_eq!(runtime.find_counted(false), "1/3 · 1/2");
+    assert_eq!(
+        runtime.find_count_tip(),
+        "Match 1 of 3 in this message. 2 messages contain this text, newest first."
+    );
+}
 
-    // Two presses before the row is searched again go two matches on.
-    for _ in 0..2 {
-        drop(app.handle_chat_ui(Action::FindNext(target, false)));
+/// However quickly Next and Previous are pressed, each goes one match on, and
+/// one undoes the other.
+#[test]
+fn quick_presses_go_one_match_on_each() {
+    let questions = ["Any needle?", "Is a needle this needle?"];
+    let (mut app, target, _handle) = asked_before(&questions, "A needle and a needle.");
+    drop(find_for_test(&mut app, target, "needle".into()));
+    let first = place("source", 2, Some("1 of 2"));
+    let last = place("source", 15, Some("2 of 2"));
+    let next_first = place("question-0", 5, Some("1 of 2"));
+    let next_last = place("question-0", 17, Some("2 of 2"));
+    let oldest = place("question-1", 4, None);
+    let (next, back) = (false, true);
+    let cases: [(&[bool], _); 10] = [
+        (&[next], &last),
+        (&[next, next], &next_last),
+        (&[back, back], &last),
+        // On through a message that is not searched yet.
+        (&[next, next, next], &oldest),
+        (&[back, back, back], &last),
+        (&[next, next, next, next], &first),
+        (&[next, next, back], &last),
+        (&[next, back], &last),
+        (&[next, next, back], &next_first),
+        (&[back, next, next, back], &next_first),
+    ];
+    for (presses, wanted) in cases {
+        press(&mut app, target, presses);
+        assert_eq!(&come_to(&mut app, target), wanted, "{presses:?}");
     }
-    assert_eq!(come_to(&mut app, target), third);
+}
+
+/// While earlier messages are read for the next match, Previous takes back the
+/// Next that waits for them, and does no more.
+#[test]
+fn a_press_back_takes_back_the_one_that_waits_for_earlier_messages() {
+    use crate::chat::find::{Earlier, Found, Place, Start};
+    let (mut app, target, _handle) = asked_and_answered("A needle and a needle.");
+    drop(find_for_test(&mut app, target, "needle".into()));
+    come_to(&mut app, target);
+    press(&mut app, target, &[false, false]);
+    let question = place("question-0", 13, None);
+    assert_eq!(come_to(&mut app, target), question);
+    let navigation = &mut app.chat_runtime_mut(target).unwrap().find_navigation;
+    let ask = whole::Ask {
+        from: Start::Newest,
+        retry: false,
+        after: Duration::ZERO,
+    };
+    let found = Found {
+        matches: Vec::new(),
+        start: 2,
+        end: 0,
+        next: Place::default(),
+        known: None,
+        newest: None,
+        since: None,
+        done: true,
+        earlier: Earlier::Loading,
+        words: true,
+    };
+    let answer = Some(Ok(Some(found)));
+    navigation.whole.answer(1, 1, ask, answer, Instant::now());
+
+    assert_eq!(navigation.press(false), 1, "the row holds no other");
+    navigation.entry = Some(Within::First);
+    navigation.whole.step(false);
+    assert_eq!(navigation.whole.go(), None);
+    assert!(navigation.whole.held().is_some());
+    assert_eq!(navigation.press(true), 0);
+    assert!(!navigation.whole.awaits(), "nothing is waited for");
+    assert!(navigation.entry.is_none());
+    assert_eq!(navigation.steps, 0, "they stay at their match");
+    assert_eq!(navigation.whole.current().unwrap().item, "question-0");
 }
 
 /// The next match can be far down a message, in text that is not drawn yet.
@@ -2109,12 +2211,12 @@ fn find_goes_to_a_match_far_below_the_first_in_a_message() {
     drop(find_for_test(&mut app, target, "needle".into()));
     assert_eq!(
         come_to(&mut app, target),
-        place("source", 4, Some("1 of 2 here"))
+        place("source", 4, Some("1 of 2"))
     );
-    drop(app.handle_chat_ui(Action::FindNext(target, false)));
+    press(&mut app, target, &[false]);
     assert_eq!(
         come_to(&mut app, target),
-        place("source", 12, Some("2 of 2 here"))
+        place("source", 12, Some("2 of 2"))
     );
     let runtime = app.chat_runtime_mut(target).unwrap();
     let (_, identity, _) = runtime.find_navigation.current_hit().unwrap();
@@ -2123,41 +2225,137 @@ fn find_goes_to_a_match_far_below_the_first_in_a_message() {
 }
 
 /// What an agent adds to the message the reader is in leaves them at their
-/// match, and a match in it is the next one.
+/// match, and is counted once it has all been written.
 #[test]
 fn text_added_to_a_message_leaves_the_reader_at_their_match() {
     let (mut app, target, handle) = asked_and_answered("A needle and a needle");
     drop(find_for_test(&mut app, target, "needle".into()));
     assert_eq!(
         come_to(&mut app, target),
-        place("source", 2, Some("1 of 2 here"))
+        place("source", 2, Some("1 of 2"))
     );
-    drop(app.handle_chat_ui(Action::FindNext(target, false)));
-    let second = place("source", 15, Some("2 of 2 here"));
+    press(&mut app, target, &[false]);
+    let second = place("source", 15, Some("2 of 2"));
     assert_eq!(come_to(&mut app, target), second);
 
     // While they are still on the way to it.
-    write_on(&mut app, target, &handle, " and a needle");
-    let second = place("source", 15, Some("2 of 3 here"));
+    write_on(&mut app, target, &handle, " and a needle", false);
+    let second = place("source", 15, Some("2 of 3"));
     assert_eq!(come_to(&mut app, target), second);
 
     // Once they are there, nothing moves them.
     let navigation = &mut app.chat_runtime_mut(target).unwrap().find_navigation;
     navigation.land_for_test();
-    write_on(&mut app, target, &handle, " and a needle");
-    let runtime = app.chat_runtime_mut(target).unwrap();
-    assert!(!runtime.find_navigation.pending());
-    assert_eq!(runtime.find_here().as_deref(), Some("2 of 3+ here"));
-    for (byte, here) in [(28, "3 of 4 here"), (41, "4 of 4 here")] {
-        drop(app.handle_chat_ui(Action::FindNext(target, false)));
+    let count = |app: &Cagents| app.chat_runtime(target).unwrap().find_count();
+    write_on(&mut app, target, &handle, " and a needle", true);
+    assert!(!app.chat_runtime(target).unwrap().find_navigation.pending());
+    assert_eq!(count(&app), "2 of 3+ in message 1 of 2");
+    let was = app.chat_runtime(target).unwrap().find_navigation.moves();
+
+    // The answer has ended, and nobody pressed anything.
+    write_on(&mut app, target, &handle, "", false);
+    let navigation = &app.chat_runtime(target).unwrap().find_navigation;
+    assert!(!navigation.pending(), "it brings them nowhere");
+    assert_eq!(navigation.moves(), was);
+    assert_eq!(count(&app), "2 of 4 in message 1 of 2");
+    for (byte, here) in [(28, "3 of 4"), (41, "4 of 4")] {
+        press(&mut app, target, &[false]);
         assert_eq!(come_to(&mut app, target), place("source", byte, Some(here)));
     }
 
     // Text that holds no other sends them on to the next message.
-    write_on(&mut app, target, &handle, " and no more");
-    drop(app.handle_chat_ui(Action::FindNext(target, false)));
-    search_row(&mut app, target);
-    assert_eq!(come_to(&mut app, target), place("question", 13, None));
+    write_on(&mut app, target, &handle, " and no more", false);
+    press(&mut app, target, &[false]);
+    assert_eq!(come_to(&mut app, target), place("question-0", 13, None));
+}
+
+/// Text that arrives before a press is carried out has it carried out in what
+/// the message holds then.
+#[test]
+fn presses_while_text_arrives_are_all_carried_out() {
+    let (mut app, target, handle) = asked_and_answered("A needle and a needle");
+    drop(find_for_test(&mut app, target, "needle".into()));
+    come_to(&mut app, target);
+    press(&mut app, target, &[false]);
+    write_on(&mut app, target, &handle, " and a needle", false);
+    press(&mut app, target, &[false]);
+    let third = place("source", 28, Some("3 of 3"));
+    assert_eq!(come_to(&mut app, target), third);
+
+    // In a message they have only just come to as well.
+    press(&mut app, target, &[false, false, false]);
+    write_on(&mut app, target, &handle, " and a needle", false);
+    press(&mut app, target, &[false]);
+    let third = place("source", 28, Some("3 of 4"));
+    assert_eq!(come_to(&mut app, target), third);
+}
+
+/// A message come to by stepping is gone through from its first match, or
+/// back from its last. One taken from the list opens at what its row quotes.
+#[test]
+fn several_words_are_stepped_through_from_the_first_match() {
+    let between = "And so on, at some length.\n\n".repeat(60);
+    let answer = format!("A linker is new.\n\n{between}The linker ran out of memory.");
+    let (mut app, target, _handle) = asked_before(&["Is it memory or the linker?"], &answer);
+    drop(find_for_test(&mut app, target, "memory linker".into()));
+    let first = place("source", 2, Some("1 of 3"));
+    let said = place("source", 4, Some("2 of 3"));
+    let last = place("source", 22, Some("3 of 3"));
+    let question = place("question-0", 6, Some("1 of 2"));
+    let question_last = place("question-0", 20, Some("2 of 2"));
+    assert_eq!(come_to(&mut app, target), said, "the first landing");
+    let step = |back| Action::FindNext(target, back);
+    for (action, wanted) in [
+        (step(false), &last),
+        (step(false), &question),
+        (step(true), &last),
+        (step(false), &question),
+        (step(false), &question_last),
+        (step(false), &first),
+        (step(true), &question_last),
+        (Action::FindChoose(target, "source".into()), &said),
+    ] {
+        drop(app.handle_chat_ui(action));
+        assert_eq!(&come_to(&mut app, target), wanted);
+    }
+}
+
+/// What Find opened for a match stays as it is while the reader steps to
+/// another in the same message, with nothing folded and opened again.
+#[test]
+fn stepping_within_a_message_leaves_what_find_opened_open() {
+    let (mut app, target, handle) = runtime("Counted once.");
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    let mut sent = (*snapshot.items[0]).clone();
+    sent.id = "sent".into();
+    sent.role = chat::Role::User;
+    if let ItemContent::Text { text, .. } = &mut sent.content {
+        *text = "About src/a.rs:3, in the staged changes:\n\n\
+                 ```rs\nlet apple = apple;\n```\n\nWhy one?"
+            .into();
+    }
+    snapshot.items.insert(0, Arc::new(sent));
+    handle.publish_snapshot_for_test(snapshot);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.refresh();
+    preparation::drain_fixture(runtime);
+    drop(find_for_test(&mut app, target, "apple".into()));
+    assert_eq!(come_to(&mut app, target).2.as_deref(), Some("1 of 2"));
+    let opened = |app: &Cagents| {
+        let runtime = app.chat_runtime(target).unwrap();
+        assert_eq!(runtime.open_quote(&asked(runtime)), Some(0));
+        (
+            runtime.expanded.stamp(),
+            runtime.unfolded.stamp(),
+            runtime.opened.stamp(),
+        )
+    };
+    let was = opened(&app);
+    press(&mut app, target, &[false]);
+    assert_eq!(opened(&app), was);
+    assert_eq!(come_to(&mut app, target).2.as_deref(), Some("2 of 2"));
+    assert_eq!(opened(&app), was);
 }
 
 /// A row of the list leads to the first match of its message, and the next
@@ -2166,9 +2364,9 @@ fn text_added_to_a_message_leaves_the_reader_at_their_match() {
 fn find_goes_on_from_the_row_taken_from_the_list() {
     let (mut app, target, _handle) = asked_and_answered("A needle and a needle.");
     drop(find_for_test(&mut app, target, "needle".into()));
-    let first = place("source", 2, Some("1 of 2 here"));
-    let second = place("source", 15, Some("2 of 2 here"));
-    let question = place("question", 13, None);
+    let first = place("source", 2, Some("1 of 2"));
+    let second = place("source", 15, Some("2 of 2"));
+    let question = place("question-0", 13, None);
     assert_eq!(come_to(&mut app, target), first);
     let next = || Action::FindNext(target, false);
     let choose = |item: &str| Action::FindChoose(target, item.to_owned());
@@ -2176,7 +2374,7 @@ fn find_goes_on_from_the_row_taken_from_the_list() {
         (next(), &second),
         (choose("source"), &first),
         (next(), &second),
-        (choose("question"), &question),
+        (choose("question-0"), &question),
         (next(), &first),
         (Action::FindArrow(target, false), &question),
         (Action::FindArrow(target, true), &first),
