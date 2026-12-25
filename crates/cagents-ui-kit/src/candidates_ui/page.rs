@@ -562,9 +562,14 @@ pub struct Page {
     subjects: HashMap<String, git::Commit>,
     tab: PageTab,
     commits: Load<Vec<git::Commit>>,
+    /// Whether a read of the commits is in flight. One starts only once the
+    /// last has answered, so an older answer never replaces a newer one.
+    commits_reading: bool,
     commits_stale: bool,
     commits_retry: TabRetry,
     comparison: Load<Arc<git::Comparison>>,
+    /// As `commits_reading`, for the changes.
+    comparison_reading: bool,
     comparison_stale: bool,
     comparison_retry: TabRetry,
     diffs: HashMap<usize, Arc<RenderedDiff>>,
@@ -615,9 +620,11 @@ impl Page {
             subjects: HashMap::new(),
             tab: PageTab::default(),
             commits: Load::Idle,
+            commits_reading: false,
             commits_stale: false,
             commits_retry: TabRetry::default(),
             comparison: Load::Idle,
+            comparison_reading: false,
             comparison_stale: false,
             comparison_retry: TabRetry::default(),
             diffs: HashMap::new(),
@@ -811,6 +818,7 @@ impl Page {
                 }
             }
             Action::Commits(result) => {
+                self.commits_reading = false;
                 self.commits = match result {
                     Ok(commits) => {
                         self.commits_retry.reset();
@@ -824,17 +832,19 @@ impl Page {
                         Load::Failed(error)
                     }
                 };
-                Vec::new()
+                self.load_tab(local, false)
             }
             Action::Described(subjects) => {
                 self.subjects.extend(subjects);
                 Vec::new()
             }
             Action::Compared(_) if self.holds_comparison() => {
+                self.comparison_reading = false;
                 self.comparison_stale = true;
                 Vec::new()
             }
             Action::Compared(result) => {
+                self.comparison_reading = false;
                 self.comparison = match result {
                     Ok(comparison) => {
                         self.comparison_retry.reset();
@@ -849,7 +859,9 @@ impl Page {
                 };
                 self.restart_render();
                 self.relines();
-                self.render_next()
+                let mut effects = self.render_next();
+                effects.extend(self.load_tab(local, false));
+                effects
             }
             Action::Rendered(ticket, diffs) => {
                 // A render for an older comparison or theme is dropped.
@@ -1423,7 +1435,8 @@ impl Page {
         );
     }
 
-    /// Reads what the shown tab needs and has not read since it changed.
+    /// Reads what the shown tab needs and has not read since it changed. What
+    /// changes during a read is read once that one answers.
     /// When `eager` is false (a scheduled page poll), failed Git tab reads
     /// wait for their exponential backoff before retrying.
     fn load_tab(&mut self, local: bool, eager: bool) -> Vec<Effect> {
@@ -1442,7 +1455,8 @@ impl Page {
                     Load::Failed(_) => eager || self.commits_retry.ready(now),
                     Load::Loading | Load::Ready(_) => false,
                 };
-                if due || self.commits_stale {
+                if (due || self.commits_stale) && !self.commits_reading {
+                    self.commits_reading = true;
                     self.commits_stale = false;
                     if eager {
                         self.commits_retry.reset();
@@ -1462,7 +1476,8 @@ impl Page {
                     Load::Failed(_) => eager || self.comparison_retry.ready(now),
                     Load::Loading | Load::Ready(_) => false,
                 };
-                if due || self.comparison_stale {
+                if (due || self.comparison_stale) && !self.comparison_reading {
+                    self.comparison_reading = true;
                     self.comparison_stale = false;
                     if eager {
                         self.comparison_retry.reset();

@@ -160,6 +160,22 @@ fn a_comment_being_written_stays_on_its_line_while_the_agent_commits() {
     assert_eq!(page.comparison.ready().unwrap().files.len(), 2);
 }
 
+/// Two reads at once could answer in either order, and the older one last.
+#[test]
+fn the_changes_are_read_again_only_once_the_last_read_answers() {
+    let mut page = page_showing(&["src/lib.rs"]);
+    committed(&mut page, 5);
+    assert!(reads_changes(&page.load_tab(true, false)));
+    // The agent commits again during that read.
+    committed(&mut page, 6);
+    assert!(!reads_changes(&page.load_tab(true, false)));
+    let effects = page.update(Action::Compared(Ok(compared("b", &["src/lib.rs"]))), true);
+    assert!(reads_changes(&effects), "{effects:?}");
+    let effects = page.update(Action::Compared(Ok(compared("c", &["src/lib.rs"]))), true);
+    assert!(!reads_changes(&effects), "{effects:?}");
+    assert_eq!(page.comparison.ready().unwrap().head, "c".repeat(40));
+}
+
 #[test]
 fn closing_a_comment_without_saving_shows_the_changes_that_waited() {
     for close in [Action::CancelDraft, Action::Dismiss(widget::Id::unique())] {
