@@ -691,7 +691,7 @@ impl Network {
         match current {
             CountedTry::Active { name, incremented } if name == tree.name() => {
                 if incremented {
-                    self.counted_try = Some(CountedTry::Uncount(tree.clone()));
+                    self.counted_try = Some(CountedTry::Uncount(Box::new(tree.clone())));
                 }
             }
             other => self.counted_try = Some(other),
@@ -704,7 +704,7 @@ impl Network {
         let Some(CountedTry::Uncount(tree)) = &self.counted_try else {
             return;
         };
-        let tree = tree.clone();
+        let tree = tree.as_ref().clone();
         match self
             .install
             .lock()
@@ -957,7 +957,7 @@ enum TryOutcome {
 
 enum CountedTry {
     Active { name: String, incremented: bool },
-    Uncount(Tree),
+    Uncount(Box<Tree>),
 }
 
 /// How it is with this computer.
