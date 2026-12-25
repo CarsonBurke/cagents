@@ -18,6 +18,8 @@ single_range_in_vec_init = "allow"
 # Its rewrite folds "A, except when B and C" into one negated disjunction,
 # which reads worse than the exception it replaces.
 nonminimal_bool = "allow"
+# An assertion's expected `[value.clone()]` reads as the value it expects.
+cloned_ref_to_slice_refs = "allow"
 
 [workspace.dependencies]
 # Versions more than one workspace crate uses, kept in one place. Each crate

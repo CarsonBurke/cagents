@@ -13973,6 +13973,254 @@ mod repository_clone_navigation {
         );
     }
 
+    /// A mounted diff pane on Worktree B whose own inspector is closed stays
+    /// live in `inspector_sources` while Worktree A is focused/primary, keeps
+    /// its Stage button and file stepper, targets Worktree B when staging,
+    /// reloads Worktree B on save and git-watch changes (even with all
+    /// inspectors closed), and evicts Worktree B once it leaves diff mode.
+    #[tokio::test]
+    async fn mounted_diff_pane_with_closed_inspector_stays_live_and_reloads_when_another_worktree_is_primary()
+     {
+        let fixture_a = Fixture::new().await;
+        let fixture_b = Fixture::new().await;
+        for name in ["current.txt", "other.txt"] {
+            std::fs::write(fixture_b.root.join(name), "changed\n").unwrap();
+        }
+        std::fs::write(fixture_b.root.join("new.txt"), "untracked\n").unwrap();
+
+        let (mut app, diff_pane) = fixture_b.app(false, false).await;
+        let project = runtime(&app, diff_pane).descriptor.project;
+
+        let mut pane_a = terminal_card_state();
+        pane_a.width_fraction = 0.5;
+        if let CardKind::Terminal(session) = &mut pane_a.kind {
+            session.launch.working_directory = fixture_a.root.clone();
+        }
+        let pane_a_id = pane_a.id;
+        let mut pane_b = app.card_state(diff_pane).unwrap().clone();
+        pane_b.width_fraction = 0.5;
+        install_workspace(&mut app, [pane_a, pane_b], Some(diff_pane));
+        app.cards.insert(pane_a_id, CardRuntime::Loading);
+        app.index_cards();
+        drop(app.workspace.resize_viewport(1800.0));
+
+        app.sidebar_model = SidebarModel::ready(
+            sidebar::SidebarMode::Expanded,
+            vec![SidebarProject::new(
+                project,
+                RepositoryId::new(),
+                "two worktrees".into(),
+                fixture_a.root.join(".git"),
+                vec![
+                    SidebarWorktree::from_durable(
+                        WorktreeId::new(),
+                        fixture_a.root.clone(),
+                        Some("main".into()),
+                    ),
+                    SidebarWorktree::from_durable(
+                        WorktreeId::new(),
+                        fixture_b.root.clone(),
+                        Some("feature".into()),
+                    ),
+                ],
+                Vec::new(),
+            )],
+        );
+        let key_a = app.sidebar_model.worktree_at(&fixture_a.root).unwrap();
+        let key_b = app.sidebar_model.worktree_at(&fixture_b.root).unwrap();
+
+        // Open Worktree A's inspector and keep diff_pane's inspector CLOSED.
+        app.context_sections
+            .set_open(context_sections::Section::Workspace, true);
+        app.open_pane_inspector_now(pane_a_id);
+        drop(app.workspace.focus(diff_pane));
+        app.sync_pane_inspectors();
+        drop(app.rebind_source_control());
+
+        let snap_a = snapshot(&fixture_a);
+        let snap_b = snapshot(&fixture_b);
+        app.sidebar_model.source_control = Some(SourceControlModel::ready(key_b.clone(), &snap_b));
+        let task = open_change(&mut app, &key_b, "current.txt", ChangeArea::Unstaged);
+        settle(&mut app, task).await;
+        assert_shows(&app, diff_pane, "current.txt", &DiffBasis::IndexToWorktree);
+
+        // Move focus to Pane 1 (Worktree A) so Worktree A becomes primary while
+        // diff_pane's inspector remains CLOSED.
+        drop(app.workspace.focus(pane_a_id));
+        app.sync_pane_inspectors();
+        drop(app.rebind_source_control());
+
+        assert!(!app.pane_inspectors.is_open(diff_pane));
+        assert_eq!(app.sidebar_state.active_worktree(), Some(&key_a));
+        assert!(
+            app.inspector_sources.entries.contains_key(&key_b),
+            "a mounted diff pane keeps its worktree in inspector_sources even when its inspector is closed"
+        );
+
+        let secondary_gen = app.inspector_sources.next_generation();
+        app.sidebar_model.source_control = Some(SourceControlModel::ready(key_a.clone(), &snap_a));
+        app.inspector_sources.entries.insert(
+            key_b.clone(),
+            source_control_ui::SecondarySource {
+                model: SourceControlModel::ready(key_b.clone(), &snap_b),
+                generation: secondary_gen,
+                cancel: None,
+                dirty: false,
+            },
+        );
+
+        let chords = crate::shortcut_hints::EditorChords::default();
+        assert!(app.finishes_file(diff_pane));
+        let review = app.diff_review(diff_pane, &chords);
+        assert!(
+            matches!(
+                review
+                    .action
+                    .as_ref()
+                    .and_then(|action| action.message.as_ref()),
+                Some(Message::ReviewFinishFile { card }) if *card == diff_pane
+            ),
+            "visible diff pane keeps its Stage button while another worktree is primary"
+        );
+        assert_eq!(review.stepper.as_ref().unwrap().position, "1 of 2 unstaged");
+
+        async fn finish(app: &mut Cagents, task: Task<Message>) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let mut pending = VecDeque::from([task]);
+                while let Some(task) = pending.pop_front() {
+                    let Some(mut stream) = iced::runtime::task::into_stream(task) else {
+                        continue;
+                    };
+                    while let Some(action) = stream.next().await {
+                        if let iced::runtime::Action::Output(cosmic::Action::App(
+                            message @ (Message::Repository(_)
+                            | Message::SourceControlMutated { .. }),
+                        )) = action
+                        {
+                            pending.push_back(app.update(message));
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("the stage and the loads it starts finish");
+        }
+
+        // Clicking Stage on diff_pane while Worktree A is primary stages
+        // current.txt in Worktree B (not Worktree A) and advances to other.txt.
+        let task = app.update(Message::ReviewFinishFile { card: diff_pane });
+        finish(&mut app, task).await;
+        assert_eq!(
+            git(&fixture_b, &["diff", "--cached", "--name-only"]),
+            "current.txt"
+        );
+        assert!(git(&fixture_a, &["diff", "--cached", "--name-only"]).is_empty());
+        assert_shows(&app, diff_pane, "other.txt", &DiffBasis::IndexToWorktree);
+
+        // Edit other.txt and return to diff view, then re-focus Pane 1 so
+        // Worktree A is primary again (diff_pane inspector still closed).
+        // Saving in diff_pane must reload only Worktree B's secondary source
+        // control.
+        edit_in_editor(&mut app, diff_pane).await;
+        let task = app.update(Message::Repository(RepositoryAction::ApplySourceSurface {
+            card: diff_pane,
+            diff: true,
+        }));
+        settle(&mut app, task).await;
+        assert!(runtime(&app, diff_pane).shows_diff());
+        assert!(runtime(&app, diff_pane).is_dirty());
+
+        drop(app.workspace.focus(pane_a_id));
+        app.sync_pane_inspectors();
+        drop(app.rebind_source_control());
+        assert!(!app.pane_inspectors.is_open(diff_pane));
+        assert_eq!(app.sidebar_state.active_worktree(), Some(&key_a));
+        assert!(app.inspector_sources.entries.contains_key(&key_b));
+
+        let secondary_gen = app.inspector_sources.next_generation();
+        app.sidebar_model.source_control = Some(SourceControlModel::ready(key_a.clone(), &snap_a));
+        app.inspector_sources.entries.insert(
+            key_b.clone(),
+            source_control_ui::SecondarySource {
+                model: SourceControlModel::ready(key_b.clone(), &snapshot(&fixture_b)),
+                generation: secondary_gen,
+                cancel: None,
+                dirty: false,
+            },
+        );
+        let primary_gen = app.refresh_ui.source_generation;
+
+        let save = app.update(Message::Repository(RepositoryAction::Save {
+            card: diff_pane,
+            overwrite: false,
+        }));
+        settle(&mut app, save).await;
+        assert!(!runtime(&app, diff_pane).is_dirty());
+        let entry = &app.inspector_sources.entries[&key_b];
+        assert!(
+            entry.generation > secondary_gen && entry.model.is_reloading(),
+            "saving in a mounted diff pane reloads its secondary source control"
+        );
+        assert_eq!(
+            app.refresh_ui.source_generation, primary_gen,
+            "saving in Worktree B must not reload primary Worktree A"
+        );
+
+        // Close Pane 1's inspector too so no inspector is open at all; git
+        // watch changes still mark and reload Worktree B for the mounted diff.
+        drop(app.set_pane_inspector_open(pane_a_id, false));
+        app.settle_pane_inspectors();
+        app.sync_pane_inspectors();
+        drop(app.rebind_source_control());
+        assert!(app.workspace_view_shown().is_none());
+        assert!(app.inspector_sources.entries.contains_key(&key_b));
+        let watch_gen = app.inspector_sources.next_generation();
+        app.inspector_sources.entries.insert(
+            key_b.clone(),
+            source_control_ui::SecondarySource {
+                model: SourceControlModel::ready(key_b.clone(), &snapshot(&fixture_b)),
+                generation: watch_gen,
+                cancel: None,
+                dirty: false,
+            },
+        );
+        let primary_gen_before_watch = app.refresh_ui.source_generation;
+        let change = crate::git_watch::Change {
+            worktrees: std::collections::BTreeSet::from([key_b.worktree_id]),
+            ..Default::default()
+        };
+        assert_eq!(
+            app.mark_secondary_inspector_watch_changes(key_b.project_id, &change),
+            Some(false)
+        );
+        assert!(app.inspector_sources.entries[&key_b].dirty);
+        app.refresh_ui.source_reload.owe(Instant::now(), false);
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        drop(app.update_refresh(refresh_ui::Action::SourceReload(due)));
+        let entry = &app.inspector_sources.entries[&key_b];
+        assert!(
+            entry.generation > watch_gen && entry.cancel.is_some(),
+            "watch reload refreshes the mounted diff pane even with all inspectors closed"
+        );
+        assert_eq!(
+            app.refresh_ui.source_generation, primary_gen_before_watch,
+            "watch reload for Worktree B must not reload primary Worktree A"
+        );
+
+        // Leaving diff mode with inspector closed evicts Worktree B from
+        // inspector_sources.
+        let task = app.update(Message::Repository(RepositoryAction::ApplySourceSurface {
+            card: diff_pane,
+            diff: false,
+        }));
+        settle(&mut app, task).await;
+        assert!(!runtime(&app, diff_pane).shows_diff());
+        assert!(
+            !app.inspector_sources.entries.contains_key(&key_b),
+            "closing diff mode with inspector closed evicts the secondary entry"
+        );
+    }
+
     /// The palette goes to the line a query names, and back undoes it.
     #[tokio::test]
     async fn a_line_named_in_the_palette_is_gone_to_and_back_from() {
