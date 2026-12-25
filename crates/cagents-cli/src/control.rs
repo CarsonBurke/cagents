@@ -2137,11 +2137,11 @@ fn execute_daemon(command: DaemonCommand) -> Result<CommandOutput, AppError> {
             match &startup {
                 Some(terminal::ipc::StartupState::Restoring { awaiting }) => {
                     human.push_str(&format!(
-                        "\nstartup: restoring; {awaiting} original owners await their outcome"
+                        "\nstartup: still reopening earlier chats and terminals ({awaiting} left)"
                     ))
                 }
                 Some(terminal::ipc::StartupState::Retained { detail }) => {
-                    human.push_str("\nstartup: recovery holds original ownership: ");
+                    human.push_str("\nstartup: some chats and terminals couldn't be reopened after the update: ");
                     human.push_str(detail);
                 }
                 Some(terminal::ipc::StartupState::Ready) | None => {}
@@ -2471,7 +2471,7 @@ fn stop_daemon_at(
                 eprintln!("{commands}.");
             }
             eprint!(
-                "Stop the background service and end {} with all background subagents ({} currently running or waiting on their own background work; includes pending spawns and unconfirmed provider work)? Type yes to confirm: ",
+                "Stop the background service? That closes {} and stops their agents, with {} background subagents at work or about to start. Type yes to confirm: ",
                 cagents::control::chats_and_terminals(preflight.capability.live_terminals),
                 preflight.capability.background_subagents
             );

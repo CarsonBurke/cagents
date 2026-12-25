@@ -2259,6 +2259,9 @@ class ShownUpdateOutcome(unittest.TestCase):
         self.assertEqual(run.notices_problem("Notices: needs attention",
                                              "The update couldn't reopen every saved session, so", "2.0.0"),
                          "Notices: needs attention")
+        self.assertEqual(run.notices_problem("Notices: needs attention",
+                                             "The update couldn't reopen some chats and terminals.", "2.0.0"),
+                         "Notices: needs attention")
         self.assertIsNone(run.notices_problem("Application notices: success", "Updated to cagents 2.0.0", "2.0.0"))
         self.assertEqual(run.notices_problem("Application notices",
                                              "The update couldn't reopen every saved session, so", "2.0.0"),
