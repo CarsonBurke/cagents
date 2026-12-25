@@ -428,7 +428,8 @@ class Families(unittest.TestCase):
         """The supervisor may have ended just before, and another have taken over."""
         family = proof.Family(1 << 30)
         family.members = {10: ["service of old", 1, 1.0, 5.0], 11: ["supervisor of old", 10, 2.0, None],
-                          12: ["service of new", 11, 3.0, None], 13: ["service of older", 1, 0.5, None]}
+                          12: ["service of new", 11, 3.0, None], 13: ["service of older", 1, 0.5, None],
+                          14: ["service of new", 12, 4.0, None], 15: ["service of old", 10, 2.5, None]}  # not yet a program
         with patch.object(proof, "is_running", lambda pid: family.members[pid][3] is None):
             self.assertEqual(family.successor(10), 12)
             family.members[12][3] = 6.0

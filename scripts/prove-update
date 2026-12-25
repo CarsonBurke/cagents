@@ -296,10 +296,14 @@ class Family(threading.Thread):
         return {pid: member[0] for pid, member in list(self.members.items()) if is_running(pid)}
 
     def successor(self, service):
-        """The newest service that came after this one and runs."""
+        """The newest service that came after this one and runs. A supervisor started it: whatever
+        a service starts is called a service too, until it runs its own program."""
         after = self.members[service][2] if service in self.members else self.began
-        come = [(member[2], pid) for pid, member in list(self.members.items())
-                if pid != service and member[2] >= after and member[0].startswith("service") and is_running(pid)]
+        members = dict(self.members)
+        supervisors = {pid for pid, member in members.items() if member[0].startswith("supervisor")}
+        come = [(member[2], pid) for pid, member in members.items()
+                if pid != service and member[2] >= after and member[0].startswith("service")
+                and member[1] in supervisors and is_running(pid)]
         return max(come, default=(None, None))[1]
 
     def ended(self, pid):
