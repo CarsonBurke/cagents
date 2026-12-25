@@ -3135,7 +3135,8 @@ impl Store {
             if matches!(self.fill, Fill::Unanswered | Fill::Ended) {
                 self.fill = Fill::Idle;
             }
-            self.own_short = true;
+            // The page on its way may be enough.
+            self.own_short = self.fill != Fill::Requested;
             Earlier::Loading
         };
         Ok((full, earlier))

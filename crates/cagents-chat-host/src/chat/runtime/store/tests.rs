@@ -1822,6 +1822,17 @@ fn a_short_window_of_ones_own_asks_for_one_earlier_page() {
     assert_eq!(read(&mut store, &own(256), true), Earlier::Failed);
     assert_eq!(read(&mut store, &again, true), Earlier::Loading);
     assert!(store.fill());
+    assert_eq!(read(&mut store, &own(256), true), Earlier::Loading);
+    store
+        .apply(Event::History {
+            items: vec![history_item("nearer", "message")],
+            has_earlier: true,
+            unfetched: None,
+        })
+        .unwrap();
+    assert!(!store.fill(), "a read that waits asks for no page more");
+    assert_eq!(read(&mut store, &own(256), true), Earlier::Loading);
+    assert!(store.fill());
     store
         .apply(Event::History {
             items: vec![history_item("before", "message")],
