@@ -21,7 +21,7 @@ use crate::{
     interaction::tooltip,
 };
 
-/// One item in a [`segmented_tabs`] bar or [`segmented_strip`].
+/// One item in a [`segmented_tabs`] bar.
 pub struct Segment<'a, Message> {
     pub label: Cow<'a, str>,
     /// Optional count pill beside the label (e.g. provider account counts).
@@ -69,11 +69,6 @@ impl<'a, Message> Segment<'a, Message> {
 
     pub fn tooltip(mut self, tip: impl Into<Cow<'a, str>>) -> Self {
         self.tooltip = Some(tip.into());
-        self
-    }
-
-    pub fn tooltip_maybe(mut self, tip: Option<Cow<'a, str>>) -> Self {
-        self.tooltip = tip;
         self
     }
 

@@ -14,11 +14,7 @@
 //! their printed sizes before any of them is drawn, draws only the ones that
 //! intersect the viewport, and reports which pages those are.
 
-use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 use cosmic::{
     Element, Renderer, Task, Theme,
@@ -158,7 +154,6 @@ struct Render {
 /// One open document and how it is being read.
 #[derive(Debug)]
 pub struct PdfDocument {
-    path: PathBuf,
     renderer: DocumentRenderer,
     /// Every page's printed size, learned from the first page rendered.
     sizes: Arc<[PageSize]>,
@@ -188,7 +183,6 @@ impl PdfDocument {
     pub fn open(path: PathBuf, tone: PdfTone, scale_factor: f32) -> (Self, Task<PdfAction>) {
         let mut document = Self {
             renderer: DocumentRenderer::new(&path),
-            path,
             sizes: Arc::from([]),
             zoom: Zoom::default(),
             tone,
@@ -211,10 +205,6 @@ impl PdfDocument {
     /// [`Self::view`] shows any.
     pub fn focus_id(&self) -> widget::Id {
         self.focus.clone()
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
     }
 
     pub fn page_count(&self) -> usize {
@@ -335,17 +325,9 @@ impl PdfDocument {
         self.visible.map_or(0, |visible| visible.current)
     }
 
-    pub fn zoom(&self) -> Zoom {
-        self.zoom
-    }
-
     /// The fraction of the printed size the pages are drawn at.
     pub fn zoom_fraction(&self) -> f32 {
         self.zoom.fraction(self.fitted())
-    }
-
-    pub fn tone(&self) -> PdfTone {
-        self.tone
     }
 
     /// The fraction of the printed size that fits the widest page to the

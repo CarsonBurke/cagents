@@ -2732,6 +2732,8 @@ pub(crate) fn diff_request(
     })
 }
 
+/// The comparison of two texts, measured for the shell's fixed-width font.
+#[cfg(any(test, feature = "test-support"))]
 pub fn build_diff(before: &str, after: &str) -> DiffModel {
     let cancellation = CancellationToken::new();
     let before: Arc<str> = Arc::from(before);

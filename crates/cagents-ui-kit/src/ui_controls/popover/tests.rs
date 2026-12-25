@@ -1,6 +1,27 @@
 use super::*;
 use crate::ui_controls::accessibility_probe::headless_renderer;
 
+/// `color` in OKLab: lightness, then the green-red and blue-yellow axes,
+/// where equal distances look about equally different.
+fn oklab(color: iced::Color) -> [f32; 3] {
+    let linear = |c: f32| {
+        if c <= 0.040_45 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let (r, g, b) = (linear(color.r), linear(color.g), linear(color.b));
+    let l = (0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
+    let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
+    let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).cbrt();
+    [
+        0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s,
+        1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s,
+        0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s,
+    ]
+}
+
 /// A menu's row is filled, not ringed, while the keyboard is on it: a
 /// selected control's neutral fill under the accent, while one the
 /// pointer is only over stays neutral and lighter; the pointer over the
@@ -66,7 +87,7 @@ fn a_menu_row_fills_where_the_keyboard_is_and_never_rings_it() {
         // in the stock themes, and a quarter where the accent is near a
         // theme's surfaces, as in Gruvbox.
         let apart = |one: iced::Color, other: iced::Color| {
-            let ([l1, a1, b1], [l2, a2, b2]) = (design::oklab(one), design::oklab(other));
+            let ([l1, a1, b1], [l2, a2, b2]) = (oklab(one), oklab(other));
             ((l1 - l2).powi(2) + (a1 - a2).powi(2) + (b1 - b2).powi(2)).sqrt()
         };
         let (from_pointer, from_plain) = (apart(keyboard, pointer), apart(pointer, surface));

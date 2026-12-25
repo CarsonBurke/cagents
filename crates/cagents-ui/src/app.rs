@@ -69,8 +69,6 @@ use crate::editor_assistance::{
     self, OpenDocument, RoutedEvent, RuntimeEventOutcome, RuntimeEventPolicy,
 };
 use crate::file_manager;
-#[cfg(test)]
-use crate::file_manager::open_system_url_with_opener;
 mod browser_agents;
 #[cfg(target_os = "linux")]
 mod browser_backend;
@@ -1496,7 +1494,7 @@ impl Application for Cagents {
         }
         std::thread::spawn(chat_ui::prune_pasted_images);
         // Before any system theme is applied, so none shows the stock warning.
-        cosmic::theme::adjust_system_themes(crate::theme::attention_in_yellow);
+        cosmic::theme::adjust_system_themes(crate::theme::shell_palette);
         // Before anything is shaped: no text may select a face swash cannot shape.
         let unusable_faces = cagents_ui_terminal::drop_faces_without_advances();
         if unusable_faces > 0 {

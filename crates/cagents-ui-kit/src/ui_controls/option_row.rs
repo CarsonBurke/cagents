@@ -26,7 +26,6 @@ pub struct OptionRow<'a, Message> {
     trailing: Option<Element<'a, Message>>,
     selected: bool,
     name: Option<Cow<'a, str>>,
-    accessible_description: Option<Cow<'a, str>>,
     id: Option<widget::Id>,
     on_press: Option<Message>,
 }
@@ -40,7 +39,6 @@ pub fn option_row<'a, Message>(title: impl Into<Cow<'a, str>>) -> OptionRow<'a, 
         trailing: None,
         selected: false,
         name: None,
-        accessible_description: None,
         id: None,
         on_press: None,
     }
@@ -96,12 +94,6 @@ impl<'a, Message> OptionRow<'a, Message> {
     /// Explicit accessible name when different from the visible title.
     pub fn name(mut self, name: impl Into<Cow<'a, str>>) -> Self {
         self.name = Some(name.into());
-        self
-    }
-
-    /// Explicit accessible description (defaults to `"Selected"` when selected).
-    pub fn accessible_description(mut self, description: impl Into<Cow<'a, str>>) -> Self {
-        self.accessible_description = Some(description.into());
         self
     }
 
@@ -242,7 +234,6 @@ impl<'a, Message: Clone + 'a> From<OptionRow<'a, Message>> for Element<'a, Messa
             trailing,
             selected,
             name,
-            accessible_description,
             id,
             on_press,
         } = row;
@@ -314,9 +305,7 @@ impl<'a, Message: Clone + 'a> From<OptionRow<'a, Message>> for Element<'a, Messa
         if let Some(id) = id {
             button = button.id(id);
         }
-        if let Some(desc) = accessible_description {
-            button = button.description(desc);
-        } else if selected {
+        if selected {
             button = button.description("Selected");
         }
         button.into()

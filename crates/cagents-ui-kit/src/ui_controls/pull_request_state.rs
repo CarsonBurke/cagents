@@ -187,7 +187,7 @@ impl ReferenceState {
 pub const OPEN_HOLDS_FOR_MS: u64 = 20 * 60 * 1000;
 /// As above for a closed one, which rarely reopens and which the daemon asks
 /// about every half hour.
-pub const CLOSED_HOLDS_FOR_MS: u64 = 60 * 60 * 1000;
+const CLOSED_HOLDS_FOR_MS: u64 = 60 * 60 * 1000;
 
 impl ReferenceState {
     /// Until when this state, last read at `read_at`, still shows. A read no
@@ -477,7 +477,7 @@ impl ChecksSummary {
 
 /// A check's state as a tinted glyph of `size`, named `label` on hover and to
 /// assistive technology.
-pub fn check_state_glyph<'a, Message: 'a>(
+fn check_state_glyph<'a, Message: 'a>(
     state: CheckState,
     label: impl Into<String>,
     size: u16,
@@ -544,7 +544,7 @@ pub fn uncommitted_glyph<'a, Message: 'a>(label: String, size: u16) -> Element<'
 
 /// A worktree holding commits its pull request does not have yet: the push
 /// glyph, since pushing them is what brings the two together.
-pub fn unpushed_glyph<'a, Message: 'a>(size: u16) -> Element<'a, Message> {
+fn unpushed_glyph<'a, Message: 'a>(size: u16) -> Element<'a, Message> {
     named_glyph(
         Icon::Push,
         design::muted_icon_color,
@@ -553,13 +553,13 @@ pub fn unpushed_glyph<'a, Message: 'a>(size: u16) -> Element<'a, Message> {
     )
 }
 
-/// What [`unpushed_glyph`] says.
+/// What [`HeadMark::Unpushed`] says.
 pub const UNPUSHED_LABEL: &str = "Commits here that aren't in the pull request";
 
 /// A pull request holding commits its worktree does not have yet, such as
 /// its author's since the worktree was made: the download glyph, since
 /// pulling them is what brings the two together.
-pub fn unpulled_glyph<'a, Message: 'a>(size: u16) -> Element<'a, Message> {
+fn unpulled_glyph<'a, Message: 'a>(size: u16) -> Element<'a, Message> {
     named_glyph(
         Icon::Download,
         design::muted_icon_color,
@@ -568,7 +568,7 @@ pub fn unpulled_glyph<'a, Message: 'a>(size: u16) -> Element<'a, Message> {
     )
 }
 
-/// What [`unpulled_glyph`] says.
+/// What [`HeadMark::Unpulled`] says.
 pub const UNPULLED_LABEL: &str = "Pull request has commits not pulled here";
 
 /// How a worktree differs from its open pull request, as every list marks

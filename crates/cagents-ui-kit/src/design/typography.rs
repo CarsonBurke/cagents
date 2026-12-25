@@ -234,8 +234,6 @@ pub mod rhythm {
     pub const SECTION_TO_SECTION: f32 = space::XXL;
     /// From a section title to the description that introduces it.
     pub const TITLE_TO_DESCRIPTION: f32 = space::XXS;
-    /// From a section's header to its first item.
-    pub const HEADER_TO_ITEM: f32 = space::L;
     /// From a label to the control it names, and from a control to the
     /// description under it.
     pub const LABEL_TO_CONTROL: f32 = space::XS;

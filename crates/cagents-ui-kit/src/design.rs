@@ -33,7 +33,6 @@ pub const HEADER_CONTENT_HEIGHT: f32 = HEADER_HEIGHT - BORDER_WIDTH;
 pub const ROW_HEIGHT: f32 = 32.0;
 pub const DENSE_ROW_HEIGHT: f32 = 28.0;
 pub const PRIMARY_CONTROL_SIZE: f32 = 30.0;
-pub const SECONDARY_CONTROL_MIN_SIZE: f32 = 30.0;
 
 /// Icons that sit inside a row, beside its text. Every surface that renders
 /// this role - panel rows, header status, list rows - uses this token, so the
@@ -104,7 +103,6 @@ pub const BUDGET_BAR_HEIGHT: f32 = 4.0;
 pub const RADIUS_XS: f32 = 4.0;
 pub const RADIUS_S: f32 = 6.0;
 pub const RADIUS_M: f32 = 10.0;
-pub const RADIUS_L: f32 = 14.0;
 
 /// A rounded surface with an optional hairline edge.
 ///

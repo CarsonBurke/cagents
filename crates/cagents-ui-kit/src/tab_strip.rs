@@ -269,9 +269,7 @@ fn strip<'a, Message: 'a>(
                         width: config.tab_width,
                     })
                     .collect(),
-                false,
                 config.enabled,
-                None,
                 config.select,
                 config.dropped,
             )

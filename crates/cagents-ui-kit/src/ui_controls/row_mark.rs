@@ -2,10 +2,10 @@
 //!
 //! At rest a row shows what it is: a branch, a pull request, a project's
 //! picture. The checkbox's [`tile`] takes that place while the pointer is over
-//! the row, while the keyboard is on the mark, and for as long as the row, or
-//! some of its group, is checked. So a long list isn't a column of empty
-//! boxes, and nothing moves as they come and go. Assistive technology always
-//! finds a checkbox there.
+//! the row and for as long as the row, or some of its group, is checked. So a
+//! long list isn't a column of empty boxes, and nothing moves as they come and
+//! go. Assistive technology always finds a checkbox there, but the keyboard
+//! doesn't stop on it: the list has a key that selects the row it is on.
 //!
 //! What a press has to hit is not the tile but the row's leading edge, from
 //! its top to its bottom. Held, the press goes on down the list and reaches
@@ -34,7 +34,7 @@ use iced_accessibility::{
 
 use super::{
     checkbox::{
-        self, CheckState, Focus,
+        self, CheckState,
         tile::{self, Access, Look, Motion, Place, Pointer},
     },
     hover_reveal::Region,
@@ -53,7 +53,6 @@ pub fn row_mark<'a, Message>(
 ) -> RowMark<'a, Message> {
     RowMark {
         id: Id::unique(),
-        stop: false,
         glyph: glyph.into(),
         state: state.into(),
         name: name.into(),
@@ -67,8 +66,6 @@ pub fn row_mark<'a, Message>(
 
 pub struct RowMark<'a, Message> {
     id: Id,
-    /// Whether the keyboard stops on it.
-    stop: bool,
     glyph: Element<'a, Message>,
     state: CheckState,
     name: Cow<'a, str>,
@@ -127,14 +124,6 @@ impl<Message> RowMark<'_, Message> {
         self
     }
 
-    /// Makes it a Tab stop. Leave it off where the list has a key that
-    /// selects the row the keyboard is on.
-    pub fn id(mut self, id: Id) -> Self {
-        self.id = id;
-        self.stop = true;
-        self
-    }
-
     fn access(&self) -> Access {
         if self.on_press.is_some() {
             Access::Ready
@@ -150,7 +139,7 @@ impl<Message> RowMark<'_, Message> {
         let over = points && cursor.is_over(bounds);
         let hovered = points && self.region.as_ref().is_some_and(Region::hovered);
         let checked = self.state != CheckState::Unchecked;
-        (over || hovered || checked || state.focus.held()).then_some(Look {
+        (over || hovered || checked).then_some(Look {
             state: self.state,
             access,
             pointer: if over { Pointer::Over } else { Pointer::Away },
@@ -173,7 +162,6 @@ impl<Message> RowMark<'_, Message> {
         checkbox::touched(&mut state.touched, event);
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                state.focus.put_away(shell);
                 if let Some(message) = &self.on_press
                     && cursor.is_over(bounds)
                 {
@@ -187,7 +175,6 @@ impl<Message> RowMark<'_, Message> {
                 }
             }
             Event::Touch(touch::Event::FingerPressed { .. }) => {
-                state.focus.put_away(shell);
                 if self.on_press.is_some() && cursor.is_over(bounds) {
                     state.tapped = true;
                     shell.capture_event();
@@ -204,16 +191,6 @@ impl<Message> RowMark<'_, Message> {
                 }
             }
             Event::Touch(touch::Event::FingerLost { .. }) => state.tapped = false,
-            Event::Keyboard(_) if state.focus.held() => {
-                if let Some(message) = &self.on_press
-                    && let Some(first) = checkbox::toggle_key(event)
-                {
-                    if first {
-                        shell.publish(message.clone());
-                    }
-                    shell.capture_event();
-                }
-            }
             Event::A11y(id, ActionRequest { action, .. }) if IdEq::eq(id, &self.id) => {
                 if *action == Action::Click
                     && let Some(message) = &self.on_press
@@ -248,7 +225,6 @@ impl<Message> RowMark<'_, Message> {
 
 #[derive(Default)]
 struct State {
-    focus: Focus,
     /// Whether a finger went down on it and hasn't lifted.
     tapped: bool,
     touched: bool,
@@ -323,13 +299,6 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for RowMark<'_, Message> {
         renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
-        if self.stop {
-            let state = tree.state.downcast_mut::<State>();
-            let ready = self.access() == Access::Ready;
-            state
-                .focus
-                .offer(ready, &self.id, layout.bounds(), operation);
-        }
         operation.traverse(&mut |operation| {
             self.glyph.as_widget_mut().operate(
                 &mut tree.children[GLYPH],
@@ -418,7 +387,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for RowMark<'_, Message> {
             },
             look,
             &state.motion,
-            state.focus.held(),
+            false,
             viewport,
         );
     }
@@ -430,9 +399,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for RowMark<'_, Message> {
             layout.bounds() - layout.virtual_offset(),
         );
         node.set_label(&*self.name);
-        if !self.stop {
-            node.remove_action(Action::Focus);
-        }
+        node.remove_action(Action::Focus);
         A11yTree::join(
             [
                 A11yTree::leaf(node, self.id.clone()),

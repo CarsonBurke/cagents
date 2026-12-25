@@ -198,12 +198,6 @@ pub fn shell_palette(theme: cosmic::cosmic_theme::Theme) -> cosmic::cosmic_theme
     )))
 }
 
-/// [`shell_palette`], under the name the application registers for the
-/// desktop's themes: the attention tone and the component states both.
-pub fn attention_in_yellow(theme: cosmic::cosmic_theme::Theme) -> cosmic::cosmic_theme::Theme {
-    shell_palette(theme)
-}
-
 fn warning_in_yellow(mut theme: cosmic::cosmic_theme::Theme) -> cosmic::cosmic_theme::Theme {
     use cosmic::cosmic_theme::palette::Srgba;
     let (r, g, b) = if theme.is_dark {
