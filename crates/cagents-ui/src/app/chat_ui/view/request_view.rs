@@ -1865,7 +1865,10 @@ mod tests {
         let mut written = Answers::new();
         written.insert(
             (request.id.clone(), chat::DENIAL_NOTE.into()),
-            vec!["Use the staging copy".into()],
+            FieldValue {
+                chosen: Vec::new(),
+                typed: "Use the staging copy".into(),
+            },
         );
         for (answers, refuses) in [(&Answers::new(), 0), (&written, 1)] {
             let says = |keys, text: &str| {
