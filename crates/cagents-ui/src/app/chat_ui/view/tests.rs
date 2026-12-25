@@ -18779,16 +18779,33 @@ fn succeeded_edits_appear_once_as_canonical_edit_cards_and_never_as_patch_blocks
     let (mut runtime, _handle) = frame_cost::live_runtime(&[read, edit.clone(), cmd]);
     runtime.tool_groups_expanded = true;
     let turn = &runtime.turns[0];
-    // The strip contains only non-carded steps (Read + Run); the edit lives
+    // The strip contains only the non-carded step (Read); the edit lives
     // solely in TurnPart::Edits with zero duplication.
     let strip_steps = runtime.strip_steps(turn);
-    assert_eq!(strip_steps.len(), 2);
+    assert_eq!(strip_steps.len(), 1);
     assert!(
         strip_steps
             .iter()
             .all(|placed| runtime.snapshot.items[placed.index].id != "e1")
     );
     assert!(runtime.turn_has_edits(turn));
+    // The command ran after the edit, so its row is drawn beneath the card.
+    let mut drawn = Vec::new();
+    for turn in runtime.turns.iter() {
+        runtime.for_each_turn_part(turn, |placement| {
+            if let Placement::Row(part, _) = placement {
+                drawn.push((runtime.turn_part_first(turn, part), part));
+            }
+        });
+    }
+    assert_eq!(
+        drawn,
+        [
+            (0, TurnPart::Steps),
+            (1, TurnPart::Edits),
+            (2, TurnPart::Steps)
+        ]
+    );
     // Even if `step_detail` is rendered for an ItemContent::Changes item,
     // the deleted plain-code-block "Patch" renderer is gone.
     let settings = design::markdown_settings(&cosmic::theme::active(), design::TEXT_TRANSCRIPT);
@@ -19351,6 +19368,65 @@ fn flat_single_step_with_thought_carries_open_state_when_second_step_arrives() {
     assert!(runtime.group_open(&runtime.turns[0]));
     assert!(runtime.steps_shown(&runtime.turns[0]));
     assert!(runtime.item_expanded("c1"));
+}
+
+/// A command Claude is still writing after an edit has no row until it is
+/// whole. The closing line says work is under way meanwhile, and leaves that
+/// to the row once there is one.
+#[test]
+fn the_closing_line_spins_for_a_command_with_no_row_yet() {
+    let item = |id: &str, content| chat::Item {
+        id: id.into(),
+        role: chat::Role::Assistant,
+        content,
+        started_at: None,
+        at: None,
+    };
+    let edit = item(
+        "e1",
+        ItemContent::Changes {
+            changes: vec![chat::FileChange {
+                path: "/project/src/a.rs".into(),
+                kind: chat::ChangeKind::Updated,
+                diff: "@@ -1,1 +1,2 @@\n fn a() {}\n+fn b() {}\n".into(),
+                lines: chat::LineOrigin::default(),
+                patch_too_large: false,
+            }],
+            status: chat::ToolStatus::Succeeded,
+        },
+    );
+    let (mut runtime, handle) = frame_cost::live_runtime(&[edit]);
+    for (written, directory, groups) in [("", "", 1), ("mak", "", 1), ("make", "/project", 2)] {
+        let mut snapshot = (*handle.snapshot()).clone();
+        snapshot.generation += 1;
+        snapshot.busy = true;
+        snapshot.items.truncate(1);
+        snapshot.items.push(Arc::new(item(
+            "c1",
+            ItemContent::Command {
+                label: String::new(),
+                command: written.into(),
+                working_directory: directory.into(),
+                action: chat::CommandAction::Run,
+                status: chat::ToolStatus::Running,
+                exit_code: None,
+                duration_ms: None,
+                output: String::new(),
+            },
+        )));
+        handle.publish_delta_snapshot_for_test(snapshot);
+        runtime.refresh();
+        preparation::drain_fixture(&mut runtime);
+        assert_eq!(runtime.turns.len(), groups, "{written}");
+        assert_eq!(runtime.work_shown(None), groups == 2, "{written}");
+        let (glyph, label) = runtime
+            .timeline_activity(false, None)
+            .expect("the agent is working");
+        let spins = runtime
+            .closing_line(glyph, label, false, None)
+            .is_some_and(|(lead, _)| lead == TurnStateGlyph::Spinner);
+        assert_eq!(spins, groups == 1, "{written}");
+    }
 }
 
 #[test]
