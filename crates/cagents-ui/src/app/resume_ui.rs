@@ -3478,8 +3478,10 @@ impl Cagents {
             return None;
         }
         if shows_page {
-            // What was written on it, and what waits there, goes along.
-            self.carry_unsent_chat(card, false);
+            // What was written on it, and what waits there, goes along. The
+            // conversation stays the same, so a draft that may have been sent
+            // still says so.
+            self.stash_unsent_chat(card);
             self.cards.remove(&card);
         }
         let on_strip = self.workspace.order().any(|id| id == card);

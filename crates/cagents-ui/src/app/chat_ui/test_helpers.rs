@@ -180,6 +180,17 @@ pub(in crate::app) fn send_on_page_for_test(app: &mut Cagents, card: CardId, tex
     tests::write(app, card, text);
 }
 
+/// Opens the saved page of `card` as [`send_on_page_for_test`] does, with a
+/// draft that may have been sent before the window closed.
+#[cfg(test)]
+pub(in crate::app) fn page_with_doubted_draft_for_test(app: &mut Cagents, card: CardId) {
+    app.chat_ui
+        .sending_on_close
+        .insert(card, crate::model::SentAfter::Different);
+    app.show_page_while_starting(card, saved_view::Connect::Restoring);
+    assert!(app.chat_opens_to_page(card));
+}
+
 #[cfg(test)]
 pub(in crate::app) fn failed_chat_start_message(
     app: &Cagents,

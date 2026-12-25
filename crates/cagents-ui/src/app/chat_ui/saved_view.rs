@@ -585,7 +585,9 @@ impl Cagents {
         if other {
             self.release_replaced_conversation(card, canonical.is_unstarted());
         } else {
-            self.carry_unsent_chat(card, false);
+            // The same conversation can still show a draft that may have been
+            // sent, so what is known of that stays too.
+            self.stash_unsent_chat(card);
         }
         self.cards.remove(&card);
     }
