@@ -68,16 +68,23 @@ impl Target {
     }
 }
 
-/// Reads each of `arguments` against `cwd`: the targets there are, and a
-/// sentence for each one that isn't there or can't be looked at. Asked before
-/// a launch hands anything over, so a mistyped name is told where it was
-/// typed, whether or not a window is already open.
-pub fn find_targets(arguments: &[PathBuf], cwd: &Path) -> (Vec<Target>, Vec<String>) {
+/// Reads each of `arguments` against `cwd`: the targets to open, and what to
+/// say in the terminal about each one that isn't there or can't be looked at.
+/// Asked before a launch hands anything over, so a mistyped name is told
+/// where it was typed, whether or not a window is already open. Without a
+/// `terminal`, as from a file manager, nobody would read that: every target
+/// opens, and the window's notice names the ones that couldn't.
+pub fn find_targets(
+    arguments: &[PathBuf],
+    cwd: &Path,
+    terminal: bool,
+) -> (Vec<Target>, Vec<String>) {
     let mut targets = Vec::new();
     let mut refused = Vec::new();
     for argument in arguments {
         let target = Target::parse(argument, cwd);
-        match unopenable(argument, &target, cwd) {
+        let reason = terminal.then(|| unopenable(argument, &target, cwd));
+        match reason.flatten() {
             Some(reason) => refused.push(reason),
             None => targets.push(target),
         }
@@ -940,7 +947,7 @@ mod tests {
     /// What `find_targets` refuses of `arguments`, none of them opening.
     fn refused(cwd: &Path, arguments: &[&str]) -> Vec<String> {
         let arguments: Vec<PathBuf> = arguments.iter().map(PathBuf::from).collect();
-        let (targets, refused) = find_targets(&arguments, cwd);
+        let (targets, refused) = find_targets(&arguments, cwd, true);
         assert!(targets.is_empty());
         refused
     }
@@ -953,7 +960,7 @@ mod tests {
         std::fs::write(cwd.join("log:12"), "").unwrap();
         std::fs::create_dir(cwd.join("src")).unwrap();
         let arguments = ["app.rs:3", "app.sr", "log:12", "src"].map(PathBuf::from);
-        let (targets, refused) = find_targets(&arguments, cwd);
+        let (targets, refused) = find_targets(&arguments, cwd, true);
         assert_eq!(refused, ["app.sr doesn't exist."]);
         assert_eq!(
             targets
@@ -966,7 +973,26 @@ mod tests {
                 (cwd.join("src"), None),
             ]
         );
-        assert_eq!(find_targets(&[], cwd), (Vec::new(), Vec::new()));
+        assert_eq!(find_targets(&[], cwd, true), (Vec::new(), Vec::new()));
+    }
+
+    /// A file manager has no terminal to read a refusal in.
+    #[test]
+    fn without_a_terminal_a_missing_path_is_left_for_the_window_to_tell() {
+        let directory = tempfile::tempdir().unwrap();
+        let cwd = directory.path();
+        std::fs::write(cwd.join("app.rs"), "").unwrap();
+        let arguments = ["gone.rs", "app.rs"].map(PathBuf::from);
+        let paths = |terminal| {
+            let (targets, refused) = find_targets(&arguments, cwd, terminal);
+            let paths: Vec<PathBuf> = targets.into_iter().map(|target| target.path).collect();
+            (paths, refused.len())
+        };
+        assert_eq!(
+            paths(false),
+            (vec![cwd.join("gone.rs"), cwd.join("app.rs")], 0)
+        );
+        assert_eq!(paths(true), (vec![cwd.join("app.rs")], 1));
     }
 
     #[test]

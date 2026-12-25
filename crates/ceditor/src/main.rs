@@ -116,7 +116,8 @@ fn run(arguments: Arguments) -> Result<std::process::ExitCode, Box<dyn std::erro
     }
     let settings_path = settings_path()?;
     let cwd = std::env::current_dir()?;
-    let (targets, refused) = launch::find_targets(&arguments.paths, &cwd);
+    let terminal = std::io::stderr().is_terminal();
+    let (targets, refused) = launch::find_targets(&arguments.paths, &cwd, terminal);
     for reason in &refused {
         eprintln!("{PRODUCT}: {reason}");
     }
@@ -143,10 +144,7 @@ fn run(arguments: Arguments) -> Result<std::process::ExitCode, Box<dyn std::erro
             // A launcher waiting on the window hears it is ready: the
             // running editor has the request and raises its window.
             let _ = cagents::instance::report_ui_startup(&Ok(()));
-            if let Some(note) = launch::handed_over_note(
-                !request.targets.is_empty(),
-                std::io::stderr().is_terminal(),
-            ) {
+            if let Some(note) = launch::handed_over_note(!request.targets.is_empty(), terminal) {
                 eprintln!("{PRODUCT}: {note}");
             }
             return Ok(std::process::ExitCode::SUCCESS);
