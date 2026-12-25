@@ -2232,6 +2232,8 @@ fn dispatch(
         } else {
             host.chat_presentation()
                 .running_chat_for_process(session)
+                // Its helper is gone, so it could take nothing.
+                .filter(|(_, handle)| !handle.lost_helper())
                 .ok_or("The exact hosted conversation is unavailable; its prompt was not resent")
         };
         match running {
