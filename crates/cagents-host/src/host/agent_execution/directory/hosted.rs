@@ -21,7 +21,7 @@ use std::path::PathBuf;
 /// A hosted session as observed by the directory and mailbox.
 pub(in crate::host) struct Live {
     pub(in crate::host) id: TerminalId,
-    pub(in crate::host::agent_execution) surface: Surface,
+    pub(in crate::host) surface: Surface,
     pub(in crate::host) provider: Option<Provider>,
     /// What its conversation is called, by its provider or its first request.
     pub(in crate::host) title: Option<String>,
