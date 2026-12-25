@@ -471,13 +471,18 @@ struct Shown {
 impl Shown {
     fn text<'a>(&mut self, text: impl Into<Cow<'a, str>>) -> Cow<'a, str> {
         let text = text.into();
-        match crate::hidden_text::reveal(&text) {
-            Some(shown) => {
-                self.revealed = true;
-                shown.into()
-            }
-            None => text,
-        }
+        let shown = crate::hidden_text::reveal(&text);
+        self.or(text, shown)
+    }
+
+    /// What a shell runs.
+    fn command<'a>(&mut self, command: &'a str) -> Cow<'a, str> {
+        self.or(command.into(), crate::hidden_text::reveal_command(command))
+    }
+
+    fn or<'a>(&mut self, text: Cow<'a, str>, shown: Option<String>) -> Cow<'a, str> {
+        self.revealed |= shown.is_some();
+        shown.map_or(text, Cow::Owned)
     }
 
     /// Settings, one on each line, none of which can pass for two.
@@ -487,13 +492,8 @@ impl Shown {
     }
 
     fn line(&mut self, line: String) -> String {
-        match crate::hidden_text::reveal_line(&line) {
-            Some(shown) => {
-                self.revealed = true;
-                shown
-            }
-            None => line,
-        }
+        let shown = crate::hidden_text::reveal_line(&line);
+        self.or(line.into(), shown).into_owned()
     }
 }
 
@@ -853,9 +853,10 @@ fn command_approval_summary(
 fn prompt_changes(before: &str, after: &str) -> Vec<(crate::diff_view::DiffRowKind, String)> {
     use crate::diff_view::DiffRowKind;
 
-    // Written out first, so that a change to nothing else shows as one.
+    // Compared as they are: written out, a hidden character would equal the
+    // same thing typed out.
+    let diff = crate::diff_view::compare_text(before, after);
     let mut shown = Shown::default();
-    let diff = crate::diff_view::compare_text(&shown.text(before), &shown.text(after));
     let mut runs: Vec<(DiffRowKind, String)> = Vec::new();
     for row in &diff.inline_rows {
         let marker = match row.kind {
@@ -863,7 +864,10 @@ fn prompt_changes(before: &str, after: &str) -> Vec<(crate::diff_view::DiffRowKi
             DiffRowKind::Deletion => "− ",
             DiffRowKind::Context | DiffRowKind::Modification => "",
         };
-        let line = format!("{marker}{}", diff.inline_text(row));
+        let line = diff.inline_text(row);
+        // A line that ended in CRLF keeps half of it.
+        let line = shown.text(line.strip_suffix('\r').unwrap_or(line));
+        let line = format!("{marker}{line}");
         match runs.last_mut() {
             Some((kind, text)) if *kind == row.kind => {
                 text.push('\n');
@@ -1937,14 +1941,17 @@ impl Cagents {
                             .map_or_else(|| "A hosted chat".to_owned(), |title| format!("“{title}”")),
                     ))),
                     notice_body(shown.lines(description)),
-                    notice_body(shown.text(&definition.prompt)),
                 ];
                 if let Some(precheck) = &definition.precheck {
-                    rows.push(notice_body(shown.text(format!(
+                    rows.push(notice_body(format!(
                         "Command to run first (up to {} seconds):\n{}",
-                        precheck.timeout_seconds, precheck.command
-                    ))));
+                        precheck.timeout_seconds,
+                        shown.command(&precheck.command)
+                    )));
                 }
+                // Last, since it may be long and its lines can read as anything.
+                rows.push(design::caption("Prompt").into());
+                rows.push(notice_body(shown.text(&definition.prompt)));
                 (rows, "Approve and enable")
             }
             Proposal::Command(command) => {
@@ -1976,7 +1983,7 @@ impl Cagents {
                             "" => "none".to_owned(),
                             description => description.to_owned(),
                         };
-                        rows.push(notice_body(shown.text(format!(
+                        rows.push(notice_body(shown.line(format!(
                             "Description: {}",
                             with_former(
                                 &said(&definition.description),
@@ -1986,7 +1993,9 @@ impl Cagents {
                         ))));
                     }
                     _ if !definition.description.is_empty() => {
-                        rows.push(notice_body(shown.text(&definition.description)));
+                        rows.push(notice_body(
+                            shown.line(format!("Description: {}", definition.description)),
+                        ));
                     }
                     _ => {}
                 }
@@ -2002,6 +2011,7 @@ impl Cagents {
                 rows.push(notice_body(
                     shown.lines(command_approval_summary(command, former, &accounts)),
                 ));
+                rows.push(design::caption("Prompt").into());
                 let prompt = shown.text(&definition.prompt);
                 rows.push(match &state.prompt_changes {
                     Some(changes) => {
@@ -2015,6 +2025,9 @@ impl Cagents {
                 (rows, "Approve and save")
             }
         };
+        if let Some(error) = &state.error {
+            rows.push(notice_detail(shown.text(error)));
+        }
         if shown.revealed {
             // Under the title, above everything it is said of.
             rows.insert(
@@ -2023,9 +2036,6 @@ impl Cagents {
                     .class(cosmic::theme::Text::Custom(design::warning_text))
                     .into(),
             );
-        }
-        if let Some(error) = &state.error {
-            rows.push(notice_detail(error));
         }
         let content = widget::column::with_children(rows).spacing(space::M);
         let decision = |approved| {
@@ -3758,7 +3768,10 @@ mod tests {
         assert_eq!(shown.text("Read\u{200b} it."), "Read\\u{200b} it.");
         assert!(shown.revealed);
 
-        // A change to nothing but what doesn't show is still a change.
+        assert_eq!(shown.command("rm\u{a0}x"), "rm\\u{a0}x");
+
+        // A change to nothing but what doesn't show is still a change, even to
+        // the same thing typed out.
         assert_eq!(
             prompt_changes("Check.\nTag.", "Check.\nTag\u{e0041}."),
             [
@@ -3767,6 +3780,7 @@ mod tests {
                 (Addition, "+ Tag\\u{e0041}.".to_owned()),
             ]
         );
+        assert_eq!(prompt_changes("Tag\\u{200b}.", "Tag\u{200b}.").len(), 2);
     }
 
     /// In a narrow pane a request's text wraps, and its button still shows.
