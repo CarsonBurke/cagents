@@ -256,11 +256,22 @@ struct HandOvers {
 /// opened from. It says nothing about the pane once that shows something else.
 pub(super) struct Reviewed {
     pub(super) card: CardId,
-    pub(super) path: RepoPath,
+    /// The file it was opened for and those stepped to from it, the last one
+    /// last: going back shows any of them again.
+    pub(super) paths: Vec<RepoPath>,
     pub(super) opener: CardId,
-    /// The edit card in the chat `opener` it was opened from, and that card's
-    /// file, which stepping to other files leaves behind.
-    pub(super) edit: Option<(RepoPath, chat_ui::OpenedEdit)>,
+    /// The edit card in the chat `opener` it was opened from.
+    pub(super) edit: Option<ReviewedEdit>,
+}
+
+/// The edit card a comparison was opened from.
+pub(super) struct ReviewedEdit {
+    /// The card's file, which stepping to other files leaves behind.
+    pub(super) path: RepoPath,
+    pub(super) opened: chat_ui::OpenedEdit,
+    /// How many places the pane had to go back to when its reader stepped on
+    /// from that file. With more, they have come to it again since.
+    pub(super) places: Option<usize>,
 }
 
 impl State {

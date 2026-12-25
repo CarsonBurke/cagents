@@ -709,7 +709,7 @@ impl Cagents {
                 .zip(opener)
                 .map(|(card, opener)| keyboard_focus::Reviewed {
                     card,
-                    path: path.clone(),
+                    paths: vec![path.clone()],
                     opener,
                     edit: None,
                 });
@@ -736,17 +736,22 @@ impl Cagents {
         };
         self.input_focus.reviewed = Some(keyboard_focus::Reviewed {
             card,
-            path: path.clone(),
+            paths: vec![path.clone()],
             opener: chat,
-            edit: Some((path, edit)),
+            edit: Some(keyboard_focus::ReviewedEdit {
+                path,
+                opened: edit,
+                places: None,
+            }),
         });
     }
 
     /// The pane whose panel the comparison `card` shows was opened from with
-    /// the keyboard, or the chat it was opened from by an edit card. A file
-    /// opened there since, or the same one to edit, was not, so Escape in it
-    /// stays there; so does Escape in a file whose change has gone, which the
-    /// pane shows to edit.
+    /// the keyboard, or the chat it was opened from by an edit card. That goes
+    /// for every comparison stepped to from it, also once its reader goes back
+    /// through them. A file opened there since, or the same one to edit, was
+    /// not, so Escape in it stays there; so does Escape in a file whose change
+    /// has gone, which the pane shows to edit.
     pub(super) fn review_opener(&self, card: CardId) -> Option<CardId> {
         let reviewed = self
             .input_focus
@@ -757,12 +762,8 @@ impl Cagents {
             return None;
         };
         let shown = runtime.selected_path()?;
-        let edited = reviewed.edit.as_ref().map(|(path, _)| path);
-        (runtime.shows_diff()
-            && std::iter::once(&reviewed.path)
-                .chain(edited)
-                .any(|path| path.as_path() == shown))
-        .then_some(reviewed.opener)
+        (runtime.shows_diff() && reviewed.paths.iter().any(|path| path.as_path() == shown))
+            .then_some(reviewed.opener)
     }
 
     /// The chat with the edit card that the comparison `card` shows was opened
@@ -785,20 +786,25 @@ impl Cagents {
         holds: fn(&chat_ui::Runtime, &chat_ui::OpenedEdit) -> bool,
     ) -> Option<CardId> {
         let chat = self.review_opener(card)?;
-        let (_, edit) = self.input_focus.reviewed.as_ref()?.edit.as_ref()?;
-        matches!(self.cards.get(&chat), Some(CardRuntime::Chat(runtime)) if holds(runtime, edit))
-            .then_some(chat)
+        let edit = self.input_focus.reviewed.as_ref()?.edit.as_ref()?;
+        matches!(self.cards.get(&chat), Some(CardRuntime::Chat(runtime))
+            if holds(runtime, &edit.opened))
+        .then_some(chat)
     }
 
     /// Whether `card` shows the very comparison an edit card opened, which
     /// leaves the chat as the place before it. One stepped to since has that
-    /// comparison before it.
+    /// comparison before it, and so has the same file where its reader came to
+    /// it again from another.
     pub(super) fn is_back_to_edit_card(&self, card: CardId) -> bool {
         self.edit_opener(card).is_some()
             && matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime))
-                if (self.input_focus.reviewed.as_ref())
-                    .and_then(|reviewed| reviewed.edit.as_ref())
-                    .is_some_and(|(path, _)| runtime.selected_path() == Some(path.as_path())))
+            if (self.input_focus.reviewed.as_ref())
+                .and_then(|reviewed| reviewed.edit.as_ref())
+                .is_some_and(|edit| {
+                    runtime.selected_path() == Some(edit.path.as_path())
+                        && edit.places.is_none_or(|places| runtime.places_behind() <= places)
+                }))
     }
 
     /// Goes back to the edit card the focused comparison was opened from, and
@@ -822,7 +828,7 @@ impl Cagents {
         let viewport = self.apply_viewport(update, true, DurableChange::None);
         // Where the card is no longer drawn the message box keeps the keyboard,
         // and a second Escape must not stop the agent.
-        self.rest_composer_of(chat);
+        self.rest_after_answer_key(chat);
         let pane =
             iced::widget::operation::focus(self.card_keyboard_focus(chat)).map(cosmic::Action::App);
         let edit = self.show_opened_edit(chat);
@@ -836,7 +842,7 @@ impl Cagents {
             .reviewed
             .take()
             .and_then(|reviewed| reviewed.edit)
-            .map_or_else(Task::none, |(_, edit)| self.return_to_edit(chat, edit))
+            .map_or_else(Task::none, |edit| self.return_to_edit(chat, edit.opened))
     }
 
     /// Moves the keyboard on once the diff's text that had it has left the
@@ -1147,18 +1153,26 @@ impl Cagents {
             self.input_focus
                 .reviewed
                 .as_ref()
-                .filter(|reviewed| reviewed.card == card && reviewed.path == path)
+                .filter(|reviewed| reviewed.card == card && reviewed.paths.last() == Some(&path))
                 .map(|reviewed| reviewed.opener)
         });
-        let edit = self
-            .input_focus
-            .reviewed
-            .as_mut()
-            .and_then(|reviewed| reviewed.edit.take());
+        let steps_from_edit = self.is_back_to_edit_card(card);
+        let mut before = self.input_focus.reviewed.take();
+        if steps_from_edit
+            && let Some(edit) = before.as_mut().and_then(|before| before.edit.as_mut())
+            && let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card)
+        {
+            edit.places = Some(runtime.places_behind());
+        }
         let opened = self.open_review_file(key, scope, file, card);
         self.set_review_opener(opener, &path);
-        if let Some(reviewed) = &mut self.input_focus.reviewed {
-            reviewed.edit = edit;
+        if let Some(reviewed) = &mut self.input_focus.reviewed
+            && let Some(mut before) = before
+        {
+            before.paths.retain(|earlier| *earlier != path);
+            before.paths.push(path);
+            reviewed.paths = before.paths;
+            reviewed.edit = before.edit;
         }
         opened
     }

@@ -12823,7 +12823,10 @@ mod repository_clone_navigation {
 
         let fixture = Fixture::new().await;
         // Before the pane lists what has changed, which going back reads.
-        for name in ["current.txt", "other.txt"] {
+        std::fs::write(fixture.root.join("third.txt"), "a third file\n").unwrap();
+        git(&fixture, &["add", "third.txt"]);
+        git(&fixture, &["commit", "-qm", "third"]);
+        for name in ["current.txt", "other.txt", "third.txt"] {
             std::fs::write(fixture.root.join(name), "changed\n").unwrap();
         }
         let (mut app, card) = fixture.app(false, false).await;
@@ -12889,6 +12892,38 @@ mod repository_clone_navigation {
         drop(app.travel(Travel::Back));
         assert_eq!(app.workspace.focused(), Some(chat));
         assert_shows(&app, diff, "current.txt", &basis);
+
+        // One who steps on and to the card's own file again goes back through
+        // both, and not to the chat from the second visit.
+        let task = open(&mut app);
+        settle(&mut app, task).await;
+        for forward in [true, false] {
+            let task = app.step_review_file(diff, forward);
+            settle(&mut app, task).await;
+        }
+        assert_shows(&app, diff, "current.txt", &basis);
+        for name in ["other.txt", "current.txt"] {
+            let task = app.travel(Travel::Back);
+            settle(&mut app, task).await;
+            assert_eq!(app.workspace.focused(), Some(diff));
+            assert_shows(&app, diff, name, &basis);
+        }
+        drop(app.travel(Travel::Back));
+        assert_eq!(app.workspace.focused(), Some(chat));
+
+        // Escape goes to the chat from part-way back too.
+        let task = open(&mut app);
+        settle(&mut app, task).await;
+        for name in ["other.txt", "third.txt"] {
+            let task = app.step_review_file(diff, true);
+            settle(&mut app, task).await;
+            assert_shows(&app, diff, name, &basis);
+        }
+        let task = app.travel(Travel::Back);
+        settle(&mut app, task).await;
+        assert_shows(&app, diff, "other.txt", &basis);
+        drop(app.update(escape()));
+        assert_eq!(app.workspace.focused(), Some(chat), "part-way back");
 
         let task = open(&mut app);
         settle(&mut app, task).await;
