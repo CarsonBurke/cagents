@@ -607,7 +607,7 @@ fn a_device_that_cannot_get_cagents_from_here_says_why() {
         assert_eq!(arguments, ["device", "update", "mac", "--check"]);
         Ok((
             true,
-            r#"{"ok":true,"data":{"state":"install","protocol":null,"blocked":"Run this on the Mac:\n\ncurl example | sh","note":null}}"#
+            r#"{"ok":true,"data":{"state":"install","protocol":null,"blocked":"Run this on the Mac:","install_command":"curl example | sh","note":null}}"#
                 .into(),
         ))
     });
@@ -616,8 +616,11 @@ fn a_device_that_cannot_get_cagents_from_here_says_why() {
     };
     assert_eq!(need, device_update_ui::Need::Install);
     assert_eq!(
-        blocked.as_deref(),
-        Some("Run this on the Mac:\n\ncurl example | sh")
+        blocked,
+        Some(device_update_ui::Blocked {
+            reason: "Run this on the Mac:".into(),
+            command: Some("curl example | sh".into()),
+        })
     );
 }
 

@@ -3043,6 +3043,31 @@ pub fn prepare() -> io::Result<()> {
         }
     }
 }
+/// Whether `character` changes the direction of the text around it, or can't
+/// be seen in it.
+fn hidden(character: char) -> bool {
+    matches!(
+        character,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// `text` from elsewhere as it can stand between cagents' quotes: nothing in
+/// it ends them early or changes the direction of what follows.
+fn quotable(text: &str) -> String {
+    text.chars()
+        .filter(|character| !hidden(*character))
+        .map(|character| match character {
+            '"' | '\u{201C}'..='\u{201F}' => '\'',
+            character => character,
+        })
+        .collect()
+}
+
 /// Why a device whose login shell printed `printed` can't be used, and what to
 /// change there.
 fn shell_printed(device: &Device, printed: &str) -> String {

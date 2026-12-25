@@ -61,12 +61,31 @@ impl Need {
     }
 }
 
+/// Why this computer can't send its cagents to a device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Blocked {
+    pub(super) reason: String,
+    /// What to run on the device instead, when this computer's cagents names
+    /// one. The reason can repeat what the device said, so none is read out of
+    /// it.
+    pub(super) command: Option<String>,
+}
+
+impl From<String> for Blocked {
+    fn from(reason: String) -> Self {
+        Self {
+            reason,
+            command: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Offer {
     device: String,
     need: Need,
     /// Why this computer cannot send its cagents there, when it cannot.
-    blocked: Option<String>,
+    blocked: Option<Blocked>,
     /// Whether a retry should replace this window. An intervening successful
     /// open clears the retry while allowing the update to report its result.
     retry_replace: Option<bool>,
@@ -95,7 +114,7 @@ pub enum Action {
     Offer {
         device: String,
         need: Need,
-        blocked: Option<String>,
+        blocked: Option<Blocked>,
         replace: bool,
     },
     /// This window's device runs this older release, which this computer can
@@ -127,7 +146,7 @@ pub struct Failure {
 struct Subject<'a> {
     device: &'a str,
     need: Need,
-    blocked: Option<&'a str>,
+    blocked: Option<&'a Blocked>,
     offer: bool,
 }
 
@@ -149,7 +168,7 @@ impl Cagents {
             return Some(Subject {
                 device: &offer.device,
                 need: offer.need.clone(),
-                blocked: offer.blocked.as_deref(),
+                blocked: offer.blocked.as_ref(),
                 offer: true,
             });
         }
@@ -406,7 +425,7 @@ impl Cagents {
 pub(super) fn strip<'a, M: Clone + 'static>(
     device: &str,
     need: &Need,
-    blocked: Option<&str>,
+    blocked: Option<&Blocked>,
     status: Option<&RunStatus>,
     start: Option<M>,
     dismiss: Option<Option<M>>,
@@ -469,26 +488,24 @@ pub(super) fn strip<'a, M: Clone + 'static>(
         ),
     };
     // What stops this computer sending its cagents replaces the advice to.
-    let detail = match (status, blocked) {
-        (None, Some(blocked)) if need.sendable() => Some(blocked.to_owned()),
-        _ => detail,
+    let (detail, command) = match (status, blocked) {
+        (None, Some(blocked)) if need.sendable() => {
+            (Some(blocked.reason.clone()), blocked.command.clone())
+        }
+        _ => (detail, None),
     };
     let mut text = vec![design::heading(heading).into()];
     if let Some(detail) = detail {
-        // A command to run on the device stands on its own after the rest,
-        // to be selected and copied.
-        match detail.split_once("\n\n") {
-            Some((prose, command)) => {
-                text.push(design::caption(prose.to_owned()).into());
-                text.push(
-                    widget::selectable_text(command.to_owned())
-                        .font(cosmic::iced::Font::MONOSPACE)
-                        .size(design::TEXT_CAPTION)
-                        .into(),
-                );
-            }
-            None => text.push(design::caption(detail).into()),
-        }
+        text.push(design::caption(detail).into());
+    }
+    // To be selected and copied.
+    if let Some(command) = command {
+        text.push(
+            widget::selectable_text(command)
+                .font(cosmic::iced::Font::MONOSPACE)
+                .size(design::TEXT_CAPTION)
+                .into(),
+        );
     }
     if let Some(RunStatus::Failed {
         report: Some(report),
@@ -742,7 +759,7 @@ fn note(data: &serde_json::Value) -> Option<String> {
 pub(super) struct Checked {
     pub need: Option<Need>,
     /// Why this computer can't send its cagents there, when it can't.
-    pub blocked: Option<String>,
+    pub blocked: Option<Blocked>,
     pub note: Option<String>,
 }
 
@@ -770,7 +787,10 @@ pub(super) fn checked(output: &str) -> Option<Checked> {
     };
     Some(Checked {
         need,
-        blocked: data["blocked"].as_str().map(str::to_owned),
+        blocked: data["blocked"].as_str().map(|reason| Blocked {
+            reason: reason.to_owned(),
+            command: data["install_command"].as_str().map(str::to_owned),
+        }),
         note: note(data),
     })
 }

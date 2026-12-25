@@ -8,7 +8,7 @@
 
 use super::device_ui::{OpenFailure, cli_json, diagnose};
 use super::device_update_ui::{
-    Event, Failure, Need, RunStatus, Success, error_message, run_update, strip,
+    Blocked, Event, Failure, Need, RunStatus, Success, error_message, run_update, strip,
 };
 use super::*;
 use crate::device::Reachability;
@@ -83,7 +83,7 @@ enum Phase {
     Failed(String),
     Needs {
         need: Need,
-        blocked: Option<String>,
+        blocked: Option<Blocked>,
         status: Option<RunStatus>,
     },
 }
@@ -515,7 +515,7 @@ impl cosmic::Application for Reconnect {
                 rows.push(strip(
                     device,
                     need,
-                    blocked.as_deref(),
+                    blocked.as_ref(),
                     status.as_ref(),
                     (!self.opening_here).then_some(ReconnectMessage::StartUpdate),
                     None,
@@ -893,7 +893,7 @@ mod tests {
             (Need::Newer(u16::MAX), None),
             (
                 Need::Update(None),
-                Some("not installed with install.sh".to_owned()),
+                Some("not installed with install.sh".to_owned().into()),
             ),
         ] {
             let mut screen = screen(Phase::Needs {

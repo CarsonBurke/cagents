@@ -188,10 +188,10 @@ fn printed_first(received: &[u8]) -> Option<String> {
     let line = crate::process::readable_lines(text)
         .find(|line| line.contains(char::is_alphanumeric))
         .unwrap_or_default();
-    let line = line.trim();
+    let line = super::quotable(line.trim());
     Some(match line.char_indices().nth(SHOWN) {
         Some((end, _)) => format!("{}…", &line[..end]),
-        None => line.to_owned(),
+        None => line,
     })
 }
 

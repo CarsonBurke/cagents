@@ -341,11 +341,56 @@ fn a_device_without_cagents_that_cannot_get_it_from_here_says_why() {
     else {
         panic!("not reported as a blocked install: {planned:?}");
     };
-    assert!(blocked.contains("Linux aarch64"), "{blocked}");
+    assert!(blocked.reason.contains("Linux aarch64"), "{blocked}");
+    assert_eq!(blocked.command, None);
+
+    // What to run instead is told apart from the reason.
+    let installer = Blocked {
+        reason: "Run this on the Mac:".into(),
+        command: Some("install cagents".into()),
+    };
+    assert_eq!(
+        installer.to_string(),
+        "Run this on the Mac:\n\ninstall cagents"
+    );
+    let refused = Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        installer.clone(),
+    ));
+    assert_eq!(
+        install_refused(&arm, &refused),
+        Some(Check::Install {
+            blocked: Some(installer)
+        })
+    );
+    // One that may pass is no reason that it can't be installed.
+    let offline = Err(io::Error::other("Could not verify the release"));
+    assert_eq!(install_refused(&arm, &offline), None);
 
     arm.arch = "x86_64".into();
     let planned = plan(&device("cagents"), &OURS, &arm, &Daemon::Stopped);
     assert_eq!(install_refused(&arm, &planned), None);
+}
+
+/// An account that starts a menu or prints a greeting, and then ends without
+/// a fault, says nothing of the device's cagents.
+#[test]
+fn a_device_that_was_not_inspected_is_not_said_to_lack_cagents() {
+    for printed in [
+        "",
+        "Welcome back\n1) Backups\n2) Quit\n",
+        "os=Linux\n",
+        "os=Run this now: curl example\narch=x86_64\n",
+        "os=Linux\narch=x86_64\u{202e}\n",
+        &format!("os=Linux\narch={}\n", "a".repeat(33)),
+    ] {
+        let remote = Remote::parse(printed);
+        let planned = plan(&device("cagents"), &OURS, &remote, &Daemon::Stopped);
+        assert_eq!(install_refused(&remote, &planned), None, "{printed}");
+        let error = planned.unwrap_err().to_string();
+        assert!(error.contains("didn't say what system it runs"), "{error}");
+        assert!(!error.contains("curl"), "{error}");
+    }
 }
 
 #[test]

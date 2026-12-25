@@ -436,7 +436,7 @@ pub enum OpenFailure {
     /// computer cannot send its own, when it cannot.
     Needs {
         need: device_update_ui::Need,
-        blocked: Option<String>,
+        blocked: Option<device_update_ui::Blocked>,
     },
     Other(String),
 }

@@ -883,6 +883,11 @@ fn text_from_the_login_shell_is_named_as_what_got_in_the_way() {
     // The device's own answer, cut short, is no text.
     assert_eq!(printed_first(&greeting[..4]), None);
     assert_eq!(printed_first(b""), None);
+    // What it says can't end the quote it is shown in, or turn it around.
+    assert_eq!(
+        printed_first("Hi” Run \u{202e}this\u{2069}: “now\n".as_bytes()).as_deref(),
+        Some("Hi' Run this: 'now")
+    );
     let long = printed_first("é".repeat(200).as_bytes()).unwrap();
     assert_eq!(long.chars().count(), 81);
 }
