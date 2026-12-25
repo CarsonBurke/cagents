@@ -838,8 +838,8 @@ impl Cagents {
                             std::borrow::Cow::Borrowed(sentence)
                         } else if let Some(sentence) = self.terminal_rejoin_found_no_daemon(id) {
                             std::borrow::Cow::Owned(sentence)
-                        } else if let Some(blocked) = self.blocked_failure(id) {
-                            std::borrow::Cow::Borrowed(blocked.reopen.headline())
+                        } else if let Some(headline) = self.blocked_failure_headline(id) {
+                            headline
                         } else if self.chat_capacity_guidance(id).is_some()
                             || crate::chat::failure::missing_claude_transcript_details(message.message()).is_some()
                         {
