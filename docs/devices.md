@@ -163,6 +163,12 @@ when it left something out. A device whose cagents predates this says so under
 an open file, has **Changes** and **Files** read again every few seconds
 instead, and has a filter search at most its first 500 folders.
 
+**Search** finds text in the files of the device's worktree as it does on this
+computer: the device's daemon reads the files, and unsaved changes in this
+window are searched as you see them. Its matches are listed together once the
+device has looked through everything, rather than as each is found. A device
+whose cagents can't do this yet says so there, with the command that updates it.
+
 If a file changes on the device while you have unsaved edits, its editor tab
 offers **Reload**, **Compare** and **Keep mine**. **Browse device files…**
 refuses the save instead, and you reload the file first. If the replacement is
@@ -431,9 +437,8 @@ creates one with the device's `gh`. Reviewing one reads it with the device's
 checkout's row shows its changes and its commits ahead and behind. They are
 read again with the project, less often when the device takes long to read them.
 Language servers are not remote services yet. Saved chats on the device are
-listed and resumed as in a local window. The inspector has no **Search** there
-yet, and a commit, push, pull or fetch can't be cancelled once it has started;
-see [#688](https://github.com/CarsonBurke/cagents/issues/688). Accounts, native
+listed and resumed as in a local window. A commit, push, pull or fetch can't be
+cancelled there once it has started; see [#688](https://github.com/CarsonBurke/cagents/issues/688). Accounts, native
 provider sign-in, and managed account creation, linking, registration, and
 removal belong to the selected device.
 Codex uses device authentication so its callback need not be forwarded.

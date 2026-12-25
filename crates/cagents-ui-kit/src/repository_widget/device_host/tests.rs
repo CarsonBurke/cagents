@@ -353,6 +353,42 @@ async fn a_device_pane_reads_and_saves_on_the_device() {
     assert!(runtime.take_lsp_intents().is_empty());
 }
 
+/// A match found on the device is shown at its line once its file has been
+/// read from there, and again in the file that is then open.
+#[tokio::test]
+async fn a_match_opens_at_its_line_in_a_device_pane() {
+    let device = FixtureDevice::with(&[("notes.md", "first tide\nlow tide\nlast\n")]);
+    let (mut runtime, card) = device_pane(&device);
+    let found = |line, range: std::ops::Range<usize>, text: &str, before, after| {
+        Box::new(MatchTarget {
+            line,
+            range,
+            text: text.into(),
+            text_start: 0,
+            to_line_end: true,
+            neighbours: crate::project_search::neighbours(before, after),
+        })
+    };
+    for (target, start) in [
+        (found(1, 4..8, "low tide", "first tide", "last"), (1, 4)),
+        (found(0, 6..10, "first tide", "", "low tide"), (0, 6)),
+    ] {
+        let task = runtime.update(RepositoryAction::OpenMatch {
+            card,
+            path: "notes.md".into(),
+            target,
+            focus: false,
+        });
+        drop(super::super::test_support::finish(&mut runtime, task).await);
+        assert_eq!(runtime.selected_text().as_deref(), Some("tide"));
+        let DocumentState::Editable(document) = &runtime.document else {
+            panic!("the match's file is open");
+        };
+        let selection = document.content.cursor().selection;
+        assert_eq!(selection.map(|at| (at.line, at.column)), Some(start));
+    }
+}
+
 /// A file changed on the device since it was read is not saved over
 /// unasked: the pane says so and reads the newer file, and Overwrite saves.
 #[tokio::test]
