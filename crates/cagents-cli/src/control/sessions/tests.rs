@@ -638,6 +638,23 @@ fn a_listing_names_what_the_daemon_knows_an_agent_is_doing() {
             Some(Standing::Failed(Failure::CutOff)),
             "cut off",
         ),
+        // What the failed turn left running or planned isn't the news.
+        (
+            ActivityState::LeftRunning,
+            Some(Standing::Failed(Failure::Failed)),
+            "failed",
+        ),
+        (
+            ActivityState::Scheduled,
+            Some(Standing::Failed(Failure::Failed)),
+            "failed",
+        ),
+        // It is still in its turn, waiting for what runs.
+        (
+            ActivityState::Background,
+            Some(Standing::Failed(Failure::Failed)),
+            "background",
+        ),
         (ActivityState::Idle, Some(Standing::Starting), "starting"),
         (ActivityState::Working, Some(Standing::Stopping), "stopping"),
         (ActivityState::Idle, Some(Standing::NotConnected), "unknown"),
