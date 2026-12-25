@@ -31512,6 +31512,8 @@ fn a_draft_back_from_a_lost_start_keeps_its_own_model() {
         target,
         Wake::Disconnected("fixture: gone".into()),
     )));
+    reattach::tests::end_the_wait(&mut app);
+    reattach::tests::nobody_is_there(&mut app, card);
 
     let runtime = chat_runtime(&app, card);
     assert!(runtime.choosing(), "the card is a draft again");
@@ -32674,11 +32676,20 @@ fn a_conversation_lost_before_its_first_message_leaves_a_draft() {
         target,
         Wake::Disconnected("fixture: gone".into()),
     )));
+    reattach::tests::end_the_wait(&mut app);
+    assert!(
+        chat_runtime(&app, card).queued.is_some(),
+        "the conversation can still come back"
+    );
+    reattach::tests::nobody_is_there(&mut app, card);
     let runtime = chat_runtime(&app, card);
     assert!(runtime.choosing());
     assert!(!runtime.disconnected);
     assert_eq!(runtime.composer.text().trim(), "hello");
-    assert_eq!(runtime.error.as_deref(), Some("fixture: gone"));
+    assert_eq!(
+        runtime.error.as_deref(),
+        Some(draft_start::NOT_CONNECTED_NOT_SENT)
+    );
     retired(&mut app, card);
 }
 

@@ -1130,6 +1130,16 @@ pub(super) mod tests {
         drop(app.pump_reattach(Instant::now() + WAITED_FOR));
     }
 
+    /// The attempt that is out for `card` finds nobody.
+    pub(in crate::app::chat_ui) fn nobody_is_there(app: &mut Cagents, card: CardId) {
+        let target = attempt(app, card).expect("an attempt is out");
+        let refusal = chat::StartFailure {
+            message: "fixture: nobody there".into(),
+            recovery: chat::Recovery::Unreached,
+        };
+        super::super::tests::answer_start(app, target, Err(refusal));
+    }
+
     /// Makes the attempt `card` waits for, and returns when it was due.
     pub(in crate::app::chat_ui) fn make_attempt(app: &mut Cagents, card: CardId) -> Instant {
         let due = app.chat_ui.reattach.due(card).expect("an attempt to come");
