@@ -1960,7 +1960,7 @@ fn status_detail(status: &Value) -> String {
         Some("active") if flag("waitingOnUserInput") => "Waiting for your answer".into(),
         Some("active") => String::new(),
         Some("notLoaded") => "Thread not loaded".into(),
-        Some("systemError") => chat::CODEX_SYSTEM_ERROR.into(),
+        Some("systemError") => "Codex reported a system error".into(),
         _ => String::new(),
     }
 }
