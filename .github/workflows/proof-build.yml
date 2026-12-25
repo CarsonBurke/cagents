@@ -25,7 +25,7 @@ jobs:
     timeout-minutes: 90
     strategy:
       fail-fast: true
-      max-parallel: 3  # the others share the account's machines
+      max-parallel: 6
       matrix:
         program: [cagentsd, cagents, cagents-ui]
         version: [this, next]
