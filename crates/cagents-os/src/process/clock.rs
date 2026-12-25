@@ -8,7 +8,11 @@
 //! reads that clock. [`since_boot`] is the clock for ordering events: it keeps
 //! counting through sleep and no change of the wall clock moves it.
 
-use std::io;
+use std::{
+    io,
+    ops::{Add, Sub},
+    time::Duration,
+};
 
 /// The current time on the clock the kernel dates process starts by, in the
 /// units process records and lineage launches carry start times in. It is
@@ -49,8 +53,7 @@ pub fn start_ticks_now() -> io::Result<u64> {
 /// # Errors
 ///
 /// Returns the underlying error when the clock cannot be read.
-#[cfg(any(target_os = "linux", feature = "host", feature = "ui", test))]
-pub fn since_boot() -> io::Result<std::time::Duration> {
+pub fn since_boot() -> io::Result<Duration> {
     #[cfg(target_os = "linux")]
     const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
     #[cfg(target_os = "macos")]
@@ -70,7 +73,45 @@ pub fn since_boot() -> io::Result<std::time::Duration> {
         .ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, "clock nanoseconds out of range")
         })?;
-    Ok(std::time::Duration::new(seconds, nanos))
+    Ok(Duration::new(seconds, nanos))
+}
+
+/// A moment on the clock of [`since_boot`]. [`Instant`](std::time::Instant)
+/// stands still while a computer sleeps, so a request that waited here
+/// overnight would look as if it had just been made. This one tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BootInstant(Duration);
+
+impl BootInstant {
+    /// # Panics
+    ///
+    /// Panics when the clock cannot be read, as
+    /// [`Instant::now`](std::time::Instant::now) does.
+    pub fn now() -> Self {
+        Self(since_boot().expect("the boot clock can be read"))
+    }
+
+    /// How long until this moment, or nothing once it has passed.
+    pub fn remaining(self) -> Duration {
+        self.0.saturating_sub(Self::now().0)
+    }
+}
+
+impl Add<Duration> for BootInstant {
+    type Output = Self;
+
+    fn add(self, duration: Duration) -> Self {
+        Self(self.0.saturating_add(duration))
+    }
+}
+
+impl Sub<Duration> for BootInstant {
+    type Output = Self;
+
+    /// No earlier than the boot.
+    fn sub(self, duration: Duration) -> Self {
+        Self(self.0.saturating_sub(duration))
+    }
 }
 
 /// When, by the wall clock, the process `pid` began, given the start time
@@ -84,9 +125,8 @@ pub fn started_at(pid: u32, start: u64) -> Option<std::time::SystemTime> {
     #[cfg(target_os = "linux")]
     {
         let _ = pid;
-        let started = std::time::Duration::from_secs_f64(
-            start as f64 / f64::from(clock_ticks_per_second().ok()?),
-        );
+        let started =
+            Duration::from_secs_f64(start as f64 / f64::from(clock_ticks_per_second().ok()?));
         std::time::SystemTime::now().checked_sub(since_boot().ok()?.checked_sub(started)?)
     }
     #[cfg(target_os = "macos")]
@@ -108,7 +148,6 @@ fn clock_ticks_per_second() -> io::Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     /// A child forked between two readings starts between them, by the clock
     /// the kernel dates it with, and its wall-clock start falls in the wall
@@ -142,6 +181,17 @@ mod tests {
     fn since_boot_never_goes_backwards() {
         let first = since_boot().unwrap();
         assert!(since_boot().unwrap() >= first);
+    }
+
+    #[test]
+    fn what_remains_until_a_moment_ends_with_it() {
+        let hour = Duration::from_secs(3600);
+        let now = BootInstant::now();
+        let remaining = (now + hour).remaining();
+        assert!(remaining <= hour && remaining > hour / 2, "{remaining:?}");
+        assert_eq!(now.remaining(), Duration::ZERO);
+        assert_eq!((now - hour).remaining(), Duration::ZERO);
+        assert!(now - hour < now && now < now + hour);
     }
 
     #[cfg(target_os = "macos")]

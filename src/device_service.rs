@@ -548,6 +548,16 @@ fn listed_entry(name: String, entry: &std::fs::DirEntry) -> Result<Entry, String
 
 #[cfg(feature = "host")]
 pub fn execute(operation: Operation) -> Result<Reply, String> {
+    execute_asked(operation, crate::process::clock::BootInstant::now())
+}
+
+/// [`execute`] for whoever has waited since `asked` at the earliest. A change
+/// of a checkout that they may have given up on isn't started.
+#[cfg(feature = "host")]
+pub fn execute_asked(
+    operation: Operation,
+    asked: crate::process::clock::BootInstant,
+) -> Result<Reply, String> {
     use crate::fs_safety;
     use std::fs;
     match operation {
@@ -732,7 +742,7 @@ pub fn execute(operation: Operation) -> Result<Reply, String> {
             expected,
             content,
         } => write_with_sync(&root, &path, &expected, &content, fs_safety::sync_directory),
-        Operation::Git { root, operation } => git(root, operation),
+        Operation::Git { root, operation } => git(root, operation, asked),
     }
 }
 
@@ -1020,11 +1030,25 @@ fn verify_editor_text(
 }
 
 #[cfg(feature = "host")]
-fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
+fn git(
+    root: PathBuf,
+    operation: GitOperation,
+    asked: crate::process::clock::BootInstant,
+) -> Result<Reply, String> {
     use crate::process::{CancellationToken, ProcessExecutor, SystemProcessExecutor};
     let root = std::fs::canonicalize(root).map_err(|error| error.to_string())?;
+    let changes = !matches!(
+        &operation,
+        GitOperation::Status
+            | GitOperation::Worktrees
+            | GitOperation::Diff { .. }
+            | GitOperation::CheckWorktreeRemoval { .. }
+    );
     let lock = mutation_lock(root.clone());
     let _guard = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+    if changes && (asked + DEVICE_GIT_STARTS_WITHIN).remaining().is_zero() {
+        return Err(STARTED_TOO_LATE.into());
+    }
     let mut command = git_command(&root);
     let staging = matches!(&operation, GitOperation::Stage { .. });
     let mut created = None;
@@ -1126,6 +1150,14 @@ fn git(root: PathBuf, operation: GitOperation) -> Result<Reply, String> {
         }
     };
     command.stdout_limit = MAX_TEXT_BYTES as usize;
+    if changes {
+        // Making a worktree takes several commands before this one.
+        let left = (asked + DEVICE_GIT_ENDS_WITHIN).remaining();
+        if left.is_zero() {
+            return Err(STARTED_TOO_LATE.into());
+        }
+        command.timeout = Some(left.min(DEVICE_GIT_TIMEOUT));
+    }
     let output = SystemProcessExecutor
         .execute(&command, &CancellationToken::new())
         .map_err(|error| error.to_string())?;
@@ -1385,8 +1417,21 @@ fn prepare_managed_directory(
     }
 }
 
+/// Why a change wasn't started: by the time it could be, whoever asked for it
+/// might have stopped waiting. It may have waited for another change to the
+/// worktree, for the daemon, on the way here or while this computer slept.
+pub const STARTED_TOO_LATE: &str =
+    "The device couldn't start this in time, so nothing was changed. Try again.";
+
 #[cfg(feature = "host")]
 const DEVICE_GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long after it was asked for a change may start and has to end. Whoever
+/// asked waits [`DEVICE_OPERATION_DEADLINE`](crate::control::DEVICE_OPERATION_DEADLINE).
+#[cfg(feature = "host")]
+const DEVICE_GIT_STARTS_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
+#[cfg(feature = "host")]
+const DEVICE_GIT_ENDS_WITHIN: std::time::Duration = std::time::Duration::from_secs(110);
 
 #[cfg(feature = "host")]
 fn git_command(root: &std::path::Path) -> crate::process::CommandSpec {

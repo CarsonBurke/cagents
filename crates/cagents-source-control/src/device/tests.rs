@@ -91,12 +91,19 @@ fn device_mentions_report_missing_checkouts_and_oversized_encoded_listings() {
     git_output(&checkout, &["init", "-q", "--template="]);
     let filename = format!("{}.txt", "\n".repeat(64));
     std::fs::write(checkout.join(&filename), "").unwrap();
-    let encoded = repository(request.clone(), MAX_DEVICE_IMAGE_BYTES, None, None).unwrap();
+    let encoded = repository(
+        request.clone(),
+        MAX_DEVICE_IMAGE_BYTES,
+        None,
+        BootInstant::now(),
+        None,
+    )
+    .unwrap();
     let MentionFilesRead::Listed { paths, digest } = decode(&encoded) else {
         panic!("expected an initial listing");
     };
     assert_eq!(paths, [filename]);
-    let oversized = repository(request, encoded.len() - 1, None, None).unwrap();
+    let oversized = repository(request, encoded.len() - 1, None, BootInstant::now(), None).unwrap();
     assert_eq!(
         decode(&oversized),
         MentionFilesRead::Unavailable(MentionFilesUnavailable::TooLarge)
@@ -116,7 +123,7 @@ fn device_mentions_report_missing_checkouts_and_oversized_encoded_listings() {
         worktree: checkout,
         previous: Some(digest),
     };
-    let unchanged = repository(unchanged, 128, None, None).unwrap();
+    let unchanged = repository(unchanged, 128, None, BootInstant::now(), None).unwrap();
     assert_eq!(decode(&unchanged), MentionFilesRead::Unchanged);
 }
 
@@ -177,7 +184,7 @@ fn a_device_undoes_a_discard_in_the_checkout_it_was_asked_about() {
     fs::write(checkout.join("notes"), b"work\n").unwrap();
     let path = RepoPath::parse("notes").unwrap();
     let ask = |request| {
-        let reply = repository(request, usize::MAX, None, None).unwrap();
+        let reply = repository(request, usize::MAX, None, BootInstant::now(), None).unwrap();
         serde_json::from_str::<RepositoryReply>(&reply).unwrap()
     };
     let list = || {
@@ -495,37 +502,37 @@ fn a_device_change_starts_only_with_most_of_its_time_left() {
         worktree: "/srv/demo".into(),
         remote: "origin".into(),
     };
-    let mut limits = DeadlineExecutor::for_request(&fetch, Instant::now()).unwrap();
+    let mut limits = DeadlineExecutor::for_request(&fetch, BootInstant::now()).unwrap();
     assert!(!limits.waited_too_long());
-    limits.latest_start = std::time::Instant::now() - std::time::Duration::from_millis(1);
+    limits.latest_start = BootInstant::now() - std::time::Duration::from_millis(1);
     assert!(limits.waited_too_long());
 }
 
 /// The window's wait began when it asked, not once a daemon that was closing
 /// let the change in.
 #[test]
-fn a_device_changes_time_runs_from_its_arrival() {
+fn a_device_changes_time_runs_from_when_it_was_asked_for() {
     let directory = tempfile::tempdir().unwrap();
     git_output(directory.path(), &["init", "-q", "--template="]);
     let fetch = RepositoryRequest::Fetch {
         worktree: directory.path().canonicalize().unwrap(),
         remote: "origin".into(),
     };
-    let arrived = Instant::now() - std::time::Duration::from_secs(60);
-    let limits = DeadlineExecutor::for_request(&fetch, arrived).unwrap();
-    assert!(limits.deadline <= arrived + cagents::control::DEVICE_OPERATION_DEADLINE);
+    let asked = BootInstant::now() - std::time::Duration::from_secs(60);
+    let limits = DeadlineExecutor::for_request(&fetch, asked).unwrap();
+    assert!(limits.deadline <= asked + cagents::control::DEVICE_OPERATION_DEADLINE);
 
     let request = serde_json::to_string(&fetch).unwrap();
-    let refused = change(&request, arrived, &CancellationToken::new()).unwrap_err();
-    assert!(refused.contains("wasn't started"), "{refused}");
+    let refused = change(&request, asked, &CancellationToken::new()).unwrap_err();
+    assert_eq!(refused, STARTED_TOO_LATE);
 }
 
 #[test]
 fn an_expired_device_push_does_not_start_another_git_command() {
     use cagents::process::{CancellationToken, CommandSpec, ProcessExecutor, ProcessFailureKind};
     let executor = DeadlineExecutor {
-        deadline: std::time::Instant::now(),
-        latest_start: std::time::Instant::now(),
+        deadline: BootInstant::now(),
+        latest_start: BootInstant::now(),
         per_command: std::time::Duration::from_secs(30),
         review: false,
     };
@@ -542,8 +549,8 @@ fn an_expired_device_push_does_not_start_another_git_command() {
 fn a_device_pull_joins_nothing_it_would_have_no_time_to_undo() {
     use cagents::process::{CancellationToken, CommandSpec, ProcessExecutor, ProcessFailureKind};
     let executor = DeadlineExecutor {
-        deadline: std::time::Instant::now() + UNDO_JOIN,
-        latest_start: std::time::Instant::now(),
+        deadline: BootInstant::now() + UNDO_JOIN,
+        latest_start: BootInstant::now(),
         per_command: std::time::Duration::from_secs(60),
         review: false,
     };
@@ -632,10 +639,8 @@ fn a_device_github_request_runs_under_a_deadline() {
         revalidate: true,
         branches: Vec::new(),
     };
-    let executor = DeadlineExecutor::for_request(&github, Instant::now()).unwrap();
-    let budget = executor
-        .deadline
-        .saturating_duration_since(std::time::Instant::now());
+    let executor = DeadlineExecutor::for_request(&github, BootInstant::now()).unwrap();
+    let budget = executor.deadline.remaining();
     assert!(budget < Duration::from_secs(120), "{budget:?}");
     assert!(executor.per_command < budget);
     let create = RepositoryRequest::CreatePullRequest {
@@ -651,7 +656,7 @@ fn a_device_github_request_runs_under_a_deadline() {
             reviewers: Vec::new(),
         },
     };
-    assert!(DeadlineExecutor::for_request(&create, Instant::now()).is_some());
+    assert!(DeadlineExecutor::for_request(&create, BootInstant::now()).is_some());
     // A commit's hooks end soon enough for the window to hear what they said.
     let commit = RepositoryRequest::Commit {
         request: cagents::repository::CommitRequest {
@@ -662,16 +667,14 @@ fn a_device_github_request_runs_under_a_deadline() {
         amends: None,
         shown: None,
     };
-    let commit = DeadlineExecutor::for_request(&commit, Instant::now()).unwrap();
-    let budget = commit
-        .deadline
-        .saturating_duration_since(std::time::Instant::now());
+    let commit = DeadlineExecutor::for_request(&commit, BootInstant::now()).unwrap();
+    let budget = commit.deadline.remaining();
     assert!(budget < cagents::control::DEVICE_OPERATION_DEADLINE);
     assert!(commit.per_command < budget);
 
     let executor = DeadlineExecutor {
-        deadline: std::time::Instant::now() + Duration::from_secs(60),
-        latest_start: std::time::Instant::now(),
+        deadline: BootInstant::now() + Duration::from_secs(60),
+        latest_start: BootInstant::now(),
         per_command: Duration::from_millis(200),
         review: false,
     };
@@ -1112,7 +1115,7 @@ fn a_reviews_commands_are_confined() {
         operation: cagents::repository::ReviewOperation::Remotes,
     };
     assert!(
-        DeadlineExecutor::for_request(&review, Instant::now())
+        DeadlineExecutor::for_request(&review, BootInstant::now())
             .unwrap()
             .review
     );
@@ -1429,7 +1432,7 @@ fn cancelled_in_its_hook(root: &std::path::Path, request: &RepositoryRequest) ->
     let request = serde_json::to_string(request).unwrap();
     let cancellation = CancellationToken::new();
     let reply = std::thread::scope(|scope| {
-        let changing = scope.spawn(|| change(&request, Instant::now(), &cancellation));
+        let changing = scope.spawn(|| change(&request, BootInstant::now(), &cancellation));
         let running = eventually(|| root.join(".git/pids").exists() || changing.is_finished());
         cancellation.cancel();
         let reply = changing.join().unwrap().unwrap();
@@ -1516,7 +1519,7 @@ fn a_change_cancelled_while_it_waits_for_another_never_starts() {
     let request = serde_json::to_string(&commit_in(&root)).unwrap();
     let cancellation = CancellationToken::new();
     std::thread::scope(|scope| {
-        let changing = scope.spawn(|| change(&request, Instant::now(), &cancellation));
+        let changing = scope.spawn(|| change(&request, BootInstant::now(), &cancellation));
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert!(!changing.is_finished(), "it waits for the other change");
         cancellation.cancel();
@@ -1539,6 +1542,238 @@ fn only_a_change_that_can_be_stopped_is_made_this_way() {
         },
     ))
     .unwrap();
-    let refused = change(&request, Instant::now(), &CancellationToken::new()).unwrap_err();
+    let refused = change(&request, BootInstant::now(), &CancellationToken::new()).unwrap_err();
     assert!(crate::predates_request(&refused), "{refused}");
+}
+
+/// What Git and a person see of the checkout at `root`.
+fn state_of(root: &std::path::Path) -> Vec<Vec<u8>> {
+    let mut state: Vec<_> = [
+        &["rev-parse", "HEAD"][..],
+        &["ls-files", "--stage"],
+        &["ls-files", "--others"],
+        &["rev-parse", "refs/stash"],
+    ]
+    .map(|arguments| git_output(root, arguments))
+    .into();
+    state.extend(["notes", "draft"].map(|name| std::fs::read(root.join(name)).unwrap()));
+    state
+}
+
+/// A checkout with work of every kind that a change could take, and each such
+/// change, by what a person knows it as.
+fn changes_of_a_checkout(root: &std::path::Path) -> Vec<(&'static str, RepositoryRequest)> {
+    use cagents::repository::{
+        CommitRequest, DiscardRequest, IndexPatchRequest, Oid, OperationKind, PathSelection,
+        RepoPath, StageRequest, UnstageRequest,
+    };
+
+    git_output(root, &["init", "-q", "--template="]);
+    for (name, value) in [
+        ("user.name", "Test"),
+        ("user.email", "test@example.invalid"),
+        ("commit.gpgsign", "false"),
+    ] {
+        git_output(root, &["config", name, value]);
+    }
+    std::fs::write(root.join("notes"), "committed\n").unwrap();
+    git_output(root, &["add", "notes"]);
+    git_output(root, &["commit", "-qm", "first"]);
+    std::fs::write(root.join("notes"), "put aside\n").unwrap();
+    git_output(root, &["stash", "-q"]);
+    let stash = String::from_utf8(git_output(root, &["rev-parse", "refs/stash"])).unwrap();
+    let stash = Oid::parse(stash.trim()).unwrap();
+
+    let notes = || vec![PathSelection::new(RepoPath::parse("notes").unwrap())];
+    let discard = DiscardRequest {
+        worktree: root.to_owned(),
+        tracked: notes(),
+        untracked: vec![RepoPath::parse("draft").unwrap()],
+        confirmed: true,
+    };
+    std::fs::write(root.join("notes"), "older work\n").unwrap();
+    std::fs::write(root.join("draft"), "older draft\n").unwrap();
+    let discarded = RepositoryRequest::DiscardUndoably(discard.clone());
+    let reply = repository(discarded, usize::MAX, None, BootInstant::now(), None).unwrap();
+    let recovery = serde_json::from_str::<RepositoryReply>(&reply)
+        .unwrap()
+        .into_discarded()
+        .unwrap()
+        .recovery
+        .unwrap();
+
+    std::fs::write(root.join("notes"), "staged\n").unwrap();
+    git_output(root, &["add", "notes"]);
+    std::fs::write(root.join("notes"), "newer work\n").unwrap();
+    std::fs::write(root.join("draft"), "newer draft\n").unwrap();
+
+    let worktree = root.to_owned();
+    let stage = StageRequest {
+        worktree: worktree.clone(),
+        selection: notes(),
+    };
+    vec![
+        ("stage", RepositoryRequest::Stage(stage.clone())),
+        (
+            "mark resolved",
+            RepositoryRequest::StageWithConflictMarkers(stage),
+        ),
+        (
+            "unstage",
+            RepositoryRequest::Unstage(UnstageRequest {
+                worktree: worktree.clone(),
+                selection: notes(),
+            }),
+        ),
+        (
+            "stage a hunk",
+            RepositoryRequest::ApplyIndexPatch(IndexPatchRequest {
+                worktree: worktree.clone(),
+                path: RepoPath::parse("notes").unwrap(),
+                index: "staged\n".into(),
+                hunks: "@@ -1 +1 @@\n-staged\n+newer work\n".into(),
+                worktree_text: Some("newer work\n".into()),
+            }),
+        ),
+        ("discard", RepositoryRequest::Discard(discard.clone())),
+        (
+            "discard with undo",
+            RepositoryRequest::DiscardUndoably(discard),
+        ),
+        (
+            "undo a discard",
+            RepositoryRequest::RestoreDiscarded {
+                worktree: worktree.clone(),
+                recovery,
+            },
+        ),
+        (
+            "commit",
+            RepositoryRequest::Commit {
+                request: CommitRequest {
+                    worktree: worktree.clone(),
+                    message: "second".into(),
+                },
+                amend: false,
+                amends: None,
+                shown: None,
+            },
+        ),
+        (
+            "abort",
+            RepositoryRequest::Abort {
+                worktree: worktree.clone(),
+                kind: OperationKind::Merge,
+            },
+        ),
+        (
+            "delete a stash",
+            RepositoryRequest::DropStash { worktree, stash },
+        ),
+    ]
+}
+
+/// The person went on without it, and has done more work since.
+#[test]
+fn no_change_is_made_once_its_window_may_have_given_up() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let changes = changes_of_a_checkout(&root);
+    let before = state_of(&root);
+    let asked = BootInstant::now() - std::time::Duration::from_secs(60);
+    for (what, request) in &changes {
+        let sent = serde_json::to_string(request).unwrap();
+        assert_eq!(
+            execute_for_peer(sent, None, asked).unwrap_err(),
+            STARTED_TOO_LATE,
+            "{what}"
+        );
+        assert_eq!(state_of(&root), before, "{what}");
+    }
+
+    // The same discard, asked for just now.
+    let (_, discard) = changes
+        .into_iter()
+        .find(|(what, _)| *what == "discard")
+        .unwrap();
+    execute_for_peer(
+        serde_json::to_string(&discard).unwrap(),
+        None,
+        BootInstant::now(),
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(root.join("notes")).unwrap(), b"staged\n");
+    assert!(!root.join("draft").exists());
+}
+
+/// It came in time, and then waited for another change to the worktree.
+#[test]
+fn a_discard_that_waited_too_long_for_another_change_is_not_made() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let (_, discard) = changes_of_a_checkout(&root)
+        .into_iter()
+        .find(|(what, _)| *what == "discard")
+        .unwrap();
+    let before = state_of(&root);
+    // Half a second of the time in which it may start is left.
+    let asked = BootInstant::now() - std::time::Duration::from_secs(57);
+    let latest = DeadlineExecutor::for_request(&discard, asked)
+        .unwrap()
+        .latest_start;
+    let request = serde_json::to_string(&discard).unwrap();
+    let lock = mutation_lock(root.clone());
+    let other = lock.lock().unwrap();
+    std::thread::scope(|scope| {
+        let discarding = scope.spawn(|| execute_for_peer(request, None, asked));
+        std::thread::sleep(latest.remaining() + std::time::Duration::from_millis(50));
+        let waited = !discarding.is_finished();
+        // Lets it end, so the test fails rather than hangs.
+        drop(other);
+        assert_eq!(discarding.join().unwrap().unwrap_err(), STARTED_TOO_LATE);
+        assert!(waited, "it waits for the other change");
+    });
+    assert_eq!(state_of(&root), before);
+}
+
+/// A window's poller keeps one connection, and may be quiet on it for long.
+#[test]
+fn a_read_is_answered_however_long_its_connection_was_idle() {
+    use cagents::repository::SnapshotOptions;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    git_output(&root, &["init", "-q", "--template="]);
+    let asked = BootInstant::now() - std::time::Duration::from_secs(24 * 60 * 60);
+    for request in [
+        RepositoryRequest::Snapshot {
+            worktree: root.clone(),
+            options: SnapshotOptions::default(),
+            previous: None,
+            files: false,
+            ignored: false,
+        },
+        RepositoryRequest::Statuses {
+            worktree: root.clone(),
+            checkouts: vec![root.clone()],
+        },
+    ] {
+        let request = serde_json::to_string(&request).unwrap();
+        let answer = execute_for_peer(request, None, asked);
+        assert!(answer.is_ok(), "{answer:?}");
+    }
+}
+
+#[test]
+fn every_change_of_a_checkout_ends_before_its_window_gives_up() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let asked = BootInstant::now();
+    let given_up = asked + cagents::control::DEVICE_OPERATION_DEADLINE;
+    for (what, request) in changes_of_a_checkout(&root) {
+        let limits = DeadlineExecutor::for_request(&request, asked)
+            .unwrap_or_else(|| panic!("nothing limits: {what}"));
+        assert!(limits.latest_start < limits.deadline, "{what}");
+        assert!(limits.deadline < given_up, "{what}");
+    }
 }

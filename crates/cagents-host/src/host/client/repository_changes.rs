@@ -76,5 +76,6 @@ fn run(
             WaitFailure::Abandoned => refused("It was cancelled before it began.".into()),
         })?;
     admit_shared_request(host, client_id, &baseline)?;
-    cagents_source_control::device::change(request, arrived, cancellation).map_err(refused)
+    let asked = host.client_standing().asked(client_id);
+    cagents_source_control::device::change(request, asked, cancellation).map_err(refused)
 }
