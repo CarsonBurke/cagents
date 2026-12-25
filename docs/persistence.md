@@ -768,7 +768,8 @@ stores, so an old copy can never feed a later upgrade or seed.
   without its files.
 - Schema 69 marks runs that were cut off with their process
   (`agent_run_limits.cut`) and those someone asked to stop
-  (`agent_runs.stop_asked`), and keeps the permission mode an agent had when
+  (`agent_runs.stop_asked`: 1 where someone did, 2 for a run under way at the
+  upgrade, of which that isn't known), and keeps the permission mode an agent had when
   last at work, or that a person chose for it since. An older daemon would carry such a run on as one a usage limit stopped,
   so the 69 → 68 step ends each still waiting as interrupted.
 - Schema 70 adds `automation_sign_in_waits`, the automation runs that wait for

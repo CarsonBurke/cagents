@@ -230,6 +230,11 @@ pub(in crate::host::model) fn downgrade(tx: &Transaction<'_>) -> Result<(), Stri
     .map_err(|error| error.to_string())
 }
 
+/// What `agent_runs.stop_asked` says of a run that was under way when stops
+/// began to be kept: someone may have asked it to stop. It is 1 where someone
+/// did, and 0 where nobody has.
+const STOP_NOT_KNOWN: u8 = 2;
+
 /// A run can be cut off rather than stopped at a limit, unless it was asked to
 /// stop first, and an agent keeps the permission mode it had.
 ///
@@ -237,12 +242,13 @@ pub(in crate::host::model) fn downgrade(tx: &Transaction<'_>) -> Result<(), Stri
 /// may have been asked to stop, or to do less than the agent was started
 /// with. If its process is lost it ends, as it did there, rather than go on.
 pub(in crate::host::model) fn migrate_cuts(tx: &Transaction<'_>) -> Result<(), String> {
-    tx.execute_batch(
+    tx.execute_batch(&format!(
         "ALTER TABLE agent_run_limits ADD COLUMN cut INTEGER NOT NULL DEFAULT 0;
          ALTER TABLE agent_policies ADD COLUMN permission_mode TEXT;
          ALTER TABLE agent_runs ADD COLUMN stop_asked INTEGER NOT NULL DEFAULT 0;
-         UPDATE agent_runs SET stop_asked = 1 WHERE state IN ('running', 'waiting');",
-    )
+         UPDATE agent_runs SET stop_asked = {STOP_NOT_KNOWN}
+             WHERE state IN ('running', 'waiting');"
+    ))
     .map_err(|error| error.to_string())
 }
 
@@ -709,7 +715,8 @@ thread_local! {
     static TOLD_TO_END: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether someone asked that `run` stop, which it had not when last heard of.
+/// Whether someone asked that `run` stop, or [may have](STOP_NOT_KNOWN), which
+/// it had not when last heard of.
 pub(super) fn stop_asked(db: &Connection, run: RunId) -> Result<bool, ExecutionError> {
     Ok(db.query_row(
         "SELECT stop_asked FROM agent_runs WHERE id = ?1",
