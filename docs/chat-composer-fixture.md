@@ -16,6 +16,9 @@ The permission picker can read `get_settings` both idle and during a turn:
 the fixture returns an empty effective settings object and no rule sources,
 matching its default permission setup. Reading settings keeps the turn active;
 this does not simulate editing permission rules or inherited configuration.
+As Claude Code does, the fixture refuses `bypassPermissions` unless its process
+was launched in that mode, so choosing it restarts the process once the chat is
+at rest.
 
 In a terminal pane, such as one a native chat returns to, the same `claude`
 runs [`tests/fixtures/claude-terminal.js`](../tests/fixtures/claude-terminal.js)

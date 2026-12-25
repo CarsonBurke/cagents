@@ -89,7 +89,8 @@ launch_model=
 mcp_config=
 # The mode the session reports, as Claude Code reports the one it launched in.
 launch_mode=default
-# Whether the launch lets the session go over to bypassPermissions later.
+# Whether the launch lets the session go over to bypassPermissions, as only
+# one launched in that mode does.
 allows_bypass=false
 # The app's account check starts the provider without keeping a session. It
 # is not a conversation, so the launch and stop switches leave it alone.
@@ -105,7 +106,7 @@ while [ "$#" -gt 0 ]; do
         --model=*) launch_model=${1#*=} ;;
         --permission-mode) shift; launch_mode=$1 ;;
         --permission-mode=*) launch_mode=${1#*=} ;;
-        --allow-dangerously-skip-permissions | --dangerously-skip-permissions) allows_bypass=true ;;
+        --dangerously-skip-permissions) launch_mode=bypassPermissions ;;
         --mcp-config) shift; mcp_config=$1 ;;
         --mcp-config=*) mcp_config=${1#*=} ;;
     esac

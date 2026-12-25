@@ -344,6 +344,15 @@ impl Tracker {
         Some(prompt)
     }
 
+    /// The process that kept this schedule has ended, and with it what it
+    /// kept only for itself.
+    pub(super) fn process_ended(&mut self) {
+        self.calls.clear();
+        self.jitter.clear();
+        let ended = std::mem::take(&mut self.schedule);
+        self.changed |= !ended.jobs.is_empty() || ended.wakeup.is_some();
+    }
+
     /// The schedule, if it changed since it was last taken.
     pub(super) fn take_change(&mut self) -> Option<Schedule> {
         std::mem::take(&mut self.changed).then(|| self.schedule.clone())

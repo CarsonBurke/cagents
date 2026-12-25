@@ -485,13 +485,13 @@ esac
                  for block in frame["message"]["content"] if block.get("type") == "tool_use"]
         self.assertEqual(calls, ["Write", "ExitPlanMode"])
 
-    def test_bypass_is_refused_later_unless_the_launch_allows_it(self):
+    def test_bypass_is_refused_unless_the_session_was_launched_in_it(self):
         frame = {"type": "control_request", "request_id": "mode",
                  "request": {"subtype": "set_permission_mode", "mode": "bypassPermissions"}}
         for arguments, expected in [
             (("--permission-mode", "default"), "error"),
-            (("--permission-mode", "default", "--allow-dangerously-skip-permissions"), "success"),
             (("--permission-mode", "bypassPermissions"), "success"),
+            (("--permission-mode", "default", "--permission-mode", "bypassPermissions"), "success"),
         ]:
             with self.subTest(arguments=arguments):
                 result, output, _ = self.run_provider(*arguments, frames=(frame,))

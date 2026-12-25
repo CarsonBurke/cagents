@@ -1,0 +1,536 @@
+//! Moving an open conversation to a process launched in [`BYPASS`]. Claude
+//! Code goes over to that mode only in a process started for it, and one
+//! merely allowed to go over later runs actions unasked before anyone chose
+//! it, so no launch in another mode allows it.
+
+use super::*;
+use crate::model::LaunchRecipe;
+
+/// Marks the request made for the person's own choice of [`BYPASS`], which
+/// alone may restart the process: false once they have chosen another mode
+/// before its answer.
+pub(super) const CHOSEN: &str = "_cagents_chosen";
+
+/// The option that opens the conversation `id`, or starts it under that ID.
+pub(super) fn session_argument(resumed: bool, id: &str) -> String {
+    if resumed {
+        format!("--resume={id}")
+    } else {
+        format!("--session-id={id}")
+    }
+}
+
+/// The options that launch a process in [`BYPASS`]. Claude Code takes the
+/// last mode its command line names.
+pub(super) fn bypass_arguments() -> [String; 2] {
+    ["--permission-mode".into(), BYPASS.into()]
+}
+
+/// Whether Claude Code refused a mode because its process was not launched
+/// for it, rather than because of a policy, which a new process would meet
+/// as well.
+pub(super) fn needs_launch(response: &Value) -> bool {
+    match response["error_code"].as_str() {
+        Some(code) => code == "bypass_not_launched",
+        None => {
+            string(response, "error").contains("not launched with --dangerously-skip-permissions")
+        }
+    }
+}
+
+/// Whether a process launched for `recipe` would exit rather than start in
+/// [`BYPASS`]: as root, Claude Code does unless it is told it is sandboxed.
+pub(super) fn refused_as_root(recipe: &LaunchRecipe) -> bool {
+    // SAFETY: `geteuid` has no preconditions and returns the effective UID.
+    let root = unsafe { libc::geteuid() } == 0;
+    root && !sandboxed(recipe)
+}
+
+fn sandboxed(recipe: &LaunchRecipe) -> bool {
+    ["IS_SANDBOX", "CLAUDE_CODE_BUBBLEWRAP"].iter().any(|name| {
+        recipe
+            .environment
+            .get(*name)
+            .cloned()
+            .or_else(|| {
+                (!recipe.unset_environment.contains(*name))
+                    .then(|| std::env::var(name).ok())
+                    .flatten()
+            })
+            .is_some_and(|value| value == "1")
+    })
+}
+
+fn mode_label() -> &'static str {
+    chat::permission_mode::label(Provider::Claude, BYPASS)
+}
+
+impl Claude {
+    /// The request that opens the protocol with a new process.
+    pub(super) fn handshake(&mut self) -> Result<Step, String> {
+        self.control(json!({
+            "subtype": "initialize",
+            "forwardSubagentText": true,
+            "supportedDialogKinds": [],
+            "promptSuggestions": true,
+        }))
+    }
+
+    /// This process can't take [`BYPASS`], which the person chose, so the
+    /// conversation goes on in a new one once it is at rest.
+    pub(super) fn await_bypass(&mut self, step: &mut Step) -> Result<(), String> {
+        if self.bypass_refused_as_root {
+            step.events.push(Event::Error {
+                message: format!(
+                    "Claude can't switch to {}: Claude Code doesn't start in that mode as root",
+                    mode_label()
+                ),
+                fatal: false,
+            });
+            return Ok(());
+        }
+        self.bypass_awaited = true;
+        if self.activity.is_busy() {
+            step.events.push(self.turn_status());
+        }
+        self.queue_for_restart(step)
+    }
+
+    /// The person chose a mode this process takes, which it is asked for.
+    pub(super) fn withdraw_restart(&mut self, step: &mut Step) {
+        for request in self.controls.values_mut() {
+            if let Some(chosen) = request.get_mut(CHOSEN) {
+                *chosen = json!(false);
+            }
+        }
+        if !std::mem::take(&mut self.bypass_awaited) {
+            return;
+        }
+        self.retract_restart_notice(step);
+        if self.activity.is_busy() {
+            step.events.push(self.turn_status());
+        }
+    }
+
+    fn retract_restart_notice(&mut self, step: &mut Step) {
+        if let Some(id) = self.restart_notice.take() {
+            step.events.push(Event::ItemsRemoved { ids: vec![id] });
+        }
+    }
+
+    /// What the restart waits for, in words for the status.
+    pub(super) fn restart_wait(&self) -> Option<String> {
+        self.bypass_awaited.then(|| {
+            let mode = mode_label();
+            if self.activity.is_busy() {
+                format!("Claude switches to {mode} when this turn ends")
+            } else if self.background_tasks() > 0 {
+                format!("Claude switches to {mode} when its background work ends")
+            } else {
+                format!("Claude is switching to {mode}")
+            }
+        })
+    }
+
+    /// Whether what the person queues goes to the new process. While
+    /// background work keeps this one, that may be long in coming, and it
+    /// takes the queue as ever.
+    pub(super) fn restart_takes_queue(&self) -> bool {
+        self.bypass_awaited && self.background_tasks() == 0
+    }
+
+    /// Takes what waits for the turn's end out of Claude Code's queue, which
+    /// would otherwise start it in this process. What is steered into the
+    /// turn stays, and so does what follows a queue left to the reader.
+    pub(super) fn queue_for_restart(&mut self, step: &mut Step) -> Result<(), String> {
+        if !self.restart_takes_queue()
+            || !self.activity.is_busy()
+            || !(self.held.is_empty() || self.held_for_restart)
+            || self.send_now.is_some_and(chat::SendNow::in_flight)
+        {
+            return Ok(());
+        }
+        let writes = self.take_from_queue(Hold::ForRestart, |submission| {
+            submission.mode == PromptMode::Queue && submission.hold.is_none()
+        })?;
+        step.writes.extend(writes);
+        Ok(())
+    }
+
+    /// The reader has written since their Stop, so what it held goes again,
+    /// to the new process.
+    pub(super) fn leave_held_to_restart(&mut self, step: &mut Step) {
+        let held = self.holds_for_reader();
+        for submission in self.submissions.values_mut() {
+            if submission.hold.is_some() {
+                submission.hold = Some(Hold::ForRestart);
+            }
+        }
+        self.held_for_restart = true;
+        self.publish_hold_change(held, step);
+    }
+
+    /// Says what a restart waits for once only background work is left, and
+    /// sends what was held for one that is over, or that such work puts off.
+    pub(super) fn settle_restart_wait(&mut self, step: &mut Step) {
+        if !self.ready {
+            return;
+        }
+        let busy = self.activity.is_busy();
+        let background = self.background_tasks() > 0;
+        if background
+            && !busy
+            && (self.restart_notice.is_none()
+                || step
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, Event::Status { .. })))
+            && let Some(wait) = self.restart_wait()
+        {
+            step.events.push(self.activity.status(wait.clone()));
+            // A conversation at rest shows its background work rather than
+            // its status, so the transcript says it too.
+            if self.restart_notice.is_none() {
+                let id = format!("restart-wait:{}", uuid::Uuid::new_v4());
+                step.events.push(Event::Item(notice_item(
+                    id.clone(),
+                    &wait,
+                    "Claude Code takes this mode only in a new process, and what runs in the background would end with this one. Stop that work to switch now, or choose another mode to stay.".into(),
+                )));
+                self.restart_notice = Some(id);
+            }
+        }
+        if self.held.is_empty()
+            || !self.held_for_restart
+            || (self.bypass_awaited && (busy || !background))
+        {
+            return;
+        }
+        self.held_for_restart = false;
+        if busy {
+            self.release_held(step);
+            return;
+        }
+        match self.send_held_now() {
+            Ok(sent) => {
+                step.writes.extend(sent.writes);
+                step.events.extend(sent.events);
+            }
+            Err(message) => {
+                self.publish_held(step);
+                step.events.push(Event::Error {
+                    message,
+                    fatal: false,
+                });
+            }
+        }
+    }
+
+    /// When a restart put off by [`BACKGROUND_REPORT_GRACE`] goes ahead.
+    pub(super) fn restart_deadline(&self) -> Option<Instant> {
+        self.background_reported
+            .filter(|_| self.bypass_awaited && !self.activity.is_busy())
+    }
+
+    /// Whether nothing would be lost with this process: it is at rest, has
+    /// answered everything asked of it, and runs nothing in the background.
+    pub(super) fn ready_to_restart(&self, now: Instant) -> bool {
+        self.ready
+            && !self.activity.is_busy()
+            && !self.turn_start.is_started()
+            && self.execution.is_none()
+            && self.pending.is_empty()
+            && self.controls.is_empty()
+            && self.queued.is_empty()
+            && self
+                .submissions
+                .values()
+                .all(|submission| submission.released)
+            && self.hand_over.is_none()
+            && self.courier_steer.is_none()
+            && self.deferred_attention.is_empty()
+            && self.tracked_compaction.is_none()
+            && self.background_tasks() == 0
+            && self.background_reported.is_none_or(|at| at <= now)
+    }
+
+    /// Whether Claude Code saved anything of `session` to resume. It saves
+    /// nothing before the first prompt.
+    fn has_transcript(&self, session: &str) -> bool {
+        match &self.transcripts {
+            Some((config, cwd)) => !matches!(
+                History::confirm(config, cwd, session),
+                Err(HistoryUnavailable::Missing(_))
+            ),
+            None => self.resumed,
+        }
+    }
+
+    /// The same conversation in a new process launched in [`BYPASS`]. The
+    /// mode shown, and the one it would reopen in, stay as they were until
+    /// that process confirms the new one.
+    pub(super) fn restarted(&mut self) -> Result<super::super::ProviderRestart, String> {
+        // Nothing fallible follows it.
+        let mut initial = self.handshake()?;
+        let remove = self
+            .prepared_identity
+            .as_ref()
+            .map(|launched| session_argument(launched.resumed, &launched.session_id))
+            .into_iter()
+            .collect();
+        let session = self
+            .session_id
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let saved = self.has_transcript(&session);
+        let mut add = vec![session_argument(saved, &session)];
+        add.extend(bypass_arguments());
+
+        let mut confirmed = self.settings.clone();
+        if let Some(mode) = &self.reported_permission_mode {
+            confirmed.permission_mode = Some(mode.clone());
+        }
+        let mut chosen = confirmed.clone();
+        chosen.permission_mode = Some(BYPASS.into());
+
+        let mut events = vec![
+            Event::Ready(false),
+            Event::Status {
+                busy: false,
+                detail: format!("Restarting Claude in {}", mode_label()),
+            },
+        ];
+        let mut retracted = Step::default();
+        self.retract_restart_notice(&mut retracted);
+        events.append(&mut retracted.events);
+        events.append(&mut initial.events);
+        initial.events = events;
+
+        let mut fresh = std::mem::take(self);
+        fresh.leave_process();
+        fresh.restore_settings = chosen.controls();
+        fresh.prepared_identity = Some(PreparedIdentity {
+            session_id: session.clone(),
+            resumed: saved,
+            settings: confirmed,
+        });
+        fresh.session_id = Some(session);
+        fresh.resumed = saved;
+        fresh.restore_durable_schedule =
+            saved && !fresh.owned_schedule && fresh.own_schedule_allowed;
+        fresh.level_tasks_due = true;
+        Ok(super::super::ProviderRestart {
+            remove,
+            add,
+            adapter: Box::new(fresh),
+            initial,
+        })
+    }
+
+    /// Forgets what belongs to the process that ends, and keeps the
+    /// conversation and the person's choices for it.
+    fn leave_process(&mut self) {
+        self.schedule.process_ended();
+        reset!(
+            self,
+            keep: [
+                session_id,
+                prepared_identity,
+                titles,
+                resumed,
+                cwd,
+                async_input,
+                side_questions,
+                spares_background,
+                send_now_advertised,
+                // What waits goes to the new process, or for the reader.
+                held,
+                held_for_restart,
+                bypass_refused_as_root,
+                launch_mode,
+                courier_steer,
+                courier_refused_turn,
+                held_stop_notice,
+                attention_generation,
+                retired_prompts,
+                root_message_starts,
+                root_results,
+                saved_root,
+                saved_source,
+                transcripts,
+                retired,
+                // Only the handshake, asked before.
+                controls,
+                unknown_frames,
+                stream_events,
+                carrier_offsets,
+                message_offsets,
+                message_order,
+                carrier_items,
+                carrier_parent,
+                carrier_order,
+                retracted,
+                retracted_order,
+                delivered_peer_sources,
+                delivered_peer_source_order,
+                tools,
+                tool_bodies,
+                labelled_agents,
+                agent_profiles,
+                represented_agents,
+                visible_task_rows,
+                edit_tools,
+                skill_loads,
+                attached_files,
+                loaded_skills,
+                plan_calls,
+                plan_tasks,
+                tool_inputs,
+                tool_input_order,
+                dismissed_denials,
+                blocked_calls,
+                history_blocked_calls,
+                permissions,
+                plans,
+                mode_before_plan,
+                proposals,
+                tool_order,
+                agent_order,
+                report_tasks,
+                task_outcomes,
+                history_outcomes,
+                evicted_launches,
+                failure_receipts,
+                delivered_task_endings,
+                handed_back,
+                // Agents an earlier process left, as history told of them.
+                background_agents,
+                restarted_agents,
+                agent_calls,
+                addressed_agents,
+                agent_task_calls,
+                ended_agents,
+                superseded_agents,
+                nested_calls,
+                nested_messages,
+                nested_tasks,
+                unreported_agents,
+                level_tasks_due,
+                published_tasks,
+                published_commands,
+                published_background_tasks,
+                schedule,
+                restore_durable_schedule,
+                own_schedule_allowed,
+                owned_schedule,
+                command_task_calls,
+                unconfirmed_agents,
+                recent_failed_agents,
+                accepted_user_prompts,
+                models,
+                resolved,
+                resolved_labels,
+                selected,
+                running,
+                running_reasoning,
+                cache_read_tokens,
+                cache_write_tokens,
+                reasoning,
+                fast_mode,
+                commands,
+                authored,
+                skills,
+                aliases,
+                usage,
+                context_model,
+                context_result_window,
+                context_usage_stale,
+                history,
+                history_error,
+                history_only,
+                forced_history,
+                compaction_summary_due,
+                login,
+            ],
+            forget: [
+                settings,
+                restore_settings,
+                reported_permission_mode,
+                shell_place,
+                ready,
+                activity,
+                send_now,
+                send_now_request,
+                hand_over,
+                submissions,
+                queued,
+                bypass_awaited,
+                restart_notice,
+                background_reported,
+                awaiting_courier,
+                interruption,
+                stop_requests,
+                between_turn_stop_generation,
+                reported,
+                ended_interrupted,
+                stop_marked,
+                refused_calls,
+                suggestion_turn,
+                turn_start,
+                turn_prompt,
+                turn_prompt_received,
+                idle_result,
+                deferred_attention,
+                turn_carriers,
+                execution,
+                pending,
+                streams,
+                permissions_asked,
+                tasks,
+                command_tasks,
+                subagent_tasks,
+                foreground_tasks,
+                launches,
+                waiting_agents,
+                background_level,
+                level_activity,
+                level_tasks,
+                task_parents,
+                stranded_agents,
+                started_tasks,
+                tracked_compaction,
+                compaction_failed,
+                trying_again,
+                compacted,
+                turn_unsupported_content,
+                turn_visible_content,
+            ],
+        );
+    }
+
+    /// Claude Code refused [`BYPASS`] in a process launched for it, as a
+    /// policy may, and runs in a mode of its own choosing: it is asked for
+    /// the one the conversation was in instead.
+    pub(super) fn bypass_not_restored(&mut self, error: &str, step: &mut Step) {
+        let label = mode_label();
+        step.events.push(Event::Item(notice_item(
+            format!("restore-setting:{}", uuid::Uuid::new_v4()),
+            &format!("Claude could not switch to {label}"),
+            format!("Claude Code said: {error}\n\nThe conversation goes on in the mode it shows."),
+        )));
+        let previous = self
+            .prepared_identity
+            .as_ref()
+            .and_then(|identity| identity.settings.permission_mode.as_deref())
+            .filter(|mode| *mode != BYPASS)
+            .or(self.launch_mode.as_deref())
+            .map(|mode| if mode == "default" { "manual" } else { mode })
+            .filter(|mode| {
+                *mode != BYPASS && self.reported_permission_mode.as_deref() != Some(*mode)
+            });
+        if let Some(mode) = previous {
+            self.restore_settings
+                .push_front(json!({"subtype":"set_permission_mode", "mode":mode}));
+        }
+    }
+}

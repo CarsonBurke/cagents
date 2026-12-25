@@ -97,9 +97,23 @@ impl Adapter for Claude {
         !self.controls.is_empty()
     }
     fn mode_pending(&self) -> bool {
-        self.controls
-            .values()
-            .any(|request| request["subtype"] == "set_permission_mode")
+        self.bypass_awaited
+            || self
+                .controls
+                .values()
+                .any(|request| request["subtype"] == "set_permission_mode")
+    }
+    fn take_restart(&mut self) -> Option<Result<super::super::ProviderRestart, String>> {
+        if !self.bypass_awaited || !self.ready_to_restart(Instant::now()) {
+            return None;
+        }
+        self.bypass_awaited = false;
+        let restarted = self.restarted();
+        if restarted.is_err() {
+            // Nothing takes them on, so they wait for the reader.
+            self.held_for_restart = false;
+        }
+        Some(restarted)
     }
     fn outcome_deadline(&self) -> Option<Instant> {
         self.deferred_attention
@@ -107,11 +121,16 @@ impl Adapter for Claude {
             .map(|ended| ended.deadline)
             .chain(self.idle_result_deadline())
             .chain(self.stranded_deadline())
+            .chain(self.restart_deadline())
             .min()
     }
     fn expire_outcome(&mut self, now: Instant) -> Option<Step> {
         if let Some(step) = self.expire_stranded_agent(now) {
             return Some(step);
+        }
+        if self.restart_deadline().is_some_and(|at| at <= now) {
+            // The restart goes ahead from here.
+            self.background_reported = None;
         }
         if self.idle_result_deadline().is_some_and(|at| at <= now) {
             self.idle_result = None;
@@ -275,9 +294,8 @@ impl Adapter for Claude {
         let mut step = if self.history_only {
             Step::default()
         } else {
-            self.control(
-                json!({"subtype":"initialize", "forwardSubagentText":true, "supportedDialogKinds":[], "promptSuggestions":true}),
-            ).map_err(super::super::SetupError::Invalid)?
+            self.handshake()
+                .map_err(super::super::SetupError::Invalid)?
         };
         if let Some(error) = self.history_error.take() {
             step.events.push(Event::Item(history_notice(
@@ -587,7 +605,9 @@ impl Adapter for Claude {
                 let resumes = !text.trim_start().starts_with('/');
                 let waiting = self.queued.len();
                 let mut step = self.send_prompt(text, attachments, mode)?;
-                if resumes {
+                if resumes && self.restart_takes_queue() {
+                    self.leave_held_to_restart(&mut step);
+                } else if resumes {
                     let written = step.writes.len();
                     let listed = self.queued.len() > waiting;
                     self.release_held(&mut step);
@@ -599,6 +619,9 @@ impl Adapter for Claude {
                             step.events.push(self.queue_listing());
                         }
                     }
+                }
+                if mode == PromptMode::Queue {
+                    self.queue_for_restart(&mut step)?;
                 }
                 Ok(step)
             }
@@ -702,7 +725,18 @@ impl Adapter for Claude {
                 if !MODES.contains(&mode.as_str()) {
                     return Err("Unsupported Claude permission mode".into());
                 }
-                self.control(json!({"subtype":"set_permission_mode", "mode":mode}))
+                if mode == BYPASS {
+                    // Marked as the person's own choice, the one thing that
+                    // may restart the process.
+                    return self.control(json!({
+                        "subtype":"set_permission_mode", "mode":mode, (restart::CHOSEN):true,
+                    }));
+                }
+                let mut step =
+                    self.control(json!({"subtype":"set_permission_mode", "mode":mode}))?;
+                self.withdraw_restart(&mut step);
+                self.settle_restart_wait(&mut step);
+                Ok(step)
             }
             Command::DismissPermissionDenial { tool_use_id } => {
                 if tool_use_id.is_empty() || tool_use_id.len() > 4096 {
@@ -978,7 +1012,13 @@ impl Adapter for Claude {
         if live != self.published_background_tasks {
             self.published_background_tasks = live;
             step.events.push(Event::BackgroundTasks(live));
+            self.background_reported =
+                (live == 0).then(|| Instant::now() + BACKGROUND_REPORT_GRACE);
+            // What was queued behind work that kept the process goes to the
+            // next one after all.
+            self.queue_for_restart(&mut step)?;
         }
+        self.settle_restart_wait(&mut step);
         self.publish_level_tasks(&mut step);
         // A conversation whose schedule cagents keeps shows that one.
         if let Some(schedule) = self.schedule.take_change()
