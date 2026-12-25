@@ -1231,7 +1231,7 @@ read initialize
 echo '{{"id":1,"result":{{}}}}'
 read initialized
 read account
-case "$account" in *refreshToken*) exit 7 ;; esac
+case "$account" in *refresh*) exit 7 ;; esac
 printf '%s\n' '{answer}'
 read limits
 printf '%s\n' '{limits}'

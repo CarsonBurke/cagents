@@ -2684,7 +2684,7 @@ async fn codex_exchange(
     account_first: bool,
 ) -> Result<CodexSession, String> {
     codex_initialize(session).await?;
-    // Never `refreshToken`: Codex spends its saved refresh token before it
+    // Never ask for a renewal: Codex spends its saved refresh token before it
     // saves the next one, so a probe killed in between, as any may be, could
     // leave the account signed out. Codex renews a login that needs it.
     session
