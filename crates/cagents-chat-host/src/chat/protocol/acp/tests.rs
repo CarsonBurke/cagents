@@ -9777,6 +9777,63 @@ fn an_open_antigravity_chat_restarts_across_always_proceed() {
     assert_eq!(follows(&switched, false), (true, None));
 }
 
+/// Asking again holds from when the reader chooses it, not from when the turn
+/// that delays it ends: a conversation whose process or daemon goes away in
+/// between reopens asking, whatever its launch named.
+#[test]
+fn a_choice_to_ask_again_is_kept_while_the_turn_still_runs() {
+    let data = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let mut launch = antigravity_launch(home.path(), &[crate::agent::antigravity::BYPASS_SWITCH]);
+    let records = antigravity_records(data.path(), home.path());
+    let startup =
+        antigravity::startup_following_choice(&launch, Some(&records), false, false).unwrap();
+    let (_, mut acp) =
+        prepare_startup(&antigravity::PROFILE, &launch, startup, Some(records)).unwrap();
+    let records = antigravity_records(data.path(), home.path());
+    let session = ready(&mut acp);
+    launch.session_id = Some(session.clone());
+    let reopened = || {
+        let startup =
+            antigravity::startup_following_choice(&launch, Some(&records), false, true).unwrap();
+        (startup.bypass, startup.settings.mode)
+    };
+    let choose = |mode: &str| Command::SetPermissionMode { mode: mode.into() };
+    assert_eq!(reopened(), (true, None));
+
+    let running = prompt(&mut acp, "Keep going");
+    acp.command(choose("acceptEdits")).unwrap();
+    assert!(acp.take_restart().is_none());
+    assert_eq!(reopened(), (false, Some("accept-edits".into())));
+    // What the running process reports doesn't undo the choice.
+    acp.receive(update(
+        &session,
+        json!({"sessionUpdate":"current_mode_update","currentModeId":"accept-edits"}),
+    ))
+    .unwrap();
+    assert_eq!(
+        records.permission_choice(&session),
+        Some(("acceptEdits".to_owned(), true))
+    );
+
+    // Taking it back does.
+    acp.command(choose(BYPASS)).unwrap();
+    assert_eq!(reopened(), (true, None));
+
+    // A choice that can't be kept is refused rather than half made.
+    acp.antigravity_records
+        .as_ref()
+        .unwrap()
+        .fail_permission_writes
+        .set(1);
+    assert!(acp.command(choose("default")).is_err());
+    acp.command(choose("default")).unwrap();
+    acp.receive(reply(&running, json!({"stopReason":"end_turn"})))
+        .unwrap();
+    assert!(acp.take_restart().unwrap().is_ok());
+    assert_eq!(reopened(), (false, Some("default".into())));
+}
+
 /// The process a permission mode needs starts what was queued behind the turn
 /// the change waited on, but not what a stop left to the reader, who may have
 /// chosen the mode that approves everything.

@@ -1119,14 +1119,6 @@ impl Acp {
             .ok_or_else(|| format!("{label} has not named this conversation yet."))?;
         launch.session_id = Some(session);
         let bypass = target == BYPASS;
-        if !bypass {
-            // Should the new process never confirm it, the saved receipt
-            // already asks, so a reopened conversation does not bypass.
-            self.guard_antigravity_mode_change(self.profile.own_mode(target))
-                .map_err(|error| {
-                    format!("Could not protect Antigravity's saved permission mode: {error}. The mode change was not made.")
-                })?;
-        }
         let mut startup = (self.profile.launch)(&launch)?;
         startup.bypass = bypass;
         startup.settings = Settings {
@@ -1228,10 +1220,34 @@ impl Acp {
         } else {
             "default"
         };
+        // Standing in for a mode the reader chose, it outranks a launch that
+        // names a broader one, as their choice does.
+        let asked = self
+            .chosen_mode
+            .as_deref()
+            .is_some_and(|mode| mode != BYPASS);
         self.last_saved_antigravity_mode = records
-            .save_permission_mode(session, fallback, false)?
+            .save_permission_mode(session, fallback, asked)?
             .then(|| fallback.into());
-        self.last_saved_chosen = false;
+        self.last_saved_chosen = asked && self.last_saved_antigravity_mode.is_some();
+        Ok(())
+    }
+
+    /// Saves the asking mode the reader chose while the process still approves
+    /// everything: should it end before the new one starts, or the new one
+    /// never confirm the mode, a reopened conversation asks all the same.
+    fn save_awaited_mode(&mut self, mode: &str) -> Result<(), String> {
+        let Some((records, session)) = self.antigravity_records.as_ref().zip(self.session.as_ref())
+        else {
+            return Ok(());
+        };
+        let saved = records
+            .save_permission_mode(session, mode, true)
+            .map_err(|error| {
+                format!("Could not protect Antigravity's saved permission mode: {error}. The mode change was not made.")
+            })?;
+        self.last_saved_antigravity_mode = saved.then(|| mode.to_owned());
+        self.last_saved_chosen = saved;
         Ok(())
     }
 
@@ -1242,6 +1258,8 @@ impl Acp {
         };
         let chosen = self.chosen_mode.as_deref() == Some(mode);
         if self.stage != Stage::Ready
+            // The asking mode saved for the next process stands until then.
+            || self.restart_to.as_deref().is_some_and(|next| next != BYPASS)
             || self.last_saved_antigravity_mode.as_deref() == Some(mode)
                 && self.last_saved_chosen == chosen
             || self.setting_in_flight
