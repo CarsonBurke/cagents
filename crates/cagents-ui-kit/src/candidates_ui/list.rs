@@ -80,13 +80,13 @@ const fn row_height(about: usize) -> f32 {
     ROW_TOP + TITLE_LINE + space::XXS + about as f32 * ABOUT_LINE + ROW_BOTTOM
 }
 
-/// The most room `lines`, one after another, take in a wide list.
+/// The most room `lines`, one after another, can take in a list of any width.
 pub(super) fn height_of(lines: &[Line]) -> f32 {
     let tall: f32 = lines
         .iter()
         .map(|line| match line {
             Line::Project(_) => HEADING_HEIGHT,
-            Line::Row(_) => row_height(WIDE_LINES),
+            Line::Row(_) => row_height(WIDE_LINES.max(SLIM_LINES)),
             Line::Old => OLD_HEIGHT,
         })
         .sum();
@@ -629,7 +629,7 @@ impl<'a> View<'a> {
         let actions = state
             .selection
             .is_empty()
-            .then(|| self.actions(&entry, halt, current))
+            .then(|| self.actions(&entry, halt))
             .flatten();
         // Beside another pane they would leave no room for the title of the
         // row being read, which keeps them until the pointer or Tab is there.
@@ -714,13 +714,11 @@ impl<'a> View<'a> {
         place.option(button, selected)
     }
 
-    /// What can be done with one row where it stands, by buttons that are Tab
-    /// stops only on the row the keyboard is on.
+    /// What can be done with one row where it stands.
     fn actions(
         &self,
         entry: &Entry<'a>,
         halt: Option<(TerminalId, &'a Halt)>,
-        stops: bool,
     ) -> Option<Element<'a, Action>> {
         let row = entry.row;
         let button = |label: &'static str, tip: &'static str, key: &'static str, action| {
@@ -728,7 +726,6 @@ impl<'a> View<'a> {
                 ui_controls::button::secondary(label)
                     .name(format!("{label}: {}", row.title))
                     .compact()
-                    .focus_stop(stops)
                     .on_press_maybe(self.gated(action)),
                 RichTip::new(tip).shortcut(key),
             )
@@ -1060,7 +1057,7 @@ impl<'a> View<'a> {
                 f32::from(figures.files) * FIGURE_WIDTH + FILES_WORD_WIDTH,
             )
         });
-        let columns = changed
+        let columns: Vec<_> = changed
             .into_iter()
             .chain(lines('+', size.additions, figures.added))
             .chain(lines('−', size.deletions, figures.removed))
