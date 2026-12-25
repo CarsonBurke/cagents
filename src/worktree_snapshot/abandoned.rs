@@ -2,11 +2,11 @@
 //! detached HEAD. Its own log of HEAD, which goes with it, may be all that
 //! still knows them.
 use super::{ContentError, Snapshot, checked, git_command, succeeded};
-use crate::process::CancellationToken;
+use crate::process::{CancellationToken, ProcessOutput};
 use std::{
     collections::HashSet,
     ffi::{OsStr, OsString},
-    io::ErrorKind,
+    io::{self, ErrorKind},
     os::unix::ffi::OsStrExt,
     path::Path,
 };
@@ -121,10 +121,8 @@ fn find(
             .stdin(revisions.clone())
             .env("LC_ALL", "C");
         let output = succeeded(&command, cancellation).map_err(|error| error.to_string())?;
-        // Git goes on without objects it can't reach, and only complains.
-        let complaints = String::from_utf8_lossy(&output.stderr);
-        if let Some(complaint) = complaints.lines().find(|line| line.starts_with("error: ")) {
-            return Err(complaint.to_owned());
+        if let Some(complaint) = complaint(&output, |line| !is_dead_alternate(line)) {
+            return Err(complaint);
         }
         Ok(last_of(&String::from_utf8_lossy(&output.stdout)))
     };
@@ -136,13 +134,26 @@ fn find(
     let looked_up = git_command(admin)
         .args([directory.as_os_str(), OsStr::new("cat-file")])
         .arg("--batch-check")
-        .stdin(named);
-    let found = checked(&looked_up, cancellation).map_err(|error| error.to_string())?;
+        .stdin(named)
+        .env("LC_ALL", "C");
+    let found = succeeded(&looked_up, cancellation).map_err(|error| error.to_string())?;
     if found
+        .stdout
         .split(|byte| *byte == b'\n')
         .any(|line| line.ends_with(b" missing"))
     {
-        ensure_packs_open(repository, common, cancellation)?;
+        // What is missing may be where Git could not look.
+        if let Some(complaint) = complaint(&found, |_| true) {
+            return Err(complaint);
+        }
+        match ensure_packs_open(repository, common, cancellation) {
+            // A repack replaces packs while they are read.
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                ensure_packs_open(repository, common, cancellation)
+            }
+            opened => opened,
+        }
+        .map_err(|error| error.to_string())?;
     }
     if commits.len() > LIMIT {
         return Err(format!(
@@ -153,26 +164,44 @@ fn find(
     Ok(commits)
 }
 
+/// What Git says it had to do without, though it answered, if that `matters`.
+fn complaint(output: &ProcessOutput, matters: impl Fn(&str) -> bool) -> Option<String> {
+    String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .find(|line| line.starts_with("error: ") && matters(line))
+        .map(str::to_owned)
+}
+
+/// Whether Git complains only that a repository this one borrows objects from
+/// is gone. That matters once an object is missing.
+fn is_dead_alternate(complaint: &str) -> bool {
+    complaint.starts_with("error: unable to normalize alternate object path: ")
+        || (complaint.starts_with("error: object directory ")
+            && complaint.ends_with(" does not exist; check .git/objects/info/alternates"))
+}
+
 /// Git says nothing about a pack it can't open, and takes what is in there for
 /// gone.
 fn ensure_packs_open(
     repository: &Path,
     common: &Path,
     cancellation: &CancellationToken,
-) -> Result<(), String> {
+) -> io::Result<()> {
     let counted = checked(
         &git_command(repository).args(["count-objects", "-v"]),
         cancellation,
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(io::Error::other)?;
     let borrowed = counted
         .split(|byte| *byte == b'\n')
         .filter_map(|line| line.strip_prefix(b"alternate: "))
         .map(|path| Path::new(OsStr::from_bytes(path)).to_owned());
     for objects in std::iter::once(common.join("objects")).chain(borrowed) {
-        let failed = |path: &Path, error| format!("{}: {error}", path.display());
+        let failed = |path: &Path, error: io::Error| {
+            io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+        };
         // Git quotes an unusual path, which then isn't found here.
-        std::fs::metadata(&objects).map_err(|error: std::io::Error| failed(&objects, error))?;
+        std::fs::metadata(&objects).map_err(|error| failed(&objects, error))?;
         let packs = objects.join("pack");
         let entries = match std::fs::read_dir(&packs) {
             Err(error) if error.kind() == ErrorKind::NotFound => continue,

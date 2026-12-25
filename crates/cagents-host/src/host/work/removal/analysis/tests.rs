@@ -1143,6 +1143,31 @@ fn a_commit_that_cannot_be_read_is_not_taken_for_gone() {
     assert!(error.contains("can't be kept"), "{error}");
 }
 
+/// Git complains of a repository it borrows from that is gone, and still
+/// answers in full when nothing was borrowed.
+#[test]
+fn a_borrowed_repository_that_is_gone_matters_only_for_a_missing_commit() {
+    let fixture = Fixture::new();
+    let left = fixture.empty_commit("left behind");
+    git(&fixture.worktree, &["reset", "-q", "--hard", "main"]);
+    let objects = fixture.repository.join(".git/objects");
+    let object = objects.join(&left[..2]).join(&left[2..]);
+    let aside = fixture.repository.join("aside");
+    std::fs::create_dir_all(objects.join("info")).unwrap();
+    // Git words the two differently.
+    for gone in ["gone", "gone/too/deep"] {
+        let gone = fixture.repository.join(gone);
+        let line = format!("{}\n", gone.display());
+        std::fs::write(objects.join("info/alternates"), line).unwrap();
+        assert_eq!(fixture.abandoned(false), Ok(vec![left.clone()]));
+
+        std::fs::rename(&object, &aside).unwrap();
+        let error = fixture.abandoned(false).unwrap_err();
+        assert!(error.contains("can't be kept"), "{error}");
+        std::fs::rename(&aside, &object).unwrap();
+    }
+}
+
 #[test]
 fn a_cancelled_search_is_no_unreadable_log() {
     let fixture = Fixture::new();

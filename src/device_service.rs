@@ -1336,9 +1336,7 @@ fn keep_missing(
 /// Why a worktree stays whose abandoned commits can't be kept, and the way out.
 #[cfg(feature = "host")]
 fn unkept(error: worktree_snapshot::ContentError) -> String {
-    format!(
-        "{error}. To discard them, run git worktree remove --force in a terminal on the device."
-    )
+    format!("{error}. To discard them, run git worktree remove in a terminal on the device.")
 }
 
 /// Whether `branch` is a branch name Git accepts and no checkout shorthand

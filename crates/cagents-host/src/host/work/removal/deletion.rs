@@ -49,7 +49,7 @@ fn unkept(error: ContentError) -> String {
 
 /// The same for one whose folder is gone.
 fn unkept_missing(error: ContentError) -> String {
-    format!("{error}. To discard them, run git worktree remove --force.")
+    format!("{error}. To discard them, run git worktree remove.")
 }
 
 /// A linked worktree as Git lists it now.
@@ -182,8 +182,7 @@ fn refuse_losing_record(
         None => Ok((common.to_owned(), admin)),
         Some(work) => Err(format!(
             "This worktree's folder is gone, but Git still keeps {work} for it. If the folder \
-             moved, run git worktree repair in it. To discard {work}, run git worktree remove \
-             --force."
+             moved, run git worktree repair in it. To discard {work}, run git worktree remove."
         )),
     }
 }
