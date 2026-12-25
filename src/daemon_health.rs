@@ -391,6 +391,10 @@ fn observe(target: Target, outcome: Outcome, request: Request) {
 }
 /// How often a stopping daemon is asked how its stop is going.
 const STOP_POLL: Duration = Duration::from_secs(2);
+/// How many transport failures in a row must happen before a stopping daemon
+/// is treated as unreachable or unresponsive. A single transient blip on a
+/// remote connection during a drain should not end the follow.
+const STOP_FAILURES: u32 = 2;
 /// The socket used to read a stopping primary daemon's status without
 /// starting a replacement daemon.
 fn stop_status_socket_path() -> io::Result<PathBuf> {
@@ -428,12 +432,14 @@ fn follow_stop_with(
     mut inspect: impl FnMut(&Path) -> Result<DaemonStatus, ControlError>,
     mut pause: impl FnMut(),
 ) {
+    let mut failures = 0u32;
     while monitor.stop_continues() {
         if let Ok(socket) = socket_path() {
             let request = begin();
             let result = inspect(&socket);
             match &result {
                 Ok(status) => {
+                    failures = 0;
                     // One too old to say has answered as a serving daemon does.
                     let shutdown = status.shutdown.unwrap_or(ShutdownState::Running);
                     monitor.observe_stop_status(shutdown, SystemTime::now(), request);
@@ -442,7 +448,15 @@ fn follow_stop_with(
                     // A remote primary's no-start bridge is ignored by
                     // `socket_target`, so its failure is recorded here.
                     if let Some(outcome) = control_outcome(&result) {
-                        monitor.observe_request(outcome, SystemTime::now(), request);
+                        if matches!(outcome, Outcome::Unreachable | Outcome::TimedOut(_)) {
+                            failures += 1;
+                            if failures >= STOP_FAILURES {
+                                monitor.observe_request(outcome, SystemTime::now(), request);
+                            }
+                        } else {
+                            failures = 0;
+                            monitor.observe_request(outcome, SystemTime::now(), request);
+                        }
                     }
                 }
             }
@@ -1064,9 +1078,11 @@ mod tests {
 
             let mut responses = std::collections::VecDeque::from([
                 Ok(daemon_status(Some(ShutdownState::Draining))),
+                Err(end_error()),
                 Ok(daemon_status(Some(ShutdownState::CleanupFailed {
                     failed_attempts: 2,
                 }))),
+                Err(end_error()),
                 Err(end_error()),
             ]);
             let mut inspected = Vec::new();
@@ -1083,14 +1099,14 @@ mod tests {
                 || {
                     pauses += 1;
                     match pauses {
-                        1 => assert_eq!(
+                        1 | 2 => assert_eq!(
                             *monitor.sender.borrow(),
                             State::Stopping {
                                 since: started,
                                 blocked: false,
                             }
                         ),
-                        2 => assert_eq!(
+                        3 | 4 => assert_eq!(
                             *monitor.sender.borrow(),
                             State::Stopping {
                                 since: started,
@@ -1102,9 +1118,9 @@ mod tests {
                 },
             );
 
-            assert_eq!(inspected.len(), 3);
+            assert_eq!(inspected.len(), 5);
             assert!(inspected.iter().all(|path| path == &existing));
-            assert_eq!(pauses, 2);
+            assert_eq!(pauses, 4);
             assert!(matches!(
                 *monitor.sender.borrow(),
                 State::Unreachable { .. }
@@ -1206,6 +1222,10 @@ mod tests {
                 timeout: Duration::from_secs(5),
                 error: FrameError::Io(io::Error::from(io::ErrorKind::TimedOut)),
             }),
+            Err(ControlError::ReplyTimeout {
+                timeout: Duration::from_secs(5),
+                error: FrameError::Io(io::Error::from(io::ErrorKind::TimedOut)),
+            }),
         ]);
         let mut pauses = 0usize;
         follow_stop_with(
@@ -1221,7 +1241,7 @@ mod tests {
                 assert!(matches!(*monitor.sender.borrow(), State::Stopping { .. }));
             },
         );
-        assert_eq!(pauses, 3);
+        assert_eq!(pauses, 4);
         assert!(matches!(
             *monitor.sender.borrow(),
             State::Unresponsive {
