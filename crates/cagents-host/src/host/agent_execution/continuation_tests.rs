@@ -4402,6 +4402,11 @@ fn a_prompt_for_a_limited_agent_goes_on_under_an_account_with_room() {
         run_ended(&agent.chat.host, stopped).state,
         RunState::Cancelled
     );
+    // Its wait, where the courier had saved one, would go before the prompt.
+    eventually("the stopped run's wait ending", || {
+        agent.chat.scan();
+        agent.chat.wait().is_none()
+    });
     let chat = agent.chat.chat.id;
     let turn = Turn::of(&agent.chat.host, chat).unwrap();
     let courier = agent.chat.continuations();

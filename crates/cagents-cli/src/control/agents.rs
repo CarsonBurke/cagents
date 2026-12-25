@@ -1738,7 +1738,7 @@ pub(super) fn execute_with_context(
             )?;
             if let Some(limit) = limit {
                 let notice = format!(
-                    "Its provider last stopped at a usage limit ({}). While that holds, a Claude or Codex agent goes on under another account or once there is usage again. Any other, or one a person took over, is sent the prompt at the reset; without a known reset it is sent now and may fail.",
+                    "Its provider last stopped at a usage limit ({}). While that holds, a Claude or Codex agent goes on under another account or once there is usage again. Any other, or one a person took over, is sent the prompt at the reset; without a known reset it is sent now and may fail. A turn of the person's that the limit stopped goes on first.",
                     super::sessions::limit_phrase(&limit, now)
                 );
                 output.human = format!("{}\n{notice}", output.human);
