@@ -59,6 +59,10 @@ pub(super) fn publishable(
     snapshot: &UsageSnapshot,
     quota: Option<&AntigravityProbe>,
 ) -> bool {
+    // That no plan pays for the work is a complete answer without figures.
+    if snapshot.plan_unused() {
+        return true;
+    }
     if snapshot.status == UsageStatus::Unavailable || snapshot.unread_resets().is_some() {
         return false;
     }

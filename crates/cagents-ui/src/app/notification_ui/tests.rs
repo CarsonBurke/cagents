@@ -1,10 +1,32 @@
-mod authority;
 mod control_connection;
 mod read_elsewhere;
 mod unfinished;
 
 use super::*;
 use crate::agent::Provider;
+
+/// A tab's name says its chat's title, which most of its notices lead with.
+#[test]
+fn a_preview_leaves_out_a_title_already_known() {
+    let preview = |text: &str| Preview {
+        notice: uuid::Uuid::nil(),
+        rank: 0,
+        text: text.into(),
+        seen: 0,
+    };
+    let titled = preview("Fix login\nResponse ready\nThe redirect works");
+    assert_eq!(
+        titled.beyond("Fix login"),
+        "Response ready\nThe redirect works"
+    );
+    assert_eq!(titled.beyond("Fix"), titled.text);
+    let long = "Fix login ".repeat(100);
+    let cut = crate::notifications::presentation::title(&long);
+    assert_eq!(
+        preview(&format!("{cut}\nRun failed")).beyond(&long),
+        "Run failed"
+    );
+}
 
 #[test]
 fn a_terminal_mid_close_refusing_presence_raises_no_notice() {
@@ -2419,10 +2441,405 @@ fn scheduled_attention_activation_waits_for_modal_and_preserves_local_close() {
             reason: Some("closed locally".into()),
         },
     };
+    app.status = None;
     drop(app.update_notifications(Action::Activated(Target::Session(session))));
     assert!(!app.card_state(card).unwrap().existence.is_open());
     assert_eq!(app.durable.cards.len(), 1);
     assert!(app.notification_ui.session_activation.is_none());
+    assert_eq!(said(&app), Some(CLOSED_HERE));
+}
+
+const CLOSED_HERE: &str = "This agent's pane was closed in this window.";
+const NOT_OPEN: &str = "This agent's pane is not open in this window.";
+
+fn said(app: &Cagents) -> Option<&str> {
+    app.status.as_ref().map(|notice| notice.message.as_str())
+}
+
+/// The pane of a chat that ran in `directory`, closed by the person.
+fn closed_chat(directory: &std::path::Path) -> CardState {
+    let mut session = crate::chat::fresh_session(
+        Provider::Claude,
+        TerminalId::new(),
+        directory.into(),
+        &crate::account::Account::system(Provider::Claude),
+    )
+    .unwrap();
+    session.launch.session_id = Some("f0e49307-af96-4edd-b23f-60b185fe4fea".into());
+    session.proof = Some(HostSessionProof {
+        host_session_id: "closed-owner".into(),
+        boot_id: "closed-boot".into(),
+        host_incarnation: "closed-incarnation".into(),
+    });
+    CardState {
+        kind: CardKind::Chat(session),
+        existence: super::super::project_ui::removed_existence("closed by user"),
+        ..super::super::tests::terminal_card_state()
+    }
+}
+
+/// How many open panes show the conversation of `closed`.
+fn open_panes_of(app: &Cagents, closed: &CardState) -> usize {
+    let CardKind::Chat(closed) = &closed.kind else {
+        unreachable!()
+    };
+    let shows = |card: &&CardState| {
+        card.existence.is_open()
+            && matches!(&card.kind, CardKind::Chat(session)
+                if session.launch.session_id == closed.launch.session_id)
+    };
+    app.durable.cards.iter().filter(shows).count()
+}
+
+/// A pane closed a while ago is kept with the window's panes, or only on the
+/// list Reopen closed pane reads.
+#[test]
+fn an_alert_for_a_closed_chat_reopens_it_once_the_registry_is_known() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    for listed in [false, true] {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let closed = closed_chat(&root);
+        let session = card_session(&closed).unwrap();
+        if listed {
+            app.recently_closed.push((closed.clone(), None));
+        } else {
+            Arc::make_mut(&mut app.durable).cards.push(closed.clone());
+        }
+        drop(app.update_notifications(Action::Activated(Target::Session(session))));
+        assert_eq!(open_panes_of(&app, &closed), 0, "an agent may yet have it");
+        assert!(app.notification_ui.awaits_session());
+
+        app.workspace_model.identity = uuid::Uuid::new_v4();
+        drop(app.retry_notification_activation());
+        assert_eq!(open_panes_of(&app, &closed), 1, "listed: {listed}");
+        assert!(!app.notification_ui.awaits_session());
+        assert_ne!(said(&app), Some(CLOSED_HERE));
+    }
+}
+
+/// The conversation of a closed pane can be open in another, under the same
+/// session or a later one. The alert goes there, and nothing opens beside it.
+#[test]
+fn an_alert_for_a_closed_chat_goes_to_the_open_pane_that_has_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    for resumed in [false, true] {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        app.workspace_model.identity = uuid::Uuid::new_v4();
+        let closed = closed_chat(&root);
+        let mut twin = closed.clone();
+        twin.id = CardId::new();
+        twin.existence = Existence::Open;
+        if resumed && let CardKind::Chat(session) = &mut twin.kind {
+            session.id = TerminalId::new();
+        }
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.cards.extend([closed.clone(), twin.clone()]);
+        assert!(app.active_workspace.is_none());
+
+        let session = card_session(&closed).unwrap();
+        drop(app.update_notifications(Action::Activated(Target::Session(session))));
+        assert_eq!(app.durable.cards.len(), 2, "resumed: {resumed}");
+        assert_eq!(app.active_workspace.as_deref(), Some(root.as_path()));
+        assert!(app.workspace.order().any(|card| card == twin.id));
+        assert!(!app.notification_ui.awaits_session());
+        assert_eq!(said(&app), None);
+    }
+}
+
+/// An alert, the agent's row in a chat, a link to it and a command's history
+/// answer alike, whether or not the agent still runs. An automation's run
+/// could still be writing its conversation, so its pane stays closed. Where
+/// another pane has the conversation since, all of them go there.
+#[test]
+fn every_way_to_a_closed_agent_gives_the_same_answer() {
+    use crate::agent_execution::{Agent, HostedSession, Origin};
+    type Way = fn(&mut Cagents, &Agent);
+    let ways: [(&str, Way); 5] = [
+        ("alert", |app, agent| {
+            let session = agent.session.as_ref().unwrap().id();
+            drop(app.update_notifications(Action::Activated(Target::Session(session))));
+        }),
+        ("row", |app, agent| {
+            let target = chat_ui::Target {
+                card: CardId::new(),
+                generation: 0,
+            };
+            let open = chat_ui::Action::OpenStartedAgent(target, agent.id);
+            drop(app.handle_chat_ui(open));
+        }),
+        ("link", |app, agent| {
+            let open = chat_ui::Action::OpenAgent(agent.id.to_string());
+            drop(app.handle_chat_ui(open));
+        }),
+        // What Open agent in a chat carries: the ID the command printed.
+        ("short link", |app, agent| {
+            let open = chat_ui::Action::OpenAgent(agent.id.to_string()[..8].to_owned());
+            drop(app.handle_chat_ui(open));
+        }),
+        ("command history", |app, agent| {
+            let open = crate::command_ui::Effect::OpenAgent(agent.id);
+            drop(app.command_pane_effect(Some(open)));
+        }),
+    ];
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let automation = Origin::Automation {
+        id: uuid::Uuid::new_v4(),
+    };
+    for (origin, reopens) in [(Origin::User, true), (automation, false)] {
+        for (ended, reopened) in [(false, false), (false, true), (true, false), (true, true)] {
+            for (way, open) in &ways {
+                let mut app = super::super::tests::context_inspector_test_app(false);
+                app.workspace_model.identity = uuid::Uuid::new_v4();
+                let mut agent = Agent::fixture_placed_in(ChannelId::new());
+                agent.origin = origin.clone();
+                agent.closed = ended;
+                let mut closed = closed_chat(&root);
+                closed.id = CardId::from_uuid(agent.id.as_uuid());
+                let CardKind::Chat(session) = &closed.kind else {
+                    unreachable!()
+                };
+                agent.session = Some(HostedSession::Chat(session.clone()));
+                app.workspace_model.agents.push(agent.clone());
+                let durable = Arc::make_mut(&mut app.durable);
+                durable.cards.push(closed.clone());
+                let twin = reopened.then(|| {
+                    let mut twin = closed.clone();
+                    twin.id = CardId::new();
+                    twin.existence = Existence::Open;
+                    if let CardKind::Chat(session) = &mut twin.kind {
+                        session.id = TerminalId::new();
+                    }
+                    durable.cards.push(twin.clone());
+                    twin.id
+                });
+
+                open(&mut app, &agent);
+                let case = format!(
+                    "{way}, reopens: {reopens}, ended: {ended}, open elsewhere: {reopened}"
+                );
+                let shown = reopens || reopened;
+                assert_eq!(open_panes_of(&app, &closed), usize::from(shown), "{case}");
+                assert_eq!(
+                    said(&app).is_some_and(|said| said.starts_with(CLOSED_HERE)),
+                    !shown,
+                    "{case}"
+                );
+                if let Some(twin) = twin {
+                    assert!(app.workspace.order().any(|card| card == twin), "{case}");
+                }
+                assert!(!app.notification_ui.awaits_session(), "{case}");
+            }
+        }
+    }
+}
+
+/// A chat closed before its agent named it is worth reopening only for the
+/// message it kept, which comes back with it by its alert, row and link.
+#[test]
+fn a_closed_chat_never_started_comes_back_with_its_unsent_message() {
+    type Way = fn(&mut Cagents, &CardState);
+    let ways: [Way; 3] = [
+        |app, closed| {
+            let session = card_session(closed).unwrap();
+            drop(app.update_notifications(Action::Activated(Target::Session(session))));
+        },
+        |app, closed| {
+            let target = chat_ui::Target {
+                card: CardId::new(),
+                generation: 0,
+            };
+            let agent = crate::model::AgentId::from_uuid(closed.id.as_uuid());
+            drop(app.handle_chat_ui(chat_ui::Action::OpenStartedAgent(target, agent)));
+        },
+        |app, closed| {
+            drop(app.handle_chat_ui(chat_ui::Action::OpenAgent(closed.id.to_string())));
+        },
+    ];
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    for open in ways {
+        for kept in [false, true] {
+            let mut app = super::super::tests::context_inspector_test_app(false);
+            app.workspace_model.identity = uuid::Uuid::new_v4();
+            let mut closed = closed_chat(&root);
+            if let CardKind::Chat(session) = &mut closed.kind {
+                session.launch.session_id = None;
+                session.proof = None;
+                assert!(session.is_unstarted());
+            }
+            let durable = Arc::make_mut(&mut app.durable);
+            durable.cards.push(closed.clone());
+            if kept {
+                durable.kept_chat_drafts.insert(
+                    closed.id,
+                    crate::model::KeptChatDraft {
+                        text: "Plan the garden".into(),
+                        closed_at_unix_ms: unix_millis(),
+                        ..Default::default()
+                    },
+                );
+            }
+            let agent = crate::model::AgentId::from_uuid(closed.id.as_uuid());
+            assert_eq!(app.closed_agent_reopens(agent), kept);
+
+            open(&mut app, &closed);
+            assert_eq!(open_panes_of(&app, &closed), usize::from(kept));
+            assert_eq!(said(&app) == Some(CLOSED_HERE), !kept);
+            if kept {
+                let card = app.workspace.focused().unwrap();
+                let text = app.chat_composer_text(card).unwrap();
+                assert_eq!(text.trim(), "Plan the garden");
+                assert!(app.kept_chat_entry(closed.id).is_none());
+            }
+        }
+    }
+}
+
+/// A shortened ID opens a closed agent only while nothing else goes by it.
+#[test]
+fn a_shortened_link_two_closed_agents_share_opens_neither() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    app.workspace_model.identity = uuid::Uuid::new_v4();
+    let closed = [1, 2].map(|last| {
+        let mut closed = closed_chat(&root);
+        closed.id = CardId::from_uuid(uuid::Uuid::from_u128((0xabcd_ef01 << 96) | last));
+        closed
+    });
+    Arc::make_mut(&mut app.durable).cards.extend(closed.clone());
+    let link = |app: &mut Cagents, id: &str| {
+        app.status = None;
+        drop(app.handle_chat_ui(chat_ui::Action::OpenAgent(id.to_owned())));
+    };
+    link(&mut app, "abcdef01");
+    assert_eq!(open_panes_of(&app, &closed[0]), 0);
+    assert_eq!(said(&app), Some("More than one agent matches this link."));
+
+    link(&mut app, &closed[1].id.to_string());
+    assert_eq!(open_panes_of(&app, &closed[1]), 1);
+}
+
+/// "Not open in this window" is said only of a pane that isn't. One still
+/// opening, one whose process its agent has left and one two agents claim
+/// are each told apart.
+#[test]
+fn an_alert_whose_pane_cannot_be_shown_says_what_is_true_of_it() {
+    use super::super::{automation_ui::PLACE_UNKNOWN, shared_views::FENCED_PANE_EXPLANATION};
+    let expire = |app: &mut Cagents, session| {
+        drop(app.update_notifications(Action::Activated(Target::Session(session))));
+        assert!(app.notification_ui.awaits_session());
+        let generation = app.notification_ui.activation_generation;
+        drop(app.update_notifications(Action::SessionActivationExpired {
+            session,
+            generation,
+        }));
+        assert!(!app.notification_ui.awaits_session());
+    };
+
+    let (mut app, agent) = scheduled_attention_fixture();
+    let session = agent.console.as_ref().unwrap().id;
+    app.workspace_model.agents.push(agent);
+    expire(&mut app, session);
+    assert_eq!(
+        said(&app),
+        Some("It's still opening. Its tab will open when it's ready.")
+    );
+
+    for claimed_twice in [false, true] {
+        let (mut app, mut agent) = scheduled_attention_fixture();
+        agent.origin = crate::agent_execution::Origin::User;
+        let mut shown = agent.console.clone().unwrap();
+        let session = shown.id;
+        shown.continuity = TerminalContinuity::Live {
+            host_session_id: crate::model::HostSessionId::new("earlier-host"),
+            boot_id: crate::model::BootId::new("earlier-boot"),
+            host_incarnation: crate::model::HostIncarnation::new("earlier-incarnation"),
+        };
+        Arc::make_mut(&mut app.durable).cards.push(CardState {
+            id: CardId::from_uuid(agent.id.as_uuid()),
+            kind: CardKind::Terminal(shown),
+            ..super::super::tests::terminal_card_state()
+        });
+        if claimed_twice {
+            let mut other = agent.clone();
+            other.id = crate::model::AgentId::new();
+            app.workspace_model.agents.push(other);
+        }
+        app.workspace_model.agents.push(agent);
+        expire(&mut app, session);
+        let expected = if claimed_twice {
+            PLACE_UNKNOWN
+        } else {
+            FENCED_PANE_EXPLANATION
+        };
+        assert_eq!(said(&app), Some(expected));
+    }
+}
+
+/// The agent is there, but no pane of its arrives. The person is told, and
+/// one arriving after that doesn't take the window.
+#[test]
+fn an_alert_for_an_agent_whose_pane_never_arrives_says_so_and_ends() {
+    let (mut app, mut agent) = scheduled_attention_fixture();
+    agent.origin = crate::agent_execution::Origin::User;
+    let session = agent.console.as_ref().unwrap().id;
+    app.workspace_model.agents.push(agent.clone());
+    drop(app.update_notifications(Action::Activated(Target::Session(session))));
+    let expired = || Action::SessionActivationExpired {
+        session,
+        generation: 1,
+    };
+    assert_eq!(app.notification_ui.activation_generation, 1);
+
+    // Behind a dialog it goes on waiting, and asks again later.
+    app.settings_ui.reset_confirm = true;
+    assert!(app.update_notifications(expired()).units() > 0);
+    assert!(app.notification_ui.awaits_session());
+    assert_eq!(said(&app), None);
+
+    app.settings_ui.reset_confirm = false;
+    drop(app.update_notifications(expired()));
+    assert!(!app.notification_ui.awaits_session());
+    assert_eq!(said(&app), Some(NOT_OPEN));
+}
+
+/// A pane that is open, in a project this window hasn't loaded, isn't said to
+/// be missing.
+#[test]
+fn an_alert_for_a_pane_whose_project_never_loads_names_the_project() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let target = super::super::tests::terminal_card_state();
+    let session = card_session(&target).unwrap();
+    let durable = Arc::make_mut(&mut app.durable);
+    durable.channels.push(ProjectChannel {
+        title_source: Default::default(),
+        id: ChannelId::new(),
+        project_id: ProjectId::new(),
+        title: "Not loaded".into(),
+        ordinal: 0,
+        shared: false,
+        cards: vec![target.id],
+        focused: Some(target.id),
+        checkout: None,
+    });
+    durable.cards.push(target);
+    drop(app.update_notifications(Action::Activated(Target::Session(session))));
+    let generation = app.notification_ui.activation_generation;
+    drop(app.update_notifications(Action::SessionActivationExpired {
+        session,
+        generation,
+    }));
+    assert!(!app.notification_ui.awaits_session());
+    assert_eq!(
+        said(&app),
+        Some(
+            "The agent's project and channel are not loaded in this window. Open the project, then try again."
+        )
+    );
 }
 
 /// An agent moved to another project's channel than the one it works in
@@ -2613,15 +3030,23 @@ fn activation_selects_the_owning_channel_and_exact_pane() {
         "missing targets cannot invent replacement sessions"
     );
 }
+/// What the daemon did not take while it was away is sent as soon as the window
+/// watches it again.
+#[test]
+fn watching_the_daemon_again_delivers_what_is_pending() {
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let (wake, woken) = crossbeam_channel::bounded(1);
+    app.notification_ui.wake = Some(wake);
+    let proof = HostSessionProof {
+        host_session_id: crate::model::HostSessionId::new("returned"),
+        boot_id: crate::model::BootId::new("returned"),
+        host_incarnation: crate::model::HostIncarnation::new("returned"),
+    };
+    drop(app.update_notifications(Action::HostBound(proof.into())));
+    assert_eq!(woken.try_recv(), Ok(()));
+}
 fn lifecycle_notice_fixture() -> (Cagents, uuid::Uuid, u64, uuid::Uuid) {
     let mut app = super::super::tests::context_inspector_test_app(true);
-    app.workspace_model.identity = uuid::Uuid::new_v4();
-    let proof = HostSessionProof {
-        host_session_id: crate::model::HostSessionId::new("lifecycle-fixture"),
-        boot_id: crate::model::BootId::new("lifecycle-fixture"),
-        host_incarnation: crate::model::HostIncarnation::new("lifecycle-fixture"),
-    };
-    drop(app.update_notifications(Action::HostBound(proof)));
     let id = uuid::Uuid::new_v4();
     let sequence = 42;
     let notice = uuid::Uuid::new_v4();
@@ -2649,143 +3074,19 @@ fn lifecycle_notice_fixture() -> (Cagents, uuid::Uuid, u64, uuid::Uuid) {
     (app, id, sequence, notice)
 }
 
-fn exact_notice_page(id: uuid::Uuid, sequence: u64) -> crate::automations::LifecyclePage {
-    crate::automations::LifecyclePage {
-        events: vec![crate::automations::LifecycleEvent {
-            automation: id,
-            sequence,
-            revision: 3,
-            occurred_ms: 600,
-            cause: crate::automations::LifecycleCause::PrecheckInterrupted,
-            actor: crate::automations::LifecycleActor::System,
-            enabled: false,
-            blocked: true,
-            firing: None,
-        }],
-        next: None,
-        earlier_events_unavailable: false,
-    }
-}
-
 #[test]
-fn a_pause_notice_opens_its_automation_and_ends_once_that_is_shown() {
-    for available in [true, false] {
+fn an_automation_or_run_notice_waits_for_what_is_open_in_front() {
+    for open in ["modal", "rename", "draft", "update", "close"] {
         let (mut app, id, sequence, notice) = lifecycle_notice_fixture();
-        let original = app.durable.cards.clone();
-        // Drop, never poll, the real Task: these are typed completion and
-        // routing tests, not daemon/RPC/native execution evidence.
-        drop(app.update_notifications(Action::Activated(Target::Automation { id, sequence })));
-        assert_eq!(
-            app.durable.cards, original,
-            "read happens before utility/state opening"
-        );
-        let generation = app
-            .notification_ui
-            .lifecycle_activation
-            .as_ref()
-            .unwrap()
-            .generation;
-        drop(app.update_notifications(Action::LifecycleResolved {
-            generation,
-            result: if available {
-                Ok(exact_notice_page(id, sequence))
-            } else {
-                Err(LifecycleReadError::Unavailable)
-            },
-        }));
-        assert!(
-            app.durable
-                .cards
-                .iter()
-                .any(|card| card.kind == CardKind::Automations && card.existence.is_open())
-        );
-        assert!(matches!(
-            app.card_state(app.workspace.focused().unwrap())
-                .unwrap()
-                .kind,
-            CardKind::Automations
-        ));
-        assert!(app.notification_ui.lifecycle_activation.is_none());
-        assert!(!app.notification_ui.acknowledged_for_test(notice));
-        assert_eq!(app.notification_ui.snapshot.notices.len(), 1);
-        assert!(!app.notification_ui.snapshot.notices[0].acknowledged);
-        assert_eq!(
-            app.durable
-                .cards
-                .iter()
-                .filter(|c| matches!(c.kind, CardKind::Chat(_) | CardKind::Terminal(_)))
-                .count(),
-            original
-                .iter()
-                .filter(|c| matches!(c.kind, CardKind::Chat(_) | CardKind::Terminal(_)))
-                .count()
-        );
-        super::activation_tests::show_automation(&mut app, id);
-        assert!(app.notification_ui.acknowledged_for_test(notice));
-    }
-}
-
-/// What an automation waits for is on its own page, not in the lifecycle
-/// entry that happens to be its newest.
-#[test]
-fn a_notice_that_paused_nothing_opens_the_automation() {
-    let (mut app, id, sequence, notice) = lifecycle_notice_fixture();
-    drop(app.update_notifications(Action::Activated(Target::Automation { id, sequence })));
-    let generation = app.notification_ui.lifecycle_read.unwrap();
-    let mut page = exact_notice_page(id, sequence);
-    page.events[0].cause = crate::automations::LifecycleCause::Enabled;
-    page.events[0].actor = crate::automations::LifecycleActor::UserManagement;
-    page.events[0].enabled = true;
-    page.events[0].blocked = false;
-    drop(app.update_notifications(Action::LifecycleResolved {
-        generation,
-        result: Ok(page),
-    }));
-    assert!(
-        app.durable
-            .cards
-            .iter()
-            .any(|card| card.kind == CardKind::Automations && card.existence.is_open())
-    );
-    // Seeing the automation is seeing what it waits for.
-    super::activation_tests::show_automation(&mut app, id);
-    assert!(app.notification_ui.acknowledged_for_test(notice));
-}
-
-#[test]
-fn lifecycle_notice_does_not_open_over_dirty_modal_or_changed_backend_and_old_generation() {
-    for changed in [
-        "modal",
-        "draft",
-        "registry",
-        "host",
-        "workspace",
-        "update",
-        "close",
-    ] {
-        let (mut app, id, sequence, notice) = lifecycle_notice_fixture();
-        drop(app.update_notifications(Action::Activated(Target::Automation { id, sequence })));
-        let generation = app
-            .notification_ui
-            .lifecycle_activation
-            .as_ref()
-            .unwrap()
-            .generation;
-        match changed {
+        match open {
             "modal" => app.settings_ui.reset_confirm = true,
+            "rename" => {
+                let card = app.workspace.focused().unwrap();
+                drop(app.update_chrome(chrome_ui::Action::Rename(card)));
+                assert!(app.chrome_ui.is_renaming());
+            }
             "draft" => {
                 drop(app.update_automation_ui(crate::automation_ui::Action::New));
-            }
-            "registry" => app.workspace_model.identity = uuid::Uuid::new_v4(),
-            "host" => {
-                let mut proof = app.notification_ui.host.clone().unwrap();
-                proof.host_incarnation = crate::model::HostIncarnation::new("replacement");
-                drop(app.update_notifications(Action::HostBound(proof)));
-            }
-            "workspace" => {
-                let mut workspace = (*app.durable).clone();
-                workspace.generation += 1;
-                app.durable = Arc::new(workspace);
             }
             "update" => app.window_exit.update_prepared = true,
             "close" => {
@@ -2798,158 +3099,21 @@ fn lifecycle_notice_does_not_open_over_dirty_modal_or_changed_backend_and_old_ge
         }
         let cards = app.durable.cards.clone();
         let focused = app.workspace.focused();
-        drop(app.update_notifications(Action::LifecycleResolved {
-            generation,
-            result: Ok(exact_notice_page(id, sequence)),
-        }));
-        assert_eq!(
-            app.durable.cards, cards,
-            "late reply mounted a utility after {changed}"
-        );
-        assert_eq!(app.workspace.focused(), focused);
+        for target in [
+            Target::Automation { id, sequence },
+            Target::AgentRun(RunId::new()),
+        ] {
+            app.status = None;
+            drop(app.open_clicked_notice(target));
+            assert_eq!(app.durable.cards, cards, "{open} keeps Automations shut");
+            assert_eq!(app.workspace.focused(), focused);
+            assert!(app.status.is_some(), "{open} is said to be in the way");
+        }
         assert!(!app.notification_ui.acknowledged_for_test(notice));
-        if changed == "draft" {
+        if open == "draft" {
             assert!(app.automation_ui.has_draft());
         }
     }
-    let (mut app, id, sequence, notice) = lifecycle_notice_fixture();
-    app.settings_ui.reset_confirm = true;
-    let cards = app.durable.cards.clone();
-    drop(app.update_notifications(Action::Activated(Target::Automation { id, sequence })));
-    assert!(app.notification_ui.lifecycle_activation.is_none());
-    assert_eq!(app.durable.cards, cards);
-    app.settings_ui.reset_confirm = false;
-    drop(app.update_notifications(Action::Activated(Target::Automation { id, sequence })));
-    let first = app
-        .notification_ui
-        .lifecycle_activation
-        .as_ref()
-        .unwrap()
-        .generation;
-    drop(
-        app.update_notifications(Action::Activated(Target::Automation {
-            id,
-            sequence: sequence + 1,
-        })),
-    );
-    assert!(app.notification_ui.lifecycle_activation.is_none());
-    assert_eq!(app.notification_ui.lifecycle_read, Some(first));
-    drop(app.update_notifications(Action::LifecycleResolved {
-        generation: first,
-        result: Ok(exact_notice_page(id, sequence)),
-    }));
-    assert!(app.notification_ui.lifecycle_activation.is_none());
-    assert!(app.notification_ui.lifecycle_read.is_none());
-    assert_eq!(app.durable.cards, cards);
-    assert!(!app.notification_ui.acknowledged_for_test(notice));
-}
-#[test]
-fn a_stale_lifecycle_refusal_does_not_replace_the_current_notice() {
-    for changed_host in [false, true] {
-        let (mut app, id, sequence, notice) = lifecycle_notice_fixture();
-        drop(app.update_notifications(Action::Activated(Target::Automation { id, sequence })));
-        let generation = app.notification_ui.lifecycle_read.unwrap();
-        let cards = app.durable.cards.clone();
-        if changed_host {
-            let mut replacement = app.notification_ui.host.clone().unwrap();
-            replacement.host_incarnation = crate::model::HostIncarnation::new("new backend");
-            drop(app.update_notifications(Action::HostBound(replacement)));
-        }
-        app.status = Some(TransientNotice::success(
-            Raised::Background,
-            "Current action completed",
-        ));
-        let refusal = Failure::permission_denied(
-            &crate::control::ControlError::Remote {
-                code: crate::terminal_ipc::ProtocolErrorCode::PermissionDenied,
-                message: "Synthetic stale authority refusal".into(),
-                retryable: false,
-            },
-            Activity::ViewLifecycle,
-            true,
-        )
-        .unwrap();
-        drop(app.update_notifications(Action::LifecycleResolved {
-            generation: if changed_host {
-                generation
-            } else {
-                generation + 1
-            },
-            result: Err(LifecycleReadError::Refused(refusal)),
-        }));
-        assert_eq!(
-            app.status.as_ref().unwrap().message,
-            "Current action completed"
-        );
-        assert_eq!(app.durable.cards, cards);
-        assert!(!app.notification_ui.acknowledged_for_test(notice));
-    }
-}
-
-#[test]
-fn lifecycle_activation_churn_keeps_one_actual_read_until_its_matching_completion() {
-    let (mut app, id, sequence, notice) = lifecycle_notice_fixture();
-    let cards = app.durable.cards.clone();
-    drop(app.update_notifications(Action::Activated(Target::Automation { id, sequence })));
-    let first = app.notification_ui.lifecycle_read.unwrap();
-    for offset in 0..64 {
-        drop(
-            app.update_notifications(Action::Activated(Target::Automation {
-                id: if offset % 2 == 0 {
-                    id
-                } else {
-                    uuid::Uuid::new_v4()
-                },
-                sequence: sequence + offset,
-            })),
-        );
-        assert_eq!(app.notification_ui.lifecycle_read, Some(first));
-        assert!(app.notification_ui.lifecycle_activation.is_none());
-    }
-    let mut replacement = app.notification_ui.host.clone().unwrap();
-    replacement.host_incarnation = crate::model::HostIncarnation::new("new backend");
-    drop(app.update_notifications(Action::HostBound(replacement)));
-    assert_eq!(app.notification_ui.lifecycle_read, Some(first));
-    drop(app.update_notifications(Action::LifecycleResolved {
-        generation: first + 1,
-        result: Err(LifecycleReadError::Unavailable),
-    }));
-    assert_eq!(app.notification_ui.lifecycle_read, Some(first));
-    drop(app.update_notifications(Action::LifecycleResolved {
-        generation: first,
-        result: Ok(exact_notice_page(id, sequence)),
-    }));
-    assert!(app.notification_ui.lifecycle_read.is_none());
-    assert_eq!(app.durable.cards, cards);
-    assert!(!app.notification_ui.acknowledged_for_test(notice));
-    drop(app.update_notifications(Action::Activated(Target::Automation { id, sequence })));
-    let retry = app.notification_ui.lifecycle_read.unwrap();
-    assert_ne!(retry, first);
-    assert_eq!(
-        app.notification_ui
-            .lifecycle_activation
-            .as_ref()
-            .unwrap()
-            .generation,
-        retry
-    );
-    drop(app.update_notifications(Action::LifecycleResolved {
-        generation: first,
-        result: Err(LifecycleReadError::Unavailable),
-    }));
-    assert_eq!(app.notification_ui.lifecycle_read, Some(retry));
-    drop(app.update_notifications(Action::LifecycleResolved {
-        generation: retry,
-        result: Ok(exact_notice_page(id, sequence)),
-    }));
-    assert!(app.notification_ui.lifecycle_read.is_none());
-    assert!(
-        app.durable
-            .cards
-            .iter()
-            .any(|card| card.kind == CardKind::Automations)
-    );
-    assert!(!app.notification_ui.acknowledged_for_test(notice));
 }
 
 /// A window that works with a device asks this computer's desktop for the

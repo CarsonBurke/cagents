@@ -54,10 +54,26 @@ impl Fixture {
     }
 
     fn remove(&self, left: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+        self.remove_with(left, || Ok(()))
+    }
+
+    fn remove_with(
+        &self,
+        left: impl FnOnce(&Path) -> Result<(), String>,
+        before_decide: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
         let target =
             FencedTarget::capture(&self.repository, &self.worktree, Some("feature".into()))?;
         let service = crate::repository::RepositoryService::system("git");
-        remove_fenced_checkout(target, || survey(&self.worktree), left, true, &service).map(drop)
+        remove_fenced_checkout(
+            target,
+            || survey(&self.worktree),
+            left,
+            before_decide,
+            true,
+            &service,
+        )
+        .map(drop)
     }
 
     /// Stops as a killed daemon does, holding Git's locks, `after` some steps.
@@ -225,6 +241,115 @@ fn a_write_after_the_check_puts_the_worktree_back() {
 }
 
 #[test]
+fn before_decide_runs_only_after_checks_and_before_deciding() {
+    isolated!("before_decide_runs_only_after_checks_and_before_deciding");
+    let fixture = Fixture::new();
+    let called = std::cell::Cell::new(false);
+
+    // Dirty worktree rejected before `set_aside`.
+    let target = FencedTarget::capture(
+        &fixture.repository,
+        &fixture.worktree,
+        Some("feature".into()),
+    )
+    .unwrap();
+    let service = crate::repository::RepositoryService::system("git");
+    let error = remove_fenced_checkout(
+        target,
+        || survey(&fixture.worktree),
+        |_| Ok(()),
+        || {
+            called.set(true);
+            Ok(())
+        },
+        false,
+        &service,
+    )
+    .unwrap_err();
+    assert!(error.contains("changed or untracked"), "{error}");
+    assert!(!called.get());
+    fixture.assert_whole();
+
+    // `left` refusal after `set_aside`.
+    let error = fixture
+        .remove_with(
+            |_| Err("in use".into()),
+            || {
+                called.set(true);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error, "in use");
+    assert!(!called.get());
+    fixture.assert_whole();
+
+    // `survey` detects a write after `set_aside` and `left`.
+    let error = fixture
+        .remove_with(
+            |aside| {
+                fs::write(aside.join("kept/ignored.txt"), "longer").unwrap();
+                Ok(())
+            },
+            || {
+                called.set(true);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error, WRITTEN_MEANWHILE);
+    assert!(!called.get());
+    fs::write(fixture.worktree.join("kept/ignored.txt"), "mine").unwrap();
+    fixture.assert_whole();
+
+    let has_undecided_record = || {
+        let mut entries = fs::read_dir(records(&fixture.common))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>();
+        assert_eq!(entries.len(), 1);
+        let bytes = fs::read(entries.pop().unwrap()).unwrap();
+        assert!(bytes.ends_with(b"\n"));
+        assert!(!bytes.ends_with(DECIDED));
+    };
+
+    // Refusing inside `before_decide` puts the worktree back without deciding.
+    let error = fixture
+        .remove_with(
+            |_| Ok(()),
+            || {
+                called.set(true);
+                assert!(!fixture.worktree.exists());
+                has_undecided_record();
+                Err("cannot record".into())
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error, "cannot record");
+    assert!(called.get());
+    fixture.assert_whole();
+
+    // Successful removal runs `before_decide` after `left` and before deciding.
+    let order = std::cell::RefCell::new(Vec::new());
+    fixture
+        .remove_with(
+            |_| {
+                order.borrow_mut().push("left");
+                Ok(())
+            },
+            || {
+                order.borrow_mut().push("before_decide");
+                assert!(!fixture.worktree.exists());
+                has_undecided_record();
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(*order.borrow(), ["left", "before_decide"]);
+    fixture.assert_gone();
+}
+
+#[test]
 fn an_interrupted_removal_is_undone_until_it_was_decided() {
     isolated!("an_interrupted_removal_is_undone_until_it_was_decided");
     let fixture = Fixture::new();
@@ -251,6 +376,25 @@ fn an_interrupted_removal_is_undone_until_it_was_decided() {
     });
     recover(&fixture.common);
     fixture.assert_gone();
+}
+
+/// Whoever clears abandoned locks holds one for as long as it takes to remove
+/// it, and Git can make the next one right afterwards.
+#[test]
+fn a_lock_that_something_holds_is_not_released() {
+    isolated!("a_lock_that_something_holds_is_not_released");
+    let fixture = Fixture::new();
+    fixture.interrupted(|_| {});
+    let lock = fixture.common.join("worktrees/linked/HEAD.lock");
+    let other = File::open(&lock).unwrap();
+    assert!(try_lock(&other).unwrap());
+    recover_now(&fixture.common);
+    assert!(lock.exists() && !fixture.settled());
+
+    drop(other);
+    recover_now(&fixture.common);
+    assert!(!lock.exists());
+    fixture.assert_whole();
 }
 
 #[test]
@@ -448,6 +592,36 @@ fn a_survey_can_be_given_up() {
 }
 
 #[test]
+fn a_survey_passes_over_what_is_deleted_meanwhile() {
+    // The file goes once it is listed, the folder before it is opened.
+    for (folder, at) in [(false, 2), (true, 3)] {
+        let root = tempfile::tempdir().unwrap();
+        let gone = root.path().join("gone");
+        if folder {
+            fs::create_dir(&gone).unwrap();
+        } else {
+            fs::write(&gone, "").unwrap();
+        }
+        let asked = std::cell::Cell::new(0);
+        survey_while(root.path(), SystemTime::now(), || {
+            asked.set(asked.get() + 1);
+            if asked.get() == at {
+                if folder {
+                    fs::remove_dir(&gone).unwrap();
+                } else {
+                    fs::remove_file(&gone).unwrap();
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(!gone.exists());
+    }
+    let missing = tempfile::tempdir().unwrap().path().join("missing");
+    survey(&missing).unwrap_err();
+}
+
+#[test]
 fn a_worktree_that_was_being_made_goes_unless_it_is_whole() {
     isolated!("a_worktree_that_was_being_made_goes_unless_it_is_whole");
     let fixture = Fixture::new();
@@ -544,6 +718,32 @@ fn taking_back_a_worktree_can_be_cut_short_too() {
     }
 }
 
+/// Git goes on when the daemon that started it is killed.
+#[test]
+fn what_a_running_git_still_works_on_is_not_ended() {
+    isolated!("what_a_running_git_still_works_on_is_not_ended");
+    let fixture = Fixture::new();
+    let mut git = None;
+    let aside = fixture.interrupted(|removal| {
+        removal.set_aside().unwrap();
+        let command = CommandSpec::new("/bin/sh").args(["-c", "read line"]);
+        let mut command = removal
+            .to_share()
+            .shared_with(command)
+            .unwrap()
+            .to_command();
+        git = Some(command.stdin(std::process::Stdio::piped()).spawn().unwrap());
+    });
+    recover(&fixture.common);
+    assert!(aside.is_dir() && !fixture.worktree.exists());
+
+    let mut git = git.unwrap();
+    git.stdin.take().unwrap().write_all(b"done\n").unwrap();
+    git.wait().unwrap();
+    fixture.recover();
+    fixture.assert_whole();
+}
+
 #[test]
 fn a_worktree_someone_already_uses_stays_as_it_is() {
     isolated!("a_worktree_someone_already_uses_stays_as_it_is");
@@ -552,11 +752,11 @@ fn a_worktree_someone_already_uses_stays_as_it_is() {
     let error = make_whole(
         &fixture.repository,
         &made,
-        |lock| {
+        |lock, _| {
             fixture.make(lock);
             fs::write(made.join("mine"), "mine").map_err(|error| error.to_string())
         },
-        |_| panic!("nothing is written in there"),
+        |_, _| panic!("nothing is written in there"),
     )
     .unwrap_err();
     assert!(error.contains("Something wrote"), "{error}");
@@ -587,11 +787,11 @@ fn a_worktree_git_could_not_finish_making_leaves_nothing() {
         let error = make_whole(
             &fixture.repository,
             &made,
-            |lock| {
+            |lock, _| {
                 cut_short(lock, missing);
                 Err("stopped".into())
             },
-            |_| panic!("there is nothing to fill"),
+            |_, _| panic!("there is nothing to fill"),
         );
         assert_eq!(error, Err("stopped".into()));
         fixture.recover();
@@ -687,7 +887,8 @@ fn files_stay_unless_the_record_says_that_they_go() {
     fs::write(aside.join("notes.txt"), "all").unwrap();
     removal.undecide().unwrap();
     // The disk takes no more writes.
-    removal.file = File::open(records(&fixture.common).join(id.to_string())).unwrap();
+    let record = records(&fixture.common).join(id.to_string());
+    removal.file = Arc::new(File::open(record).unwrap());
     let error = removal.give_up(&made, "stopped".into());
     assert!(
         error.starts_with("stopped. What was made is left"),
@@ -962,7 +1163,7 @@ fn a_folder_that_cannot_go_back_keeps_its_record_unless_it_was_to_go() {
         let (id, aside) = (removal.id, removal.aside());
         let record = records(&fixture.common).join(id.to_string());
         // Nothing more can be written to it, nor can the folder go back.
-        removal.file = File::open(&record).unwrap();
+        removal.file = Arc::new(File::open(&record).unwrap());
         fs::create_dir(&fixture.worktree).unwrap();
         fs::write(fixture.worktree.join("later.txt"), "later").unwrap();
         let told = removal.put_back("stopped");
@@ -999,8 +1200,8 @@ fn a_lock_that_cannot_be_read_is_named_and_leaves_no_records() {
         let error = make_whole(
             &fixture.repository,
             &made,
-            |_| panic!("it couldn't be told apart"),
-            |_| panic!("there is nothing to fill"),
+            |_, _| panic!("it couldn't be told apart"),
+            |_, _| panic!("there is nothing to fill"),
         )
         .unwrap_err();
         assert!(error.contains(mark.to_str().unwrap()), "{error}");

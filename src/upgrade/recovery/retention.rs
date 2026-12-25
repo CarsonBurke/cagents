@@ -49,6 +49,7 @@ fn exceptional_checkpoint(name: &str) -> bool {
             "daemon-upgrade.abandoned.",
             "daemon-upgrade.stopped.",
             "daemon-upgrade.interrupted-setup.",
+            "daemon-upgrade.lost-terminal.",
         ]
         .iter()
         .any(|prefix| {

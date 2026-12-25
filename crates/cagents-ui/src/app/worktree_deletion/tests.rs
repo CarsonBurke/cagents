@@ -671,12 +671,12 @@ fn a_lost_answer_is_settled_by_what_git_lists() {
 }
 
 /// A device from before reviews is asked the older question; this
-/// computer's own service has to be restarted instead.
+/// computer's own service has to be updated instead.
 #[test]
 fn a_service_from_before_reviews_is_asked_what_it_understands() {
     use crate::device_service::worktree_removal::CheckResult;
     let outdated = review_with(&subject(), |_| Ok(None), |_, _| panic!("not a device"));
-    assert_eq!(outdated, Answer::Refused(OUTDATED_SERVICE.into()));
+    assert_eq!(outdated, Answer::Refused(outdated_service()));
 
     let device = Subject {
         device_main: Some("/repo".into()),
@@ -811,6 +811,45 @@ fn stays(notice: TransientNotice) -> bool {
     log.next_expiry().is_none()
 }
 
+/// A clean worktree of which a discarded file is kept.
+fn with_discards() -> Review {
+    let mut review = inspected(|_, _| {});
+    if let Content::Inspected(inspection) = review.content {
+        review.content = Content::WithDiscards {
+            inspection,
+            discarded: "It keeps 1 discarded file, draft, which can't be put back afterwards."
+                .into(),
+        };
+    }
+    review
+}
+
+/// Nor may a Delete pressed before the review came in go ahead.
+#[test]
+fn discarded_files_kept_for_undo_are_told_as_lost() {
+    let review = with_discards();
+    for telling in [
+        Telling::Listed,
+        Telling::Alone {
+            branch_offered: false,
+        },
+    ] {
+        assert_eq!(
+            consequences(&review, telling),
+            Consequences {
+                kept: vec!["The branch feature is kept.".into()],
+                lost: vec![
+                    "It keeps 1 discarded file, draft, which can't be put back afterwards.".into()
+                ],
+            }
+        );
+    }
+    let answer = Answer::Reviewed(Arc::new(review));
+    assert!(nothing_to_show(&Answer::clean()));
+    assert!(!nothing_to_show(&answer));
+    assert!(answer.consent(false).is_some());
+}
+
 /// The total never promises a branch to commits that have none, and never
 /// passes over a folder that may only be on a disk that isn't connected.
 #[test]
@@ -839,7 +878,7 @@ fn a_group_totals_what_each_member_loses() {
         },
         ..ignoring.clone()
     };
-    let total = |reviews: &[Review]| group_consequences(reviews.iter());
+    let total = |reviews: &[Review]| group_consequences(reviews.iter(), 0);
     assert_eq!(
         total(&[unpushed(Some("feature")), unpushed(None), ignoring]),
         Consequences {
@@ -853,11 +892,21 @@ fn a_group_totals_what_each_member_loses() {
         }
     );
     assert_eq!(
+        total(&[with_discards()]).lost,
+        [
+            "1 of these worktrees has discarded files that Undo can't put back afterwards, named above."
+        ]
+    );
+    assert_eq!(
         total(&[missing.clone(), missing.clone()]).lost,
         [
             "The folders of 2 of these worktrees aren't there. If you moved one or its disk isn't \
              connected, cancel."
         ]
+    );
+    assert_eq!(
+        group_consequences([].into_iter(), 2).lost,
+        ["2 of these worktrees have work still open as a candidate, named above."]
     );
     assert!(
         consequences(&missing, Telling::Listed)
@@ -1016,4 +1065,113 @@ fn only_a_lock_an_interrupted_creation_left_is_cleared_for_a_deletion() {
         .unwrap();
     assert_eq!(ask().refusal(), None);
     assert!(!marker.exists());
+}
+
+/// Two candidates filed from one worktree: it can go with both, and not with
+/// one alone, while a person who chose the worktree itself is told of them.
+#[test]
+fn an_open_candidate_keeps_its_worktree_from_the_dismissal_of_another() {
+    use crate::candidates::State;
+    let candidate = |title: &str, worktree: &str| Candidate {
+        id: CandidateId::new_v4(),
+        title: title.into(),
+        description: String::new(),
+        project: "/repo/.git".into(),
+        worktree: worktree.into(),
+        branch: "feature".into(),
+        base_branch: "refs/heads/main".into(),
+        author: None,
+        created_ms: 100,
+        updated_ms: 100,
+        state: State::Open,
+        channel: None,
+        last_viewed_ms: None,
+        worktree_gone: false,
+        session_ended: false,
+    };
+    // Where `Answer::clean` was reviewed.
+    let open = [
+        candidate("Use a cache", "/repo/feature"),
+        candidate("Drop the cache", "/repo/feature"),
+        candidate("Elsewhere", "/repo/feature-2"),
+    ];
+    let judged =
+        |answer, cause: &Cause| beside_candidates(answer, &subject(), cause, || Ok(open.to_vec()));
+    let [first, second, _] = open.each_ref().map(|candidate| candidate.id);
+
+    let (kept, _) = judged(Answer::clean(), &Cause::Dismissal(vec![first]));
+    assert_eq!(kept.consent(false), None);
+    let refusal = kept.refusal().unwrap();
+    assert!(
+        refusal.contains("“Drop the cache” is still open"),
+        "{refusal}"
+    );
+    let both = Cause::Dismissal(vec![first, second]);
+    assert_eq!(judged(Answer::clean(), &both), (Answer::clean(), None));
+
+    let (answer, told) = judged(Answer::clean(), &Cause::Chosen);
+    assert_eq!(answer, Answer::clean(), "the person decides");
+    let told = told.unwrap();
+    assert!(told.contains("“Use a cache” and 1 more"), "{told}");
+    assert!(!told.contains("Dismiss"), "{told}");
+
+    // One filed from a repository inside the worktree is another project's.
+    let nested = Candidate {
+        project: "/repo/.git/modules/sub".into(),
+        ..candidate("Fix the submodule", "/repo/feature/sub")
+    };
+    let inside = || Ok(vec![nested.clone()]);
+    let (kept, _) = beside_candidates(Answer::clean(), &subject(), &both, inside);
+    let refusal = kept.refusal().unwrap();
+    assert!(refusal.contains("“Fix the submodule”"), "{refusal}");
+
+    // What already refuses is said as it is.
+    let refused = Answer::Refused("It is locked.".into());
+    assert_eq!(judged(refused.clone(), &both), (refused, None));
+    // What can't be ruled out keeps it from a dismissal alone.
+    let unknown =
+        |cause| beside_candidates(Answer::clean(), &subject(), cause, || Err("offline".into())).0;
+    assert_eq!(unknown(&Cause::Chosen), Answer::clean());
+    assert!(matches!(unknown(&both), Answer::Kept(reason) if reason.contains("offline")));
+
+    // Right before the deletion those dismissed are closed, so whatever is
+    // open then counts, whether it was filed since the review or its own
+    // dismissal failed.
+    let consent = Answer::clean().consent(false).unwrap();
+    let ensure =
+        |cause, open: Vec<Candidate>| ensure_unshared(&subject(), &consent, cause, || Ok(open));
+    assert_eq!(ensure(&both, vec![open[2].clone()]), Ok(()));
+    let failure = ensure(&both, vec![open[1].clone()]).unwrap_err();
+    assert!(
+        failure.reason.contains("“Drop the cache” is still open"),
+        "{failure:?}"
+    );
+    let failure = ensure(&both, vec![nested.clone()]).unwrap_err();
+    assert!(
+        failure.reason.contains("“Fix the submodule”"),
+        "{failure:?}"
+    );
+    // A disk that went away since the dismissal may come back.
+    let missing = Consent::Review {
+        review: Arc::new(Review {
+            content: Content::Missing {
+                branch: None,
+                token: "token".into(),
+            },
+            merged_pull_request: None,
+            unpushed: None,
+            sessions: Vec::new(),
+        }),
+        delete_branch: false,
+    };
+    let used = Candidate {
+        worktree: subject().path,
+        ..open[1].clone()
+    };
+    let failure = ensure_unshared(&subject(), &missing, &both, || Ok(vec![used])).unwrap_err();
+    assert!(failure.reason.contains("“Drop the cache”"), "{failure:?}");
+    assert_eq!(ensure(&Cause::Chosen, open.to_vec()), Ok(()));
+    let failure =
+        ensure_unshared(&subject(), &consent, &both, || Err("offline".into())).unwrap_err();
+    assert!(failure.reason.contains("offline"), "{failure:?}");
 }

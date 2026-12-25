@@ -1441,7 +1441,7 @@ fn completed_hidden_no_output_pty_uses_fresh_grid_metadata() {
     handle.shutdown().unwrap();
 }
 
-fn shell_session(script: &str) -> TerminalSession {
+pub(super) fn shell_session(script: &str) -> TerminalSession {
     let recipe = LaunchRecipe {
         unset_environment: Default::default(),
         program: "/bin/sh".into(),
@@ -1841,7 +1841,7 @@ fn fail_transcript_after_root_reap(detached_job: bool) {
 }
 
 /// The handle's screen as text, once it shows `needle`.
-fn wait_for_text(handle: &TerminalHandle, needle: &str) -> String {
+pub(super) fn wait_for_text(handle: &TerminalHandle, needle: &str) -> String {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
         let snapshot = handle.snapshot();
@@ -2827,6 +2827,10 @@ fn closing_a_terminal_running_something_as_another_user_asks_then_names_what_is_
         [(job, true)]
     );
     assert!(worker.child.exited_within(Duration::ZERO).unwrap());
+    assert!(
+        worker.published.root_exited.load(Ordering::Acquire),
+        "Unconfirmed close must publish root_exited once the root has exited"
+    );
     assert!(!worker.checked_shutdown && !worker.checked_close_started);
     assert!(!worker.published.input_order.lock().unwrap().cleanup_sealed);
 
@@ -2834,6 +2838,32 @@ fn closing_a_terminal_running_something_as_another_user_asks_then_names_what_is_
     close_processes::refuse_signals_for_test(None);
     assert_eq!(close(&mut worker, true), TerminalCloseResult::Closed);
     assert!(worker.checked_shutdown);
+}
+
+#[test]
+fn begin_checked_close_publishes_root_exited_when_already_exited() {
+    let (mut worker, _events) = capture_worker_for(LaunchRecipe {
+        program: "/bin/sh".into(),
+        arguments: vec!["-c".into(), "exit 0".into()],
+        working_directory: "/".into(),
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !worker.child.exited_within(Duration::ZERO).unwrap() {
+        assert!(Instant::now() < deadline, "root did not exit");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        !worker.published.root_exited.load(Ordering::Acquire),
+        "handle_child_exit has not run yet"
+    );
+    let result = worker.begin_checked_close(true, Instant::now() + Duration::from_secs(5), true);
+    assert!(matches!(result, CheckedClose::AwaitNaturalExit));
+    assert!(
+        worker.published.root_exited.load(Ordering::Acquire),
+        "begin_checked_close must publish root_exited immediately when already exited"
+    );
 }
 
 #[test]
@@ -4229,7 +4259,7 @@ fn scrolled_history_reuses_rows_across_output_and_refreshes_after_color_change_a
 }
 
 #[test]
-fn refused_carry_invalidates_an_independent_alternate_screen_viewport() {
+fn refused_carry_keeps_an_independent_alternate_screen_viewport() {
     let (mut worker, _) = capture_worker();
     worker.process_output(b"primary\x1b[?1049halternate".to_vec());
     present(&worker);
@@ -4237,10 +4267,12 @@ fn refused_carry_invalidates_an_independent_alternate_screen_viewport() {
     assert!(alternate.scroll.alternate_screen);
 
     carry_refusal(&mut worker).expect("there is no holder to detach into");
-    let primary = read_worker_viewport(&mut worker, Some(0), 5, true);
+    // The covered screen is read from a copy, so this one was never left.
+    let kept = read_worker_viewport(&mut worker, Some(0), 5, true);
     let uncached = read_worker_viewport(&mut worker, Some(0), 5, false);
-    assert!(!primary.scroll.alternate_screen);
-    assert_eq!(primary, uncached);
+    assert!(kept.scroll.alternate_screen);
+    assert_eq!(kept.lines, alternate.lines);
+    assert_eq!(kept, uncached);
     worker.run();
 }
 
@@ -5184,7 +5216,13 @@ fn shutdown_bounds_a_root_that_ignores_hangup_and_preserves_graceful_exit() {
             }
         }
         assert_eq!(&ready, b"ready");
-        let root = RootIdentity::capture(held.child.pid(), None, held.child.reaper()).unwrap();
+        let root = RootIdentity::capture(
+            held.child.pid(),
+            None,
+            held.child.reaper(),
+            held.child.freeze_scope().cloned(),
+        )
+        .unwrap();
         let started = std::time::Instant::now();
         let shutdown = || shutdown_child_exit(&held.child, Some(&root), &exits, false, budget);
         #[cfg(target_os = "macos")]
@@ -8460,4 +8498,327 @@ fn idle_handle() -> (TerminalHandle, Receiver<Command>) {
         }),
     };
     (handle, inbox)
+}
+
+#[test]
+fn completed_exit_is_populated_immediately_without_setting_completed_without_status() {
+    let session = shell_session("exit 7");
+    let handle = TerminalHandle::spawn(session, TerminalConfig::default(), |_| {}).unwrap();
+    let (done, completed) = crossbeam_channel::bounded(1);
+    handle.observe_completion(move || {
+        let _ = done.send(());
+    });
+    completed
+        .recv_timeout(crate::test_timing::EVENTUALLY)
+        .expect("terminal should complete");
+    assert!(handle.is_completed());
+    let exit = handle
+        .completed_exit()
+        .expect("completed_exit must be set before completed flag");
+    assert_eq!(exit.code, Some(7));
+    assert_eq!(exit.signal, None);
+    assert!(
+        handle.completed_without_status().is_none(),
+        "status-bearing exit must not populate completed_without_status"
+    );
+}
+
+#[test]
+fn carry_and_crash_replay_preserve_working_directory_and_detached_osc7_supersedes() {
+    // 1. Effects::retain_replay_metadata keeps coalesced Title and
+    // WorkingDirectoryChanged while dropping Bell, ClipboardWrite, and PtyWrite.
+    let mut effects = Effects::default();
+    effects.push(Effect::PtyWrite(b"\x1b[1;1R".to_vec()));
+    effects.push(Effect::Bell);
+    effects.push(Effect::ClipboardWrite(
+        ProgramClipboard::Standard,
+        "secret".into(),
+    ));
+    effects.push(Effect::Title("first".into()));
+    effects.push(Effect::WorkingDirectoryChanged);
+    effects.push(Effect::Title("final".into()));
+    effects.push(Effect::WorkingDirectoryChanged);
+    effects.retain_replay_metadata();
+    assert_eq!(effects.ordered.len(), 2);
+    assert!(matches!(effects.ordered[0], Effect::Title(ref title) if title == "final"));
+    assert!(matches!(
+        effects.ordered[1],
+        Effect::WorkingDirectoryChanged
+    ));
+
+    // 2. Planned carry emits WorkingDirectoryChanged (no Bell), and detached
+    // OSC 7 emitted while carried supersedes the pre-carry working directory.
+    let directory = tempdir().unwrap();
+    let socket = directory.path().join("holder.sock");
+    let first_dir = directory.path().join("first-dir");
+    let second_dir = directory.path().join("second-dir");
+    fs::create_dir(&first_dir).unwrap();
+    fs::create_dir(&second_dir).unwrap();
+    let gate = directory.path().join("gate");
+    let host = crate::file_url::host_name().unwrap_or_default();
+    let session = shell_session(&format!(
+        "printf '\\033]7;file://{host}{}\\007\\007before\\n'; \
+         while [ ! -f '{}' ]; do sleep 0.02; done; \
+         printf '\\033]7;file://{host}{}\\007after\\n'; \
+         read line",
+        first_dir.display(),
+        gate.display(),
+        second_dir.display(),
+    ));
+    let first = TerminalHandle::spawn(session.clone(), TerminalConfig::default(), |_| {}).unwrap();
+    wait_for_text(&first, "before");
+    first.carry(socket.clone()).unwrap();
+    // Emit the second OSC 7 while detached on the holder.
+    fs::write(&gate, b"go").unwrap();
+    thread::sleep(Duration::from_millis(120));
+
+    let config = TerminalConfig {
+        adoption: Some(socket),
+        ..TerminalConfig::default()
+    };
+    let second = TerminalHandle::spawn(session, config, |_| {}).unwrap();
+    wait_for_text(&second, "after");
+    let mut cwds = Vec::new();
+    let mut bells = 0;
+    for event in second.events().try_iter() {
+        match event {
+            TerminalEvent::WorkingDirectoryChanged(path) => cwds.push(path),
+            TerminalEvent::Bell => bells += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(bells, 0, "replayed bell must not fire again");
+    assert!(
+        cwds.contains(&first_dir),
+        "carry replay must emit pre-carry working directory: {cwds:?}"
+    );
+    assert_eq!(
+        cwds.last(),
+        Some(&second_dir),
+        "detached OSC 7 must supersede pre-carry directory: {cwds:?}"
+    );
+    second.shutdown().unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn parked_adoption_abort_leaves_shared_crash_history_untouched() {
+    if isolated_retirement_worker_case() {
+        return;
+    }
+    let proof = retirement_test_proof();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let mut source = shell_session("printf 'PARKED_BEFORE\\n'; read line");
+    source.continuity = crate::model::TerminalContinuity::DetachedSameBoot {
+        host_session_id: proof.host_session_id.clone(),
+        boot_id: proof.boot_id.clone(),
+        host_incarnation: proof.host_incarnation.clone(),
+    };
+    let recovery = crate::terminal::holder::Recovery {
+        source: source.clone(),
+        previous_sources: Vec::new(),
+        relaunches: Vec::new(),
+        options: crate::terminal::TerminalSpawnOptions::default(),
+        execution_environment: None,
+        execution_recipe: None,
+        archived_history: None,
+    };
+    let first = TerminalHandle::spawn(
+        source.clone(),
+        TerminalConfig {
+            holder_recovery: Some(recovery.clone()),
+            ..TerminalConfig::default()
+        },
+        |_| {},
+    )
+    .unwrap();
+    wait_for_text(&first, "PARKED_BEFORE");
+    first.preserve_for_restart().unwrap();
+
+    let socket = crate::terminal::holder::socket(&paths.directory.join("holders"), source.id);
+    // Prepare a parked worker, verify History was not mutated, then drop it
+    // without commit_start (aborted parked update).
+    let (_commands_tx, commands_rx) = command_channel(4);
+    let (events_tx, _) = crossbeam_channel::unbounded();
+    let published = Arc::new(PublishedState::new(false, Arc::new(|_| {})));
+    let prepared = Worker::prepare(
+        source.clone(),
+        TerminalConfig {
+            adoption: Some(socket.clone()),
+            holder_recovery: Some(recovery.clone()),
+            ..TerminalConfig::default()
+        },
+        None,
+        commands_rx,
+        events_tx,
+        published,
+        true,
+    )
+    .unwrap();
+    let history = match (&prepared.crash_history, &prepared.pending_crash_history) {
+        (Some(recorder), _) => Arc::clone(recorder.history()),
+        (
+            None,
+            Some(DeferredCrashHistory::Adopt(history) | DeferredCrashHistory::Rebase(history)),
+        ) => Arc::clone(history),
+        (None, None) => panic!("Linux registered holder must provide crash history"),
+    };
+    let written_before = history.written();
+    let available_before = history.available();
+    drop(prepared);
+    assert_eq!(history.written(), written_before);
+    assert_eq!(history.available(), available_before);
+
+    // A subsequent real adoption still succeeds and shows the original screen.
+    let second = TerminalHandle::spawn(
+        source,
+        TerminalConfig {
+            adoption: Some(socket),
+            holder_recovery: Some(recovery),
+            ..TerminalConfig::default()
+        },
+        |_| {},
+    )
+    .unwrap();
+    wait_for_text(&second, "PARKED_BEFORE");
+    second.shutdown().unwrap();
+}
+
+#[test]
+fn natural_exit_racing_shutdown_publishes_receipt_while_live_shutdown_does_not() {
+    if isolated_retirement_worker_case() {
+        return;
+    }
+    let proof = retirement_test_proof();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+
+    // Case 1: natural exit racing shutdown publishes `.closed` receipt.
+    // The brief background sleep holds the PTY open past root exit so
+    // `shutdown()` reliably races before natural completion finishes.
+    let mut natural_source = shell_session("(sleep 0.15) & printf 'DONE'; exit 0");
+    natural_source.continuity = crate::model::TerminalContinuity::DetachedSameBoot {
+        host_session_id: proof.host_session_id.clone(),
+        boot_id: proof.boot_id.clone(),
+        host_incarnation: proof.host_incarnation.clone(),
+    };
+    let natural_recovery = crate::terminal::holder::Recovery {
+        source: natural_source.clone(),
+        previous_sources: Vec::new(),
+        relaunches: Vec::new(),
+        options: crate::terminal::TerminalSpawnOptions::default(),
+        execution_environment: None,
+        execution_recipe: None,
+        archived_history: None,
+    };
+    let natural = TerminalHandle::spawn(
+        natural_source.clone(),
+        TerminalConfig {
+            holder_recovery: Some(natural_recovery),
+            ..TerminalConfig::default()
+        },
+        |_| {},
+    )
+    .unwrap();
+    let natural_record = natural.holder_identity().unwrap().clone();
+    let natural_holder = Arc::clone(
+        natural
+            .inner
+            .published
+            .original_holder_process
+            .get()
+            .unwrap(),
+    );
+    wait_for_retirement_fact(|| natural.root_exited());
+    natural.shutdown().unwrap();
+    assert!(
+        natural_holder
+            .wait_for_exit(Duration::from_secs(5))
+            .unwrap()
+    );
+    assert!(
+        crate::terminal::holder::cleanup::confirmed(&natural_source, &natural_record, &proof)
+            .unwrap(),
+        "natural exit racing shutdown must publish .closed receipt"
+    );
+
+    // Case 2: live daemon shutdown stays Request::Release and does NOT publish `.closed`.
+    let mut live_source = shell_session("printf 'ALIVE'; sleep 30");
+    live_source.continuity = crate::model::TerminalContinuity::DetachedSameBoot {
+        host_session_id: proof.host_session_id.clone(),
+        boot_id: proof.boot_id.clone(),
+        host_incarnation: proof.host_incarnation.clone(),
+    };
+    let live_recovery = crate::terminal::holder::Recovery {
+        source: live_source.clone(),
+        previous_sources: Vec::new(),
+        relaunches: Vec::new(),
+        options: crate::terminal::TerminalSpawnOptions::default(),
+        execution_environment: None,
+        execution_recipe: None,
+        archived_history: None,
+    };
+    let live = TerminalHandle::spawn(
+        live_source.clone(),
+        TerminalConfig {
+            holder_recovery: Some(live_recovery),
+            ..TerminalConfig::default()
+        },
+        |_| {},
+    )
+    .unwrap();
+    wait_for_text(&live, "ALIVE");
+    let live_record = live.holder_identity().unwrap().clone();
+    let live_holder = Arc::clone(live.inner.published.original_holder_process.get().unwrap());
+    live.shutdown().unwrap();
+    assert!(live_holder.wait_for_exit(Duration::from_secs(5)).unwrap());
+    assert!(
+        !crate::terminal::holder::cleanup::confirmed(&live_source, &live_record, &proof).unwrap(),
+        "live daemon shutdown must not publish .closed receipt"
+    );
+}
+
+#[test]
+fn try_command_rejects_input_after_pty_writer_failure() {
+    let (handle, inbox) = idle_handle();
+    handle
+        .inner
+        .published
+        .writer_failed
+        .store(true, Ordering::Release);
+    assert_eq!(handle.input(b"a".to_vec()), Err(TerminalSendError::Closed));
+    assert_eq!(
+        handle.paste("hello", PasteOrigin::Clipboard),
+        Err(TerminalSendError::Closed)
+    );
+    assert_eq!(
+        handle.key(KeyInput {
+            action: KeyAction::Press,
+            key: TerminalKey::Character('a'),
+            modifiers: KeyModifiers::default(),
+            text: Some("a".into()),
+            unshifted_codepoint: Some('a'),
+        }),
+        Err(TerminalSendError::Closed)
+    );
+    assert_eq!(
+        handle.mouse(MouseInput {
+            action: MouseAction::Press,
+            button: Some(MouseButton::Left),
+            modifiers: KeyModifiers::default(),
+            x: 0.0,
+            y: 0.0,
+            screen_width: 80,
+            screen_height: 24,
+            cell_width: 1,
+            cell_height: 1,
+            any_button_pressed: false,
+        }),
+        Err(TerminalSendError::Closed)
+    );
+    assert_eq!(handle.focus(true), Err(TerminalSendError::Closed));
+    assert!(inbox.is_empty());
+    // Non-input controls still pass.
+    assert!(handle.scroll_lines(-1).is_ok());
 }

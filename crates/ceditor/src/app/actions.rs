@@ -1506,6 +1506,17 @@ impl Editor {
                         tab.attachment.save_document(&mut self.lsp, &text);
                     }
                 }
+                LspIntent::FilesChanged(paths) => self.lsp.files_changed(&paths),
+                LspIntent::ConfirmRefactor { purpose, files } => {
+                    if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+                        tab.attachment.confirm_refactor(
+                            &mut self.lsp,
+                            &mut tab.runtime,
+                            purpose,
+                            &files,
+                        );
+                    }
+                }
                 LspIntent::Close => {
                     self.close_document(id);
                     if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id)
@@ -1689,6 +1700,20 @@ impl Editor {
     pub(super) fn continue_exit(&mut self) -> Task<Message> {
         if let Some(task) = self.block_close_if_carrying_edits(None) {
             return task;
+        }
+        // A save that began since the close was asked for counts as a file
+        // change below. It only has to land, and settling it comes back here.
+        let saving: Vec<CardId> = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.runtime.is_saving())
+            .map(|tab| tab.id)
+            .collect();
+        for id in saving {
+            if let Some(save) = self.close_after_save(id) {
+                self.decline_pending_launches();
+                return save;
+            }
         }
         if self.note_operation_recovery_close_blocked() {
             self.push_notice(

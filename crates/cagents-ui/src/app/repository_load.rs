@@ -6,7 +6,11 @@ use std::path::{Path, PathBuf};
 
 use crate::github::{GitHubAvailability, GitHubService};
 use crate::model::{Existence, ProjectId, ProjectKind, ProjectState, WorktreeState};
-use crate::repository::{CancellationToken, RepositoryInfo, RepositoryService};
+use crate::process::ProcessFailureKind;
+use crate::repository::{
+    CancellationToken, RepositoryError, RepositoryInfo, RepositoryService, StatusSnapshot,
+    WorktreeRecord,
+};
 use crate::sidebar::{SidebarDataState, SidebarModel, SidebarProject};
 
 use super::worktree_pr_refresh::LoadedRepository;
@@ -247,29 +251,58 @@ pub(super) fn discover_checkout_error(
         DiscoverError::RunGit { .. } => {
             RepositoryLoadError::with_cause(format!("Could not run Git to inspect {shown}"), cause)
         }
-        DiscoverError::InvalidGitPath(_)
-        | DiscoverError::ResolveGitDirectory { .. }
-        | DiscoverError::GitDiscoveryFailed { .. } => {
+        DiscoverError::InvalidGitPath(_) | DiscoverError::GitDiscoveryFailed { .. } => {
             RepositoryLoadError::with_cause(unread_repository(&shown), cause)
         }
         DiscoverError::ReadFolder { path, error } => RepositoryLoadError::with_cause(
             project_path_error(&path, Some(ProjectKind::Folder), error),
             cause,
         ),
-        DiscoverError::InspectPath { error, .. } => {
-            // Keep internal marker probe paths (`HEAD`, `objects`, `refs`, `.git`)
-            // in `cause`, reporting the user's selected checkout in the summary.
-            let summary = match error.kind() {
-                std::io::ErrorKind::PermissionDenied => {
-                    format!(
-                        "Your account isn't allowed to read all of {shown}. Change its permissions, then try again."
-                    )
-                }
-                _ => unread_repository(&shown),
-            };
-            RepositoryLoadError::with_cause(summary, cause)
+        DiscoverError::InspectPath { path, error } => {
+            let folder = path.parent().unwrap_or(&path);
+            RepositoryLoadError::with_cause(uninspected_folder(folder, &shown, &error), cause)
         }
+        DiscoverError::ResolveGitDirectory { key, error } => RepositoryLoadError::with_cause(
+            uninspected_folder(Path::new(&key), &shown, &error),
+            cause,
+        ),
     }
+}
+
+/// Why something that Git needs in `folder` couldn't be read, for the project
+/// at `shown`. The path itself (`HEAD`, `objects`, `refs`) is for the cause.
+fn uninspected_folder(folder: &Path, shown: &str, error: &std::io::Error) -> String {
+    let closed = display_path(repository_folder(folder));
+    match error.kind() {
+        _ if kept_out_by_mac(error) => allow_on_mac(&closed),
+        std::io::ErrorKind::PermissionDenied => format!(
+            "Your account isn't allowed to read all of {closed}. Change its permissions, then try again."
+        ),
+        _ => unread_repository(shown),
+    }
+}
+
+/// The folder a person knows the repository by that keeps metadata in
+/// `folder`: the checkout around a `.git`, or else the Git directory, such as a
+/// bare repository's, rather than what it keeps for one linked worktree.
+fn repository_folder(folder: &Path) -> &Path {
+    if let Some(metadata) = folder
+        .ancestors()
+        .find(|ancestor| ancestor.file_name().is_some_and(|name| name == ".git"))
+    {
+        return crate::workspace_model::primary_checkout(metadata);
+    }
+    folder
+        .parent()
+        .filter(|worktrees| {
+            worktrees
+                .file_name()
+                .is_some_and(|name| name == "worktrees")
+        })
+        .and_then(Path::parent)
+        // A project can be in a folder of that name too.
+        .filter(|repository| repository.join("HEAD").symlink_metadata().is_ok())
+        .unwrap_or(folder)
 }
 
 /// The command Git gives, quoted for a shell, to read a folder another user
@@ -311,6 +344,18 @@ pub(super) fn missing_root(repository: &Path) -> Option<std::io::Error> {
         .filter(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
+/// What macOS answers for a folder its privacy settings protect, where
+/// changing the folder's permissions wouldn't help.
+fn kept_out_by_mac(error: &std::io::Error) -> bool {
+    cfg!(target_os = "macos") && error.raw_os_error() == Some(libc::EPERM)
+}
+
+fn allow_on_mac(shown: &str) -> String {
+    format!(
+        "Your Mac may be keeping cagents out of {shown}. Allow it in System Settings, under Privacy & Security, Files and Folders, then try again."
+    )
+}
+
 pub(super) fn project_path_error(
     path: &Path,
     kind: Option<ProjectKind>,
@@ -326,11 +371,7 @@ pub(super) fn project_path_error(
         std::io::ErrorKind::NotFound => format!(
             "{shown} isn't there. If it's on another drive, connect the drive, then try again."
         ),
-        // What macOS answers for a folder its privacy settings protect, where
-        // changing the folder's permissions wouldn't help.
-        _ if cfg!(target_os = "macos") && error.raw_os_error() == Some(libc::EPERM) => format!(
-            "Your Mac may be keeping cagents out of {shown}. Allow it in System Settings, under Privacy & Security, Files and Folders, then try again."
-        ),
+        _ if kept_out_by_mac(&error) => allow_on_mac(&shown),
         std::io::ErrorKind::PermissionDenied => {
             format!(
                 "Your account isn't allowed to read {shown}. Change its permissions, then try again."
@@ -351,11 +392,33 @@ pub(super) fn load_repository(
     let repository = loaded.repository.as_ref().expect("a Git project");
     (loaded.github, loaded.review_binding) = load_repository_github(
         repository,
+        &loaded.worktrees,
         &GitHubService::system("gh"),
         false,
         &cancellation,
     );
     Ok(loaded)
+}
+
+/// What the account may not read, for a Git that ran into it at `directory`.
+fn closed_to_git(
+    directory: &Path,
+    error: &RepositoryError,
+) -> Option<crate::project_location::DiscoverError> {
+    let RepositoryError::Process(failure) = error else {
+        return None;
+    };
+    let stopped = match failure.kind {
+        ProcessFailureKind::Spawn => true,
+        // A folder of another user's needs their trust before permissions.
+        ProcessFailureKind::Exit => {
+            !String::from_utf8_lossy(&failure.stderr).contains("detected dubious ownership")
+        }
+        _ => false,
+    };
+    stopped
+        .then(|| crate::project_location::closed_to_account(directory))
+        .flatten()
 }
 
 pub(super) fn load_repository_checkout(
@@ -378,7 +441,15 @@ pub(super) fn load_repository_checkout(
         .discover(&directory, cancellation)
         .map_err(|error| {
             tracing::debug!(path = %directory.display(), %error, "Git discovery failed");
-            unread_repository(&shown)
+            closed_to_git(&directory, &error).map_or_else(
+                || match error {
+                    crate::repository::RepositoryError::NoWorkTree { .. } => format!(
+                        "cagents can't find this project's main folder, only {shown}, where Git keeps its data. Open the main folder as a project to bring it back."
+                    ),
+                    _ => unread_repository(&shown),
+                },
+                |closed| discover_checkout_error(&directory, closed).summary,
+            )
         })?;
     let mut records = service
         .list_worktrees(&repository.common_dir, cancellation)
@@ -399,13 +470,25 @@ pub(super) fn load_repository_checkout(
         // The local Git worker reads status once the watcher is registered.
         .map(|worktree| (worktree, None))
         .collect::<Vec<_>>();
-    let head_repositories = worktrees
+    let branches = worktrees
         .iter()
         .filter_map(|(record, _)| {
             let branch = record.branch.as_deref()?.strip_prefix("refs/heads/")?;
-            let key = crate::github::worktree_head_repository(&record.path, branch, cancellation)?;
-            Some((record.id, key))
+            Some((record, branch))
         })
+        .collect::<Vec<_>>();
+    let head_repositories = crate::github::worktree_head_repositories(
+        &service,
+        &GitHubService::system("gh"),
+        branches
+            .iter()
+            .map(|(record, branch)| (record.path.as_path(), *branch)),
+        cancellation,
+    );
+    let head_repositories = branches
+        .iter()
+        .zip(head_repositories)
+        .filter_map(|((record, _), key)| Some((record.id, key?)))
         .collect();
     // A repository inside a checkout can still keep its files elsewhere.
     let named = match &primary {
@@ -455,6 +538,7 @@ pub(super) fn load_repository_checkout(
 /// reads both.
 pub(super) fn load_repository_github(
     repository: &RepositoryInfo,
+    worktrees: &[(WorktreeRecord, Option<StatusSnapshot>)],
     github: &GitHubService<impl crate::repository::ProcessExecutor>,
     revalidate: bool,
     cancellation: &CancellationToken,
@@ -472,9 +556,14 @@ pub(super) fn load_repository_github(
         };
     let mut binding =
         review_request_ui::RepositoryBinding::from_remotes(&repository.selected_path, &remotes);
+    let checked_out = worktrees
+        .iter()
+        .filter_map(|(record, _)| record.branch.as_deref()?.strip_prefix("refs/heads/"))
+        .collect::<Vec<_>>();
     let read = github.read_repository(
         &repository.selected_path,
         &remotes,
+        &checked_out,
         revalidate,
         cancellation,
     );

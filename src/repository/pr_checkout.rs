@@ -423,7 +423,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 return Err("The selected worktree belongs to a different repository".into());
             }
             let registered = self
-                .list_worktrees(&worktree.path, cancellation)
+                .list_checkouts(&worktree.path, cancellation)
                 .map_err(|error| error.to_string())?;
             let entry = registered
                 .iter()

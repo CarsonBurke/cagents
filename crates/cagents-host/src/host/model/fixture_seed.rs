@@ -60,7 +60,7 @@ pub(crate) fn seed_at(plan: &Plan, path: &Path) -> Result<Seeded, String> {
     // The seed holds the store alone, under the instance's lease, so its
     // schema cannot change between edits: check it once here rather than in
     // each of tens of thousands of transactions.
-    super::schema::require_current(&registry.db)?;
+    super::schema::require_current_with_cache(&registry.db, &registry.validated_schema_cookie)?;
     // Tens of thousands of single-edit transactions would otherwise each wait
     // for an fsync. Nothing reads the store until the seed exits, and the
     // checkpoint below makes the result durable, so the bytes are the same.
@@ -175,7 +175,15 @@ pub(crate) fn seed_at(plan: &Plan, path: &Path) -> Result<Seeded, String> {
 /// schema check `seed_at` already made once.
 fn seed_commit(registry: &mut Registry, edit: &ModelEdit) -> Result<(), String> {
     registry
-        .commit_delta(edit, None, None, None, |_, _| Ok(((), false, None)), false)
+        .commit_delta(
+            edit,
+            None,
+            None,
+            None,
+            |_, _| Ok(((), false, None)),
+            false,
+            false,
+        )
         .map(drop)
 }
 

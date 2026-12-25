@@ -23,6 +23,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent_execution::Lineage;
 
+mod directory;
+pub use directory::{
+    DeviceSessions, DirectoryRow, ElsewhereRow, MAX_DIRECTORY_BYTES, MAX_ROWS, RelayDirectory,
+    RelayNews, RelayWatch, RowOwner, RowState, Sessions, SessionsReply, plain_line,
+};
+
 /// The bytes of a link key, a nonce and a proof.
 pub const SECRET_BYTES: usize = 32;
 
@@ -253,7 +259,8 @@ pub const RELAY_WATCH: std::time::Duration = std::time::Duration::from_secs(120)
 /// the device records which of the computer's lineages it is. Mail left for it
 /// there goes to that computer: the computer's daemon keeps a connection open
 /// that proves itself with [`Relay::Authenticate`] and from then on may only
-/// relay, until it closes or the computer is forgotten. It
+/// relay, and be told which sessions the device has ([`RelayWatch`]), until
+/// it closes or the computer is forgotten. It
 /// [`Relay::Watch`]es for that mail, keeps what it is given, and only then
 /// [`Relay::Acknowledge`]s it, so mail lost on the way is given again and
 /// mail kept twice is kept once. Its sessions answer with [`Relay::Reply`].
@@ -403,17 +410,30 @@ pub fn peer_lineage(peer: uuid::Uuid, lineage: Lineage) -> Lineage {
     ))
 }
 
+/// Whether `lineage` is one [`peer_lineage`] made, whether or not its
+/// computer is still linked. A lineage of this computer's is the ID of its
+/// first session, which is a random UUID and so of another version. The ID of
+/// a later one, such as a recovered terminal's, can be of any: ask only of a
+/// lineage.
+pub fn is_peer_lineage(lineage: Lineage) -> bool {
+    let id = lineage.0.as_uuid();
+    id.get_version() == Some(uuid::Version::Custom) && id.get_variant() == uuid::Variant::RFC4122
+}
+
+/// What a person asked to allow agents on a device agrees to besides.
+const ALLOWING: &str = "That also lets agents here list the chats and terminals running there, whose titles can quote a first prompt.";
+
 /// The refusal a session gets when this computer has no link to `device`.
 pub fn unlinked(device: &str) -> String {
     format!(
-        "{device} is not linked to this computer, so sessions here cannot use it. A person can link it by running `cagents device link {device} --allow-agents` in a system terminal outside cagents."
+        "{device} is not linked to this computer, so sessions here cannot use it. A person can link it by running `cagents device link {device} --allow-agents` in a system terminal outside cagents. {ALLOWING}"
     )
 }
 
 /// The refusal a session gets when a person has not allowed agents on `device`.
 pub fn not_allowed(device: &str) -> String {
     format!(
-        "Agents on this computer are not allowed to use {device}. A person can allow it by running `cagents device allow-agents {device}` in a system terminal outside cagents."
+        "Agents on this computer are not allowed to use {device}. A person can allow it by running `cagents device allow-agents {device}` in a system terminal outside cagents. {ALLOWING}"
     )
 }
 
@@ -432,6 +452,8 @@ mod tests {
         assert_eq!(peer_lineage(first, session), peer_lineage(first, session));
         assert_ne!(peer_lineage(first, session), peer_lineage(second, session));
         assert_ne!(peer_lineage(first, session), session);
+        assert!(is_peer_lineage(peer_lineage(first, session)));
+        assert!(!is_peer_lineage(session));
     }
 
     #[test]

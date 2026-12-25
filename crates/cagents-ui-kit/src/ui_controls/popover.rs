@@ -594,7 +594,8 @@ thread_local! {
 /// Focuses `field`, of a surface that opens over the window, noting the
 /// control it takes the keyboard from for [`take_left`] to return it to. A
 /// menu that opened the surface has gone by now, and with it the item that had
-/// the keyboard, so then it is the menu's own opener.
+/// the keyboard, so then it is the menu's own opener. Text a click left the
+/// keyboard on is no place to return it to: nothing typed there goes anywhere.
 pub fn focus_from<T: Send + 'static>(field: widget::Id) -> iced::Task<T> {
     struct Leave {
         field: widget::Id,
@@ -610,6 +611,7 @@ pub fn focus_from<T: Send + 'static>(field: widget::Id) -> iced::Task<T> {
             state: &mut dyn operation::Focusable,
         ) {
             if state.is_focused()
+                && state.is_control()
                 && let Some(id) = id
                 && *id != self.field
             {
@@ -635,7 +637,7 @@ pub fn take_left() -> Option<widget::Id> {
 }
 
 /// Which control has the keyboard focus in any of the application's
-/// surfaces, if one with an identity does.
+/// surfaces, if one with an identity does. Selected text isn't a control.
 pub fn focused_control() -> iced::Task<Option<widget::Id>> {
     struct Focused(Option<widget::Id>);
     impl Operation<Option<widget::Id>> for Focused {
@@ -649,6 +651,7 @@ pub fn focused_control() -> iced::Task<Option<widget::Id>> {
             state: &mut dyn operation::Focusable,
         ) {
             if state.is_focused()
+                && state.is_control()
                 && let Some(id) = id
             {
                 self.0 = Some(id.clone());
@@ -1089,7 +1092,7 @@ fn popover_surface_style(theme: &cosmic::Theme) -> widget::container::Style {
         text_color: Some(component.on.into()),
         icon_color: Some(component.on.into()),
         border: iced::Border {
-            color: design::component_rule(theme),
+            color: design::elevated_border(theme),
             width: design::BORDER_WIDTH,
             radius: design::RADIUS_M.into(),
         },
@@ -2159,7 +2162,7 @@ pub fn popover_scroll<'a, Message: 'a>(
             design::scrollbar(),
         ))
         .height(Length::Shrink),
-        design::component_base,
+        design::floating_fill,
     ))
     .max_height(max_height)
     .into()
@@ -2245,6 +2248,25 @@ pub fn popover_item<'a, Message: Clone + 'a>(
         .padding([space::XS + space::XXS, space::S])
         .width(Length::Fill)
         .on_press(on_press)
+}
+
+/// A [`popover_item`] that can't be pressed now, with the `reason` in place of
+/// its description. The keyboard still stops on it, so a reader who steps
+/// through the menu hears what it holds and why this one waits. It takes the
+/// focus ring there: a menu's fill marks the row Enter takes.
+pub fn popover_item_unavailable<'a, Message: Clone + 'a>(
+    icon: impl Into<widget::icon::Handle>,
+    title: impl Into<Cow<'a, str>>,
+    reason: impl Into<Cow<'a, str>>,
+) -> widget::button::Button<'a, Message> {
+    let (title, reason) = (title.into(), reason.into());
+    widget::button::custom(item_body(icon.into(), title.clone(), reason.clone()))
+        .name(title)
+        .description(reason)
+        .class(crate::sidebar::sidebar_button_style(false))
+        .padding([space::XS + space::XXS, space::S])
+        .width(Length::Fill)
+        .focus_stop(true)
 }
 
 /// A [`popover_item`]'s icon, title and description.

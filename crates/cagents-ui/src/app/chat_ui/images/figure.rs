@@ -1382,11 +1382,13 @@ impl Shared {
         match (kind, shown) {
             (Kind::Local | Kind::Committed, Shown::Ready(handle, changed)) => {
                 let image = handle.id();
-                let preview = widget::button::custom(super::preview::image(handle))
-                    .class(crate::ui_controls::control_style(false, None))
-                    .padding(0)
-                    .name(name.clone())
-                    .on_press(action(Action::Figure(target, id, open)));
+                let preview = crate::interaction::a11y_target(
+                    widget::button::custom(super::preview::image(handle))
+                        .class(crate::ui_controls::control_style(false, None))
+                        .padding(0)
+                        .name(name.clone())
+                        .on_press(action(Action::Figure(target, id, open))),
+                );
                 let preview = crate::interaction::context_menu_lazy(
                     crate::interaction::tooltip(preview, name.clone()),
                     move || {

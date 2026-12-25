@@ -9,6 +9,8 @@
 use super::*;
 use crate::clone_recipe::{self, Source};
 
+mod kept;
+
 const ADDRESS_ID: &str = "start.clone-address";
 
 #[derive(Debug, Clone)]
@@ -46,6 +48,9 @@ impl std::fmt::Debug for Typed {
 #[derive(Debug)]
 pub(super) struct Form {
     address: Typed,
+    /// It may have held a password since it was last empty, and what is left
+    /// of one can look like an address.
+    held_secret: bool,
     /// The folder the new one goes in.
     parent: PathBuf,
     error: Option<&'static str>,
@@ -110,6 +115,7 @@ impl Cagents {
                         .unwrap_or_else(|| STARTING_DIRECTORY.clone());
                     self.start_ui.clone = Some(Form {
                         address: Typed::default(),
+                        held_secret: false,
                         parent,
                         error: None,
                     });
@@ -122,6 +128,8 @@ impl Cagents {
             }
             Action::Address(address) => {
                 if let Some(form) = &mut self.start_ui.clone {
+                    form.held_secret = !address.0.is_empty()
+                        && (form.held_secret || clone_recipe::may_hold_secret(&address.0));
                     form.address = address;
                     form.error = None;
                 }

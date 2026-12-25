@@ -1740,7 +1740,16 @@ fn notification_old_completion_preserves_current_question_topic_and_error_state(
             .contains("Updated B migration question")
     );
     assert_eq!(state.requests.len(), 1);
-    assert_eq!(state.requests[0].id, "71");
+    assert!(
+        state.requests[0]
+            .fields
+            .iter()
+            .any(|field| [&field.label, &field.description]
+                .iter()
+                .any(|text| text.contains("Updated B migration question"))),
+        "{:?}",
+        state.requests[0]
+    );
     assert!(state.error.is_none());
     assert_eq!(state.activity(), crate::agent::ActivityState::Question);
 }
@@ -2413,6 +2422,8 @@ fn an_adopted_turn_keeps_awaiting_its_outcome_after_scalar_idle() {
         json!({"id":"adopted","status":"inProgress","items":[]}),
     ));
     assert!(live.parent_turn_active);
+    // What an earlier client steered into it is not known, unlike none.
+    assert_eq!(adapter.unread_prompts(), chat::UnreadPrompts::Lost);
 
     let receive = |adapter: &mut Codex, method, params| {
         adapter
@@ -2435,6 +2446,8 @@ fn an_adopted_turn_keeps_awaiting_its_outcome_after_scalar_idle() {
     assert!(!live.turn_awaits_outcome);
     live.apply_step(receive(&mut adapter, "turn/completed", completion));
     assert_eq!(live.completions.len(), 1);
+    let none = chat::UnreadPrompts::Known(Vec::new());
+    assert_eq!(adapter.unread_prompts(), none);
 }
 
 #[test]
@@ -3089,7 +3102,7 @@ fn queue_started(adapter: &mut Codex, queue: &[&Value]) -> Option<String> {
     while let Some(id) = adapter
         .pending
         .iter()
-        .find(|(_, pending)| matches!(pending, Pending::QueueList))
+        .find(|(_, pending)| matches!(pending, Pending::QueueList(_)))
         .map(|(id, _)| serde_json::from_str::<Value>(id).unwrap())
     {
         let listed = adapter
@@ -3312,6 +3325,74 @@ fn a_message_queued_after_a_goal_is_stopped_between_turns_starts_the_queue() {
     assert_eq!(started.as_deref(), Some("older"));
 }
 
+fn goal_told(adapter: &mut Codex, status: &str) {
+    adapter
+        .receive(
+            json!({"method":"thread/goal/updated","params":{"threadId":"thread-exact","turnId":null,
+            "goal":{"threadId":"thread-exact","objective":"Fix the build","status":status}}}),
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_stop_between_a_goals_turns_leaves_the_queue_until_a_message_is_written() {
+    let (mut adapter, older) = turn_with_a_queue();
+    goal_told(&mut adapter, "active");
+    queue_turn(&mut adapter, "first", "completed");
+    let stop = adapter.interrupt_by_reader().unwrap();
+    assert_eq!(stop.writes.len(), 1);
+    assert_eq!(stop.writes[0]["method"], "thread/goal/set");
+    assert_eq!(stop.writes[0]["params"]["status"], "paused");
+    let answered = adapter
+        .receive(json!({"id":stop.writes[0]["id"],"result":{"goal":{"objective":"Fix the build","status":"paused"}}}))
+        .unwrap();
+    assert!(answered.writes.is_empty());
+    goal_told(&mut adapter, "paused");
+    adapter
+        .receive(json!({"method":"thread/queue/changed","params":{"threadId":"thread-exact"}}))
+        .unwrap();
+    assert!(queue_started(&mut adapter, &[&older]).is_none());
+
+    let (request, since) = queue_message(&mut adapter, "since");
+    adapter.receive(json!({"id":request,"result":{}})).unwrap();
+    let started = queue_started(&mut adapter, &[&older, &since]);
+    assert_eq!(started.as_deref(), Some("older"));
+}
+
+/// Stopped while Codex was still asked to go on with a goal a usage limit had
+/// ended, it is sent the message written since and not cagents' own.
+#[test]
+fn a_message_queued_after_a_stop_goes_in_place_of_a_goal_going_on() {
+    let (mut adapter, older) = turn_with_a_queue();
+    goal_told(&mut adapter, "usageLimited");
+    queue_turn(&mut adapter, "first", "failed");
+    let asked = adapter
+        .command(Command::Prompt {
+            text: chat::CONTINUE_PAST_LIMIT.into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Send,
+        })
+        .unwrap();
+    assert_eq!(asked.writes[0]["method"], "thread/goal/set");
+    let stop = adapter.interrupt_by_reader().unwrap();
+    assert_eq!(stop.writes[0]["params"]["status"], "paused");
+    let (request, since) = queue_message(&mut adapter, "since");
+    let queue = [&older, &since];
+    adapter.receive(json!({"id":request,"result":{}})).unwrap();
+    assert!(queue_started(&mut adapter, &queue).is_none());
+    let no_goal = json!({"code":-32600,"message":"cannot update goal: no goal exists"});
+    let refused = adapter
+        .receive(json!({"id":asked.writes[0]["id"],"error":no_goal}))
+        .unwrap();
+    assert!(refused.writes.is_empty());
+    assert!(queue_started(&mut adapter, &queue).is_none());
+    adapter
+        .receive(json!({"id":stop.writes[0]["id"],"error":no_goal}))
+        .unwrap();
+    let started = queue_started(&mut adapter, &queue);
+    assert_eq!(started.as_deref(), Some("older"));
+}
+
 /// The stop may have come before this connection.
 #[test]
 fn a_message_queued_after_reopening_a_stopped_chat_starts_its_queue() {
@@ -3390,7 +3471,7 @@ fn queue_start_taken(adapter: &mut Codex, queue: &[&Value]) {
     let start = adapter
         .pending
         .iter()
-        .find(|(_, pending)| matches!(pending, Pending::QueueStart))
+        .find(|(_, pending)| matches!(pending, Pending::QueueStart(..)))
         .map(|(id, _)| serde_json::from_str::<Value>(id).unwrap())
         .unwrap();
     adapter.receive(json!({"id":start,"result":{}})).unwrap();
@@ -3489,6 +3570,176 @@ fn a_message_after_a_goal_stop_goes_when_the_turn_ended_first() {
     let started = queue_started(&mut adapter, &[&since]);
     assert_eq!(started.as_deref(), Some("since"));
     queue_start_taken(&mut adapter, &[&since]);
+}
+
+/// Codex can begin the goal's next turn just before it takes up the stop, and
+/// announce it only after its answer.
+#[test]
+fn a_message_after_a_goal_stop_outlives_a_turn_announced_after_the_answer() {
+    for (turn_ended_first, queued_first) in [(true, false), (false, false), (false, true)] {
+        let mut adapter = adapter();
+        goal_told(&mut adapter, "active");
+        queue_turn(&mut adapter, "first", "inProgress");
+        let stop = adapter.interrupt_by_reader().unwrap();
+        if turn_ended_first {
+            queue_turn(&mut adapter, "first", "completed");
+        }
+        adapter
+            .receive(json!({"id":stop.writes[0]["id"],"result":{"goal":{"objective":"Fix the build","status":"paused"}}}))
+            .unwrap();
+        let queued = queued_first.then(|| queue_message(&mut adapter, "since"));
+        if !turn_ended_first {
+            queue_turn(&mut adapter, "first", "completed");
+        }
+        queue_turn(&mut adapter, "second", "inProgress");
+        let (request, since) = queued.unwrap_or_else(|| queue_message(&mut adapter, "since"));
+        adapter.receive(json!({"id":request,"result":{}})).unwrap();
+        assert!(queue_started(&mut adapter, &[&since]).is_none());
+        let shown = queue_turn_item(&mut adapter, "second", "reasoning");
+        assert_eq!(interrupted_turns(&shown), ["second"]);
+        queue_turn(&mut adapter, "second", "interrupted");
+        let started = queue_started(&mut adapter, &[&since]);
+        assert_eq!(
+            started.as_deref(),
+            Some("since"),
+            "turn ended first: {turn_ended_first}, queued first: {queued_first}"
+        );
+        queue_start_taken(&mut adapter, &[&since]);
+    }
+}
+
+/// Codex went on to its queue, so the stop says nothing of what is queued
+/// during that turn.
+#[test]
+fn a_goal_stop_is_over_once_a_message_starts_the_next_turn() {
+    let (mut adapter, older) = turn_with_a_queue();
+    goal_told(&mut adapter, "active");
+    let stop = adapter.interrupt_by_reader().unwrap();
+    adapter
+        .receive(json!({"id":stop.writes[0]["id"],"result":{"goal":{"objective":"Fix the build","status":"paused"}}}))
+        .unwrap();
+    queue_turn(&mut adapter, "first", "completed");
+    queue_turn(&mut adapter, "older", "inProgress");
+    let shown = queue_turn_item(&mut adapter, "older", "userMessage");
+    assert!(interrupted_turns(&shown).is_empty());
+    let (request, later) = queue_message(&mut adapter, "later");
+    adapter.receive(json!({"id":request,"result":{}})).unwrap();
+    // Something else ended it.
+    queue_turn(&mut adapter, "older", "interrupted");
+    adapter
+        .receive(json!({"method":"thread/queue/changed","params":{"threadId":"thread-exact"}}))
+        .unwrap();
+    assert!(queue_started(&mut adapter, &[&older, &later]).is_none());
+}
+
+/// The first stop's answer comes once the reader has stopped that message's
+/// turn too, and says nothing of what they wrote since.
+#[test]
+fn a_message_after_a_second_goal_stop_outlives_the_answer_to_the_first() {
+    let paused = json!({"goal":{"objective":"Fix the build","status":"paused"}});
+    let (mut adapter, _) = turn_with_a_queue();
+    goal_told(&mut adapter, "active");
+    let first = adapter.interrupt_by_reader().unwrap();
+    queue_turn(&mut adapter, "first", "completed");
+    queue_turn(&mut adapter, "older", "inProgress");
+    queue_turn_item(&mut adapter, "older", "userMessage");
+    let second = adapter.interrupt_by_reader().unwrap();
+    assert_eq!(second.writes[0]["method"], "thread/goal/set");
+    assert_eq!(interrupted_turns(&second), ["older"]);
+    let (request, since) = queue_message(&mut adapter, "since");
+    adapter.receive(json!({"id":request,"result":{}})).unwrap();
+    adapter
+        .receive(json!({"id":first.writes[0]["id"],"result":paused}))
+        .unwrap();
+    queue_turn(&mut adapter, "older", "interrupted");
+    assert!(queue_started(&mut adapter, &[&since]).is_none());
+    adapter
+        .receive(json!({"id":second.writes[0]["id"],"result":paused}))
+        .unwrap();
+    let started = queue_started(&mut adapter, &[&since]);
+    assert_eq!(started.as_deref(), Some("since"));
+    queue_start_taken(&mut adapter, &[&since]);
+}
+
+/// The goal went on later, so the stop says nothing of what is queued during
+/// the turn that began then.
+#[test]
+fn a_goal_stop_is_over_once_the_goal_goes_on() {
+    let mut adapter = adapter();
+    goal_told(&mut adapter, "active");
+    queue_turn(&mut adapter, "first", "inProgress");
+    let stop = adapter.interrupt_by_reader().unwrap();
+    adapter
+        .receive(json!({"id":stop.writes[0]["id"],"result":{"goal":{"objective":"Fix the build","status":"paused"}}}))
+        .unwrap();
+    goal_told(&mut adapter, "paused");
+    queue_turn(&mut adapter, "first", "completed");
+    // Another client resumes it.
+    goal_told(&mut adapter, "active");
+    queue_turn(&mut adapter, "second", "inProgress");
+    let shown = queue_turn_item(&mut adapter, "second", "reasoning");
+    assert!(interrupted_turns(&shown).is_empty());
+    let (request, later) = queue_message(&mut adapter, "later");
+    adapter.receive(json!({"id":request,"result":{}})).unwrap();
+    // Another client stops it.
+    queue_turn(&mut adapter, "second", "interrupted");
+    adapter
+        .receive(json!({"method":"thread/queue/changed","params":{"threadId":"thread-exact"}}))
+        .unwrap();
+    assert!(queue_started(&mut adapter, &[&later]).is_none());
+}
+
+/// Codex can go on to its queue, or begin another turn, just before it is asked
+/// to start a message. Nothing failed then, unlike with any other refusal.
+#[test]
+fn a_queued_message_codex_started_first_is_no_error() {
+    const BUSY: &str = "thread already has an active or pending turn";
+    for (by_reader, code, message, shown) in [
+        (false, -32600, "queued submission not found: older", false),
+        (false, -32600, "queued submission not found: another", true),
+        (false, -32603, "queued submission not found: older", true),
+        (false, -32600, BUSY, false),
+        (false, -32603, BUSY, true),
+        (false, -32600, "the database is locked", true),
+        (true, -32600, BUSY, true),
+        (true, -32600, "queued submission not found: older", true),
+    ] {
+        let (mut adapter, older) = turn_with_a_queue();
+        adapter.command(Command::Interrupt).unwrap();
+        let (request, since) = queue_message(&mut adapter, "since");
+        adapter.receive(json!({"id":request,"result":{}})).unwrap();
+        queue_turn(&mut adapter, "first", "interrupted");
+        let start = if by_reader {
+            let start = adapter
+                .command(Command::StartQueued { id: "older".into() })
+                .unwrap();
+            start.writes[0]["id"].clone()
+        } else {
+            let started = queue_started(&mut adapter, &[&older, &since]);
+            assert_eq!(started.as_deref(), Some("older"));
+            adapter
+                .pending
+                .iter()
+                .find(|(_, pending)| matches!(pending, Pending::QueueStart(..)))
+                .map(|(id, _)| serde_json::from_str::<Value>(id).unwrap())
+                .unwrap()
+        };
+        let refused = adapter
+            .receive(json!({"id":start,"error":{"code":code,"message":message}}))
+            .unwrap();
+        let error = refused
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Error { .. }));
+        assert_eq!(error, shown, "{message}, by reader: {by_reader}");
+        if shown {
+            continue;
+        }
+        // The message written since the stop still goes, but not into a turn
+        // that runs.
+        let started = queue_started(&mut adapter, &[&since]);
+        assert_eq!(started.as_deref(), (message != BUSY).then_some("since"));
+    }
 }
 
 /// The stop is given up, or nothing could be sent again. Its answer can still
@@ -3687,6 +3938,41 @@ fn a_message_queued_after_an_approval_is_cancelled_starts_the_queue() {
         queue_turn(&mut adapter, "first", "interrupted");
         assert_eq!(queue_started(&mut adapter, &queue).is_some(), starts);
     }
+}
+
+/// As after a Stop, the queue waits until the goal is known to be paused, or
+/// the message would set it going again.
+#[test]
+fn a_message_after_an_approval_is_cancelled_waits_for_the_goals_pause() {
+    let (mut adapter, older) = turn_with_a_queue();
+    adapter
+        .receive(
+            json!({"method":"thread/goal/updated","params":{"threadId":"thread-exact","turnId":null,
+            "goal":{"threadId":"thread-exact","objective":"Fix the build","status":"active"}}}),
+        )
+        .unwrap();
+    adapter
+        .receive(json!({"id":7,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread-exact","turnId":"first","itemId":"tool","command":"echo requested"}}))
+        .unwrap();
+    let request_id = adapter.requests.keys().next().unwrap().clone();
+    let stop = adapter
+        .command(Command::Answer {
+            request_id,
+            action: "cancel".into(),
+            answers: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(stop.writes[0]["method"], "thread/goal/set");
+    let (request, since) = queue_message(&mut adapter, "since");
+    let queue = [&older, &since];
+    adapter.receive(json!({"id":request,"result":{}})).unwrap();
+    queue_turn(&mut adapter, "first", "interrupted");
+    assert!(queue_started(&mut adapter, &queue).is_none());
+    adapter
+        .receive(json!({"id":stop.writes[0]["id"],"result":{"goal":{"objective":"Fix the build","status":"paused"}}}))
+        .unwrap();
+    let started = queue_started(&mut adapter, &queue);
+    assert_eq!(started.as_deref(), Some("older"));
 }
 
 #[test]
@@ -3974,8 +4260,27 @@ pub(super) fn adapter() -> Codex {
     Codex {
         idle_retirement: IdleRetirement::default(),
         goals: Default::default(),
+        named_turn: None,
         permission_mode: None,
+        confirmed_policy: Default::default(),
+        switch: None,
+        settling: None,
+        next_mode_told: None,
+        left_told: String::new(),
+        unarchives: false,
+        awaited_mode: None,
+        awaited_is_most: false,
+        recorded: None,
+        mode_left: None,
+        forks: Vec::new(),
+        restore: None,
         mode_unreported: None,
+        opening: None,
+        unconfirmed: None,
+        unloaded: false,
+        launch_mode: None,
+        launch_counts: None,
+        by_agent: false,
         cache_reading_total: 0,
         context_config: ContextConfig::default(),
         usage: None,
@@ -3984,7 +4289,10 @@ pub(super) fn adapter() -> Codex {
         thread: Some("thread-exact".into()),
         name_revision: 0,
         start: json!({}),
-        projects: None,
+        trust: None,
+        without_project: None,
+        chose_permissions: false,
+        project_notices: Vec::new(),
         alias: None,
         cwd: PathBuf::from("/tmp"),
         expected_home: std::fs::canonicalize("/tmp").unwrap(),
@@ -4054,6 +4362,8 @@ pub(super) fn adapter() -> Codex {
         closing: false,
         cursor: None,
         history_initialized: false,
+        renumbers_items: false,
+        live_turns: HashSet::new(),
         received_live_plan: false,
         history_loading: false,
         history_refresh: false,
@@ -4074,6 +4384,7 @@ pub(super) fn adapter() -> Codex {
         child_names: BTreeMap::new(),
         branch_points: Vec::new(),
         is_child: false,
+        began_here: false,
         child_failure: None,
         outage: None,
         reroute: None,
@@ -6163,6 +6474,44 @@ fn child_hydration_overflow_replays_live_frames_in_order() {
     }
 }
 
+/// A subagent's first turn can start while its transcript is being read, so
+/// that both the page and the waiting notifications hold its messages.
+#[test]
+fn an_older_child_turn_started_during_its_first_read_is_shown_once() {
+    let mut parent = adapter();
+    let mut state = chat::Snapshot::default();
+    let mut discovered = Step::default();
+    parent
+        .discover_child("child", &json!({"status":"running"}), &mut discovered)
+        .unwrap();
+    crate::chat::runtime::project_events_for_test(&mut state, discovered.events);
+    for frame in [
+        json!({"method":"turn/started","params":{"threadId":"child",
+            "turn":{"id":"turn","status":"inProgress","items":[]}}}),
+        json!({"method":"item/completed","params":{"threadId":"child","turnId":"turn",
+            "item":{"id":"msg_1","type":"agentMessage","text":"Looking"}}}),
+    ] {
+        assert!(parent.receive(frame).unwrap().events.is_empty());
+    }
+    let hydrated = parent
+        .receive(json!({"id":discovered.writes[0]["id"],"result":{
+            "thread":{"id":"child","status":{"type":"active"},"historyMode":"legacy"},
+            "initialTurnsPage":{"data":[
+                {"id":"turn","status":"inProgress","items":[
+                    {"id":"item-2","type":"agentMessage","text":"Looking"}]},
+                {"id":"before","status":"completed","items":[
+                    {"id":"item-1","type":"agentMessage","text":"Ready"}]}
+            ],"nextCursor":null}}}))
+        .unwrap();
+    crate::chat::runtime::project_events_for_test(&mut state, hydrated.events);
+    let rows: Vec<_> = state.subagents[0]
+        .items
+        .iter()
+        .map(|item| item.id.as_str())
+        .collect();
+    assert_eq!(rows, ["before/item-1", "turn/msg_1"]);
+}
+
 #[test]
 fn a_queue_removal_is_answered_as_removed_or_refused() {
     for (answer, removed) in [
@@ -6316,12 +6665,19 @@ fn queue_mutations_and_forks_use_exact_provider_identifiers() {
         .unwrap();
     assert_eq!(fork.writes[0]["params"]["lastTurnId"], "completed-turn");
     let fork_id = "f0e49307-af96-4edd-b23f-60b185fe4fea";
-    let response = adapter
+    let mut response = adapter
         .receive(json!({"id":fork.writes[0]["id"],"result":{"thread":{"id":fork_id}}}))
         .unwrap();
+    for method in ["thread/unsubscribe", "thread/archive", "thread/unarchive"] {
+        assert!(!response.events.contains(&Event::Forked(fork_id.into())));
+        assert_eq!(response.writes[0]["method"], method);
+        assert_eq!(response.writes[0]["params"], json!({"threadId":fork_id}));
+        response = adapter
+            .receive(json!({"id":response.writes[0]["id"],"result":{}}))
+            .unwrap();
+    }
     assert!(response.events.contains(&Event::Forked(fork_id.into())));
     assert_eq!(adapter.thread.as_deref(), Some("thread-exact"));
-    assert_eq!(response.writes[0]["method"], "thread/unsubscribe");
 }
 
 #[test]
@@ -8770,6 +9126,10 @@ fn codex_caps_pending_requests_across_the_parent_and_its_children() {
 #[test]
 fn permission_picker_updates_both_codex_policies() {
     let mut adapter = adapter();
+    // The account has no permission profile of its own.
+    adapter
+        .confirmed_policy
+        .config_read(&json!({"config":{}}), false);
     assert_eq!(
         adapter.capabilities().permission_modes,
         ["readOnly", "workspaceWrite", "yolo"]
@@ -9277,7 +9637,7 @@ fn account_notifications_are_forwarded_as_reports() {
 }
 
 #[test]
-fn joins_exact_thread_without_settings_or_history_overrides() {
+fn joins_exact_thread_without_the_launchs_model_or_history_overrides() {
     let directory = tempfile::tempdir().unwrap();
     let socket = directory.path().join("shared.sock");
     let _server = crate::descriptor::bind(&socket).unwrap();
@@ -9312,25 +9672,42 @@ fn joins_exact_thread_without_settings_or_history_overrides() {
         },
         draft_model: None,
     };
-    let (spec, mut adapter) = create(&launch).unwrap();
-    assert!(matches!(
-        spec.transport,
-        TransportSpec::UnixWebSocket { .. }
-    ));
-    let initialize = adapter.initialize().unwrap();
-    let step = adapter.receive(json!({"id":initialize.writes[0]["id"],"result":{"userAgent":"codex","codexHome":directory.path()}})).unwrap();
-    let resume = step
-        .writes
-        .iter()
-        .find(|frame| frame["method"] == "thread/resume")
+    for (saved, approval, sandbox) in [
+        // Nothing is saved or recorded, so the launch's mode counts: row A2 of
+        // the table in `resume_settings`.
+        (None, "never", "danger-full-access"),
+        // A mode kept for the chat comes before that: row A3.
+        (Some("readOnly"), "on-request", "read-only"),
+    ] {
+        let (spec, mut adapter) = create(&launch).unwrap();
+        assert!(matches!(
+            spec.transport,
+            TransportSpec::UnixWebSocket { .. }
+        ));
+        if let Some(mode) = saved {
+            adapter.await_permission_mode(mode);
+        }
+        let initialize = adapter.initialize().unwrap();
+        let step = adapter.receive(json!({"id":initialize.writes[0]["id"],"result":{"userAgent":"codex","codexHome":directory.path()}})).unwrap();
+        let step = answer_until_resume(
+            adapter.as_mut(),
+            step,
+            &json!({"result":{"config":{},"layers":[]}}),
+        )
         .unwrap();
-    assert_eq!(
-        resume["params"],
-        json!({"threadId":"thread-exact","excludeTurns":true,"initialTurnsPage":{"limit":20,"sortDirection":"desc","itemsView":"full"}})
-    );
-    let wrong =
-        adapter.receive(json!({"id":resume["id"],"result":{"thread":{"id":"tree-id-not-thread"}}}));
-    assert!(wrong.is_err());
+        let resume = step
+            .writes
+            .iter()
+            .find(|frame| frame["method"] == "thread/resume")
+            .unwrap();
+        assert_eq!(
+            resume["params"],
+            json!({"threadId":"thread-exact","excludeTurns":true,"initialTurnsPage":{"limit":20,"sortDirection":"desc","itemsView":"full"},"approvalPolicy":approval,"approvalsReviewer":"user","sandbox":sandbox})
+        );
+        let wrong = adapter
+            .receive(json!({"id":resume["id"],"result":{"thread":{"id":"tree-id-not-thread"}}}));
+        assert!(wrong.is_err());
+    }
 }
 
 #[test]
@@ -9419,32 +9796,91 @@ fn a_new_thread_takes_its_reasoning_effort_as_a_start_override() {
 /// the walk within one group grew by one skill per directory.
 #[test]
 fn a_catalog_split_across_directories_still_stops_at_the_cap() {
-    let mut adapter = adapter();
-    let initialize = adapter.initialize().unwrap();
-    let setup = adapter
-        .receive(json!({"id":initialize.writes[0]["id"],"result":{"userAgent":"codex","codexHome":"/tmp"}}))
-        .unwrap();
-    let list = setup
-        .writes
-        .iter()
-        .find(|frame| frame["method"] == "skills/list")
-        .unwrap();
     let data = (0..MAX_SKILLS * 2)
         .map(|group| json!({"skills":[{"name":format!("skill-{group}")}]}))
         .collect::<Vec<_>>();
-    let answered = adapter
-        .receive(json!({"id":list["id"],"result":{"data":data}}))
-        .unwrap();
-    let skills = answered
-        .events
-        .iter()
-        .find_map(|event| match event {
-            Event::Skills(skills) => Some(skills),
-            _ => None,
-        })
-        .unwrap();
+    let skills = listed(&mut adapter(), json!(data));
     assert_eq!(skills.len(), MAX_SKILLS);
     assert_eq!(skills[0].invocation, "$skill-0");
+}
+
+/// Answers what `asked` holds and all that follows, with `goal` for the read of
+/// the thread's goal and `config` for the configuration. Gives the methods that
+/// were asked for.
+fn opens_with(adapter: &mut Codex, asked: Step, goal: &Value, config: &Value) -> Vec<String> {
+    let mut asked = std::collections::VecDeque::from(asked.writes);
+    let mut methods = Vec::new();
+    while let Some(frame) = asked.pop_front() {
+        let method = frame["method"].as_str().unwrap_or_default();
+        methods.push(method.to_owned());
+        let mut reply = match method {
+            "thread/goal/get" => goal.clone(),
+            "thread/goal/set" => json!({"result":{"goal":{"objective":"Fix the build",
+                "status":frame["params"]["status"],"createdAt":7}}}),
+            "config/read" => config.clone(),
+            "thread/queue/list" => json!({"result":{"data":[],"nextCursor":null}}),
+            "thread/read" => json!({"result":{"thread":{"id":"thread-exact"}}}),
+            "thread/resume" => json!({"result":{
+                "thread":{"id":"thread-exact","canAcceptDirectInput":true,"status":{"type":"idle"}},
+                "approvalPolicy":"on-request","approvalsReviewer":"user",
+                "sandbox":{"type":"readOnly","networkAccess":false},"model":"model"}}),
+            "skills/list" => json!({"result":{"data":[]}}),
+            _ => continue,
+        };
+        reply["id"] = frame["id"].clone();
+        asked.extend(adapter.receive(reply).unwrap().writes);
+    }
+    methods
+}
+
+/// The goal is read before the thread is resumed, and the skills are asked for
+/// once that is over.
+#[test]
+fn a_thread_lists_its_skills_once_however_the_read_of_its_goal_ends() {
+    let config = json!({"result":{"config":{},"layers":[]}});
+    let error = json!({"error":{"code":-32600,"message":"no"}});
+    let none = json!({"result":{"goal":null}});
+    let active =
+        json!({"result":{"goal":{"objective":"Fix the build","status":"active","createdAt":7}}});
+    let connected = |adapter: &mut Codex| {
+        let initialize = adapter.initialize().unwrap();
+        adapter
+            .receive(json!({"id":initialize.writes[0]["id"],"result":{
+                "userAgent":"codex","codexHome":adapter.expected_home.clone()
+            }}))
+            .unwrap()
+    };
+    let count =
+        |methods: &[String], method: &str| methods.iter().filter(|asked| *asked == method).count();
+    for (goal, pauses) in [(&none, false), (&active, true), (&error, false)] {
+        let mut adapter = adapter();
+        adapter.await_permission_mode("readOnly");
+        let step = connected(&mut adapter);
+        let methods = opens_with(&mut adapter, step, goal, &config);
+        assert_eq!(count(&methods, "thread/goal/get"), 1, "{goal}");
+        assert_eq!(count(&methods, "thread/goal/set") > 0, pauses, "{goal}");
+        assert_eq!(count(&methods, "thread/resume"), 1, "{goal}");
+        assert_eq!(count(&methods, "skills/list"), 1, "{goal}");
+        assert!(adapter.ready, "{goal}");
+    }
+
+    // Without the configuration the thread is only shown. The mode chosen then
+    // loads it, which asks for the goal and the skills again.
+    let mut adapter = adapter();
+    let step = connected(&mut adapter);
+    let shown = opens_with(&mut adapter, step, &none, &error);
+    assert!(adapter.unloaded && adapter.ready);
+    assert_eq!(count(&shown, "thread/resume"), 0);
+    assert_eq!(count(&shown, "skills/list"), 1);
+    let step = adapter
+        .command(Command::SetPermissionMode {
+            mode: "readOnly".into(),
+        })
+        .unwrap();
+    let loaded = opens_with(&mut adapter, step, &none, &error);
+    assert!(!adapter.unloaded && adapter.ready);
+    assert_eq!(count(&loaded, "thread/resume"), 1);
+    assert_eq!(count(&loaded, "skills/list"), 1);
 }
 
 /// The skills a catalog lists, answered to a fresh adapter.
@@ -9453,6 +9889,9 @@ fn listed(adapter: &mut Codex, data: Value) -> Vec<Skill> {
     let setup = adapter
         .receive(json!({"id":initialize.writes[0]["id"],"result":{"userAgent":"codex","codexHome":"/tmp"}}))
         .unwrap();
+    // The goal comes first.
+    let config = json!({"result":{"config":{},"layers":[]}});
+    let setup = answer_until_resume(adapter, setup, &config).unwrap();
     let list = setup
         .writes
         .iter()
@@ -9791,6 +10230,12 @@ fn settled_indexed_declines_are_checked_on_the_actor_without_authorizing_work() 
         fn answer_declines(&self, id: &str, action: &str) -> bool {
             self.adapter.answer_declines(id, action)
         }
+        fn answer_lasts(&self, id: &str, action: &str) -> Option<bool> {
+            self.adapter.answer_lasts(id, action)
+        }
+        fn only_a_person_answers(&self, request: &chat::Request) -> Option<bool> {
+            self.adapter.only_a_person_answers(request)
+        }
         fn command(&mut self, command: Command) -> Result<Step, String> {
             let mut step = self.adapter.command(command)?;
             self.writes.lock().unwrap().append(&mut step.writes);
@@ -9833,7 +10278,6 @@ fn settled_indexed_declines_are_checked_on_the_actor_without_authorizing_work() 
             .unwrap();
         assert!(completed.events.iter().any(|event| matches!(event,
             Event::Execution { run: actual, event: crate::agent_execution::ProviderEvent::Finished { outcome: crate::notifications::Kind::Succeeded }} if *actual == run)));
-        let id = rpc_id(&json!("pending")).unwrap();
         let decline_index = decisions
             .as_array()
             .unwrap()
@@ -9881,7 +10325,10 @@ fn settled_indexed_declines_are_checked_on_the_actor_without_authorizing_work() 
             |_| {},
         )
         .unwrap();
-        // Command delivery is serialized after the initial snapshot.
+        // The conversation names the request itself, once the first step is in.
+        let id = crate::test_timing::wait_for("the request to be shown", || {
+            handle.requests().first().map(|request| request.id.clone())
+        });
         let answer = |action: String| Command::Answer {
             request_id: id.clone(),
             action,
@@ -9895,8 +10342,10 @@ fn settled_indexed_declines_are_checked_on_the_actor_without_authorizing_work() 
         );
         assert!(writes.lock().unwrap().is_empty());
         std::fs::remove_dir(&cwd).unwrap();
-        assert!(
-            handle.command(answer(accept)).is_err(),
+        let unapproved = handle.command(answer(accept)).unwrap_err();
+        assert_ne!(
+            unapproved,
+            chat::PROMPT_GONE,
             "authorization still requires its approved directory"
         );
         handle.decline_answer(answer(decline.clone())).unwrap();
@@ -10181,6 +10630,228 @@ fn paired_fork_rollout_preserves_completed_work_and_the_interrupted_turn() {
             }
         },
     );
+}
+
+/// The items of the page a saved conversation opens on, from a rollout of
+/// `records`.
+fn saved_page(thread: &str, records: &[Value]) -> Vec<Item> {
+    let home = tempfile::tempdir().unwrap();
+    let day = home.path().join("sessions/2026/12/18");
+    std::fs::create_dir_all(&day).unwrap();
+    let rollout: String = std::iter::once(&json!({"type":"session_meta","payload":{"id":thread}}))
+        .chain(records)
+        .map(|record| format!("{record}\n"))
+        .collect();
+    std::fs::write(
+        day.join(format!("rollout-2026-12-18T10-00-00-{thread}.jsonl")),
+        rollout,
+    )
+    .unwrap();
+    let mut recipe = crate::model::LaunchRecipe::shell("/tmp".into()).unwrap();
+    for name in ["HOME", "CODEX_HOME"] {
+        recipe
+            .environment
+            .insert(name.into(), home.path().to_str().unwrap().to_owned());
+    }
+    let launch = Launch {
+        provider: Provider::Codex,
+        recipe,
+        session_id: Some(thread.into()),
+        draft_model: None,
+    };
+    let (_, mut reader) = create_history_for_start(&launch, "Saved").unwrap();
+    reader
+        .initialize()
+        .unwrap()
+        .events
+        .into_iter()
+        .find_map(|event| match event {
+            Event::History { items, .. } => Some(items),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn a_saved_page_names_its_rows_as_the_live_chat_does() {
+    let event = |payload: Value| json!({"type":"event_msg","payload":payload});
+    let started = |turn: &str| event(json!({"type":"task_started","turn_id":turn}));
+    let ended = |turn: &str| event(json!({"type":"task_complete","turn_id":turn}));
+    let item = |turn: &str, item: Value| {
+        event(json!({"type":"item_completed","thread_id":V2_PARENT,"turn_id":turn,"item":item}))
+    };
+    let response = |payload: Value| json!({"type":"response_item","payload":payload});
+    let said = |role: &str, id: Option<&str>, text: &str| {
+        let kind = if role == "user" {
+            "input_text"
+        } else {
+            "output_text"
+        };
+        response(json!({"type":"message","role":role,"id":id,
+            "content":[{"type":kind,"text":text}]}))
+    };
+    let command = |id: Option<&str>, command: &str| {
+        json!({"type":"CommandExecution","id":id,
+            "command":["/bin/sh","-lc",command],"cwd":"/repo","status":"completed",
+            "exit_code":0,"aggregated_output":"ok"})
+    };
+    let live_command = |id: &str, command: &str| {
+        json!({"type":"commandExecution","id":id,"command":command,"cwd":"/repo",
+            "status":"completed","exitCode":0,"aggregatedOutput":"ok"})
+    };
+
+    // The first turn is one a real app-server reported.
+    let history: Value = serde_json::from_str(MULTI_AGENT_V2_HISTORY).unwrap();
+    let reported = history["turnsList"]["data"][0].clone();
+    let prompt = reported["items"][0]["content"][0]["text"].as_str().unwrap();
+    let id = |index: usize| reported["items"][index]["id"].as_str().unwrap();
+    let mut records = vec![
+        started(V2_TURN),
+        said("user", None, prompt),
+        item(
+            V2_TURN,
+            json!({"type":"UserMessage","id":id(0),
+                "content":[{"type":"text","text":prompt,"text_elements":[]}]}),
+        ),
+        response(
+            json!({"type":"function_call","name":"spawn_agent","call_id":id(1),
+            "arguments":"{\"task_name\":\"single_word\"}"}),
+        ),
+        item(
+            V2_TURN,
+            json!({"type":"SubAgentActivity","id":id(1),"kind":"started",
+                "agent_thread_id":V2_CHILD,"agent_path":"/root/single_word"}),
+        ),
+        item(
+            V2_TURN,
+            json!({"type":"SubAgentActivity","id":id(2),"kind":"completed",
+                "agent_thread_id":V2_CHILD,"agent_path":"/root/single_word"}),
+        ),
+        response(
+            json!({"type":"function_call","name":"wait_agent","call_id":id(3),
+            "arguments":"{}"}),
+        ),
+        item(
+            V2_TURN,
+            json!({"type":"CollabAgentToolCall","id":id(3),"tool":"wait","status":"completed"}),
+        ),
+        item(
+            V2_TURN,
+            json!({"type":"AgentMessage","id":id(4),"content":[{"type":"Text","text":"done"}]}),
+        ),
+        said("assistant", Some(id(4)), "done"),
+        ended(V2_TURN),
+    ];
+
+    // Then a turn steered with the words it began with, one that compacted
+    // and was stopped, and one with records that lack an ID.
+    records.extend([
+        started("steered"),
+        said("user", None, "Go on"),
+        item(
+            "steered",
+            json!({"type":"UserMessage","id":"u1","content":[{"type":"text","text":"Go on"}]}),
+        ),
+        response(
+            json!({"type":"function_call","name":"exec_command","call_id":"call-1",
+            "arguments":"{}"}),
+        ),
+        response(json!({"type":"function_call_output","call_id":"call-1","output":"ok"})),
+        item("steered", command(Some("call-1"), "make")),
+        said("user", None, "Go on"),
+        item(
+            "steered",
+            json!({"type":"UserMessage","id":"u2","content":[{"type":"text","text":"Go on"}]}),
+        ),
+        item(
+            "steered",
+            json!({"type":"FileChange","id":"edit-1","status":"completed",
+                "changes":{"/repo/a.rs":{"type":"update","unified_diff":"-a\n+b"}}}),
+        ),
+        said("assistant", Some("msg-response"), "Built it."),
+        item(
+            "steered",
+            json!({"type":"AgentMessage","id":"msg-item",
+                "content":[{"type":"Text","text":"Built it."}]}),
+        ),
+        ended("steered"),
+        started("compacted"),
+        item(
+            "compacted",
+            json!({"type":"ContextCompaction","id":"compaction"}),
+        ),
+        json!({"type":"compacted","payload":{"message":"","replacement_history":[]}}),
+        item("compacted", command(Some("call-1"), "make test")),
+        event(json!({"type":"turn_aborted","turn_id":"compacted","reason":"interrupted"})),
+        started("unnamed"),
+        said("user", None, "Finish"),
+        item("unnamed", command(None, "make install")),
+        said("assistant", None, "Installed."),
+        ended("unnamed"),
+    ]);
+    let unnamed = records.len() - 4;
+
+    let text = |id: &str, text: &str| {
+        json!({"type":"userMessage","id":id,
+            "content":[{"type":"text","text":text}]})
+    };
+    let mut live = v2_parent();
+    let mut step = Step::default();
+    live.page(
+        // Newest first.
+        &json!({"data":[
+            {"id":"unnamed","status":"completed","items":[
+                text("item-1", "Finish"),
+                live_command("item-2", "make install"),
+                {"type":"agentMessage","id":"item-3","text":"Installed."}]},
+            {"id":"compacted","status":"interrupted","items":[
+                {"type":"contextCompaction","id":"compaction"},
+                live_command("call-1", "make test")]},
+            {"id":"steered","status":"completed","items":[
+                text("u1", "Go on"),
+                live_command("call-1", "make"),
+                text("u2", "Go on"),
+                {"type":"fileChange","id":"edit-1","status":"completed","changes":[
+                    {"path":"/repo/a.rs","kind":{"type":"update"},"diff":"-a\n+b"}]},
+                {"type":"agentMessage","id":"msg-item","text":"Built it."}]},
+            reported,
+        ],"nextCursor":null}),
+        &mut step,
+        false,
+    )
+    .unwrap();
+    let live: Vec<_> = step
+        .events
+        .into_iter()
+        .find_map(|event| match event {
+            Event::LatestHistory { items, .. } => Some(items),
+            _ => None,
+        })
+        .unwrap()
+        .into_iter()
+        .map(|item| item.id)
+        // The rollout reader leaves a subagent's report to its own record.
+        .filter(|id| !id.contains("/subagent-completed-"))
+        .collect();
+    let saved: Vec<_> = saved_page(V2_PARENT, &records)
+        .into_iter()
+        .map(|item| item.id)
+        .collect();
+
+    let named = live.len() - 3;
+    assert_eq!(saved[..named], live[..named]);
+    // Codex made up IDs for these, which the rollout doesn't hold. Theirs
+    // still name the turn, and none is another row's.
+    assert_eq!(
+        saved[named..],
+        [
+            format!("unnamed/line-{}/input/0", unnamed + 1),
+            format!("unnamed/line-{}", unnamed + 2),
+            format!("unnamed/line-{}", unnamed + 3),
+        ]
+    );
+    assert_eq!(saved.iter().collect::<HashSet<_>>().len(), saved.len());
+    assert!(saved[named..].iter().all(|id| !live.contains(id)));
 }
 
 #[test]
@@ -11640,6 +12311,88 @@ fn a_goal_or_a_queue_may_begin_by_itself() {
     }
 }
 
+/// Readiness waits for an in-flight queue request, clears once it answers
+/// (even when a non-`-32601` error leaves `queue_stale` set), and stops
+/// waiting if the server never answers while keeping reopening conservative.
+#[test]
+fn queue_pending_tracks_in_flight_queue_requests_with_bounded_wait() {
+    let mut codex = adapter();
+    codex.goals.fresh();
+    assert!(!codex.queue_pending());
+
+    let step = codex
+        .receive(json!({
+            "method": "thread/queue/changed",
+            "params": {"threadId": "thread-exact"},
+        }))
+        .unwrap();
+    assert_eq!(step.writes[0]["method"], "thread/queue/list");
+    assert!(codex.queue_pending());
+    assert!(codex.may_begin_by_itself());
+
+    // A second notification while listing marks the listing stale without
+    // sending another request. If the first fails with a non-`-32601` error,
+    // `queue_stale` remains set, yet no request is in flight anymore.
+    let queued = codex
+        .receive(json!({
+            "method": "thread/queue/changed",
+            "params": {"threadId": "thread-exact"},
+        }))
+        .unwrap();
+    assert!(queued.writes.is_empty());
+    assert!(codex.queue_stale);
+    codex
+        .receive(json!({
+            "id": step.writes[0]["id"],
+            "error": {"code": -32603, "message": "temporary queue read failure"},
+        }))
+        .unwrap();
+    assert!(codex.queue_stale);
+    assert!(!codex.queue_pending());
+    assert!(codex.may_begin_by_itself());
+
+    // A server that never answers `thread/queue/list` must not hold readiness
+    // forever, yet reopening stays conservative and a late reply still lands.
+    let step = codex
+        .receive(json!({
+            "method": "thread/queue/changed",
+            "params": {"threadId": "thread-exact"},
+        }))
+        .unwrap();
+    let id = step.writes[0]["id"].clone();
+    let sent = codex
+        .pending
+        .values()
+        .find_map(Pending::queue_since)
+        .unwrap();
+    let almost = sent + QUEUE_PENDING_WAIT - std::time::Duration::from_millis(1);
+    assert!(codex.queue_pending_at(almost));
+    assert!(!codex.queue_pending_at(sent + QUEUE_PENDING_WAIT));
+    assert!(codex.may_begin_by_itself());
+
+    codex
+        .receive(json!({"id": id, "result": {"data": [], "nextCursor": null}}))
+        .unwrap();
+    assert!(!codex.queue_pending());
+    assert!(!codex.may_begin_by_itself());
+
+    // Queue mutations (`QueueAdd`) also hold readiness within
+    // `QUEUE_PENDING_WAIT` and keep reopening conservative if silent.
+    queue_turn(&mut codex, "turn-1", "inProgress");
+    let (add_id, _) = queue_message(&mut codex, "queued-item");
+    let added_at = codex
+        .pending
+        .values()
+        .find_map(Pending::queue_since)
+        .unwrap();
+    let almost = added_at + QUEUE_PENDING_WAIT - std::time::Duration::from_millis(1);
+    assert!(codex.queue_pending_at(almost));
+    assert!(!codex.queue_pending_at(added_at + QUEUE_PENDING_WAIT));
+    assert!(codex.may_begin_by_itself());
+    codex.receive(json!({"id": add_id, "result": {}})).unwrap();
+    assert!(codex.queue_pending(), "QueueAdd triggers QueueList");
+}
+
 #[test]
 fn a_message_for_a_turn_codex_is_not_running_still_goes() {
     let steer = || Command::Prompt {
@@ -11690,6 +12443,78 @@ fn a_steer_that_starts_a_turn_is_answered_by_that_start() {
                 if request == id && result.is_err() == refused
         ));
     }
+}
+
+/// Another session's message goes into the turn that answers a run by that
+/// turn's name, and the run ends with it as it would have.
+#[test]
+fn a_courier_message_joins_a_runs_turn_and_leaves_the_run_to_it() {
+    use crate::agent_execution::ProviderEvent;
+    let mut adapter = adapter();
+    let run = crate::model::RunId::new();
+    let submitted = adapter
+        .command_for_run(
+            run,
+            Command::Prompt {
+                text: "the run's".into(),
+                attachments: vec![],
+                mode: PromptMode::Send,
+            },
+        )
+        .unwrap();
+    let request = submitted
+        .writes
+        .iter()
+        .find(|frame| frame["method"] == "turn/start")
+        .unwrap()["id"]
+        .clone();
+    assert!(!adapter.courier_steers(), "Codex has yet to name the turn");
+    assert!(adapter.takes_courier_steers());
+    adapter
+        .receive(json!({"id":request,"result":{"turn":{"id":"run-turn"}}}))
+        .unwrap();
+    adapter
+        .receive(
+            json!({"method":"turn/started","params":{"threadId":"thread-exact",
+            "turn":{"id":"run-turn","status":"inProgress","items":[]}}}),
+        )
+        .unwrap();
+    assert!(adapter.courier_steers());
+    let sent = adapter
+        .courier_steer(Command::Prompt {
+            text: "from a peer".into(),
+            attachments: vec![],
+            mode: PromptMode::Steer,
+        })
+        .unwrap();
+    assert_eq!(sent.writes[0]["method"], "turn/steer");
+    assert_eq!(sent.writes[0]["params"]["expectedTurnId"], "run-turn");
+    adapter
+        .receive(json!({"id":sent.writes[0]["id"],"result":{"turnId":"run-turn"}}))
+        .unwrap();
+    adapter
+        .receive(
+            json!({"method":"item/completed","params":{"threadId":"thread-exact","turnId":"run-turn",
+            "item":{"type":"userMessage","id":"u","clientId":sent.writes[0]["params"]["clientUserMessageId"],
+                "content":[{"type":"text","text":"from a peer"}]}}}),
+        )
+        .unwrap();
+    assert_eq!(adapter.take_courier_steer(), Some(Ok(())));
+    let ended = adapter
+        .receive(
+            json!({"method":"turn/completed","params":{"threadId":"thread-exact",
+            "turn":{"id":"run-turn","status":"completed","items":[]}}}),
+        )
+        .unwrap();
+    let finished = ended
+        .events
+        .iter()
+        .filter(|event| {
+            matches!(event, Event::Execution { run: ended, event: ProviderEvent::Finished { outcome: crate::notifications::Kind::Succeeded } }
+                if *ended == run)
+        })
+        .count();
+    assert_eq!(finished, 1);
 }
 
 #[test]
@@ -11988,11 +12813,11 @@ fn an_mcp_tool_can_be_allowed_for_as_long_as_codex_offers() {
         assert!(!action.description.is_empty());
         // Only the person allows more than the call asked about.
         assert!(!crate::automations::prompts::may_choose(&request, action));
-        assert!(adapter.answer_lasts(&request.id, &action.id));
+        assert_eq!(adapter.answer_lasts(&request.id, &action.id), Some(true));
         assert!(!adapter.answer_declines(&request.id, &action.id));
         assert_eq!(adapter.plain_answer(&request, &action.id), None);
     }
-    assert!(!adapter.answer_lasts(&request.id, "accept"));
+    assert_eq!(adapter.answer_lasts(&request.id, "accept"), Some(false));
 
     // Codex names the server, whatever the server's own words say.
     assert!(
@@ -13860,7 +14685,11 @@ fn an_approval_that_asks_for_more_than_it_shows_says_so() {
         "accepting may grant the folder"
     );
     for (id, label, says) in [
-        ("accept", "Allow once", "leave to write in that folder"),
+        (
+            "accept",
+            "Allow this folder in this chat",
+            "Codex may keep writing in that folder until this chat closes.",
+        ),
         (
             "acceptForSession",
             "Allow in this chat",
@@ -13903,6 +14732,16 @@ fn an_approval_that_asks_for_more_than_it_shows_says_so() {
 /// Asks to make `changes`, with `more` in the request, and returns it.
 fn asks_to_change(changes: Value, more: Value) -> chat::Request {
     let mut codex = adapter();
+    let request = change_asked(&mut codex, changes, more);
+    // Codex and what the request says agree on whose it is to answer.
+    assert_eq!(
+        codex.only_a_person_answers(&request),
+        Some(request.only_a_person_answers())
+    );
+    request
+}
+
+fn change_asked(codex: &mut Codex, changes: Value, more: Value) -> chat::Request {
     codex
         .receive(
             json!({"method":"item/started","params":{"threadId":"thread-exact","turnId":"turn",
@@ -13942,6 +14781,7 @@ fn a_kind_of_change_this_version_does_not_know_is_named_and_not_drawn_as_an_edit
     );
     assert_eq!(subject.literal, "symlink: /work/b\n-> /etc/passwd");
     assert!(!subject.unshown.is_empty() && request.main_answer().is_none());
+    assert!(request.only_a_person_answers());
     for said in [
         "Tidy up\n",
         &subject.unshown,
@@ -14066,6 +14906,69 @@ fn a_childs_file_change_approval_shows_its_patch_even_while_its_history_loads() 
         file_change_asked(&mut codex, "child-exact", &item("later"), json!({})),
         shown
     );
+}
+
+#[test]
+fn a_reviewers_verdict_is_the_decision_codex_reads_never_its_position() {
+    use crate::automations::prompts::{Outcome, Verdict, VerdictKind, resolve};
+    let asked = || {
+        let mut codex = adapter();
+        let request = codex
+            .receive(
+                json!({"id": 1, "method": "item/commandExecution/requestApproval", "params": {
+                "threadId": "thread-exact", "turnId": "turn", "itemId": "item",
+                "command": "cargo fetch", "cwd": "/work/shop", "availableDecisions": [
+                    "decline",
+                    {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["cargo"]}},
+                    "accept",
+                    "cancel",
+                    "denyForever",
+                    {"denyAndReport": {}},
+                ]}}),
+            )
+            .unwrap()
+            .events
+            .into_iter()
+            .find_map(|event| match event {
+                Event::Request(request) => Some(request),
+                _ => None,
+            })
+            .unwrap();
+        (codex, request)
+    };
+    for (action, decided) in [
+        ("decision-0", Some((Outcome::Denied, "decline"))),
+        ("decision-1", None),
+        ("decision-2", Some((Outcome::Approved, "accept"))),
+        ("decision-3", Some((Outcome::Denied, "cancel"))),
+        ("decision-4", None),
+        ("decision-5", None),
+    ] {
+        let (mut codex, request) = asked();
+        assert!(!request.only_a_person_answers());
+        let verdict = Verdict {
+            reference: "P1".into(),
+            decision: VerdictKind::Answer,
+            action: Some(action.into()),
+            answers: Vec::new(),
+            reason: "It downloads code.".into(),
+        };
+        let resolution = resolve(&request, &verdict);
+        let Some((outcome, sent)) = decided else {
+            assert!(resolution.is_err(), "{action}: {resolution:?}");
+            assert!(!request.answers_alone(action), "{action}");
+            continue;
+        };
+        let resolution = resolution.unwrap();
+        assert_eq!(resolution.outcome, outcome, "{action}");
+        assert_eq!(resolution.reason, "It downloads code.");
+        assert_eq!(
+            codex.answer_declines(&request.id, action),
+            outcome == Outcome::Denied
+        );
+        let step = codex.command(resolution.answer.unwrap()).unwrap();
+        assert_eq!(step.writes[0]["result"]["decision"], sent);
+    }
 }
 
 #[test]
@@ -14296,6 +15199,104 @@ fn a_one_tap_answer_is_the_decision_codex_reads_never_its_position() {
 }
 
 #[test]
+fn a_reviewers_answer_is_the_one_codex_reads_whatever_decisions_it_lists() {
+    use crate::automations::prompts::{Outcome, Verdict, VerdictKind, may_choose, resolve};
+    let rule = json!({"acceptWithExecpolicyAmendment": {"execpolicy_amendment": ["cargo"]}});
+    let network = |action: &str| {
+        json!({"applyNetworkPolicyAmendment": {"network_policy_amendment": {
+            "host": "example.test", "action": action}}})
+    };
+    // Each list, with the decisions that refuse and whether it may be allowed.
+    for (decisions, refusals, allowed) in [
+        (None, vec!["cancel", "decline"], true),
+        (Some(json!(["accept", "decline"])), vec!["decline"], true),
+        (Some(json!(["cancel", "accept"])), vec!["cancel"], true),
+        (
+            Some(json!(["accept", rule, "cancel"])),
+            vec!["cancel"],
+            true,
+        ),
+        (
+            Some(json!(["decline", rule, "accept", "cancel"])),
+            vec!["decline", "cancel"],
+            true,
+        ),
+        (
+            Some(json!([
+                "accept",
+                "acceptForSession",
+                network("allow"),
+                network("deny"),
+                "cancel"
+            ])),
+            vec!["cancel"],
+            true,
+        ),
+        (Some(json!(["accept"])), vec![], false),
+        (Some(json!(["accept", network("deny")])), vec![], false),
+    ] {
+        let ask = || {
+            let mut codex = adapter();
+            let mut params = json!({"threadId": "thread-exact", "turnId": "turn",
+                "itemId": "item", "command": "cargo fetch", "cwd": "/work/shop"});
+            if let Some(decisions) = &decisions {
+                params["availableDecisions"] = decisions.clone();
+            }
+            let step = codex
+                .receive(
+                    json!({"id": 1, "method": "item/commandExecution/requestApproval",
+                    "params": params}),
+                )
+                .unwrap();
+            let request = step.events.iter().find_map(|event| match event {
+                Event::Request(request) => Some(request.clone()),
+                _ => None,
+            });
+            (codex, request.unwrap())
+        };
+        let (_, request) = ask();
+        let mut refused = Vec::new();
+        for action in request
+            .actions
+            .iter()
+            .filter(|action| may_choose(&request, action))
+        {
+            let resolution = resolve(
+                &request,
+                &Verdict {
+                    reference: "P1".into(),
+                    decision: VerdictKind::Answer,
+                    action: Some(action.id.clone()),
+                    answers: Vec::new(),
+                    reason: "Test verdict".into(),
+                },
+            )
+            .unwrap();
+            let (mut codex, _) = ask();
+            let declines = codex.answer_declines(&request.id, &action.id);
+            let Some(answer) = resolution.answer else {
+                assert_eq!(resolution.outcome, Outcome::Deferred);
+                assert!(!declines && !allowed, "{decisions:?}: {action:?}");
+                continue;
+            };
+            assert_eq!(
+                resolution.outcome == Outcome::Denied,
+                declines,
+                "{decisions:?}: {action:?}"
+            );
+            let sent = codex.command(answer).unwrap().writes[0]["result"]["decision"].clone();
+            if declines {
+                refused.push(sent);
+            } else {
+                assert!(allowed, "{decisions:?}: {action:?}");
+                assert_eq!(sent, "accept");
+            }
+        }
+        assert_eq!(refused, refusals, "{decisions:?}");
+    }
+}
+
+#[test]
 fn closing_an_idle_unread_child_does_not_mark_it_stopped() {
     let mut parent = adapter();
     let mut listed = Step::default();
@@ -14348,6 +15349,9 @@ fn codex_idle_retirement_waits_for_exact_goal_evidence_and_keeps_session_setting
         .receive(json!({"id":inspect.writes[0]["id"],"result":{"goal":{"status":"complete"}}}))
         .unwrap();
     assert!(codex.can_reopen_after_idle_retirement());
+    codex.unconfirmed = Some("Its settings differ.".into());
+    assert!(!codex.can_reopen_after_idle_retirement());
+    codex.unconfirmed = None;
 
     codex
         .receive(json!({"method":"thread/settings/updated","params":{
@@ -14355,6 +15359,77 @@ fn codex_idle_retirement_waits_for_exact_goal_evidence_and_keeps_session_setting
         }}))
         .unwrap();
     assert!(!codex.can_reopen_after_idle_retirement());
+}
+
+/// A parked conversation comes back as it was or in a stricter mode, as one
+/// does whose project was turned off meanwhile.
+#[test]
+fn a_parked_policy_is_kept_by_the_same_or_a_stricter_one() {
+    let policy = |approval: Value, sandbox: Value| IdleResumePolicy {
+        approval,
+        sandbox,
+        service_tier: json!("flex"),
+    };
+    let write = |network: bool, roots: &[&str], slash_tmp: bool| {
+        json!({"type":"workspaceWrite","networkAccess":network,"writableRoots":roots,
+            "excludeTmpdirEnvVar":false,"excludeSlashTmp":slash_tmp})
+    };
+    let read = json!({"type":"readOnly","networkAccess":false});
+    let full = json!({"type":"dangerFullAccess"});
+    let external = json!({"type":"externalSandbox","networkAccess":"restricted"});
+    let ask = json!("on-request");
+    let granular = json!({"granular":{"rules":true}});
+    let narrow = write(false, &[], false);
+    let wide = write(true, &["/shared"], false);
+    let stricter = [
+        // What is asked about, in the same sandbox.
+        (json!("never"), ask.clone(), &narrow, &narrow),
+        (ask.clone(), json!("untrusted"), &narrow, &narrow),
+        (json!("on-failure"), json!("untrusted"), &narrow, &narrow),
+        (granular.clone(), json!("untrusted"), &narrow, &narrow),
+        // The sandbox, by its kind and by each of its settings.
+        (ask.clone(), ask.clone(), &narrow, &read),
+        (json!("never"), json!("untrusted"), &full, &read),
+        (json!("never"), ask.clone(), &full, &wide),
+        (ask.clone(), ask.clone(), &wide, &narrow),
+        (ask.clone(), ask.clone(), &wide, &write(true, &[], false)),
+        (ask.clone(), ask.clone(), &narrow, &write(false, &[], true)),
+    ];
+    for (approval, given, sandbox, reopened) in stricter {
+        let kept = policy(approval, sandbox.clone());
+        let reopened = policy(given, reopened.clone());
+        assert!(kept.is_kept_by(&kept));
+        assert!(kept.is_kept_by(&reopened));
+        // Which is looser the other way around.
+        assert!(!reopened.is_kept_by(&kept));
+        let other_tier = IdleResumePolicy {
+            service_tier: Value::Null,
+            ..reopened
+        };
+        assert!(kept.is_kept_by(&other_tier), "it isn't a permission");
+    }
+    // Neither is stricter than the other.
+    let online = json!({"type":"readOnly","networkAccess":true});
+    for (one, other) in [
+        (
+            policy(granular, read.clone()),
+            policy(ask.clone(), read.clone()),
+        ),
+        (
+            policy(json!("never"), read.clone()),
+            policy(json!("on-failure"), read.clone()),
+        ),
+        (
+            policy(ask.clone(), external),
+            policy(ask.clone(), read.clone()),
+        ),
+        (policy(ask.clone(), full), policy(json!("never"), read)),
+        (policy(ask.clone(), narrow), policy(ask, online)),
+    ] {
+        assert!(one.is_kept_by(&one) && other.is_kept_by(&other));
+        assert!(!one.is_kept_by(&other));
+        assert!(!other.is_kept_by(&one));
+    }
 }
 
 /// A stop that Codex never answers stays pending for a late answer, which must
@@ -14680,10 +15755,17 @@ fn whether_the_project_is_trusted_goes_with_the_thread_it_starts_or_resumes() {
                         ("sandbox", "read-only"),
                         ("approvalPolicy", "on-request"),
                     ]),
+                    ..Default::default()
                 });
             }
             let initialize = adapter.initialize().unwrap();
             let step = adapter.receive(json!({"id":initialize.writes[0]["id"],"result":{"userAgent":"codex","codexHome":directory.path()}})).unwrap();
+            let step = answer_until_resume(
+                adapter.as_mut(),
+                step,
+                &json!({"result":{"config":{},"layers":[]}}),
+            )
+            .unwrap();
             let sent = step
                 .writes
                 .iter()
@@ -14696,22 +15778,822 @@ fn whether_the_project_is_trusted_goes_with_the_thread_it_starts_or_resumes() {
                     .map_or(Value::Null, |projects| json!({ "projects": projects })),
                 "{method}"
             );
-            // The launch chose the sandbox, and a resumed thread keeps both.
+            // The launch chose the sandbox of a new thread. The saved one has
+            // no history here to tell its own.
             let starts = method == "thread/start";
-            let chosen = if starts {
-                json!("workspace-write")
+            let sandbox = if starts {
+                "workspace-write"
             } else {
-                Value::Null
+                "read-only"
             };
-            assert_eq!(sent["params"]["sandbox"], chosen);
-            let left = if starts && projects.is_some() {
+            assert_eq!(sent["params"]["sandbox"], sandbox);
+            let approval = if starts && projects.is_none() {
+                Value::Null
+            } else {
                 json!("on-request")
-            } else {
-                Value::Null
             };
-            assert_eq!(sent["params"]["approvalPolicy"], left);
+            assert_eq!(sent["params"]["approvalPolicy"], approval);
         }
     }
+}
+
+/// A policy Codex no longer takes from a configuration is asked for with the
+/// thread, unless the launch chose one.
+#[test]
+fn a_thread_asks_before_most_commands_where_its_launch_names_no_policy() {
+    let directory = tempfile::tempdir().unwrap();
+    for (arguments, policy) in [
+        (vec![], "untrusted"),
+        (vec!["--ask-for-approval", "never"], "never"),
+    ] {
+        let launch = Launch {
+            provider: crate::agent::Provider::Codex,
+            session_id: None,
+            recipe: crate::model::LaunchRecipe {
+                unset_environment: Default::default(),
+                program: "codex".into(),
+                arguments: arguments.into_iter().map(str::to_owned).collect(),
+                working_directory: directory.path().into(),
+                environment: BTreeMap::from([(
+                    "CODEX_HOME".into(),
+                    directory.path().to_str().unwrap().into(),
+                )]),
+            },
+            draft_model: None,
+        };
+        let (_, mut adapter) =
+            create_with_listener_for_start(&launch, directory.path().join("own.sock")).unwrap();
+        adapter.always_ask();
+        let initialize = adapter.initialize().unwrap();
+        let step = adapter.receive(json!({"id":initialize.writes[0]["id"],"result":{"userAgent":"codex","codexHome":directory.path()}})).unwrap();
+        let start = step
+            .writes
+            .iter()
+            .find(|frame| frame["method"] == "thread/start")
+            .unwrap();
+        assert_eq!(start["params"]["approvalPolicy"], policy);
+        // One that takes another all the same says so.
+        let reply = json!({"id":start["id"],"result":{
+            "thread":{"id":"thread","status":{"type":"idle"},"canAcceptDirectInput":true},
+            "approvalPolicy":"never",
+            "sandbox":{"type":"readOnly"},
+        }});
+        let not_taken = Event::Item(crate::project_trust::limits_not_taken());
+        let step = adapter.receive(reply).unwrap();
+        assert_eq!(step.events.contains(&not_taken), policy == "untrusted");
+    }
+}
+
+/// Codex refuses a thread in a project it trusts with a setting it can't use.
+/// The conversation starts once more without the project, and says so once it
+/// has started. A second refusal ends it.
+#[test]
+fn a_thread_refused_over_its_project_starts_once_more_without_it() {
+    use crate::project_trust::{CodexFallback, Place, codex_trust};
+    use crate::workspace_model::ModelProject;
+    let directory = tempfile::tempdir().unwrap();
+    let project = std::fs::canonicalize(directory.path()).unwrap();
+    std::fs::create_dir(project.join(".codex")).unwrap();
+    let file = project.join(".codex/config.toml");
+    // A method Codex doesn't know has a slash too, and is refused alike.
+    std::fs::write(&file, "approval_policy = \"a/b\"\n").unwrap();
+    let projects = [ModelProject {
+        repository: project.clone(),
+        name: "project".into(),
+        kind: crate::model::ProjectKind::Folder,
+        ordinal: 0,
+    }];
+    let place = Place::of(&project, &projects, None).unwrap();
+    let key = project.to_str().unwrap();
+    let refusal = format!(
+        "failed to load configuration: {}:1:19: unknown variant `a/b`, expected one of `untrusted`, `on-request`",
+        file.display()
+    );
+    let config = json!({"result":{"config":{},"layers":[]}});
+    for session_id in [None, Some("thread".to_owned())] {
+        let method = if session_id.is_some() {
+            "thread/resume"
+        } else {
+            "thread/start"
+        };
+        for (error, starts_over) in [
+            (json!({"code":-32600,"message":refusal}), true),
+            (json!({"code":-32600,"message":"no such thread"}), false),
+        ] {
+            let launch = Launch {
+                provider: crate::agent::Provider::Codex,
+                session_id: session_id.clone(),
+                recipe: crate::model::LaunchRecipe {
+                    unset_environment: Default::default(),
+                    program: "codex".into(),
+                    arguments: Vec::new(),
+                    working_directory: project.clone(),
+                    environment: BTreeMap::from([("CODEX_HOME".into(), key.into())]),
+                },
+                draft_model: None,
+            };
+            let (_, mut adapter) =
+                create_with_listener_for_start(&launch, directory.path().join("own.sock")).unwrap();
+            adapter.trust_project(codex_trust(&launch.recipe, &place, true));
+            adapter.fall_back_without_project(CodexFallback::new(&launch.recipe, &place));
+            let sent = |step: &Step| {
+                step.writes
+                    .iter()
+                    .find(|frame| frame["method"] == method)
+                    .cloned()
+            };
+            let fatal = |step: &Step| {
+                step.events
+                    .iter()
+                    .any(|event| matches!(event, Event::Error { fatal: true, .. }))
+            };
+            let told =
+                |frame: &Value| frame["params"]["config"]["projects"][key]["trust_level"].clone();
+            let notice = |step: &Step| {
+                step.events.iter().find_map(|event| match event {
+                    Event::Item(Item {
+                        content: ItemContent::Delivery { body, .. },
+                        ..
+                    }) => Some(body.clone()),
+                    _ => None,
+                })
+            };
+            let initialize = adapter.initialize().unwrap();
+            let step = adapter.receive(json!({"id":initialize.writes[0]["id"],"result":{"userAgent":"codex","codexHome":key}})).unwrap();
+            let step = answer_until_resume(adapter.as_mut(), step, &config).unwrap();
+            let first = sent(&step).unwrap();
+            assert_eq!(told(&first), "trusted");
+            let skills = step
+                .writes
+                .iter()
+                .find(|frame| frame["method"] == "skills/list")
+                .cloned()
+                .unwrap();
+
+            let step = adapter
+                .receive(json!({"id":first["id"],"error":error}))
+                .unwrap();
+            assert_eq!(fatal(&step), !starts_over, "{method}");
+            let Some(second) = sent(&step) else {
+                assert!(!starts_over);
+                continue;
+            };
+            assert!(starts_over);
+            assert_eq!(told(&second), "untrusted");
+            assert_eq!(second["params"]["threadId"], first["params"]["threadId"]);
+            assert_eq!(notice(&step), None, "it hasn't started yet");
+            let asked_again = step
+                .writes
+                .iter()
+                .any(|frame| frame["method"] == "skills/list");
+            assert!(!asked_again, "the first request is still to be answered");
+
+            // Refused again, it ends as any other start does.
+            let (_, mut again) =
+                create_with_listener_for_start(&launch, directory.path().join("own.sock")).unwrap();
+            again.fall_back_without_project(CodexFallback::new(&launch.recipe, &place));
+            let initialize = again.initialize().unwrap();
+            let step = again.receive(json!({"id":initialize.writes[0]["id"],"result":{"userAgent":"codex","codexHome":key}})).unwrap();
+            let step = answer_until_resume(again.as_mut(), step, &config).unwrap();
+            let frame = sent(&step).unwrap();
+            let step = again
+                .receive(json!({"id":frame["id"],"error":error}))
+                .unwrap();
+            let frame = sent(&step).unwrap();
+            let step = again
+                .receive(json!({"id":frame["id"],"error":error}))
+                .unwrap();
+            assert!(fatal(&step));
+            assert_eq!(sent(&step), None);
+
+            // It takes a message once both the thread and its skills are there.
+            let ready = |step: &Step| step.events.contains(&Event::Ready(true));
+            let thread = adapter
+                .receive(json!({"id":second["id"],"result":{"thread":{"id":"thread","status":{"type":"idle"},"canAcceptDirectInput":true}}}))
+                .unwrap();
+            assert!(!ready(&thread));
+            let listed = adapter
+                .receive(json!({"id":skills["id"],"result":{"data":[]}}))
+                .unwrap();
+            assert!(ready(&listed));
+            let steps = [thread, listed];
+            let notices: Vec<_> = steps.iter().filter_map(notice).collect();
+            let [body] = &notices[..] else {
+                panic!("the chat says once what it started without: {notices:?}");
+            };
+            assert!(body.contains("“approval_policy”"), "{body}");
+            assert!(body.contains(file.to_str().unwrap()), "{body}");
+
+            // The message that waited for the thread is sent to it once.
+            let sent_prompts = |step: &Step| {
+                let turns = step.writes.iter();
+                turns
+                    .filter(|frame| frame["method"] == "turn/start")
+                    .count()
+            };
+            assert_eq!(steps.iter().map(sent_prompts).sum::<usize>(), 0);
+            let prompt = adapter
+                .command(Command::Prompt {
+                    text: "Read the notes".into(),
+                    attachments: Vec::new(),
+                    mode: PromptMode::Send,
+                })
+                .unwrap();
+            assert_eq!(sent_prompts(&prompt), 1);
+            let turn = prompt
+                .writes
+                .iter()
+                .find(|frame| frame["method"] == "turn/start")
+                .unwrap();
+            assert_eq!(turn["params"]["threadId"], "thread");
+        }
+    }
+}
+
+/// A chat gets back as much of the mode it had as a project that is off
+/// leaves it.
+#[test]
+fn a_mode_a_chat_had_goes_no_further_than_the_projects_limits() {
+    use crate::project_trust::CodexTrust;
+    let within = |limits: &[(&'static str, &'static str)], mode: &str| {
+        let trust = CodexTrust {
+            limits: limits.iter().copied().collect(),
+            ..Default::default()
+        };
+        mode_within(&trust, mode.into())
+    };
+    let asks = ("approvalPolicy", "on-request");
+    let reads = ("sandbox", "read-only");
+    for (limits, mode, given) in [
+        (&[][..], "yolo", "yolo"),
+        (&[asks], "yolo", "on-request/danger-full-access"),
+        (&[reads], "yolo", "never/read-only"),
+        (&[asks, reads], "yolo", "readOnly"),
+        (&[asks, reads], "workspaceWrite", "readOnly"),
+        // Stricter in one way, it stays so.
+        (
+            &[asks],
+            "untrusted/danger-full-access",
+            "untrusted/danger-full-access",
+        ),
+        (&[reads], "untrusted/workspace-write", "untrusted/read-only"),
+        (&[asks, reads], "never/read-only", "never/read-only"),
+        (&[asks, reads], "something else", "something else"),
+    ] {
+        assert_eq!(within(limits, mode), given, "{limits:?} {mode}");
+    }
+}
+
+/// Codex gives a resumed thread the sandbox it was saved with, and what the
+/// project allowed in it while it was on.
+#[test]
+fn a_resumed_thread_loses_what_a_project_that_is_off_allowed_its_sandbox() {
+    use crate::project_trust::{CodexTrust, SavedSandbox, kept_from_project, reads_until_chosen};
+    let settings =
+        json!({"web_search": "disabled", "sandbox_workspace_write": {"network_access": false}});
+    let trust = CodexTrust {
+        projects: json!({}),
+        saved: Some(SavedSandbox {
+            mode: Some("workspace-write"),
+            workspace: BTreeMap::from([("networkAccess", false), ("excludeSlashTmp", true)]),
+            profiles: BTreeSet::from(["mine".to_owned()]),
+            folders: BTreeSet::from([PathBuf::from("/own")]),
+            ..Default::default()
+        }),
+        settings: settings.as_object().unwrap().clone(),
+        ..Default::default()
+    };
+    let sent = |step: &Step, method: &str| {
+        let mut writes = step.writes.iter();
+        writes.find(|frame| frame["method"] == method).cloned()
+    };
+    let ready = |step: &Step| step.events.contains(&Event::Ready(true));
+    let chat = |thread: Option<&str>, trust: &CodexTrust| {
+        let mut chat = adapter();
+        chat.thread = thread.map(str::to_owned);
+        chat.attached = false;
+        chat.ready = false;
+        chat.trust = Some(trust.clone());
+        chat
+    };
+    // Resumes the thread after the answers to whether anything sets it going.
+    let resumed = |chat: &mut Codex, answers: &[(&str, Value)]| {
+        let mut step = Step::default();
+        chat.attach(None, &mut step).unwrap();
+        for (method, answer) in answers {
+            assert_eq!(sent(&step, "thread/resume"), None);
+            let asked = sent(&step, method).unwrap();
+            assert_eq!(asked["params"]["threadId"], "thread-exact");
+            let mut answer = answer.clone();
+            answer["id"] = asked["id"].clone();
+            step = chat.receive(answer).unwrap();
+        }
+        let resume = sent(&step, "thread/resume").unwrap();
+        let settled = json!({"projects": {}, "web_search": "disabled"});
+        assert_eq!(
+            resume["params"]["config"], settled,
+            "or Codex forgets the saved one"
+        );
+        resume
+    };
+    let opened = |chat: &mut Codex, resume: &Value, sandbox: &Value| {
+        let thread = json!({"id": "thread-exact", "status": {"type": "idle"}});
+        let result = json!({"thread": thread, "approvalPolicy": "never", "sandbox": sandbox});
+        chat.receive(json!({"id": resume["id"], "result": result}))
+            .unwrap()
+    };
+    let nothing = [
+        ("thread/goal/get", json!({"result": {"goal": null}})),
+        ("thread/queue/list", json!({"result": {"data": []}})),
+    ];
+
+    // A new thread is configured with all of it.
+    let mut step = Step::default();
+    chat(None, &trust).attach(None, &mut step).unwrap();
+    let start = sent(&step, "thread/start").unwrap();
+    assert_eq!(
+        start["params"]["config"]["sandbox_workspace_write"],
+        settings["sandbox_workspace_write"]
+    );
+
+    let held = json!({"type": "workspaceWrite", "networkAccess": false, "excludeSlashTmp": true});
+    let online = json!({"type": "workspaceWrite", "networkAccess": true, "excludeSlashTmp": false});
+    // One it names newly has no network unless it says so.
+    let written = json!({"type": "workspaceWrite", "excludeSlashTmp": true});
+    let anything = json!({"type": "dangerFullAccess"});
+    for (had, held) in [(&online, &held), (&anything, &written)] {
+        let mut chat = chat(Some("thread-exact"), &trust);
+        let resume = resumed(&mut chat, &nothing);
+        assert_eq!(resume["params"]["sandbox"], Value::Null);
+        let step = opened(&mut chat, &resume, had);
+        assert!(!ready(&step), "nothing is sent before Codex answered");
+        let update = sent(&step, "thread/settings/update").unwrap();
+        let wanted = json!({"threadId": "thread-exact", "sandboxPolicy": held});
+        assert_eq!(update["params"], wanted);
+        let step = chat
+            .receive(json!({"id": update["id"], "result": {}}))
+            .unwrap();
+        assert!(ready(&step));
+        // A parked chat is compared by what it goes on with.
+        let policy = chat.provider_metadata().codex_idle_policy().unwrap();
+        assert_eq!(policy.sandbox, *held);
+        assert_eq!(policy.approval, "never");
+    }
+    // One that has no more is left alone.
+    let reads = json!({"type": "readOnly", "networkAccess": false});
+    for had in [&held, &reads] {
+        let mut chat = chat(Some("thread-exact"), &trust);
+        let resume = resumed(&mut chat, &nothing);
+        let step = opened(&mut chat, &resume, had);
+        assert!(ready(&step));
+        assert_eq!(sent(&step, "thread/settings/update"), None);
+    }
+
+    // One that goes by a profile of the configuration keeps its rules. Codex's
+    // own profiles are ordinary sandboxes, and an older Codex names none.
+    let folders = ["/work", "/work/below", "/own/notes", "/theirs"];
+    let kept = |step: &Step| {
+        step.events.iter().find_map(|event| match event {
+            Event::Item(item) if item.id == "cagents-project-kept" => Some(item.clone()),
+            _ => None,
+        })
+    };
+    for (profile, had, roots, updated, says) in [
+        (json!({"id": "mine"}), &online, &folders[..3], None, None),
+        (
+            json!({"id": "theirs"}),
+            &online,
+            &folders[..1],
+            None,
+            kept_from_project(false, Some("theirs"), &[]),
+        ),
+        (
+            json!({"id": ":workspace"}),
+            &online,
+            &folders[..1],
+            Some(&held),
+            None,
+        ),
+        (
+            Value::Null,
+            &online,
+            &folders[..],
+            Some(&held),
+            kept_from_project(false, None, &["/theirs"]),
+        ),
+        // More than the launch named, the profile doesn't stay.
+        (
+            json!({"id": "theirs"}),
+            &anything,
+            &folders[..1],
+            Some(&written),
+            None,
+        ),
+        // They wait for a mode that writes, whichever it opens in.
+        (
+            Value::Null,
+            &reads,
+            &folders[..],
+            None,
+            kept_from_project(false, None, &["/theirs"]),
+        ),
+        (
+            Value::Null,
+            &anything,
+            &folders[..],
+            Some(&written),
+            kept_from_project(false, None, &["/theirs"]),
+        ),
+    ] {
+        let mut chat = chat(Some("thread-exact"), &trust);
+        let resume = resumed(&mut chat, &nothing);
+        let result = json!({
+            "thread": {"id": "thread-exact", "status": {"type": "idle"}},
+            "approvalPolicy": "never",
+            "sandbox": had,
+            "activePermissionProfile": profile,
+            "cwd": "/work",
+            "runtimeWorkspaceRoots": roots,
+        });
+        let step = chat
+            .receive(json!({"id": resume["id"], "result": result}))
+            .unwrap();
+        let update = sent(&step, "thread/settings/update");
+        let update = update.map(|update| update["params"]["sandboxPolicy"].clone());
+        assert_eq!(update.as_ref(), updated, "{profile} {had}");
+        assert_eq!(kept(&step), says, "{profile} {had}");
+    }
+
+    // A thread that goes on by itself does so before it could be held to them.
+    let refused = |code: i64| json!({"error": {"code": code, "message": "no"}});
+    let goal = |status: &str| json!({"result": {"goal": {"status": status}}});
+    let waiting = json!({"result": {"data": [{"id": "message"}]}});
+    let [(goals, none), (queue, empty)] = &nothing;
+    for (answers, goes_on) in [
+        (vec![(*goals, goal("active"))], true),
+        (vec![(*goals, refused(-32000))], true),
+        (vec![(*goals, none.clone()), (*queue, waiting)], true),
+        (
+            vec![(*goals, none.clone()), (*queue, refused(-32603))],
+            true,
+        ),
+        (
+            vec![(*goals, goal("paused")), (*queue, empty.clone())],
+            false,
+        ),
+        // A Codex that has neither.
+        (
+            vec![(*goals, refused(-32600)), (*queue, refused(-32601))],
+            false,
+        ),
+    ] {
+        let mut chat = chat(Some("thread-exact"), &trust);
+        let resume = resumed(&mut chat, &answers);
+        let sandbox = if goes_on {
+            json!("read-only")
+        } else {
+            Value::Null
+        };
+        assert_eq!(resume["params"]["sandbox"], sandbox, "{answers:?}");
+        let result = json!({
+            "thread": {"id": "thread-exact", "status": {"type": "idle"}},
+            "approvalPolicy": "never",
+            "sandbox": reads,
+            "cwd": "/work",
+            "runtimeWorkspaceRoots": folders,
+        });
+        let step = chat
+            .receive(json!({"id": resume["id"], "result": result}))
+            .unwrap();
+        assert!(ready(&step));
+        let says = step.events.contains(&Event::Item(reads_until_chosen()));
+        assert_eq!(says, goes_on, "{answers:?}");
+        assert_eq!(kept(&step), kept_from_project(false, None, &["/theirs"]));
+    }
+}
+
+/// A mode somebody picked is permitted, never set: the thread can have been made
+/// stricter since where cagents didn't see it, as in the person's own terminal.
+/// One nobody is known to have picked stays, and the chat says so.
+#[test]
+fn a_resumed_thread_is_never_given_the_mode_somebody_picked() {
+    use crate::project_trust::{CodexTrust, SavedSandbox, kept_from_project, reads_until_chosen};
+    let settings = json!({"sandbox_workspace_write": {"network_access": false}});
+    let known = BTreeMap::from([
+        ("approvalPolicy", "on-request"),
+        ("sandbox", "workspace-write"),
+    ]);
+    let trust = CodexTrust {
+        projects: json!({}),
+        saved: Some(SavedSandbox {
+            known,
+            ..Default::default()
+        }),
+        settings: settings.as_object().unwrap().clone(),
+        ..Default::default()
+    };
+    let sent = |step: &Step, method: &str| {
+        let mut writes = step.writes.iter();
+        writes.find(|frame| frame["method"] == method).cloned()
+    };
+    let attached = |trust: &CodexTrust| {
+        let mut chat = adapter();
+        chat.thread = Some("thread-exact".into());
+        chat.attached = false;
+        chat.ready = false;
+        chat.trust = Some(trust.clone());
+        let mut step = Step::default();
+        chat.attach(None, &mut step).unwrap();
+        (chat, step)
+    };
+    let opened = |chat: &mut Codex, resume: &Value, approval: &str, sandbox: &str| {
+        let result = json!({
+            "thread": {"id": "thread-exact", "status": {"type": "idle"}},
+            "approvalPolicy": approval,
+            "sandbox": {"type": sandbox},
+        });
+        let step = chat
+            .receive(json!({"id": resume["id"], "result": result}))
+            .unwrap();
+        assert_eq!(sent(&step, "thread/settings/update"), None);
+        assert!(step.events.contains(&Event::Ready(true)));
+        step.events.into_iter().find_map(|event| match event {
+            Event::Item(item) if item.id.starts_with("cagents-project-") => Some(item),
+            _ => None,
+        })
+    };
+
+    // Resumes the thread after the answers to whether anything sets it going.
+    let resumed = |trust: &CodexTrust, goal: Value| {
+        let (mut chat, step) = attached(trust);
+        let goals = sent(&step, "thread/goal/get").unwrap();
+        let mut step = chat
+            .receive(json!({"id": goals["id"], "result": {"goal": goal}}))
+            .unwrap();
+        if let Some(queue) = sent(&step, "thread/queue/list") {
+            step = chat
+                .receive(json!({"id": queue["id"], "result": {"data": []}}))
+                .unwrap();
+        }
+        let resume = sent(&step, "thread/resume").unwrap();
+        assert_eq!(resume["params"]["approvalPolicy"], Value::Null);
+        assert_eq!(resume["params"]["config"], json!({"projects": {}}));
+        (chat, resume)
+    };
+
+    // Full access was picked, which nothing limits.
+    let picked = CodexTrust {
+        saved: Some(SavedSandbox::default()),
+        ..trust.clone()
+    };
+    for (approval, sandbox, shown) in [
+        ("never", "dangerFullAccess", "yolo"),
+        ("on-request", "readOnly", "readOnly"),
+    ] {
+        let (mut chat, resume) = resumed(&picked, Value::Null);
+        assert_eq!(resume["params"]["sandbox"], Value::Null);
+        assert_eq!(opened(&mut chat, &resume, approval, sandbox), None);
+        assert_eq!(chat.permission_mode.as_deref(), Some(shown));
+    }
+    // Nor does a goal go on in it.
+    let (mut chat, resume) = resumed(&picked, json!({"status": "active"}));
+    assert_eq!(resume["params"]["sandbox"], "read-only");
+    let row = opened(&mut chat, &resume, "on-request", "readOnly");
+    assert_eq!(row, Some(reads_until_chosen()));
+    assert_eq!(chat.permission_mode.as_deref(), Some("readOnly"));
+
+    for (approval, sandbox, unpicked) in [
+        ("never", "dangerFullAccess", true),
+        ("on-request", "dangerFullAccess", true),
+        ("on-request", "workspaceWrite", false),
+        // It can't leave its sandbox.
+        ("never", "workspaceWrite", false),
+        ("untrusted", "readOnly", false),
+    ] {
+        let (mut chat, resume) = resumed(&trust, Value::Null);
+        assert_eq!(resume["params"]["sandbox"], Value::Null);
+        let row = kept_from_project(unpicked, None, &[]);
+        assert_eq!(opened(&mut chat, &resume, approval, sandbox), row);
+    }
+}
+
+/// A thread keeps the modes it had when it is resumed, so the ones a project
+/// that is off sets are set again, before anything is sent to it.
+#[test]
+fn a_thread_is_held_to_the_limits_of_a_project_that_is_off() {
+    use crate::project_trust::{CodexTrust, limits_not_taken};
+    let directory = tempfile::tempdir().unwrap();
+    let limits = BTreeMap::from([("approvalPolicy", "untrusted"), ("sandbox", "read-only")]);
+    let trust = CodexTrust {
+        projects: json!({"/work": {"trust_level": "untrusted"}}),
+        limits,
+        settings: json!({"web_search": "disabled"})
+            .as_object()
+            .unwrap()
+            .clone(),
+        ..Default::default()
+    };
+    let config = json!({
+        "projects": {"/work": {"trust_level": "untrusted"}},
+        "web_search": "disabled",
+    });
+    let ready = |step: &Step| step.events.contains(&Event::Ready(true));
+    let written = |step: &Step, method: &str| {
+        step.writes
+            .iter()
+            .find(|frame| frame["method"] == method)
+            .cloned()
+    };
+    let attached = |trust: &CodexTrust,
+                    session_id: Option<String>,
+                    approval: Value,
+                    sandbox: Value| {
+        let launch = Launch {
+            provider: crate::agent::Provider::Codex,
+            session_id,
+            recipe: crate::model::LaunchRecipe {
+                unset_environment: Default::default(),
+                program: "codex".into(),
+                arguments: vec!["--dangerously-bypass-approvals-and-sandbox".into()],
+                working_directory: directory.path().into(),
+                environment: BTreeMap::from([(
+                    "CODEX_HOME".into(),
+                    directory.path().to_str().unwrap().into(),
+                )]),
+            },
+            draft_model: None,
+        };
+        let (_, mut adapter) =
+            create_with_listener_for_start(&launch, directory.path().join("own.sock")).unwrap();
+        adapter.trust_project(trust.clone());
+        let initialize = adapter.initialize().unwrap();
+        let step = adapter.receive(json!({"id":initialize.writes[0]["id"],"result":{"userAgent":"codex","codexHome":directory.path()}})).unwrap();
+        let read = json!({"result":{"config":{},"layers":[]}});
+        let step = answer_until_resume(&mut *adapter, step, &read).unwrap();
+        let skills = written(&step, "skills/list").unwrap();
+        adapter
+            .receive(json!({"id":skills["id"],"result":{"data":[]}}))
+            .unwrap();
+        let start = written(&step, "thread/start")
+            .or_else(|| written(&step, "thread/resume"))
+            .unwrap();
+        assert_eq!(start["params"]["config"], config);
+        let step = adapter
+            .receive(json!({"id":start["id"],"result":{
+                "thread":{"id":"thread","status":{"type":"idle"},"canAcceptDirectInput":true},
+                "approvalPolicy":approval,
+                "sandbox":{"type":sandbox},
+            }}))
+            .unwrap();
+        (adapter, start, step)
+    };
+    let resumed = || Some("thread".to_owned());
+
+    // A new one starts with them, whatever its launch names.
+    let (mut adapter, start, step) = attached(&trust, None, json!("untrusted"), json!("readOnly"));
+    assert_eq!(start["method"], "thread/start");
+    assert_eq!(start["params"]["approvalPolicy"], "untrusted");
+    assert_eq!(start["params"]["sandbox"], "read-only");
+    assert!(ready(&step));
+    assert_eq!(written(&step, "thread/settings/update"), None);
+    // One that has looser ones all the same says so, once.
+    let not_taken = Event::Item(limits_not_taken());
+    assert!(!step.events.contains(&not_taken));
+    let (_, _, looser) = attached(&trust, None, json!("on-request"), json!("readOnly"));
+    assert!(ready(&looser));
+    assert_eq!(written(&looser, "thread/settings/update"), None);
+    assert!(looser.events.contains(&not_taken));
+    // So does one that branches off.
+    let fork = adapter.command(Command::Branch { id: None }).unwrap();
+    let fork = written(&fork, "thread/fork").unwrap();
+    assert_eq!(fork["params"]["config"], config);
+    // It is told nothing for which Codex gives up its source's sandbox.
+    let mut excluding = trust.clone();
+    let excludes = json!({"exclude_slash_tmp": true});
+    excluding
+        .settings
+        .insert("sandbox_workspace_write".into(), excludes);
+    let (mut adapter, _, _) =
+        attached(&excluding, resumed(), json!("untrusted"), json!("readOnly"));
+    let fork = adapter.command(Command::Branch { id: None }).unwrap();
+    let fork = written(&fork, "thread/fork").unwrap();
+    assert_eq!(fork["params"]["config"], config);
+
+    // A saved one is resumed in its launch's mode, as far as they let it.
+    let strictest = CodexTrust {
+        resumed: trust.limits.clone(),
+        ..trust.clone()
+    };
+    for trust in [&trust, &strictest] {
+        let (_, start, step) = attached(trust, resumed(), json!("untrusted"), json!("readOnly"));
+        assert_eq!(start["method"], "thread/resume");
+        assert_eq!(start["params"]["approvalPolicy"], "untrusted");
+        assert_eq!(start["params"]["sandbox"], "read-only");
+        assert!(ready(&step));
+        assert_eq!(written(&step, "thread/settings/update"), None);
+    }
+
+    // One that comes back with others takes them before anything begins in it.
+    let both = json!({
+        "threadId": "thread",
+        "approvalPolicy": "untrusted",
+        "sandboxPolicy": {"type": "readOnly"},
+    });
+    for had in [
+        (json!("on-request"), "readOnly"),
+        (json!("never"), "readOnly"),
+        (json!({"granular": {}}), "readOnly"),
+        (json!("untrusted"), "workspaceWrite"),
+        (json!("never"), "dangerFullAccess"),
+    ] {
+        for refused in [false, true] {
+            let (mut adapter, _, step) = attached(&trust, resumed(), had.0.clone(), json!(had.1));
+            let sent = written(&step, "thread/settings/update").unwrap();
+            assert_eq!(sent["params"], both, "{had:?}");
+            let queue = written(&step, "thread/queue/list").unwrap();
+            adapter
+                .receive(json!({"id":queue["id"],"result":{"data":[],"nextCursor":null}}))
+                .unwrap();
+            let held = adapter.command(Command::Compact).unwrap();
+            assert_eq!(written(&held, "thread/compact/start"), None);
+            let answer = if refused {
+                json!({"id":sent["id"],"error":{"code":-32600,"message":"no"}})
+            } else {
+                json!({"id":sent["id"],"result":{}})
+            };
+            let step = adapter.receive(answer).unwrap();
+            let began = written(&step, "thread/compact/start").is_some();
+            assert_eq!(began, !refused, "nothing begins without them");
+            if refused {
+                assert!(adapter.command(Command::Compact).is_err());
+            }
+        }
+    }
+
+    // A subagent read again takes them like the thread it is of, until that
+    // was given a mode that does more.
+    let chat = |trust: &CodexTrust| {
+        let mut chat = self::adapter();
+        chat.trust = Some(trust.clone());
+        chat
+    };
+    let mut adapter = chat(&strictest);
+    let read = |adapter: &mut Codex| {
+        let mut step = Step::default();
+        adapter.resume_child("child", &mut step).unwrap();
+        let resume = written(&step, "thread/resume").unwrap();
+        assert_eq!(resume["params"]["config"], config);
+        let step = adapter
+            .receive(json!({"id":resume["id"],"result":{
+                "thread":{"id":"child","parentThreadId":"thread-exact","status":{"type":"idle"}},
+                "approvalPolicy":"on-request",
+                "sandbox":{"type":"readOnly"},
+                "initialTurnsPage":{"data":[],"nextCursor":null},
+            }}))
+            .unwrap();
+        (resume, written(&step, "thread/settings/update"))
+    };
+    let (resume, held) = read(&mut adapter);
+    assert_eq!(resume["params"]["approvalPolicy"], "untrusted");
+    assert_eq!(resume["params"]["sandbox"], "read-only");
+    let child = json!({"threadId": "child", "approvalPolicy": "untrusted"});
+    assert_eq!(held.unwrap()["params"], child);
+    let choose = |adapter: &mut Codex, mode: &str, answer: Value| {
+        let step = adapter
+            .command(Command::SetPermissionMode { mode: mode.into() })
+            .unwrap();
+        let mut frame = json!({"id": step.writes[0]["id"]});
+        frame
+            .as_object_mut()
+            .unwrap()
+            .extend(answer.as_object().unwrap().clone());
+        adapter.receive(frame).unwrap();
+    };
+    let refused = json!({"error": {"code": -32600, "message": "no"}});
+    choose(&mut adapter, "workspaceWrite", refused);
+    assert!(read(&mut adapter).1.is_some());
+    // One as strict changes nothing about that.
+    let mut strict = chat(&trust);
+    choose(&mut strict, "never/read-only", json!({"result": {}}));
+    assert!(read(&mut strict).1.is_some());
+    choose(&mut adapter, "workspaceWrite", json!({"result": {}}));
+    let (resume, held) = read(&mut adapter);
+    assert_eq!(resume["params"]["approvalPolicy"], Value::Null);
+    assert_eq!(held, None);
+    // Those that leave the sandbox alone keep the launch's.
+    let asks = BTreeMap::from([("approvalPolicy", "untrusted")]);
+    let asks = CodexTrust {
+        limits: asks.clone(),
+        resumed: asks,
+        ..trust.clone()
+    };
+    let full = json!("dangerFullAccess");
+    let (_, start, step) = attached(&asks, resumed(), json!("never"), full.clone());
+    assert_eq!(start["params"]["approvalPolicy"], "untrusted");
+    assert_eq!(start["params"]["sandbox"], "danger-full-access");
+    let sent = written(&step, "thread/settings/update").unwrap();
+    assert_eq!(sent["params"]["approvalPolicy"], "untrusted");
+    assert_eq!(sent["params"]["sandboxPolicy"]["type"], full);
 }
 
 #[test]
@@ -14760,4 +16642,29 @@ fn a_new_chat_before_the_first_codex_sign_in_asks_for_one() {
     launch.session_id = Some("019c0000-0000-7000-8000-000000000001".into());
     let missing = create(&launch).err().unwrap();
     assert!(missing.contains(home.to_str().unwrap()), "{missing}");
+}
+
+#[test]
+fn permissions_no_mode_stands_for_are_known_to_allow_no_more_than_some() {
+    let asks = json!({"granular":{}});
+    for (approval, sandbox, mode, within) in [
+        (asks.clone(), "readOnly", "workspaceWrite", true),
+        (asks.clone(), "workspaceWrite", "workspaceWrite", true),
+        (asks.clone(), "dangerFullAccess", "workspaceWrite", false),
+        (asks.clone(), "dangerFullAccess", "yolo", true),
+        (asks.clone(), "externalSandbox", "yolo", false),
+        (asks, "readOnly", "untrusted/workspace-write", false),
+        (json!("later"), "readOnly", "yolo", false),
+        // A mode stands for these.
+        (json!("on-request"), "readOnly", "workspaceWrite", true),
+        (json!("never"), "dangerFullAccess", "workspaceWrite", false),
+    ] {
+        let policy = IdleResumePolicy {
+            approval,
+            sandbox: json!({"type":sandbox}),
+            service_tier: Value::Null,
+        };
+        let known = policy.allows_no_more_than(mode);
+        assert_eq!(known, within, "{:?} {sandbox} {mode}", policy.approval);
+    }
 }

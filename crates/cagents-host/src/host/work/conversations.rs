@@ -1445,7 +1445,7 @@ impl Handle {
         }
     }
 
-    /// The person merged `key` here, as `merged`, which every conversation
+    /// `key` was merged here, as `merged`, which every conversation
     /// that lists it now says.
     pub(super) fn conversation_pull_request_merged(
         &self,
@@ -3171,7 +3171,12 @@ fn assemble(
                         let observed_at_unix_ms =
                             project.and_then(|project| match project.snapshot.as_deref() {
                                 Some(snapshot) if is_other => {
-                                    snapshot.read_of(found).map(|read| read.at_unix_ms)
+                                    // It dates the checks shown, which can be older.
+                                    snapshot.read_of(found).map(|read| {
+                                        found
+                                            .checks_read_at
+                                            .map_or(read.at_unix_ms, |at| at.min(read.at_unix_ms))
+                                    })
                                 }
                                 _ => project.synced_at_unix_ms,
                             });
