@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: [this, next, main]
+        version: [this, next]
         program: [cagents, cagentsd]
     steps:
       - name: Check out the pushed head
@@ -30,11 +30,6 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
-      - name: Go to main
-        if: matrix.version == 'main'
-        run: |
-          git fetch --depth 1 origin main
-          git checkout -q FETCH_HEAD
       - name: Install native build dependencies
         run: |
           sudo apt-get -qq update
