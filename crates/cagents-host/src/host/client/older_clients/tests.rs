@@ -1,6 +1,9 @@
 use super::*;
 use crate::model::TerminalId;
-use crate::terminal_ipc::{ANTIGRAVITY_AND_MUSE, TerminalCloseResult, decoding_from};
+use crate::terminal_ipc::{
+    ANTIGRAVITY_AND_MUSE, MERGED_WORKTREE_NOTICES, SHUTDOWN_VERSION, ShutdownOperation,
+    TerminalCloseResult, decoding_from,
+};
 
 #[test]
 fn variant_index_is_the_declaration_position_at_every_payload_shape() {
@@ -86,23 +89,75 @@ fn only_the_cli_executable_is_served_as_an_older_client() {
 }
 
 #[test]
-fn only_this_protocol_and_the_listed_older_ones_are_served() {
+fn the_range_and_the_listed_older_protocols_are_served() {
     assert_eq!(older_client(PROTOCOL_VERSION), None);
-    assert_eq!(
-        older_client(CANDIDATE_LINE_PROTOCOL).map(|client| client.protocol),
-        Some(CANDIDATE_LINE_PROTOCOL)
-    );
-    for protocol in [0, 77, 119, 127, PROTOCOL_VERSION + 1, u16::MAX] {
+    for listed in OLDER_CLIENTS {
+        assert_eq!(older_client(listed.protocol), Some(*listed));
+        assert!(listed.only_cli(), "{} is in the range", listed.protocol);
+    }
+    assert!((OLDEST_PROTOCOL..PROTOCOL_VERSION).all(|protocol| {
+        older_client(protocol)
+            .is_some_and(|client| client.protocol == protocol && !client.only_cli())
+    }));
+    for protocol in [
+        0,
+        77,
+        119,
+        127,
+        317,
+        OLDEST_PROTOCOL - 1,
+        PROTOCOL_VERSION + 1,
+        u16::MAX,
+    ] {
         assert_eq!(older_client(protocol), None, "{protocol}");
     }
 }
 
-/// How a provider addresses a chat's subagents reaches only a client of
-/// this protocol: no listed older client could decode it, so it is
-/// withheld rather than sent, and a card there names such an agent only
-/// as "an agent".
+/// A window or command from a release in the range works until it changes
+/// over, but an update is prepared only by the version that installs it.
 #[test]
-fn a_chats_agent_addresses_are_withheld_from_every_older_client() {
+fn a_client_in_the_range_may_do_all_but_prepare_an_update() {
+    let client = OlderClient::in_range(OLDEST_PROTOCOL);
+    for request in [
+        ClientRequest::List,
+        ClientRequest::Shutdown,
+        ClientRequest::ShutdownV1 {
+            version: SHUTDOWN_VERSION,
+            operation: ShutdownOperation::Preflight,
+        },
+        ClientRequest::WatchWorkspaceModel,
+        ClientRequest::WatchWork,
+    ] {
+        assert!(client.admits_request(&request), "{request:?}");
+    }
+    assert!(!client.admits_request(&ClientRequest::UpgradeImpact {
+        policy: crate::update::impact::Policy::WhenIdle,
+    }));
+    assert!(client.admits_message(&ServerMessage::CandidatesChanged));
+    // Read by a person at a window as well as at a command.
+    assert!(!client.refusal().message.contains("CLI"));
+}
+
+/// 0.2.19's commands that wait, and the tool servers of its running chats,
+/// outlive the update.
+#[test]
+fn a_command_of_the_last_release_before_the_range_keeps_working() {
+    use crate::agent_execution::{Authority, Operation};
+    let client = older_client(RELEASE_0_2_19.protocol).unwrap();
+    assert!(client.only_cli());
+    assert!(client.admits_request(&ClientRequest::Agent {
+        authority: Authority::default(),
+        operation: Operation::Compact("1234".into()),
+    }));
+    assert!(client.admits_message(&ServerMessage::CandidatesChanged));
+    assert!(!client.admits_request(&ClientRequest::Shutdown));
+}
+
+/// How a provider addresses a chat's subagents reaches only a client of
+/// protocol 173 on: no earlier one could decode it, so it is withheld
+/// rather than sent, and a card there names such an agent only as "an agent".
+#[test]
+fn a_chats_agent_addresses_are_withheld_from_clients_before_them() {
     let addresses = ServerMessage::ChatAgentAddresses {
         chat_id: crate::model::TerminalId::new(),
         addresses: vec![crate::chat::AgentAddress {
@@ -110,12 +165,11 @@ fn a_chats_agent_addresses_are_withheld_from_every_older_client() {
             subagent: "toolu_agent".into(),
         }],
     };
-    assert!(!OLDER_CLIENTS.is_empty());
     for client in OLDER_CLIENTS {
-        assert!(client.protocol < 173);
-        assert!(
-            !client.admits_message(&addresses),
-            "protocol {} clients cannot decode it",
+        assert_eq!(
+            client.admits_message(&addresses),
+            client.protocol >= 173,
+            "protocol {}",
             client.protocol
         );
     }
@@ -124,7 +178,7 @@ fn a_chats_agent_addresses_are_withheld_from_every_older_client() {
 }
 
 #[test]
-fn merged_worktree_notices_and_activations_are_withheld_from_older_clients() {
+fn merged_worktree_notices_and_activations_are_withheld_from_clients_before_them() {
     use crate::notifications::{
         Event, MergedWorktree, MergedWorktreeReason, Notice, Snapshot, Target,
     };
@@ -154,33 +208,31 @@ fn merged_worktree_notices_and_activations_are_withheld_from_older_clients() {
         target: Target::MergedWorktree(target),
     };
     for client in OLDER_CLIENTS {
-        assert!(
-            !client.admits_message(&snapshot_reply),
-            "protocol {} must not receive merged worktree notices",
-            client.protocol
-        );
-        assert!(
-            !client.admits_message(&activation),
-            "protocol {} must not receive merged worktree activations",
-            client.protocol
-        );
+        let reads = client.protocol >= MERGED_WORKTREE_NOTICES;
+        for message in [&snapshot_reply, &activation] {
+            assert_eq!(
+                client.admits_message(message),
+                reads,
+                "protocol {}: {message:?}",
+                client.protocol
+            );
+        }
     }
 }
 
 /// A change to a project's pending automation requests is told only to a
-/// window of this protocol. No listed older client could decode it, so it
-/// is withheld, and such a window keeps finding requests by reading them.
+/// client from protocol 178 on. No earlier one could decode it, so it is
+/// withheld, and such a client keeps finding requests by reading them.
 #[test]
-fn automation_request_changes_are_withheld_from_every_older_client() {
+fn automation_request_changes_are_withheld_from_clients_before_them() {
     let changed = ServerMessage::AutomationProposalsChanged {
         repository: "/fixture".into(),
     };
-    assert!(!OLDER_CLIENTS.is_empty());
     for client in OLDER_CLIENTS {
-        assert!(client.protocol < 178);
-        assert!(
-            !client.admits_message(&changed),
-            "protocol {} clients cannot decode it",
+        assert_eq!(
+            client.admits_message(&changed),
+            client.protocol >= 178,
+            "protocol {}",
             client.protocol
         );
     }

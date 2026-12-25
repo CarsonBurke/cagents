@@ -70,22 +70,6 @@ pub(super) fn serve(
         let _ = push_error(delivery, host, frame.request_id, error);
         return false;
     }
-    if frame.version != PROTOCOL_VERSION {
-        let _ = push_error(
-            delivery,
-            host,
-            frame.request_id,
-            ProtocolError::new(
-                ProtocolErrorCode::UnsupportedVersion,
-                format!(
-                    "protocol version {} is unsupported; expected {PROTOCOL_VERSION}",
-                    frame.version
-                ),
-                false,
-            ),
-        );
-        return false;
-    }
     let capability = frame.capability().filter(|&name| negotiated.contains(name));
     if host.peers().relays(client_id) && !relays(&frame, capability) {
         return push_error(
