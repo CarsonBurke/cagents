@@ -800,6 +800,10 @@ pub enum Action {
         result: Result<RemoteRead, String>,
     },
     Changed,
+    /// A `.git` appeared in an open folder, or went.
+    FolderGitChanged,
+    /// The open folders that gained or lost a repository of their own.
+    FoldersChanged(Vec<(ProjectId, PathBuf)>),
     Read {
         project: ProjectId,
         generation: u64,
@@ -832,16 +836,16 @@ pub struct LocalRead {
 
 impl Cagents {
     pub(super) fn observe_git_repository(&mut self, loaded: &LoadedRepository, generation: u64) {
-        let Some(repository) = &loaded.repository else {
-            return;
-        };
         let project = loaded.project.id;
         let state = &mut self.refresh_ui.git;
         let old = state.entries.remove(&project);
+        if let Some(cancel) = old.as_ref().and_then(|old| old.cancellation.as_ref()) {
+            cancel.cancel();
+        }
+        let Some(repository) = &loaded.repository else {
+            return;
+        };
         if let Some(old) = &old {
-            if let Some(cancel) = &old.cancellation {
-                cancel.cancel();
-            }
             // A reload replaces the listing wholesale, so what it dropped is
             // settled here rather than by the read that follows it.
             if let Some(session) = &self.session {
@@ -1126,6 +1130,8 @@ impl Cagents {
 
     pub(super) fn update_git(&mut self, action: Action) -> Task<Message> {
         match action {
+            Action::FolderGitChanged => return self.check_project_folders(),
+            Action::FoldersChanged(changed) => return self.read_changed_folders(changed),
             Action::Remote {
                 project,
                 generation,
@@ -1463,8 +1469,12 @@ impl Cagents {
                 entry.last_full_scan = Instant::now();
             }
             running += 1;
+            // A project kept under its folder outlives the `.git` in it.
+            let root = self.sidebar_model.project(project).map_or_else(
+                || snapshot.repository.common_dir.clone(),
+                |row| row.repository.clone(),
+            );
             tasks.push(cosmic::task::future(async move {
-                let root = snapshot.repository.common_dir.clone();
                 let (result, gone) = tokio::task::spawn_blocking(move || {
                     let result = read_local_snapshot(
                         project,

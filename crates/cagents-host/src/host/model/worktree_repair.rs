@@ -513,6 +513,55 @@ mod tests {
         assert_eq!(store.registry.model().unwrap().sequence, sequence);
     }
 
+    /// A folder project's own strip outlives its becoming a Git project, and
+    /// its panes then move to a channel in the folder itself.
+    #[test]
+    fn a_folders_strip_moves_after_the_folder_became_a_git_project() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let folder = root.join("notes");
+        std::fs::create_dir(&folder).unwrap();
+        let mut registry = Registry::at(&root.join("model.sqlite3")).unwrap();
+        let open = |kind| ModelEdit::OpenProject {
+            repository: folder.clone(),
+            name: "Notes".into(),
+            kind,
+        };
+        registry.apply(&open(ProjectKind::Folder)).unwrap();
+        let panes = vec![pane(0.25, &folder), pane(0.75, &folder)];
+        registry
+            .apply(&ModelEdit::SeedView {
+                scope: Scope::Worktree {
+                    repository: folder.clone(),
+                    path: folder.clone(),
+                },
+                panes: panes.clone(),
+                closed: vec![],
+            })
+            .unwrap();
+        for directory in ["objects", "refs"] {
+            std::fs::create_dir_all(folder.join(".git").join(directory)).unwrap();
+        }
+        std::fs::write(folder.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        registry.apply(&open(ProjectKind::Git)).unwrap();
+
+        let adopted = registry.adopt_worktree_views().unwrap();
+        assert_eq!((adopted.panes, adopted.kept, adopted.failed), (2, 0, 0));
+        let model = registry.model().unwrap();
+        assert_eq!(model.projects[0].kind, ProjectKind::Git);
+        let [channel] = model.channels.as_slice() else {
+            panic!("one channel takes the panes: {:?}", model.channels);
+        };
+        assert_eq!(channel.repository, folder);
+        assert_eq!(channel.checkout, None);
+        let view = model
+            .views
+            .iter()
+            .find(|view| view.scope == Scope::Channel(channel.id))
+            .unwrap();
+        assert_eq!(view.panes, panes);
+    }
+
     /// A worktree that already has a channel keeps it: the strip's panes join
     /// its oldest one after the panes it holds.
     #[test]

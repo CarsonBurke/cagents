@@ -3259,6 +3259,10 @@ impl Cagents {
                 }
                 self.start_git_reads()
             }
+            Message::GitUi(git_ui::Action::FolderGitChanged) => {
+                projection = Projection::Unchanged;
+                self.update_git(git_ui::Action::FolderGitChanged)
+            }
             Message::GitUi(action) => self.update_git(action),
             Message::NotificationUi(action) => self.update_notifications(action),
             Message::ReviewRequests(action) => self.update_review_requests(action),

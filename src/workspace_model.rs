@@ -1160,12 +1160,13 @@ fn resolve_checkout(
         }
     };
     let dot_git = checkout.join(".git");
+    let common = crate::project_location::common_directory(repository);
     // A folder project is its own checkout, and a Git project's main checkout
     // holds the common directory itself or, as a submodule or a checkout made
     // with `--separate-git-dir` does, a `.git` file naming it.
     let names_repository = |git: Option<PathBuf>| {
         git.and_then(|git| std::fs::canonicalize(git).ok())
-            .is_some_and(|git| git == repository)
+            .is_some_and(|git| git == common)
     };
     if checkout == repository
         || names_repository(Some(dot_git.clone()))
@@ -1175,7 +1176,7 @@ fn resolve_checkout(
     }
     let linked = || -> Option<()> {
         let administrative = std::fs::canonicalize(gitdir_line(&dot_git)?).ok()?;
-        let worktrees = std::fs::canonicalize(repository.join("worktrees")).ok()?;
+        let worktrees = std::fs::canonicalize(common.join("worktrees")).ok()?;
         let named_back =
             std::fs::canonicalize(gitdir_line(&administrative.join("gitdir"))?).ok()?;
         (administrative.parent() == Some(worktrees.as_path())
@@ -1224,7 +1225,7 @@ pub fn checkout_branch(repository: &Path, checkout: &Path) -> Option<String> {
 /// A linked checkout can be absent while Git still holds its administrative
 /// directory. The back pointer identifies its exact location until Git prunes it.
 pub fn registered_linked_worktree(repository: &Path, checkout: &Path) -> Option<PathBuf> {
-    std::fs::read_dir(repository.join("worktrees"))
+    std::fs::read_dir(crate::project_location::common_directory(repository).join("worktrees"))
         .ok()?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
@@ -1248,7 +1249,8 @@ pub(crate) fn names_checkout(administrative: &Path, checkout: &Path) -> bool {
 /// checkout is ([`canonical_checkout`]), and given canonical. A folder, or a
 /// repository without linked worktrees, has none.
 pub fn linked_worktrees(repository: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(repository.join("worktrees")) else {
+    let common = crate::project_location::common_directory(repository);
+    let Ok(entries) = std::fs::read_dir(common.join("worktrees")) else {
         return Vec::new();
     };
     let mut checkouts = entries
@@ -1382,7 +1384,16 @@ mod tests {
             linked_worktrees(&fixture.repository),
             [fixture.linked.clone()]
         );
-        assert!(linked_worktrees(&fixture.main).is_empty());
+        // The same repository kept under its main checkout's path.
+        assert_eq!(linked_worktrees(&fixture.main), [fixture.linked.clone()]);
+        assert_eq!(
+            canonical_checkout(&fixture.main, &fixture.linked),
+            Ok(Some(fixture.linked.clone()))
+        );
+        assert_eq!(
+            checkout_branch(&fixture.main, &fixture.linked).as_deref(),
+            Some("feature")
+        );
         std::fs::remove_dir_all(&fixture.linked).unwrap();
         assert!(linked_worktrees(&fixture.repository).is_empty());
     }

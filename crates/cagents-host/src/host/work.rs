@@ -1263,11 +1263,37 @@ fn pause_ends(until: u64) -> Instant {
     Instant::now() + Duration::from_secs(until.saturating_sub(crate::github::polling::now()))
 }
 
-fn open_projects(host: &SharedHost) -> Result<Vec<ModelProject>, String> {
+/// The open projects as they were saved, whatever is on disk now.
+fn saved_projects(host: &SharedHost) -> Result<Vec<ModelProject>, String> {
     agent_execution::registry(host)?
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .projects()
+}
+
+/// The common Git directory of the project kept under `key`, never of a
+/// repository around it.
+fn git_directory(key: &Path) -> Result<PathBuf, String> {
+    crate::project_location::recorded_repository(key)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| format!("{} has no Git repository", key.display()))
+}
+
+/// The open projects as they are on disk: one whose folder no longer has a
+/// `.git` of its own is a plain folder. Not for use under a lock.
+fn open_projects(host: &SharedHost) -> Result<Vec<ModelProject>, String> {
+    let mut projects = saved_projects(host)?;
+    for project in &mut projects {
+        if project.kind == ProjectKind::Git
+            && matches!(
+                crate::project_location::recorded_repository(&project.repository),
+                Ok(None)
+            )
+        {
+            project.kind = ProjectKind::Folder;
+        }
+    }
+    Ok(projects)
 }
 
 /// Live sessions with their directories canonicalized, so a session started
@@ -1366,15 +1392,11 @@ impl Handle {
 
     /// Associations from the last successful local and forge reads. Candidate
     /// paging does not start or wait for a Work scan.
-    pub(super) fn candidate_pull_request_worktrees(
-        &self,
-        project: Option<&Path>,
-    ) -> Vec<(PathBuf, PathBuf, String)> {
+    pub(super) fn candidate_pull_request_worktrees(&self) -> Vec<(PathBuf, PathBuf, String)> {
         let projects: Vec<_> = self
             .shared()
             .projects
             .iter()
-            .filter(|(repository, _)| project.is_none_or(|key| *repository == key))
             .filter_map(|(repository, tracked)| {
                 Some((
                     repository.clone(),
@@ -1427,6 +1449,8 @@ impl Handle {
 
     /// Snapshot of open projects, which have completed both local and forge
     /// reads, and merged non-primary unlocked worktrees ready for inspection.
+    /// One whose last scan failed counts as unread: worktrees that are out of
+    /// reach with it are not gone.
     fn merged_worktree_scan(&self) -> MergedWorktreeScan {
         let shared = self.shared();
         let projects_loaded = shared.projects_loaded;
@@ -1434,6 +1458,7 @@ impl Handle {
         let scanned: Vec<_> = shared
             .projects
             .iter()
+            .filter(|(_, tracked)| tracked.scan_error.is_none())
             .filter_map(|(repository, tracked)| {
                 Some((
                     repository.clone(),
@@ -2195,11 +2220,12 @@ impl Handle {
         while let Some(job) = self.0.jobs.next() {
             let started = Instant::now();
             let result = super::service::attempt("Work board scan", || {
-                crate::worktree_cleanup::recover(&job.repository);
+                // These change files, so never in another repository that the
+                // project's `.git` names now.
+                let common = git_directory(&job.repository)?;
+                crate::worktree_cleanup::recover(&common);
                 #[cfg(target_os = "linux")]
-                self.0
-                    .dead_locks
-                    .clear(&job.repository, job.previous.is_none());
+                self.0.dead_locks.clear(&common, job.previous.is_none());
                 scan::scan(scan::Input {
                     id: job.id,
                     repository: &job.repository,
@@ -2242,7 +2268,9 @@ impl Handle {
             Ok(local) => {
                 let changed =
                     conversations::checkout_facts_changed(tracked.local.as_deref(), &local);
-                tracked.scan_error = None;
+                // Conversations may have been told the project has no
+                // repository while it could not be read.
+                let recovered = tracked.scan_error.take().is_some();
                 // Each scan tries again, and mostly fails the same way.
                 if let Some(error) = &local.plan_error
                     && tracked
@@ -2259,7 +2287,7 @@ impl Handle {
                 if job.full {
                     tracked.last_full_scan = tracked.last_scan;
                 }
-                changed
+                changed || recovered
             }
             Err(error) => {
                 tracing::debug!(%error, project = %tracked.name, "Work board scan failed");
@@ -2714,16 +2742,21 @@ impl Scanner {
         self.next(handle)
     }
 
-    /// Tracks the open Git projects, forgetting closed ones.
+    /// Tracks the open Git projects, forgetting closed ones. One whose `.git`
+    /// is gone stays: its disk may only be unmounted, and nothing would track
+    /// it again once it is back. Until then its scans fail and are retried.
     fn refresh_projects(&self, handle: &Handle, host: &SharedHost) -> bool {
-        let (projects, mut shared) =
-            match handle.trackable_projects(true, || handle.resolve(host, &Scope::All)) {
-                Ok(tracked) => tracked,
-                Err(error) => {
-                    tracing::debug!(%error, "the Work board could not read the open projects");
-                    return false;
-                }
-            };
+        let (projects, mut shared) = match handle.trackable_projects(true, || {
+            let mut projects = saved_projects(host)?;
+            projects.retain(|project| project.kind == ProjectKind::Git);
+            Ok(projects)
+        }) {
+            Ok(tracked) => tracked,
+            Err(error) => {
+                tracing::debug!(%error, "the Work board could not read the open projects");
+                return false;
+            }
+        };
         shared.projects_loaded = true;
         let mut active: BTreeSet<_> = projects
             .into_iter()

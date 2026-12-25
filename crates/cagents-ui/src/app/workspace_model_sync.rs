@@ -521,12 +521,13 @@ pub struct EdgeChanges {
 /// restoring a workspace would otherwise send one such edit per project and
 /// reconcile each receipt. A tombstoned or unknown project, a renamed one, or
 /// one whose registry has not answered yet still publishes: there the edit (or
-/// its refusal) is the news.
+/// its refusal) is the news. A Git project stays one there, so a folder that
+/// lost its repository has no news either.
 fn holds_project(model: &WorkspaceModel, repository: &Path, name: &str, kind: ProjectKind) -> bool {
     model.identity != NO_REGISTRY
-        && model
-            .project(repository)
-            .is_some_and(|held| held.name == name && held.kind == kind)
+        && model.project(repository).is_some_and(|held| {
+            held.name == name && (held.kind == kind || held.kind == ProjectKind::Git)
+        })
 }
 
 /// Only replace a Git metadata label with a name already learned by a peer.
@@ -2308,7 +2309,11 @@ fn claims_worktree(repository: &Path, checkout: &Path) -> bool {
                 let gitdir = text.lines().next()?.strip_prefix("gitdir: ")?.trim_end();
                 crate::project_location::canonicalize_with_missing_tail(&checkout.join(gitdir)).ok()
             })
-            .is_some_and(|gitdir| gitdir.starts_with(repository.join("worktrees")))
+            .is_some_and(|gitdir| {
+                gitdir.starts_with(
+                    crate::project_location::common_directory(repository).join("worktrees"),
+                )
+            })
 }
 
 /// Inspect model edits in fixtures without coupling their assertions to local
