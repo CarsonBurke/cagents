@@ -8,7 +8,7 @@ pub mod recovery;
 #[doc(hidden)]
 pub mod client_session {
     pub use super::ipc::client_session::{
-        DeadlineReader, DeadlineWriter, HandshakeError, ReplyError, connect_until,
+        DeadlineReader, DeadlineWriter, Greeting, HandshakeError, ReplyError, connect_until,
         validate_handshake,
     };
 }

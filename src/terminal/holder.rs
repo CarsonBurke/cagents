@@ -47,7 +47,7 @@ impl Recovery {
         if self.archived_history.is_none() && self.previous_sources.len() > 1 {
             let store = crate::upgrade::handoff::Store::discover()?;
             let archived =
-                store.archive_terminal_history(&self.previous_sources, &self.relaunches)?;
+                store.archive_holder_history(&self.previous_sources, &self.relaunches)?;
             let immediate = self.previous_sources.pop().expect("checked history length");
             self.previous_sources.clear();
             self.previous_sources.push(immediate);
