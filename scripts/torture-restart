@@ -3144,6 +3144,11 @@ class TortureRun:
             if line.strip()
         ]
 
+    def run_now(self, run_id):
+        """What the service says of a run, for a failure to name."""
+        _, out, _, err = self.cli("agent", "wait", run_id, "--timeout", "1", check=False, timeout=20.0)
+        return json.dumps(out)[:900] if out else err.strip()[-300:]
+
     def settle_and_verify_end(self):
         # 1. Stop terminal producers FIRST so chat settling never causes a viewport wrap gap.
         (self.work_dir / "stop-terminals").touch()
@@ -3270,7 +3275,8 @@ class TortureRun:
         events = self._read_ledger()
         prompt_eval = evaluate_ledger_counts(self.accepted_prompts.keys(), events, "prompt_start")
         for tok in prompt_eval["missing"]:
-            self.record_failure("prompt_lost", "chats", f"accepted prompt {tok} never ran in provider")
+            now = self.run_now(self.accepted_prompts[tok]["run_id"])
+            self.record_failure("prompt_lost", "chats", f"accepted prompt {tok} never ran in provider, its run is {now}")
         for tok, count in prompt_eval["doubled"]:
             self.record_failure("prompt_doubled", "chats", f"accepted prompt {tok} ran {count} times")
         for tok in prompt_eval["unexpected"]:
