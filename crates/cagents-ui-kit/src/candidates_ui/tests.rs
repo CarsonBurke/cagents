@@ -2837,11 +2837,11 @@ fn following_the_rows_on_screen_does_not_hold_them() {
     state.touched = None;
     draw(&state, None);
     draw(&state, Some(1000.0));
-    let before = state.scroll_y.get();
+    let (before, _) = state.scroll.get();
 
     state.show_board(Some(&rows(20..100)));
     draw(&state, None);
-    let after = state.scroll_y.get();
+    let (after, _) = state.scroll.get();
     assert!(after > before + 100.0, "it went from {before} to {after}");
     state.update(Action::Tick);
     assert!(!state.holds(Instant::now()), "nobody did anything");
