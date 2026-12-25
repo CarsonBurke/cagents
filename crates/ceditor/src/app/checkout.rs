@@ -220,18 +220,15 @@ impl Editor {
             }
             Action::OpenRecorded(id) => {
                 if self.checkout_history_open
-                    && let Some(path) = self
+                    && self
                         .checkout_history
                         .iter()
-                        .find(|r| {
-                            r.operation_id == id && r.state == WorktreeOperationState::Created
-                        })
-                        .and_then(|r| r.request.as_ref())
-                        .map(|r| r.destination.clone())
+                        .any(|r| r.operation_id == id && r.state == WorktreeOperationState::Created)
+                    && let Some(journal) = self.checkout_journal.clone()
                 {
                     self.checkout_history_open = false;
                     self.selection_epoch = self.selection_epoch.wrapping_add(1);
-                    return Self::open(path, self.selection_epoch);
+                    return Self::open_recorded(journal, id, self.selection_epoch);
                 }
             }
             Action::Open(path) => {
@@ -540,6 +537,29 @@ impl Editor {
             }
         }
         Task::none()
+    }
+
+    /// Opens what the journal says `id` created, unless it is a pull request
+    /// checkout that is no longer what was reviewed.
+    fn open_recorded(journal: Journal, id: OperationId, selection_epoch: u64) -> Task<Message> {
+        cosmic::task::future(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                let report = RepositoryService::system("git")
+                    .recorded_worktree_creation(journal.0.as_ref(), id)
+                    .map_err(|error| error.to_string())?
+                    .ok_or("The record of this checkout is gone, so it wasn't opened.")?;
+                match (report.state, report.request) {
+                    (WorktreeOperationState::Created, Some(request)) => {
+                        Self::resolve_open(request.destination)
+                    }
+                    _ => Err(report.detail),
+                }
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result);
+            Message::Opened(selection_epoch, result)
+        })
     }
 
     fn trim_checkout_history(&mut self) {

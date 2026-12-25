@@ -23,6 +23,7 @@ use crate::terminal_ipc::named::{
     StewardQueue, StewardQueueReply, TerminalHookActivity, UpdateInterruptionImpact, UsageReport,
     UsageReportReply, WatchFiles, WorkHolders, WorkHoldersReply, WorkSentBack, WorkSentBackReply,
     WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply, WorktreeCreation,
+    WorktreeUpkeep,
 };
 
 mod accounts;
@@ -106,6 +107,7 @@ pub(super) fn serve(
     let _custody_reply = if capability == Some(ChatOpenHistory::CAPABILITY)
         || capability == Some(crate::device_service::worktree_removal::Request::CAPABILITY)
         || capability == Some(crate::worktree_deletion::Request::CAPABILITY)
+        || capability == Some(WorktreeUpkeep::CAPABILITY)
         || capability == Some(crate::work::Restore::CAPABILITY)
     {
         match CustodyReply::new(host, client_id) {
@@ -278,6 +280,9 @@ fn dispatch(
         }
         Some(crate::worktree_deletion::Request::CAPABILITY) => {
             worktrees::delete(host, client_id, frame, proof, negotiated)
+        }
+        Some(WorktreeUpkeep::CAPABILITY) => {
+            worktrees::upkeep(host, client_id, frame, proof, negotiated)
         }
         Some(crate::work::Restore::CAPABILITY) => worktrees::restore(host, client_id, frame, proof),
         Some(WorktreeCreation::CAPABILITY) => {

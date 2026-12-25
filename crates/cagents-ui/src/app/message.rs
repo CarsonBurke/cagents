@@ -727,11 +727,23 @@ pub enum Message {
     TrustWorktreeSetup,
     /// Opens the worktree that has the dialog's branch already.
     OpenExistingWorktree(PathBuf),
+    /// Starts the chat's branch, which no longer exists, again.
+    RestartWorktreeBranch,
+    /// Clears Git's record of the worktree that has the dialog's branch and
+    /// whose folder is gone.
+    RemoveDeadWorktree,
+    DeadWorktreeRemoved {
+        dialog: uuid::Uuid,
+        path: PathBuf,
+        result: Result<Box<worktree_deletion::Done>, String>,
+    },
     WorktreeSetupTrusted {
         dialog: uuid::Uuid,
         fingerprint: String,
         result: Result<(), String>,
     },
+    /// Sets up a worktree that nothing is known to have set up.
+    RunWorktreeSetup(crate::model::OperationId),
     WorktreeSetupPrepared {
         worktree: PathBuf,
         result: Result<Box<crate::worktree_setup::SetupPreparation>, String>,
@@ -761,6 +773,8 @@ pub enum Message {
         repository: PathBuf,
         worktree: WorktreeRecord,
         warnings: Vec<crate::process::ProcessFailure>,
+        /// The chat it was made again for, to go on there.
+        resumes: Option<Box<resume_ui::ReturningChat>>,
     },
     PullRequestBaseChanged(String),
     PullRequestHeadChanged(String),
@@ -891,6 +905,7 @@ pub enum Message {
     MovedPane(pane_follow::Action),
     Landing(keyboard_focus::LandingEvent),
     WorktreeRestore(worktree_restore::Action),
+    StayingWorktrees(staying_worktrees::Action),
     NoticeRow(notice_row::Action),
     MissingCheckout(channel_ui::missing_checkout::Action),
     ChromeUi(chrome_ui::Action),

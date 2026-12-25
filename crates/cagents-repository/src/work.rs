@@ -292,13 +292,36 @@ pub struct ClearingPlan {
     pub stays: Option<String>,
 }
 
+/// Why landed worktrees are still there although the setting to delete
+/// finished ones is on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Staying {
+    /// The setting is off, or this computer can't delete any.
+    Off,
+    /// The daemon hasn't looked for finished worktrees yet.
+    NotLooked,
+    /// The landed worktrees its last look left, over every open project.
+    Left(Vec<StayingWorktree>),
+}
+
+/// A landed worktree that is still there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StayingWorktree {
+    /// The card's project, as its `project` on the board.
+    pub project: PathBuf,
+    /// The card's text form, as the command line names it.
+    pub item: String,
+    /// `None` until the daemon has read what it holds.
+    pub reason: Option<String>,
+}
+
 impl RemovalPlan {
     /// What removal keeps and loses, in a sentence.
     pub fn summary(&self) -> String {
         use crate::worktree_content::Verdict;
         match &self.inspection.verdict {
             Verdict::Landed => format!(
-                "Everything landed in {}: removing the worktree loses nothing, and its branch may go too.",
+                "Everything landed in {}: removing the worktree loses nothing.",
                 self.inspection
                     .landed_in
                     .as_deref()
@@ -314,7 +337,7 @@ impl RemovalPlan {
             } => {
                 let mut losses = Vec::new();
                 if *uncommitted {
-                    losses.push("changes that are in no landing target");
+                    losses.push("changes that landed nowhere");
                 }
                 if *unreachable {
                     losses.push("commits no branch or tag holds");
@@ -405,6 +428,41 @@ pub struct Restored {
     pub branch: Option<String>,
     /// Why it isn't on the branch it was on.
     pub note: Option<String>,
+}
+
+/// Asks which worktrees the daemon deleted lately because they were finished,
+/// in the projects `scope` covers. Those that are back are left out.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinishedDeletions {
+    pub scope: Scope,
+}
+
+impl FinishedDeletions {
+    /// How long ago a deletion may be and still be told of.
+    pub const NEWS_MS: u64 = 30 * DAY_MS;
+}
+
+/// The answer to [`FinishedDeletions`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinishedListing {
+    /// Newest first.
+    pub deletions: Vec<FinishedDeletion>,
+    /// The projects, named alike, that couldn't be read, so that nothing is
+    /// known of their deletions.
+    pub unread: Vec<PathBuf>,
+}
+
+/// One worktree of a [`FinishedListing`]. Its branch was kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinishedDeletion {
+    /// The project's key in the shared workspace model (its Git common dir).
+    pub project: PathBuf,
+    /// Where the worktree was.
+    pub path: PathBuf,
+    pub branch: Option<String>,
+    /// The full ref name of the snapshot that brings it back.
+    pub snapshot: String,
+    pub at_unix_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -7,8 +7,9 @@ use std::{
 
 use rusqlite::{Transaction, TransactionBehavior};
 
-use super::{Recorder, Registry, Scope, repository_key, schema};
+use super::{Recorder, Registry, Scope, ended_terminal, repository_key, schema, store};
 use crate::{
+    model::{CardKind, TerminalContinuity},
     process::{ProcessExecutor, SystemProcessExecutor},
     repository::{CancellationToken, RepositoryService, parse_worktree_list},
     workspace_model::delta::EditEffects,
@@ -30,6 +31,32 @@ const UNUSED_WORKTREE: &str = "s.worktree IS NOT NULL
         AND (json_extract(a.record, '$.definition.agent.target.directory') = s.worktree
             OR (json_extract(a.record, '$.definition.agent.target.placement.Worktree.repository') = s.repository
                 AND json_extract(a.record, '$.definition.agent.target.placement.Worktree.path') = s.worktree)))";
+
+/// Whether a pane only shows what setting up its worktree printed. The command
+/// ended with success, and a command that has ended takes no more input.
+///
+/// Starting it again saves it as running. If the window ends before it saved
+/// that, the pane still shows the earlier success; only the checks for open
+/// terminals and running processes then keep the worktree.
+fn finished_setup(kind: &CardKind) -> bool {
+    let CardKind::Terminal(session) = kind else {
+        return false;
+    };
+    let (TerminalContinuity::RelaunchAvailable {
+        last_exit: Some(exit),
+        ..
+    }
+    | TerminalContinuity::Exited { last_exit: exit }) = &session.continuity
+    else {
+        return false;
+    };
+    crate::upgrade::is_worktree_setup_recipe(&session.launch)
+        && ended_terminal(session)
+        && exit.code == Some(0)
+        && exit.signal.is_none()
+        && session.resume_hint.is_none()
+        && session.owned_codex_listener.is_none()
+}
 
 type RemovalEdge = Option<(u64, EditEffects)>;
 
@@ -53,14 +80,19 @@ impl Registry {
 
     /// Whether something saved would open in one of `directories` or below
     /// it: a pane, an agent that isn't closed, or an automation, even one
-    /// turned off. Any mention of the path counts, whatever it is there for.
+    /// turned off. Any mention of the path counts, whatever it is there for,
+    /// except in the pane of a finished setup.
     pub(crate) fn names_directory(&self, directories: &[&Path]) -> Result<bool, String> {
+        const PANES: &str = "SELECT p.descriptor_format, p.pending_terminal_start, p.descriptor
+            FROM panes p LEFT JOIN view_scopes s ON s.id = p.scope
+            WHERE s.worktree = ?1 OR EXISTS (
+                SELECT 1 FROM json_tree(p.descriptor) named
+                WHERE named.type = 'text' AND (named.atom = ?1
+                    OR substr(named.atom, 1, length(?1) + 1) = ?1 || '/')
+            )";
         const NAMED: &str = "SELECT EXISTS (
-            SELECT 1 FROM panes p JOIN view_scopes s ON s.id = p.scope WHERE s.worktree = ?1
-        ) OR EXISTS (
             SELECT 1 FROM (
-                SELECT descriptor AS record FROM panes
-                UNION ALL SELECT record FROM live_agents
+                SELECT record FROM live_agents
                 UNION ALL SELECT record FROM automations WHERE deleted_ms IS NULL
             ) saved, json_tree(saved.record) named
             WHERE named.type = 'text' AND (named.atom = ?1
@@ -75,7 +107,36 @@ impl Registry {
                 .prepare_cached(NAMED)
                 .and_then(|mut statement| statement.query_row([directory], |row| row.get(0)))
                 .map_err(|error| error.to_string())?;
-            if named {
+            if named || self.shows_pane_in(PANES, directory)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether `panes` selects a pane for `directory` other than one whose
+    /// setup finished.
+    fn shows_pane_in(&self, panes: &str, directory: &str) -> Result<bool, String> {
+        let mut statement = self
+            .db
+            .prepare_cached(panes)
+            .map_err(|error| error.to_string())?;
+        let shown = statement
+            .query_map([directory], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|error| error.to_string())?;
+        for pane in shown {
+            let (format, pending, descriptor) = pane.map_err(|error| error.to_string())?;
+            let finished = format == store::DESCRIPTOR_FORMAT
+                && pending == 0
+                && serde_json::from_str::<CardKind>(&descriptor)
+                    .is_ok_and(|kind| finished_setup(&kind));
+            if !finished {
                 return Ok(true);
             }
         }

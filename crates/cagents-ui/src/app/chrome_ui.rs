@@ -662,6 +662,10 @@ pub(super) fn notice_edit_creation_id(id: u64) -> String {
     format!("chrome.notices.edit-creation.{id}")
 }
 
+pub(super) fn notice_run_setup_id(id: u64) -> String {
+    format!("chrome.notices.run-setup.{id}")
+}
+
 pub(super) fn notice_disk_settings_id(id: u64) -> String {
     format!("chrome.notices.disk-settings.{id}")
 }
@@ -2141,6 +2145,12 @@ impl Cagents {
                     self.refresh_ui.focused
                         && !self.device_ui.disk_notice.seen
                         && !self.modal_is_open(),
+                )
+            } else if let Some(seen) = self.project_ui.finished.seen(entry.notice.key.as_ref()) {
+                notice_visibility::observe(
+                    body,
+                    entry.id,
+                    self.refresh_ui.focused && !seen && !self.modal_is_open(),
                 )
             } else {
                 body

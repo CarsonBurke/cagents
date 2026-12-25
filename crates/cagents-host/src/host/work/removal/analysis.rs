@@ -6,14 +6,15 @@ use crate::{
     process::{
         CancellationToken, CommandSpec, ProcessExecutor, ProcessOutput, SystemProcessExecutor,
     },
-    repository::{KEEPING_REFS, git_read},
+    repository::{KEEPING_REFS, RepositoryService, UnchangedCopies, git_read},
     worktree_content::{
-        Blocker, IgnoredEntry, Inspection, Request, Snapshot, Verdict, unfinished_operation,
+        Blocker, IgnoredEntry, Inspection, Request, Snapshot, Verdict, merge_autostash,
+        unfinished_operation,
     },
     worktree_snapshot::{self, Contents, IDENTITY},
 };
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -86,6 +87,27 @@ pub(super) fn snapshot(
     abandoned: &[String],
     cancellation: &CancellationToken,
 ) -> Result<Snapshot, ContentError> {
+    save(request, token, abandoned, false, cancellation)
+}
+
+/// [`snapshot`] of a worktree that goes because it is finished, among the
+/// [`super::record`]s.
+pub(super) fn snapshot_finished(
+    request: &Request,
+    token: &str,
+    abandoned: &[String],
+    cancellation: &CancellationToken,
+) -> Result<Snapshot, ContentError> {
+    save(request, token, abandoned, true, cancellation)
+}
+
+fn save(
+    request: &Request,
+    token: &str,
+    abandoned: &[String],
+    finished: bool,
+    cancellation: &CancellationToken,
+) -> Result<Snapshot, ContentError> {
     let (inspection, content) = inspect_to_store(request, cancellation)?;
     if let Verdict::Blocked(blocker) = inspection.verdict {
         return Err(ContentError::Blocked(blocker));
@@ -94,7 +116,7 @@ pub(super) fn snapshot(
         return Err(ContentError::Changed);
     }
     let content = content.expect("an unblocked analysis has content");
-    content.store(inspection.branch.as_deref(), abandoned)
+    content.store(inspection.branch.as_deref(), abandoned, finished)
 }
 
 /// Where the trees' objects go. An inspection quarantines them; a snapshot
@@ -383,6 +405,72 @@ fn without_generated<'a>(root: &Path, listing: &'a [u8]) -> Vec<&'a [u8]> {
                 })
         })
         .collect()
+}
+
+/// The folders `entry` of an ignored listing is in, as such a listing names
+/// them.
+fn folders_around(entry: &[u8]) -> impl Iterator<Item = &[u8]> {
+    (0..entry.len().saturating_sub(1))
+        .filter(move |end| entry[*end] == b'/')
+        .map(move |end| &entry[..=end])
+}
+
+fn entry_path(entry: &[u8]) -> &Path {
+    Path::new(OsStr::from_bytes(entry.strip_suffix(b"/").unwrap_or(entry)))
+}
+
+/// The `shown` entries less those the main checkout has the same of, and
+/// those, NUL-terminated. A folder is left out when Git ignores it as a whole
+/// and it holds nothing but copies, or when Git listed it only for files that
+/// are all left out.
+fn without_copies<'a>(
+    root: &Path,
+    shown: Vec<&'a [u8]>,
+    mut copies: UnchangedCopies,
+    cancellation: &CancellationToken,
+) -> (Vec<&'a [u8]>, Vec<u8>) {
+    let holders: HashSet<&[u8]> = shown.iter().copied().flat_map(folders_around).collect();
+    // The files come first, so that no large folder uses up what one look may
+    // cost before them.
+    let (folders, files): (Vec<&[u8]>, Vec<&[u8]>) = shown
+        .iter()
+        .copied()
+        .filter(|entry| !holders.contains(entry))
+        .partition(|entry| entry.ends_with(b"/"));
+    let mut same: HashSet<&[u8]> = files
+        .into_iter()
+        .filter(|entry| copies.holds(entry_path(entry), cancellation))
+        .collect();
+    if !folders.is_empty() {
+        // What tools make again is no loss anyway, and too much to compare.
+        // While the list can't be read, that could be any folder.
+        let disposable = RepositoryService::system("git")
+            .disposable_ignored_directories(root, cancellation)
+            .ok();
+        same.extend(folders.into_iter().filter(|folder| {
+            let folder = entry_path(folder);
+            disposable.as_ref().is_some_and(|names| {
+                !names
+                    .iter()
+                    .any(|name| folder.file_name() == Some(OsStr::new(name)))
+            }) && copies.holds_folder(folder, cancellation)
+        }));
+    }
+    let needed: HashSet<&[u8]> = shown
+        .iter()
+        .copied()
+        .filter(|entry| !holders.contains(entry) && !same.contains(entry))
+        .flat_map(folders_around)
+        .collect();
+    let (copied, kept): (Vec<&[u8]>, Vec<&[u8]>) = shown.into_iter().partition(|entry| {
+        same.contains(entry) || (holders.contains(entry) && !needed.contains(entry))
+    });
+    let mut names = Vec::new();
+    for entry in copied {
+        names.extend_from_slice(entry);
+        names.push(0);
+    }
+    (kept, names)
 }
 
 /// Whether the `.gitignore` in `directory` ignores everything there and says
@@ -1090,6 +1178,10 @@ fn analyze_with(
     if let Some(operation) = unfinished_operation(&admin) {
         return Ok(blocked(path, Blocker::Operation(operation)));
     }
+    // Not a `Blocker`, which an app from before it couldn't read.
+    if merge_autostash(&admin)?.is_some() {
+        return Err(ContentError::SetAside);
+    }
     // Per-worktree refs live in the admin directory removal deletes.
     let own_ref = plain.read([
         "for-each-ref",
@@ -1205,6 +1297,13 @@ fn analyze_with(
         "--directory",
     ])?;
     let shown = without_generated(path, &ignored_listing);
+    let copies = (!shown.is_empty())
+        .then(|| UnchangedCopies::between(path, &worktrees))
+        .flatten();
+    let (shown, copied) = match copies {
+        Some(copies) => without_copies(path, shown, copies, cancellation),
+        None => (shown, Vec::new()),
+    };
     let ignored_total = u32::try_from(shown.len()).unwrap_or(u32::MAX);
     let ignored = shown
         .into_iter()
@@ -1398,6 +1497,8 @@ fn analyze_with(
         &walk.nested_content.finalize(),
         &ignored_listing,
         &ignored_content.finalize(),
+        // An edit on either side takes a file off this list.
+        &copied,
         class(&verdict).as_bytes(),
     ]);
     let branch = symref
@@ -1441,11 +1542,13 @@ fn analyze_with(
 
 impl Content {
     /// Stores it with the commits in `abandoned`. Its trees are already in the
-    /// repository: a snapshot's analysis wrote no quarantine.
+    /// repository: a snapshot's analysis wrote no quarantine. `finished` is
+    /// [`Contents::finished`].
     pub(super) fn store(
         self,
         branch: Option<&str>,
         abandoned: &[String],
+        finished: bool,
     ) -> Result<Snapshot, ContentError> {
         let untracked = self.untracked_tree()?;
         let contents = Contents {
@@ -1457,6 +1560,7 @@ impl Content {
             work: &self.work,
             untracked: untracked.as_deref(),
             abandoned,
+            finished,
         };
         contents.store(&self.cancellation)
     }

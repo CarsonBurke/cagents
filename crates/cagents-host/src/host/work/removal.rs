@@ -7,7 +7,9 @@ mod branch;
 mod clearing;
 pub(in crate::host) mod deletion;
 mod generated;
+mod judgement;
 mod landing;
+pub(super) mod record;
 pub(in crate::host) mod restore;
 
 use std::path::{Path, PathBuf};
@@ -17,16 +19,22 @@ pub(super) use clearing::Stays;
 pub(super) use generated::handmade;
 pub(super) use landing::several_repositories;
 
-use super::{Handle, SharedHost, agent_execution};
+use super::{Handle, SharedHost, agent_execution, forge};
 use crate::{
     repository::CancellationToken,
     work::{Item, Keep, Removal, RemovalPlan, Removed, SavedSnapshot, Scope},
     worktree_cleanup::{Survey, WRITTEN_MEANWHILE},
-    worktree_content::{self, Inspection, SNAPSHOT_REFS, Verdict},
+    worktree_content::{self, FINISHED_REFS, Inspection, SNAPSHOT_REFS, Verdict},
+    worktree_deletion::Judgement,
 };
 
+/// What [`Handle::forge_snapshot`] knows of a project.
+type PullRequests = Result<Option<std::sync::Arc<forge::Snapshot>>, &'static str>;
+const UNREAD: &str = "its pull requests haven't been read";
+
 const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-const CHANGED: &str = "The worktree changed since its removal plan; review the new plan and retry";
+pub(super) const CHANGED: &str =
+    "The worktree changed since its removal plan; review the new plan and retry";
 /// Removal reads and deletes branches by their UTF-8 name, so it refuses one
 /// whose name has other bytes rather than act on a lossy look-alike.
 const INVALID_BRANCH_NAME: &str = "This branch's name is not valid UTF-8; remove it with Git";
@@ -73,9 +81,42 @@ impl Handle {
         if fetch {
             self.fetch(&subject.request.path)?;
         }
-        let inspection = analysis::inspect(&subject.request, &self.0.cancellation)
-            .map_err(|error| error.to_string())?;
-        Ok(subject.plan(inspection))
+        let cancellation = &self.0.cancellation;
+        let inspection =
+            analysis::inspect(&subject.request, cancellation).map_err(|error| error.to_string())?;
+        match restore::lock_of(&subject.item.project, &inspection, cancellation)? {
+            Some(locked) => Err(locked),
+            None => Ok(subject.plan(inspection)),
+        }
+    }
+
+    /// [`Self::removal_plan`] with what the plan itself can't say.
+    pub(in crate::host) fn judged_removal_plan(
+        &self,
+        host: &SharedHost,
+        scope: &Scope,
+        name: &str,
+        fetch: bool,
+    ) -> Result<(RemovalPlan, Judgement), String> {
+        let plan = self.removal_plan(host, scope, name, fetch)?;
+        let judgement = judgement::judge(
+            &self.forge_snapshot(&plan.project),
+            &plan.inspection,
+            &self.0.cancellation,
+        );
+        Ok((plan, judgement))
+    }
+
+    /// The pull requests last read of `project`: `None` when it isn't on
+    /// GitHub, and an error while it is and none have been read.
+    fn forge_snapshot(&self, project: &Path) -> PullRequests {
+        let shared = self.shared();
+        let tracked = shared.projects.get(project).ok_or(UNREAD)?;
+        match &tracked.snapshot {
+            Some(snapshot) => Ok(Some(snapshot.clone())),
+            None if tracked.forge == crate::work::Forge::NotGitHub => Ok(None),
+            None => Err(UNREAD),
+        }
     }
 
     pub(super) fn remove(&self, host: &SharedHost, removal: &Removal) -> Result<Removed, String> {
@@ -129,6 +170,8 @@ impl Handle {
         if !reservation.protects(target.checkout()) {
             return Err(CHANGED.into());
         }
+        // Nobody saw a plan, so what goes is always written down.
+        let record = matches!(care, Care::Unattended { .. });
         let mut snapshot = None;
         let mut checked = Err(CHANGED.into());
         let removed = remove_fenced(
@@ -149,6 +192,7 @@ impl Handle {
                         request,
                         &removal.token,
                         keep,
+                        record,
                         !removal.delete_branch,
                         &mut snapshot,
                         cancellation,
@@ -197,12 +241,22 @@ impl Handle {
         if removal.delete_branch
             && let Some(branch) = branch
         {
-            match branch::delete_landed(
-                &subject.item.project,
-                &branch,
-                head.as_deref(),
-                cancellation,
-            ) {
+            let base_of = self
+                .forge_snapshot(&subject.item.project)
+                .ok()
+                .flatten()
+                .and_then(|snapshot| snapshot.merging_into(&branch));
+            let deleted = match base_of {
+                // More is still to come into it.
+                Some(number) => Err(format!("open pull request #{number} merges into {branch}")),
+                None => branch::delete_landed(
+                    &subject.item.project,
+                    &branch,
+                    head.as_deref(),
+                    cancellation,
+                ),
+            };
+            match deleted {
                 Ok(()) => removed.deleted_branch = Some(branch),
                 Err(error) => removed.branch_error = Some(error),
             }
@@ -214,7 +268,8 @@ impl Handle {
         Ok(removed)
     }
 
-    /// Every snapshot in the projects `scope` covers, newest first.
+    /// Every snapshot in the projects `scope` covers, newest first, with those
+    /// that record a finished worktree.
     pub(super) fn snapshots(
         &self,
         host: &SharedHost,
@@ -225,10 +280,12 @@ impl Handle {
         for project in self.resolve(host, scope)? {
             let (repository, name) = (project.repository, project.name);
             let command = branch::git_read_command(&repository)
+                .args(restore::TRAILERS)
                 .args([
                     "for-each-ref",
                     "--format=%(refname)%00%(objectname)%00%(creatordate:unix)%00%(subject)%00%(trailers:key=Cagents-Worktree,valueonly,separator=%x00)",
                     SNAPSHOT_REFS,
+                    FINISHED_REFS,
                 ])
                 .output_limits(4 * 1024 * 1024, 64 * 1024);
             let output = crate::process::SystemProcessExecutor
@@ -291,7 +348,7 @@ impl Handle {
         head: Option<&str>,
     ) -> Result<(worktree_content::Request, Option<u64>), String> {
         let merged = branch.and_then(|branch| {
-            let snapshot = self.shared().projects.get(project)?.snapshot.clone()?;
+            let snapshot = self.forge_snapshot(project).ok().flatten()?;
             snapshot
                 .for_branch(branch, head)
                 .filter(|pull_request| {
@@ -353,24 +410,26 @@ impl Handle {
 /// `token`, saving its unsaved content in `taken` as it does when `keep` asks,
 /// unless this removal already has: a snapshot holds what `token` binds.
 /// Commits only the worktree's own log still reaches are saved too, unless
-/// they are to be discarded, since no plan names them.
+/// they are to be discarded, since no plan names them. The `record` of a
+/// finished worktree is a snapshot even if there is nothing to save.
 fn confirm_content(
     request: &worktree_content::Request,
     token: &str,
     keep: Keep,
+    record: bool,
     branch_stays: bool,
     taken: &mut Option<worktree_content::Snapshot>,
     cancellation: &CancellationToken,
 ) -> Result<(), ContentError> {
     if taken.is_none() && keep != Keep::Discard {
         let abandoned = abandoned_in(&request.path, branch_stays, cancellation)?;
-        if keep == Keep::Snapshot || !abandoned.is_empty() {
-            *taken = Some(analysis::snapshot(
-                request,
-                token,
-                &abandoned,
-                cancellation,
-            )?);
+        if record || keep == Keep::Snapshot || !abandoned.is_empty() {
+            let snapshot = if record {
+                analysis::snapshot_finished
+            } else {
+                analysis::snapshot
+            };
+            *taken = Some(snapshot(request, token, &abandoned, cancellation)?);
             return Ok(());
         }
     }

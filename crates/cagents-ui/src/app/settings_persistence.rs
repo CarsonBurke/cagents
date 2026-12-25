@@ -165,6 +165,15 @@ impl Cagents {
             .is_some_and(|card| matches!(self.cards.get(&card), Some(CardRuntime::Settings)))
     }
 
+    /// Whether a Settings pane is where the user can see it.
+    pub(super) fn settings_pane_visible(&self) -> bool {
+        self.durable.cards.iter().any(|card| {
+            card.kind == CardKind::Settings
+                && card.existence.is_open()
+                && self.workspace.visibility(card.id) == Some(VisibilityClass::Visible)
+        })
+    }
+
     pub(super) fn work_card_focused(&self) -> bool {
         self.workspace
             .focused()
@@ -360,7 +369,9 @@ impl Cagents {
                 .project_ui
                 .acknowledged_merged_worktree_notices
                 .clone(),
+            dismissed_creations: self.project_ui.dismissed_creations.clone(),
             saw_disk_is_full: self.device_ui.disk_notice.seen,
+            finished_worktrees_seen: self.project_ui.finished.known.clone(),
             slots: self.slots_ui.slots.clone(),
             put_away: self.put_away.cards().collect(),
         };

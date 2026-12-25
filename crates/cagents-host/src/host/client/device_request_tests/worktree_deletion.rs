@@ -590,10 +590,86 @@ fn a_nested_repository_goes_only_when_losing_it_is_confirmed() {
 #[test]
 fn a_blocked_worktree_is_kept_with_its_reason() {
     isolated(|fixture| {
-        git(&fixture.root, &["worktree", "lock", ".worktrees/feature"]);
+        std::fs::create_dir_all(fixture.root.join(".git/worktrees/feature/rebase-merge")).unwrap();
         let review = fixture.review();
         assert_eq!(review.token(), None);
-        assert!(review.refusal().unwrap().contains("locked"));
+        assert!(review.refusal().unwrap().contains("in progress"));
+    });
+}
+
+#[test]
+fn a_persons_lock_keeps_the_worktree_and_says_why_and_how_to_lift_it() {
+    isolated(|fixture| {
+        let confirmed = fixture.confirm(&fixture.review());
+        let lock = |reason: &str| {
+            git(
+                &fixture.root,
+                &["worktree", "lock", "--reason", reason, ".worktrees/feature"],
+            );
+        };
+        let unlock = || git(&fixture.root, &["worktree", "unlock", ".worktrees/feature"]);
+        let refusal = || review(&fixture.host, USER, &fixture.root, &fixture.worktree).unwrap_err();
+
+        lock("a container uses it");
+        for error in [refusal(), fixture.delete(&confirmed).unwrap_err()] {
+            assert!(error.contains("locked: a container uses it."), "{error}");
+            assert!(error.contains("worktree unlock -- "), "{error}");
+        }
+        assert!(fixture.worktree.exists() && fixture.registered());
+        unlock();
+
+        // The window that made it may take this one back, so it still hears of
+        // it as a review.
+        lock("cagents:6f1c1f0e-3a53-4d0c-9d5e-0d6c3f1b2a4a");
+        let creating = fixture.review();
+        assert_eq!(creating.token(), None);
+        let error = creating.refusal().unwrap();
+        assert!(error.contains("still creating it"), "{error}");
+        unlock();
+
+        fixture.deleted(&confirmed);
+    });
+}
+
+#[test]
+fn a_lock_of_cagents_is_waited_for_and_not_lifted_by_hand() {
+    use std::os::fd::AsRawFd;
+    isolated(|fixture| {
+        let id = "6f1c1f0e-3a53-4d0c-9d5e-0d6c3f1b2a4c";
+        let reason = format!("cagents is restoring this worktree ({id})");
+        git(
+            &fixture.root,
+            &[
+                "worktree",
+                "lock",
+                "--reason",
+                &reason,
+                ".worktrees/feature",
+            ],
+        );
+        let records = fixture.root.join(".git/cagents/removals");
+        std::fs::create_dir_all(&records).unwrap();
+        std::fs::write(records.join(id), "damaged").unwrap();
+        let refusal = || review(&fixture.host, USER, &fixture.root, &fixture.worktree).unwrap_err();
+
+        let running = std::fs::File::open(records.join(id)).unwrap();
+        // SAFETY: the descriptor is open for the whole call.
+        assert_eq!(
+            unsafe { libc::flock(running.as_raw_fd(), libc::LOCK_EX) },
+            0
+        );
+        let error = refusal();
+        assert!(error.contains("right now"), "{error}");
+        assert!(!error.contains("unlock"), "{error}");
+        drop(running);
+
+        let error = refusal();
+        assert!(error.contains("still has to finish"), "{error}");
+        std::fs::remove_file(records.join(id)).unwrap();
+        let error = refusal();
+        assert!(error.contains("cut short"), "{error}");
+        assert!(error.contains("worktree unlock -- "), "{error}");
+        assert!(fixture.worktree.exists() && fixture.registered());
     });
 }
 
@@ -622,7 +698,8 @@ fn a_missing_worktree_cagents_can_still_put_back_is_not_to_be_unlocked() {
         assert!(error.contains(&id.replace('-', "")), "{error}");
         std::fs::remove_file(records.join(id)).unwrap();
         let error = refusal();
-        assert!(error.starts_with("This worktree is locked"), "{error}");
+        assert!(error.contains("cut short"), "{error}");
+        assert!(error.contains("worktree unlock -- "), "{error}");
         assert!(fixture.registered());
     });
 }
@@ -671,6 +748,14 @@ fn a_worktree_that_may_be_on_a_disconnected_disk_can_still_be_deleted() {
             ..review
         };
         assert_eq!(older, expected);
+        let admin = fixture.root.join(".git/worktrees/feature");
+        std::fs::write(admin.join("MERGE_HEAD"), "").unwrap();
+        let refused =
+            self::review(&fixture.host, USER, &fixture.root, &fixture.worktree).unwrap_err();
+        let disk = refused.find("a disk that isn't connected").unwrap();
+        assert!(disk < refused.find("To bring that worktree back").unwrap());
+        std::fs::remove_file(admin.join("MERGE_HEAD")).unwrap();
+
         fixture.deleted(&fixture.confirm(&older));
         assert!(!fixture.registered());
     });
@@ -720,7 +805,45 @@ fn staged_work_outlives_a_missing_folder() {
             quoted(&fixture.root),
             quoted(&fixture.worktree)
         );
-        assert!(refused.contains(&remove), "{refused}");
+        let (keep, discard) = refused
+            .split_once("To discard staged changes and anything else only that record holds, run ")
+            .unwrap();
+        assert!(
+            keep.contains("If the project is on another device, run the commands there."),
+            "{refused}"
+        );
+        assert!(
+            keep.contains("To bring that worktree back, run:\n"),
+            "{refused}"
+        );
+        assert!(!keep.contains("a disk that isn't connected"), "{refused}");
+        assert_eq!(discard, format!("{remove}."));
+        assert!(fixture.registered());
+    });
+}
+
+#[test]
+fn changes_a_merge_set_aside_stay_and_the_way_to_the_stash_is_told() {
+    isolated(|fixture| {
+        let draft = fixture.worktree.join("draft");
+        std::fs::write(&draft, "only here\n").unwrap();
+        git(&fixture.worktree, &["add", "draft"]);
+        let commit = git(&fixture.worktree, &["stash", "create"]);
+        git(&fixture.worktree, &["rm", "-q", "-f", "draft"]);
+        let confirmed = fixture.confirm(&fixture.review());
+        let admin = git(&fixture.worktree, &["rev-parse", "--absolute-git-dir"]);
+        let set_aside = Path::new(&admin).join("MERGE_AUTOSTASH");
+        std::fs::write(set_aside, format!("{commit}\n")).unwrap();
+
+        let refused = || review(&fixture.host, USER, &fixture.root, &fixture.worktree).unwrap_err();
+        assert!(refused().contains("`git merge --quit`"), "{}", refused());
+        let error = fixture.delete(&confirmed).unwrap_err();
+        assert!(error.contains("`git merge --quit`"), "{error}");
+        assert!(fixture.worktree.exists() && fixture.registered());
+
+        std::fs::remove_dir_all(&fixture.worktree).unwrap();
+        let store = format!("`git stash store {commit} ");
+        assert!(refused().contains(&store), "{}", refused());
         assert!(fixture.registered());
     });
 }
@@ -735,6 +858,20 @@ fn a_ref_only_the_worktree_has_outlives_a_missing_folder() {
         std::fs::remove_dir_all(&fixture.worktree).unwrap();
         let refused = review(&fixture.host, USER, &fixture.root, &fixture.worktree).unwrap_err();
         assert!(refused.contains("refs/worktree/mark"), "{refused}");
+        assert!(refused.contains("To bring that worktree back"), "{refused}");
+
+        // Discarding isn't left as the only thing to do once that can't be told.
+        std::fs::write(fixture.root.join(".git/worktrees/feature/index"), "damaged").unwrap();
+        let refused = review(&fixture.host, USER, &fixture.root, &fixture.worktree).unwrap_err();
+        let (unknown, repair, discard) = (
+            refused.find("couldn't be worked out"),
+            refused.find("git worktree repair"),
+            refused.find("To discard the ref refs/worktree/mark and anything else"),
+        );
+        assert!(
+            unknown.is_some() && unknown < repair && repair < discard,
+            "{refused}"
+        );
     });
 }
 
@@ -822,6 +959,59 @@ fn the_branch_goes_only_once_its_work_landed() {
         assert_eq!(deleted.branch_error, None);
         assert_eq!(deleted.deleted_branch.as_deref(), Some("feature"));
         assert_eq!(git(&fixture.root, &["branch", "--list", "feature"]), "");
+    });
+}
+
+/// The stash outlives the worktree, and the project says which ignored folders
+/// matter, so the review a window gets says both.
+#[test]
+fn a_review_says_what_is_stashed_and_which_ignored_folders_matter() {
+    use crate::control::ControlClient;
+    isolated(|fixture| {
+        const LIST: &str = "cagents.cleanupDisposableDirectories";
+        // This daemon has no Work board, which reads pull requests.
+        const UNREAD: &str = "Its pull requests haven't been read.";
+        std::fs::write(fixture.worktree.join("tracked"), "one\n").unwrap();
+        git(&fixture.worktree, &["add", "."]);
+        git(&fixture.worktree, &["commit", "-q", "-m", "tracked"]);
+        let judgement = fixture.review().judgement.unwrap();
+        assert_eq!(judgement.reasons(), [UNREAD]);
+        assert!(judgement.disposable.unwrap().contains(&"target".to_owned()));
+
+        std::fs::write(fixture.worktree.join("tracked"), "two\n").unwrap();
+        git(&fixture.worktree, &["stash", "push", "-q"]);
+        git(&fixture.root, &["config", "--local", LIST, r#"["out"]"#]);
+        let (client, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let host = Arc::clone(&fixture.host);
+        let server = std::thread::spawn(move || super::super::serve_fixture_user(peer, 3, host));
+        let mut client = ControlClient::from_stream(client).unwrap();
+        let review = client
+            .review_worktree(fixture.root.clone(), fixture.worktree.clone())
+            .unwrap()
+            .unwrap();
+        let judgement = review.judgement.clone().unwrap();
+        assert_eq!(
+            judgement.reasons(),
+            ["It has changes stashed on its branch.", UNREAD]
+        );
+        assert_eq!(judgement.disposable, Some(vec!["out".to_owned()]));
+        // A window from before it gets the review it knows.
+        let ask = Request::Review {
+            repository: fixture.root.clone(),
+            path: fixture.worktree.clone(),
+        };
+        let older = client.worktree_deletion(ask).unwrap();
+        let expected = Review {
+            judgement: None,
+            ..*review
+        };
+        assert_eq!(older, Some(Reply::Reviewed(Box::new(expected))));
+        drop(client);
+        server.join().unwrap();
+
+        // A list that can't be read passes over nothing.
+        git(&fixture.root, &["config", "--local", LIST, "x"]);
+        assert_eq!(fixture.review().judgement.unwrap().disposable, None);
     });
 }
 

@@ -127,6 +127,24 @@ impl Fixture {
         assert_eq!(shared.projects[&self.repository].scan_error, None);
     }
 
+    /// The poll that finds no remotes yet is the last for minutes, so what a
+    /// test then says of its pull requests stands.
+    #[cfg(target_os = "linux")]
+    fn await_poll(&self) {
+        let handle = self.service.handle();
+        let (shared, waited) = handle
+            .0
+            .updated
+            .wait_timeout_while(
+                handle.shared(),
+                std::time::Duration::from_secs(30),
+                |shared| shared.projects[&self.repository].forge != crate::work::Forge::NotGitHub,
+            )
+            .unwrap();
+        drop(shared);
+        assert!(!waited.timed_out(), "the fixture was never polled");
+    }
+
     fn plan(&self, item: &str) -> RemovalPlan {
         match self.process(Request::RemovalPlan {
             scope: Scope::All,
@@ -232,7 +250,33 @@ fn a_clearing_plan_leaves_what_a_person_might_miss() {
         handle.clearing_plan(&fixture.host, &request).unwrap().stays
     };
     assert_eq!(stays("landed"), None);
-    assert!(stays("feature").unwrap().contains("no landing target"));
+    assert!(stays("feature").unwrap().contains("landed nowhere"));
+
+    git(
+        &fixture.repository,
+        &[
+            "worktree",
+            "lock",
+            "--reason",
+            "a container uses it",
+            ".worktrees/landed",
+        ],
+    );
+    let planned = fixture
+        .process(Request::RemovalPlan {
+            scope: Scope::All,
+            item: "landed".into(),
+            fetch: false,
+        })
+        .unwrap_err();
+    for locked in [stays("landed").unwrap(), planned] {
+        assert!(locked.contains("locked: a container uses it."), "{locked}");
+        assert!(locked.contains("worktree unlock -- "), "{locked}");
+    }
+    git(
+        &fixture.repository,
+        &["worktree", "unlock", ".worktrees/landed"],
+    );
 
     std::fs::create_dir(landed.join("build")).unwrap();
     std::fs::write(landed.join("build/output"), "generated\n").unwrap();
@@ -298,6 +342,147 @@ fn a_clearing_plan_leaves_what_a_person_might_miss() {
     assert_eq!(stays("landed"), None);
 }
 
+/// What the plan of one removal says about the stash, the default branch, open
+/// pull requests and ignored folders is what clearing several goes by, and a
+/// branch that is still merged into stays.
+#[cfg(target_os = "linux")] // Success requires the live checkout-process census.
+#[test]
+fn one_judgement_covers_a_plan_and_a_clearing() {
+    let Some(root) = isolated("one_judgement_covers_a_plan_and_a_clearing") else {
+        return;
+    };
+    let fixture = Fixture::new(&root);
+    let repository = &fixture.repository;
+    let landed = repository.join(".worktrees/landed");
+    let handle = fixture.service.handle();
+    let judged = || {
+        handle
+            .judged_removal_plan(&fixture.host, &Scope::All, "landed", false)
+            .unwrap()
+    };
+    let stays = || {
+        let request = crate::work::PlanClearing {
+            scope: Scope::All,
+            item: "landed".into(),
+        };
+        handle.clearing_plan(&fixture.host, &request).unwrap().stays
+    };
+    fixture.refresh();
+    fixture.await_poll();
+    let (_, judgement) = judged();
+    assert_eq!(judgement.reasons(), Vec::<String>::new());
+    assert!(judgement.disposable.unwrap().contains(&"target".to_owned()));
+
+    std::fs::write(landed.join("readme"), "half done\n").unwrap();
+    git(&landed, &["stash", "push", "-q"]);
+    let (_, judgement) = judged();
+    assert!(judgement.stash.is_some());
+    assert_eq!(judgement.stash, stays());
+    git(&landed, &["stash", "drop", "-q"]);
+
+    // It merged into part-1, which main doesn't have yet, and another pull
+    // request merges into it.
+    std::fs::write(landed.join("readme"), "done\n").unwrap();
+    git(&landed, &["commit", "-q", "-am", "landed work"]);
+    let head = git(&landed, &["rev-parse", "HEAD"]);
+    git(
+        repository,
+        &["update-ref", "refs/remotes/origin/part-1", &head],
+    );
+    fixture.refresh();
+    let pull_request = |number: u64, state: &str, branch: &str, oid: &str, base: &str| {
+        serde_json::from_value(serde_json::json!({
+            "number": number, "title": "A feature", "state": state, "isDraft": false,
+            "headRefName": branch, "headRefOid": oid,
+            "headRepository": {"name": "app"}, "headRepositoryOwner": {"login": "acme"},
+            "baseRefName": base, "baseRepository": null,
+            "updatedAt": "2026-10-01T00:00:00Z",
+            "url": format!("https://github.example/acme/app/pull/{number}")
+        }))
+        .unwrap()
+    };
+    let key = crate::github::GitHubRepoKey::new("github.example", None, "acme", "app").unwrap();
+    let snapshot = super::super::forge::Snapshot {
+        repository: key.clone(),
+        remotes: vec![key],
+        pull_requests: vec![
+            pull_request(9, "OPEN", "part-3", &"2".repeat(40), "landed"),
+            pull_request(8, "MERGED", "part-2", &"3".repeat(40), "landed"),
+            pull_request(7, "MERGED", "landed", &head, "part-1"),
+        ],
+        others: std::collections::BTreeMap::new(),
+        read: None,
+        others_read: std::collections::BTreeMap::new(),
+        validator: None,
+    };
+    handle
+        .shared()
+        .projects
+        .get_mut(repository)
+        .unwrap()
+        .snapshot = Some(Arc::new(snapshot));
+    let (plan, judgement) = judged();
+    assert_eq!(plan.inspection.verdict, Verdict::Landed);
+    assert_eq!(
+        judgement.elsewhere.as_deref(),
+        Some("it landed in origin/part-1, not in the default branch")
+    );
+    assert_eq!(judgement.elsewhere, stays());
+    assert_eq!(judgement.base_of, Some(9));
+
+    let token = plan.inspection.token.unwrap();
+    let removed = fixture
+        .remove("landed", &token, Keep::Nothing, true)
+        .unwrap();
+    assert!(!landed.exists());
+    assert_eq!(removed.deleted_branch, None);
+    assert_eq!(
+        removed.branch_error.as_deref(),
+        Some("open pull request #9 merges into landed")
+    );
+    assert_eq!(git(repository, &["rev-parse", "refs/heads/landed"]), head);
+}
+
+/// Without GitHub's word a branch may still be merged into, which is said. Who
+/// asks for it to go, as somebody without `gh` has to, is obeyed.
+#[cfg(target_os = "linux")] // Success requires the live checkout-process census.
+#[test]
+fn unread_pull_requests_are_named_but_hold_no_branch() {
+    let Some(root) = isolated("unread_pull_requests_are_named_but_hold_no_branch") else {
+        return;
+    };
+    let fixture = Fixture::new(&root);
+    let handle = fixture.service.handle();
+    fixture.refresh();
+    fixture.await_poll();
+    let judged = || {
+        handle
+            .judged_removal_plan(&fixture.host, &Scope::All, "landed", false)
+            .unwrap()
+    };
+    // Not on GitHub, there are none to read.
+    assert_eq!(judged().1.unread, None);
+    handle
+        .shared()
+        .projects
+        .get_mut(&fixture.repository)
+        .unwrap()
+        .forge = crate::work::Forge::Unavailable {
+        reason: "gh is not signed in".into(),
+    };
+    let (plan, judgement) = judged();
+    assert_eq!(
+        judgement.reasons(),
+        ["Its pull requests haven't been read."]
+    );
+    let token = plan.inspection.token.unwrap();
+    let removed = fixture
+        .remove("landed", &token, Keep::Nothing, true)
+        .unwrap();
+    assert_eq!(removed.branch_error, None);
+    assert_eq!(removed.deleted_branch.as_deref(), Some("landed"));
+}
+
 #[cfg(target_os = "linux")] // Success requires the live checkout-process census.
 #[test]
 fn work_that_landed_in_a_fork_alone_stays() {
@@ -312,19 +497,8 @@ fn work_that_landed_in_a_fork_alone_stays() {
         &["commit", "-q", "--allow-empty", "-m", "a feature"],
     );
     fixture.refresh();
+    fixture.await_poll();
     let handle = fixture.service.handle();
-    // The poll that finds no remotes yet is the last for minutes.
-    let (shared, waited) = handle
-        .0
-        .updated
-        .wait_timeout_while(
-            handle.shared(),
-            std::time::Duration::from_secs(30),
-            |shared| shared.projects[repository].forge != crate::work::Forge::NotGitHub,
-        )
-        .unwrap();
-    drop(shared);
-    assert!(!waited.timed_out(), "the fixture was never polled");
 
     let head = git(&landed, &["rev-parse", "HEAD"]);
     for (remote, owner, tip) in [
@@ -413,6 +587,57 @@ fn work_that_landed_in_a_fork_alone_stays() {
     assert_eq!(stays("acme", serde_json::Value::Null), None);
 }
 
+/// A daemon that is about to stop or to be updated doesn't look, but what it
+/// found before still holds.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_look_is_forgotten_only_once_the_setting_is_off() {
+    use crate::work::Staying;
+
+    let Some(root) = isolated("a_look_is_forgotten_only_once_the_setting_is_off") else {
+        return;
+    };
+    let fixture = Fixture::new(&root);
+    let host = &fixture.host;
+    let handle = fixture.service.handle();
+    host.services().set_work(Some(handle.clone()));
+    let look = || super::super::finished::tests::look(host).unwrap();
+    let looked = || match handle.staying().unwrap() {
+        Staying::Off => panic!("the setting is on"),
+        Staying::NotLooked => false,
+        Staying::Left(_) => true,
+    };
+    let settings = crate::instance::settings_path().unwrap();
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let set = |on: bool| {
+        std::fs::write(&settings, format!("delete_finished_worktrees = {on}\n")).unwrap();
+    };
+
+    set(true);
+    let stopping = |stops| host.lock().unwrap().set_shutting_down(stops);
+    stopping(true);
+    look();
+    assert!(!looked());
+    stopping(false);
+    look();
+    assert!(looked());
+
+    stopping(true);
+    look();
+    assert!(looked(), "forgotten by a daemon about to stop");
+    stopping(false);
+    let update = crate::instance::UiUpdateGuard::acquire().unwrap();
+    look();
+    assert!(looked(), "forgotten during an update");
+    drop(update);
+
+    set(false);
+    look();
+    assert_eq!(handle.staying(), Ok(Staying::Off));
+    set(true);
+    assert!(!looked(), "kept though the setting was off");
+}
+
 #[cfg(target_os = "linux")] // Success requires the live checkout-process census.
 #[test]
 fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
@@ -424,6 +649,16 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
     let handle = fixture.service.handle();
     let board = handle.board(&fixture.host, &Scope::All, false).unwrap();
     let card = Handle::card(&board, "landed").unwrap();
+
+    // Whoever asks why it is there hears nothing until the setting is on.
+    use crate::work::Staying;
+    let settings = crate::instance::settings_path().unwrap();
+    assert_eq!(handle.staying(), Ok(Staying::Off));
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(&settings, "delete_finished_worktrees = true\n").unwrap();
+    assert_eq!(handle.staying(), Ok(Staying::NotLooked));
+    std::fs::remove_file(&settings).unwrap();
+
     let judged = std::cell::Cell::new(0);
     // The daemon stops at this judgement, if it comes to that.
     let stops_at = std::cell::Cell::new(None);
@@ -529,13 +764,33 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
     assert!(matches!(error, Stays::Lasting(_)));
     git(&fixture.repository, &["branch", "idea", &idea]);
 
+    let saved = || {
+        let refs = ["for-each-ref", SNAPSHOT_REFS, FINISHED_REFS];
+        git(&fixture.repository, &refs)
+    };
     // Nothing goes that isn't written down first.
     let state = crate::diagnostics::state_path().unwrap();
     let log = state.with_file_name("deleted-worktrees.log");
     assert!(!log.exists());
     std::fs::create_dir_all(&log).unwrap();
     stays(3, "can't be written down");
+    assert_eq!(saved(), "");
     std::fs::remove_dir(&log).unwrap();
+
+    // Refused once both the record and the log are written.
+    let lock = fixture.repository.join(".git/config.lock");
+    std::fs::write(&lock, "").unwrap();
+    stays(3, "Another Git operation");
+    assert_eq!(saved(), "");
+    std::fs::remove_file(&lock).unwrap();
+
+    // Where Git keeps no log, nothing shows what else was checked out there.
+    let commits = fixture.repository.join(".git/worktrees/landed/logs/HEAD");
+    let kept = std::fs::read(&commits).unwrap();
+    std::fs::remove_file(&commits).unwrap();
+    let error = stays(3, "can't be read");
+    assert!(matches!(error, Stays::Lasting(_)));
+    std::fs::write(&commits, kept).unwrap();
 
     let head = git(&landed, &["rev-parse", "HEAD"]);
     let removed = remove(3).unwrap();
@@ -547,7 +802,8 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
         )),
         "{log}"
     );
-    assert_eq!(log.lines().count(), 1);
+    // After the one that Git's lock stopped, and that it stayed.
+    assert_eq!(log.lines().count(), 3);
     assert_eq!(removed.deleted_branch, None);
     assert!(!landed.exists());
     assert!(!fixture.worktrees().contains(".worktrees/landed"));
@@ -555,6 +811,65 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
         &fixture.repository,
         &["rev-parse", "--verify", "refs/heads/landed"],
     );
+
+    // A project that can't be read hides no other.
+    let unreadable = root.join("other/repo");
+    std::fs::create_dir_all(&unreadable).unwrap();
+    agent_execution::registry(&fixture.host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .apply(&ModelEdit::OpenProject {
+            repository: unreadable.clone(),
+            name: "other".into(),
+            kind: ProjectKind::Git,
+        })
+        .unwrap();
+    let told = || {
+        handle
+            .finished_deletions(&fixture.host, &Scope::All)
+            .unwrap()
+    };
+    let snapshot = removed.snapshot.unwrap().refname;
+    let listing = told();
+    assert_eq!(listing.unread, [unreadable]);
+    let [deletion] = &listing.deletions[..] else {
+        panic!("unexpected {listing:?}");
+    };
+    assert_eq!(deletion.project, fixture.repository);
+    assert_eq!(deletion.path, landed);
+    assert_eq!(deletion.branch.as_deref(), Some("landed"));
+    assert_eq!(deletion.snapshot, snapshot);
+    assert!(snapshot.starts_with(FINISHED_REFS), "{snapshot}");
+    git(&fixture.repository, &["config", "trailer.separators", "="]);
+    // Listing every project would fail on the one that can't be read.
+    let scope = Scope::Project(fixture.repository.clone());
+    let Ok(Response::Snapshots(listed)) = fixture.process(Request::Snapshots { scope }) else {
+        panic!("no snapshot listing");
+    };
+    let [listed] = &listed[..] else {
+        panic!("unexpected {listed:?}");
+    };
+    assert_eq!(listed.refname, snapshot);
+    assert_eq!(listed.worktree.as_deref(), Some(landed.as_path()));
+
+    // Brought back, it is there to stay.
+    let request = crate::work::Restore {
+        project: fixture.repository.clone(),
+        snapshot,
+    };
+    let restored = restore::restore(&request, &CancellationToken::new()).unwrap();
+    assert_eq!(restored.path, landed);
+    assert_eq!(restored.branch.as_deref(), Some("landed"));
+    assert_eq!(git(&landed, &["status", "--porcelain"]), "");
+    // Nor does the unreadable project keep the records from being settled.
+    handle
+        .settle_finished(&fixture.host, &CancellationToken::new())
+        .unwrap();
+    assert!(saved().contains(FINISHED_REFS), "it was brought back");
+    assert_eq!(told().deletions, []);
+    fixture.refresh();
+    stays(3, "deleted before and is back");
 }
 
 #[cfg(target_os = "linux")] // Success requires the live checkout-process census.
@@ -719,6 +1034,48 @@ fn an_archived_automation_does_not_block_worktree_removal() {
 
 #[cfg(target_os = "linux")] // Success requires the live checkout-process census.
 #[test]
+fn a_copy_edited_after_the_plan_keeps_its_worktree() {
+    let Some(root) = isolated("a_copy_edited_after_the_plan_keeps_its_worktree") else {
+        return;
+    };
+    let fixture = Fixture::new(&root);
+    let landed = fixture.repository.join(".worktrees/landed");
+    std::fs::write(fixture.repository.join(".git/info/exclude"), ".env\n").unwrap();
+    for checkout in [&fixture.repository, &landed] {
+        std::fs::write(checkout.join(".env"), "copied").unwrap();
+    }
+    let plan = || fixture.plan("landed").inspection;
+    let judged = plan();
+    assert_eq!(judged.ignored_total, 0);
+
+    // An edit on either side leaves the worktree with content of its own.
+    for checkout in [&fixture.repository, &landed] {
+        std::fs::write(checkout.join(".env"), "edited").unwrap();
+        let error = fixture
+            .remove(
+                "landed",
+                judged.token.as_ref().unwrap(),
+                Keep::Nothing,
+                false,
+            )
+            .unwrap_err();
+        assert_eq!(error, CHANGED);
+        assert_eq!(plan().ignored_total, 1);
+        std::fs::write(checkout.join(".env"), "copied").unwrap();
+    }
+    let token = plan().token.unwrap();
+    fixture
+        .remove("landed", &token, Keep::Nothing, false)
+        .unwrap();
+    assert!(!landed.exists());
+    assert_eq!(
+        std::fs::read(fixture.repository.join(".env")).unwrap(),
+        b"copied"
+    );
+}
+
+#[cfg(target_os = "linux")] // Success requires the live checkout-process census.
+#[test]
 fn unsaved_work_is_kept_as_a_snapshot_before_its_worktree_goes() {
     let Some(root) = isolated("unsaved_work_is_kept_as_a_snapshot_before_its_worktree_goes") else {
         return;
@@ -775,6 +1132,7 @@ fn unsaved_work_is_kept_as_a_snapshot_before_its_worktree_goes() {
             &request,
             &reviewed,
             Keep::Snapshot,
+            false,
             true,
             &mut taken,
             &cancellation,

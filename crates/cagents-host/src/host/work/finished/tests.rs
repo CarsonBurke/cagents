@@ -68,45 +68,55 @@ fn only_a_landed_worktree_nobody_touched_for_a_day_is_finished() {
     let root = root.path().canonicalize().unwrap();
     let (board, now) = board(&root);
     let path = |board: &Board, now| finished(board, &board.items[0], MANAGED, now);
-    assert_eq!(path(&board, now), Some(root.join(".worktrees/a")));
-    assert_eq!(path(&board, now - Duration::from_millis(1)), None);
+    let lately = Err(Some("it or its pull request changed within the last day"));
+    assert_eq!(path(&board, now), Ok(root.join(".worktrees/a")));
+    assert_eq!(path(&board, now - Duration::from_millis(1)), lately);
 
-    let stays = |why: &str, change: &dyn Fn(&mut Board)| {
+    let stays = |why: Option<&'static str>, change: &dyn Fn(&mut Board)| {
         let mut board = board.clone();
         change(&mut board);
-        assert_eq!(path(&board, now), None, "{why}");
+        assert_eq!(path(&board, now), Err(why));
     };
     fn worktree(board: &mut Board) -> &mut Worktree {
         board.items[0].worktree.as_mut().unwrap()
     }
-    stays("in review", &|board| {
-        board.items[0].derived = Column::InReview;
-    });
-    // A pin moves a card, and says that a person has plans for it.
-    stays("pinned", &|board| board.items[0].pinned = true);
-    stays("unreadable", &|board| {
-        board.items[0].error = Some("no".into());
-    });
-    stays("project unreadable", &|board| {
+    // Nobody expects these to go, so nothing is said of them.
+    stays(None, &|board| board.items[0].derived = Column::InReview);
+    stays(None, &|board| worktree(board).primary = true);
+    stays(None, &|board| board.items[0].worktree = None);
+
+    let unread = Some("Git couldn't read it or its project");
+    stays(unread, &|board| board.items[0].error = Some("no".into()));
+    stays(unread, &|board| {
         board.projects[0].scan_error = Some("no".into());
     });
-    stays("unknown project", &|board| board.projects.clear());
-    stays("locked", &|board| worktree(board).locked = true);
-    stays("primary", &|board| worktree(board).primary = true);
-    stays("detached", &|board| board.items[0].branch = None);
-    stays("a second checkout of the branch", &|board| {
-        board.items[0].key = ItemKey::Worktree(root.join(".worktrees/a"));
+    // A pin moves a card, and says that a person has plans for it.
+    stays(Some("you pinned its card on the Work board"), &|board| {
+        board.items[0].pinned = true;
+        board.items[0].column = Column::Active;
     });
-    stays("default branch", &|board| {
+    stays(Some("its project is no longer open"), &|board| {
+        board.projects.clear();
+    });
+    stays(Some("it is locked"), &|board| worktree(board).locked = true);
+    stays(Some("no branch is checked out in it"), &|board| {
+        board.items[0].branch = None;
+    });
+    stays(
+        Some("its branch is checked out in another worktree too"),
+        &|board| board.items[0].key = ItemKey::Worktree(root.join(".worktrees/a")),
+    );
+    stays(Some("the default branch is checked out in it"), &|board| {
         board.items[0].branch = Some("main".into());
     });
-    stays("no activity known", &|board| {
+    stays(Some("nothing says when it was last touched"), &|board| {
         board.items[0].last_activity = None;
     });
-    stays("made for a branch merged long ago", &|board| {
+    // Made for a branch merged long ago.
+    stays(lately.unwrap_err(), &|board| {
         *worktree(board).created_at_unix_ms.as_mut().unwrap() += 1;
     });
-    stays("gone", &|board| {
+    stays(Some("its folder can't be opened"), &|board| {
         worktree(board).path = root.join(".worktrees/gone");
     });
 }
@@ -120,15 +130,157 @@ fn a_worktree_somewhere_else_is_never_finished() {
         board.items[0].worktree.as_mut().unwrap().path = path;
         finished(&board, &board.items[0], MANAGED, now)
     };
+    let outside = Err(Some("it is outside the project's folder for worktrees"));
     let elsewhere = root.join("elsewhere");
     std::fs::create_dir(&elsewhere).unwrap();
-    assert_eq!(finished_at(elsewhere.clone()), None);
-    assert_eq!(finished_at(root.join(".worktrees")), None);
-    assert_eq!(finished_at(root.join(".worktrees/a/../../elsewhere")), None);
+    assert_eq!(finished_at(elsewhere.clone()), outside);
+    assert_eq!(finished_at(root.join(".worktrees")), outside);
+    assert_eq!(
+        finished_at(root.join(".worktrees/a/../../elsewhere")),
+        outside
+    );
     // Nor through a link that lies in the directory.
     let link = root.join(".worktrees/link");
     std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
-    assert_eq!(finished_at(link), None);
+    assert_eq!(finished_at(link), outside);
+}
+
+#[test]
+fn a_look_says_of_each_landed_worktree_why_it_stays() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let (mut board, now) = board(&root);
+    let mut add = |name: &str, change: &dyn Fn(&mut Item)| {
+        let mut item = board.items[0].clone();
+        item.key = ItemKey::Branch(name.into());
+        item.branch = Some(name.into());
+        let path = root.join(".worktrees").join(name);
+        std::fs::create_dir(&path).unwrap();
+        item.worktree.as_mut().unwrap().path = path;
+        change(&mut item);
+        board.items.push(item);
+    };
+    add("pinned", &|item| item.pinned = true);
+    add("open", &|item| item.derived = Column::InReview);
+    add("held", &|_| ());
+    let held = &board.items[3];
+    let holds = Stays::Lasting("it holds ignored files: .env".into());
+    let rest = Rest::after(&holds, facts(held), None, SystemTime::now());
+    let mut stayed = Stayed::from([(root.join(".worktrees/held"), rest)]);
+
+    let last = LastLook::default();
+    let said = || {
+        let left = last.left()?;
+        Some(
+            left.into_iter()
+                .map(|staying| (staying.item, staying.reason))
+                .collect::<Vec<_>>(),
+        )
+    };
+    let line = |item: &str, reason: Option<&str>| (item.to_owned(), reason.map(str::to_owned));
+    assert_eq!(said(), None);
+    let pinned = line("pinned", Some("you pinned its card on the Work board"));
+    let ignored = line("held", Some("it holds ignored files: .env"));
+    last.begins(left(&board, MANAGED, now, &stayed));
+    assert_eq!(
+        said(),
+        Some(vec![line("a", None), pinned.clone(), ignored.clone()])
+    );
+
+    last.stays(&board.items[0], "a pane opens in it");
+    std::fs::remove_dir(root.join(".worktrees/held")).unwrap();
+    assert_eq!(
+        said(),
+        Some(vec![line("a", Some("a pane opens in it")), pinned])
+    );
+
+    // What was found before the worktree changed no longer counts.
+    std::fs::create_dir(root.join(".worktrees/held")).unwrap();
+    for rest in stayed.values_mut() {
+        rest.facts.1 = None;
+    }
+    last.begins(left(&board, MANAGED, now, &stayed));
+    assert_eq!(said().unwrap()[2], line("held", None));
+    last.forget();
+    assert_eq!(said(), None);
+}
+
+/// A look as the daemon takes it, having found nothing before.
+#[cfg(target_os = "linux")]
+pub(in crate::host::work) fn look(host: &SharedHost) -> Result<(), String> {
+    let inner = Inner {
+        host: Arc::downgrade(host),
+        wake: Wake::default(),
+    };
+    inner.look(host, &mut Stayed::new())
+}
+
+#[test]
+fn a_reason_leaves_out_advice_for_somebody_who_just_asked() {
+    for (reason, said) in [
+        (
+            "Cagents is still checking an agent in this worktree. Try again in a moment.",
+            "Cagents is still checking an agent in this worktree",
+        ),
+        (
+            "An automation run in this worktree hasn't finished. Finish or cancel it in Automations, then try again.",
+            "An automation run in this worktree hasn't finished",
+        ),
+        (
+            "vim (process 7) is using this worktree; close it and retry",
+            "vim (process 7) is using this worktree",
+        ),
+        (
+            "Nothing was deleted. A cagents window hasn't finished protecting the folders it shows. Try again in half a minute. If that doesn't help, close your cagents windows.",
+            "A cagents window hasn't finished protecting the folders it shows",
+        ),
+        (
+            "This worktree is locked: on a stick. Unlock it with git worktree unlock first. What it held is also saved in refs/a",
+            "This worktree is locked: on a stick. What it held is also saved in refs/a",
+        ),
+        (
+            crate::terminal_ipc::DAEMON_BUSY,
+            "The daemon is finishing another operation",
+        ),
+        (removal::CHANGED, "it changed while it was being checked"),
+        (
+            "it holds ignored files: a.txt; b. c",
+            "it holds ignored files: a.txt; b. c",
+        ),
+        ("Try again.", "Try again."),
+    ] {
+        let stays = Stays::Passing(reason.into());
+        let rest = Rest::after(&stays, (None, None), None, SystemTime::now());
+        assert_eq!(rest.reason, said);
+    }
+}
+
+/// Whatever kept it is said until it is read again, also once its rest is
+/// over and while others are read first.
+#[test]
+fn a_resting_worktree_keeps_its_last_reason() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let (board, now) = board(&root);
+    let facts = facts(&board.items[0]);
+    for (stays, reason) in [
+        (
+            Stays::Until(HOUR),
+            "something in it changed within the last day",
+        ),
+        (Stays::Lasting("it holds files".into()), "it holds files"),
+        (Stays::Passing("a pane is open".into()), "a pane is open"),
+    ] {
+        let rest = Rest::after(&stays, facts.clone(), None, now);
+        assert!(rest.lasts(&facts, now));
+        let over = now + rest.length;
+        assert!(!rest.lasts(&facts, over));
+        let stayed = Stayed::from([(root.join(".worktrees/a"), rest)]);
+        for time in [now, over] {
+            let left = left(&board, MANAGED, time, &stayed);
+            assert_eq!(left[0].1.reason.as_deref(), Some(reason));
+        }
+    }
 }
 
 /// A worktree with a file deep in it and Git's directory for it, both made

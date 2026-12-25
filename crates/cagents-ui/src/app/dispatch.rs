@@ -480,9 +480,17 @@ impl Cagents {
             }
             Message::WorkspaceModelArrived(arrival) => {
                 let updates = arrival.drain(&self.workspace_model_rx);
+                // The daemon may have deleted finished worktrees unseen.
+                let told = if updates.iter().any(|update| {
+                    matches!(update, workspace_model_sync::ModelUpdate::ConnectedClosed { .. })
+                }) {
+                    worktree_restore::ask_finished_deletions()
+                } else {
+                    Task::none()
+                };
                 let (task, model_projection) = self.apply_workspace_model_updates(updates);
                 projection = model_projection;
-                task
+                Task::batch([task, told])
             }
             Message::TerminalStarted {
                 card,
@@ -1312,6 +1320,7 @@ impl Cagents {
             Message::MovedPane(action) => self.update_pane_follow(action),
             Message::Landing(event) => self.update_landing(event),
             Message::WorktreeRestore(action) => self.update_worktree_restore(action),
+            Message::StayingWorktrees(action) => self.update_staying_worktrees(action),
             Message::NoticeRow(action) => {
                 // The pointer coming and going changes nothing but the row,
                 // and a notice's details nothing but the list.
@@ -2598,10 +2607,12 @@ impl Cagents {
                 self.compare_worktree_base()
             }
             Message::UseWorktreeBase(base) => {
-                if let Some(dialog) = &mut self.dialogs.worktree {
-                    dialog.use_base(base);
-                }
-                self.compare_worktree_base()
+                let focus = self
+                    .dialogs
+                    .worktree
+                    .as_mut()
+                    .map_or_else(Task::none, |dialog| dialog.use_base(base));
+                Task::batch([focus, self.compare_worktree_base()])
             }
             Message::PickWorktreeBranch(field, name) => {
                 let picked = self
@@ -2649,6 +2660,13 @@ impl Cagents {
             }
             Message::TrustWorktreeSetup => self.trust_worktree_setup(),
             Message::OpenExistingWorktree(path) => self.open_existing_worktree(path),
+            Message::RestartWorktreeBranch => self.restart_worktree_branch(),
+            Message::RemoveDeadWorktree => self.remove_dead_worktree(),
+            Message::DeadWorktreeRemoved {
+                dialog,
+                path,
+                result,
+            } => self.finish_dead_worktree(dialog, path, result),
             Message::WorktreeSetupTrusted {
                 dialog,
                 fingerprint,
@@ -2657,6 +2675,7 @@ impl Cagents {
                 self.finish_worktree_setup_trust(dialog, fingerprint, result);
                 Task::none()
             }
+            Message::RunWorktreeSetup(creation) => self.run_worktree_setup(creation),
             Message::WorktreeSetupPrepared { worktree, result } => {
                 self.finish_worktree_setup_prepare(worktree, result.map(|prep| *prep))
             }
@@ -2697,6 +2716,7 @@ impl Cagents {
                     repository,
                     worktree,
                     warnings,
+                    resumes: None,
                 })
             }
             Message::WorktreeCreated {
@@ -2704,12 +2724,14 @@ impl Cagents {
                 repository,
                 worktree,
                 warnings,
+                resumes,
             } => {
                 if crate::device::is_remote() {
                     return self.enter_created_device_worktree(
                         project_id,
                         worktree.path,
                         &warnings,
+                        resumes,
                     );
                 }
                 if let Some(session) = &self.session {
@@ -2744,13 +2766,14 @@ impl Cagents {
                             .push(SidebarWorktree::from_repository(&worktree, None));
                     }
                 }
+                self.sync_worktree_operation_rows();
                 // The new row, its channel and that channel's first pane
                 // are projected after this update.
                 let terminal = if self.workspace_write_held() {
                     self.notices.record(TransientNotice::warning(Raised::Asked, chat_ui::WAITING_FOR_WORKSPACE));
                     Task::none()
                 } else {
-                    self.open_checkout(worktree.path, true, DurableChange::Content).1
+                    self.enter_created_worktree(worktree.path, resumes)
                 };
                 Task::batch([
                     terminal,
@@ -3742,6 +3765,7 @@ impl Cagents {
         self.reconcile_terminal_review_owner();
         let settings_due = self.settings_blur_pending();
         let settings = self.flush_settings_on_blur();
+        let staying = self.read_staying_worktrees_when_shown();
         let (close, advanced) = self.settle_close_queue();
         let channels = if channel_cleanup_paused {
             self.resume_project_channel_deletions()
@@ -3749,7 +3773,7 @@ impl Cagents {
             None
         };
         let resumed = channels.is_some();
-        let task = Task::batch([task, settings, close].into_iter().chain(channels));
+        let task = Task::batch([task, settings, staying, close].into_iter().chain(channels));
         // The shared tail can change the workspace of a repaint or camera
         // update too. A close that is still waiting owes no extra work.
         if settings_due

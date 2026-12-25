@@ -207,7 +207,11 @@ fn a_search_covers_the_open_projects_and_names_where_each_conversation_ran() {
     );
     let worktree = gone.worktree.expect("the linked worktree's name");
     assert_eq!(search.places[1].name, format!("project {worktree}"));
-    assert!(gone.unavailable.unwrap().contains("Restore the folder"));
+    assert!(
+        gone.unavailable
+            .unwrap()
+            .contains("resume the chat on the computer")
+    );
 }
 
 #[test]

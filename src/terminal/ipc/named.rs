@@ -325,6 +325,61 @@ impl Operation for crate::work::PlanClearing {
     type Reply = crate::work::ClearingPlan;
 }
 
+/// What helps a person clear worktrees away. None of it changes anything.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WorktreeUpkeep {
+    Judge(JudgeWorktree),
+    /// Lists the finished worktrees the daemon deleted lately, newest first.
+    Finished(crate::work::FinishedDeletions),
+    /// Asks why landed worktrees are still there although the setting to
+    /// delete finished ones is on. It only reads what the last look found.
+    Staying,
+}
+
+/// Each answers the [`WorktreeUpkeep`] of its name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WorktreeUpkeepReply {
+    Judged(JudgedWorktree),
+    Finished(crate::work::FinishedListing),
+    Staying(crate::work::Staying),
+}
+
+impl Operation for WorktreeUpkeep {
+    const CAPABILITY: Capability = Capability::WorktreeUpkeep;
+    type Reply = WorktreeUpkeepReply;
+}
+
+/// Reviews or plans one worktree's removal, as `worktree_deletion::Request` and
+/// `work::Request::RemovalPlan` do, and judges what those can't say. It only
+/// reads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JudgeWorktree {
+    /// For the app's dialog.
+    Review {
+        repository: std::path::PathBuf,
+        path: std::path::PathBuf,
+    },
+    /// For `cagents work rm`.
+    Plan {
+        scope: crate::work::Scope,
+        item: String,
+        /// Fetch the project's remotes first.
+        fetch: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JudgedWorktree {
+    Review(
+        Box<crate::worktree_deletion::Review>,
+        #[serde(with = "automation_reply_json")] Option<crate::worktree_deletion::Judgement>,
+    ),
+    Plan(
+        Box<crate::work::RemovalPlan>,
+        #[serde(with = "automation_reply_json")] crate::worktree_deletion::Judgement,
+    ),
+}
+
 /// Makes a removed worktree again from the snapshot its removal kept.
 impl Operation for crate::work::Restore {
     const CAPABILITY: Capability = Capability::WorktreeRestore;
@@ -5804,6 +5859,7 @@ mod tests {
                 merged_pull_request: Some(12),
                 unpushed: Some(2),
                 sessions: vec![session],
+                judgement: None,
             }))
         };
         let inspected = reviewed(Content::Inspected(inspection));
@@ -5869,8 +5925,151 @@ mod tests {
             merged_pull_request: None,
             unpushed: Some(2),
             sessions: Vec::new(),
+            judgement: None,
         }));
         exchange_matches_the_recording_of(Capability::WorktreeDisconnected, 330, &request, &reply);
+    }
+
+    #[test]
+    fn worktree_upkeep_frames_match_the_recording() {
+        use crate::{
+            work::{
+                FinishedDeletion, FinishedDeletions, FinishedListing, RemovalPlan, Scope, Staying,
+                StayingWorktree,
+            },
+            worktree_content::{Inspection, Verdict},
+            worktree_deletion::{Content, Judgement, Review},
+        };
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/worktree.upkeep.v1.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let inspection = Inspection {
+            path: "/project/.worktrees/feature".into(),
+            branch: Some("feature".into()),
+            head: Some("1".repeat(40)),
+            verdict: Verdict::Landed,
+            landed_in: Some("refs/remotes/origin/part-1".into()),
+            staged: 0,
+            modified: 0,
+            untracked: 0,
+            untracked_bytes: 0,
+            filtered: Vec::new(),
+            nested: Vec::new(),
+            ignored: Vec::new(),
+            ignored_total: 0,
+            token: Some("token".into()),
+        };
+        let judgement = Judgement {
+            stash: Some("stashed".into()),
+            elsewhere: Some("elsewhere".into()),
+            base_of: Some(13),
+            unread: Some("unread".into()),
+            disposable: Some(vec!["target".into()]),
+        };
+        let requests = [
+            WorktreeUpkeep::Judge(JudgeWorktree::Review {
+                repository: "/project".into(),
+                path: "/project/.worktrees/feature".into(),
+            }),
+            WorktreeUpkeep::Judge(JudgeWorktree::Plan {
+                scope: Scope::Project("/project".into()),
+                item: "feature".into(),
+                fetch: true,
+            }),
+            WorktreeUpkeep::Finished(FinishedDeletions {
+                scope: Scope::Project("/project".into()),
+            }),
+            WorktreeUpkeep::Staying,
+        ];
+        let staying = |item: &str, reason: Option<&str>| StayingWorktree {
+            project: "/project".into(),
+            item: item.into(),
+            reason: reason.map(str::to_owned),
+        };
+        // The review's own frame never holds the judgement.
+        let review = |content| Review {
+            content,
+            merged_pull_request: Some(12),
+            unpushed: Some(2),
+            sessions: Vec::new(),
+            judgement: None,
+        };
+        let replies = [
+            WorktreeUpkeepReply::Judged(JudgedWorktree::Review(
+                Box::new(review(Content::Inspected(inspection.clone()))),
+                Some(judgement.clone()),
+            )),
+            WorktreeUpkeepReply::Judged(JudgedWorktree::Review(
+                Box::new(review(Content::Missing {
+                    branch: None,
+                    token: "missing".into(),
+                })),
+                None,
+            )),
+            WorktreeUpkeepReply::Judged(JudgedWorktree::Plan(
+                Box::new(RemovalPlan {
+                    project: "/project".into(),
+                    project_name: "project".into(),
+                    item: "feature".into(),
+                    inspection,
+                    merged_pull_request: Some(12),
+                }),
+                judgement,
+            )),
+            WorktreeUpkeepReply::Finished(FinishedListing {
+                deletions: vec![FinishedDeletion {
+                    project: "/project/.git".into(),
+                    path: "/project/.worktrees/feature".into(),
+                    branch: Some("feature".into()),
+                    snapshot: "refs/cagents/finished/1-0123456789ab".into(),
+                    at_unix_ms: 1,
+                }],
+                unread: vec!["/other/.git".into()],
+            }),
+            WorktreeUpkeepReply::Staying(Staying::Left(vec![
+                staying("feature", Some("it is locked")),
+                staying("other", None),
+            ])),
+            WorktreeUpkeepReply::Staying(Staying::Off),
+            WorktreeUpkeepReply::Staying(Staying::NotLooked),
+        ];
+        let feature = WorktreeUpkeep::CAPABILITY;
+        let frame = |envelope: &NamedEnvelope| {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            hex(&bytes)
+        };
+        let requests = requests.map(|request| {
+            let framed = NamedEnvelope::new(330, 47, proof.clone(), feature, &request).unwrap();
+            assert_eq!(framed.decode_payload::<WorktreeUpkeep>().unwrap(), request);
+            frame(&framed)
+        });
+        let replies = replies.map(|reply| {
+            let framed = NamedEnvelope::new(330, 47, proof.clone(), feature, &reply).unwrap();
+            assert_eq!(
+                framed.decode_payload::<WorktreeUpkeepReply>().unwrap(),
+                reply
+            );
+            frame(&framed)
+        });
+        let current = serde_json::json!({
+            "feature": feature.name(),
+            "requests": requests,
+            "responses": replies,
+        });
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(current, recorded);
     }
 
     #[test]

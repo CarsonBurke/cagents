@@ -180,6 +180,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         Message::SavedTerminal(action) => action.is_user_action(),
         Message::TerminalTransfer(action) => action.is_user_action(),
         Message::NewTerminal
+        | Message::RunWorktreeSetup(_)
         | Message::NewEditor
         | Message::OpenRepository
         | Message::FocusCard(_)
@@ -401,6 +402,8 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::ToggleWorktreeSetupSkip
                 | Message::TrustWorktreeSetup
                 | Message::OpenExistingWorktree(_)
+                | Message::RestartWorktreeBranch
+                | Message::RemoveDeadWorktree
                 | Message::SubmitWorktree
                 | Message::PullRequestBaseChanged(_)
                 | Message::PullRequestHeadChanged(_)

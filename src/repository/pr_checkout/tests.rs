@@ -3184,6 +3184,25 @@ fn creation_request(
     (request, consent, store)
 }
 
+/// Whether the recorded creation may be opened as the reviewed checkout, once
+/// a restart has settled what it left.
+#[cfg(feature = "ui")]
+fn opens_as_reviewed(fixture: &Fixture, store: &StateStore, id: OperationId) -> bool {
+    fixture
+        .service
+        .rehydrate_worktree_operations(store)
+        .unwrap();
+    matches!(
+        fixture
+            .service
+            .recorded_worktree_creation(store, id)
+            .unwrap()
+            .unwrap()
+            .outcome,
+        Some(WorktreeCreationOutcome::Created { .. })
+    )
+}
+
 #[cfg(feature = "ui")]
 fn create_reviewed(
     fixture: &Fixture,
@@ -3259,7 +3278,7 @@ fn new_pr_creation_keeps_exact_reviewed_commit_tracking_and_setup_on_restart() {
         assert_eq!(
             fixture
                 .service
-                .worktree_setup_creation(&store, request.operation_id)
+                .recorded_worktree_creation(&store, request.operation_id)
                 .unwrap()
                 .unwrap()
                 .state,
@@ -3629,27 +3648,25 @@ fn new_pr_creation_restart_rejects_changed_source_head_and_forged_consent() {
             .rehydrate_worktree_operations(&store)
             .unwrap()
             .remove(0);
-        assert!(
-            !matches!(
-                report.outcome,
-                Some(WorktreeCreationOutcome::Created { .. })
-            ),
-            "{change}: {report:?}"
-        );
-        assert_eq!(
-            report.state,
-            if change == "payload" {
-                WorktreeOperationState::MalformedPayload
-            } else {
-                WorktreeOperationState::OutcomeUnknown
-            }
-        );
-        assert!(
-            fixture
-                .service
-                .worktree_setup_creation(&store, request.operation_id)
-                .is_err()
-        );
+        let opening = fixture
+            .service
+            .recorded_worktree_creation(&store, request.operation_id);
+        if change == "payload" {
+            assert_eq!(report.state, WorktreeOperationState::MalformedPayload);
+            assert!(opening.is_err());
+        } else {
+            // What it was is still so, and is no reason for a warning at each
+            // launch. Only opening it as the reviewed checkout is refused.
+            assert_eq!(report.state, WorktreeOperationState::Created, "{change}");
+            let opening = opening.unwrap().unwrap();
+            assert_eq!(
+                opening.state,
+                WorktreeOperationState::OutcomeUnknown,
+                "{change}: {opening:?}"
+            );
+            assert_eq!(opening.outcome, None);
+            assert!(opening.detail.contains("no longer matches"), "{opening:?}");
+        }
         assert_eq!(
             git_text(&request.destination, &["rev-parse", "HEAD"]),
             before
@@ -3866,14 +3883,7 @@ fn new_pr_creation_preserves_tracking_and_refuses_late_read_only_upstream() {
                 git_text(&request.destination, &["rev-parse", "HEAD"]),
                 fixture.original.as_str()
             );
-            assert!(!matches!(
-                fixture
-                    .service
-                    .rehydrate_worktree_operations(&store)
-                    .unwrap()[0]
-                    .outcome,
-                Some(WorktreeCreationOutcome::Created { .. })
-            ));
+            assert!(!opens_as_reviewed(&fixture, &store, request.operation_id));
         }
     }
     let fixture = Fixture::new(false);
@@ -3967,14 +3977,7 @@ fn new_pr_creation_preserves_writable_upstream_selected_after_fetch_or_by_hook()
             git_text(&request.destination, &["config", "branch.reviewed.remote"]),
             "origin"
         );
-        assert!(!matches!(
-            fixture
-                .service
-                .rehydrate_worktree_operations(&store)
-                .unwrap()[0]
-                .outcome,
-            Some(WorktreeCreationOutcome::Created { .. })
-        ));
+        assert!(!opens_as_reviewed(&fixture, &store, request.operation_id));
     }
 }
 
@@ -4049,13 +4052,6 @@ fn new_pr_creation_refuses_redirected_or_broad_push_policy() {
             git_text(&request.destination, &["rev-parse", "HEAD"]),
             fixture.original.as_str()
         );
-        assert!(!matches!(
-            fixture
-                .service
-                .rehydrate_worktree_operations(&store)
-                .unwrap()[0]
-                .outcome,
-            Some(WorktreeCreationOutcome::Created { .. })
-        ));
+        assert!(!opens_as_reviewed(&fixture, &store, request.operation_id));
     }
 }

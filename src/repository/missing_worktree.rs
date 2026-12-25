@@ -5,15 +5,18 @@
 use super::*;
 use crate::{
     process::shell_quote,
-    worktree_content::{Operation, unfinished_operation},
+    worktree_content::{Operation, merge_autostash, unfinished_operation},
     worktree_snapshot::{KeptCommits, abandoned},
 };
+use cagents_repository::git::locked_for_removal;
 
 /// Work that Git keeps in a worktree's administrative directory rather than
 /// in its folder or on a branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecordedWork {
     Unfinished(Operation),
+    /// Uncommitted changes, in this commit.
+    SetAside(String),
     /// The logs of a reftable repository, which may be all that knows some
     /// commits.
     Reflogs,
@@ -29,11 +32,26 @@ impl fmt::Display for RecordedWork {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unfinished(operation) => write!(formatter, "an unfinished {operation}"),
+            Self::SetAside(_) => formatter.write_str("changes that a merge set aside"),
             Self::Reflogs => formatter.write_str("reflogs that cagents can't read"),
             Self::Ref(name) => write!(formatter, "the ref {name}"),
             Self::Submodules => formatter.write_str("the repositories of its submodules"),
             Self::Setting(name) => write!(formatter, "the setting {name}"),
             Self::Staged => formatter.write_str("staged changes"),
+        }
+    }
+}
+
+impl RecordedWork {
+    /// The command that keeps it without the worktree's folder, if one does. It
+    /// takes it out of the record `admin`, so that what else is there shows.
+    pub fn keeping_command(&self, admin: &Path) -> Option<String> {
+        match self {
+            Self::SetAside(commit) => Some(format!(
+                "git stash store {commit} && git --git-dir={} update-ref -d MERGE_AUTOSTASH",
+                quoted(admin)
+            )),
+            _ => None,
         }
     }
 }
@@ -50,6 +68,10 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     ) -> Result<Option<RecordedWork>, RepositoryError> {
         if let Some(operation) = unfinished_operation(admin) {
             return Ok(Some(RecordedWork::Unfinished(operation)));
+        }
+        let unreadable = |error: io::Error| ValidationError::Io(error.to_string());
+        if let Some(commit) = merge_autostash(admin).map_err(unreadable)? {
+            return Ok(Some(RecordedWork::SetAside(commit)));
         }
         // The answer of a command that says no with exit status 1.
         let answer = |arguments: &[&str]| -> Result<Option<Vec<u8>>, RepositoryError> {
@@ -84,7 +106,6 @@ impl<E: ProcessExecutor> RepositoryService<E> {
             let name = String::from_utf8_lossy(own_ref.stdout.trim_ascii_end()).into_owned();
             return Ok(Some(RecordedWork::Ref(name)));
         }
-        let unreadable = |error: io::Error| ValidationError::Io(error.to_string());
         if holds_submodules(admin).map_err(unreadable)? {
             return Ok(Some(RecordedWork::Submodules));
         }
@@ -114,10 +135,49 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         Ok((!staged_nothing).then_some(RecordedWork::Staged))
     }
 
+    /// How to get the missing worktree recorded at `admin` back at `path` with
+    /// all that Git still keeps of it, each command on a line of its own.
+    pub fn bring_back_advice(
+        &self,
+        admin: &Path,
+        path: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<String, RepositoryError> {
+        // `git merge --squash` and `git stash pop` leave conflicts without an
+        // unfinished operation.
+        let unmerged = self.run_checked(
+            &self.record_read(admin, &["ls-files", "--unmerged", "-z"]),
+            cancellation,
+        )?;
+        let conflicts = if unmerged.stdout.is_empty() {
+            ""
+        } else {
+            // A hook that stages what it finds would settle every conflict.
+            "\n\nFiles in conflict stay missing until you run this there for each. If one side \
+             deleted it, use --ours or --theirs instead of --merge, whichever brings it back:\n\
+             git -c core.hooksPath=/dev/null restore --merge FILE"
+        };
+        let submodules = if holds_submodules(admin)
+            .map_err(|error| ValidationError::Io(error.to_string()))?
+        {
+            "\n\nSubmodule folders come back empty. Git keeps their commits and staged changes, \
+             but git submodule update would check out the recorded commits and drop what is staged."
+        } else {
+            ""
+        };
+        Ok(format!(
+            "To bring that worktree back, run:\n\
+             {bring_back}{conflicts}{submodules}\n\n\
+             If its folder was moved, run this in the folder instead:\n\
+             git worktree repair",
+            bring_back = bring_back_command(admin, path),
+        ))
+    }
+
     /// A setting that somebody gave the worktree at `admin` alone. Git writes
     /// some itself for a sparse checkout, whose patterns are chosen again as
     /// easily, and gives a new worktree a copy of the main one's.
-    fn own_setting(
+    pub fn own_setting(
         &self,
         admin: &Path,
         cancellation: &CancellationToken,
@@ -222,12 +282,13 @@ impl MissingWorktree {
             )
         })?;
         // Until its deletion or restore ends, its files are only set aside, and
-        // the lock is what leads them back. The ID in brackets tells it from a
-        // reason somebody gave.
-        if record.lock.reason.as_deref().is_some_and(|reason| {
-            reason.starts_with("cagents is deleting this worktree (")
-                || reason.starts_with("cagents is restoring this worktree (")
-        }) {
+        // the lock is what leads them back.
+        if record
+            .lock
+            .reason
+            .as_deref()
+            .is_some_and(locked_for_removal)
+        {
             return Err(format!(
                 "cagents is still deleting or restoring the worktree at {place}. Try again in a \
                  moment. If it still says so after a few minutes and the app still lists that \
@@ -236,8 +297,7 @@ impl MissingWorktree {
             ));
         }
         // The window may show a project of another computer.
-        let elsewhere =
-            format!("{elsewhere} If the project is on another device, run the commands there.");
+        let elsewhere = format!("{elsewhere} {ON_ANOTHER_DEVICE}");
         let gone = format!("The folder of the worktree at {place} is gone");
         // Git would refuse too, but only once the new worktree has begun.
         if record.lock.locked {
@@ -289,30 +349,9 @@ impl MissingWorktree {
             .recorded_work(&admin, cancellation)
             .map_err(|error| unreadable(&error))?
         {
-            // `git merge --squash` and `git stash pop` leave conflicts without
-            // an unfinished operation.
-            let unmerged = service
-                .run_checked(
-                    &service.record_read(&admin, &["ls-files", "--unmerged", "-z"]),
-                    cancellation,
-                )
+            let bring_back = service
+                .bring_back_advice(&admin, path, cancellation)
                 .map_err(|error| unreadable(&error))?;
-            let conflicts = if unmerged.stdout.is_empty() {
-                ""
-            } else {
-                // A hook that stages what it finds would settle every conflict.
-                "\n\nFiles in conflict stay missing until you run this there for each. If one \
-                 side deleted it, use --ours or --theirs instead of --merge, whichever brings it \
-                 back:\n\
-                 git -c core.hooksPath=/dev/null restore --merge FILE"
-            };
-            let submodules = if holds_submodules(&admin).map_err(|error| unreadable(&error))? {
-                "\n\nSubmodule folders come back empty. Git keeps their commits and staged \
-                 changes, but git submodule update would check out the recorded commits and drop \
-                 what is staged."
-            } else {
-                ""
-            };
             // What discards the work takes these along.
             let commits = match abandoned(repository, common, &admin, true, cancellation) {
                 Ok(commits) if commits.is_empty() => String::new(),
@@ -322,15 +361,19 @@ impl MissingWorktree {
                 ),
                 Err(error) => format!("\n\nAlso, {error}."),
             };
+            let keep = work
+                .keeping_command(&admin)
+                .map(|command| {
+                    format!(
+                        "To move them to the stash, run this in the project, then try again:\n\
+                         {command}\n\n"
+                    )
+                })
+                .unwrap_or_default();
             return Err(format!(
                 "Git still keeps {work} of the worktree that was at {place}, which would go with \
-                 Git's record of it. {elsewhere}\n\n\
-                 To bring that worktree back, run:\n\
-                 {bring_back}{conflicts}{submodules}\n\n\
-                 If its folder was moved, run this in the folder instead:\n\
-                 git worktree repair{commits}\n\n\
-                 To do without {work}, {discard}",
-                bring_back = bring_back_command(&admin, path),
+                 Git's record of it. {elsewhere}\n\n{bring_back}{commits}\n\n\
+                 {keep}To do without {work}, {discard}"
             ));
         }
         let abandoned =
@@ -363,8 +406,7 @@ impl MissingWorktree {
         }
         Err(format!(
             "Commits that the worktree that was at {place} moved away from would go with Git's \
-             record of it. {elsewhere} If the project is on another device, run the commands \
-             there.\n\n\
+             record of it. {elsewhere} {ON_ANOTHER_DEVICE}\n\n\
              {keep}\n\n\
              To do without {them}, run this in the project, then try again:\n\
              git worktree remove {quoted}",
@@ -406,7 +448,6 @@ impl MissingWorktree {
 
 /// Whether the worktree recorded at `admin`, which isn't at `path`, may be on a
 /// disk that isn't connected rather than deleted.
-#[cfg(feature = "host")]
 pub fn may_be_disconnected(path: &Path, common: &Path, admin: &Path) -> bool {
     left_of(path.parent().unwrap_or(path), common).is_none_or(|left| !changed_since(&left, admin))
 }
@@ -415,9 +456,9 @@ pub fn may_be_disconnected(path: &Path, common: &Path, admin: &Path) -> bool {
 /// on a disk that isn't connected: that ends inside the folder that holds the
 /// repository `common`, which is there.
 ///
-/// A disk leaves its mount point behind, which [`changed_since`] tells from the
-/// folder that held a worktree.
-fn left_of(folder: &Path, common: &Path) -> Option<PathBuf> {
+/// A disk leaves its mount point behind, which [`may_be_disconnected`] tells
+/// from the folder that held a worktree.
+pub fn left_of(folder: &Path, common: &Path) -> Option<PathBuf> {
     if folder.is_dir() {
         return Some(folder.to_owned());
     }
