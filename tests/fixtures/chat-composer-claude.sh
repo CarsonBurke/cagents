@@ -78,6 +78,11 @@ fi
 # with fractional read timeouts, so it needs bash 5. macOS's /bin/bash is
 # 3.2: put a newer bash, such as Homebrew's, ahead of it on PATH.
 if [ "${BASH_VERSINFO:-0}" -lt 5 ]; then
+    for bash5 in /opt/homebrew/bin/bash /usr/local/bin/bash; do
+        if [ -x "$bash5" ] && "$bash5" -c '[ "${BASH_VERSINFO:-0}" -ge 5 ]' 2>/dev/null; then
+            exec "$bash5" "$0" "$@"
+        fi
+    done
     printf '%s needs bash 5 or later, not %s. Put a newer bash ahead of it on PATH.\n' \
         "$0" "${BASH_VERSION:-a shell that is not bash}" >&2
     exit 1

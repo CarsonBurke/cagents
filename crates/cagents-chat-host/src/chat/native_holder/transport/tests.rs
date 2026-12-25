@@ -1189,7 +1189,12 @@ fn original_directory_pin_survives_native_adoption_and_path_replacement() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(5));
     }
-    std::fs::rename(&cwd, root.path().join("moved")).unwrap();
+    let moved = root.path().join("moved");
+    #[cfg(target_os = "macos")]
+    std::fs::set_permissions(&cwd, std::fs::Permissions::from_mode(0o311)).unwrap();
+    std::fs::rename(&cwd, &moved).unwrap();
+    #[cfg(target_os = "macos")]
+    std::fs::set_permissions(&moved, std::fs::Permissions::from_mode(0o111)).unwrap();
     std::fs::create_dir(&cwd).unwrap();
     std::fs::write(cwd.join("marker"), "replacement").unwrap();
     // Missing additive capability fields decode as unsupported for old peers.
