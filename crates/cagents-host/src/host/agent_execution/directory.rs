@@ -8,7 +8,10 @@ pub(in crate::host) use hosted::{Live, live_session, live_sessions, tally};
 
 use super::{SharedHost, caller, registry};
 use crate::chat::runtime::ProviderState;
-use crate::host::{model::SessionDirectorySnapshot, unfinished::Known};
+use crate::host::{
+    model::{Registry, SessionDirectorySnapshot},
+    unfinished::Known,
+};
 use crate::workspace_model::views::Scope as ViewScope;
 use crate::{
     account::{UsageStatus, UsageWindow, info::RemainingWindow},
@@ -301,9 +304,11 @@ pub(super) fn list(
     // as a caller outside cagents rather than failing the whole listing.
     let (caller_origin, caller) = caller(host, authority).unwrap_or((Origin::User, None));
     let mut live = hosted_sessions(host, members);
+    let without_a_turn = without_a_turn(&live);
     use crate::agent_execution::directory::PanePlacement;
     let mut saved = HashMap::new();
     let mut placement = BTreeMap::new();
+    let now = super::now();
     let (
         model,
         agents,
@@ -314,6 +319,7 @@ pub(super) fn list(
         channel_history,
         names,
         limited_until,
+        mut saved_limits,
     ) = {
         let registry = registry(host)?;
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -408,6 +414,7 @@ pub(super) fn list(
             } else {
                 BTreeMap::new()
             };
+            let saved_limits = saved_limits(&registry, &without_a_turn, now);
             Ok((
                 model,
                 agents,
@@ -418,6 +425,7 @@ pub(super) fn list(
                 channel_history,
                 names,
                 limited_until,
+                saved_limits,
             ))
         })?
     };
@@ -499,7 +507,6 @@ pub(super) fn list(
     };
     let caller_channel = caller.and_then(|caller| channel_of(&view_scope(caller)));
     let lineage_channel = lineage_channel(&model, &agents, &scopes, &succession, &channel_history);
-    let now = super::now();
     let accounts = std::cell::OnceCell::new();
     let account_of = |chat: Option<&crate::chat::runtime::Handle>, provider| {
         accounts
@@ -614,13 +621,20 @@ pub(super) fn list(
         {
             until_it_goes_on(limit, *until);
         }
+        let mut stopped_at = live.chat.as_ref().and_then(|chat| chat.finished_at());
+        if limit.is_none()
+            && let Some((saved, at)) = saved_limits.remove(&live.id)
+        {
+            limit = Some(saved);
+            stopped_at = Some(at);
+        }
         // Allowance read before the provider refused a turn is no basis for a
         // plan: the refusal is newer evidence.
         if limit.is_some()
             && let Some(account) = account.as_mut()
             && account
                 .observed_at
-                .zip(live.chat.as_ref().and_then(|chat| chat.finished_at()))
+                .zip(stopped_at)
                 .is_none_or(|(observed, failed)| observed <= failed)
         {
             account.stale = true;
@@ -810,6 +824,38 @@ fn saved_chats(
     Ok(saved.into_values().collect())
 }
 
+/// The live chats whose process has begun no turn and reports no failure, as
+/// one opened again since a usage limit stopped its conversation.
+fn without_a_turn(live: &[Live]) -> Vec<TerminalId> {
+    live.iter()
+        .filter(|entry| {
+            !entry.exited
+                && entry.failure.is_none()
+                && entry
+                    .chat
+                    .as_ref()
+                    .is_some_and(|chat| chat.turn_generation() == 0 && !chat.turn_accepted())
+        })
+        .map(|entry| entry.id)
+        .collect()
+}
+
+/// The usage limits `chats` still wait out by what is saved of them, and when
+/// each stopped its conversation.
+fn saved_limits(
+    registry: &Registry,
+    chats: &[TerminalId],
+    now: u64,
+) -> BTreeMap<TerminalId, (UsageLimit, u64)> {
+    chats
+        .iter()
+        .filter_map(|chat| {
+            let saved = super::continuation::saved_limit(registry, *chat, now)?;
+            Some((*chat, saved))
+        })
+        .collect()
+}
+
 /// What every hosted agent is doing, by everything the daemon knows of it. A
 /// plain shell is no agent, and has no entry.
 pub(super) fn standings(host: &SharedHost) -> Vec<(TerminalId, Standing)> {
@@ -819,6 +865,14 @@ pub(super) fn standings(host: &SharedHost) -> Vec<(TerminalId, Standing)> {
         .services()
         .unfinished()
         .map(|unfinished| unfinished.known());
+    let without_a_turn = without_a_turn(&live);
+    let saved_limits = match registry(host) {
+        Ok(registry) if !without_a_turn.is_empty() => {
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            saved_limits(&registry, &without_a_turn, now)
+        }
+        _ => BTreeMap::new(),
+    };
     // Read only once a provider reports a limit.
     let accounts = std::cell::OnceCell::new();
     live.iter()
@@ -826,7 +880,7 @@ pub(super) fn standings(host: &SharedHost) -> Vec<(TerminalId, Standing)> {
             let provider = entry.provider?;
             let evidence = match &entry.chat {
                 Some(handle) => {
-                    let limited = !entry.exited
+                    let reported = !entry.exited
                         && chat_limit(
                             provider,
                             handle,
@@ -839,6 +893,7 @@ pub(super) fn standings(host: &SharedHost) -> Vec<(TerminalId, Standing)> {
                             now,
                         )
                         .is_some();
+                    let limited = reported || saved_limits.contains_key(&entry.id);
                     let known = recorded.as_ref().map_or_else(
                         // With no record kept, what its provider said is all
                         // that is known of a failure. Losing touch with it
