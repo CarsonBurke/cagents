@@ -205,6 +205,7 @@ mod literal_content;
 mod logical_prose;
 mod make_default;
 pub use make_default::DefaultPart;
+mod moved_chat;
 mod new_chat_scope;
 mod new_defaults;
 use new_chat_scope::carry_project_unchosen;
@@ -436,6 +437,11 @@ impl Ready {
         let started = reply.take().and_then(Result::ok);
         *reply = Some(Err(chat::StartFailure::retry(message)));
         started
+    }
+
+    /// What the start attached, left for its answer.
+    fn attached(&self) -> Option<Arc<ClientHandle>> {
+        self.0.lock().ok()?.as_ref()?.as_ref().ok().cloned()
     }
 }
 

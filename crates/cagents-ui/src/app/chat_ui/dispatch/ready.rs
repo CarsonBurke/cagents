@@ -23,6 +23,14 @@ impl Cagents {
                 }
                 return self.end_chat_at(target, result.ok(), Some(session), retire_conversation);
             }
+            if let Ok(handle) = &result
+                && moved_chat::ran_already(handle, &session)
+            {
+                // It ran before this pane asked for it. The pane may be open
+                // again and attaching it, or an agent may work in it, so it
+                // runs on, and resuming the conversation finds it again.
+                return Task::none();
+            }
             return self.retire_chat(target.card, result.ok(), Some(session));
         }
         // Drain replica-only debt while the current start phase still
@@ -53,10 +61,35 @@ impl Cagents {
             // to it, with what is typed here.
             return self.reconcile_shared_views();
         }
+        // The conversation couldn't start because it already runs under
+        // another chat, which came back instead (`moved_chat`). The pane takes
+        // it over as after any change of account.
+        if attempt.recovery.is_none()
+            && attempt.shared_attachment.is_none()
+            && let Ok(handle) = &result
+            && handle.authenticated_upgrade_recovery().is_none()
+            && handle.resumed_from().is_none()
+            && let Some(CardKind::Chat(shown)) = self.card_state(target.card).map(|card| &card.kind)
+            && shown.id == attempt.session.id
+            && chat::is_account_recovery(shown, &handle.session())
+        {
+            attempt.recovery = Some(AccountRecovery {
+                source: shown.clone(),
+                committed: false,
+                submit: None,
+            });
+        }
         let (account_source, account_committed, automatic_submit) = match attempt.recovery.take() {
             Some(recovery) => (Some(recovery.source), recovery.committed, recovery.submit),
             None => (None, false, None),
         };
+        // Such an attempt is for the original itself, not for a new chat.
+        // Where the pane couldn't be saved with the other one, nothing was
+        // started that would have to be closed, and no account is gone.
+        let went_on = account_source
+            .as_ref()
+            .is_some_and(|source| source.id == attempt.session.id);
+        let account_source = account_source.filter(|_| result.is_ok() || !went_on);
         let upgrade = result
             .as_ref()
             .ok()
@@ -66,6 +99,11 @@ impl Cagents {
             .ok()
             .and_then(|handle| handle.resumed_from())
             .cloned();
+        // It isn't this attempt's to close, and what waited here was written
+        // for the chat the pane showed.
+        let ran_already = result
+            .as_ref()
+            .is_ok_and(|handle| moved_chat::ran_already(handle, &attempt.session));
         if !self.card_state(target.card).is_some_and(|card| {
             card.existence.is_open()
                 && match &card.kind {
@@ -121,6 +159,10 @@ impl Cagents {
                     // A peer removing its pane only detaches this client.
                     drop(handle);
                     Task::none()
+                }
+                Ok(handle) if ran_already => {
+                    drop(handle);
+                    self.reconcile_shared_views()
                 }
                 Ok(handle) => self.retire_chat(target.card, Some(handle), None),
                 Err(_) => {
@@ -313,6 +355,9 @@ impl Cagents {
                             Raised::asked_if(automatic_submit.is_none()),
                             "This chat didn't continue on the other account: what came back wasn't your saved chat. It stays on its own account.",
                         ));
+                        if ran_already {
+                            return Task::none();
+                        }
                         return self.retire_chat(target.card, Some(handle), None);
                     }
                     if !account_committed {
@@ -603,6 +648,8 @@ impl Cagents {
                         // A saved chat starts its provider this way.
                         | chat::Intent::Start
                 ) && snapshot.read_only_reason.is_none()
+                    // The person sent it to the chat on its earlier account.
+                    && !ran_already
                     && (!snapshot.exited || snapshot.provider_parked)
                     && session.launch.session_id == attempt.session.launch.session_id;
                 self.chat_ui.explicit_starts.remove(&target.card);
@@ -703,9 +750,11 @@ impl Cagents {
                 }
                 let confirmed = (confirmed_idle_resume || confirmed_reconnect) && !disconnected;
                 let mut idle_resume_action = None;
+                let mut kept_send = false;
                 if let Some(runtime) = self.chat_card_runtime_mut(target)
-                    && let Some(&(attempted, _)) = runtime.idle_resume.as_ref()
+                    && let Some(&(attempted, ref pending)) = runtime.idle_resume.as_ref()
                 {
+                    kept_send = matches!(pending, IdleResumeAction::Submit { .. });
                     if !confirmed || attempted != target {
                         self.end_idle_resume(attempted);
                     } else if runtime.snapshot.ready || runtime.silently_parked() {
@@ -713,6 +762,9 @@ impl Cagents {
                     }
                     // Otherwise it waits for the resumed provider's first
                     // ready Wake::Changed.
+                }
+                if ran_already {
+                    self.keep_waiting_from_moved_chat(target, &attempt.session, kept_send);
                 }
                 let automatic_mode = automatic_submit
                     .filter(|send| !disconnected && send.cancelled.is_none())
