@@ -631,6 +631,11 @@ pub enum Action {
         Result<file_suggestions::ReadResult, file_suggestions::ReadError>,
     ),
     Find(Target, String),
+    /// Keystrokes typed into the chat Find bar, debounced before starting a
+    /// search so rapid typing echoes without rebuilding transcript highlights.
+    FindInput(Target, String),
+    /// Fires when the Find debounce window elapses for a given typing epoch.
+    FindDebounced(Target, u64),
     /// Back to the match before where it says so, or on to the next: through
     /// those in one message, then to the next newer or older one.
     FindNext(Target, bool),
@@ -955,6 +960,8 @@ impl Action {
             | Self::OwnMessage(target, ..)
             | Self::FindRoomChanged(target, ..)
             | Self::FindRoomSettled(target)
+            | Self::FindInput(target, ..)
+            | Self::FindDebounced(target, ..)
             | Self::FindHighlight(target, ..)
             | Self::FindHighlighted(target, ..)
             | Self::SelectionRequested(target, ..)
@@ -1261,6 +1268,8 @@ impl Action {
             Self::ChangesRecoloured(..) => "ChangesRecoloured",
             Self::Files(..) => "Files",
             Self::Find(..) => "Find",
+            Self::FindInput(..) => "FindInput",
+            Self::FindDebounced(..) => "FindDebounced",
             Self::FindNext(..) => "FindNext",
             Self::FindArrow(..) => "FindArrow",
             Self::FindEnter(..) => "FindEnter",
@@ -1530,6 +1539,7 @@ impl Action {
             | Self::UnfoldEdits(..)
             | Self::ChangePatchView(..)
             | Self::Find(..)
+            | Self::FindInput(..)
             | Self::FindNext(..)
             | Self::FindArrow(..)
             | Self::FindEnter(..)
@@ -1721,6 +1731,7 @@ impl Action {
             | Self::Files(..)
             | Self::FindRoomChanged(..)
             | Self::FindRoomSettled(..)
+            | Self::FindDebounced(..)
             | Self::FindAvailable
             | Self::FindGroups(..)
             | Self::FindWhole(..)
