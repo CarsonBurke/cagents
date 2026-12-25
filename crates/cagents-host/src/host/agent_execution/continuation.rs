@@ -66,7 +66,7 @@ use std::{
 };
 
 mod automation;
-mod network;
+pub(in crate::host) mod network;
 mod waits;
 pub(in crate::host) use automation::{Routed, route};
 use waits::{After, Begin, Followed};
