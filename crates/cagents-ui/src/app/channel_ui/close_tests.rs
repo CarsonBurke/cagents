@@ -855,6 +855,11 @@ fn a_slow_daemon_is_told_apart_from_one_that_refuses() {
         ControlError::ConnectionClosed,
         ControlError::Connect(io::ErrorKind::WouldBlock.into()),
         rejected(true),
+        ControlError::Remote {
+            code: ProtocolErrorCode::DaemonShutdownCommitted,
+            message: String::new(),
+            retryable: false,
+        },
     ] {
         assert!(unanswered(&slow), "{slow}");
     }

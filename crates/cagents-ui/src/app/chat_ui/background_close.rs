@@ -14,7 +14,7 @@
 //! goes, or comes back if the stop was refused.
 use super::*;
 use crate::app::{
-    channel_ui::{ChatCloseConnectError, ChatToStop},
+    channel_ui::{ChatCloseConnectError, ChatToStop, daemon_leaves},
     device_refusals::THIS_COMPUTER,
 };
 use crate::model::StoppingChat;
@@ -226,8 +226,8 @@ pub enum CloseHandoff {
     Uncertain,
     /// Its device couldn't be reached, or this computer's daemon doesn't run
     /// or didn't answer in time, so it was never asked: the stop is still to
-    /// be sent. So is one it was too busy for, or one the person took back
-    /// first.
+    /// be sent. So is one it was too busy for or got while it was stopping,
+    /// or one the person took back first.
     Unreachable(String),
     /// Nothing was stopped: the conversation runs on as this instead.
     RunsElsewhere(Box<chat::Session>),
@@ -265,6 +265,7 @@ fn send_stop(
     }
     match client.begin_chat_close(receipt, session) {
         Ok(()) => CloseHandoff::Accepted,
+        Err(error) if daemon_leaves(&error) => CloseHandoff::Unreachable(error.reason()),
         Err(
             error @ ControlError::Remote {
                 retryable: true, ..
@@ -4865,6 +4866,64 @@ mod tests {
                 assert!(app.chat_ui.background_closes[&target].parked);
                 assert!(app.has_parked_stop_notices());
             }
+        }
+    }
+
+    /// The first try can reach a daemon that is stopping or updating, whose
+    /// refusal says not to ask again. It stopped nothing, so the stop goes to
+    /// the next daemon, which would otherwise bring the chat back working.
+    #[test]
+    fn a_daemon_that_leaves_passes_the_first_try_on_to_the_next() {
+        use crate::app::channel_ui::close_tests::scripted_replies;
+        use crate::daemon_health::State;
+        use crate::terminal::ipc::{
+            ClientRequest, DAEMON_DRAINING, ProtocolError, ProtocolErrorCode, ServerMessage,
+        };
+        for refusal in [
+            ProtocolError::daemon_shutdown_committed(),
+            ProtocolError::new(
+                ProtocolErrorCode::TerminalUnavailable,
+                DAEMON_DRAINING,
+                false,
+            ),
+        ] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let directory = tempfile::tempdir().unwrap();
+            let (_, target, source) = closing_chat(&mut app, directory.path());
+            app.chat_ui.stops_resumed = true;
+            let closing = &app.chat_ui.background_closes[&target];
+            let (receipt, claim) = (closing.receipt.unwrap(), closing.claim.clone());
+            let (mut client, daemon) = scripted_replies(
+                &source,
+                vec![(
+                    ClientRequest::BeginChatClose {
+                        receipt,
+                        session: source.clone(),
+                    },
+                    ServerMessage::Error(refusal),
+                )],
+            );
+            let handoff = send_stop(
+                &mut client,
+                receipt,
+                source.clone(),
+                Sending::AsItCloses,
+                &claim,
+            );
+            drop(client);
+            daemon.join().unwrap();
+            assert!(
+                matches!(handoff, CloseHandoff::Unreachable(_)),
+                "{handoff:?}"
+            );
+
+            drop(app.background_close_accepted(target, handoff));
+            assert!(app.chat_ui.background_closes[&target].parked);
+            drop(app.update(Message::DaemonHealth(State::Unreachable {
+                since: SystemTime::now(),
+            })));
+            drop(app.update(Message::DaemonHealth(State::Responsive)));
+            assert!(app.chat_ui.background_closes[&target].awaiting_acceptance);
         }
     }
 

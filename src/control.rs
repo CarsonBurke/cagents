@@ -265,7 +265,7 @@ impl<E> ChatCloseError<E> {
 
 /// Whether a refusal is a stopping daemon's, which refuses nearly everything
 /// until its chats and terminals have closed.
-pub(crate) fn is_daemon_stopping(code: ProtocolErrorCode, message: &str) -> bool {
+pub fn is_daemon_stopping(code: ProtocolErrorCode, message: &str) -> bool {
     code == ProtocolErrorCode::TerminalUnavailable
         && message.starts_with(crate::terminal_ipc::DAEMON_STOPPING)
 }
