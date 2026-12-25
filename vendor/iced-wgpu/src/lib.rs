@@ -118,9 +118,9 @@ struct Prepared {
     physical_size: Size<u32>,
     scale_factor: f64,
     revision: u64,
-    /// The shared text atlas's trim count once this renderer had trimmed.
-    /// Another renderer's trim may let glyphs these layers draw be evicted.
-    text_atlas_trims: u64,
+    /// How many glyphs the shared text atlas had evicted. Any evicted since,
+    /// for another renderer's text, may be one these layers draw.
+    text_atlas_evictions: u64,
     /// The size of the multisampled targets every window shares, which
     /// meshes were projected onto. Another window may grow them.
     msaa_size: Option<Size<u32>>,
@@ -194,7 +194,7 @@ impl Renderer {
             physical_size: viewport.physical_size(),
             scale_factor: viewport.scale_factor(),
             revision: self.layers.revision(),
-            text_atlas_trims: self.engine.text_pipeline.trims(),
+            text_atlas_evictions: self.engine.text_pipeline.evictions(),
             msaa_size: self.engine.triangle_pipeline.msaa_size(),
             #[cfg(any(feature = "svg", feature = "image"))]
             image_uploads,
@@ -215,7 +215,7 @@ impl Renderer {
         }
 
         self.layers.merge();
-        self.prepare(&mut encoder, viewport, now);
+        let text_fits = self.prepare(&mut encoder, viewport, now);
         graphics::present::lap(graphics::present::Stage::Prepare);
         self.render(&mut encoder, target, clear_color, viewport);
         graphics::present::lap(graphics::present::Stage::Render);
@@ -234,11 +234,12 @@ impl Renderer {
         }
         graphics::present::lap(graphics::present::Stage::Trim);
 
-        // Merging and trimming leave the revision alone; the trim count is
-        // taken once this renderer's own trim has counted, and the targets'
-        // size once preparing has grown them for this frame.
-        self.prepared = Some(Prepared {
-            text_atlas_trims: self.engine.text_pipeline.trims(),
+        // Merging and trimming leave the revision alone; the evictions are
+        // counted once this renderer has made its own, and the targets' size
+        // once preparing has grown them for this frame. Text the atlas had no
+        // room for may find some next time, now that this frame is trimmed.
+        self.prepared = text_fits.then(|| Prepared {
+            text_atlas_evictions: self.engine.text_pipeline.evictions(),
             msaa_size: self.engine.triangle_pipeline.msaa_size(),
             ..prepared
         });
@@ -382,13 +383,15 @@ impl Renderer {
         )
     }
 
+    /// Returns whether the text atlases had room for all of the text.
     fn prepare(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         viewport: &Viewport,
         now: core::time::Instant,
-    ) {
+    ) -> bool {
         let scale_factor = viewport.scale_factor();
+        let mut text_fits = true;
 
         self.text_viewport
             .update(&self.engine.queue, viewport.physical_size());
@@ -485,7 +488,7 @@ impl Renderer {
             if !layer.text.is_empty() {
                 let prepare_span = debug::prepare(debug::Primitive::Text);
 
-                self.text.prepare(
+                text_fits &= self.text.prepare(
                     &self.engine.text_pipeline,
                     &self.engine.device,
                     &self.engine.queue,
@@ -499,6 +502,8 @@ impl Renderer {
                 prepare_span.finish();
             }
         }
+
+        text_fits
     }
 
     /// Prepares layers that were prepared for this viewport before, and not

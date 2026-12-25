@@ -1533,6 +1533,7 @@ fn editor() -> Editor {
             shortcut_resets_written: 0,
         })),
         preference_generation: 0,
+        shortcuts_generation: 0,
         settings_resets: 0,
         system_url_opener: cagents_ui_kit::file_manager::SystemUrlOpener::default(),
     }
@@ -6312,6 +6313,25 @@ fn a_later_launch_brings_forward_what_is_open_and_adds_what_is_not() {
     assert_eq!(app.tabs.len(), 6);
     assert_eq!(app.active, Some(b));
 
+    // What such a launch names may be open already, with no new tab to show.
+    for (root, file, told) in [
+        (
+            "/workspace",
+            Some("a.rs"),
+            "a.rs is already open in another tab.",
+        ),
+        ("/other", None, "other is already open in another tab."),
+    ] {
+        app.notice = None;
+        drop(app.update(Message::LaunchOpened(
+            stale,
+            vec![(None, vec![(None, opened(root, file))])],
+        )));
+        assert_eq!(app.tabs.len(), 6);
+        assert_eq!(app.active, Some(b));
+        assert_eq!(app.notice.as_deref(), Some(told));
+    }
+
     // A launch is what the reader asked for now: the notices list it
     // would open behind closes.
     app.notices_open = true;
@@ -7397,6 +7417,50 @@ fn two_windows_keep_each_others_shortcut_changes() {
     assert_eq!(saved.go_to_line, "Alt+G");
     assert_eq!(saved.quick_open, "Alt+P");
     assert_eq!(saved.back, "Alt+B");
+}
+
+#[test]
+fn two_windows_cannot_give_two_actions_one_shortcut() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut first = loaded(&directory);
+    let mut second = loaded(&directory);
+    let saved = |app: &Editor| {
+        crate::preferences::load_shortcuts(&app.settings_path)
+            .unwrap()
+            .0
+    };
+    change_shortcut(&mut first, EditorShortcut::GoToLine, "Alt+G");
+    change_shortcut(&mut second, EditorShortcut::QuickOpen, "alt+g");
+    assert_eq!(saved(&first).go_to_line, "Alt+G");
+    assert_eq!(saved(&first).quick_open, "Ctrl+P");
+    let told = second.notices_text().unwrap();
+    assert!(
+        ["alt+g", "quick open", "go to line"]
+            .iter()
+            .all(|named| told.contains(named)),
+        "{told}"
+    );
+
+    // Another one is saved, and there is nothing left to tell.
+    change_shortcut(&mut second, EditorShortcut::QuickOpen, "Alt+P");
+    assert_eq!(saved(&first).go_to_line, "Alt+G");
+    assert_eq!(saved(&first).quick_open, "Alt+P");
+    assert_eq!(second.notices_text(), None);
+
+    // Nor is there when the refusal comes after the next choice was made.
+    let refused = second.update(Message::ShortcutChanged(
+        EditorShortcut::QuickOpen,
+        "Alt+G".into(),
+    ));
+    let accepted = second.update(Message::ShortcutChanged(
+        EditorShortcut::QuickOpen,
+        "Alt+O".into(),
+    ));
+    run_tasks(&mut second, refused);
+    assert_eq!(saved(&first).quick_open, "Alt+P");
+    run_tasks(&mut second, accepted);
+    assert_eq!(saved(&first).quick_open, "Alt+O");
+    assert_eq!(second.notices_text(), None);
 }
 
 #[test]
@@ -11133,6 +11197,61 @@ fn a_choice_in_quick_open_supersedes_a_step_back_to_the_folder() {
         run_tasks(&mut app, save);
         assert!(!app.tab(id).unwrap().runtime.is_dirty());
         assert_eq!(selected(&app), Some(shown.into()));
+    }
+}
+
+#[test]
+fn a_file_dialogs_late_answer_opens_behind_a_choice_in_quick_open() {
+    for (query, pick) in [(":2", None), ("", Some("a.txt")), ("", Some("b.txt"))] {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().canonicalize().unwrap().join("folder");
+        std::fs::create_dir(&root).unwrap();
+        for file in ["a.txt", "b.txt"] {
+            std::fs::write(root.join(file), "one\ntwo\n").unwrap();
+        }
+        let chosen = parent.path().join("chosen.txt");
+        std::fs::write(&chosen, "chosen\n").unwrap();
+        let mut app = editor();
+        let id = open_real_folder(&mut app, &root, None);
+        let open = app.request_file(id, "a.txt".into());
+        run_tasks(&mut app, open);
+
+        drop(app.update(Message::Choose(false)));
+        let answer = Message::Chosen(app.selection_epoch, Ok(Some(chosen)));
+        drop(app.update(Message::QuickOpen));
+        drop(app.update(Message::QuickOpenQueryChanged(query.into())));
+        let picked = app.update(Message::QuickOpenPick(pick.map(PathBuf::from)));
+        run_tasks(&mut app, picked);
+        let opened = app.update(answer);
+        run_tasks(&mut app, opened);
+        assert_eq!(app.tabs.len(), 2, "{query:?} {pick:?}");
+        assert_eq!(app.active, Some(id), "{query:?} {pick:?}");
+    }
+}
+
+#[test]
+fn a_file_dialogs_late_answer_says_that_the_file_is_open_already() {
+    let (_directory, root) = plain_folder();
+    let mut app = editor();
+    let shown = open_real_folder(&mut app, &root, Some("a.txt"));
+    let other = open_real_folder(&mut app, &root.join("sub"), Some("b.txt"));
+
+    for (front, told) in [
+        (other, Some("a.txt is already open in another tab.")),
+        (shown, None),
+    ] {
+        app.notice = None;
+        drop(app.update(Message::Choose(false)));
+        let answer = Message::Chosen(app.selection_epoch, Ok(Some(root.join("a.txt"))));
+        // The reader goes elsewhere before the dialog answers.
+        for id in [shown, other, front] {
+            drop(app.update(Message::Select(id)));
+        }
+        let opened = app.update(answer);
+        run_tasks(&mut app, opened);
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.active, Some(front));
+        assert_eq!(app.notice.as_deref(), told);
     }
 }
 

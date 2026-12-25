@@ -24,6 +24,8 @@ pub(crate) struct InnerAtlas {
     pub glyph_cache: LruCache<CacheKey, GlyphDetails, Hasher>,
     pub glyphs_in_use: HashSet<CacheKey, Hasher>,
     pub max_texture_dimension_2d: u32,
+    /// cagents: how many drawn glyphs have been evicted.
+    pub evictions: u64,
 }
 
 impl InnerAtlas {
@@ -68,6 +70,7 @@ impl InnerAtlas {
             glyph_cache,
             glyphs_in_use,
             max_texture_dimension_2d,
+            evictions: 0,
         }
     }
 
@@ -103,6 +106,7 @@ impl InnerAtlas {
 
             let (_, value) = self.glyph_cache.pop_lru().unwrap();
             self.packer.deallocate(value.atlas_id.unwrap());
+            self.evictions += 1;
         }
     }
 
@@ -301,6 +305,12 @@ impl TextAtlas {
     pub fn trim(&mut self) {
         self.mask_atlas.trim();
         self.color_atlas.trim();
+    }
+
+    /// cagents: how many glyphs have been evicted since the atlas was made.
+    /// While it stands still, every glyph drawn since is where it was.
+    pub fn evictions(&self) -> u64 {
+        self.mask_atlas.evictions + self.color_atlas.evictions
     }
 
     pub(crate) fn grow(

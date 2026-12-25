@@ -8,6 +8,8 @@ Source: [iced-rs/cryoglyph](https://github.com/iced-rs/cryoglyph/tree/e429a025df
 
 Atlas growth keeps every glyph's position, and the shader scales positions by the atlas size, so growth alone does not invalidate a reuse. The caller is responsible for knowing that the text areas, resolution and color mode are the ones `prepare` last saw; iced_wgpu compares them (vendor/iced-wgpu/README.cagents.md).
 
+`TextAtlas::evictions` counts the glyphs evicted. While it stands still, prepared text can be rendered again without even a `reuse`.
+
 When the atlas grows it draws its glyphs again. One the rasterizer no longer draws (vendor/cosmic-text leaves out a glyph that made it panic) stays blank there instead of failing the frame.
 
 Remove this patch when the pinned upstream renderer can keep prepared text across frames.

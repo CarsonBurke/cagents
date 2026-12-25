@@ -475,6 +475,18 @@ impl Editor {
         add_notice(&mut self.notice, notice);
     }
 
+    /// Says that what was asked for is in tab `id` already, when the tab stays
+    /// behind the one in front. A tab opened behind shows in the strip;
+    /// otherwise nothing would.
+    pub(super) fn tell_open_behind(&mut self, id: CardId) {
+        if self.active != Some(id)
+            && let Some(tab) = self.tab(id)
+        {
+            let notice = format!("{} is already open in another tab.", tab.title);
+            self.push_notice(notice);
+        }
+    }
+
     /// Shows what `source` has to say now in place of its last notice, or
     /// takes that back with `None`.
     pub(super) fn set_notice(&mut self, source: NoticeSource, notice: Option<String>) {
