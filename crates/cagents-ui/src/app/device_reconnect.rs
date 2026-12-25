@@ -249,12 +249,14 @@ impl Reconnect {
             )
     }
 
-    /// Whether the device has taken over an update this screen started.
+    /// Whether the device goes on with the update by itself, so that closing
+    /// this screen changes nothing: once it has taken one over, and for one
+    /// that is only followed after a lost link.
     fn handed_over(&self) -> bool {
         self.updating()
             && matches!(
                 self.cancel.stage(),
-                CancelStage::Withdrawn | CancelStage::TooLate
+                CancelStage::Watching | CancelStage::Withdrawn | CancelStage::TooLate
             )
     }
 }
@@ -1023,6 +1025,7 @@ mod tests {
         // One this screen only watches goes on without it.
         let watching = updating(Cancel::default());
         assert!(watching.can_close());
+        assert!(watching.handed_over());
         assert!(!watching.cancels_first());
     }
 
