@@ -562,6 +562,18 @@ impl Operation for ChatSettle {
     type Reply = ChatUnfinishedReply;
 }
 
+/// Says that this connection closes `chat` to open it again, as an update
+/// does. Without it a close is for good, and ends the conversation's schedule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatReopens {
+    pub chat: TerminalId,
+}
+
+impl Operation for ChatReopens {
+    const CAPABILITY: Capability = Capability::ChatReopens;
+    type Reply = ();
+}
+
 /// Reads what each chat was last asked and last said, as far as it changed;
 /// see [`crate::chat::latest`]. As JSON, so an exchange can gain fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1992,6 +2004,17 @@ mod tests {
                 settled: vec![session],
                 ..Reply::default()
             }),
+        );
+    }
+
+    #[test]
+    fn chat_reopens_frames_match_the_recording() {
+        exchange_matches_its_recording(
+            330,
+            &ChatReopens {
+                chat: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+            },
+            &(),
         );
     }
 

@@ -1710,6 +1710,8 @@ pub(in crate::host) struct ClientStanding {
     pub(in crate::host) agent_clients: BTreeMap<ClientId, crate::agent_execution::Lineage>,
     pub(in crate::host) agent_client_authorities:
         BTreeMap<ClientId, crate::agent_execution::Authority>,
+    /// The chat each update connection closes next, to open it again.
+    reopening: BTreeMap<ClientId, TerminalId>,
 }
 
 impl ClientStanding {
@@ -1768,6 +1770,15 @@ impl SharedClientStanding {
         standing.peers.remove(&client);
         standing.agent_clients.remove(&client);
         standing.agent_client_authorities.remove(&client);
+        standing.reopening.remove(&client);
+    }
+
+    pub(in crate::host) fn reopens(&self, client: ClientId, chat: TerminalId) {
+        self.lock().reopening.insert(client, chat);
+    }
+
+    pub(in crate::host) fn is_reopening(&self, client: ClientId, chat: TerminalId) -> bool {
+        self.lock().reopening.get(&client) == Some(&chat)
     }
 
     pub(in crate::host) fn presenter(

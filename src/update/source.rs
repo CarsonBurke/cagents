@@ -652,13 +652,21 @@ impl Client {
 
     /// Ends one listed conversation through the source's own authenticated
     /// close: attached, as any client the source did not open must be, and
-    /// answered only once the source confirms its provider's teardown.
+    /// answered only once the source confirms its provider's teardown. The
+    /// update opens it again, so it keeps its schedule.
     pub(crate) fn close_chat(
         &mut self,
         session: crate::chat::Session,
     ) -> Result<crate::chat::Snapshot, ChatCloseError<UpdateError>> {
-        self.verified()
-            .map_err(ChatCloseError::not_sent)?
+        let client = self.verified().map_err(ChatCloseError::not_sent)?;
+        // A source that predates this ends the schedule, as it always has.
+        client
+            .request_named_until(
+                crate::terminal_ipc::named::ChatReopens { chat: session.id },
+                Instant::now() + SOURCE_ATTEMPT_ALLOWANCE,
+            )
+            .map_err(|error| ChatCloseError::not_sent(invalid(error.to_string())))?;
+        client
             .close_chat_with_snapshot_tracked(session)
             .map_err(|failure| ChatCloseError {
                 error: invalid(failure.error.to_string()),
