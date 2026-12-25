@@ -96,9 +96,17 @@ def package_name(package_id):
 
 
 def location(diagnostic):
-    """`file:line` of a diagnostic's primary span, or None."""
+    """`file:line` of a diagnostic's primary span, or None. A span inside a macro
+    from outside the workspace, such as `assert_eq!`, whose file has an absolute
+    path, stands for the call that expanded it, as in the rendered text."""
     for span in diagnostic.get("spans") or ():
         if isinstance(span, dict) and span.get("is_primary"):
+            while str(span.get("file_name")).startswith("/"):
+                expansion = span.get("expansion")
+                call = expansion.get("span") if isinstance(expansion, dict) else None
+                if not isinstance(call, dict):
+                    break
+                span = call
             return f"{span.get('file_name')}:{span.get('line_start')}"
     return None
 
