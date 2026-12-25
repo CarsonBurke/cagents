@@ -174,6 +174,8 @@ enum Pressed {
     Mark(RepoPath, bool),
     /// The viewed marks of several files.
     Marks,
+    /// A review comment, or another change to a discussion.
+    Discussion,
 }
 
 /// Whether a file's local viewed mark matches GitHub's.
@@ -1553,7 +1555,7 @@ impl State {
     /// Clears why marking `path` failed, now that it is marked again.
     fn clear_mark_notice(&mut self, path: &RepoPath) {
         let again = match self.failed_press() {
-            None | Some(Pressed::Checkout | Pressed::Steward) => false,
+            None | Some(Pressed::Checkout | Pressed::Steward | Pressed::Discussion) => false,
             Some(Pressed::Mark(marked, _)) => marked == path,
             Some(Pressed::Marks) => true,
         };

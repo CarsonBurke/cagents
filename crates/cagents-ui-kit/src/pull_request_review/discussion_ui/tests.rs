@@ -2555,35 +2555,55 @@ fn a_refused_submission_names_no_time_that_is_over() {
     }
 }
 
+/// Reads in the background don't take away why a comment was refused.
 #[test]
-fn a_refused_comment_keeps_its_notice_through_the_reload_it_starts() {
+fn why_a_comment_was_refused_stays_until_it_is_sent_again_or_cancelled() {
+    const WHY: &str = "pending review belongs to another commit";
     let mut state = ready();
     // A private host, so no other test's polling budget can block the reload.
     state.target.as_mut().unwrap().repository =
         GitHubRepoKey::new("refused-notice-reload.invalid", None, "o", "r").unwrap();
-    state.discussion.busy = true;
+    let refuse = |state: &mut State| {
+        assert!(state.discussion.busy);
+        drop(state.update_discussion(Action::Finished {
+            generation: state.generation,
+            outcome: Outcome::Refused(WHY.into()),
+        }));
+        assert!(state.refreshing, "the outcome reloads the review");
+        assert_eq!(state.notice.as_deref(), Some(WHY));
+    };
+    let read = |state: &mut State| {
+        crate::pull_request_review::test_support::finish_load(
+            state,
+            loaded(vec![entry("file.rs", ChangeKind::Modified)], vec![]),
+        );
+    };
+    drop(state.update_discussion(Action::Begin(anchor())));
+    write_draft(&mut state, "Rename this");
+    drop(state.update_discussion(Action::SaveNow));
+    refuse(&mut state);
+    for _ in 0..2 {
+        read(&mut state);
+        assert_eq!(state.notice.as_deref(), Some(WHY));
+    }
+
+    drop(state.update_discussion(Action::SaveNow));
+    assert_eq!(state.notice, None, "it is sent again");
+    refuse(&mut state);
+    drop(state.update_discussion(Action::Cancel));
+    assert_eq!(state.notice, None, "there is no comment left to send");
+
+    // Whether it worked is news only until the reload it starts.
+    drop(state.update_discussion(Action::Undo));
+    drop(state.update_discussion(Action::SaveNow));
     drop(state.update_discussion(Action::Finished {
         generation: state.generation,
-        outcome: Outcome::Refused("pending review belongs to another commit".into()),
+        outcome: Outcome::Applied,
     }));
-    assert!(state.refreshing, "the outcome reloads the review");
-    let reload = Arc::new(loaded(vec![entry("file.rs", ChangeKind::Modified)], vec![]));
-    drop(state.update(super::super::Action::Loaded {
-        generation: state.generation,
-        load: state.load_generation,
-        result: Ok(Arc::clone(&reload)),
-    }));
-    assert_eq!(
-        state.notice.as_deref(),
-        Some("pending review belongs to another commit"),
-        "the reload must not erase why nothing was posted"
-    );
-    drop(state.update(super::super::Action::Loaded {
-        generation: state.generation,
-        load: state.load_generation,
-        result: Ok(reload),
-    }));
-    assert!(state.notice.is_none(), "only that one reload keeps it");
+    read(&mut state);
+    assert!(state.notice.is_some());
+    read(&mut state);
+    assert_eq!(state.notice, None);
 }
 
 #[test]

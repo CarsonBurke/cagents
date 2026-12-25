@@ -903,6 +903,14 @@ impl State {
         }
     }
 
+    /// Clears why the last change to a discussion was refused, now that it is
+    /// tried again or given up.
+    fn clear_refused_change(&mut self) {
+        if self.failed_press() == Some(&Pressed::Discussion) {
+            self.notice = None;
+        }
+    }
+
     fn can_mutate_discussion(&self) -> bool {
         self.discussion_write_blocker().is_none()
     }
@@ -941,6 +949,7 @@ impl State {
         if !self.can_mutate_discussion() {
             return ActionTask::none();
         }
+        self.clear_refused_change();
         self.force_conversation = true;
         self.discussion.busy = true;
         self.discussion.submitting = matches!(mutation, Mutation::Submit { .. });
@@ -1211,7 +1220,7 @@ impl State {
                         if self.discussion.delete_sent {
                             self.discussion.deleting = None;
                         }
-                        self.notice = Some(message)
+                        self.keep_notice(Pressed::Discussion, message);
                     }
                     // Every review write is blocked until this is resolved,
                     // and its resolution lives in the pane's notice slot.
@@ -1341,6 +1350,9 @@ impl State {
             // A write whose outcome was lost does: the draft is what the
             // reader compares with GitHub.
             Action::Cancel if self.can_discard_draft() => {
+                if self.discussion.sent == Some(cache::Sent::Composer) {
+                    self.clear_refused_change();
+                }
                 if let Some(composer) = self.discussion.composer.take()
                     && self.is_written(&composer)
                 {
