@@ -159,6 +159,18 @@ impl Cagents {
         self.show_keyboard()
     }
 
+    /// Moves the keyboard to the composer of `card` after a key pressed a
+    /// control in the conversation that goes with the press: its rows keep
+    /// the keyboard to themselves, so nothing would have it. The key pressed
+    /// twice sends nothing there. The pointer leaves the keyboard alone.
+    pub(super) fn key_goes_to_composer(&self, card: CardId) -> Task<Message> {
+        if crate::interaction::pointer_pressed_last() || !self.card_holds_keyboard(card) {
+            return Task::none();
+        }
+        self.rest_composer_of(card);
+        iced::widget::operation::focus(self.card_keyboard_focus(card)).map(cosmic::Action::App)
+    }
+
     /// Closes the box of a refusal's note. What was written stays for when it
     /// is opened again, and isn't sent until then.
     pub(super) fn close_denial_note(&mut self, target: Target, request: &str) -> Task<Message> {
@@ -680,6 +692,7 @@ mod tests {
             action,
             Action::RequestKeyboard(..)
                 | Action::RequestEndSeen(..)
+                | Action::ComposerRests
                 | Action::ComposerCursor(..)
                 | Action::Composer(_, text_editor::Action::ClearSelection)
         )
@@ -962,6 +975,42 @@ mod tests {
             assert!(!chat.runtime().composer_keys_rest());
             chat.does(pressed(chat.target));
             assert!(chat.runtime().composer_keys_rest());
+        }
+    }
+
+    /// The controls that stand above the message go with their press, and what
+    /// has the keyboard next is the message, whichever of them it was.
+    #[test]
+    fn a_key_pressed_twice_on_a_control_that_goes_sends_no_draft() {
+        let mut plan = approval("plan");
+        plan.kind = chat::RequestKind::Plan;
+        plan.description = "Tidy the build".into();
+        for (requests, pressed) in [
+            (Vec::new(), "DismissComposerNote"),
+            (vec![plan], "AskForChangesWithDraft"),
+        ] {
+            let mut chat = Chat::asked(&[]);
+            chat.types("Half a message");
+            chat.asks(&requests);
+            if requests.is_empty() {
+                let runtime = chat.runtime_mut();
+                runtime.note_attempt("This provider can't take attachments.");
+                runtime.settle_composer_note();
+            }
+            let back = |steps: usize| {
+                (0..steps).fold(focus(chat.composer()), |walk, _| {
+                    walk.chain(iced::widget::operation::focus_previous().map(cosmic::Action::App))
+                })
+            };
+            let steps = (1..=4)
+                .find(|steps| names(&chat.presses(back(*steps), enter(false))) == [pressed])
+                .expect("Shift+Tab reaches the control");
+            let walk = back(steps);
+            let twice = [keys([enter(false)]), drawn(), keys([enter(false)])];
+            let (asked, focused) = chat.plays(walk, twice);
+            assert_eq!(asked, [pressed, "RequestKeyIgnored"]);
+            assert_eq!(focused, Some(Some(chat.composer())));
+            assert_eq!(chat.written(), "Half a message");
         }
     }
 

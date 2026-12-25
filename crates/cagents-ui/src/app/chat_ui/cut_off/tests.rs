@@ -99,6 +99,30 @@ fn a_chat_that_lost_its_background_command_says_so_and_goes_on_once_asked() {
     assert_eq!(sent(&app).len(), 1);
 }
 
+/// The button goes with its press. A key's leaves the keyboard in the message
+/// box, where the key pressed twice sends nothing; a click moves no keyboard.
+#[test]
+fn a_key_that_has_it_go_on_leaves_the_keyboard_in_the_message_box() {
+    for clicked in [false, true] {
+        let (mut app, card, target, _handle) = answered();
+        drop(app.workspace.resize_viewport(1600.0));
+        told(&mut app, card, Some(CUT_OFF), Some(COMMANDS));
+        let composer = card_control_id(card, "chat-composer");
+        let mut window = crate::app::tests::Keyboard::new(&mut app);
+        if clicked {
+            window.click(&composer);
+        } else {
+            window.press(keyboard::key::Named::Shift);
+        }
+        let asked = app.handle_chat_ui(Action::CheckAndContinue(target));
+        assert_eq!(chat_runtime(&app, card).composer_keys_rest(), !clicked);
+        assert_eq!(
+            crate::app::tests::task_focuses(asked, &composer).0,
+            !clicked
+        );
+    }
+}
+
 /// After a restart of the computer nothing the agent ran there is left, so it
 /// needn't look for it, and the reader learns why the chat stopped.
 #[test]
