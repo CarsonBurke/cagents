@@ -13019,7 +13019,7 @@ fn request_texts(description: &str) -> Vec<String> {
         snapshot.requests = vec![chat::Request {
             kind: chat::RequestKind::Consent,
             id: "asked".into(),
-            title: "A server asks".into(),
+            title: "Asked".into(),
             description: description.into(),
             fields: vec![],
             actions: vec![choice("accept"), choice("decline")],
@@ -13073,6 +13073,9 @@ fn a_request_sets_its_fenced_block_apart() {
         ("Continue?\n``` SH \r\nls -a\n```", "ls -a"),
         ("Continue?\n```\nls -a\n```", "ls -a"),
         ("Continue?\n```sh\nls -a", "ls -a"),
+        ("Continue?\n```sh\necho ```", "echo ```"),
+        ("Continue?\n```text\n  a:\n    b\n```", "  a:\n    b"),
+        ("Continue?\r\n```text\r\n\r\n  a\r\n```\r\n", "  a"),
         (
             "Continue?\n```sh\nls\n```\nThen:\n```production\nrm a\n```",
             "ls\n```\nThen:\n```production\nrm a",
@@ -13086,6 +13089,33 @@ fn a_request_sets_its_fenced_block_apart() {
             );
         }
     }
+}
+
+/// What comes with an authorization page is written out as a request is.
+#[test]
+fn an_authorization_page_spells_out_its_instructions() {
+    let (mut runtime, handle) = frame_cost::live_runtime(&[]);
+    publish_working(&mut runtime, &handle, |snapshot| {
+        snapshot.open_url = Some((
+            "https://example.com/authorize".into(),
+            "Sign in\u{200b} to go on".into(),
+        ));
+    });
+    let renderer = crate::app::tests::headless_renderer();
+    let mut element = view_at(&runtime, 960.0);
+    let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(960.0, 900.0));
+    let shown = operated(
+        &mut element,
+        &mut tree,
+        &node,
+        &renderer,
+        TextsAndProse::default(),
+    )
+    .0;
+    assert!(
+        shown.iter().any(|text| text == "Sign in\\u{200b} to go on"),
+        "{shown:?}"
+    );
 }
 
 fn choice(id: &str) -> chat::Choice {

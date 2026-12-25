@@ -3282,7 +3282,11 @@ fn fenced(text: &str, start: usize) -> Option<(&str, &str)> {
         return None;
     }
     let body = body.trim_end();
-    let body = body.strip_suffix(FENCE).unwrap_or(body).trim();
+    // Only a fence on a line of its own closes the block.
+    let (above, last) = body.rsplit_once('\n').unwrap_or(("", body));
+    let body = if last.trim() == FENCE { above } else { body };
+    // The first line keeps its indentation.
+    let body = body.trim_end().trim_start_matches(['\r', '\n']);
     (!body.is_empty()).then(|| (text[..start].trim_end(), body))
 }
 
