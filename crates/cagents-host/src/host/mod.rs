@@ -2109,6 +2109,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             Vec::new()
         };
         let line = host.services().supervisor();
+        let expected_before = kept::expected_before();
         let expected = supervision
             .successor()
             .and_then(supervisor::Successor::expects);
@@ -2124,7 +2125,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                 }),
                 kept: Box::new({
                     let line = Arc::clone(&line);
-                    move || kept::stays(&line)
+                    move || kept::stays(&line, expected_before.clone())
                 }),
             },
         );
