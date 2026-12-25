@@ -413,6 +413,10 @@ fn format_tokens(tokens: u64) -> String {
 }
 
 pub(super) fn format_member_line(member: &Member) -> String {
+    format_member_line_at(member, now_ms())
+}
+
+fn format_member_line_at(member: &Member, now: u64) -> String {
     let id = member.session.id.to_string();
     let short = &id[..id.len().min(8)];
     let provider = member
@@ -442,10 +446,22 @@ pub(super) fn format_member_line(member: &Member) -> String {
         }
         extras.push(label);
     }
-    if let Some(needs) = needs(member) {
-        extras.push(format!("needs: {needs}"));
+    if let Some(limit) = &member.limit {
+        extras.push(super::format::plain(&stopped_phrase(limit, now)));
     }
-    extras.extend(left_going(member, now_ms()));
+    if let Some(needs) = needs(member) {
+        extras.push(format!("needs: {}", super::format::plain(needs)));
+    }
+    if member.limit.is_none() {
+        extras.extend(left_going(member, now));
+    }
+    if let Some(at) = member.active_at {
+        extras.push(format!("active {}", super::format::relative_time(at, now)));
+    }
+    // A limit already says what failed.
+    if let Some(failure) = member.failure.as_deref().filter(|_| member.limit.is_none()) {
+        extras.push(format!("failed: {}", super::format::plain(failure)));
+    }
     if extras.is_empty() {
         format!("{short}  {provider}  {state}{title}")
     } else {
@@ -460,14 +476,15 @@ fn push_topology_node(
     node: &cagents::agent_execution::topology::TopologyNode,
     prefix: &str,
     connector: Option<&str>,
+    now: u64,
     lines: &mut Vec<String>,
 ) {
     match connector {
         Some(connector) => lines.push(format!(
             "{prefix}{connector}{}",
-            format_member_line(&node.member)
+            format_member_line_at(&node.member, now)
         )),
-        None => lines.push(format_member_line(&node.member)),
+        None => lines.push(format_member_line_at(&node.member, now)),
     }
     let count = node.children.len();
     for (index, child) in node.children.iter().enumerate() {
@@ -478,11 +495,15 @@ fn push_topology_node(
             Some("├─ ") => format!("{prefix}│  "),
             Some(_) => format!("{prefix}   "),
         };
-        push_topology_node(child, &next_prefix, Some(child_connector), lines);
+        push_topology_node(child, &next_prefix, Some(child_connector), now, lines);
     }
 }
 
 fn topology_human(topology: &cagents::agent_execution::topology::Topology) -> String {
+    topology_human_at(topology, now_ms())
+}
+
+fn topology_human_at(topology: &cagents::agent_execution::topology::Topology, now: u64) -> String {
     if topology.roots.is_empty() {
         return "No chats or terminals".to_owned();
     }
@@ -511,7 +532,7 @@ fn topology_human(topology: &cagents::agent_execution::topology::Topology) -> St
         flags.join(", "),
     )];
     for root in &topology.roots {
-        push_topology_node(root, "", None, &mut lines);
+        push_topology_node(root, "", None, now, &mut lines);
     }
     if !topology.approvals.is_empty() {
         lines.push(format!("Pending approvals ({}):", topology.approvals.len()));
@@ -783,22 +804,27 @@ fn beside(directory: &Sessions) -> impl Fn(&Entry) -> bool + '_ {
 }
 
 /// How soon a listing shows `member`, and so whether a limit keeps it,
-/// lowest first: the caller; its parent and agents; live sessions held up,
-/// being limited, waiting on the user, failed or running an agent that
-/// needs attention; working ones, or with something running in the
-/// background; peers `beside` the caller; then the rest.
+/// lowest first: the caller; its parent; its agents (held up first, then
+/// working or with something running in the background, then idle); live
+/// peers held up (limited, waiting on the user, failed, or running an agent
+/// that needs attention); working peers, or those with something running in
+/// the background; peers `beside` the caller; then the rest.
 /// A session that has exited is held up by nothing, however it ended.
 fn urgency(member: &Member, beside: &impl Fn(&Entry) -> bool) -> u8 {
     let entry = &member.session;
     let live = !member.exited;
     let held = cagents::agent_execution::topology::member_needs_attention(member);
+    let active = live && (entry.state.goes_on() || entry.state.runs_in_background());
     match entry.relation {
         Relation::Myself => 0,
-        Relation::Parent | Relation::Child => 1,
-        Relation::Peer if held => 2,
-        Relation::Peer if live && (entry.state.goes_on() || entry.state.runs_in_background()) => 3,
-        Relation::Peer if beside(entry) => 4,
-        Relation::Peer => 5,
+        Relation::Parent => 1,
+        Relation::Child if held => 2,
+        Relation::Child if active => 3,
+        Relation::Child => 4,
+        Relation::Peer if held => 5,
+        Relation::Peer if active => 6,
+        Relation::Peer if beside(entry) => 7,
+        Relation::Peer => 8,
     }
 }
 
@@ -1881,7 +1907,12 @@ fn context_parts(
     let attention = entry
         .delegation
         .as_ref()
-        .filter(|delegation| matches!(delegation.run_state, Some(State::Waiting | State::Failed)))
+        .filter(|delegation| {
+            matches!(
+                delegation.run_state,
+                Some(State::Waiting | State::Failed | State::Interrupted)
+            )
+        })
         .and_then(run);
     let relation = match (entry.relation, entry.delegation.as_ref()) {
         (Relation::Myself, _) => Some("me".into()),
