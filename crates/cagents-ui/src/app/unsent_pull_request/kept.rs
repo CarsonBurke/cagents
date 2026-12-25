@@ -84,6 +84,11 @@ impl Cagents {
         dialog.head.hash(state);
         dialog.edited.hash(state);
         if !dialog.edited {
+            let filled = dialog.reading.as_ref().map(|state| &state.filled);
+            filled
+                .and_then(|filled| filled.title.as_deref())
+                .hash(state);
+            filled.and_then(|filled| filled.body.as_deref()).hash(state);
             dialog.title.hash(state);
             let content = &dialog.body.0;
             let line_count = content.line_count();
