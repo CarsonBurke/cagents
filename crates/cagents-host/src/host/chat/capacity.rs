@@ -477,12 +477,12 @@ fn stop_spare(host: &SharedHost, candidate: Spare) -> bool {
     let gate = candidate
         .agent
         .map(|agent| super::super::agent_execution::start_gate(host, agent));
-    let _starts = match &gate {
-        Some(gate) => match gate.try_lock() {
-            Ok(guard) => Some(guard),
-            Err(_) => return false,
-        },
-        None => None,
+    let _starts = match gate
+        .as_deref()
+        .map(super::super::agent_execution::begin_start)
+    {
+        Some(None) => return false,
+        starts => starts.flatten(),
     };
     let generation = candidate.handle.resident_generation();
     let (fence, registry) = {

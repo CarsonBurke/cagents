@@ -1818,7 +1818,47 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         crate::host::finish_chat_shutdown(&host).unwrap();
     }
 
-    /// A start that panicked poisons its agent's gate, and holds it no longer.
+    /// The gate of `agent`'s starts after one panicked, which poisons it and
+    /// holds it no longer. It is forgotten once nobody has it, so keep it.
+    fn panicked_start(host: &SharedHost, agent: crate::model::AgentId) -> Arc<Mutex<()>> {
+        let gate = agent_execution::start_gate(host, agent);
+        let starting = Arc::clone(&gate);
+        thread::spawn(move || {
+            let _start = starting.lock().unwrap();
+            panic!("a start fails");
+        })
+        .join()
+        .unwrap_err();
+        assert!(gate.is_poisoned());
+        gate
+    }
+
+    #[test]
+    fn a_start_that_panicked_keeps_no_provider_from_making_room() {
+        if isolated_retained() {
+            return;
+        }
+        let (host, request, _path) = fixture();
+        let _lease = lease(&host);
+        let _notifications = notifications(&host);
+        let accepted = agent_execution::submit(&host, &Authority::default(), request).unwrap();
+        let done = settled(&host, accepted.run.id);
+        assert_eq!(done.state, State::Succeeded);
+        let handle = {
+            let mut state = host.lock().unwrap();
+            state.native_chat_capacity = 1;
+            assert_eq!(state.chats.len(), 1);
+            state.chats.values().next().unwrap().handle()
+        };
+        let _gate = panicked_start(&host, accepted.agent.id);
+        agent_execution::tests::eventually(
+            || make_room(&host),
+            "the idle provider did not make room",
+        );
+        assert!(handle.is_completed());
+        crate::host::finish_chat_shutdown(&host).unwrap();
+    }
+
     #[test]
     fn a_start_that_panicked_keeps_no_provider_from_parking_or_reopening() {
         if isolated_retained() {
@@ -1831,16 +1871,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
         let (source, conversation) = confirmed_conversation(&host, &path, &accepted);
         let handle = host.lock().unwrap().chats[&source.id].handle();
-        // Forgotten once nobody has it, so this keeps it.
-        let gate = agent_execution::start_gate(&host, accepted.agent.id);
-        let starting = Arc::clone(&gate);
-        thread::spawn(move || {
-            let _start = starting.lock().unwrap();
-            panic!("a start fails");
-        })
-        .join()
-        .unwrap_err();
-        assert!(gate.is_poisoned());
+        let _gate = panicked_start(&host, accepted.agent.id);
         agent_execution::tests::eventually(
             || {
                 Sweep::default().collect(&host, u64::MAX);
