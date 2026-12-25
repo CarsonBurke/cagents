@@ -1879,6 +1879,8 @@ fn a_phone_is_told_what_an_agent_is_really_doing() {
     let mut gone = member(Does::Idle, Some(Standing::NotRunning), refused);
     gone.exited = true;
     assert_eq!(told(&gone).1, None);
+    gone.standing = Some(Standing::Failed(Failure::Crashed));
+    assert_eq!(told(&gone).1, None);
     // Its provider knows nothing of what it asked to save, at work or not.
     let asked = Some("Save the command “Release notes”");
     for (state, activity) in [

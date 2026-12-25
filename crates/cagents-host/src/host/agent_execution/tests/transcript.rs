@@ -724,8 +724,11 @@ fn channel_directory_lists_members_with_activity_including_an_exited_chat() {
 #[test]
 fn a_saved_pane_that_is_not_hosted_is_listed_and_its_conversation_read() {
     use crate::{
+        agent::standing::Standing,
+        agent_execution::topology::member_needs_attention,
+        host::model::{KeptSettings, LimitWait, WaitsFor},
         model::{CardId, CardKind},
-        workspace_model::views::Pane,
+        workspace_model::views::{Change, Pane},
     };
     if isolated("host::agent_execution::tests::transcript::a_saved_pane_that_is_not_hosted_is_listed_and_its_conversation_read").is_some() {
         return;
@@ -736,6 +739,7 @@ fn a_saved_pane_that_is_not_hosted_is_listed_and_its_conversation_read() {
     let accepted = submit(&host, &Authority::default(), request).unwrap();
     assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
     let channel = ChannelId::new();
+    let pane = CardId::new();
     let session = {
         let owned = registry(&host).unwrap();
         let mut model = owned.lock().unwrap();
@@ -763,7 +767,7 @@ fn a_saved_pane_that_is_not_hosted_is_listed_and_its_conversation_read() {
                 scope: Placement::Channel(channel),
                 closed: vec![],
                 panes: vec![Pane {
-                    id: CardId::new(),
+                    id: pane,
                     title: "Find the flaky login test".into(),
                     user_title: None,
                     agent_title: None,
@@ -795,6 +799,56 @@ fn a_saved_pane_that_is_not_hosted_is_listed_and_its_conversation_read() {
     );
     assert_eq!(member.session.channel, Some(channel));
     assert!(member.active_at.is_some(), "the saved conversation's time");
+    assert_eq!(member.state_label(), Some("exited"));
+
+    // One that waits for usage says so, with no provider to ask. Until the
+    // accounts were looked at it may be about to go on.
+    let until = now() + 3_600_000;
+    for (waits_for, says, resets_at) in [
+        (None, "exited", None),
+        (
+            Some(WaitsFor {
+                own: true,
+                account: None,
+                until_ms: Some(until),
+                seen_ms: now(),
+            }),
+            "limited",
+            i64::try_from(until.div_ceil(1000)).ok(),
+        ),
+    ] {
+        {
+            let owned = registry(&host).unwrap();
+            let mut model = owned.lock().unwrap();
+            let lineage = model.session_lineage(session.id).unwrap();
+            let mut wait = LimitWait::new(
+                lineage.unwrap_or(Lineage(session.id)),
+                session.clone(),
+                None,
+                now(),
+                None,
+                KeptSettings::default(),
+                None,
+            );
+            wait.waits_for = waits_for;
+            model.follow_limit_stop(wait).unwrap();
+        }
+        let standing = standings(&host)
+            .into_iter()
+            .find_map(|(chat, standing)| (chat == session.id).then_some(standing));
+        assert_eq!(standing, (says == "limited").then_some(Standing::Limited));
+        let listed = members(&host, &Authority::default(), Some(channel)).unwrap();
+        let mut member = listed
+            .sessions
+            .into_iter()
+            .find(|member| member.session.id == session.id)
+            .unwrap();
+        member.standing = standing;
+        assert!(member.exited);
+        assert!(!member_needs_attention(&member), "it asks nothing");
+        assert_eq!(member.state_label(), Some(says));
+        assert_eq!(member.limit.and_then(|limit| limit.resets_at), resets_at);
+    }
 
     let conversation = session.launch.session_id.clone().unwrap();
     for handle in [session.id.to_string(), conversation[..8].to_owned()] {
@@ -810,6 +864,32 @@ fn a_saved_pane_that_is_not_hosted_is_listed_and_its_conversation_read() {
     // The ordinary project listing still shows only running sessions.
     let live = directory(&host, &Authority::default(), Scope::All).unwrap();
     assert!(live.sessions.iter().all(|entry| entry.id != session.id));
+
+    // Closed, it is in no listing, though something still records that it
+    // waits for usage.
+    {
+        let owned = registry(&host).unwrap();
+        let mut model = owned.lock().unwrap();
+        let scope = Placement::Channel(channel);
+        let expected_revision = model.view_revision(&scope).unwrap();
+        model
+            .apply(&ModelEdit::ChangeView {
+                scope,
+                expected_revision,
+                operation: uuid::Uuid::new_v4(),
+                change: Change::Remove { id: pane },
+            })
+            .unwrap();
+        assert!(model.limit_wait_of(session.id).unwrap().is_some());
+    }
+    assert!(standings(&host).iter().any(|(chat, _)| *chat == session.id));
+    let listed = members(&host, &Authority::default(), Some(channel)).unwrap();
+    assert!(
+        listed
+            .sessions
+            .iter()
+            .all(|member| member.session.id != session.id)
+    );
 }
 
 #[test]

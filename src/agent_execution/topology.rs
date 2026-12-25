@@ -598,7 +598,8 @@ fn member_rank(member: &Member) -> (u8, u8, &str, TerminalId) {
         1
     };
     let activity_tier = match member.shown() {
-        Some(Shown::Exited) => 5,
+        // However it ended.
+        _ if member.exited => 5,
         _ if is_waiting(member) => 0,
         Some(Shown::Limited | Shown::Failed(_)) => 1,
         Some(Shown::Starting | Shown::Stopping | Shown::Reported(ActivityState::Working)) => 2,

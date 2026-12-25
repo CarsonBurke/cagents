@@ -222,6 +222,31 @@ fn channel_with_answerers(
     } else {
         leave_out_prompt_answerers(host, &mut listing.sessions)?
     };
+    // No provider is left to report the limit that stopped one that exited.
+    if listing
+        .caller
+        .iter()
+        .chain(&listing.sessions)
+        .any(|member| member.exited)
+    {
+        let out_of_usage = continuation::chats_out_of_usage(host, super::now());
+        let presentation = host.chat_presentation();
+        for member in listing.caller.iter_mut().chain(&mut listing.sessions) {
+            let id = member.session.id;
+            if member.exited
+                && let Some(provider) = member.session.provider
+                && let Some(out) = out_of_usage.get(&id)
+                && presentation
+                    .handle(id)
+                    .is_none_or(|handle| out.stops(&handle))
+            {
+                let limit = member.limit.insert(out_of_usage_limit(provider));
+                if let Some(until) = out.until_ms {
+                    until_it_goes_on(limit, until);
+                }
+            }
+        }
+    }
     // How recently each session worked is what a reader picking up a
     // channel's work needs first; it costs a file lookup per session, so only
     // the small channel listing pays for it.
@@ -818,10 +843,11 @@ fn saved_chats(
     Ok(saved.into_values().collect())
 }
 
-/// What every hosted agent is doing, by everything the daemon knows of it. A
-/// plain shell is no agent, and has no entry.
+/// What every agent is doing, by everything the daemon knows of it: each one
+/// hosted, and of the chats no process is left of, those that something
+/// stopped. A plain shell is no agent, and has no entry.
 pub(super) fn standings(host: &SharedHost) -> Vec<(TerminalId, Standing)> {
-    standings_of(host, &hosted_sessions(host, true))
+    judged(evidence(host))
 }
 
 /// What each agent of `live` is doing, as [`standings`] says it.
@@ -829,7 +855,11 @@ pub(in crate::host) fn standings_of(
     host: &SharedHost,
     live: &[Live],
 ) -> Vec<(TerminalId, Standing)> {
-    evidence_of(host, live)
+    judged(evidence_of(host, live, false))
+}
+
+fn judged(agents: Vec<(TerminalId, Evidence)>) -> Vec<(TerminalId, Standing)> {
+    agents
         .into_iter()
         .map(|(session, evidence)| (session, evidence.standing()))
         .collect()
@@ -837,10 +867,13 @@ pub(in crate::host) fn standings_of(
 
 /// What [`standings`] judges each agent by.
 pub(super) fn evidence(host: &SharedHost) -> Vec<(TerminalId, Evidence)> {
-    evidence_of(host, &hosted_sessions(host, true))
+    evidence_of(host, &hosted_sessions(host, true), true)
 }
 
-fn evidence_of(host: &SharedHost, live: &[Live]) -> Vec<(TerminalId, Evidence)> {
+/// What is known of each agent of `live`. With `others`, for a `live` that is
+/// everything hosted, also of the chats no process is left of that something
+/// stopped.
+fn evidence_of(host: &SharedHost, live: &[Live], others: bool) -> Vec<(TerminalId, Evidence)> {
     let now = super::now();
     let recorded = host
         .services()
@@ -850,16 +883,17 @@ fn evidence_of(host: &SharedHost, live: &[Live]) -> Vec<(TerminalId, Evidence)> 
     // Read only once a provider reports a limit.
     let accounts = std::cell::OnceCell::new();
     let requests = undecided_requests(host);
-    live.iter()
+    let mut agents: Vec<_> = live
+        .iter()
         .filter_map(|entry| {
             let provider = entry.provider?;
             let evidence = match &entry.chat {
                 Some(handle) => {
-                    let limited = !entry.exited
-                        && (out_of_usage
-                            .get(&entry.id)
-                            .is_some_and(|out| out.stops(handle))
-                            || chat_limit(
+                    let limited = out_of_usage
+                        .get(&entry.id)
+                        .is_some_and(|out| out.stops(handle))
+                        || !entry.exited
+                            && chat_limit(
                                 provider,
                                 handle,
                                 || {
@@ -870,7 +904,7 @@ fn evidence_of(host: &SharedHost, live: &[Live]) -> Vec<(TerminalId, Evidence)> 
                                 },
                                 now,
                             )
-                            .is_some());
+                            .is_some();
                     let known = recorded.as_ref().map_or_else(
                         // With no record kept, what its provider said is all
                         // that is known of a failure. Losing touch with it
@@ -898,7 +932,30 @@ fn evidence_of(host: &SharedHost, live: &[Live]) -> Vec<(TerminalId, Evidence)> 
             };
             Some((entry.id, evidence))
         })
-        .collect()
+        .collect();
+    if !others {
+        return agents;
+    }
+    let mut gone: BTreeMap<TerminalId, Evidence> = BTreeMap::new();
+    for (chat, known) in recorded.into_iter().flatten() {
+        if known.failure.is_some() {
+            gone.entry(chat).or_default().failure = known.failure;
+        }
+    }
+    for chat in out_of_usage.into_keys() {
+        gone.entry(chat).or_default().limited = true;
+    }
+    for entry in live {
+        gone.remove(&entry.id);
+    }
+    agents.extend(gone.into_iter().map(|(chat, evidence)| {
+        let evidence = Evidence {
+            ended: true,
+            ..evidence
+        };
+        (chat, evidence)
+    }));
+    agents
 }
 
 /// The hosted agents the tray counts, each as its row in the window counts it.

@@ -80,7 +80,7 @@ chat() {
     agent=$(awk -F '\t' -v prompt="$3" '$1 == prompt { id = $2 } END { print id }' "$spawned" 2>/dev/null || true)
     if [ -n "$agent" ]; then
         listing=$(evidence cli --json ls --channel "$channel")
-        state=$(jq -r --arg agent "$agent" 'first(.data.sessions[] | select(.agent == $agent) | .state) // empty' <<<"$listing")
+        state=$(jq -r --arg agent "$agent" 'first(.data.sessions[] | select(.agent == $agent) | if .exited then "exited" else .state end) // empty' <<<"$listing")
         if [ -n "$state" ] && [ "$state" != exited ]; then
             printf 'mobile-scene: kept "%s" from an earlier run\n' "$3" >&2
             if [ -n "${4:-}" ] && [ "$state" != "$4" ]; then

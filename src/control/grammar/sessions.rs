@@ -75,6 +75,7 @@ pub const FIELDS: &[&str] = &[
     "provider",
     "surface",
     "state",
+    "exited",
     "title",
     "project",
     "directory",
