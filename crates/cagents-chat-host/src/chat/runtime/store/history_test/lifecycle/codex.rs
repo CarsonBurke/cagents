@@ -31,9 +31,14 @@ fn open(
         result["initialTurnsPage"] = json!({"data":turns, "nextCursor":null});
     }
     replay.receive(reply(request(&attach, "method", method), result));
-    replay.receive(reply(
+    let ready = replay.receive(reply(
         request(&attach, "method", "skills/list"),
         json!({"data":[]}),
+    ));
+    // Until its queue is known, a chat takes no compaction.
+    replay.receive(reply(
+        request(&ready, "method", "thread/queue/list"),
+        json!({"data":[], "nextCursor":null}),
     ));
     assert!(replay.stored.ready);
 }
