@@ -18,13 +18,30 @@ import dev.cagents.mobile.android.ui.asideLine
 import dev.cagents.mobile.android.ui.askHeadline
 import dev.cagents.mobile.android.ui.sessionPlace
 import dev.cagents.mobile.android.ui.sessionTitle
+import dev.cagents.mobile.client.AgentAlert
 import dev.cagents.mobile.client.AgentAlerts
 import dev.cagents.mobile.client.AlertKind
 import dev.cagents.mobile.client.AlertPost
+import dev.cagents.mobile.client.AttentionEntry
 import dev.cagents.mobile.client.NotifiedAnswer
+import dev.cagents.mobile.client.OUT_OF_USAGE
 import dev.cagents.mobile.client.PostedAlert
 import dev.cagents.mobile.protocol.Notice
 import dev.cagents.mobile.protocol.Session
+
+/** What [entry] says of its agent before any details. */
+private fun alertHeadline(entry: AttentionEntry): String = if (entry.outOfUsage) OUT_OF_USAGE else askHeadline(entry.ask)
+
+/** What [alert]'s notification says under the conversation's name. */
+internal fun alertText(alert: AgentAlert): String {
+    val entry = alert.entry
+    return when (alert.kind) {
+        // Without the request's own words, the newest aside says what came.
+        AlertKind.NeedsYou -> entry.detail
+            ?: listOfNotNull(alertHeadline(entry), entry.asides.firstOrNull()?.let(::asideLine)).joinToString(" · ")
+        AlertKind.Failed -> listOfNotNull(alertHeadline(entry), entry.detail).joinToString(": ")
+    }
+}
 
 /**
  * The notifications about a computer's agents: one for each session that
@@ -547,15 +564,10 @@ class AgentNotifications(
         // Being answered: what shows says so until it's known how that went.
         if (offers.isNotEmpty() && beingAnswered(tag(computer, session.id), offers.first().token)) return
         val silent = quiet || !post.alerting
-        val text = when (alert.kind) {
-            // Without the request's own words, the newest aside says what came.
-            AlertKind.NeedsYou -> entry.detail
-                ?: listOfNotNull(askHeadline(entry.ask), entry.asides.firstOrNull()?.let(::asideLine)).joinToString(" · ")
-            AlertKind.Failed -> entry.detail?.let { "Failed: $it" } ?: askHeadline(entry.ask)
-        }
+        val text = alertText(alert)
         // The request leads; expanded, what else came while it waited follows.
         val expanded = if (entry.detail == null) {
-            (listOf(askHeadline(entry.ask)) + entry.asides.map(::asideLine)).joinToString("\n")
+            (listOf(alertHeadline(entry)) + entry.asides.map(::asideLine)).joinToString("\n")
         } else {
             (listOf(text) + entry.asides.map(::asideLine)).joinToString("\n")
         }

@@ -1434,6 +1434,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     preview: Some("Run cargo test?".into()),
                     request: Some(RequestKind::Approval),
                     provider: Some("claude".into()),
+                    out_of_usage: false,
                 }],
             })),
         ),
@@ -1451,6 +1452,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         preview: None,
                         request: None,
                         provider: None,
+                        out_of_usage: false,
                     },
                     Notice {
                         id: "outcome".into(),
@@ -1462,8 +1464,26 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         preview: None,
                         request: None,
                         provider: None,
+                        out_of_usage: false,
                     },
                 ],
+            })),
+        ),
+        (
+            "event notifications out of usage",
+            event(Event::Notifications(Notifications {
+                notices: vec![Notice {
+                    id: "outcome".into(),
+                    kind: NoticeKind::Failed,
+                    asks: false,
+                    title: "Out of usage".into(),
+                    session: Some(session()),
+                    conversation: None,
+                    preview: None,
+                    request: None,
+                    provider: Some("claude".into()),
+                    out_of_usage: true,
+                }],
             })),
         ),
         (

@@ -1107,6 +1107,7 @@ fn notice(notice: &notifications::Notice) -> api::Notice {
                 notifications::RequestType::Consent => api::RequestKind::Consent,
             }),
         provider: event.provider.map(|provider| provider_id(provider).into()),
+        out_of_usage: event.evidence.out_of_usage(),
     }
 }
 

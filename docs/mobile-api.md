@@ -494,7 +494,8 @@ unacknowledged attention. A pending question or approval has kind `waiting`.
 `failed` and `succeeded` describe run outcomes. Use `kind` to include those
 outcomes alongside requests. The `asks` flag identifies notices that ask the
 person to act. The `request` detail, when present, distinguishes a question,
-approval or consent request.
+approval or consent request. A `failed` notice has `out_of_usage: true` when a
+usage limit ended the turn. An older computer leaves that out.
 
 Acknowledgement uses the exact notice ID. A newer notice for the same
 conversation has its own ID.

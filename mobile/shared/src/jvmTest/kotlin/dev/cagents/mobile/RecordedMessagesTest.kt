@@ -335,6 +335,14 @@ class RecordedMessagesTest {
     fun notificationsCarryTheDaemonsAsksClassification() {
         val notices = event<Event.Notifications>("event notifications asks").notices
         assertEquals(listOf(true, false), notices.map { it.asks })
+        assertTrue(notices.none { it.outOfUsage })
+    }
+
+    @Test
+    fun aFailedNoticeSaysThatAUsageLimitEndedItsTurn() {
+        val notice = event<Event.Notifications>("event notifications out of usage").notices.single()
+        assertEquals(NoticeKind.Failed, notice.kind)
+        assertTrue(notice.outOfUsage)
     }
 
     @Test

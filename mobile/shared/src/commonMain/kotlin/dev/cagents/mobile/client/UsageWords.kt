@@ -11,11 +11,14 @@ import dev.cagents.mobile.protocol.UsageWindow
 
 // How accounts and usage limits read, in the desktop's words.
 
+/** What the desktop and the phone call an agent that a usage limit stopped. */
+const val OUT_OF_USAGE = "Out of usage"
+
 /** "Out of usage until 18:00", or without the time while it isn't known; [clock] says when it no longer holds. */
 fun outOfUsage(until: Long?, clock: LocalClock): String = when {
-    until == null -> "Out of usage"
+    until == null -> OUT_OF_USAGE
     clock.passed(until) -> "Usage is due back"
-    else -> "Out of usage until ${clock.moment(until)}"
+    else -> "$OUT_OF_USAGE until ${clock.moment(until)}"
 }
 
 /** What stopped [session]'s agent, when a usage limit did, in place of the provider's own words. */
