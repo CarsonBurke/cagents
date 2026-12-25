@@ -38726,11 +38726,17 @@ fn assert_draft_kept_without_copy(f: &mut LiveSharedRecovery, canonical: &chat::
 }
 
 fn retry_selection_in_isolated_child(name: &str) -> bool {
+    in_isolated_child(&format!("app::chat_ui::tests::{name}"))
+}
+
+/// Runs the test at the path `case` in a process of its own, with its own home
+/// and daemon socket. `false` in that process, where the test goes on.
+pub(super) fn in_isolated_child(case: &str) -> bool {
     use std::{os::unix::fs::PermissionsExt, process::Stdio, time::Instant};
 
-    const CHILD: &str = "CAGENTS_DRAFT_RECOVERY_RETRY_TEST";
+    const CHILD: &str = "CAGENTS_ISOLATED_CHAT_TEST";
     const CHILD_BUDGET: Duration = Duration::from_secs(40);
-    if std::env::var(CHILD).as_deref() == Ok(name) {
+    if std::env::var(CHILD).as_deref() == Ok(case) {
         return false;
     }
     struct OwnedChild(std::process::Child);
@@ -38748,12 +38754,11 @@ fn retry_selection_in_isolated_child(name: &str) -> bool {
         cagents::test_fixture::try_tempdir_in(Path::new("/var/tmp"), "cagents-draft-").unwrap();
     let stdout = root.path().join("stdout");
     let stderr = root.path().join("stderr");
-    let case = format!("app::chat_ui::tests::{name}");
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     command
-        .args(["--exact", &case, "--nocapture", "--test-threads=1"])
+        .args(["--exact", case, "--nocapture", "--test-threads=1"])
         .env_clear()
-        .env(CHILD, name)
+        .env(CHILD, case)
         .env("PATH", "/usr/bin:/bin")
         .current_dir(root.path())
         .stdin(Stdio::null())

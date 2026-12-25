@@ -9,9 +9,11 @@ use crate::chat::client::{LeftAlone, WhyLeft};
 
 const STILL_CLOSING: &str = "This chat is still closing. Try again in a moment.";
 
-const RUN_BY_AUTOMATION: &str = "An automation is running this chat, so it can’t open here.";
+const RUN_BY_AUTOMATION: &str =
+    "An automation is running this chat, so it can’t open here. Try again once it has finished.";
 
-const WORKSPACE_LOADING: &str = "cagents is still loading your workspace. Try again in a moment.";
+pub(super) const WORKSPACE_LOADING: &str =
+    "cagents is still loading your workspace. Try again in a moment.";
 
 /// What a refused start looks for.
 pub(super) struct MovedChat {
@@ -125,6 +127,34 @@ impl Cagents {
             return Err(chat::StartFailure::retry(RUN_BY_AUTOMATION));
         }
         Ok(found)
+    }
+
+    /// Makes each start again that was refused only because the workspace was
+    /// still loading ([`WORKSPACE_LOADING`]), as its pane's own button would.
+    /// Once the workspace has loaded, or can't, a start isn't refused for that.
+    pub(in crate::app) fn retry_starts_refused_while_loading(&mut self) -> Task<Message> {
+        if self.chat_ui.refused_while_loading.is_empty()
+            || self.shared_registry_connecting()
+            || self.workspace_write_held()
+        {
+            return Task::none();
+        }
+        let refused = std::mem::take(&mut self.chat_ui.refused_while_loading);
+        Task::batch(
+            refused
+                .into_iter()
+                .map(|card| match self.cards.get(&card) {
+                    Some(CardRuntime::Chat(runtime))
+                        if runtime.disconnected || runtime.resume_failed =>
+                    {
+                        let target = runtime.target;
+                        self.handle_chat_ui(Action::Reconnect(target))
+                    }
+                    Some(CardRuntime::Failed(_)) => self.retry_card(card),
+                    _ => Task::none(),
+                })
+                .collect::<Vec<_>>(),
+        )
     }
 
     /// Whether what the closed pane `card` leaves running isn't settled yet.
@@ -287,8 +317,8 @@ fn said_of(why: WhyLeft) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::super::tests::{
-        KNOWN_THREAD, account_commit_reply, chat_runtime, chat_runtime_attempt, flush_session,
-        live_app_for, live_chat, open_session_at,
+        KNOWN_THREAD, account_commit_reply, answer_start, chat_runtime, chat_runtime_attempt,
+        flush_session, in_isolated_child, live_app_for, live_chat, open_session_at, visible_text,
     };
     use super::*;
 
@@ -835,6 +865,151 @@ mod tests {
         app.workspace_model.identity = uuid::Uuid::new_v4();
         let found = app.moved_chat(card, &source).unwrap();
         assert_eq!(found.left.automations, Some(BTreeSet::new()));
+    }
+
+    /// Answers one request each from `peers` windows for the chats that run.
+    fn lists_running(running: chat::Session, peers: usize) -> std::thread::JoinHandle<()> {
+        use crate::terminal_ipc::{
+            ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ServerEnvelope, ServerMessage,
+            ServerResponse, read_frame, write_frame,
+        };
+        let socket = crate::device::DeviceEndpoint::LOCAL
+            .existing_socket_path()
+            .unwrap();
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        std::thread::spawn(move || {
+            let proof = running.proof.clone().unwrap();
+            for _ in 0..peers {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                for listing in [false, true] {
+                    let request = read_frame::<ClientEnvelope>(&mut stream).unwrap().unwrap();
+                    let response = if listing {
+                        assert_eq!(request.request, ClientRequest::ChatList);
+                        ServerResponse::ChatListed {
+                            sessions: vec![running.clone()],
+                        }
+                    } else {
+                        assert!(matches!(request.request, ClientRequest::Connect { .. }));
+                        ServerResponse::Connected {
+                            proof: proof.clone(),
+                            resumed: Vec::new(),
+                        }
+                    };
+                    write_frame(
+                        &mut stream,
+                        &ServerEnvelope {
+                            version: PROTOCOL_VERSION,
+                            request_id: Some(request.request_id),
+                            proof: proof.clone(),
+                            message: ServerMessage::Response { response },
+                        },
+                    )
+                    .unwrap();
+                }
+            }
+        })
+    }
+
+    /// The pane a person tried to connect says why the chat it found isn't
+    /// opened there, in place of what the background service answered.
+    #[test]
+    fn a_refused_start_says_in_its_pane_why_the_running_chat_stays_away() {
+        if in_isolated_child(
+            "app::chat_ui::moved_chat::tests::a_refused_start_says_in_its_pane_why_the_running_chat_stays_away",
+        ) {
+            return;
+        }
+        const REFUSED: &str =
+            "This exact conversation already owns work; attach to its existing chat";
+        let (mut app, card, target) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+        let source = chat_runtime(&app, card).session.clone();
+        let running = running_elsewhere(&source, "/other-account");
+        app.workspace_model
+            .agents
+            .push(crate::app::channel_ui::close_tests::agent(&running));
+        app.shared_views.registry_unavailable = false;
+        let service = lists_running(running, 2);
+        app.chat_runtime_mut(target).unwrap().set_disconnected(true);
+        for (identity, says) in [
+            (crate::workspace_model::NO_REGISTRY, WORKSPACE_LOADING),
+            (uuid::Uuid::new_v4(), RUN_BY_AUTOMATION),
+        ] {
+            app.workspace_model.identity = identity;
+            let target = chat_runtime(&app, card).target;
+            drop(app.update(Message::ChatUi(Action::Reconnect(target))));
+            let attempt = chat_runtime_attempt(&app, card);
+            let answer = app
+                .moved_chat(card, &source)
+                .unwrap()
+                .instead_of(
+                    chat::StartFailure::retry(REFUSED),
+                    Ok(crate::device::DeviceEndpoint::LOCAL),
+                    |_| {},
+                )
+                .map(Arc::new);
+            assert!(answer.is_err(), "the chat was attached");
+            answer_start(&mut app, attempt, answer);
+
+            assert!(!app.chat_start_pending(card));
+            let shown = visible_text(&app, card).join("\n");
+            assert!(shown.contains(says), "{shown}");
+            assert!(!shown.contains("already owns work"), "{shown}");
+        }
+        service.join().unwrap();
+    }
+
+    /// A start refused only because the workspace was loading is made again
+    /// once, when that ends, also if it ended before the refusal came or the
+    /// workspace can't be read at all.
+    #[test]
+    fn a_start_refused_while_the_workspace_loaded_is_made_again_once() {
+        for (loads, before_the_answer) in [(true, false), (true, true), (false, false)] {
+            let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+            let source = chat_runtime(&app, card).session.clone();
+            app.workspace_model.identity = crate::workspace_model::NO_REGISTRY;
+            app.shared_views.registry_unavailable = false;
+            let end_loading = |app: &mut Cagents| {
+                if loads {
+                    app.workspace_model.identity = uuid::Uuid::new_v4();
+                } else {
+                    app.shared_views.registry_unavailable = true;
+                }
+            };
+            let refuse = |app: &mut Cagents, message: &str| {
+                let attempt = chat_runtime_attempt(app, card);
+                answer_start(app, attempt, Err(chat::StartFailure::retry(message)));
+            };
+            drop(app.start_chat_with_admission(
+                card,
+                source,
+                chat::Intent::Restore,
+                None,
+                false,
+                None,
+                None,
+                None,
+                false,
+            ));
+            if before_the_answer {
+                end_loading(&mut app);
+                refuse(&mut app, WORKSPACE_LOADING);
+            } else {
+                refuse(&mut app, WORKSPACE_LOADING);
+                drop(app.release_held_terminals());
+                assert!(!app.chat_start_pending(card), "it still loads");
+                end_loading(&mut app);
+                drop(app.release_held_terminals());
+            }
+            assert!(app.chat_start_pending(card), "nobody has to press anything");
+
+            refuse(&mut app, RUN_BY_AUTOMATION);
+            drop(app.release_held_terminals());
+            assert!(!app.chat_start_pending(card), "that refusal stands");
+        }
     }
 
     /// An automation can turn out to run the chat while the pane looks for

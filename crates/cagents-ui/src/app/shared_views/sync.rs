@@ -856,7 +856,8 @@ impl Cagents {
         } else {
             Task::none()
         };
-        Task::batch([held, owed])
+        let refused = self.retry_starts_refused_while_loading();
+        Task::batch([held, owed, refused])
     }
 
     pub(super) fn release_held_panes(

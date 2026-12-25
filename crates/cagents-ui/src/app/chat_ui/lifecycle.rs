@@ -2964,6 +2964,7 @@ impl Cagents {
         tasks.push(self.resume_workspace_resume_actions());
         tasks.push(self.resume_workspace_reattach());
         tasks.push(self.replay_workspace_update_recovery());
+        tasks.push(self.retry_starts_refused_while_loading());
         tasks.push(self.resume_workspace_queued_recoveries());
         tasks.push(self.resume_workspace_pane_layouts());
         tasks.push(self.resume_terminal_id_refills());
@@ -3943,6 +3944,7 @@ impl Cagents {
             self.chat_ui.explicit_starts.remove(&card);
         }
         self.chat_ui.capacity_offers.remove(&card);
+        self.chat_ui.refused_while_loading.remove(&card);
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
             runtime.capacity_refusal = None;
             runtime.view_refused = None;

@@ -1277,6 +1277,9 @@ pub(super) struct State {
     fresh_offers: HashSet<CardId>,
     /// Capacity failures before a chat runtime exists (saved-pane hydration).
     capacity_offers: HashSet<CardId>,
+    /// Starts refused only because the workspace was still loading, which are
+    /// made again once it has (see `moved_chat`).
+    refused_while_loading: HashSet<CardId>,
     /// Starts refused as nonretryable before a runtime exists.
     blocked_starts: HashMap<CardId, blocked_recovery::BlockedStart>,
     /// Fresh starts that need the daemon to acknowledge their shared source edit.
@@ -1388,6 +1391,7 @@ impl Default for State {
             parked: HashMap::new(),
             fresh_offers: HashSet::new(),
             capacity_offers: HashSet::new(),
+            refused_while_loading: HashSet::new(),
             blocked_starts: HashMap::new(),
             fresh_starts: HashMap::new(),
             deferred_pane_resumes: HashMap::new(),
@@ -1476,6 +1480,7 @@ impl State {
             confirmed_losses,
             parked,
             fresh_offers,
+            refused_while_loading,
             blocked_starts,
             blocked_details,
             folded_queues,
@@ -1561,6 +1566,7 @@ impl State {
         confirmed_losses.remove(&card);
         parked.remove(&card);
         fresh_offers.remove(&card);
+        refused_while_loading.remove(&card);
         blocked_starts.remove(&card);
         blocked_details.remove(&card);
         removed_accounts.remove(&card);
