@@ -2332,7 +2332,9 @@ impl Acp {
         let held = if cancelling {
             !goes_after_stop
         } else {
-            returned
+            // Held through a command, which lets go of nothing.
+            self.queue_held
+                || returned
                 || kind == Kind::Cancelled
                 || turn
                     .queue_blocked_at
