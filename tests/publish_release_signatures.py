@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -1119,18 +1120,38 @@ class PublisherSignatures(unittest.TestCase):
         self.assertNotIn("installer was invoked", result.stdout)
         self.assertEqual(result.returncode, 1, result.stderr)
 
-    def test_v025_release_notes_describe_the_v024_upgrade_by_platform(self):
-        self.drafted()
-        path = self.directory / "github/releases/v0.2.5/release.json"
-        notes = json.loads(path.read_text())["body"]
-        guidance, linux_install, _ = notes.split("```sh\n", 2)
-        self.assertIn("If you installed the full Linux v0.2.4 build with `install.sh`", guidance)
-        self.assertIn("update in the app or use the stopped terminal procedure below.", guidance)
-        self.assertIn("If you installed v0.2.4 with `install-macos.sh`, use the stopped terminal\nupdate below.", guidance)
-        self.assertIn("cagents --no-start daemon stop --require-empty", guidance)
-        self.assertIn("cagents --no-start daemon status", guidance)
-        self.assertIn("If you used a custom `--prefix`, pass the same path", guidance)
-        self.assertNotIn("--restart-daemon", linux_install)
+    def test_terminal_install_notes_leave_the_background_service_running(self):
+        self.historical_draft()
+        notes = self.body("0.2.4")
+        self.assertIn("sh ./install.sh --version 0.2.4\n", notes)
+        self.assertNotIn("--restart-daemon", notes)
+        self.assertIn("`cagents daemon upgrade`", notes)
+
+    def test_standalone_editor_notes_run_it_in_place_and_leave_the_home_alone(self):
+        release = self.historical_draft()
+        # A ~/.local/bin kept in a dotfiles folder, as GNU Stow links it.
+        home = self.directory / "home"
+        commands = home / "dotfiles/bin"
+        commands.mkdir(parents=True)
+        (commands / "mine").touch()
+        (home / ".local").mkdir()
+        (home / ".local/bin").symlink_to(commands)
+        downloads = home / "Downloads"
+        downloads.mkdir()
+        shutil.copy2(release / f"ceditor-0.2.4-{TARGET}.tar.gz", downloads)
+
+        notes = self.body("0.2.4")
+        unpack = re.search(r"tar -xzf ceditor-[^`\n]+", notes)
+        self.assertIsNotNone(unpack, notes)
+        result = subprocess.run(["/bin/sh", "-c", unpack[0]], cwd=downloads,
+                                env={"HOME": str(home), "PATH": os.defpath}, text=True,
+                                capture_output=True, timeout=HANG_GUARD)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((home / ".local/bin").is_symlink())
+        self.assertEqual([path.name for path in commands.iterdir()], ["mine"])
+        self.assertEqual([path.name for path in (home / ".local").iterdir()], ["bin"])
+        self.assertIn(f"{unpack[0]}\n./ceditor-0.2.4/bin/ceditor\n", notes)
+        self.assertTrue(os.access(downloads / "ceditor-0.2.4/bin/ceditor", os.X_OK))
 
     def test_terminal_install_notes_stop_after_the_first_failed_transfer(self):
         self.drafted()

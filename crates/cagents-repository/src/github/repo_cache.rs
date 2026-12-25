@@ -465,7 +465,7 @@ pub(super) fn branch_head_fingerprint(
     head_oid: &str,
 ) -> String {
     let mut hasher = Sha256::new();
-    update_bytes(&mut hasher, b"cagents-branch-head-v1");
+    update_bytes(&mut hasher, b"cagents-branch-head-v2");
     update_bytes(&mut hasher, credential.as_bytes());
     hash_repo(&mut hasher, repository);
     hash_repo(&mut hasher, head_repository);

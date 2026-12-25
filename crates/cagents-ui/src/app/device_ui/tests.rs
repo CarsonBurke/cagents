@@ -388,6 +388,64 @@ fn choosing_a_device_again_names_the_window_already_open_there() {
     }
 }
 
+/// The device's window opens while this one asks whether to close although it
+/// couldn't be saved. The switch leaves that question up, and the banner has
+/// its own once the person keeps the window.
+#[test]
+fn a_switch_waits_for_the_question_about_a_window_that_could_not_be_saved() {
+    for changes in [false, true] {
+        // It has a pane, and nowhere to save it.
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let (publisher, _requests) = super::super::workspace_model_sync::test_model_channel();
+        app.workspace_model_tx = publisher;
+        let window = window::Id::unique();
+        app.core.set_main_window_id(Some(window));
+        drop(app.update(Message::WindowCloseRequested(window)));
+        assert!(app.dialogs.close_save_error.is_some());
+
+        if changes {
+            app.daemon_health_ui.health = super::super::tests::DAEMON_OUTAGE;
+            assert!(
+                app.publish_model_edit(crate::workspace_model::ModelEdit::RetitleChannel {
+                    id: crate::model::ChannelId::new(),
+                    title: "Lexer".into(),
+                })
+            );
+        }
+        let (opened, slot) = OpenedSwitch::fixture("fixture-device");
+        drop(app.update(Message::Device(Action::DeviceOpened {
+            device: "fixture-device".into(),
+            result: Ok(Some(opened)),
+            replace: true,
+            source_token: None,
+        })));
+        assert!(app.window_exit.exit.is_none(), "changes: {changes}");
+        assert_eq!(app.dialogs.transient_work_close, Some(window));
+        assert!(app.dialogs.close_save_error.is_some());
+
+        // Kept, it can still be left for the device, by the person's word.
+        drop(app.update(Message::CancelTransientWorkClose));
+        assert!(app.dialogs.transient_work_close.is_none());
+        assert!(app.window_exit.exit.is_none());
+        assert_eq!(app.device_ui.ready_switch.as_ref().unwrap().slot, slot);
+        assert_eq!(app.device_switch_blocker(), None);
+        assert_eq!(app.changes_lost_by_switch().is_some(), changes);
+        drop(app.update(Message::Device(if changes {
+            Action::SwitchAnyway
+        } else {
+            Action::FinishSwitch
+        })));
+        drop(
+            app.update(Message::Device(Action::SwitchDestinationChecked {
+                slot,
+                result: Ok(true),
+                source_token: None,
+            })),
+        );
+        assert!(app.window_exit.exit.is_some(), "changes: {changes}");
+    }
+}
+
 #[test]
 fn an_edit_during_switch_keeps_the_source_open_until_finish_uses_the_same_window() {
     use super::super::tests::{editing_repository_app, repository_runtime};
@@ -828,6 +886,7 @@ fn a_device_windows_files_lists_the_checkout_and_opens_rows_in_device_panes() {
         remote_heads: Vec::new(),
         operation: None,
         upstream_replaced: 0,
+        upstream_others: None,
         created_base: None,
     };
     let read = source_control_ui::source_control_read(
@@ -1585,6 +1644,132 @@ fn picking_a_linked_checkout_does_not_replace_a_known_primary() {
     .unwrap();
     assert_eq!(result, navigation(main));
     assert_eq!(*read_paths.borrow(), [linked.as_path(), main]);
+}
+
+#[test]
+fn a_worktree_whose_folder_the_device_found_gone_offers_recreate() {
+    const CHILD: &str = "CAGENTS_TEST_DEVICE_FOLDER_GONE";
+    const TEST: &str =
+        "app::device_ui::tests::a_worktree_whose_folder_the_device_found_gone_offers_recreate";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+    crate::device::save(crate::device::Device {
+        name: "folder-gone-test".into(),
+        host: "build-host".into(),
+        executable: "cagents".into(),
+    })
+    .unwrap();
+    crate::device::select(Some("folder-gone-test")).unwrap();
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let main = PathBuf::from("/srv/device-only/demo");
+    let linked = main.join(".worktrees/reporting");
+    let project_id = ProjectId::new();
+    *app.sidebar_model.projects = vec![SidebarProject::new(
+        project_id,
+        RepositoryId(project_id.as_uuid()),
+        "demo".into(),
+        main.join(".git"),
+        Vec::new(),
+        Vec::new(),
+    )];
+    let channel = crate::model::ChannelId::new();
+    Arc::make_mut(&mut app.durable)
+        .channels
+        .push(crate::model::ProjectChannel {
+            title_source: crate::model::ChannelTitleSource::Manual,
+            id: channel,
+            project_id,
+            title: "Reporting".into(),
+            ordinal: 1,
+            shared: true,
+            cards: Vec::new(),
+            focused: None,
+            checkout: Some(linked.clone()),
+        });
+    let row = |path: &Path, branch: &str| crate::device_service::NavigationWorktree {
+        path: path.to_path_buf(),
+        branch: Some(format!("refs/heads/{branch}")),
+        ..Default::default()
+    };
+    let load = |app: &mut Cagents, generation, reporting| {
+        app.repository_load
+            .generations
+            .insert(project_id, generation);
+        drop(app.device_project_loaded(
+            project_id,
+            generation,
+            Ok(crate::device_service::Navigation {
+                repository: main.join(".git"),
+                worktrees: vec![row(&main, "main"), reporting],
+            }),
+        ));
+    };
+    let shown = |app: &Cagents| {
+        app.sidebar_model
+            .project(project_id)
+            .unwrap()
+            .worktrees
+            .iter()
+            .map(|worktree| worktree.path.clone())
+            .collect::<Vec<_>>()
+    };
+
+    // Git's word alone, all an older device has, doesn't say that the folder
+    // is gone.
+    let mut unsure = row(&linked, "feat/reporting");
+    unsure.prunable_reason = Some("gitdir file points to non-existent location".into());
+    load(&mut app, 1, unsure);
+    assert_eq!(shown(&app), [main.clone(), linked.clone()]);
+    assert_eq!(app.missing_checkout(channel), None);
+
+    // The device looked. This window never saw the branch the worktree was
+    // on last, which Git's record names.
+    let mut gone = row(&linked, "feat/charts");
+    gone.mark_folder_gone();
+    load(&mut app, 2, gone);
+    assert_eq!(shown(&app), [main.clone()]);
+    let missing = app.missing_checkout(channel).expect("missing");
+    assert!(missing.recreatable());
+    assert_eq!(missing.branch.as_deref(), Some("feat/charts"));
+    assert!(
+        app.durable.channels.iter().any(|kept| kept.id == channel),
+        "the channel stays"
+    );
+    drop(app.update(Message::MissingCheckout(
+        channel_ui::missing_checkout::Action::Recreate(channel),
+    )));
+    assert_eq!(
+        app.device_ui.pending,
+        Some(Operation::Git {
+            root: main.clone(),
+            operation: GitOperation::RecreateWorktree {
+                repository: main.join(".git"),
+                path: linked.clone(),
+                branch: Some("feat/charts".into()),
+            },
+        })
+    );
+
+    // Its folder is back, by whatever means.
+    load(&mut app, 3, row(&linked, "feat/charts"));
+    assert_eq!(shown(&app), [main, linked]);
+    assert_eq!(app.missing_checkout(channel), None);
 }
 
 #[test]
@@ -3580,6 +3765,7 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
     })));
     assert!(app.project_ui.modal_open());
     app.status = None;
+    app.project_ui.let_deletion_question_be_read();
     drop(app.update(Message::ProjectUi(project_ui::Action::ConfirmDelete)));
     assert!(app.status.is_none(), "{:?}", app.status);
     assert!(
@@ -3656,6 +3842,12 @@ fn linked_coordinates_preserve_unicode_boundaries_and_clamp_to_the_file() {
         state.content.cursor().position,
         text_editor::Position { line: 1, column: 3 }
     );
+    state.jump_to_fragment("L1-L2");
+    assert_eq!(
+        state.content.cursor().position,
+        text_editor::Position { line: 0, column: 0 }
+    );
+    assert_eq!(state.notice, None);
 }
 
 fn editor_revision(inode: u64) -> FileRevision {
@@ -4604,6 +4796,84 @@ fn a_failed_copy_withdraws_its_progress_from_the_window() {
         app.device_ui.notice.as_deref(),
         Some("report.pdf isn't on the device any more.")
     );
+}
+
+/// The process waits for a copy's read of the device, which can take half an
+/// hour for a large file, so closing the pane it was opened from ends that one
+/// and leaving the window ends them all.
+#[test]
+fn a_copy_ends_with_the_pane_that_asked_and_with_the_window() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    drop(app.open_utility_card(CardKind::Automations));
+    let first = app.workspace.focused().unwrap();
+    drop(app.open_utility_card(CardKind::Work));
+    let second = app.workspace.focused().unwrap();
+    assert_ne!(first, second);
+    for (path, askers) in [
+        ("/remote/first.mkv", vec![first]),
+        ("/remote/both.mkv", vec![first, second]),
+        ("/remote/second.mkv", vec![second]),
+    ] {
+        for asker in askers {
+            drop(app.open_device_file_in_system(path.into(), Some(asker)));
+        }
+    }
+    let opened = |app: &Cagents, name: &str| {
+        let (id, open) = app
+            .external_opens
+            .device_file_opens
+            .iter()
+            .find(|(_, open)| open.source.path().ends_with(name))
+            .unwrap();
+        (*id, open.fetch.token())
+    };
+    let (closed, closed_read) = opened(&app, "first.mkv");
+    let (_, shared_read) = opened(&app, "both.mkv");
+    let (_, other_read) = opened(&app, "second.mkv");
+    let refresh = app.external_opens.copy_refreshes.token();
+
+    drop(app.update(Message::CloseCard(first)));
+    drop(app.update(Message::CommitClose(first)));
+    assert!(
+        !app.card_state(first)
+            .is_some_and(|state| state.existence.is_open())
+    );
+    assert!(closed_read.is_cancelled());
+    assert!(
+        !app.external_opens.device_file_opens.contains_key(&closed)
+            && !app.notices.has(NoticeKey::DeviceFileOpen(closed)),
+        "nothing says it is still on its way"
+    );
+    assert!(!shared_read.is_cancelled(), "the other pane asked too");
+    assert!(!other_read.is_cancelled() && !refresh.is_cancelled());
+
+    drop(app.close_application(None));
+    assert!(shared_read.is_cancelled() && other_read.is_cancelled());
+    assert!(refresh.is_cancelled());
+}
+
+/// A copy whose pane closes just as it arrives has nobody to open it, so it
+/// doesn't stay in the cache.
+#[tokio::test]
+async fn a_copy_that_arrives_after_its_pane_closed_is_removed() {
+    use cosmic::iced::futures::StreamExt as _;
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let cache = tempfile::tempdir().unwrap();
+    let folder = cache.path().join("copy");
+    std::fs::create_dir(&folder).unwrap();
+    let copy = folder.join("video.mkv");
+    std::fs::write(&copy, "video").unwrap();
+    let task = app.device_file_fetched(
+        uuid::Uuid::new_v4(),
+        Ok(Box::new(super::file_ui::Fetched {
+            copy,
+            save_back: None,
+        })),
+    );
+    let mut stream = iced::runtime::task::into_stream(task).expect("the copy is removed");
+    while stream.next().await.is_some() {}
+    assert!(!folder.exists());
+    assert!(cache.path().exists());
 }
 
 fn fail_device_save(app: &mut Cagents, message: &str, outcome_unknown: bool) {
@@ -5666,6 +5936,75 @@ fn a_created_device_worktree_waits_for_its_own_listing() {
     assert_eq!(app.active_workspace.as_deref(), Some(linked.as_path()));
 }
 
+/// Device tools delete a worktree the sidebar doesn't list yet in the same
+/// dialog as its row would, once the device has listed it. No name reaches
+/// Git unasked.
+#[test]
+fn a_device_worktree_named_before_its_listing_is_asked_about() {
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let project = ListedProject::install(&mut app);
+    let linked = project.main.join(".worktrees/topic");
+    let remove = |app: &mut Cagents, directory: &Path, name: &str| {
+        app.device_ui.open = true;
+        app.device_ui.busy = false;
+        app.device_ui.directory = directory.to_path_buf();
+        drop(app.update_device(Action::Git(GitOperation::RemoveWorktree {
+            name: name.into(),
+        })));
+        assert!(app.device_ui.pending.is_none(), "{name}");
+    };
+    let row = |path: &Path, branch: &str| crate::device_service::NavigationWorktree {
+        path: path.to_path_buf(),
+        branch: Some(format!("refs/heads/{branch}")),
+        ..Default::default()
+    };
+    let list = |app: &mut Cagents, worktrees| {
+        let generation = app.repository_load.generations[&project.id];
+        drop(app.device_project_loaded(
+            project.id,
+            generation,
+            Ok(crate::device_service::Navigation {
+                repository: project.key.clone(),
+                worktrees,
+            }),
+        ));
+        assert!(app.device_ui.entering.is_none());
+    };
+
+    // Neither a name that can't be one nor a folder that is no open project
+    // reads anything; the tools stay and say why.
+    for (directory, name) in [
+        (project.main.as_path(), "../topic"),
+        (Path::new("/srv/device-only/elsewhere"), "topic"),
+    ] {
+        remove(&mut app, directory, name);
+        assert!(app.device_ui.open, "{name}");
+        assert!(app.device_ui.notice.take().is_some(), "{name}");
+        assert!(app.device_ui.entering.is_none(), "{name}");
+    }
+
+    // A name the device doesn't list either is only said to be missing.
+    let workspace_before = app.active_workspace.clone();
+    remove(&mut app, &project.main, "topic");
+    assert!(!app.device_ui.open);
+    assert!(app.sidebar_model.project(project.id).unwrap().reloading);
+    list(&mut app, vec![row(&project.main, "main")]);
+    assert!(!app.project_ui.modal_open());
+    assert!(noticed(
+        &app,
+        "The device lists no worktree with this name in the project."
+    ));
+
+    remove(&mut app, &project.main, " topic ");
+    assert!(!app.project_ui.modal_open());
+    list(
+        &mut app,
+        vec![row(&project.main, "main"), row(&linked, "topic")],
+    );
+    assert!(app.project_ui.modal_open());
+    assert_eq!(app.active_workspace, workspace_before);
+}
+
 #[test]
 fn choosing_a_project_on_a_device_closes_once_the_project_opens() {
     const CHILD: &str = "CAGENTS_TEST_REMOTE_CHOOSE_PROJECT";
@@ -6559,6 +6898,51 @@ fn a_lost_project_waits_on_the_outage_and_recovers_by_itself() {
         stand_in(&app, second).as_deref(),
         Some("failed: Project directory is unavailable")
     );
+}
+
+/// What was said about a lost project before the window noticed the outage
+/// is taken back from the notices, where an earlier update filed it: the
+/// banner and the row say it now. Any other notice stands.
+#[test]
+fn the_outage_banner_withdraws_lost_projects_filed_notices() {
+    let (mut app, ids) = device_projects(&["website", "notes", "broken"]);
+    let [website, notes, broken] = ids[..] else {
+        unreachable!()
+    };
+    app.sidebar_model.device = Some("studio".into());
+    let failures = [
+        (
+            broken,
+            ReadFailure::Failed("Project directory is unavailable".into()),
+        ),
+        (website, disconnected("reset")),
+        (notes, disconnected("reset")),
+    ];
+    for (project_id, failure) in failures {
+        app.repository_load.generations.insert(project_id, 1);
+        drop(app.update(Message::DeviceProjectLoaded {
+            project_id,
+            generation: 1,
+            result: Err(failure),
+        }));
+    }
+    let filed = |app: &Cagents| {
+        (
+            [website, notes].map(|project| app.notices.has(NoticeKey::ProjectLost(project))),
+            app.notices
+                .recent()
+                .any(|entry| entry.notice.message == "Project directory is unavailable"),
+        )
+    };
+    assert_eq!(filed(&app), ([true, true], true));
+
+    drop(app.update(Message::DaemonHealth(
+        crate::daemon_health::State::Unreachable {
+            since: std::time::SystemTime::now(),
+        },
+    )));
+    assert_eq!(filed(&app), ([false, false], true));
+    assert!(app.status.is_none(), "{:?}", app.status);
 }
 
 /// Another project answering means the device is back, so a lost one is

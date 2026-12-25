@@ -26,7 +26,7 @@ fn a_created_job_is_described_and_runs_next_at_its_time() {
     let mut schedule = Schedule::default();
     let job = create(&mut schedule, "*/5  * * * *", true);
     assert_eq!(job.cron, "*/5 * * * *");
-    assert_eq!(job.description, "Every 5 minutes");
+    assert_eq!(job.description, "Every 5 min");
     assert_eq!(job.id.len(), 8);
     assert!(!job.durable);
     let next = job.next_at.unwrap();
@@ -37,6 +37,22 @@ fn a_created_job_is_described_and_runs_next_at_its_time() {
     let once = create(&mut schedule, "0 0 1 1 *", false);
     assert_eq!(once.expires_at, None);
     assert_ne!(once.id, job.id);
+}
+
+#[test]
+fn a_job_is_described_by_when_it_really_runs() {
+    let mut schedule = Schedule::default();
+    for (cron, recurring, description) in [
+        // Minutes 0 and 45, not every 45 minutes.
+        ("*/45 * * * *", true, "*/45 * * * *"),
+        ("*/90 * * * *", true, "Every hour"),
+        ("0 */5 * * *", true, "0 */5 * * *"),
+        ("0 */2 * * *", true, "Every 2 h"),
+        ("30 14 * * *", false, "30 14 * * *"),
+    ] {
+        let job = create(&mut schedule, cron, recurring);
+        assert_eq!(job.description, description, "{cron}");
+    }
 }
 
 #[test]
@@ -281,10 +297,11 @@ fn a_loop_stopped_mid_turn_is_not_scheduled_again_by_that_turn() {
 }
 
 #[test]
-fn a_schedule_that_cannot_be_saved_is_still_kept() {
+fn a_schedule_that_cannot_be_saved_is_kept_and_saved_later() {
     let mut work = Work {
         store: Store::in_memory(),
         schedules: BTreeMap::new(),
+        unsaved: BTreeSet::new(),
         shown: HashMap::new(),
         run_refused: HashMap::new(),
         show_refused: HashMap::new(),
@@ -292,17 +309,33 @@ fn a_schedule_that_cannot_be_saved_is_still_kept() {
         firing: HashMap::new(),
         held: HashMap::new(),
         exited: HashMap::new(),
+        had_network: false,
+        network_by: Instant::now(),
     };
-    work.store.break_for_test();
     let lineage = Lineage(TerminalId::new());
+    let stopped = Lineage(TerminalId::new());
     let mut schedule = Schedule::default();
     create(&mut schedule, "* * * * *", true);
+    work.save(stopped, schedule.clone());
+    work.store.break_for_test();
+    work.save(stopped, Schedule::default());
     work.save(lineage, schedule.clone());
     let kept = Schedule {
         kept: true,
         ..schedule
     };
     assert_eq!(work.schedules.get(&lineage), Some(&kept));
+    work.save_again();
+    assert_eq!(work.unsaved, BTreeSet::from([lineage, stopped]));
+
+    // What was stopped meanwhile doesn't come back with a restart.
+    work.store.mend_for_test();
+    work.save_again();
+    assert!(work.unsaved.is_empty());
+    assert_eq!(
+        work.store.load().unwrap(),
+        BTreeMap::from([(lineage, kept)])
+    );
     work.save(lineage, Schedule::default());
     assert!(work.schedules.is_empty());
 }
@@ -363,9 +396,12 @@ mod service {
             protocol::{Adapter, ProcessSpec, Step},
             runtime::Update,
         },
-        host::chat::tests::{attached_command, completion_wake_host, completion_wake_record},
+        host::chat::{
+            background_close::Journal,
+            tests::{attached_command, completion_wake_host, completion_wake_record},
+        },
         model::LaunchRecipe,
-        terminal_ipc::ServerResponse,
+        terminal_ipc::{ChatCloseOutcome, ClientRequest, ServerResponse},
     };
     use serde_json::{Value, json};
     use std::{
@@ -851,6 +887,44 @@ mod service {
         // The conversation is shown it as cagents', which waits for it.
         fixture.tick();
         assert!(chat.handle.schedule_outline().kept);
+    }
+
+    /// A loop's wakeup is its only one: spent on a turn that can't reach the
+    /// provider, it would end the loop.
+    #[test]
+    fn what_is_due_waits_while_the_network_is_lost() {
+        let fixture = Fixture::new();
+        let chat = fixture.chat(true, false);
+        let look = |may_connect| fixture.service.look(&fixture.host, may_connect).unwrap();
+        look(true);
+        fixture.due_wakeup(&chat, "/loop check CI");
+        assert_eq!(look(false), WAITING_RECHECK);
+        assert!(chat.provided.runs().is_empty());
+        assert!(fixture.service.work().firing.is_empty());
+        assert!(!fixture.schedule(&chat).wakeup.unwrap().missed);
+
+        look(true);
+        until("the run's turn never started", || !chat.handle.is_idle());
+        assert_eq!(chat.provided.runs(), ["/loop check CI"]);
+        assert!(fixture.schedule(&chat).wakeup.is_none());
+    }
+
+    /// After a restart the service can be there before the Wi-Fi is. A
+    /// computer that never has a network may run its agents on a model of its
+    /// own.
+    #[test]
+    fn what_is_due_runs_where_no_network_comes() {
+        let fixture = Fixture::new();
+        let chat = fixture.chat(true, false);
+        fixture.due_wakeup(&chat, "/loop check CI");
+        let next = fixture.service.look(&fixture.host, false).unwrap();
+        assert_eq!(next, WAITING_RECHECK);
+        assert!(chat.provided.runs().is_empty());
+
+        fixture.service.work().network_by = Instant::now();
+        fixture.service.look(&fixture.host, false).unwrap();
+        until("the run's turn never started", || !chat.handle.is_idle());
+        assert_eq!(chat.provided.runs(), ["/loop check CI"]);
     }
 
     /// While cagents restarts an agent, as the daemon does on an update, the
@@ -1719,6 +1793,191 @@ mod service {
         assert!(reopened.load().unwrap().is_empty());
     }
 
+    /// The person ends the chat from its pane. Its loop must not start a turn
+    /// once they open the conversation again to read it.
+    #[test]
+    fn ending_a_chat_from_its_pane_drops_its_schedule() {
+        let fixture = Fixture::new();
+        let chat = fixture.chat(true, false);
+        fixture.authority(&chat);
+        fixture.due_wakeup(&chat, "keep looping");
+        assert!(!fixture.schedule(&chat).is_empty());
+
+        let gate = Arc::clone(&fixture.host.lock().unwrap().control_gate);
+        let (journal, _retry) =
+            Journal::start(fixture.directory.path().join("receipts"), Arc::clone(&gate));
+        let receipt = uuid::Uuid::new_v4();
+        journal
+            .begin(
+                &fixture.host,
+                receipt,
+                chat.session.clone(),
+                gate.shared().retain(Arc::clone(&gate)),
+                || false,
+            )
+            .unwrap();
+        let outcome = loop {
+            match journal.read(receipt).unwrap() {
+                ChatCloseOutcome::Pending => {}
+                outcome => break outcome,
+            }
+        };
+        assert_eq!(outcome, ChatCloseOutcome::Finished(Ok(())));
+
+        fixture.tick();
+        assert!(fixture.schedule(&chat).is_empty());
+        let reopened = store::Store::open(&fixture.directory.path().join(FILE_NAME)).unwrap();
+        assert!(reopened.load().unwrap().is_empty());
+    }
+
+    /// The computer restarted, and the person deletes the channel that still
+    /// shows the chat.
+    #[test]
+    fn closing_a_chat_that_no_longer_runs_drops_its_schedule() {
+        let fixture = Fixture::new();
+        let chat = fixture.chat(true, false);
+        fixture.due_wakeup(&chat, "keep looping");
+        fixture.exit(&chat);
+        fixture.host.lock().unwrap().chats.remove(&chat.id);
+        let mut session = chat.session.clone();
+        session.native_continuity = chat::NativeContinuity::retained_actor_for(Provider::Claude);
+        session.proof.as_mut().unwrap().boot_id = crate::model::BootId::new("earlier-boot");
+
+        crate::host::client::process_request(
+            &fixture.host,
+            1,
+            ClientRequest::ChatCloseRetained { session },
+        )
+        .unwrap();
+        fixture.tick();
+        assert!(fixture.schedule(&chat).is_empty());
+    }
+
+    /// The computer restarted, and the person closes the terminal pane that
+    /// still shows the agent's conversation.
+    #[test]
+    fn closing_a_lost_chat_from_its_terminal_pane_drops_its_schedule() {
+        use crate::{
+            agent_execution::{Destination, Origin, Spec, Submit, Surface, Target},
+            close_proof::RetainedCloseRequest,
+            device_service::Operation,
+            model::{TerminalContinuity, TerminalExit, TerminalSession},
+            workspace_model::{ModelEdit, removal::TerminalCleanupAuthority},
+        };
+        let fixture = Fixture::new();
+        let root = fixture.directory.path().to_owned();
+        let chat = fixture.chat(true, false);
+        fixture.exit(&chat);
+        let mut conversation = chat.session.clone();
+        conversation.native_continuity =
+            chat::NativeContinuity::retained_actor_for(Provider::Claude);
+        conversation.proof.as_mut().unwrap().boot_id = crate::model::BootId::new("earlier-boot");
+        let registry = agent_execution::registry(&fixture.host).unwrap();
+        fixture
+            .host
+            .services()
+            .set_workspace_registry(Some(registry.clone()));
+        {
+            let mut registry = registry.lock().unwrap();
+            registry
+                .apply(&ModelEdit::OpenProject {
+                    repository: root.clone(),
+                    name: "Fixture".into(),
+                    kind: crate::model::ProjectKind::Folder,
+                })
+                .unwrap();
+            let request = Submit {
+                name: None,
+                destination: Destination::New(Spec {
+                    provider: Provider::Claude,
+                    account: None,
+                    target: Target {
+                        repository: root.clone(),
+                        directory: root.clone(),
+                        placement: None,
+                    },
+                    surface: Surface::Chat,
+                    model: None,
+                    permission_mode: None,
+                    reasoning_effort: None,
+                }),
+                prompt: "Fixture".into(),
+                idempotency_key: "lost-chat".into(),
+            };
+            let agent = registry
+                .submit_agent(&Origin::User, &request, 1)
+                .unwrap()
+                .agent;
+            registry
+                .bind_agent(agent.id, None, HostedSession::Chat(conversation.clone()))
+                .unwrap();
+        }
+        fixture.due_wakeup(&chat, "keep looping");
+        let source = TerminalSession {
+            id: chat.id,
+            launch: conversation.launch.recipe.clone(),
+            owned_codex_listener: None,
+            predecessor: None,
+            recovery_origin: None,
+            resume_hint: None,
+            transcript_path: None,
+            continuity: TerminalContinuity::Exited {
+                last_exit: TerminalExit {
+                    code: Some(0),
+                    signal: None,
+                    occurred_at_unix_ms: 1,
+                },
+            },
+        };
+        let basis = {
+            let mut state = fixture.host.lock().unwrap();
+            state.chats.remove(&chat.id);
+            state.recovery_socket = Some(root.join("daemon.sock"));
+            state.terminal_removal_basis(&source).unwrap()
+        };
+
+        crate::host::client::process_request(
+            &fixture.host,
+            1,
+            ClientRequest::DeviceOperation {
+                operation: Operation::CloseTerminalRetained(Box::new(RetainedCloseRequest {
+                    source,
+                    authority: TerminalCleanupAuthority::Local,
+                    basis,
+                    conversation: Box::new(conversation),
+                })),
+            },
+        )
+        .unwrap();
+        fixture.tick();
+        assert!(fixture.schedule(&chat).is_empty());
+    }
+
+    #[test]
+    fn a_conversation_closed_to_be_resumed_keeps_its_schedule() {
+        let close = |reopens: bool| {
+            let fixture = Fixture::new();
+            let chat = fixture.chat(true, false);
+            let authority = fixture.authority(&chat);
+            request(&fixture.host, &authority, create("check")).unwrap();
+            let client = 17;
+            attached_command(&fixture.host, client, chat.id, Command::Refresh).unwrap();
+            if reopens {
+                fixture.host.client_standing().reopens(client, chat.id);
+            }
+            crate::host::chat::process(
+                &fixture.host,
+                client,
+                ClientRequest::ChatClose { chat_id: chat.id },
+            )
+            .unwrap();
+            fixture.tick();
+            fixture.schedule(&chat).jobs.len()
+        };
+        assert_eq!(close(true), 1, "the person can resume it after an update");
+        assert_eq!(close(false), 0, "a reader closed it for good");
+    }
+
     #[test]
     fn a_schedule_outlives_the_service_and_its_agent() {
         let fixture = Fixture::new();
@@ -1750,6 +2009,28 @@ mod service {
         fixture.tick();
         assert!(chat.handle.schedule_outline().is_empty());
         assert!(chat.provided.runs().is_empty());
+    }
+
+    #[test]
+    fn schedules_that_cannot_be_opened_are_opened_later() {
+        let fixture = Fixture::new();
+        let path = fixture.directory.path().join("later.sqlite3");
+        fixture.host.services().set_schedules(None);
+        std::fs::create_dir(&path).unwrap();
+        let scheduler = start_at(&fixture.host, &path).unwrap();
+        let (service, error) = fixture.host.services().schedules_state();
+        assert!(service.is_none() && error.is_some());
+
+        std::fs::remove_dir(&path).unwrap();
+        until("the schedules were never opened", || {
+            scheduler.wake.notify();
+            fixture.host.services().schedules().is_some()
+        });
+        until("the failure is still told", || {
+            fixture.host.services().schedules_state().1.is_none()
+        });
+        drop(scheduler);
+        assert!(fixture.host.services().schedules().is_none());
     }
 
     #[test]

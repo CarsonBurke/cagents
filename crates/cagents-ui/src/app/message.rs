@@ -333,6 +333,8 @@ pub enum Message {
     },
     TerminationRequested,
     CancelTransientWorkClose,
+    /// Closes the window whose panes and drafts couldn't be saved.
+    CloseWithoutSaving,
     ReturnToDeviceBeforeClose,
     ReturnToAutomationBeforeClose,
     DiscardAutomationAndClose(u64),
@@ -340,13 +342,9 @@ pub enum Message {
     DiscardCommandAndClose(u64),
     ReturnToFeedbackBeforeClose,
     DiscardFeedbackAndClose(u64),
+    DiscardUnsentChangesAndClose(u64),
     /// iced has removed a window, and winit has queued its destruction.
     WindowClosed(window::Id),
-    NewWindow,
-    NewWindowOpened {
-        saved: Result<SettingsSaved, String>,
-        result: Result<(), String>,
-    },
     /// What a read of the settings file found wrong with it, ahead of the
     /// settings it holds.
     SettingsFileChecked {
@@ -768,6 +766,8 @@ pub enum Message {
     PullRequestBodyCursor(iced::widget::text_editor::Cursor),
     PullRequestDraftChanged(bool),
     PullRequestRetryConfirmed(bool),
+    /// Reads GitHub again for the open dialog, which can't create without it.
+    PullRequestReadAgain,
     PullRequestDictate,
     PullRequestDictationStop,
     PullRequestDictationDiscard,
@@ -776,6 +776,8 @@ pub enum Message {
     SubmitPullRequest,
     PullRequestCreated {
         dialog: Box<PullRequestDialog>,
+        /// Whose [`NoticeKey::PullRequestCreation`] this answers.
+        submission: uuid::Uuid,
         generation: u64,
         result: Result<PullRequestCreationOutcome, PullRequestNotSent>,
     },
@@ -816,7 +818,7 @@ pub enum Message {
     /// The search of files in this pane's inspector.
     FileSearch(CardId, crate::project_search_ui::Action),
     ContextInspector(InspectorAction),
-    /// A quick action from the top of a pane's inspector.
+    /// The menu at the top of a pane's inspector.
     InspectorToolbar(inspector_toolbar::Action),
     SelectSettingsCategory(SettingsCategory),
     SettingsSearchChanged(String),
@@ -888,6 +890,7 @@ pub enum Message {
     UpdateUi(update_ui::Action),
     UpdateResume(update_resume::Action),
     MovedPane(pane_follow::Action),
+    Landing(keyboard_focus::LandingEvent),
     WorktreeRestore(worktree_restore::Action),
     NoticeRow(notice_row::Action),
     MissingCheckout(channel_ui::missing_checkout::Action),

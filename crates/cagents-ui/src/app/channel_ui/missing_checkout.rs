@@ -234,11 +234,10 @@ impl Cagents {
         let refused = refusal.is_some();
         // A reload keeps the last listing until the new one lands, and that
         // listing still answers: the notice must not lapse for a refresh.
-        if !refused
-            && (project.kind != ProjectKind::Git
-                || project.worktrees.is_empty()
-                || project.unreachable.is_some())
-        {
+        let unread = project.kind != ProjectKind::Git
+            || project.worktrees.is_empty()
+            || project.unreachable.is_some();
+        if !refused && unread {
             return None;
         }
         let listed = listed_worktree(project, &self.known_worktree_roots, path).is_some();
@@ -247,8 +246,13 @@ impl Cagents {
             Absence::Occupied
         } else if listed && refused {
             Absence::Unverified
-        } else if present && refused {
-            Absence::Forgotten
+        } else if present {
+            // Only a listing can say that Git forgot the folder.
+            if unread {
+                Absence::Unverified
+            } else {
+                Absence::Forgotten
+            }
         } else if listed {
             return None;
         } else {
@@ -355,8 +359,14 @@ impl Cagents {
                 channel_id: id,
             })),
             Action::RetrySharing(id) => {
+                let retry = match self.retry_saved_checkout_sharing(id) {
+                    Ok(retry) => retry,
+                    Err(reason) => {
+                        self.status = Some(TransientNotice::warning(Raised::Asked, reason));
+                        return Task::none();
+                    }
+                };
                 self.channel_ui.retrying_checkouts.insert(id);
-                let retry = self.retry_saved_checkout_sharing(id);
                 let shown = cosmic::task::future(async move {
                     tokio::time::sleep(RETRY_FEEDBACK).await;
                     Message::MissingCheckout(Action::RetryShown(id))
