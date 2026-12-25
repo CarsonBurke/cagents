@@ -5,7 +5,8 @@
 use super::{HistoryPage, Page, scan::Scan, scan::Work};
 use crate::{
     github::{
-        GitHubError, GitHubRepoKey, GitHubService, PullRequestKey, Revalidation, polling, pr_status,
+        GitHubError, GitHubRepoKey, GitHubReviewApi, GitHubService, PullRequestKey, Revalidation,
+        polling, pr_status,
     },
     process::{
         CancellationToken, CommandSpec, ProcessExecutor, ProcessFailure, ProcessFailureKind,
@@ -144,6 +145,7 @@ impl Stored {
         reply: Result<Reply, GitHubError>,
         previous_viewer: Option<&str>,
         completed: u64,
+        refresh: u64,
         rate_limited: bool,
     ) -> (Vec<u64>, bool) {
         let mut observed = Vec::new();
@@ -206,7 +208,7 @@ impl Stored {
                     self.census_at = at;
                 }
                 self.page_due =
-                    completed.saturating_add(if finished_census { REFRESH } else { PACE });
+                    completed.saturating_add(if finished_census { refresh } else { PACE });
             }
         } else {
             if self.failures == 0 {
@@ -360,21 +362,7 @@ pub fn poll(
         polling::now,
         |work, lease| {
             let service = GitHubService::new("gh", Arc::new(FlightExecutor(lease)));
-            match work {
-                Work::Page { cursor } => service
-                    .review_request_page(repository, cursor.as_deref(), cancellation)
-                    .map(Reply::Page),
-                Work::History { number, before, .. } => service
-                    .review_request_history_page(
-                        &PullRequestKey {
-                            repository: repository.clone(),
-                            number: *number,
-                        },
-                        before.as_deref(),
-                        cancellation,
-                    )
-                    .map(Reply::History),
-            }
+            read(&service, repository, work, cancellation)
         },
         || {
             if pr_status::credential_fingerprint()? == credentials {
@@ -392,6 +380,55 @@ pub fn poll(
             )
         },
     )
+}
+
+/// [`poll`] with another computer's gh, which `api` asks. What it said is kept
+/// in `root` under `scope`, the name of that computer's GitHub budget here,
+/// apart from what this computer's own gh says of the same repository.
+///
+/// `api` has no free way to ask whether anything changed, so a settled census
+/// starts again only once it is as old as an unchanged one here may get.
+pub fn poll_through(
+    root: &Path,
+    api: &dyn GitHubReviewApi,
+    scope: &str,
+    repository: &GitHubRepoKey,
+    cancellation: &CancellationToken,
+) -> Result<PollResult, String> {
+    poll_every(
+        CENSUS_AFTER,
+        root,
+        scope,
+        repository,
+        cancellation,
+        polling::now,
+        |work, _| read(api, repository, work, cancellation),
+        || Ok(()),
+        |_, _| Ok(Revalidation::Refused),
+    )
+}
+
+fn read(
+    api: &dyn GitHubReviewApi,
+    repository: &GitHubRepoKey,
+    work: &Work,
+    cancellation: &CancellationToken,
+) -> Result<Reply, GitHubError> {
+    match work {
+        Work::Page { cursor } => api
+            .review_request_page(repository, cursor.as_deref(), cancellation)
+            .map(Reply::Page),
+        Work::History { number, before, .. } => api
+            .review_request_history_page(
+                &PullRequestKey {
+                    repository: repository.clone(),
+                    number: *number,
+                },
+                before.as_deref(),
+                cancellation,
+            )
+            .map(Reply::History),
+    }
 }
 
 /// The child retains the lease if its window dies while gh is still running.
@@ -434,6 +471,31 @@ fn name(credentials: &str, repository: &GitHubRepoKey) -> String {
 }
 
 fn poll_with(
+    root: &Path,
+    credentials: &str,
+    repository: &GitHubRepoKey,
+    cancellation: &CancellationToken,
+    clock: impl Fn() -> u64,
+    read: impl FnOnce(&Work, Arc<File>) -> Result<Reply, GitHubError>,
+    validate_context: impl Fn() -> Result<(), String>,
+    probe: impl FnOnce(Option<&str>, Arc<File>) -> Result<Revalidation, GitHubError>,
+) -> Result<PollResult, String> {
+    poll_every(
+        REFRESH,
+        root,
+        credentials,
+        repository,
+        cancellation,
+        clock,
+        read,
+        validate_context,
+        probe,
+    )
+}
+
+/// `refresh` is how long a finished census rests before the next begins.
+fn poll_every(
+    refresh: u64,
     root: &Path,
     credentials: &str,
     repository: &GitHubRepoKey,
@@ -569,6 +631,7 @@ fn poll_with(
         reply,
         previous_viewer.as_deref(),
         completed,
+        refresh,
         rate_limit.is_some(),
     );
     if let Some(limit) = rate_limit {
@@ -839,6 +902,41 @@ pub(crate) mod tests {
         assert_eq!(refused(1060), (1, 2));
         assert_eq!(refused(1120), (1, 3));
         assert_eq!(refused(1060 + PROBE_REFUSED_FOR), (2, 4));
+    }
+
+    /// Without a free way to ask what changed, a finished census rests as long
+    /// as an unchanged one may, and a failed read keeps what the last found.
+    #[test]
+    fn a_census_without_a_probe_rests_and_outlives_a_failed_read() {
+        let root = private_root();
+        let poll_at = |now: u64, reply: Option<Result<Reply, GitHubError>>| {
+            poll_every(
+                CENSUS_AFTER,
+                root.path(),
+                "device:studio",
+                &repository(),
+                &CancellationToken::new(),
+                || now,
+                |_, _| reply.expect("nothing is due"),
+                || Ok(()),
+                |_, _| Ok(Revalidation::Refused),
+            )
+            .unwrap()
+        };
+        assert_eq!(poll_at(1_000, Some(Ok(page("me", &[], None)))).due, 1_300);
+        assert_eq!(poll_at(1_299, None).due, 1_300);
+        // The census after the first is one a probe would have spared.
+        assert_eq!(poll_at(1_300, Some(Ok(page("me", &[], None)))).due, 1_600);
+        assert_eq!(poll_at(1_599, None).due, 1_600);
+
+        let failed = poll_at(
+            1_600,
+            Some(Err(GitHubError::Inspection("connection dropped".into()))),
+        );
+        assert!(failed.error.is_some());
+        assert_eq!(failed.scan.viewer.unwrap().id, "me");
+        assert_eq!(failed.confirmed_at_unix_ms, Some(1_300_000));
+        assert_eq!(failed.due, 1_600 + REFRESH);
     }
 
     #[test]

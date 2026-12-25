@@ -11,7 +11,10 @@ pub mod review_requests {
 
     pub mod shared {
         use crate::notifications::review::MonitorUpdate;
-        use crate::{github::GitHubRepoKey, process::CancellationToken};
+        use crate::{
+            github::{GitHubRepoKey, GitHubReviewApi, pr_status},
+            process::CancellationToken,
+        };
 
         pub use cagents_repository::github::review_requests::shared::*;
 
@@ -20,7 +23,27 @@ pub mod review_requests {
             cancellation: &CancellationToken,
             report: impl Fn(MonitorUpdate) -> Result<(), String>,
         ) -> Result<PollResult, String> {
-            let result = poll(repository, cancellation)?;
+            Ok(report_census(poll(repository, cancellation)?, report))
+        }
+
+        /// [`poll_observing`] with the gh of the computer `api` asks, against
+        /// its GitHub budget, `scope`.
+        pub fn poll_through_observing(
+            api: &dyn GitHubReviewApi,
+            scope: &str,
+            repository: &GitHubRepoKey,
+            cancellation: &CancellationToken,
+            report: impl Fn(MonitorUpdate) -> Result<(), String>,
+        ) -> Result<PollResult, String> {
+            let root = pr_status::state_root()?;
+            let result = poll_through(&root, api, scope, repository, cancellation)?;
+            Ok(report_census(result, report))
+        }
+
+        fn report_census(
+            result: PollResult,
+            report: impl Fn(MonitorUpdate) -> Result<(), String>,
+        ) -> PollResult {
             // A daemon can adopt a census from the shared cache even if another
             // process fetched the last page.
             if let Some(census) = &result.census
@@ -28,7 +51,7 @@ pub mod review_requests {
             {
                 tracing::debug!(%error, "completed review census was not reported");
             }
-            Ok(result)
+            result
         }
     }
 }

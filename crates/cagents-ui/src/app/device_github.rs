@@ -252,6 +252,8 @@ impl Cagents {
                 state.heads.clear();
                 self.repository_load.github_availability.remove(&project_id);
                 self.repository_load.review_repositories.remove(&project_id);
+                self.repository_load.review_watches.remove(&project_id);
+                self.sync_review_request_tracking();
                 if let Some(row) = self
                     .sidebar_model
                     .projects
@@ -263,7 +265,9 @@ impl Cagents {
                     row.github_status = reason;
                 }
                 self.show_device_github(project_id);
-                return self.open_pending_pull_requests(project_id);
+                let pending = self.open_pending_pull_requests(project_id);
+                let reviews = self.update_review_requests(review_request_ui::Action::Tick);
+                return Task::batch([pending, reviews]);
             }
             Err(detail) => GitHubAvailability::Failed { detail },
         };
@@ -335,16 +339,25 @@ impl Cagents {
         }
         self.show_listed_pull_requests(project_id, &availability);
         self.show_device_github(project_id);
+        self.update_review_binding(project_id, &availability, None);
         self.repository_load
             .github_availability
             .insert(project_id, availability);
         // Restored or early-opened device pull-request panes wait on this
         // availability to bind their source and open any saved PR number.
         let pending = self.open_pending_pull_requests(project_id);
+        // Marks the rows just replaced, and a pane just bound, with the
+        // review requests already known.
+        let reviews = self.update_review_requests(review_request_ui::Action::Tick);
         if again {
-            return Task::batch([avatar, pending, self.read_device_github(project_id, false)]);
+            return Task::batch([
+                avatar,
+                pending,
+                reviews,
+                self.read_device_github(project_id, false),
+            ]);
         }
-        Task::batch([avatar, pending])
+        Task::batch([avatar, pending, reviews])
     }
 
     /// Gives each of a project's checkout rows the repository its branch

@@ -685,3 +685,94 @@ fn a_transient_device_failure_backs_off_in_its_own_scope_and_recovers_on_success
     );
     assert!(polling::ready(host, false));
 }
+
+/// A device's review requests are read by its gh in its checkout, for the
+/// account signed in there, once for all of this computer's windows. An older
+/// device says to update it, and isn't asked again at once either.
+#[test]
+fn review_requests_are_the_devices_and_read_once() {
+    use cagents::github::review_requests::{Page, Viewer, shared};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Mutex;
+
+    let repository =
+        GitHubRepoKey::new("device-requests-test.invalid", None, "octo-org", "demo").unwrap();
+    let cancellation = CancellationToken::new();
+    let root = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let studio = device(Arc::new({
+        let asked = Arc::clone(&asked);
+        move |request| {
+            asked.lock().unwrap().push(request);
+            Ok(RepositoryReply::Review(Ok(
+                ReviewAnswer::ReviewRequestPage(Page {
+                    viewer: Viewer {
+                        id: "studio-account".into(),
+                        login: "octocat".into(),
+                    },
+                    entries: Vec::new(),
+                    next_cursor: None,
+                }),
+            )))
+        }
+    }));
+    let poll = |device: &DeviceReview| {
+        shared::poll_through(
+            root.path(),
+            device,
+            device.scope(),
+            &repository,
+            &cancellation,
+        )
+        .unwrap()
+    };
+    for _ in 0..2 {
+        let found = poll(&studio);
+        assert_eq!(found.error, None);
+        assert_eq!(found.scan.viewer.unwrap().id, "studio-account");
+    }
+    {
+        let asked = asked.lock().unwrap();
+        let [
+            RepositoryRequest::Review {
+                worktree,
+                operation:
+                    ReviewOperation::ReviewRequestPage {
+                        repository: read,
+                        cursor: None,
+                    },
+            },
+        ] = asked.as_slice()
+        else {
+            panic!("one page is read, once: {}", asked.len());
+        };
+        assert_eq!(worktree, Path::new("/srv/demo"));
+        assert_eq!(read, &repository);
+    }
+
+    let attempts = Arc::new(Mutex::new(0));
+    let older = DeviceReview::with_transport(
+        "/srv/demo".into(),
+        Some("attic".into()),
+        Arc::new({
+            let attempts = Arc::clone(&attempts);
+            move |_| {
+                *attempts.lock().unwrap() += 1;
+                Err(format!(
+                    "{}: unknown variant `Review`",
+                    super::super::UNREADABLE_REQUEST
+                ))
+            }
+        }),
+    );
+    for _ in 0..2 {
+        let found = poll(&older);
+        assert!(found.scan.viewer.is_none(), "never the other device's");
+        assert_eq!(
+            found.error.as_deref(),
+            Some("attic has an older cagents. Update attic to review pull requests here.")
+        );
+    }
+    assert_eq!(*attempts.lock().unwrap(), 1);
+}
