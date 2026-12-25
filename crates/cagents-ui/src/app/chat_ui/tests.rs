@@ -14448,7 +14448,7 @@ fn a_codex_agents_later_report_answers_the_message_before_it() {
     preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
     let shown = visible_text(&app, card);
     assert!(
-        shown.contains(&"Finished · gpt-5.5 · low effort".to_owned()),
+        shown.contains(&"Finished · gpt-5.5 · Low effort".to_owned()),
         "{shown:?}"
     );
     assert!(
