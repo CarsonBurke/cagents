@@ -2639,7 +2639,7 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
     let human = with_standing(status.into(), found, super::super::sessions::now_ms());
     assert_eq!(
         human,
-        "agent 1234 (claude) run 5678 Failed\nStopped by a usage limit: Claude weekly limit reached, resets 3pm\nAccount claude/system: allowance unknown\n\nActual result"
+        "agent 1234 (claude) run 5678 Failed\nStopped by a usage limit: Claude weekly limit reached, resets 3pm\nAccount claude/system: usage limit unknown\n\nActual result"
     );
     {
         let run = read_run(&human).unwrap();

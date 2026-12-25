@@ -85,7 +85,7 @@ impl<E: ProcessExecutor> Index<'_, E> {
         checkout.validate_repository(self.repository, cancellation)?;
         let _protection = checkout.protect()?;
         let refused = |outcome| Ok(Discarded::nothing_saved(outcome));
-        let mut index_lock = match checkout.lock_index() {
+        let index_lock = match checkout.lock_index() {
             Ok(lock) => lock,
             Err(reason) => return refused(rejected(reason)),
         };
@@ -286,15 +286,14 @@ impl<E: ProcessExecutor> Index<'_, E> {
     }
 
     /// Puts back the index entries a resolution replaced, unless the path or
-    /// the merge has moved on. `index_lock` is taken anew afterwards: Git
-    /// gives a lock's name to the index it publishes.
+    /// the merge has moved on.
     pub(super) fn reopen_conflict(
         &self,
         checkout: &DiscardCheckout,
         record: &ConflictRecord,
         left: Option<&str>,
         path: &RepoPath,
-        index_lock: &mut GitFileLock,
+        index_lock: &GitFileLock,
         cancellation: &CancellationToken,
     ) -> Result<(), String> {
         let root = checkout.root();
@@ -311,12 +310,10 @@ impl<E: ProcessExecutor> Index<'_, E> {
                 );
             }
         }
-        let read = || {
-            self.repository
-                .resolved_conflict(root, path, cancellation)
-                .map_err(|error| error.to_string())
-        };
-        let (staged, now) = read()?;
+        let (staged, now) = self
+            .repository
+            .resolved_conflict(root, path, cancellation)
+            .map_err(|error| error.to_string())?;
         if now.head != shown.head
             || now.operation != shown.operation
             || now.progress != shown.progress
@@ -329,10 +326,7 @@ impl<E: ProcessExecutor> Index<'_, E> {
                     .map_or("branch", |operation| operation.noun())
             ));
         }
-        let open = |staged: &Option<IndexVersion>, now: &ShownConflict| {
-            staged.is_none() && stages(now).eq(stages(shown))
-        };
-        if open(&staged, &now) {
+        if staged.is_none() && stages(&now).eq(stages(shown)) {
             // Never resolved, or opened again by an undo that was cut short.
             return Ok(());
         }
@@ -355,20 +349,7 @@ impl<E: ProcessExecutor> Index<'_, E> {
             cancellation,
         )
         .map_err(|error| error.to_string())?;
-        index_lock.publish(&index)?;
-        *index_lock = checkout.lock_index().map_err(|reason| {
-            format!("the conflict is open again, but its file wasn't put back: {reason}")
-        })?;
-        // Another Git command may have come first.
-        let (staged, now) = read()?;
-        if !open(&staged, &now) {
-            return Err(
-                "the file was staged again while its conflict was being opened, so it was left as \
-                 it is"
-                    .into(),
-            );
-        }
-        Ok(())
+        index_lock.publish(&index)
     }
 }
 

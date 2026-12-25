@@ -102,6 +102,11 @@ impl TerminalSurface {
         self.handle.has_current_attachment()
     }
 
+    /// See [`HostedTerminalHandle::attachment_expected`].
+    pub fn attachment_expected(&self) -> bool {
+        self.handle.attachment_expected()
+    }
+
     /// See [`HostedTerminalHandle::attachment_failure`].
     #[cfg(any(test, feature = "test-support"))]
     pub fn attachment_failure(&self) -> Option<String> {

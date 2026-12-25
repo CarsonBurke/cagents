@@ -554,8 +554,9 @@ fn serve_connection_inner<R: Into<Answer>>(
                 break;
             }
             // A client that resumes is answered only what it goes on with.
-            let resumable =
-                Capabilities::only(Capability::DeviceIdentity).with(Capability::TerminalTyping);
+            let resumable = Capabilities::only(Capability::DeviceIdentity)
+                .with(Capability::DaemonLeaving)
+                .with(Capability::TerminalTyping);
             let capabilities = if older.is_none() && resume.is_empty() {
                 let Ok(offer) = offer else {
                     let _ = push_error(

@@ -4581,12 +4581,7 @@ fn close_as(
                 };
                 if let Some(target) = hosted {
                     note_closer()?;
-                    // Its process can end long before this has closed it.
-                    super::unfinished::ask_agent_to_stop(host, session.id, true);
-                    super::chat::close_captured(host, target).map_err(|error| {
-                        super::unfinished::ask_agent_to_stop(host, session.id, false);
-                        error.message
-                    })?;
+                    super::chat::close_for_good(host, target).map_err(|error| error.message)?;
                 } else if super::chat::retained_actor::has_local_startup(host, session.id) {
                     note_closer()?;
                     super::chat::close_retained_native(host, session)?;
