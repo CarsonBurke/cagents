@@ -283,6 +283,17 @@ impl Reattach {
             .is_some_and(|lost| matches!(lost.step, Step::Waiting(_) | Step::Attaching(_)))
     }
 
+    /// Whether `card`'s conversation is still on its way back, or was given
+    /// up on without being told why another attempt could not work.
+    fn unresolved(&self, card: CardId) -> bool {
+        self.chats.get(&card).is_some_and(|lost| {
+            matches!(
+                lost.step,
+                Step::Waiting(_) | Step::Attaching(_) | Step::GaveUp { again: true }
+            )
+        })
+    }
+
     /// Whether `card`'s conversation waits for an attempt still to come.
     pub(super) fn waits(&self, card: CardId) -> bool {
         self.chats
@@ -502,7 +513,7 @@ impl Cagents {
                 runtime.disconnected
                     && !runtime.latest_snapshot().exited
                     && (reattach.pending(card)
-                        || ((reattach.tracks(card)
+                        || ((reattach.unresolved(card)
                             // The first start of one that only has its page
                             // yet may be what brings that service up.
                             || self.card_service_unavailable(card)
@@ -811,10 +822,10 @@ impl Cagents {
         let blocked = matches!(self.cards.get(&card),
             Some(CardRuntime::Chat(runtime)) if runtime.start_blocked.is_some());
         // The attempt reached no daemon to ask: its connection or handshake
-        // failed, or closed as it was installed while the daemon is away.
+        // failed, or closed as it was installed while its device's service is away.
         let unreached = match refused {
             Some(chat::Recovery::Unreached | chat::Recovery::Unresponsive) => true,
-            None => self.daemon_out_of_reach(),
+            None => self.card_service_out_of_reach(card),
             Some(_) => false,
         };
         let reattach = &mut self.chat_ui.reattach;
@@ -957,15 +968,12 @@ impl Cagents {
             })
             .collect::<Vec<_>>();
         due.sort_unstable_by_key(|(hidden, due, _)| (*hidden, *due));
-        // A window that speaks another protocol than the daemon cannot
+        // A window that speaks another protocol than a card's daemon cannot
         // attach to it, however often it asks. The daemon's banner says what
         // to do, and the daemon that answers after it is asked again.
-        let incompatible = matches!(
-            self.daemon_health_ui.health,
-            crate::daemon_health::State::Incompatible { .. }
-        );
         let mut tasks = Vec::new();
         for (_, _, card) in due {
+            let incompatible = self.card_service_incompatible(card);
             let session = match self.reattach_readiness(card) {
                 Readiness::Now(session) if !incompatible => session,
                 Readiness::Later if !incompatible => {
@@ -2655,6 +2663,10 @@ mod tests {
         // What the open question reads as it is drawn.
         assert!(app.chat_close_dialog_visible());
         assert_eq!(app.chat_working_session(card), Some((session, false)));
+        let text =
+            super::super::tests::texts(app.chat_close_dialog(), iced::Size::new(900.0, 980.0))
+                .join("\n");
+        assert!(text.contains("It may still be working"), "{text}");
         drop(app.update(Message::CancelChatClose));
 
         drop(app.update(Message::EndCard(card)));
@@ -2679,6 +2691,97 @@ mod tests {
         lose(&mut app, card, Instant::now());
         make_attempt(&mut app, card);
         refuse(&mut app, card, chat::Recovery::Blocked);
+        assert_eq!(app.chat_working_session(card), None);
+    }
+
+    /// Stopping the daemon on a chat's device, or speaking another protocol
+    /// than its daemon, says nothing about whether its agent stopped: closing
+    /// still asks, an open close question keeps saying it may still be working,
+    /// and a chat on another device is not dropped when this computer's service
+    /// is incompatible (#9818).
+    #[test]
+    fn a_chat_whose_device_service_stopped_or_is_incompatible_asks_and_keeps_going() {
+        // Reattaching gives up because the daemon stopped while the close
+        // question is already open: the dialog keeps its "may still be working"
+        // wording, End chat still asks, and X only takes the tab.
+        let mut app = test_app();
+        let card = live_chat(&mut app, Some("thread"));
+        let session = chat_runtime(&app, card).session.id;
+        attach_only(&mut app, card);
+        lose(&mut app, card, Instant::now());
+        drop(app.update(Message::EndCard(card)));
+        assert!(app.chat_close_asked(card));
+        make_attempt(&mut app, card);
+        refuse(&mut app, card, chat::Recovery::DaemonStopped);
+        assert!(app.chat_ui.reattach.gave_up(card));
+        assert_eq!(chat_runtime(&app, card).rejoin, Rejoin::DaemonStopped);
+        assert!(app.chat_close_dialog_visible());
+        assert_eq!(app.chat_working_session(card), Some((session, false)));
+        let text =
+            super::super::tests::texts(app.chat_close_dialog(), iced::Size::new(900.0, 980.0))
+                .join("\n");
+        assert!(text.contains("It may still be working"), "{text}");
+        drop(app.update(Message::CancelChatClose));
+
+        drop(app.update(Message::EndCard(card)));
+        assert!(app.chat_close_asked(card));
+        drop(app.update(Message::CancelChatClose));
+        app.observe_agent_activity_for_card(card, None);
+        drop(app.update(Message::CloseCard(card)));
+        assert!(app.dialogs.chat_close_confirm.is_none());
+        assert!(app.is_put_away(card));
+        assert!(
+            app.card_state(card)
+                .is_some_and(|state| state.existence.is_open())
+        );
+
+        // Primary daemon becomes incompatible: primary chat stops reattaching
+        // yet still asks on End chat and puts away on CloseCard, while a chat
+        // on another device keeps its reattach entry untouched.
+        let mut app = test_app();
+        let here = live_chat(&mut app, Some("here"));
+        let there = live_chat(&mut app, Some("there"));
+        let here_session = chat_runtime(&app, here).session.id;
+        let there_session = chat_runtime(&app, there).session.id;
+        crate::app::device_keys::place_card_on(&mut app, there, crate::app::device_keys::away());
+        let now = Instant::now();
+        lose(&mut app, here, now);
+        lose(&mut app, there, now);
+        drop(app.update(Message::DaemonHealth(Health::Incompatible {
+            since: std::time::SystemTime::now(),
+            actual: 1,
+        })));
+        let due = app.chat_ui.reattach.due(here).unwrap();
+        drop(app.pump_reattach(due));
+        assert!(!app.chat_ui.reattach.tracks(here));
+        assert!(
+            app.chat_ui.reattach.tracks(there),
+            "another device's chat is not evicted by this computer's protocol mismatch"
+        );
+        assert_eq!(app.chat_working_session(here), Some((here_session, false)));
+        assert_eq!(
+            app.chat_working_session(there),
+            Some((there_session, false))
+        );
+        drop(app.update(Message::EndCard(here)));
+        assert!(app.chat_close_asked(here));
+        drop(app.update(Message::CancelChatClose));
+        app.observe_agent_activity_for_card(here, None);
+        drop(app.update(Message::CloseCard(here)));
+        assert!(app.is_put_away(here));
+    }
+
+    /// A refusal that rules out another attempt (`Step::GaveUp { again: false }`)
+    /// is an answer rather than an outage, so closing does not ask (#9818).
+    #[test]
+    fn a_chat_given_up_with_no_retry_closes_unasked() {
+        let mut app = test_app();
+        let card = live_chat(&mut app, Some("thread"));
+        lose(&mut app, card, Instant::now());
+        make_attempt(&mut app, card);
+        refuse(&mut app, card, chat::Recovery::NotAdmitted);
+        assert!(app.chat_ui.reattach.gave_up(card));
+        assert!(!app.chat_out_of_reach(card));
         assert_eq!(app.chat_working_session(card), None);
     }
 
