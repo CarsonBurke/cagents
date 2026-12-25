@@ -558,14 +558,9 @@ pub(super) fn resume(
     let agents = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         let mut agents = store.agents(None)?;
-        let normalized = handle.trim().to_ascii_lowercase();
-        if !normalized.is_empty()
-            && !(normalized.len() == 36 && uuid::Uuid::parse_str(&normalized).is_ok())
-        {
-            for named in store.agents_named(&normalized)? {
-                if !agents.iter().any(|agent| agent.id == named.id) {
-                    agents.push(named);
-                }
+        for named in super::named_agent::lookup(&store, handle)? {
+            if !agents.iter().any(|agent| agent.id == named.id) {
+                agents.push(named);
             }
         }
         agents
@@ -1953,50 +1948,6 @@ pub(super) enum Resolved<'a> {
     Stopped(TerminalId, Option<String>),
 }
 
-/// The open agent whose exact `--name` handle is `handle`, matching
-/// `cagents send`: a unique open match resolves for any caller, a duplicate
-/// resolves to the caller's own agent when `origin` owns exactly one of them,
-/// and any remaining duplicate fails with an ambiguity error listing every
-/// matching agent ID. Whole UUIDs never match by name.
-pub(super) fn named_agent<'a>(
-    agents: &'a [Agent],
-    origin: Option<&Origin>,
-    handle: &str,
-) -> Result<Option<&'a Agent>, String> {
-    if handle.is_empty() || (handle.len() == 36 && uuid::Uuid::parse_str(handle).is_ok()) {
-        return Ok(None);
-    }
-    let mut matching: Vec<&Agent> = agents
-        .iter()
-        .filter(|agent| !agent.closed && agent.name.as_deref() == Some(handle))
-        .collect();
-    matching.sort_by_key(|agent| agent.id);
-    match matching.as_slice() {
-        [] => Ok(None),
-        [only] => Ok(Some(*only)),
-        many => {
-            let mut owned = origin.into_iter().flat_map(|origin| {
-                many.iter()
-                    .copied()
-                    .filter(move |agent| agent.origin == *origin)
-            });
-            match (owned.next(), owned.next()) {
-                (Some(only), None) => Ok(Some(only)),
-                _ => {
-                    let ids = many
-                        .iter()
-                        .map(|agent| agent.id.to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    Err(format!(
-                        "Agent name {handle:?} is ambiguous. Use an agent ID from {ids}"
-                    ))
-                }
-            }
-        }
-    }
-}
-
 /// The one conversation `handle` names among the listed provider sessions
 /// and open agents, by an open agent's `--name` handle or by session, lineage
 /// or agent ID (whole or a prefix), as `cagents send` names its recipient. A
@@ -2012,7 +1963,7 @@ pub(super) fn resolve<'a>(
     mine: impl Fn(TerminalId) -> bool,
 ) -> Result<Resolved<'a>, String> {
     let handle = handle.trim().to_ascii_lowercase();
-    let named_agent = named_agent(agents, Some(origin), &handle)?;
+    let named_agent = super::named_agent::resolve(agents, Some(origin), &handle)?;
     if named_agent.is_none() && handle.len() < MIN_ID_PREFIX {
         return Err(format!(
             "Name the session by at least {MIN_ID_PREFIX} characters of its ID"
@@ -3516,6 +3467,42 @@ mod tests {
             .unwrap(),
             Resolved::Stopped(id, _) if id == first_session
         ));
+
+        // Two open agents sharing the same name and owner are also ambiguous:
+        // resume must not pick one arbitrarily.
+        let owned_dup_agents = [
+            make_agent(
+                first_agent,
+                Some("reviewer2"),
+                parent_a.clone(),
+                first_session,
+            ),
+            make_agent(
+                second_agent,
+                Some("reviewer2"),
+                parent_a.clone(),
+                second_session,
+            ),
+        ];
+        let Err(owned_ambiguous) = resolve(
+            members.iter(),
+            &owned_dup_agents,
+            &parent_a,
+            "reviewer2",
+            |lineage| Ok(vec![lineage.0]),
+            |_| true,
+        ) else {
+            panic!("duplicate owned agent name must be ambiguous");
+        };
+        assert!(owned_ambiguous.contains("ambiguous"), "{owned_ambiguous}");
+        assert!(
+            owned_ambiguous.contains(&first_agent.to_string()),
+            "{owned_ambiguous}"
+        );
+        assert!(
+            owned_ambiguous.contains(&second_agent.to_string()),
+            "{owned_ambiguous}"
+        );
 
         // A running agent resolved by `--name` returns `Resolved::Running`.
         let running_members = [make_member(
