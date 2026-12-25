@@ -1839,6 +1839,10 @@ fn a_chat_that_waits_for_a_restart_names_the_computer_it_ran_on() {
             let incident = runtime.failure_ui.incidents.last().unwrap();
             let (tree, _) = frame(runtime.failure_view(incident), 900.0, None);
             said.extend(labels(&tree).into_iter().map(str::to_owned));
+        } else {
+            // Until this window has read what is shared, the pane says that
+            // it waits for that instead.
+            said.extend(app.blocked_failure_guidance(card));
         }
         assert!(said.contains(&restart_headline(computer)), "{said:?}");
         let guidance = restart_guidance(computer);
