@@ -1963,7 +1963,13 @@ impl Runtime {
             return false;
         }
         self.dismiss_suggestion();
-        self.replace_edited_draft(text_editor::Content::with_text(&expected.text));
+        // What is still loading into the empty draft follows it.
+        self.insert_in_draft(
+            text_editor::Content::with_text(&expected.text),
+            0,
+            attachment_draft::Side::After,
+        );
+        self.end_history_walk();
         true
     }
 
@@ -2026,6 +2032,21 @@ impl Runtime {
             None => draft_input::Mutation::Attachments,
         });
         self.set_draft(composer);
+    }
+
+    /// Adds `text` after what the composer shows, with `apart` between them.
+    /// What is still loading keeps its place.
+    pub(super) fn append_to_draft(&mut self, text: &str, apart: &str) {
+        // A recalled message is the draft from here on, so what loads into
+        // it stays too.
+        self.adopt_recalled_prompt();
+        let written = self.composer.text();
+        let apart = if written.trim().is_empty() { "" } else { apart };
+        self.insert_in_draft(
+            text_editor::Content::with_text(&format!("{written}{apart}{text}")),
+            written.len(),
+            attachment_draft::Side::Before,
+        );
     }
 
     fn set_draft(&mut self, composer: quotes::Composer) {

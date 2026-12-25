@@ -3975,6 +3975,72 @@ fn a_picture_still_loading_stays_where_a_name_or_a_question_joins_the_draft() {
     });
 }
 
+/// Nor does what the provider suggests, or asking again for what was refused,
+/// stop a picture that is still loading.
+#[test]
+fn a_picture_still_loading_stays_where_the_provider_adds_to_the_draft() {
+    let _admission = attachment_draft::test_admission();
+    chat::attachment_assets::with_test_image(|image| {
+        let token = image.reference.as_ref().unwrap().token();
+        for way in ["provider draft", "permission retry", "suggestion"] {
+            let (mut app, card, target) = live_app(Some("session"));
+            let suggestion = chat::PromptSuggestion {
+                session_id: "session".into(),
+                source: "turn".into(),
+                turn_generation: 3,
+                text: "Run the tests".into(),
+            };
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            let state = Arc::make_mut(&mut runtime.snapshot);
+            state.session_id = Some("session".into());
+            state.turn_generation = 3;
+            state.busy = false;
+            state.ready = true;
+            state.composer = Some("from the provider".into());
+            state.prompt_suggestion = Some(suggestion.clone());
+            state.permission_denials.push(chat::PermissionDenial {
+                tool_use_id: "blocked".into(),
+                tool_name: "Bash".into(),
+                tool_input: Some(r#"{"command":"git status"}"#.into()),
+                reason: "Auto denied".into(),
+                reason_type: None,
+                agent_id: None,
+            });
+            if way != "suggestion" {
+                write(&mut app, card, "look at ");
+            }
+            let ticket = app
+                .chat_runtime_mut(target)
+                .unwrap()
+                .begin_attachment_insert();
+            let (action, expected) = match way {
+                "provider draft" => (
+                    Action::AppendProviderDraft(target),
+                    format!("look at {token} \nfrom the provider"),
+                ),
+                "permission retry" => (
+                    Action::PermissionRetry(target, "blocked".into()),
+                    format!("look at {token} \n\nI authorize"),
+                ),
+                _ => (
+                    Action::AcceptSuggestion(target, suggestion),
+                    format!("Run the tests {token}"),
+                ),
+            };
+            drop(app.handle_chat_ui(action));
+            let runtime = app.chat_runtime_mut(target).unwrap();
+            assert!(ticket.active(), "{way}: the picture goes on loading");
+            assert!(
+                runtime.finish_attachment_insert(&ticket, "", vec![image.clone()]),
+                "{way}"
+            );
+            let text = runtime.composer.text();
+            assert!(text.starts_with(&expected), "{way}: {text:?}");
+            assert_eq!(runtime.attachments.len(), 1, "{way}");
+        }
+    });
+}
+
 /// A second Ctrl+Up while the first one's messages are still coming back
 /// joins it: what it brings back goes after them, whatever order the
 /// provider lets go of them in.
