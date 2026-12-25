@@ -233,7 +233,7 @@ fn a_compatible_device_is_left_alone() {
     let mut stopped = remote;
     stopped.protocol = Some(PROTOCOL_VERSION);
     assert_eq!(action(&stopped, &Daemon::Stopped), Action::Nothing);
-    stopped.protocol = Some(PROTOCOL_VERSION - 1);
+    stopped.protocol = Some(OLDEST_PROTOCOL - 1);
     assert!(matches!(
         action(&stopped, &Daemon::Stopped),
         Action::Install { .. }
@@ -385,7 +385,7 @@ fn what_the_device_cannot_run_or_should_not_get_is_refused_before_sending() {
     for daemon in [
         Daemon::Stopped,
         Daemon::Unknown("reset".into()),
-        Daemon::Speaks(PROTOCOL_VERSION - 1),
+        Daemon::Speaks(OLDEST_PROTOCOL - 1),
     ] {
         assert!(
             refusal(&OURS, &newer_cli, &daemon).contains("never downgraded"),
@@ -849,7 +849,7 @@ fn a_stopped_updated_device_must_select_the_matching_installer_build() {
     for (current, protocol, marked, pinned) in [
         (OURS.version, PROTOCOL_VERSION, true, false),
         ("0.2.4+local.old", PROTOCOL_VERSION, true, false),
-        (OURS.version, PROTOCOL_VERSION - 1, true, false),
+        (OURS.version, OLDEST_PROTOCOL - 1, true, false),
         (OURS.version, PROTOCOL_VERSION, false, false),
         (OURS.version, PROTOCOL_VERSION, true, true),
     ] {

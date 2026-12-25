@@ -1940,10 +1940,10 @@ fn failed_job_reached_its_target(
 ///
 /// An install performed under a running window - `install.sh`, a package
 /// upgrade, or this application's own updater working on behalf of a window
-/// that has since been replaced - leaves that window speaking the previous
-/// wire protocol to a daemon that already speaks the new one. Every terminal it
-/// owns then fails its handshake, and no amount of retrying can succeed,
-/// because the mismatch is between two executables rather than two processes.
+/// that has since been replaced - leaves that window an older executable. When
+/// it shares no wire protocol with the daemon either, every terminal it owns
+/// fails its handshake, and no amount of retrying can succeed, because the
+/// mismatch is between two executables rather than two processes.
 ///
 /// Unlike [`Installation`] this accepts any version string, including the
 /// `+local` builds a developer installs, since nothing here is downloaded: the

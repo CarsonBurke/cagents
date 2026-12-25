@@ -18,7 +18,7 @@ use crate::{
             DeadlineReader, DeadlineWriter, Greeting, HandshakeError, ReplyError, connect_until,
             validate_handshake,
         },
-        write_frame,
+        encoding_for, write_frame,
     },
 };
 
@@ -493,11 +493,13 @@ impl HandshakeClient {
             _ => Capabilities::default(),
         };
         let negotiates = offer != Capabilities::default();
-        if negotiates {
-            write_frame(&mut writer, &offer.with_frame(request))?;
-        } else {
-            write_frame(&mut writer, &request)?;
-        }
+        encoding_for(protocol, || {
+            if negotiates {
+                write_frame(&mut writer, &offer.with_frame(request))
+            } else {
+                write_frame(&mut writer, &request)
+            }
+        })?;
         let started = Instant::now();
         let mut reader = HandshakeReplyReader {
             reader: DeadlineReader::new(&mut self.stream, deadline),

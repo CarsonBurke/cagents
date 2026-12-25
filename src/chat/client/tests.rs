@@ -4368,6 +4368,7 @@ fn parked_codex_retry_prepares_the_exact_saved_pane_or_managed_chat() {
             ChatStream::Proven {
                 stream,
                 run: live.into(),
+                protocol: PROTOCOL_VERSION,
                 capabilities: Capabilities::only(ipc::named::ResolveExistingChat::CAPABILITY),
             },
             source.clone(),
@@ -4435,6 +4436,7 @@ fn parked_codex_restore_existing_and_older_retry_never_prepare() {
             ChatStream::Proven {
                 stream,
                 run: live.into(),
+                protocol: PROTOCOL_VERSION,
                 capabilities: Capabilities::only(ipc::named::ResolveExistingChat::CAPABILITY),
             },
             source,

@@ -6,7 +6,7 @@ use crate::user_fixture;
 use cagents::{
     agent_execution::{AUTHORITY_ENV, schedule::TOOLS_ARG, terminal_hook::HOOK_ARG},
     terminal_ipc::{
-        PROTOCOL_VERSION,
+        OLDEST_PROTOCOL, PROTOCOL_VERSION,
         any_version::{Answer, HELLO, Hello, write_any_version},
     },
 };
@@ -125,7 +125,7 @@ cat
     };
 
     // Newer than this one, and older after going back.
-    for other in [PROTOCOL_VERSION + 1, PROTOCOL_VERSION - 1] {
+    for other in [PROTOCOL_VERSION + 1, OLDEST_PROTOCOL - 1] {
         protocol.store(other, Ordering::SeqCst);
         assert_eq!(
             run(&["agent", "spawn", "-"], "the instructions"),

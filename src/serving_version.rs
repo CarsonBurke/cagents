@@ -105,7 +105,7 @@ mod tests {
             ..Hello::default()
         };
 
-        let (before, after) = (PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1);
+        let (before, after) = (OLDEST_PROTOCOL - 1, PROTOCOL_VERSION + 1);
         for (oldest, newest) in [(after, after), (after, after + 3), (before, before)] {
             assert_eq!(
                 other_cli(&hello(oldest, newest, "serving"), &own),

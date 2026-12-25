@@ -570,8 +570,8 @@ pub struct ControlClient {
     device_id: Option<crate::device::DeviceId>,
     stream: UnixStream,
     run: DaemonRun,
-    /// The envelope version this connection speaks: `PROTOCOL_VERSION`,
-    /// except for an update source admitted by `from_stream_at_source_protocol`.
+    /// The envelope version this connection speaks: the daemon's own when that
+    /// is older than `PROTOCOL_VERSION`.
     protocol: u16,
     capabilities: crate::terminal_ipc::capabilities::Capabilities,
     next_request_id: u64,
