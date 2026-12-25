@@ -731,6 +731,7 @@ mod tests {
 
     #[test]
     fn large_raster_upload_notifies_and_renders_on_retained_present() {
+        let _gpu = crate::gpu_test();
         let Some((mut renderer, redraws)) = renderer_with_signal() else {
             eprintln!("skipped: no wgpu adapter to render with");
             return;

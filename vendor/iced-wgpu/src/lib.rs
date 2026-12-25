@@ -56,6 +56,14 @@ use iced_graphics::text::Raw;
 
 pub use wgpu;
 
+/// Held by each test that opens a graphics device, for as long as it has one:
+/// the test program has crashed with several opened at once.
+#[cfg(test)]
+fn gpu_test() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 pub use engine::Engine;
 pub use layer::Layer;
 pub use primitive::Primitive;
