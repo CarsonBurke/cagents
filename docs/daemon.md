@@ -601,9 +601,10 @@ refused, and no other daemon can take the place. The supervisor starts the same
 program again, waiting longer each time daemons in a row end within a minute of
 their start. It gives up after three in a row that ended before they served, and
 whoever starts the next daemon then learns why it fails. Between two daemons the
-lease names the supervisor, so stopping the daemon then stops the supervisor
-instead, and none comes back. If the supervisor ends while a daemon serves, the
-daemon starts another.
+lease names the supervisor, so `SIGTERM` to the process it names and `cagents
+daemon stop-for-rebuild` then stop the supervisor instead, and none comes back.
+`cagents daemon stop` asks a daemon that serves, so it works again with the next
+one. If the supervisor ends while a daemon serves, the daemon starts another.
 
 A daemon that is meant to stop says so to its supervisor first: from the signal
 handler on `SIGTERM`, `SIGINT` and `SIGHUP`, before an update takes over, and

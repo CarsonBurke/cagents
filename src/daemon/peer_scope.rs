@@ -84,14 +84,14 @@ fn hosted_peer(socket: &UnixStream, peer: PeerCredentials) -> io::Result<bool> {
             "procfs is not in the daemon's PID namespace",
         ));
     }
+    let process = PinnedProcess::socket_peer(socket, peer.pid)?;
+    if process.exited()? {
+        return Err(io::ErrorKind::NotFound.into());
+    }
     // The daemon asks itself too, and nobody hosts it: its supervisor, which is
     // the parent of one that was started again, only looks like a host.
     if peer.pid == std::process::id() {
         return Ok(false);
-    }
-    let process = PinnedProcess::socket_peer(socket, peer.pid)?;
-    if process.exited()? {
-        return Err(io::ErrorKind::NotFound.into());
     }
     #[cfg(target_os = "linux")]
     if super::process_scope::in_session_scope(peer.pid)? {
