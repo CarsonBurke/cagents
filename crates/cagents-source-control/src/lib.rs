@@ -304,6 +304,14 @@ fn read_github<E: ProcessExecutor, G: ProcessExecutor>(
     branches: &[(std::path::PathBuf, String)],
     cancellation: &CancellationToken,
 ) -> GitHubRead {
+    // Before GitHub, whose answer can use up the request's time.
+    let head_repositories = cagents::github::worktree_head_repositories(
+        service,
+        branches
+            .iter()
+            .map(|(checkout, branch)| (checkout.as_path(), branch.as_str())),
+        cancellation,
+    );
     let mut availability = match service.remotes(worktree, cancellation) {
         Ok(remotes) => {
             github
@@ -314,13 +322,6 @@ fn read_github<E: ProcessExecutor, G: ProcessExecutor>(
             detail: error.to_string(),
         },
     };
-    let head_repositories = cagents::github::worktree_head_repositories(
-        service,
-        branches
-            .iter()
-            .map(|(checkout, branch)| (checkout.as_path(), branch.as_str())),
-        cancellation,
-    );
     let sources = branches
         .iter()
         .zip(head_repositories)
