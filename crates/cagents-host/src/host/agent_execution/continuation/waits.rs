@@ -1432,15 +1432,11 @@ pub(in crate::host::agent_execution) struct OutOfUsage {
 }
 
 impl OutOfUsage {
-    /// None for one that is about to go on, or that only waits for its turn
+    /// None for one whose usage is due back, or that only waits for its turn
     /// under an account it moved to, which has usage.
     fn of(wait: &LimitWait, now: u64) -> Option<Self> {
         let waits_for = wait.waits_for.as_ref()?;
-        // Usage that was back when it was last looked at; see
-        // [`Attempt::give_way`].
-        let has_usage = waits_for
-            .until_ms
-            .is_some_and(|until| until <= waits_for.seen_ms);
+        let has_usage = waits_for.until_ms.is_some_and(|until| until <= now);
         (goes_on_with_usage(wait, now) && !has_usage).then_some(Self {
             stopped_ms: wait.stopped_ms,
             until_ms: waits_for.until_ms,
