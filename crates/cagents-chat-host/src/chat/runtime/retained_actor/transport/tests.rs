@@ -4628,6 +4628,20 @@ fn connection_loss_requires_death_or_positive_authority_loss_evidence() {
         true
     ));
     assert!(!terminal_endpoint_error("timed out", true));
+    // A helper that can't read the lease for want of descriptors or memory
+    // refuses the request, and has not lost its daemon. One that finds the
+    // lease or its process gone has.
+    let lease =
+        |code| lease_result::<()>(Err(std::io::Error::from_raw_os_error(code).into())).unwrap_err();
+    for shortage in [libc::EMFILE, libc::ENFILE, libc::ENOMEM, libc::ENOBUFS] {
+        assert!(!terminal_endpoint_error(&lease(shortage), true));
+    }
+    for gone in [libc::ENOENT, libc::ESRCH, libc::EACCES] {
+        assert!(terminal_endpoint_error(&lease(gone), true));
+    }
+    let not_held = std::io::Error::other("daemon ownership is not held");
+    let error = lease_result::<()>(Err(not_held.into())).unwrap_err();
+    assert!(terminal_endpoint_error(&error, true));
 }
 
 #[test]

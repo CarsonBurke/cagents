@@ -448,7 +448,7 @@ impl Accepted {
         }
         let paths = crate::daemon::RuntimePaths::discover().map_err(|error| error.to_string())?;
         let (pid, owner) =
-            super::authority_result(crate::daemon::lease_owner_process(&paths.lock, proof))?;
+            super::lease_result(crate::daemon::lease_owner_process(&paths.lock, proof))?;
         if credentials.uid != crate::daemon::current_uid()
             || credentials.pid != pid
             || owner.started_ticks() != start
