@@ -197,6 +197,7 @@ mod kept_draft;
 pub(in crate::app) mod limit_wait;
 mod reported_reset;
 use kept_draft::ConfirmedLoss;
+pub(super) use kept_draft::KeptWork;
 use revised::Revised;
 mod held_first_send;
 mod history_resume;
@@ -4907,6 +4908,8 @@ pub(super) const PLAN_MODE: &str = chat::permission_mode::PLAN;
 /// device never received, which nothing saves.
 const UNSENT_ATTACHMENT_BLOCKER: &str =
     "An attachment hasn't reached its chat's device. Retry or discard it in that chat first.";
+/// The same of a chat without a connection, whose pane offers neither.
+const UNCONNECTED_ATTACHMENT_BLOCKER: &str = "An attachment hasn't reached its chat's device, and that chat isn't connected. Close that chat first, or reconnect it to send the attachment.";
 pub(super) use chat::compose::{COMPACT_COMMAND, PERMISSIONS_COMMAND, permissions_available};
 use chat::compose::{SlashInvocation, slash_invocation};
 

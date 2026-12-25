@@ -1088,9 +1088,7 @@ impl Cagents {
             };
         }
         self.persist();
-        if kept {
-            self.report_kept_chat_work();
-        }
+        self.report_kept_chat_work(kept);
         Task::batch([emptied, self.sync_chrome()])
     }
 
@@ -1698,7 +1696,7 @@ impl Cagents {
         // does once its conversation has reopened.
         let kept = self.keep_unsent_on_close(id);
         if let Some(card) = closed_descriptor.filter(|card| {
-            (!replacing || kept)
+            (!replacing || kept != super::chat_ui::KeptWork::Nothing)
                 && !self.terminal_close_state.proven_gone_cards.remove(&id)
                 && !self.reopen_superseded(id)
                 // Reopened, an install would download and run its script again.
@@ -1728,9 +1726,7 @@ impl Cagents {
         // keeps after all comes back as one that hasn't been closed, so
         // Close works on it again and it shows its ended shell (#3266).
         self.chat_discard(id);
-        if kept {
-            self.report_kept_chat_work();
-        }
+        self.report_kept_chat_work(kept);
         // A draft still waiting out its debounce is the last thing
         // typed into the pane; closing it is not discarding it.
         let settings = if matches!(self.cards.get(&id), Some(CardRuntime::Settings)) {

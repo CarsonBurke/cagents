@@ -25,6 +25,18 @@ fn same_queue_conversation(proof: &ConfirmedQueueSource, recipient: &chat::Sessi
         && proof.source.launch.recipe.working_directory == recipient.launch.recipe.working_directory
 }
 
+/// What was kept of a chat's unsent work, and for how long. Of several
+/// chats, the greatest speaks for all.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::app) enum KeptWork {
+    #[default]
+    Nothing,
+    /// All of it is saved with the window.
+    Saved,
+    /// Some of it is attachments a device never received, which nothing saves.
+    UntilWindowCloses,
+}
+
 /// What the reader confirmed a close discards.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::app) enum ConfirmedLoss {
@@ -185,7 +197,7 @@ impl Cagents {
     /// Keeps what `card`'s chat had not sent, as its card closes and before
     /// its runtime is dropped, less what the reader confirmed this close
     /// discards.
-    pub(in crate::app) fn keep_unsent_on_close(&mut self, card: CardId) -> bool {
+    pub(in crate::app) fn keep_unsent_on_close(&mut self, card: CardId) -> KeptWork {
         self.checkpoint_card_recovered_prompts(card);
         let session = match self.card_state(card).map(|state| &state.kind) {
             Some(CardKind::Chat(session)) => session.id,
@@ -205,14 +217,14 @@ impl Cagents {
                     && !self.chat_ui.draft_attachments.contains_key(&card)
                     && !self.chat_ui.unsent_attachments.contains_key(&card)
                 {
-                    return false;
+                    return KeptWork::Nothing;
                 }
                 let source = conversion(terminal)
                     .ok()
                     .filter(|chat| chat.launch.session_id.is_some());
                 return self.keep_chat_on_terminal_return(card, id, source);
             }
-            _ => return false,
+            _ => return KeptWork::Nothing,
         };
         // A confirmation answers for the conversation it asked about, and
         // for a blocked draft only while that draft is still blocked.
@@ -237,10 +249,11 @@ impl Cagents {
         let draft = self.draft_to_keep(card, None);
         let unsent = self.attachments_left_unsent(card);
         self.forget_archived_work(card);
-        if self.record_kept_draft(card, draft, unsent) {
+        let kept = self.record_kept_draft(card, draft, unsent);
+        if kept != KeptWork::Nothing {
             self.report_notice(TransientNotice::success(
                 Raised::Asked,
-                if self.chat_ui.kept_attachments.contains_key(&card) {
+                if kept == KeptWork::UntilWindowCloses {
                     "Unsent chat work was kept. Attachments that weren't sent are kept until this window closes. Open the automation agent again to recover it."
                 } else {
                     "Unsent chat work was saved. Open the automation agent again to recover it."
@@ -266,7 +279,7 @@ impl Cagents {
         card: CardId,
         mut draft: KeptChatDraft,
         unsent: Option<attachment_inserts::Unsent>,
-    ) -> bool {
+    ) -> KeptWork {
         match unsent.filter(|_| draft.unsent_attachments) {
             Some(unsent) => {
                 self.chat_ui.kept_attachments.insert(card, unsent);
@@ -282,7 +295,7 @@ impl Cagents {
                     .kept_chat_drafts
                     .remove(&card);
             }
-            return false;
+            return KeptWork::Nothing;
         }
         let has_work = !draft.is_empty();
         let now = unix_millis();
@@ -291,19 +304,31 @@ impl Cagents {
             .kept_chat_drafts
             .insert(card, draft);
         self.retain_kept_work(now);
-        has_work && self.durable.kept_chat_drafts.contains_key(&card)
+        if !has_work || !self.durable.kept_chat_drafts.contains_key(&card) {
+            KeptWork::Nothing
+        } else if self.chat_ui.kept_attachments.contains_key(&card) {
+            KeptWork::UntilWindowCloses
+        } else {
+            KeptWork::Saved
+        }
     }
 
     /// Lets go of the kept drafts past their bounds, and of the attachments
-    /// kept with them.
+    /// kept with them, which it says: their chats were promised them for as
+    /// long as the window is open.
     fn retain_kept_work(&mut self, now: i64) {
         let drafts = &mut Arc::make_mut(&mut self.durable).kept_chat_drafts;
         KeptChatDraft::retain_recent(drafts, now);
         let kept = &mut self.chat_ui.kept_attachments;
+        let mut lost = Vec::new();
         kept.retain(|card, _| {
-            drafts
+            let holds = drafts
                 .get(card)
-                .is_some_and(|draft| draft.unsent_attachments)
+                .is_some_and(|draft| draft.unsent_attachments);
+            if !holds {
+                lost.push(*card);
+            }
+            holds
         });
         let mut newest = kept
             .iter()
@@ -317,6 +342,7 @@ impl Cagents {
                 continue;
             }
             kept.remove(&card);
+            lost.push(card);
             if let Some(draft) = drafts.get_mut(&card) {
                 draft.unsent_attachments = false;
                 if !draft.has_saved_data() {
@@ -324,6 +350,21 @@ impl Cagents {
                 }
             }
         }
+        if lost.is_empty() {
+            return;
+        }
+        let chats = lost
+            .into_iter()
+            .map(|card| {
+                self.notice_pane_name(card)
+                    .unwrap_or_else(|| "a closed chat".to_owned())
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.report_notice(TransientNotice::warning(
+            Raised::Asked,
+            format!("Attachments that weren't sent from {chats} are no longer kept, as a window keeps only so much of closed chats. Attach them again if you still need them."),
+        ));
     }
 
     /// Follows a kept draft moved from closed card `from` to closed card `to`.
@@ -340,9 +381,9 @@ impl Cagents {
         card: CardId,
         terminal: TerminalId,
         source: Option<chat::Session>,
-    ) -> bool {
+    ) -> KeptWork {
         let Some(source) = source.or_else(|| self.chat_return_session(card)) else {
-            return false;
+            return KeptWork::Nothing;
         };
         let existing = self.terminal_return_draft(terminal, Some(&source));
         let mut draft = self.collect_unsent_work(
@@ -351,7 +392,7 @@ impl Cagents {
             existing.and_then(|origin| self.durable.kept_chat_drafts.get(&origin)),
         );
         if existing.is_none() && draft.is_empty() {
-            return false;
+            return KeptWork::Nothing;
         }
         draft.returned_terminal = Some(terminal);
         let unsent = self.attachments_left_unsent(card);
@@ -359,7 +400,7 @@ impl Cagents {
         if existing.is_none()
             && !self.save_closed_draft_origin(card, origin, source, "chat returned to terminal")
         {
-            return false;
+            return KeptWork::Nothing;
         }
         self.record_kept_draft(origin, draft, unsent)
     }
@@ -440,13 +481,18 @@ impl Cagents {
             .filter(chat::Session::is_unstarted)
             .and_then(|_| conversion(terminal).ok())
             .filter(|chat| chat.launch.session_id.is_some());
-        if self.keep_chat_on_terminal_return(card, terminal.id, started) {
+        let kept = self.keep_chat_on_terminal_return(card, terminal.id, started);
+        if kept != KeptWork::Nothing {
             // A chat that wasn't connected here held it for its pane, which
             // would hand it to whatever chat the pane shows next.
             self.forget_archived_work(card);
             self.report_notice(TransientNotice::success(
                 Raised::Background,
-                "A chat was switched to its terminal in another window. What you hadn't sent comes back when it's a chat again.",
+                if kept == KeptWork::UntilWindowCloses {
+                    "A chat was switched to its terminal in another window. What you hadn't sent comes back when it's a chat again. Attachments that weren't sent are kept until this window closes."
+                } else {
+                    "A chat was switched to its terminal in another window. What you hadn't sent comes back when it's a chat again."
+                },
             ));
         }
     }
@@ -537,15 +583,18 @@ impl Cagents {
         }
     }
 
-    pub(in crate::app) fn report_kept_chat_work(&mut self) {
-        self.report_notice(TransientNotice::success(
-            Raised::Asked,
-            if self.chat_ui.kept_attachments.is_empty() {
+    /// Says what was kept of the chats that just closed.
+    pub(in crate::app) fn report_kept_chat_work(&mut self, kept: KeptWork) {
+        let message = match kept {
+            KeptWork::Nothing => return,
+            KeptWork::Saved => {
                 "Unsent chat work kept in this window. Use Reopen closed pane or Resume chat to get it back."
-            } else {
+            }
+            KeptWork::UntilWindowCloses => {
                 "Unsent chat work kept in this window. Attachments that weren't sent are kept until it closes. Use Reopen closed pane or Resume chat to get them back."
-            },
-        ));
+            }
+        };
+        self.report_notice(TransientNotice::success(Raised::Asked, message));
     }
 
     /// Replace the original pane's last observed queue with the exact
@@ -2474,12 +2523,18 @@ mod tests {
         assert_eq!(runtime.transition_blocker(), None, "it can still switch");
         let session = runtime.session.clone();
 
+        // Without a runtime its pane has no Retry or Discard to name.
         app.chat_forget(card);
-        app.cards.insert(card, CardRuntime::Loading);
-        assert_eq!(
-            app.window_close_transient_blocker(),
-            Some(UNSENT_ATTACHMENT_BLOCKER)
-        );
+        for runtime in [
+            CardRuntime::Loading,
+            CardRuntime::Failed("no daemon".into()),
+        ] {
+            app.cards.insert(card, runtime);
+            assert_eq!(
+                app.window_close_transient_blocker(),
+                Some(UNCONNECTED_ATTACHMENT_BLOCKER)
+            );
+        }
         drop(app.open_chat_draft(card, session));
         assert_eq!(
             app.window_close_transient_blocker(),
@@ -2489,6 +2544,60 @@ mod tests {
         let target = chat_runtime(&app, card).target;
         drop(app.update(Message::ChatUi(Action::DiscardUnsentAttachments(target))));
         assert_eq!(app.window_close_transient_blocker(), None);
+
+        // Closing the chat is the way out that every pane has.
+        leave_unsent(&mut app, card, 16);
+        app.chat_forget(card);
+        app.cards
+            .insert(card, CardRuntime::Failed("no daemon".into()));
+        assert!(app.window_close_transient_blocker().is_some());
+        close(&mut app, card);
+        assert!(app.chat_ui.kept_attachments.contains_key(&card));
+        assert_eq!(app.window_close_transient_blocker(), None);
+    }
+
+    /// A chat switched to its terminal keeps them only as long as the window,
+    /// and says so. The terminal has no controls for them, so closing the
+    /// window doesn't ask for any.
+    #[test]
+    fn switching_to_the_terminal_says_how_long_unreceived_attachments_are_kept() {
+        const THREAD: &str = "68f91b66-a707-41cc-8a69-d55bc9fc1d2e";
+        for provider in [Provider::Claude, Provider::Codex] {
+            let mut app = crate::app::tests::context_inspector_test_app(false);
+            let directory = tempfile::tempdir().unwrap();
+            let card = live_chat_in(&mut app, provider, directory.path(), Some(THREAD));
+            let caption = leave_unsent(&mut app, card, 16);
+            let mut original = app.chat_return_session(card).unwrap();
+            original.launch.session_id = Some(THREAD.into());
+            let mut terminal = return_terminal(&original).unwrap();
+            let proof = original.proof.as_ref().unwrap();
+            terminal.continuity = crate::model::TerminalContinuity::Live {
+                host_session_id: proof.host_session_id.clone(),
+                boot_id: proof.boot_id.clone(),
+                host_incarnation: proof.host_incarnation.clone(),
+            };
+            drop(app.handle_chat_ui(Action::Switch(card)));
+            let target = app.chat_ui.phases[&card].target();
+            drop(app.handle_chat_ui(Action::HandoffFinished(
+                target,
+                Ok(Box::new(terminal.clone())),
+            )));
+            assert_eq!(
+                app.chat_has_parked_runtime(card),
+                provider == Provider::Codex
+            );
+            assert!(
+                app.notices.recent().any(|entry| {
+                    let said = &entry.notice.message;
+                    said.contains("Switch back to chat")
+                        && said.contains("until this window closes")
+                }),
+                "{provider:?}"
+            );
+            assert_eq!(app.parked_chat_restart_blocker(), None, "{provider:?}");
+            let origin = app.terminal_return_draft(terminal.id, None).unwrap();
+            assert_eq!(app.chat_ui.kept_attachments[&origin].caption(), caption);
+        }
     }
 
     /// Closed chats' images take only so much memory. The oldest go first,
@@ -2519,6 +2628,21 @@ mod tests {
         assert!(kept[&newer].unsent_attachments);
         assert!(!kept[&older].unsent_attachments);
         assert_eq!(kept[&older].text, "Look at these");
+        let says = |app: &Cagents, words: &str| {
+            app.notices
+                .recent()
+                .any(|entry| entry.notice.message.contains(words))
+        };
+        assert!(says(&app, "are no longer kept"));
+
+        // A chat closed with only words speaks only for itself.
+        const SAVED: &str = "kept in this window. Use Reopen closed pane";
+        assert!(!says(&app, SAVED));
+        let words = draft_chat_in(&mut app, Provider::Claude, project.path());
+        write(&mut app, words, "Only words");
+        close(&mut app, words);
+        assert!(app.chat_ui.kept_attachments.contains_key(&newer));
+        assert!(says(&app, SAVED));
     }
 
     /// Confirming the close of a chat still sending its first message

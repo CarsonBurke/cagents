@@ -982,10 +982,14 @@ impl Cagents {
         // the transition receipt independently of this UI attachment.
         let task = self.finish_chat_terminal_handoff(target.card, terminal);
         self.chat_forget(target.card);
-        if kept && !close {
+        if kept != KeptWork::Nothing && !close {
             self.report_notice(TransientNotice::success(
                 Raised::Asked,
-                "Unsent chat work kept. Switch back to chat or use Resume chat after closing the terminal.",
+                if kept == KeptWork::UntilWindowCloses {
+                    "Unsent chat work kept. Attachments that weren't sent are kept until this window closes. Switch back to chat or use Resume chat after closing the terminal."
+                } else {
+                    "Unsent chat work kept. Switch back to chat or use Resume chat after closing the terminal."
+                },
             ));
         }
         if close {

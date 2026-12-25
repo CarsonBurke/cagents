@@ -3168,8 +3168,19 @@ impl Cagents {
     pub(in crate::app) fn parked_chat_restart_blocker(&self) -> Option<&'static str> {
         self.chat_ui
             .parked
-            .values()
-            .find_map(|runtime| runtime.restart_blocker())
+            .iter()
+            .find_map(|(card, runtime)| {
+                // Switching to the terminal said how long attachments are
+                // kept, and a terminal has no controls for them.
+                let in_terminal = self
+                    .card_state(*card)
+                    .is_some_and(|state| matches!(state.kind, CardKind::Terminal(_)));
+                if in_terminal {
+                    runtime.transition_blocker()
+                } else {
+                    runtime.restart_blocker()
+                }
+            })
             .or_else(|| {
                 // An open chat between runtimes holds them for its next one.
                 self.chat_ui
@@ -3181,7 +3192,7 @@ impl Cagents {
                                 state.existence.is_open() && matches!(state.kind, CardKind::Chat(_))
                             })
                     })
-                    .then_some(UNSENT_ATTACHMENT_BLOCKER)
+                    .then_some(UNCONNECTED_ATTACHMENT_BLOCKER)
             })
     }
     /// The conversation a close of `card` would stop while it is working, or
