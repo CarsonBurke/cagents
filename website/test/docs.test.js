@@ -51,7 +51,7 @@ test("headings keep GitHub's ids, so old links find their sections", () => {
   assert.match(docs.configuration.html, /<h2 id="migrating-from-settingsjson">/);
   assert.match(docs.accounts.html, /<h2 id="antigravitys-sign-in">/);
   assert.match(docs.editor.html, /<h2 id="standalone-editor-ceditor">/);
-  assert.match(docs["work-board"].html, /<h2 id="worktrees-1">/);
+  assert.match(docs["work-board"].html, /<h2 id="candidates">/);
 });
 
 test("links between guides lead to the page that now shows the section", () => {

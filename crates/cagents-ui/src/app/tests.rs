@@ -3183,6 +3183,24 @@ fn asking_for_settings_while_its_pane_closes_brings_it_back() {
     assert!(app.reopen_utility.is_none());
 }
 
+/// The pane that comes back reads its own list: the close dropped the read
+/// that asking for it had started.
+#[test]
+fn asking_for_candidates_while_its_pane_closes_brings_back_a_pane_that_reads() {
+    let mut app = context_inspector_test_app(true);
+    drop(app.open_candidates(None));
+    let closing = app.utility_card(&CardKind::Work).unwrap();
+    drop(app.request_card_removal(closing));
+    drop(app.open_candidates(None));
+    assert_eq!(app.utility_card(&CardKind::Work), Some(closing));
+    drop(app.update(Message::CommitClose(closing)));
+    let reopened = app
+        .utility_card(&CardKind::Work)
+        .expect("the request survives the close");
+    assert_ne!(reopened, closing);
+    assert!(app.candidates_ui.reading_ticket().is_some());
+}
+
 #[test]
 fn a_restored_snapshot_keeps_one_settings_pane() {
     let panes: Vec<_> = (0..2)
@@ -20853,6 +20871,34 @@ fn only_the_discard_confirmations_own_answers_survive_the_modal_guard() {
         assert!(user_workspace_message_blocked_while_modal(
             &Message::Sidebar(action)
         ));
+    }
+}
+
+/// A dialog holds back what a person starts in Candidates, but not the pane's
+/// own clock or a close of what it has open.
+#[test]
+fn candidates_beneath_a_dialog_only_keep_time_and_close_what_is_open() {
+    use crate::candidates_ui::Action;
+    let blocked =
+        |action| user_workspace_message_blocked_while_modal(&Message::CandidatesUi(action));
+    let details = |action| Action::Work(Box::new(action));
+    for action in [
+        Action::SelectAll,
+        Action::DismissSelected,
+        Action::ProjectMenu(true),
+        details(crate::work_ui::Action::Problems(true)),
+        details(crate::work_ui::Action::Retry),
+    ] {
+        assert!(blocked(action.clone()), "{action:?}");
+    }
+    for action in [
+        Action::Tick,
+        Action::ProjectMenu(false),
+        Action::MarkedRead(Ok(())),
+        details(crate::work_ui::Action::Problems(false)),
+        details(crate::work_ui::Action::Dismiss(widget::Id::new("opener"))),
+    ] {
+        assert!(!blocked(action.clone()), "{action:?}");
     }
 }
 

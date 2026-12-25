@@ -1774,7 +1774,11 @@ impl Cagents {
         let reopen = match utility {
             Some(kind) if self.reopen_utility.as_ref() == Some(&kind) => {
                 self.reopen_utility = None;
-                self.open_utility_card(kind)
+                match kind {
+                    // The close dropped the list read for the pane asked for.
+                    CardKind::Work => self.open_candidates(None),
+                    kind => self.open_utility_card(kind),
+                }
             }
             _ => Task::none(),
         };

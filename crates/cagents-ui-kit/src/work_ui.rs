@@ -134,6 +134,12 @@ pub enum Action {
 }
 
 impl Action {
+    /// Whether this only closes the open details of what the board could not
+    /// read.
+    pub fn closes_details(&self) -> bool {
+        matches!(self, Self::Problems(false) | Self::Dismiss(_))
+    }
+
     /// Whether the action arrives without the user doing anything, so it
     /// must not count as interaction with the window.
     pub fn background(&self) -> bool {

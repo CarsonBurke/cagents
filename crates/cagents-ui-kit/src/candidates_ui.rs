@@ -421,6 +421,7 @@ impl Action {
     /// refuse.
     pub fn closes_menu(&self) -> bool {
         matches!(self, Self::ProjectMenu(false) | Self::Dismiss(_))
+            || matches!(self, Self::Work(action) if action.closes_details())
             || matches!(self, Self::Page(action) | Self::Answer(_, action) if action.closes_menu())
     }
 
