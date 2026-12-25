@@ -726,15 +726,21 @@ impl Cagents {
             } => self.jump_to_lsp_location(card, path, at, coordinates),
             InspectorAction::RestartLanguageServer(card) => {
                 let Some(doc) = self.lsp_document(card) else {
-                    if self
+                    let Some(state) = self
                         .lsp_ui
                         .contexts
-                        .get(&card)
-                        .is_some_and(|state| state.blocked_by_other_buffer)
-                    {
-                        return self.resync_lsp_document(card);
+                        .get_mut(&card)
+                        .filter(|state| state.blocked_by_other_buffer)
+                    else {
+                        return Task::none();
+                    };
+                    state.context.begin_retry();
+                    let retries = state.context.retries;
+                    let reopened = self.resync_lsp_document(card);
+                    if let Some(state) = self.lsp_ui.contexts.get_mut(&card) {
+                        state.context.continue_retry(retries);
                     }
-                    return Task::none();
+                    return reopened;
                 };
                 self.lsp_ui.manager.restart(doc);
                 if let Some(state) = self.lsp_ui.contexts.get_mut(&card) {
@@ -746,8 +752,7 @@ impl Cagents {
                     state.failure = None;
                     state.progress = None;
                     state.refresh_notice();
-                    state.context.details_open = false;
-                    state.context.restarting = true;
+                    state.context.begin_retry();
                     state.context.set_status(self.lsp_ui.manager.status(doc));
                 }
                 if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
