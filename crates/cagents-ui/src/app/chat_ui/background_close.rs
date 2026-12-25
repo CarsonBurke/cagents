@@ -4677,7 +4677,7 @@ mod tests {
         assert!(
             app.durable
                 .pending_chat_close_acknowledgements
-                .contains_key(&receipt)
+                .contains(&receipt)
         );
     }
 
