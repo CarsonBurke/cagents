@@ -87,7 +87,7 @@ print_being_built() {
 # Sets SHIP_SHA to the commit to release: COMMIT, or the newest of main whose
 # tests passed and whose files for Linux, Apple Silicon and updates are complete.
 choose_shipped() {
-    local rows verdicts released selected behind only=
+    local rows verdicts released selected behind declared only=
     local -a complete=()
     [[ -z $COMMIT ]] || only=$(commit_on_main "$COMMIT") || exit 1
     rows=$(CAGENTS_RELEASE_GITHUB_REPOSITORY=$GITHUB_REPOSITORY \
@@ -105,8 +105,14 @@ choose_shipped() {
         fail "$only cannot be released yet"
     fi
     read -r SHIP_SHA behind _ <<< "$selected"
+    declared=$VERSION
     VERSION=$(version_at "$SHIP_SHA") || exit 1
     TAG=v$VERSION
+    # Main's own version is where a ship that was interrupted looks.
+    if [[ $VERSION != "$declared" ]]; then
+        print_being_built
+        fail "$SHIP_SHA is the newest commit that can be released, and still declares $VERSION, but main declares $declared: run ship again once a commit with that version is complete"
+    fi
     printf '%s would be %s\n' "$TAG" "$(repository_git log -1 --format='%H (%s)' "$SHIP_SHA")"
     if ((behind > 0)); then
         printf 'It is %s commit(s) behind main and leaves out:\n' "$behind"
@@ -178,20 +184,30 @@ await_run() {
     done
 }
 
+# Sets DRAFT_REASON to why the draft is not ready, if it is not, asking again
+# while GitHub does not answer.
+read_draft() {
+    local failures=0
+    while DRAFT_REASON=$(draft_not_ready); [[ $DRAFT_REASON == 'cannot read '* ]]; do
+        (((failures += 1) < SHIP_POLL_LIMIT)) || fail "$DRAFT_REASON; run ship again to go on"
+        sleep "$SHIP_POLL_SECONDS"
+    done
+}
+
 # Waits for the workflow's signed draft, whose failed jobs it runs again once,
 # and publishes it as a prerelease, which nobody is offered.
 ship_draft() {
-    local reason digest
+    local digest
     local -a run=(release.yml "$TAG" push '')
     await_run "${run[@]}" '' \
         || fail "GitHub has started no release workflow run for $TAG: https://github.com/$GITHUB_REPOSITORY/actions/workflows/release.yml"
-    reason=$(draft_not_ready)
-    if [[ -n $reason ]]; then
-        gh run rerun "$RUN_ID" --failed -R "$GITHUB_REPOSITORY" >/dev/null || fail "$reason"
+    read_draft
+    if [[ -n $DRAFT_REASON ]]; then
+        gh run rerun "$RUN_ID" --failed -R "$GITHUB_REPOSITORY" >/dev/null || fail "$DRAFT_REASON"
         printf 'Running the failed jobs of the release workflow again.\n'
-        await_run "${run[@]}" "$RUN_ID $RUN_ATTEMPT" || fail "$reason"
-        reason=$(draft_not_ready)
-        [[ -z $reason ]] || fail "$reason. If the fault is in $TAG itself, give it up, and ship releases the next version: scripts/release abandon $VERSION --reason TEXT"
+        await_run "${run[@]}" "$RUN_ID $RUN_ATTEMPT" || fail "$DRAFT_REASON"
+        read_draft
+        [[ -z $DRAFT_REASON ]] || fail "$DRAFT_REASON. If the fault is in $TAG itself, give it up, and ship releases the next version: scripts/release abandon $VERSION --reason TEXT"
     fi
     step "Signed $TAG and left it as a draft"
     digest=$(published_metadata) || exit 1
@@ -202,18 +218,32 @@ ship_draft() {
 }
 
 # What FILE says the canaries of the metadata DIGEST showed: passed, failed, or
-# unfinished, which says nothing about the release. A failed one counts whatever
-# it could read of the release.
+# unfinished, which says nothing about the release. So does a file about another
+# build of the version, or about none, as from before it was published.
 canary_outcome() {
     jq -rs --arg version "$VERSION" --arg digest "$2" '
-        if length != 1 or (.[0] | (type != "object") or .version != $version) then "unfinished"
+        if length != 1 or (.[0] | (type != "object") or .version != $version or .metadata_sha256 != $digest) then "unfinished"
         else .[0] | (try [.canaries[] | {platform, to_this, from_this}] catch []) as $canaries
             | if any($canaries[]; .to_this == "failed" or .from_this == "failed") then "failed"
-            elif .metadata_sha256 == $digest
-                and ([$canaries[].platform] | sort) == ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"]
+            elif ([$canaries[].platform] | sort) == ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"]
                 and all($canaries[]; .to_this == "passed") then "passed"
             else "unfinished" end
         end' "$1" 2>/dev/null || echo unfinished
+}
+
+# Fetches what the canaries' run RUN_ID wrote down to CANARIES, asking again while
+# GitHub does not answer: a failure in it must not pass for none. A run that
+# wrote nothing leaves no file.
+fetch_canaries() {
+    local error failures=0
+    while :; do
+        rm -rf -- "${CANARIES%/*}"
+        error=$(gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -n canaries -D "${CANARIES%/*}" 2>&1 >/dev/null) && return 0
+        case $error in *'no valid artifacts found'*|*'no artifact matches'*) return 0 ;; esac
+        (((failures += 1) < SHIP_POLL_LIMIT)) \
+            || fail "cannot read what the canaries of $TAG showed (${error##*$'\n'}): $RUN_URL. Run ship again to go on"
+        sleep "$SHIP_POLL_SECONDS"
+    done
 }
 
 # Sets CANARIES to a file which says that a Linux computer and a Mac updated to
@@ -243,10 +273,8 @@ ship_canaries() {
         fi
         await_run "${run[@]}" "$after" || fail "GitHub has not started the canaries of $TAG; run ship again to go on"
         CANARIES=$SHIP_DIR/$RUN_ID-$RUN_ATTEMPT/canaries.json
-        outcome=unfinished
-        if gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -n canaries -D "${CANARIES%/*}" >/dev/null 2>&1; then
-            outcome=$(canary_outcome "$CANARIES" "$digest")
-        fi
+        fetch_canaries
+        outcome=$(canary_outcome "$CANARIES" "$digest")
         case $outcome in
             passed) step "A fresh Linux and a fresh Mac machine updated to $TAG"; return ;;
             failed) give_up_shipped "a canary could not update to it ($RUN_URL)" ;;

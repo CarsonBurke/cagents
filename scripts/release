@@ -1184,7 +1184,7 @@ bump_branch() {
 }
 
 start_next_version() {
-    local next branch worktree number body standing status=0 again=${AGAIN:-scripts/release offer $VERSION}
+    local next branch worktree declared number title body standing status=0 again=${AGAIN:-scripts/release offer $VERSION}
     next=${VERSION%.*}.$((${VERSION##*.} + 1))
     if [[ -z $ABANDON_REASON ]]; then
         BUMP_TITLE="chore(release): start $next after $TAG"
@@ -1194,29 +1194,41 @@ start_next_version() {
         standing="$TAG is given up, listed as abandoned with its summary moved on ($ABANDON_REASON)"
     fi
     repository_git fetch --quiet origin main
-    if [[ $(repository_git show origin/main:Cargo.toml | sed -n '/^\[package\]/,/^\[/{s/^version = "\([^"]*\)"$/\1/p;}') \
-            != "$VERSION" ]]; then
+    declared=$(repository_git show origin/main:Cargo.toml | sed -n '/^\[package\]/,/^\[/{s/^version = "\([^"]*\)"$/\1/p;}')
+    if [[ $declared != "$VERSION" ]]; then
+        [[ -z $ABANDON_REASON || $(repository_git show origin/main:scripts/release-metadata) == *"\"$TAG\","* ]] \
+            || fail "main declares $declared already and does not list $TAG as abandoned: add it to ABANDONED_TAGS in scripts/release-metadata, and move its summary in website/releases.json on, in a pull request"
         printf 'main no longer declares %s; it needs no version bump.\n' "$VERSION"
         return 0
     fi
     branch=release/bump-$next
-    worktree=$ROOT_DIR/.worktrees/release-bump-$next
-    number=$(gh pr list -R "$GITHUB_REPOSITORY" --head "$branch" --state open --json number --jq '.[0].number // empty') \
-        || fail "cannot look for an open pull request from $branch"
-    if [[ -n $number ]]; then
+    # One place for every checkout, or what an attempt from another one left
+    # there would keep the branch.
+    worktree=$(main_worktree)/.worktrees/release-bump-$next
+    title=$(gh pr list -R "$GITHUB_REPOSITORY" --head "$branch" --state open --json number,title \
+        --jq '.[0] // empty | "\(.number) \(.title)"') || fail "cannot look for an open pull request from $branch"
+    number=${title%% *} title=${title#* }
+    if [[ -n $number && $title == "$BUMP_TITLE" ]]; then
         printf 'Landing #%s, which starts %s.\n' "$number" "$next"
     else
-        # Anything left of an earlier attempt that opened nothing is rebuilt.
+        # Anything left of an earlier attempt that opened nothing, or that gave
+        # up a release which is offered after all, is rebuilt.
         bump_branch "$next" "$branch" "$worktree"
         body=$(printf '%s\n' \
             "$standing, so main now declares the next patch version, $next. Release bundles are prebuilt from main commits with the version those commits declare, so until this lands every main commit declares the already-tagged $VERSION and gets no usable bundle." \
             "" \
             "This is the change \`scripts/release bump $next\` makes: the five product manifests and the workspace's own \`Cargo.lock\` entries. \`scripts/release\` opens and lands this pull request itself.")
-        number=$(gh pr create -R "$GITHUB_REPOSITORY" --base main --head "$branch" \
-            --title "$BUMP_TITLE" --body "$body" | sed -n 's#.*/pull/\([0-9]*\)$#\1#p') \
-            || fail "cannot open the pull request from $branch"
-        [[ -n $number ]] || fail "cannot open the pull request from $branch"
-        printf 'Opened #%s to start %s; landing it.\n' "$number" "$next"
+        if [[ -n $number ]]; then
+            gh pr edit "$number" -R "$GITHUB_REPOSITORY" --title "$BUMP_TITLE" --body "$body" >/dev/null \
+                || fail "cannot change #$number, which started $next for another reason"
+            printf 'Made #%s again to start %s; landing it.\n' "$number" "$next"
+        else
+            number=$(gh pr create -R "$GITHUB_REPOSITORY" --base main --head "$branch" \
+                --title "$BUMP_TITLE" --body "$body" | sed -n 's#.*/pull/\([0-9]*\)$#\1#p') \
+                || fail "cannot open the pull request from $branch"
+            [[ -n $number ]] || fail "cannot open the pull request from $branch"
+            printf 'Opened #%s to start %s; landing it.\n' "$number" "$next"
+        fi
     fi
     "$ROOT_DIR/scripts/land-pr" "$number" -R "$GITHUB_REPOSITORY" || status=$?
     if ((status == 3)); then
@@ -1750,13 +1762,16 @@ offer_release() {
         prerelease)
             [[ -n $CANARIES ]] || fail "offer needs what the canaries of $VERSION showed: --canaries FILE; scripts/release publish $VERSION prints the file to fill in"
             digest=$(published_metadata) || exit 1
+            if ! jq -e 'all(.canaries[]; .from_this == "passed")' "$CANARIES" >/dev/null 2>&1; then
+                printf 'Not shown: that %s updates on to a next version on both platforms.\n' "$TAG"
+            fi
             if [[ $YES == false ]]; then
                 printf 'Offering %s makes it the update every installed cagents offers.\n' "$TAG"
                 read -r -p "Type $VERSION to offer it to everybody: " answer
                 [[ $answer == "$VERSION" ]] || fail 'not offered'
             fi
             "$ROOT_DIR/scripts/publish-release" --version "$VERSION" --offer "$digest" --canaries "$CANARIES" \
-                || fail "$TAG is not offered to everybody; once the cause is fixed, run scripts/release offer $VERSION again"
+                || fail "$TAG is not offered to everybody; once the cause is fixed, run ${AGAIN:-scripts/release offer $VERSION --canaries FILE} again"
             ;;
         published) printf '%s is no prerelease any more.\n' "$TAG" ;;
     esac
@@ -1810,7 +1825,8 @@ draft_not_ready() {
     elif [[ $status != completed ]]; then
         printf 'the release workflow run of %s is still %s: its draft is not finished yet (%s)' "$TAG" "$status" "$url"
     elif [[ $conclusion != success ]]; then
-        jobs=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs" -F per_page=100 2>/dev/null) || jobs=
+        jobs=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs" -F per_page=100 2>/dev/null) \
+            || { printf 'cannot read the jobs of the release workflow run of %s (%s)' "$TAG" "$url"; return; }
         if jq -e '
                 ([.jobs[] | select(.name == "Leave the release as a draft" and .status == "completed" and .conclusion == "success")] | length == 1)
                 and ([.jobs[] | select(.conclusion == "failure")] | length == 0)

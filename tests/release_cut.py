@@ -88,6 +88,15 @@ exit "$(cat "$FIXTURE/sentinel-status" 2>/dev/null || echo 0)"
 
 GH = r"""#!/bin/bash
 echo "$*" >> "$FIXTURE/gh.log"
+# What GitHub answers first, a line each: "HTTP …" is a failure to answer.
+early=$FIXTURE/early-$1-$2
+if [[ -s $early && $* != *release-canary.yml* ]]; then
+    read -r answer < "$early"
+    sed -i 1d "$early"
+    [[ $answer != HTTP* ]] || { echo "$answer" >&2; exit 1; }
+    printf '%s\n' "$answer"
+    exit 0
+fi
 case "$1 $2" in
     "pr create") echo "https://github.com/fixture/repository/pull/77" ;;
     "pr list") cat "$FIXTURE/open-pr" 2>/dev/null ;;
@@ -130,7 +139,7 @@ case "$1 $2" in
         jq -n --argjson id "$id" --arg title "Canary ${input#version=}" '[{databaseId: $id, attempt: 1, status: "in_progress",
             displayTitle: $title, url: "https://github.com/CarsonBurke/cagents/actions/runs/\($id)"}]' > "$FIXTURE/canary-runs" ;;
     "run download")
-        [[ -e $FIXTURE/canaries-$3.json ]] || { echo "no artifact matches any of the names" >&2; exit 1; }
+        [[ -e $FIXTURE/canaries-$3.json ]] || { echo "no artifact matches any of the names or patterns provided" >&2; exit 1; }
         mkdir -p "${@: -1}" && cp "$FIXTURE/canaries-$3.json" "${@: -1}/canaries.json" ;;
     "release download")
         version=${3#v} patterns=()
@@ -1206,7 +1215,7 @@ exec /usr/bin/git "$@"
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("#77, which starts 0.2.5, did not land; run scripts/release offer 0.2.4 again", result.stderr)
         # Run again: offered already, and the bump's pull request is open.
-        (self.root / "open-pr").write_text("77\n")
+        (self.root / "open-pr").write_text("77 chore(release): start 0.2.5 after v0.2.4\n")
         result = self.release("offer", "0.2.4")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("v0.2.4 is no prerelease any more", result.stdout)
@@ -1222,7 +1231,7 @@ exec /usr/bin/git "$@"
         self.cut_signed()
         self.git("push", "-q", "origin", "main")
         self.state("published")
-        (self.root / "open-pr").write_text("77\n")
+        (self.root / "open-pr").write_text("77 chore(release): start 0.2.5 after v0.2.4\n")
         (self.root / "land-statuses").write_text("3\n")
         # The open pull request's branch, from before main moved on.
         self.git("push", "-q", "origin", f"{self.feature}:refs/heads/release/bump-0.2.5")
@@ -1994,6 +2003,7 @@ exec /usr/bin/git "$@"
     def test_a_draft_is_rehearsed_only_once_the_workflow_has_finished_it(self):
         self.drafted()
         runs = self.root / "runs"
+        (self.root / "run-jobs-7").write_text('{"jobs": []}')
         url = "https://github.com/CarsonBurke/cagents/actions/runs/7"
         for run, said in ((f'[{{"status": "in_progress", "conclusion": "", "url": "{url}"}}]',
                            f"the release workflow run of v0.2.4 is still in_progress: its draft is not finished yet ({url})"),
@@ -2350,10 +2360,10 @@ exec /usr/bin/git "$@"
             "conclusion": "cancelled",
             "url": run_url,
         }]))
-        # Without a successful publish job (or if jobs API fails), a cancelled run is refused.
+        # A cancelled run is refused when GitHub does not say which of its jobs ran.
         refused = self.release("rehearse", "0.2.4", "--from-draft")
         self.assertNotEqual(refused.returncode, 0)
-        self.assertIn("ended cancelled", refused.stderr)
+        self.assertIn(f"cannot read the jobs of the release workflow run of v0.2.4 ({run_url})", refused.stderr)
 
         (self.root / "run-jobs-77").write_text(json.dumps({"jobs": [
             {"name": "Qualify the Apple Silicon bundle", "status": "completed", "conclusion": "cancelled"},
@@ -2494,6 +2504,7 @@ exec /usr/bin/git "$@"
                "url": "https://github.com/CarsonBurke/cagents/actions/runs/7"}
         (self.root / "runs").write_text(json.dumps([run]))
         (self.root / "rerun-runs").write_text(json.dumps([run | {"attempt": 2}]))
+        (self.root / "run-jobs-7").write_text('{"jobs": []}')
         refused = self.release("ship", "--yes")
         self.assertEqual(refused.returncode, 1)
         self.assertIn("ended failure", refused.stderr)
@@ -2503,8 +2514,13 @@ exec /usr/bin/git "$@"
 
     def test_a_canary_that_cannot_update_has_ship_give_the_version_up(self):
         _, digest = self.shippable()
-        # It says nothing of the metadata if it could not even read that.
-        self.canaries(None, 501, mac="failed", linux="not run")
+        # A run from before the release was published is about another build, or none.
+        (self.root / "canary-runs").write_text(json.dumps([{
+            "databaseId": 500, "attempt": 1, "status": "completed", "displayTitle": "Canary 0.2.4", "url": "fixture"}]))
+        self.canaries(None, 500, mac="failed", linux="failed")
+        self.canaries(digest, 501, mac="failed", linux="not run")
+        # A failure to fetch the result is not one to find it.
+        (self.root / "early-run-download").write_text("no artifact matches any of the names or patterns provided\nHTTP 502\n")
         result = self.release("ship", "--yes")
         self.assertEqual(result.returncode, 1)
         self.assertIn("v0.2.4 stays a prerelease that nobody is offered: a canary could not update to it "
@@ -2517,6 +2533,76 @@ exec /usr/bin/git "$@"
         self.assertIn('version = "0.2.5"', show("Cargo.toml"))
         self.assertRegex(show("scripts/release-metadata"), r'# a canary could not update to it[^"]*"v0\.2\.4",\n}\)')
         self.assertEqual([entry["tag"] for entry in json.loads(show("website/releases.json"))], ["v0.2.5"])
+        self.assertEqual(sum(line.startswith("workflow run") for line in self.log("gh.log")), 1)
+
+        # That did not land, and the canaries, run again, pass: the same pull request no longer gives it up.
+        (self.root / "open-pr").write_text("77 chore(release): start 0.2.5, abandoning v0.2.4\n")
+        result = self.release("ship", "--canaries", self.canaries(digest))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Not shown: that v0.2.4 updates on to a next version on both platforms.", result.stdout)
+        edited = next(line for line in self.log("gh.log") if line.startswith("pr edit"))
+        self.assertIn("pr edit 77 -R CarsonBurke/cagents --title chore(release): start 0.2.5 after v0.2.4", edited)
+        self.assertNotIn('"v0.2.4",', show("scripts/release-metadata"))
+        self.assertEqual([entry["tag"] for entry in json.loads(show("website/releases.json"))], ["v0.2.4"])
+
+    def test_ship_waits_until_github_shows_what_it_was_asked_for(self):
+        _, digest = self.shippable()
+        self.canaries(digest, 501)
+        run = {"databaseId": 7, "attempt": 1, "status": "completed", "conclusion": "cancelled", "displayTitle": "Release", "url": "its page"}
+        # No run right after the push, then no answer, then the run; and once its
+        # failed jobs were started again, at first still the attempt before.
+        ended, again = json.dumps([run]), json.dumps([run | {"attempt": 2, "status": "in_progress"}])
+        (self.root / "early-run-list").write_text("\n".join(
+            ["[]", "HTTP 502", ended, ended, ended, "HTTP 502", ended, again]) + "\n")
+        (self.root / "rerun-runs").write_text(json.dumps([run | {"attempt": 2, "conclusion": "success"}]))
+        (self.root / "run-jobs-7").write_text(json.dumps({"jobs": [{"name": "Sign", "status": "completed", "conclusion": "cancelled"}]}))
+        result = self.release("ship", "--yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sum(line.startswith("run rerun 7 --failed") for line in self.log("gh.log")), 1)
+        self.assertEqual((self.root / "early-run-list").read_text(), "")
+
+    def test_a_draft_whose_run_cannot_be_read_is_not_made_again(self):
+        self.shippable()
+        run = {"databaseId": 7, "attempt": 1, "status": "completed", "conclusion": "cancelled", "displayTitle": "Release", "url": "its page"}
+        (self.root / "runs").write_text(json.dumps([run]))
+        refused = self.release("ship", "--yes")
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("cannot read the jobs of the release workflow run of v0.2.4 (its page); run ship again to go on", refused.stderr)
+        self.assertFalse(any(line.startswith("run rerun") for line in self.log("gh.log")))
+
+    def test_the_next_version_starts_from_any_checkout_after_an_interruption(self):
+        sha, digest = self.shippable()
+        self.canaries(digest, 501)
+        (self.root / "early-pr-create").write_text("HTTP 502\n")
+        broken = self.release("ship", "--yes")
+        self.assertEqual(broken.returncode, 1)
+        self.assertIn("cannot open the pull request from release/bump-0.2.5", broken.stderr)
+        self.assertTrue((self.repo / ".worktrees/release-bump-0.2.5").exists())
+        # Main's tooling moved meanwhile, so ship goes on in its own worktree.
+        (self.repo / "scripts/release-notice").write_text("new\n")
+        self.commit("chore(release): change the tooling")
+        self.git("push", "-q", "origin", "main")
+        self.git("checkout", "-q", "--detach", sha)
+        result = self.release("ship")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Going on with the release tooling of main", result.stdout)
+        self.assertIn("land-pr 77 -R CarsonBurke/cagents", self.log("calls.log"))
+
+    def test_ship_releases_only_the_version_main_declares(self):
+        self.qualified({self.fix: True})
+        manifest = self.repo / "Cargo.toml"
+        manifest.write_text(manifest.read_text().replace('version = "0.2.4"', 'version = "0.3.0"'))
+        self.commit("chore(release): start 0.3.0")
+        self.git("push", "-q", "origin", "main")
+        refused = self.release("ship", "--yes")
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("still declares 0.2.4, but main declares 0.3.0", refused.stderr)
+        self.assertEqual(self.git("tag", "--list", "v0.2.4", cwd=self.origin), "")
+        # Nor does giving a version up that main has left behind pass for done.
+        self.git("push", "-q", "origin", f"{self.fix}:refs/tags/v0.2.4")
+        gave_up = self.release("abandon", "0.2.4", "--reason", "It never started.", "--yes")
+        self.assertEqual(gave_up.returncode, 1)
+        self.assertIn("main declares 0.3.0 already and does not list v0.2.4 as abandoned", gave_up.stderr)
 
     def test_canaries_that_did_not_finish_say_nothing_about_the_release(self):
         _, digest = self.shippable()
