@@ -1240,6 +1240,8 @@ thread_local! {
     /// Whether the last press a [`notes_input`] surface saw was the
     /// pointer's or a finger's rather than a key's.
     static POINTER_PRESSED_LAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`pointer_presses`].
+    static POINTER_PRESSES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Whether the pointer pressed or moved since the last key: see
     /// [`pointer_used_last`].
     static POINTER_USED_LAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1413,6 +1415,12 @@ pub fn pointer_pressed_last() -> bool {
     POINTER_PRESSED_LAST.get()
 }
 
+/// A count that every press of the pointer's or a finger's moves on, so that
+/// one kept from earlier tells whether there has been a press since.
+pub fn pointer_presses() -> u64 {
+    POINTER_PRESSES.get()
+}
+
 /// Whether the pointer has pressed or moved since the last key a
 /// [`notes_input`] surface saw, so that focus arriving now is the pointer's
 /// doing: a press, or its motion into a pane that focus follows it to.
@@ -1424,6 +1432,7 @@ pub fn pointer_used_last() -> bool {
 /// outside still means the reader has the pointer in hand.
 fn note_pointer_press() {
     POINTER_PRESSED_LAST.set(true);
+    POINTER_PRESSES.set(POINTER_PRESSES.get().wrapping_add(1));
     POINTER_USED_LAST.set(true);
     KEY_PRESSED_CONTROL.set(None);
     FOCUS_STEPPED_LAST.set(false);

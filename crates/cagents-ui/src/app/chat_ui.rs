@@ -4729,8 +4729,9 @@ pub(super) struct Runtime {
     /// last said.
     keyboard_card: Option<(u64, request_keys::CardFocus)>,
     /// Until when the composer ignores Enter and Escape: see
-    /// [`request_keys::SECOND_PRESS`].
-    composer_rests: std::cell::Cell<Option<Instant>>,
+    /// [`request_keys::SECOND_PRESS`]. With the count of the pointer's presses
+    /// then, as the next press ends it sooner.
+    composer_rests: std::cell::Cell<Option<(Instant, u64)>>,
     commands: commands::Commands,
     next_command: u64,
     disconnected: bool,
