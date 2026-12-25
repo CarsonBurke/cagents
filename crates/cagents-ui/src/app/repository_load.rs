@@ -256,31 +256,50 @@ pub(super) fn discover_checkout_error(
             cause,
         ),
         DiscoverError::InspectPath { path, error } => {
-            RepositoryLoadError::with_cause(uninspected_path(&path, &shown, &error), cause)
+            let folder = path.parent().unwrap_or(&path);
+            RepositoryLoadError::with_cause(uninspected_folder(folder, &shown, &error), cause)
         }
         DiscoverError::ResolveGitDirectory { key, error } => RepositoryLoadError::with_cause(
-            uninspected_path(Path::new(&key), &shown, &error),
+            uninspected_folder(Path::new(&key), &shown, &error),
             cause,
         ),
     }
 }
 
-/// Why `path`, which Git needs for the project at `shown`, couldn't be read.
-/// Names the checkout it belongs to, which may be around the selected folder.
-/// The path itself (`HEAD`, `objects`, `refs`, `.git`) is for the cause.
-fn uninspected_path(path: &Path, shown: &str, error: &std::io::Error) -> String {
-    let checkout = path
-        .ancestors()
-        .find(|ancestor| ancestor.file_name().is_some_and(|name| name == ".git"))
-        .map(|metadata| display_path(crate::workspace_model::primary_checkout(metadata)));
-    let closed = checkout.as_deref().unwrap_or(shown);
+/// Why something that Git needs in `folder` couldn't be read, for the project
+/// at `shown`. The path itself (`HEAD`, `objects`, `refs`) is for the cause.
+fn uninspected_folder(folder: &Path, shown: &str, error: &std::io::Error) -> String {
+    let closed = display_path(repository_folder(folder));
     match error.kind() {
-        _ if kept_out_by_mac(error) => allow_on_mac(closed),
+        _ if kept_out_by_mac(error) => allow_on_mac(&closed),
         std::io::ErrorKind::PermissionDenied => format!(
             "Your account isn't allowed to read all of {closed}. Change its permissions, then try again."
         ),
         _ => unread_repository(shown),
     }
+}
+
+/// The folder a person knows the repository by that keeps metadata in
+/// `folder`: the checkout around a `.git`, or else the Git directory, such as a
+/// bare repository's, rather than what it keeps for one linked worktree.
+fn repository_folder(folder: &Path) -> &Path {
+    if let Some(metadata) = folder
+        .ancestors()
+        .find(|ancestor| ancestor.file_name().is_some_and(|name| name == ".git"))
+    {
+        return crate::workspace_model::primary_checkout(metadata);
+    }
+    folder
+        .parent()
+        .filter(|worktrees| {
+            worktrees
+                .file_name()
+                .is_some_and(|name| name == "worktrees")
+        })
+        .and_then(Path::parent)
+        // A project can be in a folder of that name too.
+        .filter(|repository| repository.join("HEAD").symlink_metadata().is_ok())
+        .unwrap_or(folder)
 }
 
 /// The command Git gives, quoted for a shell, to read a folder another user

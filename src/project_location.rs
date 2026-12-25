@@ -324,12 +324,7 @@ const REPOSITORY_ENTRIES: [&str; 6] = [
 /// enter. It need not list one.
 fn refused(path: &Path) -> Option<io::Error> {
     match fs::metadata(path) {
-        Ok(entry) if entry.is_dir() => entry_refused(path).or_else(|| {
-            // macOS lets a protected folder be entered, but not listed.
-            fs::read_dir(path).err().filter(|error| {
-                cfg!(target_os = "macos") && error.raw_os_error() == Some(libc::EPERM)
-            })
-        }),
+        Ok(entry) if entry.is_dir() => entry_refused(path),
         Ok(entry) if entry.is_file() => fs::File::open(path).err().filter(is_refusal),
         // Opening a pipe would wait for its writer.
         Ok(_) => None,

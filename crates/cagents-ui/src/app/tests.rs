@@ -21870,7 +21870,7 @@ fn repository_discovery_failures_keep_raw_causes_out_of_inline_reasons() {
     assert!(!notice.message.contains("fatal:"));
 
     // InspectPath errors keep internal Git probe paths (HEAD/objects/refs) out
-    // of the inline summary and strip a trailing `.git` segment.
+    // of the inline summary, which names the folder they are in.
     let inspect = repository_load::discover_checkout_error(
         Path::new("/tmp/broken/.git"),
         crate::project_location::DiscoverError::InspectPath {
@@ -21880,7 +21880,7 @@ fn repository_discovery_failures_keep_raw_causes_out_of_inline_reasons() {
     );
     assert_eq!(
         inspect.summary,
-        "Your account isn't allowed to read all of /tmp/broken. Change its permissions, then try again."
+        "Your account isn't allowed to read all of /tmp/parent. Change its permissions, then try again."
     );
     assert!(!inspect.summary.contains("HEAD"));
     assert!(!inspect.summary.contains(".git"));
@@ -21958,6 +21958,64 @@ fn a_closed_project_names_its_permissions_instead_of_git() {
                 display_path(&project)
             )
         );
+    }
+}
+
+/// The worktree is open, so its own permissions are not the ones to change.
+#[test]
+fn a_closed_bare_repository_is_named_instead_of_its_worktree() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if crate::daemon::current_uid() == 0 {
+        // Root reads everything.
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let (bare, worktree) = (root.join("b.git"), root.join("worktree"));
+    let private = bare.join("worktrees/worktree");
+    for directory in [
+        &worktree,
+        &private,
+        &bare.join("objects"),
+        &bare.join("refs"),
+    ] {
+        std::fs::create_dir_all(directory).unwrap();
+    }
+    for (file, content) in [
+        (bare.join("HEAD"), "ref: refs/heads/main\n".to_owned()),
+        (bare.join("config"), "[core]\n\tbare = true\n".to_owned()),
+        (private.join("HEAD"), "ref: refs/heads/topic\n".to_owned()),
+        (private.join("commondir"), "../..\n".to_owned()),
+        (
+            private.join("gitdir"),
+            format!("{}\n", worktree.join(".git").display()),
+        ),
+        (
+            worktree.join(".git"),
+            format!("gitdir: {}\n", private.display()),
+        ),
+    ] {
+        std::fs::write(file, content).unwrap();
+    }
+    let expected = format!(
+        "Your account isn't allowed to read all of {}. Change its permissions, then try again.",
+        display_path(&bare)
+    );
+    for closed in [
+        bare.join("objects"),
+        bare.join("config"),
+        private.join("HEAD"),
+        private.join("commondir"),
+    ] {
+        let open = std::fs::metadata(&closed).unwrap().permissions();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let found = crate::project_location::discover_checkout(&worktree);
+        std::fs::set_permissions(&closed, open).unwrap();
+        let error = repository_load::discover_checkout_error(&worktree, found.unwrap_err());
+        assert_eq!(error.summary, expected, "{}", closed.display());
+        let cause = error.cause.unwrap();
+        assert!(cause.contains(&*closed.to_string_lossy()), "{cause}");
     }
 }
 
