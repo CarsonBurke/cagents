@@ -941,8 +941,15 @@ seeded_home_identity() {
 save_seed() {
     require_task_path HOME "$fixture"
     require_fixture_environment
+    # Copied whole before it takes the place of the last one: a start restores
+    # whatever is there, so a copy cut short by a full disk must not be.
+    rm -rf -- "$seed.new"
+    cp -a --reflink=auto -- "$fixture" "$seed.new" || {
+        rm -rf -- "$seed.new"
+        die 'could not save the fixture; any seed saved before is still there'
+    }
     rm -rf -- "$seed" "$seed_home"
-    cp -a --reflink=auto -- "$fixture" "$seed"
+    mv -T -- "$seed.new" "$seed"
     seeded_home_identity >"$seed_home"
 }
 
@@ -2635,6 +2642,8 @@ print(width)
             "$(cat "$state/width")" "$(magick identify -format '%wx%h' "$task/raw/$side-$name.webp")"
     } >"$manifest.new"
     mv -- "$manifest.new" "$manifest"
+    # What `--remote pair`, which empties this first, says it took.
+    printf '%s\n' "$side-$name.webp" >>"$state/taken"
     # Early word of an identity in the capture, from this host's OCR; the
     # check that refuses it is the one before publishing.
     /usr/bin/python3 -I "$tool_root/scripts/pr-screenshots" scan --warn "$task/raw/$side-$name.webp" >&2 || true

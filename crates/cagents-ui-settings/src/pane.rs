@@ -537,7 +537,7 @@ fn default_account_choice<'a>(
 ) -> Setting<'a, Action> {
     use agent::Provider;
 
-    // The group says how the choice works; only an exception is said here.
+    // Only what differs from the other agents is said here.
     let detail = if provider == Provider::Antigravity {
         "Open chats keep their account when it runs out."
     } else {
@@ -863,27 +863,20 @@ vec![settings_group("", "", fields),            settings_group(
             )]
         }
         SettingsCategory::Accounts => {
-            let mut settings: Vec<Setting<'a, Action>> = context
+            let defaults: Vec<Setting<'a, Action>> = context
                 .accounts
                 .iter()
                 .filter(|(_, choices)| !choices.is_empty())
                 .map(|(provider, choices)| default_account_choice(*provider, choices))
                 .collect();
-            let explanation = if settings.is_empty() {
-                ""
+            // The choices say the rest. That a chosen account is not used
+            // strictly shows nowhere else, and matters once there are others
+            // to stand in for it.
+            let explanation = if context.accounts.iter().any(|(_, choices)| choices.len() > 1) {
+                "When the account you choose runs out, another stands in until it’s back."
             } else {
-                "Automatic picks by what each account has left, and moves to another when one runs out. An account you choose comes first, and others stand in only while it is out. A project can choose its own, and keeps to it."
+                ""
             };
-            settings.push(
-                setting_field(
-                    "All accounts",
-                    "Sign in, rename or remove accounts, and compare what each has left.",
-                    ui_controls::button::secondary("Open Accounts")
-                        .on_press(Action::OpenAccounts)
-                        .into(),
-                )
-                .keywords("manage accounts add login"),
-            );
             let providers = context
                 .providers
                 .iter()
@@ -906,9 +899,23 @@ vec![settings_group("", "", fields),            settings_group(
                 settings_group(
                     "New chats use",
                     explanation,
-                    settings,
+                    defaults,
                 )
-                .keywords("default accounts"),
+                .keywords("default accounts automatic picks what is left runs out project"),
+                settings_group(
+                    "",
+                    "",
+                    vec![
+                        setting_field(
+                            "Add, rename or remove accounts",
+                            "",
+                            ui_controls::button::secondary("Open Accounts")
+                                .on_press(Action::OpenAccounts)
+                                .into(),
+                        )
+                        .keywords("all default manage sign in login compare what is left"),
+                    ],
+                ),
                 settings_group(
                     "Usage limits",
                     "",
@@ -923,10 +930,10 @@ vec![settings_group("", "", fields),            settings_group(
                 ),
                 settings_group(
                     "Agents",
-                    "One you turn off is no longer offered or checked. Its open chats keep running.",
+                    "Open chats keep running when you turn one off.",
                     providers,
                 )
-                .keywords("providers"),
+                .keywords("providers offered checked"),
             ]
         }
         SettingsCategory::Projects => {
@@ -1702,7 +1709,7 @@ fn save_status<'a>(
             .into()
     };
     Some(match feedback? {
-        SettingsFeedback::Saved => design::caption(SAVED).into(),
+        SettingsFeedback::Saved => design::announced(design::caption(SAVED)).into(),
         SettingsFeedback::Pending => design::caption(SAVING).into(),
         SettingsFeedback::Invalid => refused_text(match refused {
             1 => "1 setting not saved".to_owned(),
@@ -3861,6 +3868,57 @@ mod keyboard_table_tests {
             let says = |words: &str| found.1.iter().any(|(text, _)| text.contains(words));
             let stays = provider == agent::Provider::Antigravity;
             assert_eq!(says("Open chats keep their account"), stays);
+        }
+    }
+
+    /// The choices speak for themselves, so the page says only that another
+    /// account stands in for a chosen one, once there is another. A search
+    /// for what it no longer says still finds each row.
+    #[test]
+    fn default_accounts_say_only_what_the_choices_cannot() {
+        let settings = AppSettings::default();
+        let draft = SettingsDraft::from_settings(&settings);
+        let invalid = HashMap::new();
+        let mut context = test_context(&invalid, DictationSettings::default());
+        let choices = |count: usize| {
+            (0..count)
+                .map(|index| DefaultChoice {
+                    id: account::Account::system(agent::Provider::Claude).id(),
+                    label: format!("Account {index}"),
+                    standing: None,
+                    selected: false,
+                })
+                .collect::<Vec<_>>()
+        };
+        let shown = |context: &SettingsContext<'_>, query: &str| {
+            settings_category_controls(SettingsCategory::Accounts, &draft, context, false)
+                .into_iter()
+                .filter_map(|group| group.view("Accounts", query))
+                .count()
+        };
+        let detail = |context: &SettingsContext<'_>| {
+            settings_category_controls(SettingsCategory::Accounts, &draft, context, false)
+                .into_iter()
+                .find(|group| group.title() == "New chats use")
+                .map(|mut group| group.untitled())
+                .unwrap()
+        };
+        context.accounts = vec![(agent::Provider::Claude, choices(1))];
+        assert_eq!(detail(&context), "");
+        context.accounts = vec![(agent::Provider::Claude, choices(2))];
+        assert_eq!(
+            detail(&context),
+            "When the account you choose runs out, another stands in until it’s back."
+        );
+        for query in [
+            "automatic",
+            "project account",
+            "all accounts",
+            "sign in",
+            "compare",
+            "offered",
+        ] {
+            assert!(shown(&context, query) > 0, "{query:?} finds nothing");
         }
     }
 

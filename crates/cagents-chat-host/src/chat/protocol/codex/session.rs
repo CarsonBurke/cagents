@@ -1181,6 +1181,95 @@ impl Codex {
         )
     }
 
+    /// Whether a message has nothing to wait for: no work, and no queue that
+    /// it would go ahead of.
+    pub(super) fn nothing_ahead(&self) -> bool {
+        !self.activity.is_busy()
+            && !self.compaction_pending()
+            && self.submissions.next_queued().is_none()
+            && !self.pending.values().any(|pending| {
+                matches!(
+                    pending,
+                    Pending::QueueAdd | Pending::QueueStart | Pending::QueueList
+                )
+            })
+    }
+
+    pub(super) fn stop_queue(&mut self) {
+        self.stopped = Some(Stopped {
+            after: self.next_id,
+            written: Vec::new(),
+        });
+    }
+
+    /// Codex took up `request`, which starts a turn, and goes on to its queue
+    /// after that one, unless a stop has been asked for since.
+    pub(super) fn turn_taken_up(&mut self, request: &Value) {
+        let number = request
+            .as_str()
+            .and_then(|id| id.strip_prefix("cagents-")?.parse::<u64>().ok());
+        if let Some(stopped) = &self.stopped
+            && number.is_some_and(|number| number > stopped.after)
+        {
+            self.stopped = None;
+        }
+    }
+
+    pub(super) fn queue_after_turn(&mut self, interrupted: bool, step: &mut Step) {
+        if interrupted {
+            if self.stopped.is_none() {
+                self.stop_queue();
+            }
+            self.read_stopped_queue(step);
+        } else if !self
+            .pending
+            .values()
+            .any(|pending| matches!(pending, Pending::GoalStop { .. }))
+        {
+            // A goal can have begun another turn, which such a stop is for.
+            self.stopped = None;
+        }
+    }
+
+    /// Reads the queue, to start it if a message was written since the stop.
+    pub(super) fn read_stopped_queue(&mut self, step: &mut Step) {
+        if self
+            .stopped
+            .as_ref()
+            .is_some_and(|stopped| !stopped.written.is_empty())
+            && let Err(error) = self.read_queue(step)
+        {
+            tracing::debug!(%error, "Could not read the queue to start after a stop");
+        }
+    }
+
+    /// Starts the queue if it holds a message written since the stop, now
+    /// that all of it is listed. Codex goes on to the rest after that turn.
+    fn start_stopped_queue(&mut self, step: &mut Step) -> Result<(), String> {
+        let Some(stopped) = &self.stopped else {
+            return Ok(());
+        };
+        if self.activity.is_busy()
+            || !self.submissions.queued_any(&stopped.written)
+            // Once answered, the queue is read again or a turn is stopped.
+            || self.pending.values().any(|pending| {
+                matches!(
+                    pending,
+                    Pending::QueueStart | Pending::QueueDelete(_) | Pending::GoalStop { .. }
+                )
+            })
+        {
+            return Ok(());
+        }
+        let id = self.submissions.next_queued().map(str::to_owned);
+        self.call(
+            step,
+            "thread/queue/start",
+            json!({"threadId":self.thread,"queuedSubmissionId":id}),
+            Pending::QueueStart,
+        )
+    }
+
     pub(super) fn queue_page(&mut self, result: &Value, step: &mut Step) -> Result<(), String> {
         for entry in array(result, "data")? {
             if self.queue_listing.len() >= chat::QueuedMessage::LIMIT {
@@ -1320,6 +1409,7 @@ impl Codex {
             step.events
                 .push(Event::QueueChanged(std::mem::take(&mut self.queue_listing)));
             self.tell_blocked_messages(step)?;
+            self.start_stopped_queue(step)?;
         }
         Ok(())
     }
@@ -2700,6 +2790,12 @@ impl Codex {
                 .is_some();
         step.writes
             .push(json!({"id":request.frame["id"],"result":result}));
+        // Codex stops the turn that asked for it, as for a Stop.
+        if result["decision"] == "cancel"
+            && request.frame["params"]["threadId"].as_str() == self.thread.as_deref()
+        {
+            self.stop_queue();
+        }
         self.requests.remove(&id);
         step.events.push(Event::RequestResolved { id });
         Ok(())
