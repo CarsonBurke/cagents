@@ -5376,6 +5376,126 @@ fn choosing_another_command_or_input_asks_for_consent_again() {
     );
 }
 
+/// Saving an automation unchanged takes the folder now at its path, also when
+/// its command was reworded since it was last saved.
+#[test]
+fn a_reworded_command_does_not_keep_a_replaced_folder_from_being_confirmed() {
+    let (mut registry, _directory, definition) = fixture();
+    let (automation, command) = runs_a_command(
+        &mut registry,
+        definition,
+        saved_command("Tidy the {{input}}", Some("Part")),
+        Some("parser"),
+    );
+    registry
+        .edit_command(
+            Uuid::new_v4(),
+            command.id,
+            command.revision,
+            saved_command("Tidy only the {{input}}", Some("Part")),
+        )
+        .unwrap();
+    let replaced = crate::automations::DirectoryIdentity {
+        inode: test_identity().inode + 1,
+        ..test_identity()
+    };
+    let confirmed = registry
+        .edit_automation(
+            automation.id,
+            automation.revision,
+            automation.definition.clone(),
+            200,
+            replaced.clone(),
+        )
+        .unwrap();
+    assert_eq!(confirmed.target_identity, replaced);
+    assert_eq!(confirmed.execution_revision, confirmed.revision);
+    assert!(!confirmed.enabled, "another folder asks for consent again");
+}
+
+/// A run started by hand is agreed to with what its command said then. If the
+/// command changes while the run waits, nothing starts, and the automation
+/// stays on for its next one.
+#[test]
+fn a_run_by_hand_that_waited_does_not_start_on_a_changed_command() {
+    use crate::host::automations::precheck::Outcome;
+    for changed in [false, true] {
+        let (mut registry, _directory, mut definition) = fixture();
+        definition.precheck = Some(crate::automations::Precheck {
+            command: "true".into(),
+            timeout_seconds: 5,
+        });
+        let (automation, command) = runs_a_command(
+            &mut registry,
+            definition,
+            saved_command("Tidy up", None),
+            None,
+        );
+        let claim = run_by_hand(&mut registry, automation.id, 200);
+        assert_eq!(claim.firing.state, FiringState::Prechecking);
+        assert_eq!(claim.firing.agreed_command, Some(command.revision));
+        if changed {
+            registry
+                .edit_command(
+                    Uuid::new_v4(),
+                    command.id,
+                    command.revision,
+                    saved_command("Rewrite everything", None),
+                )
+                .unwrap();
+        }
+        let accepted = registry
+            .finish_automation_precheck(claim.firing.id, Outcome::Passed, 300)
+            .unwrap();
+        assert_eq!(accepted.is_none(), changed);
+        let firing = registry.automation_firing(claim.firing.id).unwrap();
+        let after = registry.automation(automation.id).unwrap();
+        assert!(after.enabled);
+        if changed {
+            assert_eq!(firing.state, FiringState::Failed);
+            let why = firing.diagnostic.unwrap();
+            assert!(why.contains("was changed while this run waited"), "{why}");
+            assert_eq!(after.active_firing, None);
+        }
+    }
+}
+
+/// An answer kept by whoever saves without naming its question stays the
+/// answer to the one it was given for.
+#[test]
+fn an_answer_kept_in_an_edit_stays_with_its_question() {
+    let (mut registry, _directory, definition) = fixture();
+    let (automation, command) = runs_a_command(
+        &mut registry,
+        definition,
+        saved_command("Look at {{input}}", Some("Branch")),
+        Some("main"),
+    );
+    registry
+        .edit_command(
+            Uuid::new_v4(),
+            command.id,
+            command.revision,
+            saved_command("Delete {{input}}", Some("Branch to delete")),
+        )
+        .unwrap();
+    let mut edited = automation.definition.clone();
+    edited.name = "Look daily".into();
+    edited.command.as_mut().unwrap().question = None;
+    let edited = registry
+        .edit_automation(
+            automation.id,
+            automation.revision,
+            edited,
+            200,
+            test_identity(),
+        )
+        .unwrap();
+    let choice = edited.definition.command.as_ref().unwrap();
+    assert_eq!(choice.question.as_deref(), Some("Branch"));
+    assert_eq!(edited.definition.prompt, "Look at main");
+}
+
 /// An older version saves an automation without its command. Its runs then
 /// follow the text its page shows, not a command nobody sees there.
 #[test]

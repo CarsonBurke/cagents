@@ -140,6 +140,7 @@ impl Fixture {
                 Uuid::new_v4(),
                 automation.next.clone(),
                 true,
+                None,
                 &routed.route,
                 service::now().unwrap(),
             )
@@ -206,12 +207,9 @@ impl Fixture {
 
     /// At most `slots` agents run at once.
     fn allow(&self, slots: usize) {
-        use crate::agent_execution::concurrency::{Limits, Setting};
+        use crate::agent_execution::concurrency::Setting;
         let mut registry = self.handle.0.registry.lock().unwrap();
-        registry.use_concurrency(Setting::fixed(Limits {
-            per_caller: slots,
-            total: slots,
-        }));
+        registry.use_concurrency(Setting::fixed(slots));
     }
 
     /// Brings the next look at the held run forward.

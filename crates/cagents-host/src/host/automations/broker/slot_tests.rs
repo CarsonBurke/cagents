@@ -52,22 +52,13 @@ struct SlotFixture {
 impl SlotFixture {
     fn new() -> Self {
         use crate::{
-            agent_execution::{
-                Origin,
-                concurrency::{Limits, Setting},
-            },
+            agent_execution::{Origin, concurrency::Setting},
             host::agent_execution::{self, tests::fixture},
         };
         let (host, request, path) = fixture();
         let registry = agent_execution::registry(&host).unwrap();
         let handle = by_hand(&host, path.parent().unwrap());
-        registry
-            .lock()
-            .unwrap()
-            .use_concurrency(Setting::fixed(Limits {
-                per_caller: 1,
-                total: 1,
-            }));
+        registry.lock().unwrap().use_concurrency(Setting::fixed(1));
         let holder = registry
             .lock()
             .unwrap()
@@ -121,6 +112,7 @@ impl SlotFixture {
                 Uuid::new_v4(),
                 automation.next.clone(),
                 true,
+                None,
                 &routed.route,
                 now,
             )
@@ -479,10 +471,7 @@ fn an_update_defers_manual_and_scheduled_automation_admission() {
 #[test]
 fn an_update_drain_holds_new_automation_turns_until_it_ends() {
     use crate::{
-        agent_execution::{
-            Authority,
-            concurrency::{Limits, Setting},
-        },
+        agent_execution::{Authority, concurrency::Setting},
         automations::{Request, Response, SchedulePattern},
         host::{agent_execution::tests::isolated, client::process_request},
         terminal_ipc::{ClientRequest, ProtocolErrorCode, ServerResponse},
@@ -509,10 +498,7 @@ fn an_update_drain_holds_new_automation_turns_until_it_ends() {
         .registry
         .lock()
         .unwrap()
-        .use_concurrency(Setting::fixed(Limits {
-            per_caller: 2,
-            total: 2,
-        }));
+        .use_concurrency(Setting::fixed(2));
     let claimed = fixture
         .claim(&fixture.create("Claimed before a drain"), now)
         .firing;

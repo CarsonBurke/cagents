@@ -1496,6 +1496,11 @@ pub struct Firing {
     /// [`Self::account`] is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
+    /// The revision of that command which whoever started it by hand had
+    /// read. It starts on no other, however long it waits. Carried as
+    /// [`Self::account`] is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agreed_command: Option<u64>,
 }
 
 /// The account a run went to, and why it was that one.

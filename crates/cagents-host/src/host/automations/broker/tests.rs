@@ -129,6 +129,7 @@ fn manual_precheck_claim_defers_only_its_own_recovery_until_worker_publication()
             request,
             None,
             true,
+            None,
             &AccountRoute::Saved,
             200,
         )
@@ -143,6 +144,7 @@ fn manual_precheck_claim_defers_only_its_own_recovery_until_worker_publication()
             request,
             None,
             true,
+            None,
             &AccountRoute::Saved,
             201,
         )
@@ -303,6 +305,7 @@ fn a_definition_that_can_no_longer_start_pauses_before_its_precheck() {
             Uuid::new_v4(),
             None,
             true,
+            None,
             &AccountRoute::Saved,
             200,
         )
@@ -687,6 +690,7 @@ fn failed_or_panicked_manual_launch_does_not_hide_missing_cleanup_forever() {
                     Uuid::new_v4(),
                     None,
                     true,
+                    None,
                     &AccountRoute::Saved,
                     200,
                 )

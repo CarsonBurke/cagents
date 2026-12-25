@@ -449,7 +449,7 @@ pub(super) fn edit(
     definition.visibility = definition.visibility.or(previous.definition.visibility);
     definition.settle_account(Some(&previous.definition));
     let material = !definition.same_execution_as(&previous.definition)
-        || (definition == previous.definition && target_changed);
+        || (definition.saved_as(&previous.definition) && target_changed);
     let new_agent =
         !definition.same_launch_as(&previous.definition) || (material && target_changed);
     if new_agent {

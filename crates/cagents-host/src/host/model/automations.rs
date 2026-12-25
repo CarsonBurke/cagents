@@ -1842,6 +1842,7 @@ impl Registry {
             said: None,
             stopped_by: None,
             command: None,
+            agreed_command: None,
         };
         insert_firing(&tx, &firing, &key, None)?;
         if automation.definition.precheck.is_some() {
@@ -1940,6 +1941,7 @@ impl Registry {
             said: None,
             stopped_by: None,
             command: None,
+            agreed_command: None,
         };
         insert_firing(
             &tx,
@@ -2112,7 +2114,7 @@ impl Registry {
                 now.name
             )),
             None => Err(format!(
-                "This automation runs the saved command \"{}\", now at revision {}. Read what it says, then confirm with --command-revision {}.",
+                "This automation runs the saved command \"{}\", now at revision {}. Read what it says, then confirm with --command-revision {}. A cagents that doesn't know that option has to be updated first.",
                 now.name, now.revision, now.revision
             )),
         }
@@ -2330,7 +2332,7 @@ impl Registry {
         require_revision(&automation, expected_revision)?;
         definition.visibility = definition.visibility.or(automation.definition.visibility);
         definition.settle_account(Some(&automation.definition));
-        settle_question(&tx, &mut definition);
+        settle_question(&tx, &mut definition, Some(&automation.definition));
         fill_in_command(&tx, &mut definition, Some(&automation.definition))?;
         // A place saved earlier may have closed since; the next run replaces it.
         let (chosen, saved) = (
@@ -2348,7 +2350,7 @@ impl Registry {
         // explicit refresh of that definition; it must pause for new consent.
         // A presentation edit never refreshes filesystem authority.
         let material = !definition.same_execution_as(&automation.definition)
-            || (definition == automation.definition && target_changed);
+            || (definition.saved_as(&automation.definition) && target_changed);
         let new_agent =
             !definition.same_launch_as(&automation.definition) || (material && target_changed);
         let new_target = definition.agent.target != automation.definition.agent.target;
@@ -2370,7 +2372,7 @@ impl Registry {
             .ok_or("Automation revision overflow")?;
         // A legacy record can gain boot evidence while its exact device
         // and inode still match. The execution revision and consent stay put.
-        let upgrade_identity = definition == automation.definition
+        let upgrade_identity = definition.saved_as(&automation.definition)
             && !target_changed
             && !previous_target.has_fingerprint()
             && target_identity.has_fingerprint();
@@ -2762,7 +2764,7 @@ pub(super) fn create_automation_with_id(
     let target_identity = target_identity.into();
     definition.validate()?;
     crate::automations::builtin::check(&definition)?;
-    settle_question(tx, &mut definition);
+    settle_question(tx, &mut definition, None);
     fill_in_command(tx, &mut definition, None)?;
     definition
         .visibility
@@ -3165,7 +3167,7 @@ impl Registry {
         now_ms: u64,
     ) -> Result<Claimed, String> {
         use crate::automations::{SkipReason, Trigger};
-        let limits = self.concurrency();
+        let slots = self.concurrency();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -3310,6 +3312,14 @@ impl Registry {
         if attempt.is_some() && !project_open {
             return Err("The automation's project is closed".into());
         }
+        // Whoever starts one by hand was held to what the command says as it
+        // is claimed, under this same hold of the registry.
+        let agreed_command = match (&trigger, &automation.definition.command) {
+            (Trigger::Manual { .. }, Some(choice)) => super::commands::read_live(&tx, choice.id)
+                .ok()
+                .map(|record| record.command.revision),
+            _ => None,
+        };
         let mut firing = Firing {
             id: Uuid::new_v4(),
             automation: id,
@@ -3331,6 +3341,7 @@ impl Registry {
             said: None,
             stopped_by: None,
             command: None,
+            agreed_command,
         };
         let definition = automation.definition.clone();
         let was_enabled = automation.enabled;
@@ -3388,7 +3399,7 @@ impl Registry {
                 &key,
                 route,
                 now_ms,
-                limits,
+                slots,
             )?
         } else {
             None
@@ -3453,7 +3464,7 @@ impl Registry {
         now_ms: u64,
     ) -> Result<Option<crate::agent_execution::Accepted>, String> {
         use crate::{automations::SkipReason, host::automations::precheck::Outcome};
-        let limits = self.concurrency();
+        let slots = self.concurrency();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -3527,7 +3538,7 @@ impl Registry {
                 &key,
                 route,
                 now_ms,
-                limits,
+                slots,
             )?
         };
         let was_enabled = automation.enabled;
@@ -3570,7 +3581,7 @@ impl Registry {
     }
 
     /// Whether asking again for a waiting firing's agent slot would change
-    /// it: a slot is free for its automation, or the firing no longer waits
+    /// it: a slot is free, or the firing no longer waits
     /// or is no longer its automation's to start. It reads only, so the
     /// scheduler can ask on every wake. It neither notices what else would
     /// refuse the firing, such as a reused agent left with an interrupted
@@ -3617,7 +3628,7 @@ impl Registry {
         route: &AccountRoute,
         now_ms: u64,
     ) -> Result<SlotRetry, String> {
-        let limits = self.concurrency();
+        let slots = self.concurrency();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -3642,7 +3653,7 @@ impl Registry {
                 &key,
                 route,
                 now_ms,
-                limits,
+                slots,
             )?
         } else {
             firing.state = FiringState::Skipped;
@@ -3779,13 +3790,8 @@ fn still_current(automation: &Automation, firing: &Firing) -> bool {
 }
 
 fn slot_wait_diagnostic(refusal: &crate::agent_execution::concurrency::LimitReached) -> String {
-    use crate::agent_execution::concurrency::Scope;
-    let allowed = match refusal.scope {
-        Scope::Caller => "agent runs this automation may have at once",
-        Scope::Global => "agent runs allowed at once",
-    };
     format!(
-        "Waiting for an agent slot: {} of the {} {allowed} are active or unconfirmed. This run starts once one finishes or its agent is closed; an interrupted run keeps its slot until its agent is closed.",
+        "Waiting for an agent slot: {} of the {} agent runs allowed at once are active or unconfirmed. This run starts once one finishes or its agent is closed; an interrupted run keeps its slot until its agent is closed.",
         refusal.running, refusal.limit
     )
 }
@@ -3798,7 +3804,7 @@ fn accept_firing(
     key: &str,
     route: &AccountRoute,
     now_ms: u64,
-    limits: crate::agent_execution::concurrency::Limits,
+    slots: usize,
 ) -> Result<Option<crate::agent_execution::Accepted>, String> {
     use crate::{
         agent_execution::{Destination, Origin, Submit},
@@ -3907,6 +3913,19 @@ fn accept_firing(
     });
     let instructions = match followed {
         Some(choice) => match command_instructions(tx, choice, &launch.target.directory)? {
+            Ok(now)
+                if firing
+                    .agreed_command
+                    .is_some_and(|agreed| agreed != now.revision) =>
+            {
+                let why = format!(
+                    "The saved command \"{}\" was changed while this run waited to start, so it didn't. Read what it says now, then run it again.",
+                    now.name
+                );
+                firing.command = Some(now.name);
+                refuse_start(tx, automation, firing, why, None, now_ms)?;
+                return Ok(None);
+            }
             Ok(now) => {
                 firing.command = Some(now.name);
                 Cow::Owned(now.instructions)
@@ -3982,7 +4001,7 @@ fn accept_firing(
             &request,
             false,
             now_ms,
-            limits,
+            slots,
         )?;
         Ok((accepted, rehomed))
     })();
@@ -4106,18 +4125,26 @@ fn command_instructions(
 }
 
 /// Records which question of its command `definition`, as it is being saved,
-/// has an answer for, where whoever saves it doesn't say: the one asked now.
-fn settle_question(db: &Connection, definition: &mut Definition) {
+/// has an answer for, where whoever saves it doesn't say. An answer kept from
+/// `saved` stays the answer to what was asked then; any other is to what is
+/// asked now.
+fn settle_question(db: &Connection, definition: &mut Definition, saved: Option<&Definition>) {
     let Some(choice) = &mut definition.command else {
         return;
     };
     if choice.input.is_none() {
         choice.question = None;
-    } else if choice.question.is_none()
-        // A command that can't be read is refused as it is filled in.
-        && let Ok(record) = super::commands::read_live(db, choice.id)
-    {
-        choice.question = record.command.definition.input_label;
+    } else if choice.question.is_none() {
+        let kept = saved
+            .and_then(|saved| saved.command.as_ref())
+            .filter(|saved| saved.id == choice.id && saved.input == choice.input);
+        choice.question = match kept {
+            Some(kept) => kept.question.clone(),
+            // A command that can't be read is refused as it is filled in.
+            None => super::commands::read_live(db, choice.id)
+                .ok()
+                .and_then(|record| record.command.definition.input_label),
+        };
     }
 }
 
