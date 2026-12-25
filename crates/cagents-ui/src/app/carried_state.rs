@@ -40,6 +40,9 @@ pub(super) struct State {
     /// `None` in a window that keeps no state, and where the file can't be
     /// used: the window's own store then has what it had before.
     store: Option<Rc<Carried>>,
+    /// What each snapshot says instead where the file could be read and nothing
+    /// more.
+    later: Option<u64>,
     /// What the process before this one left, until its owner takes it.
     found: CarriedState,
     /// The last snapshot of the window that says which changes it has.
@@ -55,6 +58,7 @@ impl State {
             tracing::error!(%error, "this window can't keep its latest changes apart");
         }
         Self {
+            later: found.later().filter(|_| opened.is_err()),
             store: opened.ok().map(Rc::new),
             found,
             ..Self::default()
@@ -80,7 +84,7 @@ impl State {
             text,
         };
         let bytes = serde_json::to_vec(&aside).map_or(0, |json| json.len());
-        let kept = bytes <= ASIDE_BYTES;
+        let kept = bytes <= ASIDE_BYTES && self.store.is_some();
         tracing::warn!(facet, bytes, kept, "unsent text gave way to later text");
         if kept {
             self.set(key, facet, Some(&aside));
@@ -101,10 +105,13 @@ impl State {
     /// were handed over. One that nothing changed keeps what it said, as
     /// saying more would only copy it.
     pub(super) fn mark(&mut self, snapshot: &mut Arc<WorkspaceState>) {
-        if let Some(store) = &self.store
+        let changes = (self.store.as_ref())
+            .map(|store| store.changes())
+            .or(self.later);
+        if let Some(changes) = changes
             && !self.marked.ptr_eq(&Arc::downgrade(snapshot))
         {
-            Arc::make_mut(snapshot).carried = Some(store.changes());
+            Arc::make_mut(snapshot).carried = Some(changes);
             self.marked = Arc::downgrade(snapshot);
         }
     }

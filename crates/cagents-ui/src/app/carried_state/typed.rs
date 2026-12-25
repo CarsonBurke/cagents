@@ -56,18 +56,21 @@ impl State {
                 workspace.unsent_text = found.text;
                 self.typed.unsent = Some(workspace.unsent_text.clone());
             }
-            // What the store has instead was written later. Either way it is
-            // handed over anew.
+            // What the store has instead was written later.
             Some((_, true)) if was_saved => {}
             Some((found, true)) if found.saved == stored => {
                 workspace.unsent_text = found.text;
             }
+            Some((found, true)) if found.text.is_empty() => {}
             Some((found, true)) => {
                 self.set_aside(CarriedKey::Window, UNSENT_ASIDE, &found.text);
             }
             None => self.typed.unsent = Some(workspace.unsent_text.clone()),
         }
         self.typed.stored = Some(stored);
+        if self.typed.unsent.is_none() {
+            self.typed.looked_at = Some(workspace.unsent_text.clone());
+        }
     }
 
     /// Hands over what the snapshot of the window being made has of it, so
@@ -303,6 +306,30 @@ mod tests {
             kill(carried);
             let aside = aside(&window).unwrap();
             assert_eq!(aside.commits[Path::new("/repo")].message, "old, and more");
+        }
+    }
+
+    /// What was put back can be sent before the file says anything of that.
+    #[test]
+    fn text_sent_once_it_was_put_back_stays_away() {
+        for later in ["old", "newer"] {
+            let mut window = Window::new();
+            typed(&mut window, "old", "old, and more");
+            older(&mut window, later);
+            let (mut carried, mut workspace) = window.open();
+            carried.store.as_ref().unwrap().hold();
+            let shown = workspace.clone();
+            write(&mut workspace, "/repo", "");
+            carried.carry_snapshot(&workspace.unsent_text, &shown);
+            let mut snapshot = Arc::new(workspace);
+            carried.mark(&mut snapshot);
+            window.save(&snapshot);
+            std::mem::forget(carried);
+            for _ in 0..2 {
+                let (carried, workspace) = window.open();
+                assert_eq!(message(&workspace), "");
+                kill(carried);
+            }
         }
     }
 

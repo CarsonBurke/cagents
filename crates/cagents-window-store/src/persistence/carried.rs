@@ -62,10 +62,10 @@ const SYNC_AFTER: Duration = Duration::from_secs(1);
 const FOLD_LOG_AT: u64 = 1 << 20;
 const RETRY_AFTER: Duration = Duration::from_secs(2);
 
-/// What the file says of a value that a process missed: whether the window's
-/// store had it by then. Later saves count changes it has nothing to do with.
-const MISSED_AS_SAVED: i64 = 1;
-const MISSED_UNSAVED: i64 = 2;
+/// The change of a value that the window's store never had and that was last
+/// passed over by a process that doesn't know its facet: later than any that a
+/// save counts, until a process that does know it opens the window.
+const PASSED_OVER: i64 = i64::MAX;
 
 /// What a value belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -91,16 +91,30 @@ impl CarriedKey {
 }
 
 /// One value as it was read.
-#[derive(Debug, Clone, PartialEq, Eq)]
 struct Found {
-    json: String,
+    json: Arc<str>,
+    change: u64,
     missed: bool,
     saved: bool,
 }
 
 /// Everything carried, as a window reads it once while it starts.
-#[derive(Debug, Clone, Default)]
-pub struct CarriedState(HashMap<(CarriedKey, String), Found>);
+#[derive(Default)]
+pub struct CarriedState {
+    values: HashMap<(CarriedKey, String), Found>,
+    /// Up to which change the file had them all, once it was read in full.
+    changes: Option<u64>,
+}
+
+impl std::fmt::Debug for CarriedState {
+    /// A person may have typed the values, so it doesn't show them.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CarriedState")
+            .field("values", &self.values.len())
+            .finish_non_exhaustive()
+    }
+}
 
 impl CarriedState {
     /// Takes a value out, and whether it was missed: a process that doesn't
@@ -115,7 +129,7 @@ impl CarriedState {
         key: CarriedKey,
         facet: &'static str,
     ) -> Option<(T, bool)> {
-        let value = self.0.remove(&(key, facet.to_owned()))?;
+        let value = self.values.remove(&(key, facet.to_owned()))?;
         match serde_json::from_str(&value.json) {
             Ok(read) => Some((read, value.missed)),
             Err(error) => {
@@ -132,14 +146,14 @@ impl CarriedState {
     /// thing. If it now holds something else, that replaced this knowingly. A
     /// missed value that it never held is nowhere else.
     pub fn was_saved(&self, key: CarriedKey, facet: &'static str) -> bool {
-        self.0
+        self.values
             .get(&(key, facet.to_owned()))
             .is_some_and(|value| value.saved)
     }
 
     /// The cards that `facet` is carried for.
     pub fn cards(&self, facet: &'static str) -> Vec<CardId> {
-        self.0
+        self.values
             .keys()
             .filter(|(_, carried)| carried == facet)
             .filter_map(|(key, _)| match key {
@@ -147,6 +161,13 @@ impl CarriedState {
                 CarriedKey::Window => None,
             })
             .collect()
+    }
+
+    /// What a snapshot of the window [says](crate::model::WorkspaceState::carried)
+    /// if [`Carried::open`] found this but nothing more can be carried: that it
+    /// was saved by a process that had all of it, and later than the file.
+    pub fn later(&self) -> Option<u64> {
+        self.changes.map(|changes| changes + 1)
     }
 
     /// What `database`'s window carries, read beside a window that has it
@@ -163,12 +184,14 @@ impl CarriedState {
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         connection.busy_timeout(DEFAULT_BUSY_TIMEOUT)?;
-        Self::load(&connection, None)
+        let mut state = Self::default();
+        state.load(&connection, None)?;
+        Ok(state)
     }
 
     /// What the file at `path`, which nothing has open, holds, read without
     /// making a file beside it: that takes room that a full disk doesn't have.
-    fn read_alone(path: &Path, saved: Option<&Saved>) -> Result<Self> {
+    fn read_alone(&mut self, path: &Path, saved: &Saved) -> Result<()> {
         let logged = fs::metadata(sqlite_sidecar_path(path, "-wal")).is_ok_and(|log| log.len() > 0);
         let connection = if logged {
             // An exclusive reader keeps the index of the log in memory.
@@ -193,13 +216,17 @@ impl CarriedState {
                     | OpenFlags::SQLITE_OPEN_NOFOLLOW,
             )?
         };
-        Self::load(&connection, saved)
+        self.load(&connection, Some(saved))?;
+        Ok(())
     }
 
-    fn load(connection: &Connection, saved: Option<&Saved>) -> Result<Self> {
+    /// Reads all of the file, or up to where it is damaged. Returns up to which
+    /// change it has them all.
+    fn load(&mut self, connection: &Connection, saved: Option<&Saved>) -> Result<u64> {
         // Ended before its tables were made.
         if check_schema(connection)? == 0 {
-            return Ok(Self::default());
+            self.changes = Some(0);
+            return Ok(0);
         }
         let written = progress(connection)?;
         let missed = saved.is_some_and(|saved| saved.missed(written));
@@ -207,26 +234,24 @@ impl CarriedState {
         let mut statement =
             connection.prepare("SELECT key, facet, value, missed, change FROM carried")?;
         let mut rows = statement.query([])?;
-        let mut state = HashMap::new();
         while let Some(row) = rows.next()? {
             // A key of a kind this version doesn't know stays in the file.
             let Some(key) = CarriedKey::parse(&row.get::<_, String>(0)?) else {
                 continue;
             };
-            let missed_before: i64 = row.get(3)?;
-            state.insert(
+            let change = i64_to_u64(row.get(4)?, "carried changes")?;
+            self.values.insert(
                 (key, row.get(1)?),
                 Found {
                     json: row.get(2)?,
-                    missed: missed || missed_before != 0,
-                    saved: match missed_before {
-                        0 => i64_to_u64(row.get(4)?, "carried changes")? <= saved_to,
-                        missed => missed == MISSED_AS_SAVED,
-                    },
+                    change,
+                    missed: missed || row.get(3)?,
+                    saved: change <= saved_to,
                 },
             );
         }
-        Ok(Self(state))
+        self.changes = Some(written);
+        Ok(written)
     }
 }
 
@@ -240,8 +265,9 @@ impl Saved {
     /// Whether that was by a process that doesn't keep this file, or with
     /// changes that the file, `written` up to one of them, never got.
     fn missed(&self, written: u64) -> bool {
-        self.mark
-            .is_some_and(|mark| mark.generation != self.generation || mark.changes > written)
+        self.mark.map_or(written > 0, |mark| {
+            mark.generation != self.generation || mark.changes > written
+        })
     }
 
     /// Up to which change a store saved by one that does had them all.
@@ -252,11 +278,25 @@ impl Saved {
 
 type Name = (CarriedKey, &'static str);
 
-#[derive(Debug, Default)]
+/// A value as it was last handed over, `None` if there is none any more, and
+/// which change that was.
+#[derive(Clone, PartialEq)]
+struct Value {
+    json: Option<Arc<str>>,
+    change: u64,
+}
+
+impl Value {
+    fn len(&self) -> usize {
+        self.json.as_ref().map_or(0, |json| json.len())
+    }
+}
+
+#[derive(Default)]
 struct Waiting {
-    /// What each value was last handed over as; `None` where there is none any
-    /// more.
-    values: HashMap<Name, Option<Arc<str>>>,
+    /// All that the file is to have, which is what it had when this process
+    /// started and what was handed over since.
+    values: HashMap<Name, Value>,
     /// Those of them that the file doesn't have yet, and their size.
     changed: BTreeSet<Name>,
     bytes: usize,
@@ -277,22 +317,36 @@ struct Waiting {
 }
 
 impl Waiting {
-    fn change(&mut self, name: Name, value: Option<Arc<str>>) {
-        let length = |value: &Option<Arc<str>>| value.as_ref().map_or(0, |value| value.len());
+    fn change(&mut self, name: Name, json: Option<Arc<str>>) {
+        self.handed_over += 1;
+        let value = Value {
+            json,
+            change: self.handed_over,
+        };
+        let length = value.len();
         let replaced = self.values.insert(name, value);
         if !self.changed.insert(name) {
-            self.bytes -= replaced.as_ref().map_or(0, length);
+            self.bytes -= replaced.as_ref().map_or(0, Value::len);
         }
-        self.bytes += length(&self.values[&name]);
+        self.bytes += length;
     }
 
     /// Has `names` written again, as they are by now.
     fn again(&mut self, names: impl IntoIterator<Item = Name>) {
         self.changed.extend(names);
         self.bytes = (self.changed.iter())
-            .filter_map(|name| self.values.get(name)?.as_ref())
-            .map(|value| value.len())
+            .filter_map(|name| self.values.get(name))
+            .map(Value::len)
             .sum();
+    }
+
+    /// Has all of it written, to a file that has none.
+    fn all_again(&mut self) {
+        let kept: Vec<_> = (self.values.iter())
+            .filter(|(_, value)| value.json.is_some())
+            .map(|(name, _)| *name)
+            .collect();
+        self.again(kept);
     }
 }
 
@@ -338,26 +392,45 @@ impl Carried {
         found: &mut CarriedState,
     ) -> Result<Self> {
         let path = carried_path(&store.path);
-        let saved = store
-            .carried_mark(workspace)
-            .map(|(generation, mark)| Saved { generation, mark });
+        let (generation, mark) = store.carried_mark(workspace)?;
+        let saved = Saved { generation, mark };
         let mut connection = match open_or_replace(&path) {
             Ok(connection) => connection,
             Err(error) => {
-                match CarriedState::read_alone(&path, saved.as_ref().ok()) {
-                    Ok(read) => *found = read,
-                    Err(error) => tracing::error!(%error, "could not read carried state"),
+                if let Err(error) = found.read_alone(&path, &saved) {
+                    tracing::error!(%error, "could not read carried state");
                 }
                 return Err(error);
             }
         };
-        *found = CarriedState::load(&connection, saved.as_ref().ok())?;
-        let saved = saved?;
-        let written = progress(&connection)?;
-        let missed = saved.missed(written);
-        // What is counted from here has to be ahead of what the store counted.
-        let written = written.max(saved.changes());
-        mark_missed(&mut connection, facets, missed, saved.changes(), written)?;
+        let mut replaced = false;
+        let (written, missed) = match take_over(&mut connection, facets, &saved, found) {
+            Err(error) if is_damaged(&error) => {
+                tracing::error!(%error, "replacing a damaged file of carried state");
+                connection = replace(&path)?;
+                replaced = true;
+                take_over(
+                    &mut connection,
+                    facets,
+                    &saved,
+                    &mut CarriedState::default(),
+                )?
+            }
+            taken => taken?,
+        };
+        found.changes = Some(written);
+        // Those that were missed are handed over again as they are by now.
+        let values = (found.values.iter())
+            .filter(|(_, value)| !value.missed)
+            .filter_map(|((key, facet), value)| {
+                let facet = facets.iter().find(|known| *known == facet)?;
+                let value = Value {
+                    json: Some(Arc::clone(&value.json)),
+                    change: value.change,
+                };
+                Some(((*key, *facet), value))
+            })
+            .collect();
         if saved.mark.is_none() || missed {
             // Only now that this file says so itself. Failing leaves it all to
             // be missed again.
@@ -369,27 +442,32 @@ impl Carried {
                 tracing::warn!(%error, "could not note that carried state was read");
             }
         }
-        let waiting: Shared = Arc::new((
-            Mutex::new(Waiting {
-                handed_over: written,
-                written,
-                ..Waiting::default()
-            }),
-            Condvar::new(),
-        ));
+        let mut waiting = Waiting {
+            values,
+            handed_over: written,
+            written,
+            ..Waiting::default()
+        };
+        if replaced {
+            waiting.all_again();
+            waiting.since = Some(Instant::now());
+        }
+        let waiting: Shared = Arc::new((Mutex::new(waiting), Condvar::new()));
         let mut carried = Self {
             waiting: Arc::clone(&waiting),
             writer: None,
         };
-        let (beside, shared) = (path.clone(), Arc::clone(&waiting));
+        // Whoever has it may open the file by its name, or replace it.
+        let named = Arc::new(Mutex::new(()));
+        let (beside, shared, alone) = (path.clone(), Arc::clone(&waiting), Arc::clone(&named));
         // Not waited for: what it does matters only to a power cut.
         thread::Builder::new()
             .name("cagents-carried-sync".into())
-            .spawn(move || sync_changes(&beside, &shared))?;
+            .spawn(move || sync_changes(&beside, &shared, &alone))?;
         let writer = thread::Builder::new()
             .name("cagents-carried".into())
             .spawn(move || {
-                write_changes(connection, &path, &waiting);
+                write_changes(connection, &path, &waiting, &named);
                 end(&waiting);
             })?;
         carried.writer = Some(writer);
@@ -415,11 +493,10 @@ impl Carried {
         let Ok(mut waiting) = lock.lock() else {
             return;
         };
-        if waiting.values.get(&name) == Some(&value) {
+        if (waiting.values.get(&name)).is_some_and(|known| known.json == value) {
             return;
         }
         waiting.change(name, value);
-        waiting.handed_over += 1;
         // The writer sleeps out the wait of the first change by itself.
         if waiting.since.is_none() {
             waiting.since = Some(Instant::now());
@@ -619,32 +696,42 @@ fn open(path: &Path) -> Result<Connection> {
     Ok(connection)
 }
 
-/// Has values count as missed until they are written again: `all`, or those of
-/// facets that aren't in `known`. The window's store has the changes up to
-/// `saved`.
-fn mark_missed(
+/// Reads the file into `found`, and has it say itself what of it was missed.
+/// Returns up to which change is counted by now, and whether the window's store
+/// was last saved without what is here.
+fn take_over(
     connection: &mut Connection,
-    known: &[&'static str],
-    all: bool,
-    saved: u64,
-    changes: u64,
-) -> Result<()> {
-    let known = serde_json::to_string(known).expect("facets are strings");
+    facets: &[&'static str],
+    saved: &Saved,
+    found: &mut CarriedState,
+) -> Result<(u64, bool)> {
+    let written = found.load(connection, Some(saved))?;
+    let missed = saved.missed(written);
+    // Ahead of what the store counted, so that every save from here on is
+    // known to have been made by a process that had what is here.
+    let changes = written.max(saved.changes()) + 1;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let known = serde_json::to_string(facets).expect("facets are strings");
+    if missed {
+        transaction.execute("UPDATE carried SET missed = 1 WHERE missed = 0", [])?;
+    }
     transaction.execute(
-        "UPDATE carried SET missed = CASE WHEN change <= ?1 THEN ?2 ELSE ?3 END
-         WHERE missed = 0 AND (?4 OR facet NOT IN (SELECT value FROM json_each(?5)))",
+        "UPDATE carried SET missed = 1, change = iif(change > ?1, ?2, change)
+         WHERE facet NOT IN (SELECT value FROM json_each(?3))",
         params![
-            u64_to_i64(saved, "carried changes")?,
-            MISSED_AS_SAVED,
-            MISSED_UNSAVED,
-            all,
+            u64_to_i64(saved.changes(), "carried changes")?,
+            PASSED_OVER,
             known
         ],
     )?;
+    transaction.execute(
+        "UPDATE carried SET change = ?1
+         WHERE change = ?2 AND facet IN (SELECT value FROM json_each(?3))",
+        params![u64_to_i64(changes, "carried changes")?, PASSED_OVER, known],
+    )?;
     set_progress(&transaction, changes)?;
     transaction.commit()?;
-    Ok(())
+    Ok((changes, missed))
 }
 
 /// Up to which change the file has them all.
@@ -662,7 +749,12 @@ fn set_progress(connection: &Connection, changes: u64) -> Result<()> {
     Ok(())
 }
 
-fn write_changes(mut connection: Connection, path: &Path, shared: &(Mutex<Waiting>, Condvar)) {
+fn write_changes(
+    mut connection: Connection,
+    path: &Path,
+    shared: &(Mutex<Waiting>, Condvar),
+    named: &Mutex<()>,
+) {
     let (lock, changed) = shared;
     // Whether the file was replaced and hasn't been written since.
     let mut replaced = false;
@@ -718,7 +810,10 @@ fn write_changes(mut connection: Connection, path: &Path, shared: &(Mutex<Waitin
             && !std::mem::replace(&mut replaced, true)
         {
             tracing::error!(%error, "replacing the damaged file of carried state");
-            match replace(path) {
+            let alone = named.lock();
+            let opened = replace(path);
+            drop(alone);
+            match opened {
                 Ok(replacement) => {
                     connection = replacement;
                     emptied = true;
@@ -738,11 +833,7 @@ fn write_changes(mut connection: Connection, path: &Path, shared: &(Mutex<Waitin
             }
             // The new file has none of what was written before.
             Err(_) if emptied => {
-                let kept: Vec<_> = (waiting.values.iter())
-                    .filter(|(_, value)| value.is_some())
-                    .map(|(name, _)| *name)
-                    .collect();
-                waiting.again(kept);
+                waiting.all_again();
                 waiting.since = Some(now);
                 waiting.flushing = true;
                 continue;
@@ -762,7 +853,7 @@ fn write_changes(mut connection: Connection, path: &Path, shared: &(Mutex<Waitin
 }
 
 /// Makes what is written survive a power cut too, and keeps the log short.
-fn sync_changes(path: &Path, shared: &(Mutex<Waiting>, Condvar)) {
+fn sync_changes(path: &Path, shared: &(Mutex<Waiting>, Condvar), named: &Mutex<()>) {
     let (lock, changed) = shared;
     let Ok(mut waiting) = lock.lock() else {
         return;
@@ -794,7 +885,9 @@ fn sync_changes(path: &Path, shared: &(Mutex<Waiting>, Condvar)) {
         }
         waiting.unsynced = None;
         drop(waiting);
+        let alone = named.lock();
         let synced = sync(path);
+        drop(alone);
         let Ok(next) = lock.lock() else {
             return;
         };
@@ -828,23 +921,23 @@ fn write_after(bytes: usize) -> Duration {
     WRITE_AFTER + WRITE_AFTER_PER_MIB.mul_f64(bytes as f64 / f64::from(1 << 20))
 }
 
-fn write(
-    connection: &mut Connection,
-    changes: &[(Name, Option<Arc<str>>)],
-    handed_over: u64,
-) -> Result<()> {
-    let change = u64_to_i64(handed_over, "carried changes")?;
+fn write(connection: &mut Connection, changes: &[(Name, Value)], handed_over: u64) -> Result<()> {
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     for ((key, facet), value) in changes {
-        match value {
-            Some(value) => transaction
+        match &value.json {
+            Some(json) => transaction
                 .prepare_cached(
                     "INSERT INTO carried (key, facet, value, missed, change)
                      VALUES (?1, ?2, ?3, 0, ?4)
                      ON CONFLICT(key, facet) DO UPDATE SET
                         value = excluded.value, missed = 0, change = excluded.change",
                 )?
-                .execute(params![key.name(), facet, &**value, change])?,
+                .execute(params![
+                    key.name(),
+                    facet,
+                    &**json,
+                    u64_to_i64(value.change, "carried changes")?
+                ])?,
             None => transaction
                 .prepare_cached("DELETE FROM carried WHERE key = ?1 AND facet = ?2")?
                 .execute(params![key.name(), facet])?,
@@ -860,7 +953,7 @@ mod tests {
     use super::*;
     use crate::model::{BootId, WorkspaceState};
     use crate::persistence::SnapshotBase;
-    use std::collections::BTreeMap;
+    use std::{collections::BTreeMap, os::unix::fs::FileExt};
 
     const FACETS: &[&str] = &["draft", "reading"];
 
@@ -937,7 +1030,7 @@ mod tests {
         let window = Window::new();
         let card = CardId::new();
         let (carried, state) = window.open();
-        assert!(state.0.is_empty());
+        assert!(state.values.is_empty());
         carried.keep(CarriedKey::Card(card), "draft", &"half a sen");
         carried.keep(CarriedKey::Card(card), "draft", &"half a sentence");
         assert!(written(&carried));
@@ -1089,7 +1182,7 @@ mod tests {
         let window = Window::new();
         fs::write(window.path(), [7; 8192]).unwrap();
         let (carried, state) = window.open();
-        assert!(state.0.is_empty());
+        assert!(state.values.is_empty());
         carried.keep(CarriedKey::Window, "draft", &"after");
         assert!(written(&carried));
     }
@@ -1143,16 +1236,73 @@ mod tests {
         }
     }
 
+    /// It showed what was carried and saved the window as it was then.
+    #[test]
+    fn a_save_by_a_process_that_could_only_read_counts_as_later() {
+        let mut window = Window::new();
+        let card = CardId::new();
+        let (carried, _) = window.open();
+        carried.keep(CarriedKey::Card(card), "draft", &"typed");
+        drop(carried);
+        let shared = sqlite_sidecar_path(&window.path(), "-shm");
+        fs::remove_file(&shared).unwrap();
+        fs::create_dir(&shared).unwrap();
+        let (carried, mut state) = Carried::open(&window.store, window.saved.id, FACETS);
+        assert!(carried.is_err());
+        assert_eq!(draft(&mut state, card), text("typed", false));
+        window.save(state.later());
+        fs::remove_dir(&shared).unwrap();
+        for _ in 0..2 {
+            let (_carried, mut state) = window.open();
+            assert!(state.was_saved(CarriedKey::Card(card), "draft"));
+            assert_eq!(draft(&mut state, card), text("typed", true));
+        }
+    }
+
+    #[test]
+    fn a_file_whose_values_are_damaged_is_replaced_as_it_opens() {
+        let window = Window::new();
+        let (carried, _) = window.open();
+        carried.keep(CarriedKey::Window, "draft", &"before");
+        drop(carried);
+        // Folds the log into the database as it closes.
+        let database = Connection::open(window.path()).unwrap();
+        let (page, size): (u32, u32) = database
+            .query_row(
+                "SELECT rootpage, page_size FROM sqlite_schema, pragma_page_size
+                 WHERE name = 'carried'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        drop(database);
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(window.path())
+            .unwrap();
+        file.write_all_at(
+            &vec![0xff; size as usize],
+            u64::from(page - 1) * u64::from(size),
+        )
+        .unwrap();
+        for expected in [None, text("after", false)] {
+            let (carried, mut state) = window.open();
+            let found = state.take::<String>(CarriedKey::Window, "draft");
+            assert_eq!(found, expected);
+            carried.keep(CarriedKey::Window, "draft", &"after");
+        }
+    }
+
     #[test]
     fn a_window_ended_before_its_tables_were_made_carried_nothing() {
         let window = Window::new();
         fs::write(window.path(), []).unwrap();
-        assert!(window.read().0.is_empty());
+        assert!(window.read().values.is_empty());
         Connection::open(window.path())
             .unwrap()
             .query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))
             .unwrap();
-        assert!(window.read().0.is_empty());
+        assert!(window.read().values.is_empty());
     }
 
     #[test]
