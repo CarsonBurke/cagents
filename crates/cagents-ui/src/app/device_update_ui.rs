@@ -405,6 +405,9 @@ impl Cagents {
         if crate::interaction::pointer_pressed_last() {
             return Task::none();
         }
+        if let Some(card) = self.workspace.focused() {
+            self.rest_after_answer_key(card);
+        }
         self.focus_pane_keyboard_on_activation()
     }
 
