@@ -62,7 +62,7 @@ pub(super) const MAX_SWITCH_TRIES: u32 = 3;
 
 pub(super) fn too_many_tries(version: &str) -> String {
     format!(
-        "It didn't finish taking over after {MAX_SWITCH_TRIES} tries. Run `cagents update {version}` to try again, or wait for a newer version."
+        "It couldn't finish switching. Run `cagents update {version}` to try again, or wait for a newer version."
     )
 }
 

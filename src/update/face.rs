@@ -295,11 +295,15 @@ impl Status {
     pub fn went_back(&self) -> Option<String> {
         let WentBack { version, reason } = self.here.went_back.as_ref()?;
         let running = &self.here.running;
-        let outcome = format!("cagents {version} didn't work here, so {running} is back.");
+        let reason = reason.trim().trim_end_matches(['.', ' ']);
         Some(if reason.is_empty() {
-            outcome
+            format!(
+                "Your chats and terminals are still running on cagents {running}. cagents {version} didn't start cleanly; cagents will wait for the next version."
+            )
         } else {
-            format!("{outcome} {reason}")
+            format!(
+                "Your chats and terminals are still running on cagents {running}. cagents {version} didn't work here: {reason}."
+            )
         })
     }
 
@@ -407,7 +411,7 @@ mod tests {
         assert_eq!(
             status.arrived("0.2.21"),
             Some(Err(
-                "cagents 0.2.21 didn't work here, so 0.2.20 is back.".into()
+                "Your chats and terminals are still running on cagents 0.2.20. cagents 0.2.21 didn't start cleanly; cagents will wait for the next version.".into()
             ))
         );
         assert_eq!(status.arrived("0.2.22"), None);
@@ -538,7 +542,34 @@ mod tests {
         });
         assert_eq!(
             status.went_back().unwrap(),
-            "cagents 0.2.21 didn't work here, so 0.2.20 is back. It ended while it opened a chat"
+            "Your chats and terminals are still running on cagents 0.2.20. cagents 0.2.21 didn't work here: It ended while it opened a chat."
+        );
+        // A trailing period in `reason` does not produce a duplicate period.
+        status.here.went_back = Some(WentBack {
+            version: "0.2.21".into(),
+            reason: "It couldn't finish switching. Run `cagents update 0.2.21` to try again, or wait for a newer version.".into(),
+        });
+        assert_eq!(
+            status.went_back().unwrap(),
+            "Your chats and terminals are still running on cagents 0.2.20. cagents 0.2.21 didn't work here: It couldn't finish switching. Run `cagents update 0.2.21` to try again, or wait for a newer version."
+        );
+        // Trailing spaces before a period do not leave a stray space.
+        status.here.went_back = Some(WentBack {
+            version: "0.2.21".into(),
+            reason: "It didn't start .".into(),
+        });
+        assert_eq!(
+            status.went_back().unwrap(),
+            "Your chats and terminals are still running on cagents 0.2.20. cagents 0.2.21 didn't work here: It didn't start."
+        );
+        // Whitespace- or punctuation-only reasons use the calm empty-reason copy.
+        status.here.went_back = Some(WentBack {
+            version: "0.2.21".into(),
+            reason: " . ".into(),
+        });
+        assert_eq!(
+            status.went_back().unwrap(),
+            "Your chats and terminals are still running on cagents 0.2.20. cagents 0.2.21 didn't start cleanly; cagents will wait for the next version."
         );
     }
 

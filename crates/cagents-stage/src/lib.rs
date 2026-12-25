@@ -40,7 +40,7 @@ pub enum Error {
     /// Its publisher took it back, or never offered it to this computer.
     #[error("cagents {version} is not offered at the moment")]
     Gone { version: String },
-    #[error("the next version needs {} MB more space on the disk", megabytes(*missing))]
+    #[error("the next version needs {} more free disk space", space_needed(*missing))]
     Space { missing: u64 },
     #[error(transparent)]
     Fetch(#[from] FetchError),
@@ -93,8 +93,18 @@ impl Error {
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-fn megabytes(bytes: u64) -> u64 {
-    bytes.div_ceil(1_000_000)
+fn space_needed(bytes: u64) -> String {
+    let mb = bytes.div_ceil(1_000_000).max(1);
+    if mb < 1_000 {
+        return format!("{mb} MB");
+    }
+    let tenths = mb.div_ceil(100);
+    let (whole, frac) = (tenths / 10, tenths % 10);
+    if frac == 0 {
+        format!("{whole} GB")
+    } else {
+        format!("{whole}.{frac} GB")
+    }
 }
 
 fn failed(what: &Path, error: &io::Error) -> Error {
@@ -589,4 +599,51 @@ fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn space_needed_formats_megabytes_and_gigabytes_cleanly() {
+        assert_eq!(space_needed(0), "1 MB");
+        assert_eq!(space_needed(1), "1 MB");
+        assert_eq!(space_needed(500_000), "1 MB");
+        assert_eq!(space_needed(1_000_000), "1 MB");
+        assert_eq!(space_needed(300_000_000), "300 MB");
+        assert_eq!(space_needed(999_000_000), "999 MB");
+        assert_eq!(space_needed(1_000_000_000), "1 GB");
+        assert_eq!(space_needed(1_000_000_001), "1.1 GB");
+        assert_eq!(space_needed(1_450_000_000), "1.5 GB");
+        assert_eq!(space_needed(1_500_000_000), "1.5 GB");
+        assert_eq!(space_needed(1_950_000_000), "2 GB");
+        assert_eq!(space_needed(2_000_000_000), "2 GB");
+        assert_eq!(space_needed(3_000_000_000), "3 GB");
+    }
+
+    #[test]
+    fn space_error_reads_plainly_in_mb_or_gb() {
+        assert_eq!(
+            Error::Space {
+                missing: 300_000_000
+            }
+            .to_string(),
+            "the next version needs 300 MB more free disk space"
+        );
+        assert_eq!(
+            Error::Space {
+                missing: 1_500_000_000
+            }
+            .to_string(),
+            "the next version needs 1.5 GB more free disk space"
+        );
+        assert_eq!(
+            Error::Space {
+                missing: 3_000_000_000
+            }
+            .to_string(),
+            "the next version needs 3 GB more free disk space"
+        );
+    }
 }

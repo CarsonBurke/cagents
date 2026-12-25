@@ -485,13 +485,13 @@ fn a_version_that_did_not_work_is_told_until_there_is_another() {
         updated: None,
         went_back: Some(WentBack {
             version: "0.2.21".into(),
-            reason: sentence("it ended (signal: 11)"),
+            reason: sentence("it ended unexpectedly"),
         }),
     };
     seen().show(news, &mut status);
     seen().show(News::default(), &mut status);
     let told = status.went_back().unwrap();
-    assert!(told.ends_with("It ended (signal: 11)"), "{told}");
+    assert!(told.ends_with("It ended unexpectedly."), "{told}");
     let offers = |offer| Seen {
         offer: some(offer),
         ..seen()
@@ -603,7 +603,7 @@ fn board_seed_publishes_rollback_read_only_and_step_persists_without_duplicate()
     world.network.press("0.2.21", false, false).unwrap();
     let bad = world.trees[1].program("cagentsd");
     world.supervisor().replace(bad).unwrap();
-    world.supervisor().fails("it ended (signal: 11)");
+    world.supervisor().fails("it ended unexpectedly");
     // Hold the install lock to prove seed_board neither locks nor writes disk.
     let held = world.network.install.lock().unwrap();
     world.network.seed_board(&world.host);
@@ -691,15 +691,9 @@ fn repeated_automatic_switch_attempts_across_restarts_stop_and_report_went_back(
             reason: too_many_tries("0.2.21"),
         })
     );
-    assert!(
-        status
-            .here
-            .went_back
-            .as_ref()
-            .unwrap()
-            .reason
-            .contains("cagents update 0.2.21")
-    );
+    let reason = &status.here.went_back.as_ref().unwrap().reason;
+    assert!(reason.contains("cagents update 0.2.21"));
+    assert!(!reason.contains("taking over") && !reason.contains("tries"));
 
     // Pressing again resets tries so a person can explicitly retry.
     let lock = world.network.install.lock().unwrap();
