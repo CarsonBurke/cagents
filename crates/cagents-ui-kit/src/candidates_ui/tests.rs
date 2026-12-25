@@ -536,6 +536,10 @@ fn a_project_without_a_pull_request_opens_on_its_branches() {
     let effects = state.update(Action::ShowElsewhere);
     assert!(matches!(effects[..], [Effect::Reveal(_)]), "{effects:?}");
     assert_eq!(shown(&state), ["Third"]);
+    // The window hands over what the settings keep after every change.
+    state.set_pull_request_filter(PullRequestFilter::With);
+    state.shown_again(true);
+    assert_eq!(shown(&state), ["Third"]);
     state.update(Action::Query(String::new()));
 
     // Someone who asks for the pull requests is shown that there are none.
