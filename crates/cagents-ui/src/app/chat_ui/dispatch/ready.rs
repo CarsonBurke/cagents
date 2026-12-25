@@ -408,6 +408,9 @@ impl Cagents {
                         }
                     } else {
                         runtime.doubt_recalls();
+                        // What the daemon says of them already is taken here:
+                        // a chat out of sight reads no snapshot until shown.
+                        runtime.settle_recalls(&snapshot);
                         waiting.clear();
                     }
                     runtime.preparation.clear();
@@ -426,8 +429,7 @@ impl Cagents {
                     runtime.retarget(target);
                     runtime.changes.reconnected();
                     runtime.connection = Connection::Live(handle);
-                    runtime.model_picker = None;
-                    runtime.close_account_picker();
+                    runtime.close_start_pickers();
                     if runtime.session.id != session.id {
                         runtime.restored_queue = None;
                         runtime.forget_limit_wait();
