@@ -2234,7 +2234,7 @@ mod tests {
 
         // Narrow 236px card interior (260px pane minus card padding).
         let narrow = lay_out(236.0);
-        let [narrow_says, narrow_button] = &narrow.children()[..] else {
+        let [narrow_says, narrow_button] = narrow.children() else {
             panic!("expected warning and button: {narrow:?}");
         };
         let narrow_says = narrow_says.bounds();
@@ -2255,7 +2255,7 @@ mod tests {
 
         // Wide 600px card interior: warning and button stay inline on one row.
         let wide = lay_out(600.0);
-        let [wide_says, wide_button] = &wide.children()[..] else {
+        let [wide_says, wide_button] = wide.children() else {
             panic!("expected warning and button: {wide:?}");
         };
         let wide_says = wide_says.bounds();

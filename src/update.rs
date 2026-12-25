@@ -74,7 +74,11 @@ mod resume_point;
 mod retention;
 #[cfg(all(feature = "ui", feature = "development"))]
 mod review_fixture;
+#[cfg(target_os = "linux")]
+mod takeover;
 pub use recovery::TargetRecoveryRequired;
+#[cfg(target_os = "linux")]
+pub use takeover::{EndedChat, take_over};
 pub mod source;
 #[cfg(feature = "host")]
 pub mod stopped_turns;
@@ -153,6 +157,9 @@ const NO_DAEMON_INSTALLED: &str = "The application files are installed. No daemo
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Handoff {
     Served,
+    /// The old service was killed under what it hosted.
+    #[cfg(target_os = "linux")]
+    Replaced,
     NoDaemon,
 }
 

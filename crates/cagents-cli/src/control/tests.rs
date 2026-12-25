@@ -3441,3 +3441,95 @@ fn opening_cagents_waits_for_a_closed_window_as_long_as_the_person_knows_why() {
     let exit = PredecessorWait::new().wait(|| Ok(true), || true, || panic!("told at once"));
     assert_eq!(exit.unwrap(), PredecessorExit::Raised);
 }
+
+#[test]
+fn arguments_want_json_stops_at_double_dash() {
+    let wants = |argv: &[&str]| {
+        let arguments = argv.iter().map(OsString::from).collect::<Vec<_>>();
+        arguments_want_json(&arguments)
+    };
+    assert!(wants(&["cagents", "--json", "send", "id", "hi"]));
+    assert!(wants(&["cagents", "send", "id", "--json"]));
+    assert!(wants(&["cagents", "ls", "--fields", "id,state"]));
+    assert!(wants(&["cagents", "ls", "--fields=id,state"]));
+    assert!(wants(&["cagents", "--json", "send", "id", "--", "hello"]));
+    assert!(!wants(&["cagents", "send", "id", "--", "--json"]));
+    assert!(!wants(&["cagents", "send", "id", "--", "--fields", "id"]));
+    assert!(!wants(&["cagents", "send", "id", "--", "--fields=id"]));
+    assert!(!wants(&["--json"]));
+    assert!(!wants(&[]));
+}
+
+#[test]
+fn diagnostics_accepts_explicit_local_device_and_refuses_remotes() {
+    const CHILD: &str = "CAGENTS_TEST_DIAGNOSTICS_DEVICE";
+    let name = thread::current().name().unwrap().to_owned();
+    if std::env::var(CHILD).as_deref() != Ok(name.as_str()) {
+        let root = tempfile::tempdir().unwrap();
+        for leaf in ["home", "runtime", "config", "data", "cache", "state"] {
+            std::fs::create_dir(root.path().join(leaf)).unwrap();
+        }
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", root.path().join("home"))
+            .env("XDG_RUNTIME_DIR", root.path().join("runtime"))
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_CACHE_HOME", root.path().join("cache"))
+            .env("XDG_STATE_HOME", root.path().join("state"))
+            .env(CHILD, &name)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}\n{stderr}");
+        let successes = stdout
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .collect::<Vec<_>>();
+        assert_eq!(successes.len(), 2, "{stdout}");
+        assert!(
+            successes
+                .iter()
+                .all(|value| value["ok"] == true && value["command"] == "diagnostics"),
+            "{successes:?}"
+        );
+        let errors = stderr
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .collect::<Vec<_>>();
+        assert_eq!(errors.len(), 1, "{stderr}");
+        assert_eq!(errors[0]["error"]["kind"], "diagnostics_local_only");
+        assert!(
+            errors[0]["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("local"),
+            "{}",
+            errors[0]
+        );
+        return;
+    }
+    assert_eq!(
+        run_from_with_staged_lookup(["cagents", "--json", "diagnostics"], |_, _| panic!(
+            "diagnostics routed"
+        )),
+        ExitCode::SUCCESS
+    );
+    assert_eq!(
+        run_from_with_staged_lookup(
+            ["cagents", "--json", "--device", "local", "diagnostics"],
+            |_, _| panic!("diagnostics routed"),
+        ),
+        ExitCode::SUCCESS
+    );
+    assert_eq!(
+        run_from_with_staged_lookup(
+            ["cagents", "--json", "--device", "other", "diagnostics"],
+            |_, _| panic!("diagnostics routed"),
+        ),
+        ExitCode::FAILURE
+    );
+}
