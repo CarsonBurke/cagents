@@ -22,6 +22,7 @@ use crate::{
     chat,
     commands::RunError,
     model::{AgentId, ChannelId, RunId},
+    workspace_model::request_title,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
@@ -298,10 +299,10 @@ impl Registry {
                         creator,
                     )? {
                         Some(channel) => channel,
-                        None => prompt_channel(
+                        None => titled_channel(
                             tx,
                             &agent.spec.target.repository,
-                            &request.prompt,
+                            request_title(&request.prompt),
                             &agent.spec,
                             creator,
                         )?,
@@ -386,7 +387,7 @@ impl Registry {
                         let title = selection
                             .title
                             .map(str::to_owned)
-                            .or_else(|| crate::workspace_model::request_title(request.subject()));
+                            .or_else(|| request_title(request.subject()));
                         place_new_agent(tx, spec, title, creator)?
                     }
                 };
@@ -1066,7 +1067,7 @@ pub(in crate::host::model) fn rehome_automation_agent(
     if let Some(channel) = preferred {
         destination.target.placement = Some(Placement::Channel(channel));
     }
-    agent.placement = place_new_agent(tx, &destination, prompt, None)?;
+    agent.placement = place_new_agent(tx, &destination, request_title(prompt), None)?;
     tx.execute(
         "UPDATE agents SET record=CASE WHEN json_extract(record,'$.process_end') IS NULL THEN ?2
              ELSE json_set(?2,'$.process_end',json_extract(record,'$.process_end')) END

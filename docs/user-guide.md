@@ -2040,9 +2040,10 @@ or a note you type, asks for it in the palette first.
 
 Once started, the palette shows where the run went, as provider, account and
 model, with why that account was chosen, and **Open agent** focuses the new
-agent's pane. A command the daemon cannot start says why, with the way out it
-offers: open the project it needs, wait for the run already going, sign in,
-or run on the account whose usage resets soonest.
+agent's pane. Its tab is named after the command and what it runs on, such as
+"Review · PR #48". A command the daemon cannot start says why, with the way
+out it offers: open the project it needs, wait for the run already going, sign
+in, or run on the account whose usage resets soonest.
 
 **New command…** and **Manage commands** in the palette open the **Commands**
 view of the Automations pane. There you write a command's name, instructions
