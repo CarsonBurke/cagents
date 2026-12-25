@@ -9,7 +9,7 @@
 use super::*;
 
 /// Gives each chat this daemon serves back the pane another daemon stamped
-/// with its own proof, as [`Registry::adopt_foreign_chat_pane`] allows. Runs
+/// with its own proof, as [`Registry::adopt_foreign_chat_panes`] allows. Runs
 /// once restore has reattached every holder it could, before any client
 /// connects. A pane it can't prove shows that chat keeps its proof, fenced.
 pub(in crate::host) fn adopt_foreign_panes(host: &SharedHost) {
@@ -34,18 +34,18 @@ pub(in crate::host) fn adopt_foreign_panes(host: &SharedHost) {
         return;
     };
     let mut registry = writer.lock().unwrap_or_else(|p| p.into_inner());
-    let mut adopted = Vec::new();
-    for session in &live {
-        match registry.adopt_foreign_chat_pane(session, &serving) {
-            Ok(true) => adopted.push(session.id),
-            Ok(false) => {}
-            Err(error) => {
-                tracing::warn!(chat = %session.id, %error, "could not check this chat's pane for another daemon's proof");
+    match registry.adopt_foreign_chat_panes(&live, &serving) {
+        Ok(outcome) => {
+            for (chat, error) in outcome.failed {
+                tracing::warn!(chat = %chat, %error, "could not check this chat's pane for another daemon's proof");
+            }
+            if !outcome.adopted.is_empty() {
+                tracing::info!(chats = ?outcome.adopted, "gave chat panes another daemon had stamped back to the chats this daemon serves");
             }
         }
-    }
-    if !adopted.is_empty() {
-        tracing::info!(chats = ?adopted, "gave chat panes another daemon had stamped back to the chats this daemon serves");
+        Err(error) => {
+            tracing::warn!(%error, "could not commit foreign chat pane adoptions");
+        }
     }
 }
 

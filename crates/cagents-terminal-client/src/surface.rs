@@ -102,6 +102,11 @@ impl TerminalSurface {
         self.handle.has_current_attachment()
     }
 
+    /// See [`HostedTerminalHandle::attachment_expected`].
+    pub fn attachment_expected(&self) -> bool {
+        self.handle.attachment_expected()
+    }
+
     /// See [`HostedTerminalHandle::attachment_failure`].
     #[cfg(any(test, feature = "test-support"))]
     pub fn attachment_failure(&self) -> Option<String> {
@@ -121,9 +126,12 @@ impl TerminalSurface {
         self.handle.take_input_resumed()
     }
 
-    /// See [`HostedTerminalHandle::take_typing_lost`].
+    /// See [`HostedTerminalHandle::take_typing_lost`]. What was typed behind a
+    /// paste still being read counts too, once the terminal runs another
+    /// program than the one it was for.
     pub fn take_typing_lost(&self) -> bool {
-        self.handle.take_typing_lost()
+        let replaced = self.forget_replaced_input();
+        self.handle.take_typing_lost() || replaced
     }
 
     /// See [`HostedTerminalHandle::take_paste_held`].
