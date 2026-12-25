@@ -1,0 +1,370 @@
+use super::*;
+use crate::{
+    build::tests::{TARGET, World},
+    narrate,
+};
+use cagents_install::{Wanted, signature::Purpose};
+use serde_json::json;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+const OK: &str = "echo '{\"ok\":true}'";
+
+/// A version whose programs are scripts. `try_out` is what its service does
+/// when it is asked to use the copies in `$2`.
+fn version(version: &str, try_out: &str) -> Vec<(&'static str, &'static str, Vec<u8>)> {
+    let script = |name: &str| {
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo {name} {version}; exit; fi\n{try_out}\n"
+        )
+        .into_bytes()
+    };
+    vec![
+        ("bin/cagents", "base", script("cagents")),
+        ("bin/cagents-ui", "desktop", script("cagents-ui")),
+        ("bin/cagentsd", "base", script("cagentsd")),
+    ]
+}
+
+/// Held by the one test that runs: a program one of them starts takes along
+/// what another one has open for writing, and that cannot be run then.
+fn alone() -> MutexGuard<'static, ()> {
+    static ALONE: Mutex<()> = Mutex::new(());
+    ALONE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn offer(world: &World) -> Result<Option<Tree>> {
+    world.stager(false).offer(&mut |_| ())
+}
+
+fn next(world: &World) -> Option<String> {
+    let next = world.install.next().unwrap();
+    next.map(|tree| tree.version().to_owned())
+}
+
+#[test]
+fn a_version_is_offered_once_both_have_used_the_copies() {
+    let _alone = alone();
+    // The new one finds nothing, then what it left itself, and the installed
+    // one after that what is left by then.
+    let after =
+        |left: &str| format!("[ \"$1$3$(ls \"$2\" | tr -d '\\n')\" = --try-out{left} ] && {OK}");
+    let world = World::new("0.2.20", &version("0.2.20", &after("--backab")));
+    let new = format!(
+        "{}\n{} && touch \"$2/b\"\n[ -f \"$2/a\" ] || touch \"$2/a\"",
+        after(""),
+        after("--backa")
+    );
+    world.publish("0.2.21", &version("0.2.21", &new), &[]);
+    let mut said = Vec::new();
+    let last = narrate(&world.stager(false), &mut said);
+    let Event::Ready { version, tree } = &last else {
+        panic!("{last:?}");
+    };
+    assert_eq!(version, "0.2.21");
+    assert!(tree.join("bin/cagentsd").exists());
+    let said: Vec<Event> = String::from_utf8(said)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let [Event::Found { .. }, .., Event::Trying { .. }, ready] = &said[..] else {
+        panic!("{said:?}");
+    };
+    assert_eq!(*ready, last);
+    assert_eq!(next(&world).unwrap(), "0.2.21");
+    assert!(world.install.state().staged.unwrap().tried);
+    // Nothing of what is private is left, and what runs is what ran.
+    assert!(!world.install.incoming().join("try-out").exists());
+    assert_eq!(world.install.current().unwrap().version(), "0.2.20");
+    assert!(world.install.prefix().join("start").exists());
+    // Another look finds it ready.
+    let mut events = Vec::new();
+    let again = world.stager(false).offer(&mut |event| events.push(event));
+    assert_eq!(again.unwrap().unwrap().version(), "0.2.21");
+    assert!(events.is_empty(), "{events:?}");
+}
+
+#[test]
+fn a_version_that_cannot_use_the_copies_is_not_offered() {
+    let _alone = alone();
+    let world = World::new("0.2.20", &version("0.2.20", OK));
+    let refuse = |answer: &str| {
+        let new = version("0.2.21", &format!("echo starting; echo '{answer}'"));
+        world.publish("0.2.21", &new, &[]);
+        let error = offer(&world).unwrap_err();
+        assert!(next(&world).is_none());
+        error.to_string()
+    };
+    // The disk was full, which it may not be the next time.
+    let full = r#"{"ok":false,"reason":"the disk is full","passing":true}"#;
+    assert_eq!(refuse(full), "the disk is full");
+    assert!(world.install.state().failed.is_empty());
+    let broken = r#"{"ok":false,"reason":"it cannot read your chats"}"#;
+    assert_eq!(refuse(broken), "it cannot read your chats");
+    assert_eq!(world.install.state().failed.len(), 1);
+    // It is left alone from now on, until somebody asks for it.
+    assert!(offer(&world).unwrap().is_none());
+    let lock = world.install.lock().unwrap();
+    world
+        .install
+        .update_state(&lock, |state| {
+            state.want(Wanted {
+                version: "0.2.21".into(),
+                ..Wanted::default()
+            });
+        })
+        .unwrap();
+    drop(lock);
+    assert_eq!(
+        offer(&world).unwrap_err().to_string(),
+        "it cannot read your chats"
+    );
+}
+
+#[test]
+fn a_version_without_a_way_back_is_not_offered() {
+    let _alone = alone();
+    let world = World::new("0.2.20", &version("0.2.20", "exit 1"));
+    world.publish("0.2.21", &version("0.2.21", OK), &[]);
+    let error = offer(&world).unwrap_err().to_string();
+    assert_eq!(error, "there would be no way back from cagents 0.2.21");
+    // Versions from before there was one are not asked.
+    let world = World::new("0.2.19", &version("0.2.19", "exit 1"));
+    world.publish("0.2.21", &version("0.2.21", OK), &[]);
+    assert_eq!(offer(&world).unwrap().unwrap().version(), "0.2.21");
+}
+
+#[test]
+fn a_program_that_does_not_start_says_what_is_missing() {
+    let _alone = alone();
+    let world = World::new("0.2.20", &version("0.2.20", OK));
+    let mut new = version("0.2.21", OK);
+    let mut publish = |script: &str| {
+        new[1].2 = format!("#!/bin/sh\n{script}\n").into_bytes();
+        world.publish("0.2.21", &new, &[]);
+        match offer(&world).unwrap_err() {
+            Error::Unfit { reason, detail, .. } => (reason, detail),
+            error => panic!("{error}"),
+        }
+    };
+    let missing = "error while loading shared libraries: libwayland-client.so.0: cannot open \
+                   shared object file: No such file or directory";
+    let (reason, _) = publish(&format!("echo 'cagents-ui: {missing}' >&2; exit 127"));
+    assert_eq!(
+        reason,
+        "cagents 0.2.21 needs libwayland-client.so.0, which this computer does not have"
+    );
+    let (reason, detail) = publish("kill -SEGV $$");
+    assert_eq!(reason, "cagents 0.2.21 does not start on this computer");
+    assert!(detail.contains("signal"), "{detail}");
+    let (reason, _) = publish("echo cagents-ui 0.2.20");
+    assert_eq!(reason, "cagents 0.2.21 does not start on this computer");
+}
+
+#[test]
+fn only_what_worked_before_has_to_work() {
+    let _alone = alone();
+    let without_screen = |number: &str| {
+        let mut files = version(number, OK);
+        files[1].2 = b"#!/bin/sh\nexit 127\n".to_vec();
+        files
+    };
+    let world = World::new("0.2.20", &without_screen("0.2.20"));
+    world.publish("0.2.21", &without_screen("0.2.21"), &[]);
+    assert_eq!(offer(&world).unwrap().unwrap().version(), "0.2.21");
+}
+
+#[test]
+fn what_a_program_says_besides_makes_no_difference() {
+    let _alone = alone();
+    let world = World::new("0.2.20", &version("0.2.20", OK));
+    // More than is read of it.
+    let talk = "i=0; while [ $i -lt 2000 ]; do i=$((i+1)); \
+                echo 'one line of what it does, about fifty letters long'; done";
+    let mut new = version("0.2.21", &format!("{talk}\n{OK}\necho a warning >&2"));
+    new[1].2 = b"#!/bin/sh\necho a warning >&2\necho cagents-ui 0.2.21\n".to_vec();
+    world.publish("0.2.21", &new, &[]);
+    assert_eq!(offer(&world).unwrap().unwrap().version(), "0.2.21");
+}
+
+/// macOS ends a program whose signature it saw half written.
+#[test]
+fn a_program_that_was_put_together_here_runs() {
+    let _alone = alone();
+    let world = World::new("0.2.20", &version("0.2.20", OK));
+    let mut new = version("0.2.21", OK);
+    let this = fs::read(std::env::current_exe().unwrap()).unwrap();
+    new.push(("share/this", "base", this));
+    world.publish("0.2.21", &new, &[]);
+    let program = offer(&world).unwrap().unwrap().root().join("share/this");
+    let status = Command::new(program).arg("--list").status().unwrap();
+    assert!(status.success(), "{status}");
+}
+
+#[test]
+fn what_is_spoiled_is_not_fetched_every_hour() {
+    let _alone = alone();
+    let world = World::new("0.2.20", &version("0.2.20", OK));
+    world.publish("0.2.21", &version("0.2.21", OK), &[]);
+    let flip = |bytes: &mut Vec<u8>| bytes.iter_mut().for_each(|byte| *byte ^= 1);
+    world.pieces("0.2.21", flip);
+    assert!(matches!(offer(&world), Err(Error::Spoiled { .. })));
+    world.pieces("0.2.21", flip);
+    assert!(offer(&world).unwrap().is_none());
+    // Unless somebody asks for it.
+    let lock = world.install.lock().unwrap();
+    let want = Wanted {
+        version: "0.2.21".into(),
+        ..Wanted::default()
+    };
+    world
+        .install
+        .update_state(&lock, |state| assert!(state.want(want)))
+        .unwrap();
+    drop(lock);
+    assert_eq!(offer(&world).unwrap().unwrap().version(), "0.2.21");
+}
+
+#[test]
+fn copies_that_were_left_go_even_if_there_is_nothing_to_try() {
+    let _alone = alone();
+    let world = World::new("0.2.20", &version("0.2.20", OK));
+    world.publish("0.2.20", &version("0.2.20", OK), &[]);
+    let left = world.install.incoming().join("try-out/stores");
+    let look: [&dyn Fn(); 2] = [&|| assert!(offer(&world).unwrap().is_none()), &|| {
+        forget_copies(&world.install).unwrap()
+    }];
+    for look in look {
+        fs::create_dir_all(&left).unwrap();
+        look();
+        assert!(!left.parent().unwrap().exists());
+    }
+    // They are in use while an attempt is going on.
+    fs::create_dir_all(&left).unwrap();
+    let _only = only_one(&world.install).unwrap();
+    forget_copies(&world.install).unwrap();
+    assert!(left.exists());
+}
+
+#[test]
+fn an_offer_that_was_taken_back_is_none() {
+    let _alone = alone();
+    let world = World::new("0.2.20", &version("0.2.20", OK));
+    world.publish("0.2.21", &version("0.2.21", OK), &[]);
+    let tree = offer(&world).unwrap().unwrap();
+    let status = |number: u64, targets: &[&str]| {
+        json!({"number": number, "withdrawn": [
+            {"version": "0.2.21", "reason": "it is slow", "targets": targets}]})
+    };
+    let say = |status| world.say(Purpose::Status, status);
+    let taken_back = || world.stager(false).taken_back(&tree).unwrap();
+    // For other computers only.
+    say(status(1, &["another-target"]));
+    assert!(offer(&world).unwrap().is_some());
+    assert_eq!(taken_back(), None);
+    say(status(2, &["another-target", TARGET]));
+    assert_eq!(
+        taken_back().unwrap(),
+        "cagents 0.2.21 was taken back: it is slow"
+    );
+    assert!(offer(&world).unwrap().is_none());
+    assert!(next(&world).is_none());
+    // The version that replaces it is offered, and the other one goes.
+    world.publish("0.2.22", &version("0.2.22", OK), &[]);
+    say(status(3, &[]));
+    assert_eq!(offer(&world).unwrap().unwrap().version(), "0.2.22");
+    assert_eq!(next(&world).unwrap(), "0.2.22");
+    assert!(!tree.root().exists());
+}
+
+#[test]
+fn an_older_release_for_everybody_takes_back_the_newer_one() {
+    let _alone = alone();
+    let world = World::new("0.2.20", &version("0.2.20", OK));
+    world.publish("0.2.21", &version("0.2.21", OK), &[]);
+    let tree = offer(&world).unwrap().unwrap();
+    let taken_back = || world.stager(false).taken_back(&tree).unwrap();
+    assert_eq!(taken_back(), None);
+    world.latest("0.2.20");
+    assert_eq!(
+        taken_back().unwrap(),
+        "cagents 0.2.21 is not offered any more"
+    );
+    assert!(offer(&world).unwrap().is_none());
+    assert!(next(&world).is_none());
+    // Somebody who asks for this very one gets it, and it stays.
+    let asked = Stager {
+        first: Some("0.2.21"),
+        ..world.stager(false)
+    };
+    assert!(asked.offer(&mut |_| {}).unwrap().is_some());
+    assert_eq!(offer(&world).unwrap().unwrap().version(), "0.2.21");
+    assert_eq!(next(&world).unwrap(), "0.2.21");
+    assert_eq!(taken_back(), None);
+    // Until everybody is offered a newer one.
+    world.publish("0.2.22", &version("0.2.22", OK), &[]);
+    assert_eq!(offer(&world).unwrap().unwrap().version(), "0.2.22");
+}
+
+#[test]
+fn a_candidate_is_offered_only_to_those_who_want_it_early() {
+    let _alone = alone();
+    let world = World::new("0.2.20", &version("0.2.20", OK));
+    world.publish("0.2.21", &version("0.2.21", OK), &[]);
+    world.latest("0.2.20");
+    let candidate = json!({"number": 1, "latest": "0.2.20", "candidate": "0.2.21"});
+    world.say(Purpose::Status, candidate);
+    assert!(offer(&world).unwrap().is_none());
+    let early = Stager {
+        early: true,
+        ..world.stager(false)
+    };
+    let offered = || early.offer(&mut |_| {}).unwrap();
+    let tree = offered().unwrap();
+    assert_eq!(tree.version(), "0.2.21");
+    assert_eq!(early.taken_back(&tree).unwrap(), None);
+    // What nobody signed changes nothing.
+    world.say(Purpose::Release, json!({"number": 2}));
+    assert_eq!(offered().unwrap().version(), "0.2.21");
+    world.say(Purpose::Status, json!({"number": 3}));
+    assert!(early.taken_back(&tree).unwrap().is_some());
+    assert!(offered().is_none());
+    assert!(next(&world).is_none());
+}
+
+#[test]
+fn a_program_that_does_not_end_is_ended_with_all_it_started() {
+    let _alone = alone();
+    let world = World::new("0.2.20", &version("0.2.20", OK));
+    let current = world.install.current().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let trial = Trial {
+        current: &current,
+        tree: &current,
+        folder: folder.path(),
+    };
+    let started = Instant::now();
+    let run = |script: &str| {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+        trial.run(&mut command, Duration::from_millis(500), "it did not start")
+    };
+    // Its input tells it that somebody still waits.
+    let refusal = run("read line; echo closed; sleep 60").err().unwrap();
+    assert_eq!(refusal.pause, Some(SHORT_PAUSE));
+    assert!(!refusal.detail.contains("closed"), "{}", refusal.detail);
+    for (script, ends) in [
+        ("sleep 60 & echo $!; wait", false),
+        ("sleep 60 & echo $!", true),
+    ] {
+        assert_eq!(run(script).is_ok(), ends);
+        let child = fs::read_to_string(folder.path().join("output")).unwrap();
+        let child: libc::pid_t = child.trim().parse().unwrap();
+        // It is gone once whoever adopted it has noticed.
+        // SAFETY: signal 0 only asks whether the process is there.
+        while unsafe { libc::kill(child, 0) } == 0 {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            thread::sleep(LOOK_EVERY);
+        }
+    }
+}
