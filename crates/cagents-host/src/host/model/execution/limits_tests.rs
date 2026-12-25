@@ -135,7 +135,7 @@ fn a_held_run_is_sent_only_what_carries_it_on() {
     let chat = chat(&registry, run);
     assert!(registry.carry_on_held_run(run, chat, "Go on").unwrap());
     assert!(!registry.carry_on_held_run(run, chat, "Again").unwrap());
-    assert!(!registry.give_up_held_run(run, 7).unwrap());
+    assert!(!registry.give_up_held_run(run, None, 7).unwrap());
     assert_eq!(
         registry.held_run_prompt(run).unwrap().as_deref(),
         Some("Go on")
@@ -418,7 +418,7 @@ fn a_message_refused_before_it_was_read_still_arrives() {
     report(&mut registry, run, State::Failed, refused(), 7);
     assert!(registry.agent_run_is_held(run).unwrap());
     assert_eq!(message_state(&registry, &message), Mail::Delivered);
-    assert!(registry.give_up_held_run(run, 8).unwrap());
+    assert!(registry.give_up_held_run(run, None, 8).unwrap());
     let ended = registry.agent_run(run).unwrap();
     assert_eq!((ended.state, ended.result), (State::Failed, refused()));
     assert_eq!(message_state(&registry, &message), Mail::Pending);
@@ -457,13 +457,13 @@ fn a_message_refused_as_its_run_is_stopped_still_arrives() {
 fn a_run_given_up_fails_with_the_limit_that_stopped_it() {
     let (mut registry, _directory, spawn) = fixture();
     let (head, queued) = stopped_at_limit(&mut registry, &spawn, 5);
-    assert!(registry.give_up_held_run(head.run.id, 6).unwrap());
+    assert!(registry.give_up_held_run(head.run.id, None, 6).unwrap());
     let ended = registry.agent_run(head.run.id).unwrap();
     assert_eq!(ended.state, State::Failed);
     assert_eq!(ended.result, limited());
     assert!(!registry.agent_has_unverified_run(ended.agent).unwrap());
     assert_eq!(registry.run_ahead_of(queued).unwrap(), None);
-    assert!(!registry.give_up_held_run(head.run.id, 7).unwrap());
+    assert!(!registry.give_up_held_run(head.run.id, None, 7).unwrap());
 }
 
 /// One whose channel the person deleted meanwhile says that, not that its
@@ -476,7 +476,7 @@ fn a_waiting_run_whose_channel_is_deleted_says_so() {
     registry
         .apply(&crate::workspace_model::ModelEdit::DeleteChannel { id: channel })
         .unwrap();
-    assert!(registry.give_up_held_run(head.run.id, 6).unwrap());
+    assert!(registry.give_up_held_run(head.run.id, None, 6).unwrap());
     let ended = registry.agent_run(head.run.id).unwrap();
     assert_eq!(ended.state, State::Failed);
     assert_eq!(
@@ -485,6 +485,49 @@ fn a_waiting_run_whose_channel_is_deleted_says_so() {
             diagnostic: Some("Its channel was deleted while it waited to go on".into()),
             ..limited()
         }
+    );
+}
+
+/// One that can't go on for another reason says that one, unless the person
+/// put its agent away.
+#[test]
+fn a_waiting_run_that_can_not_go_on_says_why() {
+    const WHY: &str = "Its account was archived";
+    let ended = |delete: bool| {
+        let (mut registry, _directory, spawn) = fixture();
+        let (head, _) = stopped_at_limit(&mut registry, &spawn, 5);
+        if delete {
+            let channel = head.agent.channel().unwrap();
+            registry
+                .apply(&crate::workspace_model::ModelEdit::DeleteChannel { id: channel })
+                .unwrap();
+        }
+        assert!(registry.end_held_run(head.run.id, WHY, 6).unwrap());
+        let ended = registry.agent_run(head.run.id).unwrap();
+        assert_eq!(ended.state, State::Failed);
+        ended.result.diagnostic.unwrap()
+    };
+    assert_eq!(ended(false), WHY);
+    assert_eq!(
+        ended(true),
+        "Its channel was deleted while it waited to go on"
+    );
+}
+
+/// One nothing could carry on says what kept it, after the limit.
+#[test]
+fn a_run_given_up_says_what_kept_it_from_going_on() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (head, _) = stopped_at_limit(&mut registry, &spawn, 5);
+    let why = Some("its history could not be read");
+    assert!(registry.give_up_held_run(head.run.id, why, 6).unwrap());
+    let ended = registry.agent_run(head.run.id).unwrap();
+    assert_eq!(ended.state, State::Failed);
+    assert_eq!(
+        ended.result.diagnostic,
+        Some(format!(
+            "{LIMIT}. {CUT_NOT_CARRIED_ON}: its history could not be read"
+        ))
     );
 }
 

@@ -178,20 +178,35 @@ fn still_named(parent: &fs_safety::Root, name: &OsStr, expected: (u64, u64)) -> 
 
 /// Why the saved history of `source`, where that can be read, can't go on
 /// under `replacement`'s account. That doesn't change by trying again, unlike
-/// what else [`stage`] refuses for.
+/// what else [`stage`] refuses for, such as a file that can't be read now.
 pub fn stays(source: &Session, replacement: &Session) -> Option<String> {
     if source.launch.provider != Provider::Codex {
         return None;
     }
     let (id, original, target) = homes(source, replacement).ok()?;
+    let lasting = |error: &io::Error| !rollouts::unreadable(error);
     match rollouts::lineage(&original, &target, id) {
         Ok(lineage) => lineage?
             .bases
             .iter()
-            .find_map(|base| compare_base(base).err())
-            .map(rollouts::stays),
-        Err(error) => Some(rollouts::stays(error)),
+            .find_map(|base| compare_base(base).err().filter(lasting)),
+        Err(error) => Some(error).filter(lasting),
     }
+    .map(rollouts::stays)
+}
+
+/// Whether `replacement`'s account has the conversation of `source` with other
+/// messages than it has here, which [`stage`] never replaces. Reads all that
+/// both have in common, so it is for after a move was refused.
+pub fn diverged(source: &Session, replacement: &Session) -> bool {
+    let compare = || -> io::Result<Overlap> {
+        let (path, destination, _) = locate(source, replacement).map_err(io::Error::other)?;
+        let mut copy = open_transcript(&destination)?;
+        require_regular(&copy)?;
+        let history = History::open(&path, None)?;
+        overlap(&mut copy, &mut history.read()?)
+    };
+    matches!(compare(), Ok(Overlap::Extended | Overlap::Divergent))
 }
 
 /// The conversation's identity and its account's home, with links resolved,
@@ -237,7 +252,7 @@ fn locate(
         Provider::Codex => {
             let lineage = rollouts::lineage(&original, &target, id)
                 .and_then(|lineage| {
-                    lineage.ok_or_else(|| "The Codex thread's rollout is missing".into())
+                    lineage.ok_or_else(|| io::Error::other("The Codex thread's rollout is missing"))
                 })
                 .map_err(rollouts::stays)?;
             bases = lineage.bases;
@@ -843,7 +858,9 @@ mod tests {
         let sessions = home.join("sessions");
         fs::create_dir(&sessions).unwrap();
         let target = home.join("alternate");
-        let lineage = || rollouts::lineage(&home, &target, &id.to_string());
+        let lineage = || {
+            rollouts::lineage(&home, &target, &id.to_string()).map_err(|error| error.to_string())
+        };
         let meta = |id: uuid::Uuid, base: serde_json::Value| {
             let payload = serde_json::json!({
                 "id": id, "history_mode": "paginated", "history_base": base

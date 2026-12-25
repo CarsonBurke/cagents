@@ -19,7 +19,7 @@ use crate::{
 };
 use std::{
     borrow::Cow,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard, TryLockError},
     time::{Duration, Instant},
 };
 
@@ -1770,7 +1770,7 @@ pub(super) fn reopen_parked(
         return reopen_parked_pane(host, &registry, id, expected);
     };
     let gate = start_gate(host, agent.id);
-    let Ok(_start) = gate.try_lock() else {
+    let Some(_start) = begin_start(&gate) else {
         return Ok(None);
     };
     let store = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -2014,7 +2014,8 @@ fn continues_after_update(
     Err(failed(reason.into()))
 }
 
-/// The usage limit that stops `agent`'s live conversation, if one does.
+/// The usage limit that stops `agent`'s live conversation, if one does and a
+/// run given to it now wouldn't go on under another account.
 fn usage_limit(
     host: &SharedHost,
     registry: &SharedRegistry,
@@ -2037,7 +2038,8 @@ fn usage_limit(
     else {
         return Ok(None);
     };
-    Ok(current_chat_limit(host, provider, &handle))
+    let limit = current_chat_limit(host, provider, &handle);
+    Ok(limit.filter(|_| !continuation::has_room_elsewhere(host, &agent)))
 }
 
 pub(super) fn current_chat_limit(
@@ -4815,6 +4817,15 @@ pub(super) fn agent_gate(host: &SharedHost, id: AgentId) -> Arc<Mutex<Option<Und
 /// holds it while it stops the agent's provider, so no start sends to it.
 pub(super) fn start_gate(host: &SharedHost, id: AgentId) -> Arc<Mutex<()>> {
     host.execution().start_gate(id)
+}
+
+/// Holds the `gate` of an agent's starts, unless another start has it.
+pub(super) fn begin_start(gate: &Mutex<()>) -> Option<MutexGuard<'_, ()>> {
+    match gate.try_lock() {
+        Ok(start) => Some(start),
+        Err(TryLockError::Poisoned(start)) => Some(start.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
 }
 
 fn retire_closed_agent_attention(host: &SharedHost, session: Option<&HostedSession>) {
