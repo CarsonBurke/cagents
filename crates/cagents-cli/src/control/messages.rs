@@ -24,6 +24,20 @@ fn read(message: MessageArgs) -> Result<String, AppError> {
     )
 }
 
+/// Why a send failed. One whose answer was lost may have arrived, which the
+/// caller must know before it sends the same thing again.
+fn unsent(error: ControlError) -> AppError {
+    let answer_lost = error.is_connection_closed() || is_timeout_error(&error);
+    let mut refusal = protocol_error(error);
+    if answer_lost {
+        refusal.message = format!(
+            "The background service didn't answer, so the message may or may not have been sent. Check with its recipient before you send it again. ({})",
+            refusal.message
+        );
+    }
+    refusal
+}
+
 fn recipient(to: String) -> To {
     if to == "parent" {
         To::Parent
@@ -538,7 +552,7 @@ impl Mailbox {
         match self
             .client
             .agent(self.authority.clone(), Operation::Deliver(outgoing))
-            .map_err(protocol_error)?
+            .map_err(unsent)?
         {
             Reply::Handed(mut handed) => {
                 if let Some(

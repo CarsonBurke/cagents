@@ -658,7 +658,10 @@ fn wait_for_run(
         let io_deadline = Instant::now() + io_timeout();
         let response = match transport.send(Request::ShowRun { id }, Some(deadline)) {
             Ok(response) => checked(response)?,
-            Err(error) if error.kind == "timeout" && deadline <= io_deadline => {
+            Err(error)
+                if error.kind == "timeout"
+                    && (deadline <= io_deadline || Instant::now() >= deadline) =>
+            {
                 return Ok(Waited::default());
             }
             Err(error) => return Err(error),

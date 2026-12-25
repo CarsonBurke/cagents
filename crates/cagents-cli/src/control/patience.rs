@@ -4,6 +4,7 @@
 //! runs, messages and proposals.
 
 use super::*;
+use cagents::control::REMOTE_HANDSHAKE_TIMEOUT;
 
 /// How long a wait goes on with no daemon to ask. An update replaces it
 /// within about a minute, or longer where its chats are slow to close. After
@@ -17,8 +18,9 @@ const RETRY: Duration = Duration::from_millis(500);
 /// first is a timeout, as [`is_timeout_error`] tells.
 ///
 /// `question` may be asked any number of times, so it must only read, or do
-/// what repeating leaves as it was. This starts no daemon: whoever stopped it
-/// may mean it to stay stopped.
+/// what repeating leaves as it was. This starts no daemon on this computer:
+/// whoever stopped it may mean it to stay stopped. Another device's is reached
+/// as the command itself reached it, which may start it there.
 pub(super) fn patiently<T>(
     client: &mut ControlClient,
     deadline: Option<Instant>,
@@ -33,7 +35,12 @@ pub(super) fn patiently<T>(
         },
         |until| {
             let socket = daemon_socket_path().map_err(ControlError::Connect)?;
-            ControlClient::connect_before(&socket, until)
+            let handshake = if cagents::device::is_remote() {
+                REMOTE_HANDSHAKE_TIMEOUT
+            } else {
+                io_timeout()
+            };
+            ControlClient::connect_before(&socket, until.min(Instant::now() + handshake))
         },
         question,
     )
@@ -75,7 +82,7 @@ fn ask<T>(
         if now >= given_up {
             return Err(lost);
         }
-        match reconnect(until.min(now + io_timeout())) {
+        match reconnect(until) {
             Ok(connected) => *client = connected,
             // No later attempt could speak to it either.
             Err(error @ ControlError::UnsupportedVersion { .. }) => return Err(error),
@@ -92,7 +99,10 @@ fn ask<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cagents::terminal::ipc::ProtocolError;
+    use cagents::{
+        agent_execution::{Operation, Reply},
+        terminal::ipc::ProtocolError,
+    };
 
     const QUICK: Patience = Patience {
         absence: Duration::from_secs(30),
