@@ -1261,8 +1261,6 @@ mod tests {
                 card,
                 remaining: VecDeque::new(),
                 intent: DirtyCloseIntent::SelectedChannels,
-                focused: DirtyCloseControl::Cancel,
-                restore_card: None,
             });
             app.modal_asks(ModalLayer::DirtyRepositoryClose)
         };
