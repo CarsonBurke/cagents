@@ -262,7 +262,10 @@ fn run_origin(firing: &Firing, calendar: &Calendar) -> String {
         Trigger::Scheduled { occurrence } => {
             format!("Scheduled for {}", moment(calendar, occurrence.due_ms))
         }
-        trigger => event_label(trigger),
+        trigger => match firing.started_by {
+            Some(agent) => format!("Started by agent {agent}"),
+            None => event_label(trigger),
+        },
     }
 }
 

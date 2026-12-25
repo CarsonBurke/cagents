@@ -305,7 +305,11 @@ fn run_label(firing: &Firing, named: bool, calendar: &Calendar) -> String {
         trigger => format!(
             "{} · {}",
             ago(calendar, firing.created_ms),
-            event_label(trigger)
+            if matches!(trigger, Trigger::Manual { .. }) && firing.started_by.is_some() {
+                "Started by an agent".to_owned()
+            } else {
+                event_label(trigger)
+            }
         ),
     };
     format!(

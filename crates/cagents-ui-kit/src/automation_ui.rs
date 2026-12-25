@@ -5304,7 +5304,7 @@ impl State {
                             content = content.push(crate::design::body("No recorded changes."));
                         }
                         for event in &page.events {
-                            let actor = event.actor.label();
+                            let actor = event.who();
                             let occurred = moment(calendar, event.occurred_ms);
                             content = content.push(crate::design::body(format!(
                                 "{} · {} · {} · Revision {}",

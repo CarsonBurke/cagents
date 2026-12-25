@@ -2394,6 +2394,28 @@ fn run_details_of_a_run_yet_to_start_say_that_it_waits() {
     assert!(!says("The agent") && !says("The automation is paused"));
 }
 
+#[test]
+fn a_run_an_agent_started_names_it() {
+    let agent = crate::agent_execution::Lineage(crate::model::TerminalId::new());
+    let mut detail = run_of(&automation());
+    detail.firing.trigger = crate::automations::Trigger::Manual {
+        request: Uuid::new_v4(),
+    };
+    detail.firing.started_by = Some(agent);
+    let state = State {
+        run: Some(detail),
+        ..Default::default()
+    };
+    let outline = Outline::of(&state, 900.0, 700.0);
+    let started = format!("Started by agent {agent}");
+    assert!(
+        outline
+            .texts
+            .iter()
+            .any(|(text, _)| text.starts_with(&started))
+    );
+}
+
 /// A run started by hand on a paused automation goes on after its wait.
 #[test]
 fn a_waiting_run_started_by_hand_says_that_it_goes_on_while_paused() {
