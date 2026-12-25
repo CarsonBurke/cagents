@@ -1,7 +1,6 @@
 //! Placing a reader's message within the parent turn as it reaches the
 //! transcript: a steer into work under way, or one that begins an exchange.
 
-use super::protocol::{COMPACT_CONTEXT, HOOK_CONTEXT};
 use super::{Event, Item, ItemContent, Role};
 use crate::agent_execution::mailbox::may_be_frame;
 
@@ -124,9 +123,7 @@ impl TurnWork {
 /// can ahead of the message that began the turn: a hook's prompt, or making
 /// room for that message by compacting.
 fn works(item: &Item) -> bool {
-    item.role == Role::Assistant
-        && !matches!(&item.content, ItemContent::Tool { name, .. }
-            if name == HOOK_CONTEXT || name == COMPACT_CONTEXT)
+    item.role == Role::Assistant && !item.prepares_context()
 }
 
 #[cfg(test)]
@@ -159,7 +156,7 @@ impl TurnWork {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chat::Phase;
+    use crate::chat::{COMPACT_CONTEXT, HOOK_CONTEXT, Phase};
 
     fn text(id: &str, role: Role) -> Item {
         Item {

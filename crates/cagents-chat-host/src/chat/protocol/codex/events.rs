@@ -183,6 +183,10 @@ impl Codex {
                         .to_owned()));
                     return Ok(step);
                 }
+                if let Pending::BranchBefore(stage) = pending {
+                    self.branch_refused(stage, error, &mut step);
+                    return Ok(step);
+                }
                 if matches!(pending, Pending::Compact) {
                     self.compaction_starting = false;
                     if self
@@ -1043,6 +1047,7 @@ impl Codex {
                     )?;
                     step.events.push(Event::Forked(id.into()));
                 }
+                Pending::BranchBefore(stage) => self.branch_answered(stage, result, &mut step),
                 Pending::ChildList { generation, .. } if generation != self.listing_generation => {}
                 Pending::ChildList {
                     listed, deferred, ..

@@ -1383,6 +1383,7 @@ impl Codex {
             },
             skill_reach: SkillReach::Anywhere,
             branch: self.direct_input,
+            branches_before: self.ready && self.direct_input && !self.is_child,
             queue_remove: self.queue_available
                 && !self.queue_delete_unsupported
                 && self.direct_input,

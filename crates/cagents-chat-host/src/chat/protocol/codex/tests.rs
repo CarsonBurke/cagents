@@ -5292,6 +5292,240 @@ fn queue_mutations_and_forks_use_exact_provider_identifiers() {
     assert_eq!(response.writes[0]["method"], "thread/unsubscribe");
 }
 
+const EDITED_COPY: &str = "f0e49307-af96-4edd-b23f-60b185fe4fea";
+
+fn edit_message_of(turn: &str) -> Command {
+    Command::BranchBefore {
+        item: format!("{turn}/message/input/0"),
+        name: "Colours (edited)".into(),
+    }
+}
+
+/// Answers `asked` with `answer`, a `result` or an `error`.
+fn answer_edit(adapter: &mut Codex, asked: &Value, kind: &str, answer: Value) -> Step {
+    let mut frame = json!({"id":asked["id"]});
+    frame[kind] = answer;
+    adapter.receive(frame).unwrap()
+}
+
+/// The turns `ids`, newest first, as Codex lists them.
+fn turn_ids(ids: &[&str], next: Option<&str>) -> Value {
+    let data: Vec<_> = ids.iter().map(|id| json!({ "id": id })).collect();
+    json!({"data":data,"nextCursor":next})
+}
+
+/// Has the message of the turn `three` edited, up to the copy Codex made and
+/// the request for how that ends.
+fn copied_for_edit(adapter: &mut Codex) -> Value {
+    let find = adapter.command(edit_message_of("three")).unwrap().writes;
+    let listed = turn_ids(&["four", "three", "two", "one"], None);
+    let fork = answer_edit(adapter, &find[0], "result", listed).writes;
+    let made = json!({"thread":{"id":EDITED_COPY}});
+    let check = answer_edit(adapter, &fork[0], "result", made);
+    assert_eq!((check.writes.len(), check.events.len()), (1, 0));
+    check.writes[0].clone()
+}
+
+fn asks(step: &Step) -> Vec<(&str, &Value)> {
+    step.writes
+        .iter()
+        .map(|write| (write["method"].as_str().unwrap(), &write["params"]))
+        .collect()
+}
+
+fn told(step: &Step) -> Option<&str> {
+    assert!(
+        !step
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Error { .. }))
+    );
+    step.events.iter().find_map(|event| match event {
+        Event::Unbranched(reason) => Some(reason.as_str()),
+        _ => None,
+    })
+}
+
+#[test]
+fn an_edited_message_gets_a_thread_that_ends_with_the_turn_before_it() {
+    let mut adapter = adapter();
+    adapter.selected = Some("gpt-chosen".into());
+    adapter.reasoning = Some("high".into());
+    adapter.projects = Some(json!({"/work":{"trust_level":"trusted"}}));
+    assert!(adapter.capabilities().branches_before);
+
+    let find = adapter.command(edit_message_of("three")).unwrap();
+    let page = |cursor: Value| json!({"threadId":"thread-exact","cursor":cursor,"limit":100,"sortDirection":"desc","itemsView":"notLoaded"});
+    assert_eq!(asks(&find), [("thread/turns/list", &page(Value::Null))]);
+    assert!(adapter.command(edit_message_of("three")).is_err());
+
+    // The turn before it is the first of the next page.
+    let listed = turn_ids(&["four", "three"], Some("older"));
+    let more = answer_edit(&mut adapter, &find.writes[0], "result", listed);
+    assert_eq!(asks(&more), [("thread/turns/list", &page("older".into()))]);
+    let listed = turn_ids(&["two", "one"], None);
+    let fork = answer_edit(&mut adapter, &more.writes[0], "result", listed);
+    assert_eq!(
+        asks(&fork),
+        [(
+            "thread/fork",
+            &json!({
+                "threadId":"thread-exact",
+                "beforeTurnId":"three",
+                "excludeTurns":true,
+                "deferGoalContinuation":true,
+                "model":"gpt-chosen",
+                "serviceTier":null,
+                "config":{
+                    "projects":{"/work":{"trust_level":"trusted"}},
+                    "model_reasoning_effort":"high",
+                },
+            })
+        )]
+    );
+
+    let made = json!({"thread":{"id":EDITED_COPY}});
+    let check = answer_edit(&mut adapter, &fork.writes[0], "result", made);
+    assert_eq!(
+        asks(&check),
+        [(
+            "thread/turns/list",
+            &json!({"threadId":EDITED_COPY,"limit":1,"sortDirection":"desc","itemsView":"notLoaded"})
+        )]
+    );
+    assert!(
+        check.events.is_empty(),
+        "nothing opens before it is checked"
+    );
+    let ends = turn_ids(&["two"], Some("older"));
+    let name = answer_edit(&mut adapter, &check.writes[0], "result", ends);
+    assert_eq!(
+        asks(&name),
+        [(
+            "thread/name/set",
+            &json!({"threadId":EDITED_COPY,"name":"Colours (edited)"})
+        )]
+    );
+    let opened = answer_edit(&mut adapter, &name.writes[0], "result", json!({}));
+    assert_eq!(
+        asks(&opened),
+        [("thread/unsubscribe", &json!({"threadId":EDITED_COPY}))]
+    );
+    assert_eq!(opened.events, [Event::Forked(EDITED_COPY.into())]);
+    assert_eq!(adapter.thread.as_deref(), Some("thread-exact"));
+}
+
+/// Older versions of Codex copy the whole thread without a word.
+#[test]
+fn a_copy_that_does_not_end_before_the_edited_turn_is_deleted_and_not_opened() {
+    let released = json!({"threadId":EDITED_COPY});
+    for (kind, answer) in [
+        ("result", turn_ids(&["four"], None)),
+        ("result", turn_ids(&["three"], None)),
+        ("result", turn_ids(&["one"], None)),
+        ("result", turn_ids(&[], None)),
+        ("error", json!({"code":-32603,"message":"no such thread"})),
+    ] {
+        let mut adapter = adapter();
+        let check = copied_for_edit(&mut adapter);
+        let refused = answer_edit(&mut adapter, &check, kind, answer);
+        assert_eq!(
+            asks(&refused),
+            [
+                ("thread/unsubscribe", &released),
+                ("thread/delete", &released)
+            ]
+        );
+        assert_eq!(
+            told(&refused),
+            Some("Codex couldn't start a new chat from this message. This chat is unchanged.")
+        );
+        assert!(
+            !refused
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::Forked(_)))
+        );
+        // Whatever becomes of the copy is no matter of this chat's.
+        let error = json!({"code":-32603,"message":"no such thread"});
+        let after = answer_edit(&mut adapter, &refused.writes[1], "error", error);
+        assert!(after.events.is_empty() && after.writes.is_empty());
+        // It can be asked for again.
+        assert!(adapter.command(edit_message_of("three")).is_ok());
+    }
+}
+
+#[test]
+fn only_a_thread_other_than_this_one_is_taken_for_the_copy() {
+    let source = "0198c6a0-0000-7000-8000-00000000000a";
+    for id in [source, "0198C6A0-0000-7000-8000-00000000000A", "not-an-id"] {
+        let mut adapter = adapter();
+        adapter.thread = Some(source.into());
+        let find = adapter.command(edit_message_of("two")).unwrap();
+        let listed = turn_ids(&["two", "one"], None);
+        let fork = answer_edit(&mut adapter, &find.writes[0], "result", listed);
+        let made = json!({"thread":{"id":id}});
+        let refused = answer_edit(&mut adapter, &fork.writes[0], "result", made);
+        assert!(refused.writes.is_empty(), "nothing is deleted: {id}");
+        assert!(told(&refused).is_some());
+    }
+}
+
+#[test]
+fn a_copy_codex_would_not_name_still_opens() {
+    let mut adapter = adapter();
+    let check = copied_for_edit(&mut adapter);
+    let name = answer_edit(&mut adapter, &check, "result", turn_ids(&["two"], None));
+    let error = json!({"code":-32603,"message":"no name"});
+    let opened = answer_edit(&mut adapter, &name.writes[0], "error", error);
+    assert_eq!(opened.events, [Event::Forked(EDITED_COPY.into())]);
+    assert_eq!(opened.writes.len(), 1);
+}
+
+#[test]
+fn no_copy_is_asked_for_without_a_turn_before_the_edited_message() {
+    let first = "Nothing came before this message. Start a new chat instead.";
+    let failed = "Codex couldn't start a new chat from this message. This chat is unchanged.";
+    for (answer, reason) in [
+        (turn_ids(&["two", "one"], None), first),
+        (turn_ids(&["two"], None), failed),
+        (json!({}), failed),
+    ] {
+        let mut adapter = adapter();
+        let find = adapter.command(edit_message_of("one")).unwrap();
+        let refused = answer_edit(&mut adapter, &find.writes[0], "result", answer);
+        assert!(refused.writes.is_empty());
+        assert_eq!(told(&refused), Some(reason));
+    }
+    // Codex refuses the copy itself.
+    let mut adapter = adapter();
+    let find = adapter.command(edit_message_of("two")).unwrap();
+    let listed = turn_ids(&["two", "one"], None);
+    let fork = answer_edit(&mut adapter, &find.writes[0], "result", listed);
+    let error = json!({"code":-32600,"message":"turn not found: two"});
+    let refused = answer_edit(&mut adapter, &fork.writes[0], "error", error);
+    assert!(refused.writes.is_empty());
+    assert_eq!(told(&refused), Some(failed));
+}
+
+#[test]
+fn a_message_is_edited_only_in_an_idle_chat_of_the_readers_own() {
+    let mut busy = adapter();
+    busy.observe_scalar_busy(true);
+    assert_eq!(
+        busy.command(edit_message_of("two")).err().as_deref(),
+        Some("Wait for Codex to finish, then edit this message.")
+    );
+    let mut child = adapter();
+    child.is_child = true;
+    let mut watched = adapter();
+    watched.direct_input = false;
+    for mut adapter in [child, watched] {
+        assert!(!adapter.capabilities().branches_before);
+        assert!(adapter.command(edit_message_of("two")).is_err());
+    }
+}
+
 #[test]
 fn child_listing_recovers_newest_first_descendants_without_trusting_foreign_threads() {
     let mut adapter = adapter();

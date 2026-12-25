@@ -1,4 +1,5 @@
 //! Provider JSON protocols used by daemon-owned pipe and Unix WebSocket transports.
+pub(crate) use super::{COMPACT_CONTEXT, HOOK_CONTEXT};
 use super::{Command, Event, Launch};
 use crate::agent_execution::ProviderEvent;
 use serde_json::Value;
@@ -92,12 +93,6 @@ fn turns_stopped_by_updates() -> HashSet<String> {
         crate::update::stopped_turns::load(&root)
     })
 }
-
-/// The step that shows context a hook added for the model, whichever
-/// provider ran the hook.
-pub(crate) const HOOK_CONTEXT: &str = "Hook context";
-/// The name of the step that replaces a conversation's context with a summary.
-pub(crate) const COMPACT_CONTEXT: &str = "Compact context";
 
 /// Why a follow-up doesn't stop a turn: the stop could reach the message
 /// instead, which starts by itself.

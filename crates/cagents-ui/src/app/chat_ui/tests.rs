@@ -22516,6 +22516,148 @@ fn a_message_is_not_edited_while_the_chat_works_or_without_all_of_it() {
     assert!(!runtime.offers_edit(&item));
 }
 
+/// A Codex chat showing `items`, whose messages can be edited in a new chat.
+fn editable_codex_chat(items: Vec<Arc<chat::Item>>) -> (Cagents, CardId, Target) {
+    let (mut app, card, target) = live_app_for(Provider::Codex, Some(KNOWN_THREAD));
+    let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
+    snapshot.capabilities.branches_before = true;
+    snapshot.has_earlier = false;
+    snapshot.items = items;
+    (app, card, target)
+}
+
+fn codex_context(id: &str, name: &str) -> Arc<chat::Item> {
+    let content = ItemContent::Tool {
+        name: name.into(),
+        input: String::new(),
+        output: String::new(),
+        status: chat::ToolStatus::Succeeded,
+    };
+    item(id, chat::Role::Assistant, content)
+}
+
+/// Codex copies whole turns: before any message but the one that opened its
+/// turn, the copy would lose what the turn began with and not say so.
+#[test]
+fn a_codex_message_is_edited_only_where_it_opened_its_turn() {
+    let said = |id: &str| item(id, chat::Role::User, text(id));
+    let delivered = item(
+        "three/report/input/0",
+        chat::Role::User,
+        ItemContent::Delivery {
+            kind: chat::DeliveryKind::Report,
+            from: "reviewer".into(),
+            sender: "task-review".into(),
+            summary: String::new(),
+            body: "Found two bugs.".into(),
+        },
+    );
+    let (mut app, card, target) = editable_codex_chat(vec![
+        said("one/a/input/0"),
+        presentation_text("one/b", "Done."),
+        codex_context("two/hook", chat::HOOK_CONTEXT),
+        codex_context("two/room", chat::COMPACT_CONTEXT),
+        said("two/a/input/0"),
+        // Another part of that message, then a second one sent before the
+        // agent had said anything, so that it is not marked as a steer.
+        said("two/a/input/1"),
+        said("two/b/input/0"),
+        presentation_text("two/c", "Done."),
+        delivered,
+        item("codex-notice:1", chat::Role::System, text("Reconnected")),
+        said("three/a/input/0"),
+        // The agent went on with its goal by itself.
+        presentation_text("four/a", "Going on."),
+        said("four/b/input/0"),
+        said("five/a/input/0"),
+    ]);
+    let offered = |app: &Cagents| {
+        let runtime = chat_runtime(app, card);
+        let items = runtime.snapshot.items.iter();
+        items
+            .filter(|item| runtime.offers_edit(item))
+            .map(|item| item.id.clone())
+            .collect::<Vec<_>>()
+    };
+    let opened = [
+        "one/a/input/0",
+        "two/a/input/0",
+        "two/a/input/1",
+        "five/a/input/0",
+    ];
+    assert_eq!(offered(&app), opened);
+
+    // What came before the first message shown isn't known, and may be of its
+    // own turn.
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    Arc::make_mut(&mut runtime.snapshot).has_earlier = true;
+    assert_eq!(offered(&app), opened[1..]);
+    // The end of another turn ahead of it says where its own began.
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    Arc::make_mut(&mut runtime.snapshot)
+        .items
+        .insert(0, presentation_text("zero/b", "Done."));
+    assert_eq!(offered(&app), opened);
+}
+
+#[test]
+fn a_codex_message_asks_for_a_copy_or_says_to_wait_for_codex() {
+    let (mut app, card, target) = editable_codex_chat(vec![
+        item("one/a/input/0", chat::Role::User, text("First")),
+        presentation_text("one/b", "Done."),
+        item("two/a/input/0", chat::Role::User, text("Make it blue")),
+        presentation_text("two/b", "It is blue."),
+    ]);
+    let busy = |app: &mut Cagents, busy| {
+        Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot).busy = busy;
+    };
+    busy(&mut app, true);
+    drop(app.handle_chat_ui(Action::EditInNewChat(target, "two/a/input/0".into())));
+    assert_eq!(
+        chat_runtime(&app, card).composer_note(),
+        Some("Wait for Codex to finish and for queued messages to send, then edit this message.")
+    );
+    assert!(!app.chat_ui.editing.contains_key(&card));
+
+    busy(&mut app, false);
+    drop(app.handle_chat_ui(Action::EditInNewChat(target, "two/a/input/0".into())));
+    assert!(chat_runtime(&app, card).fork_requested);
+    assert_eq!(app.chat_ui.editing[&card].text, "Make it blue");
+}
+
+/// The new chat may do what this one may now, not what it was started with,
+/// and a hook's context ahead of the first message is nothing before it.
+#[test]
+fn the_first_codex_message_is_edited_with_the_permissions_chosen_since() {
+    for mode in ["readOnly", "never/workspace-write"] {
+        let (mut app, _, target) = editable_codex_chat(vec![
+            codex_context("one/hook", chat::HOOK_CONTEXT),
+            item("one/a/input/0", chat::Role::User, text("First")),
+            presentation_text("one/b", "Done."),
+        ]);
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        let launched = &mut runtime.session.launch.recipe.arguments;
+        launched.push("--yolo".into());
+        Arc::make_mut(&mut runtime.snapshot).permission_mode = Some(mode.into());
+        let before: HashSet<_> = app.durable.cards.iter().map(|state| state.id).collect();
+        drop(app.handle_chat_ui(Action::EditInNewChat(target, "one/a/input/0".into())));
+        let draft = app
+            .durable
+            .cards
+            .iter()
+            .map(|state| state.id)
+            .find(|id| !before.contains(id))
+            .expect("a new chat opens");
+        let runtime = chat_runtime(&app, draft);
+        assert!(runtime.is_draft());
+        assert_eq!(runtime.composer.text().trim(), "First");
+        assert_eq!(
+            draft_permission_mode(&runtime.session.launch.recipe, Provider::Codex).as_deref(),
+            Some(mode)
+        );
+    }
+}
+
 /// A chat that was resumed and then asks something is one that needs the
 /// person, as one that never stopped is.
 #[test]

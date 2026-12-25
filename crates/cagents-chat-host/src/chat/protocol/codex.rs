@@ -26,6 +26,7 @@ use std::{
 
 mod adapter;
 mod auto_review;
+mod branch_before;
 mod errors;
 mod events;
 mod hooks;
@@ -1072,6 +1073,8 @@ enum Pending {
     },
     Prediction,
     Fork,
+    /// A step towards a thread that ends before one of the reader's messages.
+    BranchBefore(branch_before::BranchBefore),
 }
 
 /// The permission modes a thread offers by name: the draft's, each an

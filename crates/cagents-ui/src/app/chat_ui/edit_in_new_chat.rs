@@ -6,8 +6,6 @@ use cagents_ui_composer::history::{self, Prompt};
 use std::time::{Duration, Instant};
 
 const NOT_WHOLE: &str = "This chat no longer has all of that message, so it can't be edited. Copy it into a new chat instead.";
-const UNSETTLED: &str =
-    "Wait for Claude to finish and for queued messages to send, then edit this message.";
 const UNREADY: &str = "This chat isn't ready yet. Edit this message once it is.";
 const COPYING: &str = "Starting a new chat from before this message…";
 const STARTING: &str = "A new chat is already starting from this one.";
@@ -45,14 +43,17 @@ impl Runtime {
     }
 
     /// What to wait for before a message can be edited in a new chat.
-    fn edit_waits_for(&self) -> &'static str {
+    fn edit_waits_for(&self) -> String {
         if self.turn_under_way()
             || !self.commands.is_idle()
             || !self.snapshot.queued_messages.is_empty()
         {
-            UNSETTLED
+            format!(
+                "Wait for {} to finish and for queued messages to send, then edit this message.",
+                self.session.launch.provider.label()
+            )
         } else {
-            UNREADY
+            UNREADY.into()
         }
     }
 
@@ -96,16 +97,41 @@ impl Runtime {
         self.keep_permissions(copy);
     }
 
-    /// The mode chosen last counts, also while it is still on its way.
     fn keep_permissions(&self, copy: &mut chat::Session) {
-        let waking = match &self.idle_resume {
-            Some((_, IdleResumeAction::PermissionMode { mode, .. })) => Some(mode.as_str()),
-            _ => None,
-        };
         if copy.launch.provider == Provider::Claude
-            && let Some(mode) = waking.or_else(|| self.chosen_permission_mode())
+            && let Some(mode) = self.latest_permission_mode()
         {
             chat::apply_claude_permission_mode(&mut copy.launch.recipe, mode);
+        }
+    }
+
+    /// Starts the Codex chat `fresh` with the permissions chosen here. Codex
+    /// keeps them itself in a copy it makes.
+    fn keep_codex_permissions(&self, fresh: &mut chat::Session) {
+        if fresh.launch.provider != Provider::Codex {
+            return;
+        }
+        let Some(mode) = self.latest_permission_mode() else {
+            return;
+        };
+        let recipe = &mut fresh.launch.recipe;
+        if chat::permission_mode::is_codex_pair(mode)
+            && let Some((approval, sandbox)) = mode.split_once('/')
+        {
+            clear_codex_draft_permission_mode(recipe);
+            recipe
+                .arguments
+                .extend(["--ask-for-approval", approval, "--sandbox", sandbox].map(String::from));
+        } else {
+            set_draft_permission_mode(recipe, Provider::Codex, mode);
+        }
+    }
+
+    /// The mode chosen last counts, also while it is still on its way.
+    fn latest_permission_mode(&self) -> Option<&str> {
+        match &self.idle_resume {
+            Some((_, IdleResumeAction::PermissionMode { mode, .. })) => Some(mode.as_str()),
+            _ => self.chosen_permission_mode(),
         }
     }
 
@@ -119,6 +145,51 @@ impl Runtime {
             // One that joined a turn already at work has no point before it
             // to go back to.
             && !item.steered()
+            && self
+                .snapshot
+                .items
+                .iter()
+                .rposition(|held| held.id == item.id)
+                .is_some_and(|index| self.opens_turn(index))
+    }
+
+    /// Whether nothing came ahead of the reader's message at `index` in its
+    /// turn. Codex copies a chat up to a whole turn, so whatever did, as an
+    /// earlier message or a delivery, would be missing from the copy without
+    /// a word. A message is no steer yet while the agent has said nothing.
+    pub(super) fn opens_turn(&self, index: usize) -> bool {
+        if self.session.launch.provider != Provider::Codex {
+            return true;
+        }
+        let items = &self.snapshot.items;
+        let message = codex_message(&items[index].id);
+        let Some((turn, _)) = message.and_then(|message| message.split_once('/')) else {
+            return false;
+        };
+        // Whether what is loaded reaches back to another turn.
+        let mut reaches = false;
+        for earlier in items[..index].iter().rev() {
+            let key = codex_message(&earlier.id);
+            // Another part of this message.
+            if key == message {
+                continue;
+            }
+            // A notice of cagents' own is in no turn.
+            let Some(other) = codex_turn(&earlier.id) else {
+                continue;
+            };
+            if other != turn {
+                // What an earlier turn left can come late, but its messages
+                // can't.
+                if key.is_some() {
+                    return true;
+                }
+                reaches = true;
+            } else if !earlier.prepares_context() {
+                return false;
+            }
+        }
+        reaches || !self.snapshot.has_earlier
     }
 
     /// Whether this conversation's messages offer that at all.
@@ -160,11 +231,29 @@ impl Runtime {
             return None;
         }
         let began = !self.snapshot.has_earlier
-            && !items[..first]
-                .iter()
-                .any(|item| matches!(item.role, chat::Role::User | chat::Role::Assistant));
+            && !items[..first].iter().any(|item| {
+                matches!(item.role, chat::Role::User | chat::Role::Assistant)
+                    && !(provider == Provider::Codex
+                        && item.prepares_context()
+                        && codex_turn(&item.id) == codex_turn(&items[first].id))
+            });
         Some((items[first].id.clone(), prompt, began))
     }
+}
+
+/// The provider's ID of the item `id` shows, which a long one shows in parts.
+fn whole(id: &str) -> &str {
+    chat::TranscriptPart::parse(id).map_or(id, |part| part.item)
+}
+
+/// The Codex turn that the item `id` is part of.
+fn codex_turn(id: &str) -> Option<&str> {
+    whole(id).split_once('/').map(|(turn, _)| turn)
+}
+
+/// The message that `id` is part of, which begins with its turn.
+fn codex_message(id: &str) -> Option<&str> {
+    message_key(Provider::Codex, whole(id))
 }
 
 impl Cagents {
@@ -250,6 +339,7 @@ impl Cagents {
         };
         session.id = TerminalId::new();
         runtime.keep_permissions(&mut session);
+        runtime.keep_codex_permissions(&mut session);
         if let Some(model) = &runtime.snapshot.selected_model {
             draft_choice::set(
                 &mut session,

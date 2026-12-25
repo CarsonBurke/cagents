@@ -806,6 +806,7 @@ impl Runtime {
         let coordinating = match part {
             TurnPart::Prompt(index) => {
                 0u8.hash(&mut hasher);
+                (self.edits_messages() && self.opens_turn(index)).hash(&mut hasher);
                 self.hash_turn_item(index, cached, None, &mut hasher)
             }
             TurnPart::Steps => {

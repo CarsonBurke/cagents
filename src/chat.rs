@@ -2487,6 +2487,12 @@ impl Command {
 /// schedule for.
 pub const SCHEDULE_UNOWNED: &str = "cagents keeps no schedule for this conversation";
 
+/// The step that shows context a hook added for the model, whichever
+/// provider ran the hook.
+pub const HOOK_CONTEXT: &str = "Hook context";
+/// The name of the step that replaces a conversation's context with a summary.
+pub const COMPACT_CONTEXT: &str = "Compact context";
+
 /// The refusal of [`Command::BranchBefore`] by a provider that can't do it.
 pub const BRANCHES_ELSEWHERE: &str = "This chat can't start a new one from an earlier message";
 
@@ -3692,6 +3698,14 @@ impl Item {
                     ..
                 } | ItemContent::Image { .. }
             )
+    }
+
+    /// Whether this is a step the harness takes for itself, and not the agent:
+    /// adding a hook's context, or making room by compacting. Codex can put
+    /// one ahead of the message that began its turn.
+    pub fn prepares_context(&self) -> bool {
+        matches!(&self.content, ItemContent::Tool { name, .. }
+            if name == HOOK_CONTEXT || name == COMPACT_CONTEXT)
     }
 
     /// Places a reader's message as a steer ([`Phase::Steer`]) or as one that
