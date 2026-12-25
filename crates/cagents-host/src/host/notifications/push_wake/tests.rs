@@ -488,8 +488,16 @@ fn a_refused_key_drops_the_wake_without_dropping_the_registration() {
 struct UnreadChecksFail<'a>(&'a mut Journal);
 
 impl Attention for UnreadChecksFail<'_> {
+    fn lineage(&mut self) -> rusqlite::Result<Option<String>> {
+        self.0.lineage()
+    }
+
     fn latest_ordinal(&mut self) -> rusqlite::Result<i64> {
         self.0.latest_ordinal()
+    }
+
+    fn sequence_watermark(&mut self) -> rusqlite::Result<i64> {
+        self.0.sequence_watermark()
     }
 
     fn unread_notices_since(
@@ -502,6 +510,32 @@ impl Attention for UnreadChecksFail<'_> {
 
     fn unread_among(&mut self, _: &BTreeSet<i64>) -> rusqlite::Result<BTreeSet<i64>> {
         Err(rusqlite::Error::QueryReturnedNoRows)
+    }
+}
+
+/// A journal whose `unread_notices_since` read fails, as a busy database can
+/// during the initial startup pass.
+struct UnreadNoticesFail<'a>(&'a mut Journal);
+
+impl Attention for UnreadNoticesFail<'_> {
+    fn lineage(&mut self) -> rusqlite::Result<Option<String>> {
+        self.0.lineage()
+    }
+
+    fn latest_ordinal(&mut self) -> rusqlite::Result<i64> {
+        self.0.latest_ordinal()
+    }
+
+    fn sequence_watermark(&mut self) -> rusqlite::Result<i64> {
+        self.0.sequence_watermark()
+    }
+
+    fn unread_notices_since(&mut self, _: i64, _: i64) -> rusqlite::Result<Vec<(i64, String)>> {
+        Err(rusqlite::Error::QueryReturnedNoRows)
+    }
+
+    fn unread_among(&mut self, ordinals: &BTreeSet<i64>) -> rusqlite::Result<BTreeSet<i64>> {
+        self.0.unread_among(ordinals)
     }
 }
 
@@ -1309,4 +1343,658 @@ fn a_notice_read_as_the_daemon_ended_still_leaves_the_phone() {
     fixture.poll(&mut wakes, later, false, ok);
     let quiet = later + QUIET_COALESCE;
     assert_eq!(fixture.poll(&mut wakes, quiet, false, ok).0, []);
+}
+
+/// Corrupts the secondary `attention_notices_ordinal` index page and notes the
+/// damage so `Journal::open_or_repair` salvages all surviving rows and lineage
+/// onto a new inode.
+fn corrupt_ordinal_index(path: &Path) {
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        .unwrap();
+    let page: usize = db
+        .query_row(
+            "SELECT rootpage FROM sqlite_schema WHERE name = 'attention_notices_ordinal'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    drop(db);
+    let mut bytes = fs::read(path).unwrap();
+    let page_size = usize::from(u16::from_be_bytes([bytes[16], bytes[17]]));
+    let offset = (page - 1) * page_size;
+    bytes[offset..offset + 512].fill(0xff);
+    fs::write(path, &bytes).unwrap();
+    crate::damaged_database::note(path);
+}
+
+#[test]
+fn reopens_and_delivers_after_live_journal_replacement() {
+    // 1. Salvaged replacement (same lineage, `latest >= through`): no duplicate
+    // wakes for already-considered notices, while later notices still wake.
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("agent-attention.sqlite3");
+    let mut writer = Journal::open(&path).unwrap();
+    record(&mut writer, Kind::Waiting); // ordinal 1 (startup backlog)
+    let mut reader = Reader::default();
+    let phone = enrolment("https://fcm.googleapis.com/fcm/send/phone");
+    let watching = Watching::default();
+    let mut wakes = Wakes::default();
+    let start = Instant::now();
+    let poll = |wakes: &mut Wakes, reader: &mut Reader, now: Instant| {
+        let mut sent = Vec::new();
+        let wall = BEGAN + now.saturating_duration_since(start).as_secs();
+        let opened = reader.at(&path).unwrap();
+        let replaced = opened.replaced;
+        if replaced {
+            wakes.journal_replaced(opened.lineage_changed);
+        }
+        wakes
+            .poll(
+                now,
+                wall,
+                opened.journal,
+                std::slice::from_ref(&phone),
+                false,
+                &watching,
+                |_, wake, _| {
+                    sent.push(wake);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        (sent, replaced)
+    };
+    assert_eq!(poll(&mut wakes, &mut reader, start), (vec![], false));
+    record(&mut writer, Kind::Waiting); // ordinal 2
+    assert_eq!(poll(&mut wakes, &mut reader, start), (vec![], false));
+    let woke = start + URGENT_COALESCE;
+    assert_eq!(
+        poll(&mut wakes, &mut reader, woke),
+        (vec![Wake::Needs], false)
+    );
+
+    // Corrupt a secondary index page so `open_or_repair` salvages all rows and
+    // the lineage onto a new inode.
+    drop(writer);
+    corrupt_ordinal_index(&path);
+    let mut writer = Journal::open_or_repair(&path).unwrap();
+
+    let after_salvage = woke + MIN_INTERVAL;
+    assert_eq!(
+        poll(&mut wakes, &mut reader, after_salvage),
+        (vec![], true),
+        "salvaged notices at or below `through` must not wake again"
+    );
+    assert_eq!(
+        poll(&mut wakes, &mut reader, after_salvage + QUIET_COALESCE),
+        (vec![], false)
+    );
+    record(&mut writer, Kind::Failed); // ordinal 3
+    let next = after_salvage + QUIET_COALESCE + MIN_INTERVAL;
+    assert_eq!(poll(&mut wakes, &mut reader, next), (vec![], false));
+    assert_eq!(
+        poll(&mut wakes, &mut reader, next + URGENT_COALESCE),
+        (vec![Wake::Needs], false)
+    );
+    drop(writer);
+
+    // 2. Empty rebuild (`latest == 0`, lineage changed): resets `through` to 0
+    // and clears stale `shown`, emitting one `Wake::Clear` after
+    // `QUIET_COALESCE` so the phone withdraws its orphaned notifications.
+    fs::write(&path, b"unrecoverable corrupt header").unwrap();
+    let mut rebuilt = Journal::open_or_repair(&path).unwrap();
+
+    let after_empty = next + URGENT_COALESCE + MIN_INTERVAL;
+    assert_eq!(poll(&mut wakes, &mut reader, after_empty), (vec![], true));
+    let owed = wakes.owed().unwrap();
+    assert_eq!(owed.through, 0);
+    assert!(owed.shown.is_empty());
+    assert!(
+        owed.phones
+            .get(&phone.phone)
+            .is_some_and(|pending| pending.clear && pending.notices.is_empty())
+    );
+    assert_eq!(
+        poll(&mut wakes, &mut reader, after_empty + QUIET_COALESCE),
+        (vec![Wake::Clear], false)
+    );
+    // Once cleared, nothing more goes while the journal stays empty.
+    let after_clear = after_empty + QUIET_COALESCE + MIN_INTERVAL;
+    assert_eq!(
+        poll(&mut wakes, &mut reader, after_clear + QUIET_COALESCE),
+        (vec![], false)
+    );
+
+    // Now ordinal 1 arrives in the rebuilt journal and must be delivered.
+    record(&mut rebuilt, Kind::Waiting);
+    let ordinal_one = after_clear + QUIET_COALESCE + MIN_INTERVAL;
+    assert_eq!(poll(&mut wakes, &mut reader, ordinal_one), (vec![], false));
+    assert_eq!(
+        poll(&mut wakes, &mut reader, ordinal_one + URGENT_COALESCE),
+        (vec![Wake::Needs], false)
+    );
+    // Old ordinal 1 is now in `lane.shown`; add ordinal 2 so `through == 2`.
+    record(&mut rebuilt, Kind::Waiting);
+    let ordinal_two = ordinal_one + URGENT_COALESCE + MIN_INTERVAL;
+    assert_eq!(poll(&mut wakes, &mut reader, ordinal_two), (vec![], false));
+    assert_eq!(
+        poll(&mut wakes, &mut reader, ordinal_two + URGENT_COALESCE),
+        (vec![Wake::Needs], false)
+    );
+    drop(rebuilt);
+
+    // 3. Empty rebuild where new ordinal 1 arrives BEFORE the first poll while
+    // old `{1, 2}` are still in `lane.shown`, with transient read errors both
+    // before reopen (`Reader::reset`) and mid-poll (`UnreadChecksFail`): stale
+    // ordinals must be cleared, `clear` coalesces into `[Wake::Needs]` with no
+    // extra `Wake::Clear`, and acknowledging new ordinal 1 must still clear.
+    reader.reset();
+    fs::write(&path, b"second corrupt header").unwrap();
+    assert!(reader.at(&path).is_err());
+    reader.reset();
+
+    let mut rebuilt_again = Journal::open_or_repair(&path).unwrap();
+    let new_one = record(&mut rebuilt_again, Kind::Waiting);
+
+    let rebuild_at = ordinal_two + URGENT_COALESCE + MIN_INTERVAL;
+    let wall = BEGAN + rebuild_at.saturating_duration_since(start).as_secs();
+    let opened = reader.at(&path).unwrap();
+    assert!(opened.replaced);
+    assert!(opened.lineage_changed);
+    assert_eq!(opened.journal.latest_ordinal().unwrap(), 1);
+    wakes.journal_replaced(opened.lineage_changed);
+    assert!(
+        wakes
+            .poll(
+                rebuild_at,
+                wall,
+                &mut UnreadChecksFail(opened.journal),
+                std::slice::from_ref(&phone),
+                false,
+                &watching,
+                |_, _, _| panic!("failed read must not send"),
+            )
+            .is_err()
+    );
+    reader.reset();
+
+    // Next pass reopens the same inode (`replaced == false`), yet the latched
+    // flag resets stale state and queues new ordinal 1.
+    assert_eq!(poll(&mut wakes, &mut reader, rebuild_at), (vec![], false));
+    let woke_new_one = rebuild_at + URGENT_COALESCE;
+    assert_eq!(
+        poll(&mut wakes, &mut reader, woke_new_one),
+        (vec![Wake::Needs], false)
+    );
+    // `clear` coalesced into `Wake::Needs`, so no extra `Wake::Clear` follows.
+    let quiet_check = woke_new_one + MIN_INTERVAL + QUIET_COALESCE;
+    assert_eq!(poll(&mut wakes, &mut reader, quiet_check), (vec![], false));
+
+    // Acknowledging the rebuilt ordinal 1 clears normally.
+    rebuilt_again.acknowledge(new_one.id).unwrap();
+    let cleared = quiet_check + MIN_INTERVAL;
+    assert_eq!(poll(&mut wakes, &mut reader, cleared), (vec![], false));
+    assert_eq!(
+        poll(&mut wakes, &mut reader, cleared + QUIET_COALESCE),
+        (vec![Wake::Clear], false)
+    );
+}
+
+#[test]
+fn empty_rebuild_with_ordinals_at_or_above_through_wakes_for_new_notices() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("agent-attention.sqlite3");
+    let mut writer = Journal::open(&path).unwrap();
+    record(&mut writer, Kind::Waiting); // ordinal 1 (backlog)
+    let mut reader = Reader::default();
+    let phone = enrolment("https://fcm.googleapis.com/fcm/send/phone");
+    let watching = Watching::default();
+    let mut wakes = Wakes::default();
+    let start = Instant::now();
+    let poll = |wakes: &mut Wakes, reader: &mut Reader, now: Instant| {
+        let mut sent = Vec::new();
+        let wall = BEGAN + now.saturating_duration_since(start).as_secs();
+        let opened = reader.at(&path).unwrap();
+        let replaced = opened.replaced;
+        if replaced {
+            wakes.journal_replaced(opened.lineage_changed);
+        }
+        wakes
+            .poll(
+                now,
+                wall,
+                opened.journal,
+                std::slice::from_ref(&phone),
+                false,
+                &watching,
+                |_, wake, _| {
+                    sent.push(wake);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        (sent, replaced)
+    };
+    assert_eq!(poll(&mut wakes, &mut reader, start), (vec![], false));
+    record(&mut writer, Kind::Waiting); // ordinal 2
+    assert_eq!(poll(&mut wakes, &mut reader, start), (vec![], false));
+    let woke = start + URGENT_COALESCE;
+    assert_eq!(
+        poll(&mut wakes, &mut reader, woke),
+        (vec![Wake::Needs], false)
+    );
+    drop(writer);
+
+    // Case 1: empty rebuild where `latest == through` (2 new notices before poll).
+    fs::write(&path, b"corrupt header equal through").unwrap();
+    let mut rebuilt = Journal::open_or_repair(&path).unwrap();
+    record(&mut rebuilt, Kind::Waiting);
+    record(&mut rebuilt, Kind::Waiting);
+    let equal_at = woke + MIN_INTERVAL;
+    assert_eq!(poll(&mut wakes, &mut reader, equal_at), (vec![], true));
+    let woke_equal = equal_at + URGENT_COALESCE;
+    assert_eq!(
+        poll(&mut wakes, &mut reader, woke_equal),
+        (vec![Wake::Needs], false)
+    );
+    drop(rebuilt);
+
+    // Case 2: empty rebuild where `latest > through` (3 > 2) and trailing
+    // ordinal 3 is non-wakeable (`Interrupted`), while ordinals 1 and 2 wait.
+    fs::write(&path, b"corrupt header above through").unwrap();
+    let mut rebuilt = Journal::open_or_repair(&path).unwrap();
+    record(&mut rebuilt, Kind::Waiting);
+    record(&mut rebuilt, Kind::Waiting);
+    record(&mut rebuilt, Kind::Interrupted);
+    let above_at = woke_equal + MIN_INTERVAL;
+    assert_eq!(poll(&mut wakes, &mut reader, above_at), (vec![], true));
+    let woke_above = above_at + URGENT_COALESCE;
+    assert_eq!(
+        poll(&mut wakes, &mut reader, woke_above),
+        (vec![Wake::Needs], false)
+    );
+    let quiet_check = woke_above + MIN_INTERVAL + QUIET_COALESCE;
+    assert_eq!(poll(&mut wakes, &mut reader, quiet_check), (vec![], false));
+}
+
+#[test]
+fn salvaged_replacement_after_tail_retirement_does_not_rewake() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("agent-attention.sqlite3");
+    let mut writer = Journal::open(&path).unwrap();
+    record(&mut writer, Kind::Waiting); // ordinal 1 (backlog)
+    let mut reader = Reader::default();
+    let phone = enrolment("https://fcm.googleapis.com/fcm/send/phone");
+    let watching = Watching::default();
+    let mut wakes = Wakes::default();
+    let start = Instant::now();
+    let poll = |wakes: &mut Wakes, reader: &mut Reader, now: Instant| {
+        let mut sent = Vec::new();
+        let wall = BEGAN + now.saturating_duration_since(start).as_secs();
+        let opened = reader.at(&path).unwrap();
+        let replaced = opened.replaced;
+        if replaced {
+            wakes.journal_replaced(opened.lineage_changed);
+        }
+        wakes
+            .poll(
+                now,
+                wall,
+                opened.journal,
+                std::slice::from_ref(&phone),
+                false,
+                &watching,
+                |_, wake, _| {
+                    sent.push(wake);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        (sent, replaced)
+    };
+    assert_eq!(poll(&mut wakes, &mut reader, start), (vec![], false));
+    record(&mut writer, Kind::Waiting); // ordinal 2 (stays unread)
+    assert_eq!(poll(&mut wakes, &mut reader, start), (vec![], false));
+    let second_woke = start + URGENT_COALESCE;
+    assert_eq!(
+        poll(&mut wakes, &mut reader, second_woke),
+        (vec![Wake::Needs], false)
+    );
+
+    let third = record(&mut writer, Kind::Waiting); // ordinal 3
+    let third_at = second_woke + MIN_INTERVAL;
+    assert_eq!(poll(&mut wakes, &mut reader, third_at), (vec![], false));
+    let third_woke = third_at + URGENT_COALESCE;
+    assert_eq!(
+        poll(&mut wakes, &mut reader, third_woke),
+        (vec![Wake::Needs], false)
+    );
+    // Acknowledge and retire ordinal 3 so `latest_ordinal` drops to 2 (< 3)
+    // while `sequence_watermark` stays 3.
+    writer.acknowledge(third.id).unwrap();
+    let acked = third_woke + MIN_INTERVAL;
+    assert_eq!(poll(&mut wakes, &mut reader, acked), (vec![], false));
+    let cleared = acked + QUIET_COALESCE;
+    assert_eq!(
+        poll(&mut wakes, &mut reader, cleared),
+        (vec![Wake::Clear], false)
+    );
+    writer.retire(third.event.target()).unwrap();
+    drop(writer);
+
+    corrupt_ordinal_index(&path);
+    let mut writer = Journal::open_or_repair(&path).unwrap();
+
+    let after_salvage = cleared + MIN_INTERVAL;
+    assert_eq!(poll(&mut wakes, &mut reader, after_salvage), (vec![], true));
+    assert_eq!(
+        poll(&mut wakes, &mut reader, after_salvage + QUIET_COALESCE),
+        (vec![], false)
+    );
+
+    // Ordinal 4 wakes normally.
+    record(&mut writer, Kind::Failed);
+    let fourth_at = after_salvage + QUIET_COALESCE + MIN_INTERVAL;
+    assert_eq!(poll(&mut wakes, &mut reader, fourth_at), (vec![], false));
+    assert_eq!(
+        poll(&mut wakes, &mut reader, fourth_at + URGENT_COALESCE),
+        (vec![Wake::Needs], false)
+    );
+}
+
+#[test]
+fn first_pass_failure_then_live_rebuild_wakes_rebuilt_notice_and_clears_empty() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("agent-attention.sqlite3");
+    let owed_path = root.path().join("phone-wakes.json");
+    let mut writer = Journal::open(&path).unwrap();
+    let phone = enrolment("https://fcm.googleapis.com/fcm/send/phone");
+    let watching = Watching::default();
+    let start = Instant::now();
+    let mut wakes = Wakes::default();
+
+    // Daemon 1 wakes for ordinals 1..2 and persists `phone-wakes.json`.
+    record(&mut writer, Kind::Waiting);
+    wakes
+        .poll(
+            start,
+            BEGAN,
+            &mut writer,
+            std::slice::from_ref(&phone),
+            false,
+            &watching,
+            |_, _, _| panic!("backlog"),
+        )
+        .unwrap();
+    record(&mut writer, Kind::Waiting);
+    wakes
+        .poll(
+            start,
+            BEGAN,
+            &mut writer,
+            std::slice::from_ref(&phone),
+            false,
+            &watching,
+            |_, _, _| panic!("coalescing"),
+        )
+        .unwrap();
+    let woke = start + URGENT_COALESCE;
+    wakes
+        .poll(
+            woke,
+            BEGAN + URGENT_COALESCE.as_secs(),
+            &mut writer,
+            std::slice::from_ref(&phone),
+            false,
+            &watching,
+            |_, wake, _| {
+                assert_eq!(wake, Wake::Needs);
+                Ok(())
+            },
+        )
+        .unwrap();
+    let saved_owed = wakes.owed().unwrap();
+    assert!(saved_owed.lineage.is_some());
+    saved_owed.save(&owed_path).unwrap();
+
+    // 1. Daemon 2 restarts (`through == None`), fails its first pass after
+    // opening the old journal, then the journal is rebuilt live with new
+    // ordinal 1 before the next pass.
+    let mut wakes = Wakes {
+        owed: Owed::load(&owed_path),
+        ..Wakes::default()
+    };
+    let mut reader = Reader::default();
+    let restart_at = woke + MIN_INTERVAL;
+    let wall = BEGAN + restart_at.saturating_duration_since(start).as_secs();
+    let opened = reader.at(&path).unwrap();
+    assert!(!opened.replaced);
+    assert!(
+        wakes
+            .poll(
+                restart_at,
+                wall,
+                &mut UnreadNoticesFail(opened.journal),
+                std::slice::from_ref(&phone),
+                false,
+                &watching,
+                |_, _, _| panic!("failed pass must not send"),
+            )
+            .is_err()
+    );
+    assert_eq!(wakes.through, None);
+    reader.reset();
+    drop(writer);
+
+    fs::write(&path, b"corrupt header during startup").unwrap();
+    let mut rebuilt = Journal::open_or_repair(&path).unwrap();
+    record(&mut rebuilt, Kind::Waiting);
+
+    let opened = reader.at(&path).unwrap();
+    assert!(opened.replaced);
+    assert!(opened.lineage_changed);
+    wakes.journal_replaced(opened.lineage_changed);
+    let mut sent = Vec::new();
+    wakes
+        .poll(
+            restart_at,
+            wall,
+            opened.journal,
+            std::slice::from_ref(&phone),
+            false,
+            &watching,
+            |_, wake, _| {
+                sent.push(wake);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(sent, []);
+    assert_eq!(wakes.through, Some(0));
+
+    // Next pass reads rebuilt ordinal 1 and wakes `[Wake::Needs]`, coalescing
+    // the pending `clear` from old `owed.shown`.
+    let opened = reader.at(&path).unwrap();
+    wakes
+        .poll(
+            restart_at,
+            wall,
+            opened.journal,
+            std::slice::from_ref(&phone),
+            false,
+            &watching,
+            |_, wake, _| {
+                sent.push(wake);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(sent, []);
+    let due = restart_at + URGENT_COALESCE;
+    let opened = reader.at(&path).unwrap();
+    wakes
+        .poll(
+            due,
+            BEGAN + due.saturating_duration_since(start).as_secs(),
+            opened.journal,
+            std::slice::from_ref(&phone),
+            false,
+            &watching,
+            |_, wake, _| {
+                sent.push(wake);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(sent, [Wake::Needs]);
+    drop(rebuilt);
+
+    // 2. Restart directly onto an empty rebuilt journal whose lineage differs
+    // from `phone-wakes.json`: emits one `Wake::Clear` for `owed.shown`.
+    fs::write(&path, b"corrupt header empty restart").unwrap();
+    let mut empty_rebuilt = Journal::open_or_repair(&path).unwrap();
+    let mut wakes = Wakes {
+        owed: Owed::load(&owed_path),
+        ..Wakes::default()
+    };
+    let mut sent = Vec::new();
+    let mut urgencies = Vec::new();
+    for at in [restart_at, restart_at, restart_at + QUIET_COALESCE] {
+        let wall = BEGAN + at.saturating_duration_since(start).as_secs();
+        wakes
+            .poll(
+                at,
+                wall,
+                &mut empty_rebuilt,
+                std::slice::from_ref(&phone),
+                false,
+                &watching,
+                |_, wake, urgency| {
+                    sent.push(wake);
+                    urgencies.push(urgency);
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
+    assert_eq!(sent, [Wake::Clear]);
+    assert_eq!(urgencies, [Urgency::Normal]);
+}
+
+#[test]
+fn pre_lineage_journal_rebuilt_empty_wakes_rebuilt_notice() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("agent-attention.sqlite3");
+    let owed_path = root.path().join("phone-wakes.json");
+    let phone = enrolment("https://fcm.googleapis.com/fcm/send/phone");
+    let watching = Watching::default();
+    let start = Instant::now();
+
+    // Create a pre-lineage DB (`attention_lineage` absent) with ordinals 1..=2.
+    let mut writer = Journal::open(&path).unwrap();
+    record(&mut writer, Kind::Waiting);
+    record(&mut writer, Kind::Waiting);
+    drop(writer);
+    {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .unwrap();
+        db.execute_batch("DROP TABLE attention_lineage").unwrap();
+    }
+
+    // 1. Live case: reader opens pre-lineage DB (`lineage == None`), then
+    // `open_or_repair` rebuilds it empty with a new `attention_lineage` and
+    // ordinal 1 arrives (`watermark == 1 < through == 2`).
+    let mut reader = Reader::default();
+    let mut wakes = Wakes::default();
+    let poll = |wakes: &mut Wakes, reader: &mut Reader, now: Instant| {
+        let mut sent = Vec::new();
+        let wall = BEGAN + now.saturating_duration_since(start).as_secs();
+        let opened = reader.at(&path).unwrap();
+        let replaced = opened.replaced;
+        if replaced {
+            wakes.journal_replaced(opened.lineage_changed);
+        }
+        wakes
+            .poll(
+                now,
+                wall,
+                opened.journal,
+                std::slice::from_ref(&phone),
+                false,
+                &watching,
+                |_, wake, _| {
+                    sent.push(wake);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        (sent, replaced)
+    };
+    assert_eq!(poll(&mut wakes, &mut reader, start), (vec![], false));
+    assert_eq!(wakes.through, Some(2));
+    assert_eq!(wakes.lineage, None);
+
+    fs::write(&path, b"corrupt pre-lineage header").unwrap();
+    let mut rebuilt = Journal::open_or_repair(&path).unwrap();
+    let new_one = record(&mut rebuilt, Kind::Waiting);
+
+    let rebuilt_at = start + MIN_INTERVAL;
+    assert_eq!(poll(&mut wakes, &mut reader, rebuilt_at), (vec![], true));
+    assert!(wakes.lineage.is_some());
+    let woke = rebuilt_at + URGENT_COALESCE;
+    assert_eq!(
+        poll(&mut wakes, &mut reader, woke),
+        (vec![Wake::Needs], false)
+    );
+    let quiet_check = woke + MIN_INTERVAL + QUIET_COALESCE;
+    assert_eq!(poll(&mut wakes, &mut reader, quiet_check), (vec![], false));
+
+    // Acknowledging rebuilt ordinal 1 clears normally.
+    rebuilt.acknowledge(new_one.id).unwrap();
+    let cleared = quiet_check + MIN_INTERVAL;
+    assert_eq!(poll(&mut wakes, &mut reader, cleared), (vec![], false));
+    assert_eq!(
+        poll(&mut wakes, &mut reader, cleared + QUIET_COALESCE),
+        (vec![Wake::Clear], false)
+    );
+
+    // 2. Startup case: pre-lineage `phone-wakes.json` (`through == 2`,
+    // `lineage == None`) starts against an already-rebuilt DB (`watermark == 1`,
+    // `current_lineage.is_some()`).
+    let mut rebuilt_for_startup = Journal::open(&root.path().join("startup.sqlite3")).unwrap();
+    record(&mut rebuilt_for_startup, Kind::Waiting);
+    Owed {
+        through: 2,
+        lineage: None,
+        phones: BTreeMap::new(),
+        shown: BTreeMap::from([(phone.phone.clone(), BTreeSet::from([1, 2]))]),
+    }
+    .save(&owed_path)
+    .unwrap();
+    let mut restarted = Wakes {
+        owed: Owed::load(&owed_path),
+        ..Wakes::default()
+    };
+    let mut sent = Vec::new();
+    for at in [start, start, start + URGENT_COALESCE] {
+        let wall = BEGAN + at.saturating_duration_since(start).as_secs();
+        restarted
+            .poll(
+                at,
+                wall,
+                &mut rebuilt_for_startup,
+                std::slice::from_ref(&phone),
+                false,
+                &watching,
+                |_, wake, _| {
+                    sent.push(wake);
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
+    assert_eq!(sent, [Wake::Needs]);
+    assert_eq!(restarted.through, Some(1));
 }
