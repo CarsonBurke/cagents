@@ -128,6 +128,8 @@ class ChatDraftTest {
         assertEquals(Draft("Half a comment, and the rest"), kept())
         ready.complete(photo)
         settle()
+        // It became ready in the settling, which is heard of next.
+        settle()
         assertEquals("Half a comment, and the rest", kept()?.text)
         assertEquals(listOf(photo), kept()?.images)
 
