@@ -4816,40 +4816,41 @@ fn sidebar_checkouts_are_an_experiment_that_keeps_their_modes() {
     );
 }
 
-/// Candidates are on by default, in a new file and in one written before
-/// the setting existed, and turning them off or on again survives a save.
+/// The settings of the views Candidates replaced, and the one that turned
+/// Candidates off, are no fault in a file that has them, whatever they hold,
+/// and leave it with the next save. The rest of the file is kept.
 #[test]
-fn candidates_are_on_by_default_and_their_choice_round_trips() {
-    assert!(AppSettings::default().candidates_enabled);
+fn settings_of_views_the_window_no_longer_has_are_ignored() {
     let directory = tempfile::tempdir().unwrap();
     let path = path_in(&directory);
-    let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
-    // As a build from before the setting wrote it.
-    assert!(document.remove("candidates_enabled").is_some());
-    fs::write(&path, toml::to_string_pretty(&document).unwrap()).unwrap();
-    let loaded = load_detailed(&path).unwrap();
-    assert_eq!(loaded.unusable().count(), 0);
-    assert!(loaded.settings.candidates_enabled);
+    let settings = AppSettings {
+        work_stale_after_days: 21,
+        ..AppSettings::default()
+    };
+    for (enabled, filter) in [
+        (toml::Value::Boolean(false), toml::Value::from("without")),
+        (toml::Value::Boolean(true), toml::Value::from("any")),
+        (toml::Value::from("off"), toml::Value::Integer(3)),
+    ] {
+        let mut document = toml::Table::try_from(settings.clone()).unwrap();
+        document.insert("candidates_enabled".into(), enabled);
+        document.insert("work_pull_request_filter".into(), filter);
+        fs::write(&path, toml::to_string_pretty(&document).unwrap()).unwrap();
+        let loaded = load_detailed(&path).unwrap();
+        assert_eq!(loaded.unusable().count(), 0);
+        assert_eq!(loaded.settings, settings.clone().validate().unwrap());
+        assert_eq!(read_file(&path).problem, None);
 
-    let mut settings = loaded.settings;
-    settings.set_candidates_enabled(false);
-    save(&path, &settings).unwrap();
-    assert!(
-        fs::read_to_string(&path)
-            .unwrap()
-            .contains("candidates_enabled = false")
-    );
-    let loaded = load(&path).unwrap();
-    assert!(!loaded.candidates_enabled);
-    assert_eq!(loaded, settings.clone().validate().unwrap());
-
-    settings.set_candidates_enabled(true);
-    save(&path, &settings).unwrap();
-    assert!(load(&path).unwrap().candidates_enabled);
+        save(&path, &loaded.settings).unwrap();
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(!written.contains("candidates_enabled"), "{written}");
+        assert!(!written.contains("work_pull_request_filter"), "{written}");
+        assert_eq!(load(&path).unwrap(), loaded.settings);
+    }
 }
 
 /// Candidates opens on pull requests, for a file from before the setting too,
-/// and remembers another choice without touching the Worktrees view's.
+/// and remembers another choice.
 #[test]
 fn candidates_open_on_pull_requests_and_remember_another_choice() {
     let directory = tempfile::tempdir().unwrap();
@@ -4862,7 +4863,6 @@ fn candidates_open_on_pull_requests_and_remember_another_choice() {
         settings.candidates_pull_request_filter,
         PullRequestFilter::With
     );
-    assert_eq!(settings.work_pull_request_filter, PullRequestFilter::Any);
 
     settings.candidates_pull_request_filter = PullRequestFilter::Without;
     save(&path, &settings).unwrap();
@@ -4871,25 +4871,19 @@ fn candidates_open_on_pull_requests_and_remember_another_choice() {
         loaded.candidates_pull_request_filter,
         PullRequestFilter::Without
     );
-    assert_eq!(loaded.work_pull_request_filter, PullRequestFilter::Any);
 }
 
-/// Open candidates has a chord of its own on each platform that no other
-/// default, fixed or system chord holds. While candidates are off the
-/// window does not offer it and it yields that chord to any other action;
-/// turning them on gives it back where it is free.
+/// Candidates has two shortcuts, its own and the one the Worktrees view had,
+/// each with a chord on each platform that no other default, fixed or system
+/// chord holds. A binding changed in a file, or removed, is kept.
 #[test]
-fn open_candidates_belongs_to_candidates_and_yields_its_chord_while_off() {
-    let index = SHORTCUT_ACTIONS
-        .iter()
-        .position(|action| *action == "open_candidates")
-        .unwrap();
-    assert!(INTRODUCED_SHORTCUT_ACTIONS.contains(&"open_candidates"));
-    assert_eq!(Experiment::of_shortcut_action(index), None);
+fn both_candidates_shortcuts_have_chords_and_keep_changed_ones() {
     let linux = KeyboardShortcuts::for_platform(ShortcutPlatform::Linux);
     let mac = KeyboardShortcuts::for_platform(ShortcutPlatform::MacOs);
     assert_eq!(linux.open_candidates, ["Ctrl+Shift+K"]);
+    assert_eq!(linux.open_worktrees, ["Ctrl+Shift+E"]);
     assert_eq!(mac.open_candidates, ["Cmd+Shift+K"]);
+    assert_eq!(mac.open_worktrees, ["Cmd+Shift+E"]);
     assert_eq!(
         linux.fault_on(ShortcutPlatform::Linux).map(|f| f.action),
         None
@@ -4899,48 +4893,28 @@ fn open_candidates_belongs_to_candidates_and_yields_its_chord_while_off() {
         None
     );
 
-    let chord = KeyboardShortcuts::default().open_candidates;
-    let mut settings = AppSettings::default();
-    assert!(settings.offers_shortcut(index));
-    settings.set_candidates_enabled(false);
-    assert!(!settings.offers_shortcut(index));
-    // Every other action is offered as before.
-    assert!(
-        (0..SHORTCUT_ACTIONS.len())
-            .filter(|other| *other != index)
-            .all(|other| settings.offers_shortcut(other)
-                == AppSettings::default().offers_shortcut(other))
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+    document.insert("candidates_enabled".into(), false.into());
+    let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+    shortcuts.insert(
+        "open_worktrees".into(),
+        vec!["Ctrl+Alt+J".to_owned()].into(),
     );
-    // A chord nothing else holds stays bound while off.
-    assert_eq!(
-        settings
-            .clone()
-            .validate()
-            .unwrap()
-            .keyboard_shortcuts
-            .open_candidates,
-        chord
-    );
+    shortcuts.insert("open_candidates".into(), Vec::<String>::new().into());
+    fs::write(&path, toml::to_string_pretty(&document).unwrap()).unwrap();
+    let loaded = load(&path).unwrap();
+    assert_eq!(loaded.keyboard_shortcuts.open_worktrees, ["Ctrl+Alt+J"]);
+    assert!(loaded.keyboard_shortcuts.open_candidates.is_empty());
+    save(&path, &loaded).unwrap();
+    assert_eq!(load(&path).unwrap(), loaded);
 
-    // Bound to another action while off, it goes to that action.
-    settings.keyboard_shortcuts.new_terminal = chord.clone();
-    let mut settings = settings.validate().unwrap();
-    assert_eq!(settings.keyboard_shortcuts.new_terminal, chord);
-    assert!(settings.keyboard_shortcuts.open_candidates.is_empty());
-    // Turned on while that action holds it, it stays unbound.
-    settings.set_candidates_enabled(true);
-    assert!(settings.keyboard_shortcuts.open_candidates.is_empty());
-    assert!(settings.clone().validate().is_ok());
-
-    // Freed, it comes back the next time candidates are turned on.
-    settings.keyboard_shortcuts.new_terminal = KeyboardShortcuts::default().new_terminal;
-    settings.set_candidates_enabled(false);
-    settings.set_candidates_enabled(true);
-    assert_eq!(settings.keyboard_shortcuts.open_candidates, chord);
-    // While on, it is an ordinary action, and a clash is refused.
-    settings.keyboard_shortcuts.new_terminal = chord;
+    // Neither is hidden, so neither yields its chord to another action.
+    let mut clash = AppSettings::default();
+    clash.keyboard_shortcuts.new_terminal = clash.keyboard_shortcuts.open_candidates.clone();
     assert!(matches!(
-        settings.validate(),
+        clash.validate(),
         Err(SettingsError::InvalidShortcut(message)) if message.contains("conflict")
     ));
 }

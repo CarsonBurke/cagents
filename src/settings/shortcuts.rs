@@ -60,7 +60,8 @@ pub struct KeyboardShortcuts {
     pub focus_pane_9: Vec<String>,
     pub toggle_projects: Vec<String>,
     pub rename_pane: Vec<String>,
-    /// Opens the Work pane on its Worktrees view.
+    /// Opens the Candidates pane, as `open_candidates` does: the shortcut of
+    /// the Worktrees view it replaced, which files still bind.
     pub open_worktrees: Vec<String>,
     /// Starts or stops dictating into a chat's composer; held, it dictates
     /// until it is let go.
@@ -104,8 +105,7 @@ pub struct KeyboardShortcuts {
     pub assign_slot_8: Vec<String>,
     /// [`Self::assign_slot_1`], for slot 9.
     pub assign_slot_9: Vec<String>,
-    /// Opens the Work pane on its Candidates view, while
-    /// [`AppSettings::candidates_enabled`] offers it.
+    /// Opens the Candidates pane.
     pub open_candidates: Vec<String>,
     /// Opens an editor pane on the worktree the sidebar shows. Unbound by
     /// default: the new-tab menu and the palette offer it, and a binding
@@ -801,27 +801,13 @@ pub(super) const SHORTCUT_ACTIONS: [&str; 69] = [
     "review_previous_pull_request",
 ];
 
-/// The shortcut action that opens the Candidates view, which
-/// [`AppSettings::candidates_enabled`] offers.
-pub(super) const OPEN_CANDIDATES: &str = "open_candidates";
-
-pub(super) fn is_candidates_shortcut(index: usize) -> bool {
-    SHORTCUT_ACTIONS.get(index) == Some(&OPEN_CANDIDATES)
-}
-
 /// Whether a window offers the shortcut action at `index` in
-/// `KeyboardShortcuts::actions`, given which experiments are on and whether
-/// candidates are: not one whose experiment is off, nor Open candidates while
-/// candidates are off. One it does not offer is hidden in Settings, does
+/// `KeyboardShortcuts::actions`, given which experiments are on: not one whose
+/// experiment is off. One it does not offer is hidden in Settings, does
 /// nothing when pressed, and yields its chords to any action the person binds
 /// them to.
-pub fn offers_shortcut_action(
-    index: usize,
-    experiment: impl Fn(Experiment) -> bool,
-    candidates: bool,
-) -> bool {
+pub fn offers_shortcut_action(index: usize, experiment: impl Fn(Experiment) -> bool) -> bool {
     Experiment::of_shortcut_action(index).is_none_or(experiment)
-        && (candidates || !is_candidates_shortcut(index))
 }
 
 /// An action a shortcut table cannot bind.

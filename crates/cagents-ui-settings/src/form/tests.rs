@@ -512,7 +512,6 @@ fn every_choice_saved_by_0_2_19_keeps_its_value() {
         (SettingsField::CreditCagentsInCommits, "true"),
         (SettingsField::CheckForUpdates, "false"),
         (SettingsField::WorkStaleAfterDays, "21"),
-        (SettingsField::CandidatesEnabled, "false"),
         (SettingsField::ComposerStatusBar(Item::Branch), "true"),
         (SettingsField::ComposerStatusBar(Item::Account), "false"),
         (SettingsField::ComposerStatusBar(Item::Model), "false"),
