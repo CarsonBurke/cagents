@@ -336,6 +336,94 @@ impl Limited {
         chat
     }
 
+    /// A Codex conversation that its account's limit stopped, saved where one
+    /// file has all of it. No process has it any more, so a look at it needs
+    /// no provider unless it is to go on. Returned with its rollout, before
+    /// anything follows it.
+    fn stopped_codex() -> (Self, PathBuf) {
+        let (host, _, path) = fixture();
+        let root = path.parent().unwrap().to_owned();
+        let accounts = Accounts::of(Provider::Codex);
+        accounts.keep(&accounts.default, UsageStatus::Limited, 1.0);
+        accounts.keep(&accounts.other, UsageStatus::Ok, 0.1);
+        let conversation = uuid::Uuid::new_v4().to_string();
+        let rollout = accounts
+            .default
+            .resolved_home()
+            .unwrap()
+            .join("sessions/2026/12/20")
+            .join(format!("rollout-2026-12-20T10-00-00-{conversation}.jsonl"));
+        std::fs::create_dir_all(rollout.parent().unwrap()).unwrap();
+        let meta = serde_json::json!({
+            "type": "session_meta",
+            "payload": {"id": conversation, "history_mode": "paginated"},
+        });
+        std::fs::write(&rollout, format!("{meta}\n")).unwrap();
+        let mut recipe = LaunchRecipe {
+            program: root.join("bin/codex").to_str().unwrap().into(),
+            arguments: Vec::new(),
+            working_directory: root.join("project").canonicalize().unwrap(),
+            environment: [
+                ("HOME", std::env::var("HOME").unwrap()),
+                (AUTOMATIC_MARKER, "1".into()),
+            ]
+            .map(|(name, value)| (name.to_owned(), value))
+            .into(),
+            unset_environment: Default::default(),
+        };
+        accounts.default.bind_launch(&mut recipe).unwrap();
+        let chat = Self {
+            host,
+            root,
+            accounts,
+            chat: chat::Session {
+                id: TerminalId::new(),
+                owned_codex_listener: None,
+                native_continuity: Default::default(),
+                proof: None,
+                terminal: None,
+                launch: chat::Launch {
+                    provider: Provider::Codex,
+                    session_id: Some(conversation),
+                    recipe,
+                    draft_model: None,
+                },
+            },
+            conversation: OnceLock::new(),
+            courier: None,
+        };
+        chat.save_pane(chat.chat.clone());
+        let wait = LimitWait::new(
+            lineage_of(&chat.host, chat.chat.id).unwrap(),
+            chat.chat.clone(),
+            Some(chat.accounts.default.id()),
+            now(),
+            None,
+            Kept::default(),
+            None,
+        );
+        with_registry(&chat.host, |registry| registry.follow_limit_stop(wait)).unwrap();
+        (chat, rollout)
+    }
+
+    /// Its history can't go to the other account, so it waits for its own
+    /// alone, and no attempt counts as failed.
+    fn assert_waits_for_its_own(&self) {
+        eventually("the look ending", || {
+            !self.continuations().continuations().moving()
+        });
+        let waits = self.wait().unwrap().waits_for.unwrap();
+        assert!(waits.own, "{waits:?}");
+        assert_eq!(waits.account, Some(self.accounts.default.id()));
+        assert_eq!(waits.closed, [self.accounts.other.id()]);
+        assert!(waits.until_ms.is_some_and(|until| until > now()));
+        let courier = self.continuations();
+        let state = courier.continuations().state();
+        let followed = state.waits.values().next().unwrap();
+        assert_eq!(followed.failures(), 0);
+        assert!(followed.failed.is_empty());
+    }
+
     /// Its own account is read again, and has room before the reset it gave.
     fn account_is_back(&self) {
         self.accounts.reported(
@@ -1058,6 +1146,85 @@ fn a_conversation_waits_where_its_history_can_not_go() {
         .keep(&chat.accounts.other, UsageStatus::Ok, 0.0);
     chat.assert_rests();
     chat.assert_stays(1);
+    chat.account_is_back();
+    chat.assert_goes_on_where_it_is();
+}
+
+/// Codex keeps a chat that went back to an earlier message in more than one
+/// file, which no account but its own can go on with.
+#[test]
+fn a_codex_conversation_that_can_not_move_waits_for_its_own_account() {
+    if isolated("host::agent_execution::continuation::tests::a_codex_conversation_that_can_not_move_waits_for_its_own_account").is_some() {
+        return;
+    }
+    let (mut chat, rollout) = Limited::stopped_codex();
+    let has_room = || {
+        let accounts = AccountSelection::current(&chat.host).unwrap();
+        others_have_room(
+            &chat.host,
+            &accounts,
+            lineage_of(&chat.host, chat.chat.id).unwrap(),
+            &chat.chat,
+            &chat.accounts.default.id(),
+            (None, None),
+            |other| history_stays(&chat.chat, other).is_some(),
+        )
+    };
+    assert_eq!(has_room(), Ok(true), "a whole history can move");
+    let id = chat.chat.launch.session_id.as_deref().unwrap();
+    let revision = rollout.with_file_name(format!(
+        "rollout-2026-12-20T11-00-00-{id}_{}.jsonl",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::copy(&rollout, revision).unwrap();
+    assert_eq!(has_room(), Ok(false));
+
+    chat.courier = Some(Courier::start(&chat.host).unwrap());
+    chat.settled();
+    chat.assert_waits_for_its_own();
+    let reset =
+        AccountSelection::current(&chat.host)
+            .unwrap()
+            .back(&chat.accounts.default, None, None);
+    let waits = chat.wait().unwrap();
+    assert_eq!(waits.until_ms(), reset);
+    // The other account has had room all along.
+    for _ in 0..3 {
+        chat.look_now();
+        chat.scan();
+    }
+    let left = with_registry(&chat.host, |registry| {
+        registry.accounts_left(waits.lineage, now())
+    });
+    assert_eq!(left, Ok(BTreeSet::new()), "no move was begun");
+    assert!(chat.host.lock().unwrap().chats.is_empty());
+    chat.assert_waits_for_its_own();
+    assert_eq!(chat.wait().unwrap().waits_for, waits.waits_for);
+}
+
+/// Only the move itself compares what both accounts have of a conversation.
+/// Where that differs, it isn't tried again.
+#[test]
+fn a_conversation_that_differs_on_the_other_account_waits_for_its_own() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_that_differs_on_the_other_account_waits_for_its_own").is_some() {
+        return;
+    }
+    let chat = Limited::new();
+    let handle = chat.handle(chat.chat.id);
+    eventually("the provider becoming ready", || handle.is_ready());
+    let copy = chat.history(&chat.accounts.other);
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    std::fs::write(&copy, "another conversation\n").unwrap();
+    chat.run_out();
+    chat.settled();
+    chat.assert_waits_for_its_own();
+    chat.assert_rests();
+    chat.assert_stays(1);
+    assert_eq!(chat.starts(&chat.accounts.other), 0);
+    assert_eq!(
+        std::fs::read_to_string(copy).unwrap(),
+        "another conversation\n"
+    );
     chat.account_is_back();
     chat.assert_goes_on_where_it_is();
 }

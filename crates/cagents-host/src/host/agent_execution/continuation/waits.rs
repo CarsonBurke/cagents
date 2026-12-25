@@ -87,6 +87,8 @@ pub(super) struct Followed {
     /// The accounts it could not move to in those. They are left alone while
     /// another has room.
     pub(super) failed: BTreeSet<AccountId>,
+    /// The accounts its history can't go to, as moving it there showed.
+    pub(super) closed_to: BTreeSet<AccountId>,
     /// How many times in a row it could not be opened.
     closed: u16,
     /// The person asked for it to go on now.
@@ -696,6 +698,9 @@ impl Continuations {
             followed.overdue = false;
             followed.failures = match outcome.after {
                 After::Refused => followed.failures.saturating_add(1),
+                // That was no failure to try again. One is on record all the
+                // same, since the conversation has been asked nothing.
+                After::Look if outcome.closed_to.is_some() => followed.failures.max(1),
                 After::Look | After::Closed => followed.failures,
                 _ => 0,
             };
@@ -714,6 +719,7 @@ impl Continuations {
                 After::Waits => followed.failed.clear(),
                 _ => followed.failed.extend(outcome.failed.clone()),
             }
+            followed.closed_to.extend(outcome.closed_to.clone());
             followed.closed = match outcome.after {
                 After::Closed => followed.closed + 1,
                 After::Look => followed.closed,

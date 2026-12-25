@@ -194,6 +194,20 @@ pub fn stays(source: &Session, replacement: &Session) -> Option<String> {
     }
 }
 
+/// Whether `replacement`'s account has the conversation of `source` with other
+/// messages than it has here, which [`stage`] never replaces. Reads all that
+/// both have in common, so it is for after a move was refused.
+pub fn diverged(source: &Session, replacement: &Session) -> bool {
+    let compare = || -> io::Result<Overlap> {
+        let (path, destination, _) = locate(source, replacement).map_err(io::Error::other)?;
+        let mut copy = open_transcript(&destination)?;
+        require_regular(&copy)?;
+        let history = History::open(&path, None)?;
+        overlap(&mut copy, &mut history.read()?)
+    };
+    matches!(compare(), Ok(Overlap::Extended | Overlap::Divergent))
+}
+
 /// The conversation's identity and its account's home, with links resolved,
 /// and the alternate account's home.
 fn homes<'a>(
