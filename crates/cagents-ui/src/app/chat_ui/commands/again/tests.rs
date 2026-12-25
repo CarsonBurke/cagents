@@ -563,6 +563,33 @@ fn an_answer_in_line_behind_its_message_is_let_go_of_with_its_question() {
     chat.says_nothing();
 }
 
+/// What waited behind a command that was answered as the service left was
+/// never sent. It is given up in time all the same.
+#[test]
+fn what_waits_behind_an_answered_command_is_given_up_too() {
+    let mut chat = Chat::open();
+    chat.give(Command::SetModel {
+        model: "opus".into(),
+        reasoning: None,
+    });
+    chat.say("Run the tests");
+    chat.runtime().handle().unwrap().disconnect_for_test();
+    chat.connection_ends();
+    settle(&mut chat.app, chat.card, Ok(()));
+    assert!(chat.going().is_empty());
+    chat.says_nothing();
+
+    end_the_wait(&mut chat.app);
+    settle(
+        &mut chat.app,
+        chat.card,
+        Err("fixture: the chat is disconnected".into()),
+    );
+    let runtime = chat.runtime();
+    assert!(runtime.commands.is_idle());
+    assert_eq!(runtime.composer.text().trim(), "Run the tests");
+}
+
 /// A chat still connected can turn a command away for a moment. It goes again
 /// by itself, for as long as a service may take to replace.
 #[test]

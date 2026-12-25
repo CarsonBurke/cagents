@@ -930,7 +930,7 @@ impl Cagents {
                 // A first message waits out an attempt that is under way.
                 if runtime.disconnected
                     && !runtime.waited_for
-                    && (runtime.commands.has_put_off() || runtime.queued.is_some())
+                    && (!runtime.commands.is_idle() || runtime.queued.is_some())
                 {
                     given_up.push(runtime.target);
                 }
