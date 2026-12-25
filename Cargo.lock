@@ -1114,6 +1114,7 @@ name = "cagents-cosmic-text-contracts"
 version = "0.1.0"
 dependencies = [
  "cosmic-text",
+ "unicode-script",
 ]
 
 [[package]]
