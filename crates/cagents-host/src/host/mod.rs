@@ -1475,6 +1475,7 @@ fn initialize_serving_host(
     first_this_boot: bool,
     require_durable_workspace: bool,
     managed_candidate: bool,
+    require_workspace: bool,
     notification_application: crate::notifications::Application,
 ) -> Result<
     (
@@ -1540,7 +1541,7 @@ fn initialize_serving_host(
             }
             durable
         }
-        Err(error) if require_durable_workspace => return Err(error.into()),
+        Err(error) if require_durable_workspace || require_workspace => return Err(error.into()),
         Err(error) => {
             tracing::error!(%error, "the shared workspace is unavailable; the daemon can still host sessions");
             false
@@ -1857,16 +1858,29 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     };
     #[cfg(not(target_os = "macos"))]
     let require_durable_workspace = false;
+    // The version this one replaces comes back if this one can't open the
+    // saved workspace, which is better than running without it.
+    #[cfg(target_os = "linux")]
+    let require_workspace = standby
+        .as_ref()
+        .is_some_and(|standby| standby.ended().is_some());
+    #[cfg(not(target_os = "linux"))]
+    let require_workspace = false;
+    let initialized = initialize_serving_host(
+        &host,
+        &paths,
+        first_this_boot,
+        require_durable_workspace,
+        managed_candidate,
+        require_workspace,
+        notification_application,
+    );
+    #[cfg(target_os = "linux")]
+    if let (Err(error), Some(standby)) = (&initialized, &standby) {
+        standby.failed(error);
+    }
     // Dropping the chat record's writer waits for its last change.
-    let (_notification_broker, _agent_activity, _chat_record, _durable_workspace) =
-        initialize_serving_host(
-            &host,
-            &paths,
-            first_this_boot,
-            require_durable_workspace,
-            managed_candidate,
-            notification_application,
-        )?;
+    let (_notification_broker, _agent_activity, _chat_record, _durable_workspace) = initialized?;
     #[cfg(target_os = "linux")]
     let mut workspace_retry = if workspace_reopening(&host) {
         // Allocate the worker before adopting owners. It does not open or
@@ -1902,6 +1916,12 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         && let Err(error) = crate::update::stopped_turns::keep()
     {
         tracing::warn!(%error, "could not keep which turns the update stopped");
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(ended) = standby.as_ref().and_then(daemon::standby::Activated::ended)
+        && let Err(error) = update_recovery::continue_ended(&host, ended)
+    {
+        tracing::warn!(%error, "agents the update cut off do not go on by themselves");
     }
     let mut recovered_prepared = false;
     #[cfg(target_os = "macos")]

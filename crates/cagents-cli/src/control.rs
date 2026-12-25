@@ -1257,7 +1257,10 @@ fn staged_command_requires_daemon(command: &TopCommand) -> bool {
 
 fn routes_to_staged_owner(command: &TopCommand) -> bool {
     #[cfg(target_os = "linux")]
-    if matches!(command, TopCommand::FinishUpdateHandoff) {
+    if matches!(
+        command,
+        TopCommand::FinishUpdateHandoff | TopCommand::TakeOverUpdate { .. }
+    ) {
         return false;
     }
     // `daemon upgrade` enters the served candidate's updater. An older owner's
@@ -1509,6 +1512,16 @@ fn execute_with_model_context(
                 command: "update.worker",
                 data: json!({ "job_id": job_id, "complete": true }),
                 human: "Application update complete".into(),
+            })
+        }
+        #[cfg(target_os = "linux")]
+        TopCommand::TakeOverUpdate { job_id } => {
+            let taken_over = cagents::update::take_over(&job_id)
+                .map_err(|error| AppError::new("update", error))?;
+            Ok(CommandOutput {
+                command: "update.take_over",
+                data: json!({ "job_id": job_id, "taken_over": taken_over }),
+                human: String::new(),
             })
         }
         #[cfg(target_os = "linux")]

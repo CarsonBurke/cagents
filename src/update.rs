@@ -74,7 +74,11 @@ mod resume_point;
 mod retention;
 #[cfg(all(feature = "ui", feature = "development"))]
 mod review_fixture;
+#[cfg(target_os = "linux")]
+mod takeover;
 pub use recovery::TargetRecoveryRequired;
+#[cfg(target_os = "linux")]
+pub use takeover::{EndedChat, take_over};
 pub mod source;
 #[cfg(feature = "host")]
 pub mod stopped_turns;
