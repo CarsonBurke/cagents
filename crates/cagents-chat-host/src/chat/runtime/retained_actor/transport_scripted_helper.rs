@@ -23,6 +23,8 @@ pub struct Script {
     /// or was in last.
     pub busy: bool,
     pub turn: u64,
+    /// How often the agent became free for a message.
+    pub prompts: u64,
     pub failure: Option<String>,
     /// What goes on for the agent while it does nothing itself.
     pub background: Option<crate::agent::background::Background>,
@@ -190,6 +192,7 @@ fn answer(template: &Resident, script: &mut Script, request: Invocation) -> Resu
             resident.ready &= !script.starting;
             resident.busy |= script.busy;
             resident.close.turn_generation = resident.close.turn_generation.max(script.turn);
+            resident.prompt_revision = script.prompts;
             if script.failure.is_some() {
                 resident.failure.clone_from(&script.failure);
             }
