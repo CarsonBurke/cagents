@@ -1829,6 +1829,8 @@ impl Application for Editor {
                                 )
                                 .map(cosmic::Action::App)
                             }
+                            // Offered only for a device's files.
+                            FileCommand::OpenInSystemApp => Task::none(),
                             FileCommand::Rename | FileCommand::CopyFile | FileCommand::Delete => {
                                 self.begin_file_command(id, path.as_path(), command)
                             }

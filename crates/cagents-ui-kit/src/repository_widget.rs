@@ -999,8 +999,8 @@ pub enum RepositoryAction {
         card: CardId,
         path: PathBuf,
     },
-    /// Opens the device's file at `path`, which the pane can't show, in this
-    /// computer's app. The application does this.
+    /// Opens the device's file at `path` in this computer's app. The
+    /// application does this.
     OpenDeviceFileHere {
         card: CardId,
         path: PathBuf,

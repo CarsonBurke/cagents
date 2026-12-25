@@ -267,9 +267,15 @@ pub enum Action {
     /// Opens a file of the listed folder, by its name there, with this
     /// computer's app, whether or not a pane can show it.
     OpenListedInSystemApp(PathBuf),
+    /// Copies the path on the device of an entry of the listed folder.
+    CopyListedPath(PathBuf),
     Path(String),
     Browse,
     Visit(PathBuf),
+    /// Lists the folder this one is in, with the keyboard on this one.
+    Parent,
+    /// Puts the keyboard on the entry whose name starts with what is typed.
+    FindListed(String),
     /// Opens a file of the listed folder, by its name there: an image over
     /// the window, and any other in a pane, closing the dialog.
     Read(PathBuf),
@@ -516,9 +522,18 @@ pub(super) struct FileList {
     pub(super) focused: Cell<Option<usize>>,
     /// Rows native Tab traversal can stop on, in directory order.
     pub(super) focus_stops: Vec<usize>,
+    /// The start of a name typed to find it, and when its last letter was.
+    pub(super) typed: Option<(String, Instant)>,
 }
 
 impl FileList {
+    /// Whether a name is being typed, so that the next key is still part of it.
+    pub(super) fn searching(&self) -> bool {
+        self.typed
+            .as_ref()
+            .is_some_and(|(_, last)| last.elapsed() < TYPED_TOGETHER)
+    }
+
     pub(super) fn viewport(&self) -> f32 {
         if self.scroll.view() > 0.0 {
             self.scroll.view()
@@ -566,5 +581,6 @@ impl FileList {
     pub(super) fn reset_view(&mut self) {
         self.scroll.reset();
         self.focused.set(None);
+        self.typed = None;
     }
 }
