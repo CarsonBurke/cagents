@@ -37,7 +37,7 @@ fn an_automation_a_merge_starts_edits_and_saves_as_one() {
         let draft = state.draft.as_ref().unwrap();
         assert!(draft.runs_on_merges());
         assert!(!draft.answers_prompts());
-        let saved = draft.definition(&state.models).unwrap();
+        let saved = draft.definition(&state.models, &[]).unwrap();
         assert_eq!(saved.when, When::PullRequestMerged { scope });
 
         // Saved and edited again, it still starts on merges.
@@ -46,7 +46,7 @@ fn an_automation_a_merge_starts_edits_and_saves_as_one() {
         state.update(Action::Edit);
         let draft = state.draft.as_ref().unwrap();
         assert!(draft.runs_on_merges());
-        assert_eq!(draft.definition(&state.models).unwrap(), saved);
+        assert_eq!(draft.definition(&state.models, &[]).unwrap(), saved);
     }
 }
 
@@ -60,7 +60,7 @@ fn an_automation_on_the_steward_queue_edits_and_saves_as_one() {
         state.update(Action::Trigger(STEWARD_QUEUE));
         state.update(Action::Scope(index));
         let draft = state.draft.as_ref().unwrap();
-        let first = draft.definition(&state.models).unwrap();
+        let first = draft.definition(&state.models, &[]).unwrap();
         assert_eq!(first.when, When::StewardQueue { scope, at_once: 1 });
         assert_eq!(first.session_mode, SessionMode::Fresh);
         assert_eq!(first.precheck, None);
@@ -69,7 +69,7 @@ fn an_automation_on_the_steward_queue_edits_and_saves_as_one() {
         // More than there may be is no choice.
         state.update(Action::AtOnce(MAX_AT_ONCE as usize));
         let draft = state.draft.as_ref().unwrap();
-        let saved = draft.definition(&state.models).unwrap();
+        let saved = draft.definition(&state.models, &[]).unwrap();
         assert_eq!(saved.when, When::StewardQueue { scope, at_once: 3 });
 
         // Read back from what was saved.
@@ -78,7 +78,7 @@ fn an_automation_on_the_steward_queue_edits_and_saves_as_one() {
         state.update(Action::Edit);
         let draft = state.draft.as_ref().unwrap();
         assert!(draft.stewards());
-        assert_eq!(draft.definition(&state.models).unwrap(), saved);
+        assert_eq!(draft.definition(&state.models, &[]).unwrap(), saved);
     }
 }
 
@@ -238,7 +238,7 @@ fn what_was_written_for_a_project_that_is_gone_goes_to_no_other() {
         assert_eq!(draft.name, "Morning review");
         assert_eq!(draft.target, None);
         assert!(draft.account == DraftAccount::Gone);
-        assert!(draft.definition(&state.models).is_err());
+        assert!(draft.definition(&state.models, &[]).is_err());
         left = state.unsent();
         assert_eq!(left[0].account, account);
     }
@@ -487,6 +487,7 @@ fn run_activation_does_not_discard_edits_consent_or_mutations() {
         automation: Uuid::new_v4(),
         revision: 1,
         doubt: StartProblem::FolderDifferent,
+        shown_command: None,
         resumes: true,
     };
     for pending in [
@@ -547,7 +548,7 @@ fn refreshing_choices_preserves_the_open_drafts_launch_selection() {
         state.set_choices(Vec::new(), Vec::new(), Models::default());
         let draft = state.draft.as_ref().unwrap();
         assert_eq!(
-            draft.definition(&Models::default()).unwrap(),
+            draft.definition(&Models::default(), &[]).unwrap(),
             existing.definition
         );
         assert_eq!(draft.accounts[0].label, "Original account");
@@ -560,7 +561,7 @@ fn refreshing_choices_preserves_the_open_drafts_launch_selection() {
             .draft
             .as_ref()
             .unwrap()
-            .definition(&Models::default())
+            .definition(&Models::default(), &[])
             .unwrap();
         assert_eq!(renamed.name, "Renamed review");
         assert_eq!(renamed.agent, existing.definition.agent);
@@ -605,6 +606,8 @@ fn history_firing(created_ms: u64, state: crate::automations::FiringState) -> Fi
         account: None,
         said: None,
         stopped_by: None,
+        command: None,
+        agreed_command: None,
     }
 }
 
@@ -3687,7 +3690,7 @@ fn the_models_offered_are_the_accounts_own() {
 fn saved_effort(state: &State) -> Result<Option<String>, String> {
     let draft = state.draft.as_ref().unwrap();
     draft
-        .definition(&state.models)
+        .definition(&state.models, &[])
         .map(|definition| definition.agent.reasoning_effort)
 }
 
@@ -3810,7 +3813,7 @@ fn a_new_automation_is_named_from_its_instructions_unless_one_is_typed() {
     state.update(Action::Field(Field::Timezone, "UTC".into()));
     let save = |state: &State| {
         let draft = state.draft.as_ref().unwrap();
-        draft.definition(&state.models).map(|saved| saved.name)
+        draft.definition(&state.models, &[]).map(|saved| saved.name)
     };
     assert_eq!(save(&state), Err("Say what the agent should do".into()));
     state.update(Action::Prompt(text_editor::Action::Edit(
@@ -4047,7 +4050,7 @@ fn restoring_a_built_in_leaves_another_providers_account() {
             .draft
             .take()
             .unwrap()
-            .definition(&state.models)
+            .definition(&state.models, &[])
             .unwrap();
         assert_eq!(restored.agent.provider, default);
         assert_eq!(
@@ -4079,7 +4082,7 @@ fn restoring_a_built_in_keeps_only_a_reuse_time_the_person_chose() {
             .draft
             .take()
             .unwrap()
-            .definition(&state.models)
+            .definition(&state.models, &[])
             .unwrap();
         assert_eq!(definition.name, "Permission reviewer");
         definition.reuse_minutes
@@ -4146,7 +4149,10 @@ fn a_reuse_time_is_offered_with_a_saved_one_and_saves_only_while_reusing() {
     // A fresh agent each run has no reuse time to save.
     state.update(Action::Reuse(false));
     let draft = state.draft.as_ref().unwrap();
-    assert_eq!(draft.definition(&state.models).unwrap().reuse_minutes, None);
+    assert_eq!(
+        draft.definition(&state.models, &[]).unwrap().reuse_minutes,
+        None
+    );
     state.update(Action::Reuse(true));
     let Some(Effect::Request {
         request: Request::Edit { definition, .. },
@@ -4165,7 +4171,7 @@ fn a_saved_reasoning_effort_reopens_and_saves_unchanged() {
     let draft = state.draft.as_ref().unwrap();
     assert_eq!(draft.efforts(&state.models), ["low", "medium", "high"]);
     assert_eq!(
-        draft.definition(&state.models).unwrap(),
+        draft.definition(&state.models, &[]).unwrap(),
         existing.definition
     );
 }
@@ -4266,7 +4272,7 @@ fn a_new_automation_leaves_its_account_to_each_run() {
     )));
     let saved = |state: &State| {
         let draft = state.draft.as_ref().unwrap();
-        draft.definition(&state.models).unwrap().agent.account
+        draft.definition(&state.models, &[]).unwrap().agent.account
     };
     assert_eq!(selected_account(&state), AUTO);
     assert_eq!(saved(&state), None);
@@ -4320,14 +4326,14 @@ fn an_unknown_timezone_is_refused_before_the_daemon_sees_it() {
     let (mut state, existing) = editing(None, None);
     state.update(Action::Field(Field::Timezone, "Vancouver".into()));
     let draft = state.draft.as_ref().unwrap();
-    let error = draft.definition(&state.models).unwrap_err();
+    let error = draft.definition(&state.models, &[]).unwrap_err();
     assert!(error.contains("\"Vancouver\""), "{error}");
     state.update(Action::Field(Field::Timezone, "america/vancouver".into()));
     let saved = state
         .draft
         .as_ref()
         .unwrap()
-        .definition(&state.models)
+        .definition(&state.models, &[])
         .unwrap();
     assert_eq!(saved.when.schedule().unwrap().timezone, "America/Vancouver");
     assert_eq!(saved.agent, existing.definition.agent);
@@ -4380,7 +4386,7 @@ fn absent_saved_account_cannot_silently_switch_to_auto() {
     let draft = Draft::new(&[], &[claude], Some(&selected));
     assert!(
         draft
-            .definition(&Models::default())
+            .definition(&Models::default(), &[])
             .unwrap_err()
             .contains("Choose Auto or another account")
     );
@@ -4404,7 +4410,7 @@ fn archived_accounts_remain_editable_only_for_their_existing_automation() {
             .draft
             .as_ref()
             .unwrap()
-            .definition(&state.models)
+            .definition(&state.models, &[])
             .unwrap()
             .agent
             .account,
@@ -4434,7 +4440,7 @@ fn restoring_a_built_in_keeps_the_archived_account_it_uses() {
             .draft
             .as_ref()
             .unwrap()
-            .definition(&state.models)
+            .definition(&state.models, &[])
             .unwrap()
             .agent
             .account,
@@ -4482,7 +4488,7 @@ fn an_older_automation_may_leave_its_account_until_one_is_picked() {
     };
     let chosen = |state: &State| {
         let draft = state.draft.as_ref().unwrap();
-        draft.definition(&state.models).unwrap().account_chosen
+        draft.definition(&state.models, &[]).unwrap().account_chosen
     };
     const MOVES: &str = "Runs may move to another account";
     const STAYS: &str = "Every run stays on this account";
@@ -8090,7 +8096,12 @@ fn a_save_whose_reply_was_lost_is_found_saved() {
         let mut now = existing.clone();
         state.update(Action::Field(Field::Name, "Renamed".into()));
         now.revision += 1;
-        now.definition = state.draft.as_ref().unwrap().definition(&models()).unwrap();
+        now.definition = state
+            .draft
+            .as_ref()
+            .unwrap()
+            .definition(&models(), &[])
+            .unwrap();
         now.definition.settle_account(Some(&existing.definition));
         if read_failed_first {
             let lost = Err("Connection lost".to_owned());
@@ -8111,7 +8122,12 @@ fn an_edit_is_saved_over_its_own_save_whose_reply_was_lost() {
     let (mut state, mut now) = editing(None, None);
     state.update(Action::Field(Field::Name, "Renamed".into()));
     now.revision += 1;
-    now.definition = state.draft.as_ref().unwrap().definition(&models()).unwrap();
+    now.definition = state
+        .draft
+        .as_ref()
+        .unwrap()
+        .definition(&models(), &[])
+        .unwrap();
     let lost = Err("Connection lost".to_owned());
     assert!(refuse_save(&mut state, "Connection lost", lost).is_none());
     state.update(Action::Field(Field::Name, "Renamed again".into()));
@@ -8289,7 +8305,7 @@ fn permissions_are_chosen_from_those_the_agent_has() {
     let saved = |state: &State| {
         let draft = state.draft.as_ref().unwrap();
         draft
-            .definition(&state.models)
+            .definition(&state.models, &[])
             .unwrap()
             .agent
             .permission_mode
@@ -8495,6 +8511,129 @@ fn a_placeholder_goes_after_a_saved_prompt() {
     );
 }
 
+/// A saved command takes the place of the instructions, asks for what it needs
+/// and names the automation; its own text is left to the daemon.
+#[test]
+fn an_automation_can_follow_a_saved_command() {
+    let command = |id: u128, name: &str, accepts, input_label: Option<&str>| commands::Summary {
+        id: Uuid::from_u128(id),
+        revision: 1,
+        name: name.into(),
+        description: String::new(),
+        accepts,
+        input_label: input_label.map(Into::into),
+        providers: Vec::new(),
+        created_by: commands::CreatedBy::User,
+        updated_at: 0,
+        last_run_at: None,
+    };
+    let (mut state, _) = editing(None, None);
+    state.set_commands(&[
+        command(1, "Weekly tidy", Accepts::Nothing, None),
+        command(2, "Look into", Accepts::Nothing, Some("Focus")),
+        command(3, "Review PR", Accepts::PullRequest, None),
+    ]);
+    state.draft.as_mut().unwrap().name.clear();
+    state.update(Action::Command(Some(Uuid::from_u128(2))));
+    assert!(state.draft_dirty());
+    assert!(state.update(Action::Save).is_none());
+    assert!(state.error.as_deref().unwrap().contains("Focus"));
+
+    state.update(Action::CommandInput("flaky tests".into()));
+    // It comes back with the form when the window goes before it is saved.
+    let mut reopened = State {
+        targets: state.targets.clone(),
+        accounts: state.accounts.clone(),
+        selected: state.selected.clone(),
+        ..State::default()
+    };
+    reopened.restore_unsent(state.unsent());
+    reopened.update(Action::Edit);
+    let written = state.draft.as_ref().unwrap().values();
+    assert!(reopened.draft.as_ref().unwrap().values() == written);
+
+    let Some(Effect::Request {
+        request: Request::Edit { definition, .. },
+        ..
+    }) = state.update(Action::Save)
+    else {
+        panic!("it is saved");
+    };
+    assert_eq!(definition.name, "Look into");
+    assert_eq!(definition.prompt, "");
+    let choice = definition.command.clone().unwrap();
+    assert_eq!(choice.id, Uuid::from_u128(2));
+    assert_eq!(choice.input.as_deref(), Some("flaky tests"));
+    assert_eq!(choice.question.as_deref(), Some("Focus"));
+
+    // The daemon fills in what the command says, and it is the same save.
+    let mut kept = definition.clone();
+    kept.prompt = "Look into: flaky tests".into();
+    let saved = kept.command.as_mut().unwrap();
+    (saved.name, saved.revision) = ("Look into it".into(), Some(3));
+    assert!(definition.saved_as(&kept));
+
+    // What starts it may need instructions of its own.
+    state.pending = None;
+    state.update(Action::Trigger(PERMISSION_PROMPT));
+    let draft = state.draft.as_ref().unwrap();
+    assert!(draft.runs_command().is_none());
+    // What was asked of one command isn't said to another.
+    state.update(Action::Command(Some(Uuid::from_u128(1))));
+    assert_eq!(state.draft.as_ref().unwrap().command_input, "");
+}
+
+/// What was answered to one question is no answer to the next one: the form
+/// asks again rather than show it under a label it was never typed for.
+#[test]
+fn a_command_that_asks_something_else_is_answered_again() {
+    let command = |label: &str| commands::Summary {
+        id: Uuid::from_u128(2),
+        revision: 1,
+        name: "Look into".into(),
+        description: String::new(),
+        accepts: Accepts::Nothing,
+        input_label: Some(label.into()),
+        providers: Vec::new(),
+        created_by: commands::CreatedBy::User,
+        updated_at: 0,
+        last_run_at: None,
+    };
+    let (mut state, _) = editing(None, None);
+    state.set_commands(&[command("Focus")]);
+    state.update(Action::Command(Some(Uuid::from_u128(2))));
+    state.update(Action::CommandInput("flaky tests".into()));
+    let draft = state.draft.as_ref().unwrap();
+    assert_eq!(draft.command_answer("Focus"), "flaky tests");
+
+    state.set_commands(&[command("Branch to delete")]);
+    let draft = state.draft.as_ref().unwrap();
+    assert_eq!(draft.command_answer("Branch to delete"), "");
+    assert!(state.update(Action::Save).is_none());
+    let error = state.error.as_deref().unwrap();
+    assert!(error.contains("Branch to delete"), "{error}");
+}
+
+/// Enabling or running an automation agrees to its command as the page showed
+/// it, so the request names that revision.
+#[test]
+fn consent_names_the_command_revision_that_was_shown() {
+    for (action, confirms) in [(Action::Enable, "enable"), (Action::RunNow, "run")] {
+        let (mut state, _) = editing(None, None);
+        state.draft = None;
+        state.selected.as_mut().unwrap().definition.command = Some(CommandChoice {
+            id: Uuid::from_u128(2),
+            name: "Look into".into(),
+            revision: Some(7),
+            input: None,
+            question: None,
+        });
+        state.update(action);
+        let request = &state.confirmation.as_ref().expect(confirms).request;
+        assert_eq!(request.shown_command(), Some(7), "{confirms}");
+    }
+}
+
 /// An open automation that the system paused because of `doubt` about its
 /// folder.
 fn paused_by_folder(doubt: StartProblem) -> State {
@@ -8572,6 +8711,7 @@ fn turn_on(automation: &Automation, confirmed: bool) -> Request {
         revision: automation.revision,
         enabled: true,
         confirmed,
+        shown_command: shown_command(automation),
     }
 }
 
@@ -8641,6 +8781,64 @@ fn confirming_the_folder_saves_the_unchanged_automation_and_resumes_it() {
     assert!(state.selected.as_ref().unwrap().enabled);
     assert!(state.folder_press().is_none());
     assert!(state.error.is_none() && state.notice.is_none());
+}
+
+/// What a saved command says may have changed while the folder kept its
+/// automation off, so confirming the folder leaves turning it on to Enable…,
+/// which shows it.
+#[test]
+fn confirming_the_folder_of_one_that_runs_a_command_does_not_turn_it_on() {
+    let doubt = StartProblem::FolderUnconfirmed;
+    let mut state = paused_by_folder(doubt);
+    state.selected.as_mut().unwrap().definition.command = running(7);
+    let paused = state.selected.clone().unwrap();
+    assert!(buttons(&state, 900.0).contains(&("Use this folder".into(), true)));
+    assert_eq!(use_folder(&mut state), Some(turn_on(&paused, false)));
+    assert_eq!(
+        answer(&mut state, refusal(doubt.why_paused())),
+        Some(save_unchanged(&paused))
+    );
+    let off = saved(&state, false);
+    let next = answer(&mut state, Ok(Response::Automation(Box::new(off))));
+    assert!(matches!(next, Some(Request::History { .. })));
+    assert_eq!(state.notice.as_deref(), Some(SAVED_PAUSED));
+}
+
+/// Saving the folder of one that was on reads it back, perhaps with a command
+/// that changed since the press. Turning it on again still names the one the
+/// person read.
+#[test]
+fn resuming_after_the_folder_is_saved_names_the_command_that_was_shown() {
+    let doubt = StartProblem::FolderUnconfirmed;
+    let mut state = refused_for_folder(doubt);
+    let selected = state.selected.as_mut().unwrap();
+    selected.enabled = true;
+    selected.definition.command = running(7);
+    let shown = state.selected.clone().unwrap();
+    assert_eq!(use_folder(&mut state), Some(turn_on(&shown, true)));
+    assert_eq!(
+        answer(&mut state, refusal(doubt.why_paused())),
+        Some(save_unchanged(&shown))
+    );
+    let mut off = saved(&state, false);
+    off.definition.command = running(8);
+    let Some(Request::SetEnabled { shown_command, .. }) =
+        answer(&mut state, Ok(Response::Automation(Box::new(off))))
+    else {
+        panic!("it resumes");
+    };
+    assert_eq!(shown_command, Some(7));
+}
+
+/// A saved command an automation runs, read at `revision`.
+fn running(revision: u64) -> Option<CommandChoice> {
+    Some(CommandChoice {
+        id: Uuid::from_u128(5),
+        name: "Look into".into(),
+        revision: Some(revision),
+        input: None,
+        question: None,
+    })
 }
 
 #[test]

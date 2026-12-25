@@ -5,6 +5,8 @@ use cagents::agent_execution::Surface;
 use cagents::automations::{
     Automation, Definition, HistoryCursor, Request, Response, SessionMode, StartProblem, Visibility,
 };
+use cagents::hidden_text;
+use std::borrow::Cow;
 use uuid::Uuid;
 
 pub(super) fn execute(command: AutomationCommand) -> Result<CommandOutput, AppError> {
@@ -300,6 +302,22 @@ fn automation_human(automation: &Automation, unchanged: bool, hosted: bool, now_
             lines.push(format!("Next run: {local} ({when})"));
         }
     }
+    if let Some(command) = &automation.definition.command {
+        let mut runs = format!(
+            "runs the saved command {}",
+            shown(&command.name, hidden_text::reveal_line)
+        );
+        if let Some(revision) = command.revision {
+            runs.push_str(&format!(" at command revision {revision}"));
+        }
+        // What enabling or running it with that revision agrees to.
+        runs.push_str(", which tells the agent:");
+        for line in shown(&automation.definition.prompt, hidden_text::reveal).lines() {
+            runs.push_str("\n    ");
+            runs.push_str(line);
+        }
+        lines.push(runs);
+    }
     let active: Vec<String> = automation.held().map(|id| id.to_string()).collect();
     match active.as_slice() {
         [] => {}
@@ -314,9 +332,17 @@ fn automation_human(automation: &Automation, unchanged: bool, hosted: bool, now_
         if why.and_then(StartProblem::folder_doubt).is_some() {
             lines.push(confirm_folder_hint(automation));
         } else if unchanged && !automation.enabled {
+            let command = automation
+                .definition
+                .command
+                .as_ref()
+                .and_then(|command| command.revision)
+                .map_or_else(String::new, |revision| {
+                    format!(" --command-revision {revision}")
+                });
             lines.push(super::format::hint(&[(
                 format!(
-                    "{} automation enable {} --revision {} --confirm",
+                    "{} automation enable {} --revision {}{command} --confirm",
                     super::format::program(),
                     automation.id,
                     automation.revision
@@ -326,6 +352,11 @@ fn automation_human(automation: &Automation, unchanged: bool, hosted: bool, now_
         }
     }
     lines.join("\n")
+}
+
+/// `text` with what it hides written out.
+fn shown(text: &str, reveal: fn(&str) -> Option<String>) -> Cow<'_, str> {
+    reveal(text).map_or(Cow::Borrowed(text), Cow::Owned)
 }
 
 /// How to confirm the folder now at `automation`'s path from here.
@@ -1004,6 +1035,7 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
             id,
             revision,
             confirm,
+            command_revision,
         } => (
             "automation.enable",
             Request::SetEnabled {
@@ -1011,6 +1043,7 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
                 revision,
                 enabled: true,
                 confirmed: confirm,
+                shown_command: command_revision,
             },
         ),
         AutomationCommand::Disable { id, revision } => (
@@ -1020,6 +1053,7 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
                 revision,
                 enabled: false,
                 confirmed: false,
+                shown_command: None,
             },
         ),
         AutomationCommand::Remove { id, revision } => {
@@ -1030,6 +1064,7 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
             execution_revision,
             request_id,
             confirm,
+            command_revision,
         } => (
             "automation.run_now",
             Request::RunNow {
@@ -1037,6 +1072,7 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
                 execution_revision,
                 request: request_id,
                 confirmed: confirm,
+                shown_command: command_revision,
             },
         ),
         AutomationCommand::Cancel { id, firing } => {
@@ -1159,9 +1195,20 @@ fn read_definition(path: &Path, complete: impl FnOnce(&mut Value)) -> Result<Def
         let mut known = serde_json::to_value(&definition).map_err(invalid)?;
         // Left out where they say nothing, and `channel` is `placement` by its
         // earlier name.
-        for field in ["reuse_minutes", "account_chosen", "visibility", "builtin"] {
+        for field in [
+            "reuse_minutes",
+            "account_chosen",
+            "visibility",
+            "builtin",
+            "command",
+        ] {
             if known.get(field).is_none() {
                 known[field] = Value::Null;
+            }
+        }
+        if let Some(command) = known.get_mut("command").and_then(Value::as_object_mut) {
+            for field in ["revision", "input", "question"] {
+                command.entry(field).or_insert(Value::Null);
             }
         }
         known["agent"]["target"]["channel"] = Value::Null;
@@ -1200,6 +1247,7 @@ mod tests {
             paused_because: None,
             visibility: Visibility::Headless,
             event: None,
+            command: None,
             builtin: None,
         };
         let human = list_human(
@@ -1289,6 +1337,7 @@ mod tests {
             precheck: None,
             visibility: Some(Visibility::Headless),
             builtin: None,
+            command: None,
         }
     }
 
@@ -1355,6 +1404,8 @@ mod tests {
             account: None,
             said: None,
             stopped_by: None,
+            command: None,
+            agreed_command: None,
         };
         let id = "00000000-0000-0000-0000-000000000001";
         assert_eq!(
@@ -1395,6 +1446,8 @@ mod tests {
             account: None,
             said: None,
             stopped_by: None,
+            command: None,
+            agreed_command: None,
         };
         let id = "00000000-0000-0000-0000-000000000001\tFailed\tNightly review";
         let facts = "Started by hand · Requested 1 min ago · Ended 59 sec ago · /repo";
@@ -1535,6 +1588,8 @@ mod tests {
             account: None,
             said: None,
             stopped_by: None,
+            command: None,
+            agreed_command: None,
         };
         let page = HistoryPage {
             firings: vec![firing],
@@ -1803,8 +1858,12 @@ mod tests {
                 execution_revision: 7,
                 request: retry.parse().unwrap(),
                 confirmed: true,
+                shown_command: None,
             }
         );
+        arguments.extend(["--command-revision", "4"]);
+        let (_, shown) = request(parse(&arguments).unwrap()).unwrap();
+        assert_eq!(shown.shown_command(), Some(4));
     }
 
     #[test]
@@ -2241,6 +2300,25 @@ mod tests {
                 "{plain}\nhint: `cagents automation enable 00000000-0000-0000-0000-000000000001 --revision 5 --confirm` turns it on"
             )
         );
+        automation.definition.command = Some(cagents::automations::CommandChoice {
+            id: Uuid::from_u128(2),
+            name: "Look into".into(),
+            revision: Some(3),
+            input: None,
+            question: None,
+        });
+        automation.definition.prompt = "Look into it\nthen\u{200b} report".into();
+        let human = automation_human(&automation, true, false, 120_000);
+        assert!(
+            human.contains("--revision 5 --command-revision 3 --confirm`"),
+            "what turns it on names the command it would run"
+        );
+        assert!(
+            human.contains(
+                "runs the saved command Look into at command revision 3, which tells the agent:\n    Look into it\n    then\\u{200b} report\n"
+            ),
+            "and it can be read there first: {human}"
+        );
     }
 
     #[test]
@@ -2268,6 +2346,8 @@ mod tests {
             account: None,
             said: None,
             stopped_by: None,
+            agreed_command: None,
+            command: None,
         };
         let run_now = |firing: Firing| {
             response_output(
@@ -2505,6 +2585,7 @@ mod tests {
             visibility: Visibility::Headless,
             event: None,
             builtin: None,
+            command: None,
         };
         let next = Occurrence {
             due_ms: 120_000 + 7_200_000,
@@ -2653,6 +2734,8 @@ mod tests {
             account: None,
             said: None,
             stopped_by: None,
+            agreed_command: None,
+            command: None,
         };
         let truncated_result = ResultSummary {
             text: "Summary...".into(),
@@ -2945,6 +3028,8 @@ mod tests {
             account: None,
             said: None,
             stopped_by: None,
+            agreed_command: None,
+            command: None,
         };
         let mut detail = test_detail(firing, None);
         detail.definition = definition;

@@ -96,6 +96,7 @@ fn saved_registry(directory: &Path) -> PathBuf {
                 reuse_minutes: None,
                 account_chosen: false,
                 precheck: None,
+                command: None,
             },
             100,
             DirectoryIdentity {

@@ -103,7 +103,7 @@ pub(super) fn with_visibility(
         definition.visibility = visibility;
     }
     refuse_unknown_automation(host, &operation, |when| !when.is_event())?;
-    crate::host::automations::service::keep_saved_reuse_time(host, &mut operation);
+    crate::host::automations::service::keep_what_older_peers_lack(host, &mut operation);
     let (response, extras) = automation_response(host, client_id, stream, authority, operation)?;
     if carries_event_definition(&response) {
         return Err(needs_newer_peer());
@@ -239,6 +239,7 @@ mod tests {
             visibility: Visibility::Headless,
             event: Some(event),
             builtin: None,
+            command: None,
         };
         let queue = When::StewardQueue {
             scope: PromptScope::Everywhere,
