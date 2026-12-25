@@ -126,9 +126,12 @@ impl TerminalSurface {
         self.handle.take_input_resumed()
     }
 
-    /// See [`HostedTerminalHandle::take_typing_lost`].
+    /// See [`HostedTerminalHandle::take_typing_lost`]. What was typed behind a
+    /// paste still being read counts too, once the terminal runs another
+    /// program than the one it was for.
     pub fn take_typing_lost(&self) -> bool {
-        self.handle.take_typing_lost()
+        let replaced = self.forget_replaced_input();
+        self.handle.take_typing_lost() || replaced
     }
 
     /// See [`HostedTerminalHandle::take_paste_held`].

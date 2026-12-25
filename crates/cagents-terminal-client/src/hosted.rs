@@ -13,7 +13,7 @@ use std::{
 };
 
 use arc_swap::{ArcSwap, ArcSwapOption};
-use crossbeam_channel::{Receiver, Sender, TrySendError};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError};
 
 use cagents::model::{DaemonTurn, HostSessionProof, TerminalId, TerminalSession};
 
@@ -719,8 +719,10 @@ impl HostedPublishedState {
             .retain(|unanswered| *unanswered != request);
     }
 
-    /// Says that copies the connection ended on will not come. They are not
-    /// asked for again: by then the clipboard may hold something newer.
+    /// Says that copies whose text the daemon still owed when the connection
+    /// ended will not come. They are not asked for again unless the daemon said
+    /// it hadn't taken them: it may be a while until the next one is there, and
+    /// the clipboard may hold something newer by then.
     fn lose_copies(&self, events: &Sender<TerminalEvent>) {
         let lost = std::mem::take(
             &mut *self
@@ -1836,9 +1838,16 @@ impl HostedTerminalHandle {
     pub fn shutdown(&self) -> Result<(), TerminalSendError> {
         let (completed_tx, completed_rx) = crossbeam_channel::bounded(1);
         self.try_command(ClientCommand::ShutdownTerminal(completed_tx))?;
-        completed_rx
-            .recv_timeout(Duration::from_secs(5))
-            .map_err(|_| TerminalSendError::Closed)
+        let asked = Instant::now();
+        loop {
+            match completed_rx.recv_timeout(ATTACHMENT_TIMEOUT) {
+                Ok(()) => return Ok(()),
+                // It waits for the next daemon along with everything else.
+                Err(RecvTimeoutError::Timeout)
+                    if !self.has_current_attachment() && asked.elapsed() < RECONNECT_TIMEOUT => {}
+                Err(_) => return Err(TerminalSendError::Closed),
+            }
+        }
     }
 
     fn try_command(&self, command: ClientCommand) -> Result<(), TerminalSendError> {
@@ -1930,11 +1939,36 @@ enum PendingRequest {
     Command(ClientCommand),
     /// Refused because the daemon is ending or not yet up, so nothing was done.
     TurnedAway(ClientCommand),
+    /// Input that was turned away, and of which a later part was then taken:
+    /// it can't get to its place any more.
+    Overtaken(ClientCommand),
 }
 
 impl PendingRequest {
     fn is_typed(&self) -> bool {
-        matches!(self, Self::Command(command) | Self::TurnedAway(command) if command.is_typed())
+        match self {
+            Self::Command(command) | Self::TurnedAway(command) | Self::Overtaken(command) => {
+                command.is_typed()
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether what became of it depends on what the daemon still says.
+    fn is_open(&self) -> bool {
+        matches!(self, Self::Command(_))
+    }
+}
+
+/// The daemon took the input that went out as `taken`, though it turned away
+/// some that went before.
+fn overtake(pending: &mut BTreeMap<u64, PendingRequest>, taken: u64) {
+    for (_, sent) in pending.range_mut(..taken) {
+        if let PendingRequest::TurnedAway(command) = sent
+            && command.is_input()
+        {
+            *sent = PendingRequest::Overtaken(command.clone());
+        }
     }
 }
 
@@ -1959,26 +1993,30 @@ struct Unanswered {
 
 impl Unanswered {
     /// Nothing typed is sent again unless it is known not to have arrived, nor
-    /// anything after something of which that isn't known: half a command could
+    /// is any input once something typed may be missing: half a command could
     /// run, or one twice.
     fn new(pending: BTreeMap<u64, PendingRequest>, daemon_left: bool) -> Self {
-        let untaken = |request| match request {
+        let may_be_missing = |sent: &PendingRequest| match sent {
+            PendingRequest::Command(command) => !daemon_left && command.is_typed(),
+            PendingRequest::Overtaken(command) => command.is_typed(),
+            _ => false,
+        };
+        let lost = pending.values().any(may_be_missing);
+        let lost_typing = if lost {
+            pending.values().filter(|sent| sent.is_typed()).count()
+        } else {
+            0
+        };
+        let untaken = pending.into_values().filter_map(|sent| match sent {
             PendingRequest::Command(command) if daemon_left => Some(command),
             PendingRequest::TurnedAway(command) => Some(command),
             _ => None,
-        };
-        let uncertain = |request: &PendingRequest| {
-            !daemon_left && matches!(request, PendingRequest::Command(_)) && request.is_typed()
-        };
-        if pending.values().any(uncertain) {
-            return Self {
-                lost_typing: pending.values().filter(|sent| sent.is_typed()).count(),
-                untaken: Vec::new(),
-            };
-        }
+        });
         Self {
-            untaken: pending.into_values().filter_map(untaken).collect(),
-            lost_typing: 0,
+            untaken: untaken
+                .filter(|command| !(lost && command.is_input()))
+                .collect(),
+            lost_typing,
         }
     }
 }
@@ -2202,6 +2240,48 @@ fn server_work(message: Result<ServerRead, crossbeam_channel::RecvError>) -> Cli
     }
 }
 
+/// How long, and how often, a view without a daemon reaches for the next one.
+struct Reconnect {
+    /// When the last daemon that served the view was gone.
+    since: Option<Instant>,
+    patience: Duration,
+    delay: Duration,
+}
+
+impl Reconnect {
+    fn new() -> Self {
+        Self {
+            since: None,
+            patience: ATTACHMENT_TIMEOUT,
+            delay: INITIAL_RECONNECT_DELAY,
+        }
+    }
+
+    /// There is a terminal, which the next daemon has to take over.
+    fn attached(&mut self) {
+        self.patience = RECONNECT_TIMEOUT;
+    }
+
+    /// The daemon did something for the view. That it attached the terminal
+    /// doesn't show as much: one that is still taking over can do that and
+    /// refuse everything else.
+    fn served(&mut self) {
+        self.since = None;
+        self.delay = INITIAL_RECONNECT_DELAY;
+    }
+
+    fn is_exhausted(&mut self) -> bool {
+        self.since.get_or_insert_with(Instant::now).elapsed() >= self.patience
+    }
+
+    /// The pause before the next attempt, which grows up to `longest`.
+    fn pause(&mut self, longest: Duration) -> Duration {
+        let pause = self.delay;
+        self.delay = (pause * 2).min(longest);
+        pause
+    }
+}
+
 struct ConnectionContext<'a> {
     socket: &'a Path,
     terminal_id: TerminalId,
@@ -2225,9 +2305,7 @@ fn client_loop(
     } else {
         MAX_RECONNECT_DELAY
     };
-    let mut reconnect_delay = INITIAL_RECONNECT_DELAY;
-    let mut reconnect_started = None;
-    let mut reconnect_for = ATTACHMENT_TIMEOUT;
+    let mut reconnect = Reconnect::new();
     let mut pending = BTreeMap::new();
     let mut outbox = Outbox::new(commands);
     // Something typed may not have arrived, and what followed it was held
@@ -2254,11 +2332,7 @@ fn client_loop(
             &mut pending,
             &mut typing_held,
             &mut verified_device_identity,
-            || {
-                reconnect_started = None;
-                reconnect_for = RECONNECT_TIMEOUT;
-                reconnect_delay = INITIAL_RECONNECT_DELAY;
-            },
+            &mut reconnect,
         );
         // What isn't asked of the next daemon is dropped now: a caller waiting
         // on one of these learns that way.
@@ -2286,8 +2360,7 @@ fn client_loop(
                 if outbox.left(untaken) == Err(Stopped) {
                     break;
                 }
-                let started = reconnect_started.get_or_insert_with(Instant::now);
-                if started.elapsed() >= reconnect_for {
+                if reconnect.is_exhausted() {
                     let reason = published.take_refusal().unwrap_or_else(|| {
                         "daemon connection was lost; rediscovery is required before this terminal can continue".to_owned()
                     });
@@ -2302,10 +2375,10 @@ fn client_loop(
             }
         }
 
-        if wait_before_reconnect(&stop, &mut outbox, reconnect_delay) == ConnectionEnd::Stop {
+        let pause = reconnect.pause(max_reconnect_delay);
+        if wait_before_reconnect(&stop, &mut outbox, pause) == ConnectionEnd::Stop {
             break;
         }
-        reconnect_delay = (reconnect_delay * 2).min(max_reconnect_delay);
     }
     if !stop.is_requested() && published.typing_unanswered.load(Ordering::Acquire) > 0 {
         // Typed while the failure itself waited to be told.
@@ -2529,7 +2602,7 @@ fn serve_connection(
     pending: &mut BTreeMap<u64, PendingRequest>,
     typing_held: &mut Option<Instant>,
     verified_device_identity: &mut bool,
-    mut did_attach: impl FnMut(),
+    reconnect: &mut Reconnect,
 ) -> ConnectionEnd {
     let ConnectionContext {
         socket,
@@ -2791,7 +2864,7 @@ fn serve_connection(
                         return ConnectionEnd::Retry;
                     }
                     published.confirm_attachment(&proof);
-                    did_attach();
+                    reconnect.attached();
                 }
                 #[cfg(feature = "ui")]
                 cagents::daemon_health::frame(&stream, None, health_request);
@@ -2839,7 +2912,7 @@ fn serve_connection(
             return ConnectionEnd::Retry;
         }
         attached = true;
-        did_attach();
+        reconnect.attached();
     }
     let mut authorized_existing = false;
     if let ConnectionIntent::AuthorizedSpawn { spawn, authority } = intent {
@@ -3218,6 +3291,10 @@ fn serve_connection(
         let work = if attached && !provisional_frames.is_empty() {
             ClientWork::Server(provisional_frames.pop_front().unwrap())
         } else if let Some(until) = connection.finishing {
+            if !pending.values().any(PendingRequest::is_open) {
+                // Its last word could change nothing.
+                return ConnectionEnd::Retry;
+            }
             wait_for_last_words(stop, connection.incoming(), until)
         } else if (!attached || pending.len() < MAX_IN_FLIGHT_REQUESTS) && outbox.has_room() {
             wait_for_client_work(stop, outbox.arriving(), connection.incoming(), published)
@@ -3306,12 +3383,11 @@ fn serve_connection(
                 match published.observe_worker(instance) {
                     SeenWorker::Same => {}
                     SeenWorker::Replaced => {
-                        if outbox.keep_arrived() == Err(Stopped) {
+                        let Ok(typed) = outbox.forget_input() else {
                             published.clear_current_attachment();
                             connection.close();
                             return ConnectionEnd::Stop;
-                        }
-                        let typed = outbox.forget_input();
+                        };
                         if typed > 0 {
                             published.typing_settled(typed);
                             published.lose_typing();
@@ -3340,6 +3416,9 @@ fn serve_connection(
                     return ConnectionEnd::Retry;
                 };
                 published.typing_settled(usize::from(kind.is_typed()));
+                if !matches!(kind, PendingRequest::Attach | PendingRequest::AttachOrSpawn) {
+                    reconnect.served();
+                }
                 // Diagnostic correlation only; IDs are scoped to this connection.
                 if matches!(&kind, PendingRequest::Command(ClientCommand::Paste(..))) {
                     tracing::debug!(target: "cagents::terminal_input", %terminal_id, request_id,
@@ -3379,7 +3458,7 @@ fn serve_connection(
                             return ConnectionEnd::Retry;
                         }
                         attached = true;
-                        did_attach();
+                        reconnect.attached();
                     }
                     (PendingRequest::Spawn, ServerResponse::Spawned { terminal })
                         if terminal.session.id == terminal_id =>
@@ -3416,7 +3495,7 @@ fn serve_connection(
                         }
                         published.request_semantic_wake();
                         published.confirm_attachment(&proof);
-                        did_attach();
+                        reconnect.attached();
                     }
                     (
                         PendingRequest::Snapshot,
@@ -3455,7 +3534,10 @@ fn serve_connection(
                         ClientCommand::ShutdownTerminal(completed) => {
                             let _ = completed.try_send(());
                         }
-                        command if command.is_input() => published.accept_input(),
+                        command if command.is_input() => {
+                            overtake(pending, request_id);
+                            published.accept_input();
+                        }
                         _ => {}
                     },
                     (
@@ -3507,22 +3589,20 @@ fn serve_connection(
                         "refused"
                     });
                 }
-                if is_turned_away(&error)
-                    && let Some(sent) = envelope.request_id.and_then(|id| pending.get_mut(&id))
-                    && let PendingRequest::Command(command) = sent
-                {
-                    // In-flight commands can reach a daemon that is ending. It
-                    // takes no more of them, and may say so with its last word.
-                    *sent = PendingRequest::TurnedAway(command.clone());
+                if is_turned_away(&error) {
+                    // It takes nothing more of what is in flight either, and
+                    // may say so with its last word. The runtime stays, and
+                    // nobody hears of this: the next daemon either has the
+                    // terminal or names a proof of its own, which hands off to
+                    // the UI's ownership-checked recovery.
                     published.refused(&error.message);
                     connection.finish();
+                    if let Some(id) = envelope.request_id
+                        && let Some(PendingRequest::Command(command)) = pending.remove(&id)
+                    {
+                        pending.insert(id, PendingRequest::TurnedAway(command));
+                    }
                     continue;
-                }
-                if error.failure_class().reason == ProtocolErrorCode::DaemonShutdownCommitted {
-                    // Keep the runtime alive until the reconnect handshake
-                    // observes the replacement proof and hands off to the UI's
-                    // ownership-checked recovery.
-                    return ConnectionEnd::Retry;
                 }
                 let Some(request_id) = envelope.request_id else {
                     // The daemon severed this connection on its own — it fell
@@ -3645,7 +3725,9 @@ fn serve_connection(
                     Some(PendingRequest::Acknowledge) => "acknowledge hosted terminal redraw",
                     Some(PendingRequest::View(operation)) => operation,
                     Some(
-                        PendingRequest::Command(command) | PendingRequest::TurnedAway(command),
+                        PendingRequest::Command(command)
+                        | PendingRequest::TurnedAway(command)
+                        | PendingRequest::Overtaken(command),
                     ) => command.operation(),
                     None => return ConnectionEnd::Retry,
                 };
@@ -3678,6 +3760,7 @@ fn serve_connection(
                 if retry {
                     return ConnectionEnd::Retry;
                 }
+                reconnect.served();
             }
             ServerMessage::TerminalObserved {
                 terminal_id: observed_id,
@@ -3755,7 +3838,7 @@ fn serve_connection(
                 }
             }
             ServerMessage::HostShuttingDown if envelope.request_id.is_none() => {
-                return ConnectionEnd::Retry;
+                connection.finish();
             }
             _ => return ConnectionEnd::Retry,
         }

@@ -140,14 +140,21 @@ impl Outbox {
         self.waiting.retain(|waiting| !replaced(waiting));
     }
 
-    /// Drops what waits for the program that the terminal ran, and returns how
-    /// many things typed were among it.
-    pub(super) fn forget_input(&mut self) -> usize {
-        let typed = self.waiting.iter().filter(|waiting| waiting.is_typed());
-        let typed = typed.count();
-        self.forget(ClientCommand::is_input);
-        self.bytes = self.waiting.iter().map(ClientCommand::weight).sum();
-        typed
+    /// Drops what the person did for the program that the terminal ran, and
+    /// returns how many things typed were among it.
+    pub(super) fn forget_input(&mut self) -> Result<usize, Stopped> {
+        let mut typed = 0;
+        loop {
+            self.keep_arrived()?;
+            // More can wait in the channel once this one is full.
+            let was_full = !self.has_room();
+            typed += self.waiting.iter().filter(|it| it.is_typed()).count();
+            self.forget(ClientCommand::is_input);
+            self.bytes = self.waiting.iter().map(ClientCommand::weight).sum();
+            if !was_full || !self.has_room() {
+                return Ok(typed);
+            }
+        }
     }
 
     /// Has `command` go out after everything that waits. Scrolling that follows

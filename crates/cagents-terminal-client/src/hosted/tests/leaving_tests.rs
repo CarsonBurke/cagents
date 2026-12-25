@@ -281,6 +281,12 @@ fn a_connection_that_ends_without_the_word_says_what_may_be_lost() {
         "the second could have been taken without the first"
     );
     assert_eq!(ended(vec![turned_away("a"), input("b")], true), (both(), 0));
+    let overtaken = |text: &str| PendingRequest::Overtaken(ClientCommand::Input(text.into()));
+    assert_eq!(
+        ended(vec![overtaken("a"), turned_away("c")], true),
+        (vec![], 2),
+        "the daemon took what was typed between the two"
+    );
     // A click that may be lost says nothing about what was typed.
     let click = ClientCommand::Mouse(mouse(MouseAction::Press, Some(MouseButton::Left), 1.0));
     assert_eq!(
@@ -303,7 +309,13 @@ fn input_that_a_stopping_daemon_turned_away_goes_to_the_next() {
         ask(&mock, commands);
         let ids: Vec<_> = sent.iter().map(|_| mock.request().request_id).collect();
         mock.response(ids[0], ServerResponse::Accepted);
-        for id in &ids[1..] {
+        // Its last word speaks for one it didn't get to.
+        let refused = if says_so {
+            &ids[1..ids.len() - 1]
+        } else {
+            &ids[1..]
+        };
+        for id in refused {
             mock.send(
                 Some(*id),
                 ServerMessage::Error(ProtocolError::daemon_shutdown_committed()),
@@ -320,6 +332,190 @@ fn input_that_a_stopping_daemon_turned_away_goes_to_the_next() {
         nothing_else(&mut mock);
         mock.stop();
     }
+}
+
+/// A view asks for more than what the person types, and what it asks between two
+/// keys is refused like them.
+#[test]
+fn whatever_a_stopping_daemon_refuses_first_no_input_is_lost() {
+    for says_so in [false, true] {
+        let mut mock = MockHost::begin(false);
+        mock.attach();
+        let sent = requests(&typed(), mock.session.id);
+        let mut ids = Vec::new();
+        for (place, command) in typed().into_iter().enumerate() {
+            if place == 1 {
+                mock.send(
+                    None,
+                    ServerMessage::Redraw {
+                        terminal_id: mock.session.id,
+                        generation: 7,
+                    },
+                );
+                let snapshot = mock.request();
+                assert!(matches!(snapshot.request, ClientRequest::Snapshot { .. }));
+                ids.push(snapshot.request_id);
+            }
+            ask(&mock, vec![command]);
+            ids.push(mock.request().request_id);
+        }
+        if says_so {
+            ids.pop();
+        }
+        for id in ids {
+            mock.send(
+                Some(id),
+                ServerMessage::Error(ProtocolError::daemon_shutdown_committed()),
+            );
+        }
+        if says_so {
+            mock.send(None, ServerMessage::HostShuttingDown);
+            mock.leave();
+        } else {
+            mock.accept_next();
+        }
+        mock.resume();
+        mock.attach();
+        assert_eq!(taken(&mut mock, sent.len()), sent);
+        nothing_else(&mut mock);
+        mock.stop();
+    }
+}
+
+/// While it takes over a daemon can attach a terminal and refuse everything else.
+#[test]
+fn a_daemon_that_attaches_before_it_serves_is_asked_again_in_silence() {
+    let mut mock = MockHost::begin(false);
+    mock.attach();
+    mock.leave();
+    ask(&mock, vec![ClientCommand::Input(b"typed".to_vec())]);
+    for _ in 0..3 {
+        mock.greet();
+        let view = mock.request();
+        assert!(matches!(view.request, ClientRequest::SetVisibility { .. }));
+        mock.attach();
+        let input = mock.request();
+        assert!(matches!(input.request, ClientRequest::Input { .. }));
+        for id in [view.request_id, input.request_id] {
+            mock.send(
+                Some(id),
+                ServerMessage::Error(ProtocolError::new(
+                    ProtocolErrorCode::TerminalUnavailable,
+                    DAEMON_TAKING_OVER,
+                    true,
+                )),
+            );
+        }
+        mock.accept_next();
+        assert!(mock.handle.attachment_expected());
+        assert!(mock.handle.events().try_iter().next().is_none());
+    }
+    mock.resume();
+    mock.attach();
+    assert!(matches!(
+        taken(&mut mock, 1).as_slice(),
+        [ClientRequest::Input { bytes, .. }] if bytes == b"typed"
+    ));
+    nothing_else(&mut mock);
+    mock.stop();
+}
+
+#[test]
+fn only_a_daemon_that_serves_starts_the_wait_for_one_over() {
+    let mut reconnect = Reconnect::new();
+    assert!(!reconnect.is_exhausted());
+    let gone = reconnect.since.unwrap();
+    let first = reconnect.pause(MAX_RECONNECT_DELAY);
+    assert!(reconnect.pause(MAX_RECONNECT_DELAY) > first);
+    reconnect.attached();
+    assert_eq!(reconnect.since, Some(gone));
+    reconnect.since = gone.checked_sub(ATTACHMENT_TIMEOUT);
+    assert!(!reconnect.is_exhausted(), "the terminal was there once");
+    reconnect.since = gone.checked_sub(RECONNECT_TIMEOUT);
+    assert!(reconnect.is_exhausted());
+    reconnect.served();
+    assert!(!reconnect.is_exhausted());
+    assert_eq!(reconnect.pause(MAX_RECONNECT_DELAY), first);
+}
+
+/// What was turned away can't go in front of what was then taken.
+#[test]
+fn input_that_was_overtaken_is_told_and_not_sent_late() {
+    let mut mock = MockHost::begin(false);
+    mock.attach();
+    ask(
+        &mock,
+        vec![
+            ClientCommand::Input(b"first".to_vec()),
+            ClientCommand::Input(b"second".to_vec()),
+        ],
+    );
+    let (first, second) = (mock.request(), mock.request());
+    mock.send(
+        Some(first.request_id),
+        ServerMessage::Error(ProtocolError::new(
+            ProtocolErrorCode::TerminalUnavailable,
+            DAEMON_TAKING_OVER,
+            true,
+        )),
+    );
+    mock.response(second.request_id, ServerResponse::Accepted);
+    mock.accept_next();
+    mock.resume();
+    mock.attach();
+    assert!(mock.handle.take_typing_lost());
+    nothing_else(&mut mock);
+    mock.stop();
+}
+
+/// Neither what a view keeps nor what still waits to be taken in.
+#[test]
+fn nothing_that_waits_reaches_another_program() {
+    let (commands, arriving) = crossbeam_channel::unbounded();
+    let mut outbox = Outbox::new(arriving);
+    let left = Some(MouseButton::Left);
+    for _ in 0..3000 {
+        for command in [
+            ClientCommand::Input(b"x".to_vec()),
+            ClientCommand::Mouse(mouse(MouseAction::Press, left, 1.0)),
+        ] {
+            commands.send(command).unwrap();
+        }
+    }
+    commands.send(ClientCommand::ClearScrollback).unwrap();
+    assert_eq!(outbox.forget_input(), Ok(3000));
+    assert!(matches!(
+        outbox.next(),
+        Some(ClientCommand::ClearScrollback)
+    ));
+    assert!(outbox.next().is_none());
+}
+
+/// The clipboard can still be read when the terminal turns out to run another
+/// program.
+#[cfg(feature = "ui")]
+#[test]
+fn what_waits_behind_a_paste_for_another_program_is_told() {
+    let mut mock = MockHost::begin(false);
+    mock.attach();
+    mock.worker(uuid::Uuid::new_v4());
+    settle(&mut mock, 1);
+    let surface = crate::TerminalSurface::from(mock.handle.clone());
+    let paste = surface.reserve_input().unwrap();
+    surface.input("behind it").unwrap();
+    assert!(!surface.take_typing_lost());
+    mock.leave();
+    mock.turn = Some(DaemonTurn::FIRST.next());
+    mock.resume();
+    mock.attach();
+    assert!(!surface.take_typing_lost(), "it can still be the same");
+    mock.worker(uuid::Uuid::new_v4());
+    settle(&mut mock, 1);
+    assert!(surface.take_typing_lost());
+    assert!(!surface.take_typing_lost());
+    paste.paste("text".into(), PasteOrigin::Clipboard).unwrap();
+    nothing_else(&mut mock);
+    mock.stop();
 }
 
 /// The daemon that takes over says what runs in the terminal. What was typed for
@@ -356,7 +552,14 @@ fn input_goes_only_to_the_program_it_was_typed_for() {
             let next = uuid::Uuid::new_v4();
             mock.worker(next);
             settle(&mut mock, 2);
-            assert_eq!(mock.handle.execution_instance(), Some(next));
+            let runs = *mock
+                .handle
+                .inner
+                .published
+                .execution_instance
+                .lock()
+                .unwrap();
+            assert_eq!(runs, Some(next));
             assert!(mock.handle.take_typing_lost());
             assert!(mock.handle.attachment_expected());
         } else {

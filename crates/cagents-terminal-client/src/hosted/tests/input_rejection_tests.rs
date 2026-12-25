@@ -192,9 +192,8 @@ impl MockHost {
         let restored = self.resume_view();
         assert!(restored.is_empty(), "nothing to restore: {restored:?}");
     }
-    /// [`Self::resume`], returning what the handle restored ahead of the
-    /// terminal's visibility.
-    pub(super) fn resume_view(&mut self) -> Vec<ClientRequest> {
+    /// Takes the new connection up to the request for the terminal.
+    pub(super) fn greet(&mut self) {
         let connect: ClientEnvelope = read_frame(&mut self.stream).unwrap().unwrap();
         assert!(matches!(connect.request, ClientRequest::Connect { .. }));
         let reply = ServerEnvelope {
@@ -216,6 +215,11 @@ impl MockHost {
         let attachment = self.request();
         assert!(matches!(attachment.request, ClientRequest::Attach { .. }));
         self.attachment = attachment.request_id;
+    }
+    /// [`Self::resume`], returning what the handle restored ahead of the
+    /// terminal's visibility.
+    pub(super) fn resume_view(&mut self) -> Vec<ClientRequest> {
+        self.greet();
         let mut restored = Vec::new();
         loop {
             let request = self.request();
