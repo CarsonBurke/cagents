@@ -15,6 +15,7 @@ use cagents_conversation_history::{
 use cosmic::iced::futures::StreamExt;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
+mod arrive;
 mod heard;
 mod unsent;
 mod view;
@@ -101,6 +102,8 @@ pub(super) struct State {
     selected: Option<usize>,
     /// The conversation listed first, and since when.
     top: Option<(CardId, std::time::Instant)>,
+    /// Where the chat last picked opens, until it has.
+    destination: Option<arrive::Destination>,
     /// The chosen conversation's last reply, parsed for its preview.
     preview: Option<view::Preview>,
     /// What earlier openings read, so reopening reads only what changed.
@@ -1365,6 +1368,7 @@ impl Cagents {
         }
         self.resume_ui.open = true;
         self.resume_ui.on_page = false;
+        self.resume_ui.destination = None;
         let listing = self.list_conversations(scope);
         Some(Task::batch([
             iced::widget::operation::focus(focus_id()).map(cosmic::Action::App),
@@ -1633,7 +1637,8 @@ impl Cagents {
             Action::Close => {
                 self.close_resume();
                 // A reopen still waiting for its channel is abandoned with
-                // the picker.
+                // the picker, and so is where it was to open.
+                self.resume_ui.destination = None;
                 self.resume_ui.loading = false;
                 self.resume_ui.generation = self.resume_ui.generation.wrapping_add(1);
                 self.focus_after_dialog()
@@ -1826,12 +1831,14 @@ impl Cagents {
             self.resume_error(gone);
             return Task::none();
         };
+        let destination = arrive::Destination::of(&self.resume_ui, row);
         // This window can't go to that chat, but it has the words.
         if self.open_outside_window(&entry)
             && let Some(copied) = self.copy_unsent_words(&entry)
         {
             return copied;
         }
+        self.resume_ui.destination = destination;
         // An agent not known to have stopped may still send what waited, and
         // a stopped one's queue may have gone back in another window, so the
         // paths below settle those first.
