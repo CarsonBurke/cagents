@@ -604,7 +604,7 @@ fn parse_command(root: &Path, path: &Path) -> Option<Skill> {
         .map(|component| component.as_os_str().to_str())
         .collect::<Option<Vec<_>>>()?
         .join(":");
-    let (document, body) = frontmatter(text.trim_start_matches('\u{feff}'))?;
+    let (document, body) = frontmatter(text.trim_start_matches('\u{feff}'), Provider::Claude)?;
     if document["user-invocable"].as_bool() == Some(false) {
         return None;
     }
@@ -624,9 +624,86 @@ fn parse_command(root: &Path, path: &Path) -> Option<Skill> {
     })
 }
 
+/// The YAML of a header, unless it is malformed or holds aliases or deep
+/// nesting.
+fn metadata(header: &str) -> Option<yaml_rust::Yaml> {
+    // The file-size bound alone does not bound YAML alias expansion.
+    // Skill metadata needs neither aliases nor deeply nested trees.
+    let mut depth = 0usize;
+    for token in Scanner::new(header.chars()) {
+        match token.1 {
+            TokenType::Alias(_) => return None,
+            TokenType::BlockSequenceStart
+            | TokenType::BlockMappingStart
+            | TokenType::FlowSequenceStart
+            | TokenType::FlowMappingStart => {
+                depth += 1;
+                if depth > 32 {
+                    return None;
+                }
+            }
+            TokenType::BlockEnd | TokenType::FlowSequenceEnd | TokenType::FlowMappingEnd => {
+                depth = depth.saturating_sub(1)
+            }
+            _ => {}
+        }
+    }
+    let documents = YamlLoader::load_from_str(header).ok()?;
+    if documents.len() > 1 {
+        return None;
+    }
+    Some(
+        documents
+            .into_iter()
+            .next()
+            .unwrap_or(yaml_rust::Yaml::Null),
+    )
+}
+
+/// `header` with its plain top-level values quoted where they hold characters
+/// YAML gives a meaning, such as the colon in `description: Reviewing: checks
+/// types`. Claude reads a header that is not YAML this way.
+fn quote_plain_values(header: &str) -> String {
+    let mut quoted = String::with_capacity(header.len());
+    for line in header.lines() {
+        match line.split_once(':') {
+            Some((key, value)) if is_plain_key(key) && needs_quotes(value) => {
+                let value = value.trim().replace('\\', "\\\\").replace('"', "\\\"");
+                quoted.push_str(&format!("{key}: \"{value}\""));
+            }
+            _ => quoted.push_str(line),
+        }
+        quoted.push('\n');
+    }
+    quoted
+}
+
+fn is_plain_key(key: &str) -> bool {
+    !key.is_empty()
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphabetic() || matches!(byte, b'_' | b'-'))
+}
+
+/// Whether `value`, all that follows a key's colon, is an unquoted one that
+/// YAML could read as something else.
+fn needs_quotes(value: &str) -> bool {
+    let text = value.trim();
+    let is_quoted = text.len() > 1
+        && ['"', '\'']
+            .iter()
+            .any(|quote| text.starts_with(*quote) && text.ends_with(*quote));
+    value.starts_with(char::is_whitespace)
+        && !is_quoted
+        && (text.contains(": ")
+            || text.contains([
+                '{', '}', '[', ']', '*', '&', '#', '!', '|', '>', '%', '@', '`',
+            ]))
+}
+
 /// Missing metadata is valid for Claude and shared OMP skills. An opened but
 /// malformed or unterminated header is not silently treated as instructions.
-fn frontmatter(text: &str) -> Option<(yaml_rust::Yaml, &str)> {
+fn frontmatter(text: &str, provider: Provider) -> Option<(yaml_rust::Yaml, &str)> {
     let Some(first) = text.lines().next() else {
         return Some((yaml_rust::Yaml::Null, text));
     };
@@ -638,38 +715,12 @@ fn frontmatter(text: &str) -> Option<(yaml_rust::Yaml, &str)> {
     for line in text[header_start..].split_inclusive('\n') {
         if line.trim() == "---" {
             let header = &text[header_start..offset];
-            // The file-size bound alone does not bound YAML alias expansion.
-            // Skill metadata needs neither aliases nor deeply nested trees.
-            let mut depth = 0usize;
-            for token in Scanner::new(header.chars()) {
-                match token.1 {
-                    TokenType::Alias(_) => return None,
-                    TokenType::BlockSequenceStart
-                    | TokenType::BlockMappingStart
-                    | TokenType::FlowSequenceStart
-                    | TokenType::FlowMappingStart => {
-                        depth += 1;
-                        if depth > 32 {
-                            return None;
-                        }
-                    }
-                    TokenType::BlockEnd
-                    | TokenType::FlowSequenceEnd
-                    | TokenType::FlowMappingEnd => depth = depth.saturating_sub(1),
-                    _ => {}
-                }
-            }
-            let documents = YamlLoader::load_from_str(header).ok()?;
-            if documents.len() > 1 {
-                return None;
-            }
-            return Some((
-                documents
-                    .into_iter()
-                    .next()
-                    .unwrap_or(yaml_rust::Yaml::Null),
-                &text[offset + line.len()..],
-            ));
+            let document = match metadata(header) {
+                Some(document) => document,
+                None if provider == Provider::Claude => metadata(&quote_plain_values(header))?,
+                None => return None,
+            };
+            return Some((document, &text[offset + line.len()..]));
         }
         offset += line.len();
     }
@@ -679,7 +730,7 @@ fn frontmatter(text: &str) -> Option<(yaml_rust::Yaml, &str)> {
 fn parse_skill(path: &Path, provider: Provider, require_description: bool) -> Option<Skill> {
     let text = read_document(path)?;
     let text = text.trim_start_matches('\u{feff}');
-    let (document, body) = frontmatter(text)?;
+    let (document, body) = frontmatter(text, provider)?;
     if provider == Provider::Codex && document.is_null() {
         return None;
     }
@@ -747,10 +798,22 @@ mod tests {
 
     #[test]
     fn metadata_cannot_expand_aliases_or_unbounded_nesting() {
-        assert!(frontmatter("---\nname: &name review\ndescription: *name\n---\n").is_none());
+        assert!(
+            frontmatter(
+                "---\nname: &name review\ndescription: *name\n---\n",
+                Provider::Codex
+            )
+            .is_none()
+        );
         let nested = format!("---\nextra: {}0{}\n---\n", "[".repeat(33), "]".repeat(33));
-        assert!(frontmatter(&nested).is_none());
-        assert!(frontmatter("---\nname: review\ndescription: 'literal *name'\n---\n").is_some());
+        assert!(frontmatter(&nested, Provider::Codex).is_none());
+        assert!(
+            frontmatter(
+                "---\nname: review\ndescription: 'literal *name'\n---\n",
+                Provider::Codex
+            )
+            .is_some()
+        );
     }
 
     fn write_skill(path: &Path, name: &str, description: &str) {
@@ -862,6 +925,42 @@ mod tests {
             skills.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
             ["valid"]
         );
+    }
+
+    /// Claude quotes such values and reads the header again; Codex does not.
+    #[test]
+    fn a_plain_value_yaml_cannot_hold_is_read_for_claude_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let account = temp.path().join("account");
+        for (name, description) in [
+            ("colon", "Use when reviewing: checks \"X\" and C:\\x"),
+            ("star", "*Always* use this"),
+            ("still-broken", "First: line\n  second: line"),
+        ] {
+            write_skill(&account.join("skills").join(name), name, description);
+        }
+        fs::create_dir_all(account.join("commands")).unwrap();
+        fs::write(
+            account.join("commands/ship.md"),
+            "---\ndescription: Ship it: tag and push\n---\nShip",
+        )
+        .unwrap();
+        let found = |provider| {
+            discover(&launch(provider, temp.path(), temp.path(), &account))
+                .into_iter()
+                .map(|skill| (skill.name, skill.description))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            found(Provider::Claude),
+            [
+                ("colon", "Use when reviewing: checks \"X\" and C:\\x"),
+                ("ship", "Ship it: tag and push"),
+                ("star", "*Always* use this"),
+            ]
+            .map(|(name, description)| (name.to_owned(), description.to_owned()))
+        );
+        assert!(found(Provider::Codex).is_empty());
     }
 
     #[test]

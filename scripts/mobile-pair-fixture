@@ -83,6 +83,7 @@ set -euo pipefail
 
 base=${CAGENTS_PAIR_FIXTURE:-/var/tmp/cagents-pair-fixture-$USER}
 state=$base/state
+marker=$base/.cagents-pair-fixture
 
 die() { echo "mobile-pair-fixture: $*" >&2; exit 1; }
 
@@ -136,6 +137,10 @@ bridge_command() {
         printf ' | /usr/bin/python3 -I -u %s/without-features.py' "$base"
     fi
 }
+# Whether `start` made the directory, so that `stop` may remove it. A fixture
+# from before the marker has the sshd configuration `start` wrote for this path.
+made_here() { [ -f "$marker" ] || grep -qxF -- "PidFile $base/sshd.pid" "$base/sshd_config" 2>/dev/null; }
+
 # Whether PID is still the process this fixture started: a pid file can
 # outlive its process, as across a reboot, and the number be reused.
 runs() { [ -n "$1" ] && grep -qF -- "$2" < <(tr '\0' ' ' <"/proc/$1/cmdline" 2>/dev/null); }
@@ -243,8 +248,12 @@ for port in range(2244, 2264):
     fi
     # A directory of its own, made here: sshd trusts its authorized_keys
     # without checking who could write them.
-    [ ! -e "$base" ] || die "$base exists; stop it first, or set CAGENTS_PAIR_FIXTURE"
+    if [ -e "$base" ]; then
+        ! made_here || die "$base exists; stop it first, or set CAGENTS_PAIR_FIXTURE"
+        die "$base exists and is not a pairing fixture; name another directory in CAGENTS_PAIR_FIXTURE"
+    fi
     mkdir -m 700 "$base"
+    : >"$marker"
     mkdir -m 700 "$base/home" "$base/run"
     if [ -z "$evidence_task" ]; then
         # The offline Claude runs only under a marked fixture home.
@@ -545,6 +554,9 @@ watch)
     done
     ;;
 stop)
+    # Before anything ends or goes: the directory may be one of your own.
+    [ ! -e "$base" ] || made_here ||
+        die "$base is not a pairing fixture, so nothing in it was stopped or removed"
     watchdog=$(cat "$base/watchdog.pid" 2>/dev/null) || watchdog=
     if [ "$watchdog" != $$ ] && runs "$watchdog" "$base/fixture watch"; then kill "$watchdog" 2>/dev/null || true; fi
     end_processes "$(cat "$base/sshd.pid" 2>/dev/null || true)"

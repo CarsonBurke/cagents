@@ -21,8 +21,8 @@ use super::{
     Outcome, RECENT, RECHECK, RETRY, Registry, SETTINGS_ON_THE_WAY, SETTLING, SharedHost, State,
     Stop, Turn, Who,
     account_selection::{self, AccountSelection},
-    after, conversation_of, give_up, lineage_of, mailbox, now, owed_modes, resume, runtime, sooner,
-    unfinished, with_registry,
+    after, conversation_of, give_up, lineage_of, mailbox, network, now, owed_modes, resume,
+    runtime, sooner, unfinished, with_registry,
 };
 use crate::{
     account::{Account, AccountId},
@@ -443,6 +443,15 @@ impl Continuations {
             Ok(reread) => reread,
             Err(at) => return Ok(Look::At(Some(at))),
         };
+        if !followed.pressed
+            && wait.waits_for.is_some()
+            && wait.waits_for_usage()
+            && !network::may_connect()
+        {
+            // It is asked once, which would be lost without a network, as
+            // where its usage came back while the computer slept.
+            return Ok(Look::At(Some(after(now, RECHECK))));
+        }
         // Only from here on does the time run out that the window has.
         if let Some((chat, _, Availability::Running, _)) = &live
             && let Some(until) = self.window_first(host, wait.lineage, *chat, limit.as_ref(), now)
@@ -1182,10 +1191,15 @@ fn sooner_than_known(host: &SharedHost, wait: &LimitWait, here: bool) -> Result<
     let accounts = AccountSelection::current(host)?.unattended(wait.run.is_some());
     let model = super::super::settings::normalize_recorded_model(provider, wait.kept.model.clone());
     let (model, effort) = (model.as_deref(), wait.kept.reasoning.as_deref());
-    if let Some(own) = wait
+    let own = wait
         .on
         .as_ref()
-        .and_then(|on| accounts.account(provider, on))
+        .and_then(|on| accounts.account(provider, on));
+    // Its connection comes back whatever account it is on.
+    if own.is_none() && wait.stays_on_account() {
+        return Ok(wait.passed(&accounts, None, model, effort) == Some(true));
+    }
+    if let Some(own) = own
         && (wait
             .passed(&accounts, Some(&own), model, effort)
             .unwrap_or_else(|| here && accounts.has_room(&own, wait.stopped_ms, model, effort))
@@ -1196,7 +1210,7 @@ fn sooner_than_known(host: &SharedHost, wait: &LimitWait, here: bool) -> Result<
     {
         return Ok(true);
     }
-    let Some(on) = &wait.on else {
+    let Some(on) = wait.on.as_ref().filter(|_| !wait.stays_on_account()) else {
         return Ok(false);
     };
     // Asked again also where it waited for its own alone: the person may
@@ -1239,7 +1253,7 @@ fn overdue_after(wait: &LimitWait) -> Option<u64> {
     Some(after(back, OVERDUE))
 }
 
-fn overdue(wait: &LimitWait, now: u64) -> bool {
+pub(super) fn overdue(wait: &LimitWait, now: u64) -> bool {
     overdue_after(wait).is_some_and(|at| now > at)
 }
 
@@ -1248,8 +1262,11 @@ fn goes_on_with_usage(wait: &LimitWait, now: u64) -> bool {
     wait.phase == WaitPhase::Waiting && wait.waits_for_usage() && !overdue(wait, now)
 }
 
-/// Until when the conversation of `lineage` goes on by itself once it has
-/// usage, where it does. A process opened for it since the limit reports none.
+/// Until when messages wait at most for the conversation of `lineage`, where it
+/// goes on by itself once it has usage. A process opened for it since the limit
+/// reports none. Where nobody knows when usage is back, the conversation is
+/// looked at for as long as that takes, but messages wait no longer than a day
+/// from the stop.
 pub(in crate::host) fn waits_for_usage_until(
     registry: &Registry,
     lineage: Lineage,
@@ -1259,7 +1276,12 @@ pub(in crate::host) fn waits_for_usage_until(
         tracing::warn!(%lineage, %error, "cannot read whether a conversation waits for usage");
         None
     })?;
-    goes_on_with_usage(&wait, now).then(|| overdue_after(&wait).unwrap_or(u64::MAX))
+    let at_most = if wait.automation.is_none() && wait.until_ms().is_none() {
+        after(wait.stopped_ms, OVERDUE)
+    } else {
+        overdue_after(&wait).unwrap_or(u64::MAX)
+    };
+    (goes_on_with_usage(&wait, now) && now <= at_most).then_some(at_most)
 }
 
 /// The person interrupted `chat`, so it doesn't go on by itself. An agent's

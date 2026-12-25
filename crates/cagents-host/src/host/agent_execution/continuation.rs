@@ -66,6 +66,7 @@ use std::{
 };
 
 mod automation;
+pub(in crate::host) mod network;
 mod waits;
 pub(in crate::host) use automation::{Routed, route};
 use waits::{After, Begin, Followed};
@@ -1472,12 +1473,14 @@ impl<'a> Attempt<'a> {
             if self.has_room_here(&accounts, current.as_ref(), handle, model, effort) {
                 return Ok(Go::Here);
             }
+            let stays = self.wait.stays_on_account();
             let (others, barred) = current
                 .as_ref()
+                .filter(|_| !stays)
                 .map(|current| accounts.others(provider, &current.id(), &reach))
                 .unwrap_or_default();
             // One under an account cagents doesn't know has nothing to move
-            // away from.
+            // away from, and one that lost its connection nowhere to go.
             let own = others.is_empty();
             let limit = self.begin.limit.as_ref();
             let automation = self.wait.automation;
@@ -1545,7 +1548,7 @@ impl<'a> Attempt<'a> {
                     .flatten();
                 let here = current
                     .as_ref()
-                    .filter(|_| self.begin.reread || own_back.is_none())
+                    .filter(|_| !stays && (self.begin.reread || own_back.is_none()))
                     .and_then(|current| match automation {
                         Some(automation) if automation.cause == Cause::SignIn => {
                             accounts.prepare_login_refresh(self.host, current, self.wait.stopped_ms)
@@ -2043,10 +2046,12 @@ impl<'a> Attempt<'a> {
             return Err(Outcome::after(After::Stays).into());
         }
         // The switch gave its admission up when it failed.
-        let reopened = mailbox::with_control(self.host, || {
+        let Some(reopened) = mailbox::with_control(self.host, || {
             resume::reopen(self.host, &source, resume::Basis::Prompt)
-        })
-        .unwrap_or_else(|| Err("the daemon is closing or updating".into()));
+        }) else {
+            // The next daemon opens it, or this one once its update ends.
+            return Err(Outcome::after(After::Look).into());
+        };
         match reopened {
             Ok(reopened) => {
                 let session = reopened.session;
@@ -3427,6 +3432,9 @@ fn notice(
         Cause::SignIn => return format!("Continued on {to}. {from} is signed out."),
         Cause::Capacity => {
             return format!("Continued on {to}. {from} had no capacity for the model.");
+        }
+        Cause::Connection => {
+            return format!("Continued on {to}. {from} lost its connection.");
         }
     }
     let until = back

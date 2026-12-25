@@ -46,6 +46,16 @@ allowance windows, credits, source, observation time, age, and stale/reset
 indicators. Reset inventory includes each grant's scope, count, expiry where
 reported, and whether it can be used now.
 
+`--refresh` needs one account, named by email, label or ID, and reuses that
+provider CLI's isolated usage probe. It requests usage, without submitting a paid model turn.
+A busy or failed probe retains the previous observation and reports the reason.
+OMP uses its recorded usage and does not support this probe flag. Account IDs
+are distinct from email addresses: two homes can report the same email without
+becoming the same configured account. A changed observed login is reported
+separately from the registered identity.
+
+### How the figures are worked out
+
 Claude plan badges prefer the profile's reported display name. A matching-family
 reported tier adds its multiplier, such as Max 5x or Max 20x. A legacy Max tier
 never renames Ultra or another reported plan. Without a display name, badges
@@ -53,14 +63,6 @@ use the CLI subscription label and any matching reported tier. Unknown plans
 retain their names; there is no plan table. The raw rate-limit tier is also
 available in details and tooltips. Allowances use reported usage windows,
 without converting a plan name or multiplier into hours of model work.
-
-`--refresh` requires one explicit `--account` ID and reuses that provider CLI's
-isolated usage probe. It requests usage, without submitting a paid model turn.
-A busy or failed probe retains the previous observation and reports the reason.
-OMP uses its recorded usage and does not support this probe flag. Account IDs
-are distinct from email addresses: two homes can report the same email without
-becoming the same configured account. A changed observed login is reported
-separately from the registered identity.
 
 Inside a live cagents session, the report includes the caller's latest reported
 context occupancy and the account selected by the session's captured execution
@@ -87,25 +89,6 @@ derived monetary remaining amounts require identical currency and exponent
 for the reported limit and usage. Unlimited, missing, or incompatible values
 remain unknown. Chat token counts and API-equivalent cost estimates
 are never converted into subscription plan allowance.
-
-## Investigating sign-in changes
-
-```sh
-cagents account login-history
-cagents account login-history --account claude/system --json
-```
-
-The timeline keeps up to 32 changes per account on this installation. Use
-`account list --ids` to find a particular account. A login loss follows a
-confirmed sign-in. If the first useful reading is signed out, the timeline
-shows when sign-in was first required. Times refer to cagents' observations.
-
-For Claude and Codex, sign-out entries include the direct provider processes
-cagents recorded for that home around the observation. The process list can
-include chats, provider terminals and usage probes. Providers started from
-inside a shell, processes launched outside cagents and attached servers are
-outside this record. The command reads local diagnostics without starting a
-daemon or a provider.
 
 ## Using a usage reset
 
@@ -477,6 +460,68 @@ Provider references checked against the installed CLI versions:
 - [Claude prompt cache lifetimes](https://code.claude.com/docs/en/prompt-caching#choose-the-ttl-yourself)
 - [Codex 0.157.1 keyring storage implementation](https://github.com/openai/codex/blob/rust-v0.157.1/codex-rs/login/src/auth/storage.rs)
 
+## Variables cagents removes
+
+An added Claude or Codex account uses its home's stored login. Cagents removes
+inherited credential overrides from its account probes, sign-in commands, new chats
+and terminals, and keeps them removed on resume and daemon upgrade. Only variable
+names are saved.
+
+For Claude, the removed variables are `ANTHROPIC_API_KEY`,
+`ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`,
+`CLAUDE_CODE_OAUTH_REFRESH_TOKEN`, `CLAUDE_CODE_OAUTH_SCOPES`,
+`CLAUDE_CODE_USE_ANTHROPIC_AWS`, `CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD`,
+`CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_MANTLE`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, `ANTHROPIC_PROFILE`,
+`ANTHROPIC_FEDERATION_RULE_ID`, and `ANTHROPIC_ORGANIZATION_ID`. These select
+credentials ahead of a stored `/login` according to Claude's
+[authentication precedence](https://code.claude.com/docs/en/iam#authentication-precedence)
+and [environment reference](https://code.claude.com/docs/en/env-vars).
+The refresh-token pair also bypasses browser account selection during sign-in.
+
+For Codex, the removed variables are `OPENAI_API_KEY`, `CODEX_API_KEY`,
+`CODEX_ACCESS_TOKEN`, `OPENAI_FEDERATION_RULE_ID`, `OPENAI_IDENTITY_TOKEN_FILE`,
+and `OPENAI_WORKLOAD_IDENTITY_CONTEXT`. Codex's
+[authentication implementation](https://github.com/openai/codex/blob/7b7d934408e6df20950a7a2501a669650279ab06/codex-rs/login/src/auth/manager.rs)
+checks supported process tokens before persistent credentials; its
+[workload identity implementation](https://github.com/openai/codex/blob/7b7d934408e6df20950a7a2501a669650279ab06/codex-rs/login/src/auth/workload_identity.rs)
+selects process authentication using the federation markers. `OPENAI_API_KEY`
+is also removed for provider/version compatibility.
+
+A saved launch that names a managed home inside this installation's account
+directory is protected in the same way when it starts again. One for a linked
+directory that was saved before this protection needs an explicit account selection
+to record it. Provider settings files, credential helpers and administrator policies
+stay as you set them.
+
+## The provider's own login
+
+The provider's own login, such as **Codex's own login**, uses the home the
+provider CLI uses outside cagents:
+`CLAUDE_CONFIG_DIR` or `CODEX_HOME` as cagents was started with, otherwise
+`~/.claude` or `~/.codex`. A home cagents itself selected is never taken for it.
+Every cagents terminal and chat exports its account's home, and one on
+a managed or linked account also lists that home in `CAGENTS_ACCOUNT_HOMES`.
+The one exception is Claude's default home: unless cagents was started with
+`CLAUDE_CONFIG_DIR`, a terminal, chat or sign-in on Claude Code's own
+login leaves `CLAUDE_CONFIG_DIR` unset, as your own shell does, whichever
+cagents process starts it. Claude Code keeps who a login is in `~/.claude.json`,
+and an explicit `CLAUDE_CONFIG_DIR=~/.claude` moves that record to
+`~/.claude/.claude.json` instead, although history and credentials stay in
+`~/.claude` either way. If you set it yourself, cagents keeps it and uses that
+record too. Its chats and terminals then list it in
+`CAGENTS_SYSTEM_HOMES`, so a cagents window, daemon or command started from
+them keeps it as well, provided the cagents daemon was started with the same
+setting; restart the daemon after changing it. Earlier versions of cagents
+exported it for every launch, so their chats kept a second record;
+chats saved then still resume with the setting they started with, and
+can rewrite that record.
+A cagents window, daemon, or `cagents` command started from a cagents terminal
+or chat - by you or by an agent - ignores a variable that still holds
+the listed home, any path inside a cagents `accounts/<provider>/<id>`
+directory, or a `CLAUDE_CONFIG_DIR` naming `~/.claude` that an earlier version
+exported, when deciding the system default. A daemon started before this
+protection keeps its environment until it restarts.
+
 ## Antigravity's sign-in
 
 Antigravity (`agy`) keeps its OAuth sign-in in the desktop keyring by default.
@@ -741,3 +786,22 @@ device with `CODEX_HOME` set to the target account's home, then resume it.
 
 To put an archived home back on the account list, choose **Restore** under
 **Archived** in the Accounts pane, then sign in to it again.
+
+## Investigating sign-in changes
+
+```sh
+cagents account login-history
+cagents account login-history --account claude/system --json
+```
+
+The timeline keeps up to 32 changes per account on this installation. Use
+`account list --ids` to find a particular account. A login loss follows a
+confirmed sign-in. If the first useful reading is signed out, the timeline
+shows when sign-in was first required. Times refer to cagents' observations.
+
+For Claude and Codex, sign-out entries include the direct provider processes
+cagents recorded for that home around the observation. The process list can
+include chats, provider terminals and usage probes. Providers started from
+inside a shell, processes launched outside cagents and attached servers are
+outside this record. The command reads local diagnostics without starting a
+daemon or a provider.
