@@ -218,7 +218,10 @@ impl Cagents {
         }
         if self.focused_repository_is_saving() && workspace_navigation_blocked_during_save(&message)
         {
-            if command_answers_save_refusal(&message) {
+            if command_answers_save_refusal(&message)
+                || (self.focused_repository_writes_files()
+                    && moves_focus(&message, self.workspace.focused()))
+            {
                 self.report_command_awaits_save();
             }
             return ControlFlow::Break(Task::none());
@@ -842,7 +845,11 @@ impl Cagents {
                 // change what the projection reads of it.
                 let pane = matches!(
                     action,
-                    Action::CompleteAt { .. } | Action::Complete | Action::Next(_) | Action::Dismiss
+                    Action::CompleteAt { .. }
+                        | Action::Complete
+                        | Action::Next(_)
+                        | Action::Dismiss
+                        | Action::Refactor(_)
                 )
                 .then(|| repository_ui::EditorProjectionInputs::capture(self, card))
                 .flatten();
@@ -3278,6 +3285,9 @@ impl Cagents {
                 let effect = self.apply_lsp_event(event);
                 if let Some(lsp_ui::LspEffect::Edited(card)) = effect {
                     return self.drain_lsp_intents(card);
+                }
+                if let Some(lsp_ui::LspEffect::WorkspaceEdit(card, edit, purpose)) = effect {
+                    return self.apply_lsp_workspace_edit(card, edit, purpose);
                 }
                 if let Some(lsp_ui::LspEffect::Definition(card, locations)) = effect {
                     if locations.len() == 1

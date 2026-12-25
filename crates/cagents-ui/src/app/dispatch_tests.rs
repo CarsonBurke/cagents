@@ -288,7 +288,7 @@ fn a_dispatched_notice_survives_notices_raised_by_its_caller() {
 /// a save in the focused editor and an update being prepared.
 #[test]
 fn a_shortcut_is_held_to_the_gates_of_the_message_it_stands_for() {
-    let (mut app, first, _) = two_pane_app();
+    let (mut app, first, second) = two_pane_app();
     // The first pane becomes an editor whose save is in flight.
     let state = Arc::make_mut(&mut app.durable)
         .cards
@@ -320,6 +320,35 @@ fn a_shortcut_is_held_to_the_gates_of_the_message_it_stands_for() {
         drop(app.update(message));
         assert_eq!(app.workspace.focused(), Some(first), "{label}");
         assert!(!app.pane_inspectors.is_open(first), "{label}");
+    }
+    // A save is over before the refusal could be read. A change to many files
+    // may not be, so going to another pane is answered.
+    app.status = None;
+    drop(app.update(Message::PaneWidgetFocused(second)));
+    assert!(app.status.is_none());
+    let directory = tempfile::tempdir().unwrap();
+    let Some(CardRuntime::Repository(runtime)) = app.cards.get_mut(&first) else {
+        panic!("the editor pane");
+    };
+    runtime.write_files_for_test(directory.path());
+    let generation = app.workspace_view_generation;
+    let pressed = |card| Message::Viewport {
+        generation,
+        event: WorkspaceViewportEvent::PointerFocused {
+            card,
+            primary: true,
+        },
+    };
+    drop(app.update(pressed(first)));
+    assert!(app.status.is_none(), "a press in the editor goes nowhere");
+    for message in [Message::PaneWidgetFocused(second), pressed(second)] {
+        app.status = None;
+        drop(app.update(message));
+        assert_eq!(app.workspace.focused(), Some(first));
+        assert_eq!(
+            app.status.as_ref().map(|notice| notice.message.as_str()),
+            Some("Wait for the files to be changed, then try again.")
+        );
     }
 
     // A command is not itself refused while an update is prepared, but the
