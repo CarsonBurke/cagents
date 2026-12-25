@@ -89,12 +89,275 @@ enum LostHolderObserver {
     SessionInventory,
 }
 
+/// What an update would say of the one conversation `host` has.
+#[cfg(target_os = "linux")]
+fn update_review(
+    host: &SharedHost,
+    chat_id: TerminalId,
+) -> (
+    crate::update::impact::Disposition,
+    crate::update::impact::SessionCause,
+) {
+    let (response, _, _) = super::super::client::process_request(
+        host,
+        0,
+        crate::terminal_ipc::ClientRequest::UpgradeImpact {
+            policy: crate::update::impact::Policy::WhenIdle,
+        },
+    )
+    .unwrap();
+    let crate::terminal_ipc::ServerResponse::UpgradeImpact(impact) = response else {
+        panic!("unexpected upgrade impact response: {response:?}");
+    };
+    let [session] = impact.sessions.as_slice() else {
+        panic!("expected one conversation: {impact:?}");
+    };
+    assert_eq!(session.id, chat_id);
+    (session.disposition, session.reason.clone())
+}
+
+/// Only the server ends in these, or only what stands beside it. The holder of
+/// the server is cagents' own process and is never signalled here.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_holder_ends_with_its_server_and_with_nothing_else() {
+    let mode = match std::env::var(MODE) {
+        Ok(mode) if mode.starts_with("server-") => mode,
+        _ => {
+            let test = thread::current().name().unwrap().to_owned();
+            for mode in [
+                "server-ends-idle",
+                "server-ends-in-turn",
+                "server-ends-after-its-connection",
+                "server-is-slow",
+                "server-loses-its-launcher",
+                "server-ends-in-an-update",
+            ] {
+                run_isolated(&test, mode);
+            }
+            return;
+        }
+    };
+    codex_server_fixture(&mode);
+}
+
+#[cfg(target_os = "linux")]
+fn codex_server_fixture(mode: &str) {
+    use crate::daemon::PinnedProcess;
+    use crate::update::impact::{Disposition, SessionCause};
+
+    struct KillAll(Vec<PinnedProcess>);
+    impl Drop for KillAll {
+        fn drop(&mut self) {
+            for process in &self.0 {
+                let _ = process.signal(libc::SIGKILL);
+            }
+        }
+    }
+    // Long enough for anything that follows a server's end to have happened.
+    let settle = || thread::sleep(Duration::from_secs(1));
+
+    let root = PathBuf::from(std::env::var_os("CAGENTS_UPGRADE_ROOT").unwrap());
+    let program = install_provider(&root);
+    let proof = HostSessionProof {
+        host_session_id: HostSessionId::new("ended-server-fixture"),
+        host_incarnation: HostIncarnation::new("source"),
+        boot_id: crate::daemon::read_boot_id().unwrap(),
+    };
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let host = Arc::new(HostLock::new(HostState::new(proof.clone())));
+    host.lock().unwrap().register_client(0);
+    let model = root.join("model.sqlite3");
+    assert!(
+        host.lock()
+            .unwrap()
+            .install_model(crate::host::model::Registry::at(&model).unwrap())
+    );
+    let mut source = provider_session(&root, &program, &proof);
+    let environment = &mut source.launch.recipe.environment;
+    environment.insert("CAGENTS_UPGRADE_NAMES_MODE".into(), "1".into());
+    match mode {
+        "server-ends-after-its-connection" => {
+            environment.insert("CAGENTS_UPGRADE_DROP_SOCKET".into(), "1".into());
+        }
+        "server-loses-its-launcher" => {
+            environment.insert("CAGENTS_UPGRADE_LAUNCHER".into(), "1".into());
+        }
+        _ => {}
+    }
+    let chat_id = source.id;
+    super::super::chat::start_execution(
+        &host,
+        0,
+        source,
+        Arc::new(crate::chat::protocol::ExecutionContext::default()),
+    )
+    .unwrap();
+    let _close = CloseFixtureChat(&host, 0, Some(chat_id));
+    let handle = host.lock().unwrap().chats[&chat_id].handle();
+    wait_durable(&handle);
+    let permission_mode = handle.permission_mode().expect("the server named its mode");
+    let directory = registry::directory(Kind::Native).unwrap();
+    let socket = registry::socket(&directory, chat_id);
+    let record = registry::evidence(&socket, Kind::Native).unwrap().unwrap();
+    let pin = |pid: i32| PinnedProcess::open(pid as u32).unwrap();
+    let holder = pin(record.holder.pid);
+    let launcher = pin(record.root.pid);
+    let server = if mode == "server-loses-its-launcher" {
+        let pid = fs::read_to_string(root.join("server-pid")).unwrap();
+        let pid = pid.trim().parse().unwrap();
+        assert_ne!(pid, record.root.pid);
+        pin(pid)
+    } else {
+        pin(record.root.pid)
+    };
+    let _processes = KillAll(vec![
+        pin(record.holder.pid),
+        pin(record.root.pid),
+        pin(server.pid() as i32),
+    ]);
+    let prompt = |text: &str| {
+        handle
+            .command(crate::chat::Command::Prompt {
+                text: text.into(),
+                attachments: Vec::new(),
+                mode: crate::chat::PromptMode::Send,
+            })
+            .unwrap();
+    };
+    let stays = || {
+        settle();
+        assert!(!holder.exited().unwrap(), "the holder ended");
+        assert_eq!(
+            registry::execution_record(&socket).unwrap().as_ref(),
+            Some(&record)
+        );
+    };
+    let runs_on = || {
+        stays();
+        assert!(!server.exited().unwrap(), "the server was ended");
+        assert!(!handle.is_completed());
+        assert_eq!(handle.failure(), None);
+    };
+
+    match mode {
+        "server-ends-idle" => {}
+        "server-ends-in-turn" => {
+            prompt(HELD_PROMPT);
+            wait_until(|| handle.update_activity().0, "the turn did not start");
+        }
+        "server-ends-after-its-connection" => {
+            prompt("Disconnect the fixture socket");
+            wait_until(
+                || {
+                    handle
+                        .snapshot(None)
+                        .is_some_and(|snapshot| snapshot.exited)
+                },
+                "the chat worker did not stop after its socket closed",
+            );
+            stays();
+            assert!(!server.exited().unwrap(), "the server was ended");
+            assert_eq!(
+                update_review(&host, chat_id),
+                (Disposition::Blocked, SessionCause::UnsettledProvider)
+            );
+        }
+        "server-is-slow" => {
+            assert!(server.signal(libc::SIGSTOP).unwrap());
+            prompt(FIRST_MESSAGE);
+            runs_on();
+            assert!(server.signal(libc::SIGCONT).unwrap());
+            let answered = fixture_input_log(&root, THREAD);
+            wait_until(|| answered.exists(), "the slow server did not go on");
+            runs_on();
+            return;
+        }
+        "server-loses-its-launcher" => {
+            assert!(launcher.signal(libc::SIGKILL).unwrap());
+            wait_until(|| launcher.exited().unwrap(), "the launcher did not exit");
+            runs_on();
+        }
+        "server-ends-in-an-update" => {
+            handle.preserve_for_restart().unwrap();
+            assert!(server.signal(libc::SIGKILL).unwrap());
+            wait_until(|| server.exited().unwrap(), "the server did not exit");
+            // The next daemon learns from this how the server ended.
+            let note = registry::exit_note(&directory, chat_id);
+            wait_until(|| note.exists(), "the holder did not note the end");
+            handle.settle_lost_native_owner();
+            stays();
+            assert!(note.exists());
+            return;
+        }
+        _ => panic!("unknown case {mode}"),
+    }
+
+    assert!(server.signal(libc::SIGKILL).unwrap());
+    wait_until(
+        || update_review(&host, chat_id) == (Disposition::Resumes, SessionCause::ProviderEnded),
+        "the update still counts on a server that ended",
+    );
+    wait_until(
+        || holder.exited().unwrap(),
+        "the holder outlived its server",
+    );
+    assert!(handle.is_completed());
+    assert!(
+        !handle.update_activity().0,
+        "its turn still counts as running"
+    );
+    assert_eq!(handle.native_continuity(), NativeContinuity::ReconnectOnly);
+    assert!(
+        handle.failure().is_some(),
+        "the chat doesn't say it stopped"
+    );
+    assert!(registry::execution_record(&socket).unwrap().is_none());
+
+    if mode == "server-ends-idle" {
+        super::super::client::process_request(
+            &host,
+            0,
+            crate::terminal_ipc::ClientRequest::ChatClose { chat_id },
+        )
+        .unwrap();
+        assert!(!host.lock().unwrap().chats.contains_key(&chat_id));
+    } else {
+        if mode == "server-ends-in-turn" {
+            let checkpoint = root.join("checkpoint");
+            let capability = host
+                .lock()
+                .unwrap()
+                .shutdown_preflight(Instant::now())
+                .unwrap()
+                .capability;
+            prepare_upgrade_with_policy(&host, capability, false, None, || {
+                Store::open(&checkpoint)
+            })
+            .unwrap();
+            let prepared = Store::open(&checkpoint).unwrap().load().unwrap();
+            assert!(prepared.is_none_or(|prepared| prepared.chats.is_empty()));
+        }
+        super::super::finish_chat_shutdown(&host).unwrap();
+        // Codex may open it again in another mode, so nothing begins there
+        // before it has this one back.
+        let owed = crate::host::model::Registry::at(&model)
+            .unwrap()
+            .owed_modes()
+            .unwrap();
+        assert_eq!(owed.get(THREAD), Some(&permission_mode));
+    }
+    let launches = fs::read_to_string(root.join("provider-launches")).unwrap();
+    assert_eq!(launches.lines().count(), 1, "the server was started again");
+}
+
 #[cfg(target_os = "linux")]
 fn lost_codex_holder_fixture(provider_alive: bool, durable: bool, observer: LostHolderObserver) {
     use crate::agent_execution::{Authority, Operation, Reply, directory::Scope};
     use crate::daemon::PinnedProcess;
     use crate::terminal_ipc::{ClientRequest, ServerResponse};
-    use crate::update::impact::{Disposition, Policy, SessionCause};
+    use crate::update::impact::{Disposition, SessionCause};
 
     let inventory_only = matches!(observer, LostHolderObserver::SessionInventory);
     // The isolated test owns the orphan's wait and holds the zombie until
@@ -198,24 +461,7 @@ fn lost_codex_holder_fixture(provider_alive: bool, durable: bool, observer: Lost
             .find(|member| member.session.id == chat_id)
             .map(|member| member.exited)
     };
-    let review = || {
-        let (response, _, _) = super::super::client::process_request(
-            &host,
-            0,
-            ClientRequest::UpgradeImpact {
-                policy: Policy::WhenIdle,
-            },
-        )
-        .unwrap();
-        let ServerResponse::UpgradeImpact(impact) = response else {
-            panic!("unexpected upgrade impact response: {response:?}");
-        };
-        let [session] = impact.sessions.as_slice() else {
-            panic!("expected one conversation: {impact:?}");
-        };
-        assert_eq!(session.id, chat_id);
-        (session.disposition, session.reason.clone())
-    };
+    let review = || update_review(&host, chat_id);
     if provider_alive {
         handle
             .command(crate::chat::Command::Prompt {
@@ -3082,6 +3328,11 @@ for arg in "$@"; do
 done
 echo launch >> "$CAGENTS_UPGRADE_ROOT/provider-launches"
 export {MODE}=provider
+if [ -n "${{CAGENTS_UPGRADE_LAUNCHER:-}}" ]; then
+  "$CAGENTS_UPGRADE_EXE" --exact '{TEST}' --include-ignored --nocapture &
+  echo $! > "$CAGENTS_UPGRADE_ROOT/server-pid"
+  wait
+fi
 exec "$CAGENTS_UPGRADE_EXE" --exact '{TEST}' --include-ignored --nocapture
 "#
         ),
@@ -3264,7 +3515,12 @@ fn provider() {
                     json!({"userAgent":format!("cagents/{version} (Linux)"), "codexHome":std::env::var("CODEX_HOME").unwrap()})
                 }
                 "thread/start" | "thread/resume" => {
-                    json!({"thread":{"id":thread,"canAcceptDirectInput":true,"status":{"type":"idle"}},"model":"fixture-model"})
+                    let mut attached = json!({"thread":{"id":thread,"canAcceptDirectInput":true,"status":{"type":"idle"}},"model":"fixture-model"});
+                    if std::env::var_os("CAGENTS_UPGRADE_NAMES_MODE").is_some() {
+                        attached["approvalPolicy"] = json!("on-request");
+                        attached["sandbox"] = json!({"type":"readOnly"});
+                    }
+                    attached
                 }
                 "turn/start" => {
                     if std::env::var_os("CAGENTS_UPGRADE_DROP_SOCKET").is_some() {

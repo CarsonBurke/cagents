@@ -129,11 +129,15 @@ pub(in crate::chat) fn native_holder_exit(
 ) -> Result<crate::chat::native_holder::NativeExit, String> {
     use crate::chat::native_holder::NativeExit;
 
-    let server = (server != root).then_some(server);
+    let root = (server != root).then_some(root);
     let mut exits = Vec::with_capacity(3);
     let mut groups = Vec::with_capacity(3);
-    for process in [Some(holder), Some(root), server].into_iter().flatten() {
+    // The server first: a holder is only ever left over once that has ended.
+    for process in [Some(server), Some(holder), root].into_iter().flatten() {
         match observe(process)? {
+            Observation::Running { pin } if process == holder => {
+                return Ok(NativeExit::HolderLeft(pin));
+            }
             Observation::Running { pin } => return Ok(NativeExit::Waiting(pin)),
             Observation::Exited(exit) => exits.push(exit),
         }

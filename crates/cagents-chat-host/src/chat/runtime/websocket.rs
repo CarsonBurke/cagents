@@ -544,6 +544,7 @@ impl Actor {
                         Ok(()) => {}
                         Err(error) if would_block(&error) => {}
                         Err(error) => {
+                            self.read_remaining(&mut socket);
                             return Err(connection_lost(format!("Codex WebSocket write: {error}")));
                         }
                     }
@@ -563,6 +564,7 @@ impl Actor {
                     Err(WsError::ConnectionClosed) => return self.websocket_closed(busy),
                     Err(error) if would_block(&error) => {}
                     Err(error) => {
+                        self.read_remaining(&mut socket);
                         return Err(connection_lost(format!("Codex WebSocket flush: {error}")));
                     }
                 }
@@ -710,6 +712,28 @@ impl Actor {
             {
                 let stops = holder.take_command_stops();
                 self.publish_command_stops(&stops);
+            }
+        }
+    }
+
+    /// Reads what the server had sent before it ended and broke a write to it.
+    fn read_remaining(&mut self, socket: &mut tungstenite::WebSocket<Stream>) {
+        loop {
+            socket.get_mut().budget = 64 * 1024;
+            let text = match socket.read() {
+                Ok(Message::Text(text)) => text,
+                Ok(_) => continue,
+                // Only this read's share of a longer message was used up.
+                Err(error) if would_block(&error) && socket.get_ref().budget == 0 => continue,
+                Err(_) => return,
+            };
+            let step = serde_json::from_str(&text)
+                .map_err(|error| error.to_string())
+                .and_then(|frame| self.adapter.receive(frame));
+            let Ok(mut step) = step else { return };
+            step.writes.clear();
+            if self.provider_step(step).is_err() {
+                return;
             }
         }
     }
