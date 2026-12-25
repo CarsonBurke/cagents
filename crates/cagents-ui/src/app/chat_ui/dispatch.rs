@@ -3109,11 +3109,7 @@ impl Cagents {
                 let first_prompt = match (result, unconfirmed) {
                     (Ok(()), _) => {
                         if !pending.followups.is_empty() {
-                            let before = runtime.followups.len();
-                            runtime
-                                .followups
-                                .retain(|followup| !pending.followups.contains(&followup.id));
-                            followups_sent = runtime.followups.len() != before;
+                            followups_sent = runtime.followups_went(&pending);
                             let _ = runtime.present();
                         }
                         if let Some(sent) = pending.sent.take()
@@ -3239,7 +3235,16 @@ impl Cagents {
                             }
                         } else {
                             let later = runtime.commands.withdraw_messages();
-                            runtime.take_back_lined_up(later);
+                            if later.is_empty()
+                                && !pending.followups.is_empty()
+                                && runtime.holds_command_among_others()
+                            {
+                                runtime.followups_stopped = true;
+                                draft_start::hold_followups_with_note(runtime, &error);
+                                let _ = runtime.present();
+                            } else {
+                                runtime.take_back_lined_up(later);
+                            }
                         }
                         if let Some(outgoing) = pending.outgoing.take() {
                             // A refusal is said in the transcript already.
@@ -3331,6 +3336,17 @@ impl Cagents {
                                 messages.extend(runtime.commands.withdraw_messages());
                                 runtime.take_back_lined_up(messages);
                                 runtime.prepare_local_prompt();
+                                resave = true;
+                            }
+                            // In the composer they would be one message, and
+                            // so another command than was written.
+                            (None, _)
+                                if !pending.followups.is_empty()
+                                    && runtime.holds_command_among_others() =>
+                            {
+                                runtime.followups_stopped = true;
+                                draft_start::hold_followups_with_note(runtime, &error);
+                                let _ = runtime.present();
                                 resave = true;
                             }
                             (None, _) if !pending.followups.is_empty() => {
@@ -3812,8 +3828,8 @@ impl Cagents {
             Action::OpenAgent(prefix) => {
                 return self.open_agent_tab(&prefix);
             }
-            Action::SessionResolved(result) => {
-                return self.session_link_resolved(result);
+            Action::SessionResolved(prefix, result) => {
+                return self.session_link_resolved(&prefix, result);
             }
             Action::SessionLinkWindowBackend(slot, session, wayland) => {
                 return self.session_window_backend(slot, session, wayland);

@@ -147,6 +147,11 @@ impl CostTracker {
                     last
                 }
                 None => {
+                    // Codex starts its total over from zero when a request
+                    // doesn't fit the context window; count on from there.
+                    if total.empty() {
+                        self.previous = Some(total);
+                    }
                     // Late cumulative notifications must not charge an older
                     // request again or move the accounting baseline backwards.
                     return self.estimate();
@@ -413,6 +418,28 @@ mod tests {
                 .unwrap()
                 .microusd,
             9_000
+        );
+    }
+
+    #[test]
+    fn codex_estimate_counts_on_when_the_total_starts_over() {
+        let mut tracker = CostTracker::default();
+        let first = tokens(2_000, 0, 0, 200);
+        let before = tracker
+            .update(Some("gpt-6.1-sol"), None, first, first)
+            .unwrap();
+        let zero = Tokens::default();
+        assert_eq!(
+            tracker.update(Some("gpt-6.1-sol"), None, zero, zero),
+            Some(before)
+        );
+        let next = tokens(1_000, 0, 0, 100);
+        assert_eq!(
+            tracker.update(Some("gpt-6.1-sol"), None, next, next),
+            Some(CostEstimate {
+                microusd: before.microusd + 3_000,
+                partial: false
+            })
         );
     }
 

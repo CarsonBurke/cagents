@@ -26,7 +26,7 @@ fn a_created_job_is_described_and_runs_next_at_its_time() {
     let mut schedule = Schedule::default();
     let job = create(&mut schedule, "*/5  * * * *", true);
     assert_eq!(job.cron, "*/5 * * * *");
-    assert_eq!(job.description, "Every 5 minutes");
+    assert_eq!(job.description, "Every 5 min");
     assert_eq!(job.id.len(), 8);
     assert!(!job.durable);
     let next = job.next_at.unwrap();
@@ -37,6 +37,22 @@ fn a_created_job_is_described_and_runs_next_at_its_time() {
     let once = create(&mut schedule, "0 0 1 1 *", false);
     assert_eq!(once.expires_at, None);
     assert_ne!(once.id, job.id);
+}
+
+#[test]
+fn a_job_is_described_by_when_it_really_runs() {
+    let mut schedule = Schedule::default();
+    for (cron, recurring, description) in [
+        // Minutes 0 and 45, not every 45 minutes.
+        ("*/45 * * * *", true, "*/45 * * * *"),
+        ("*/90 * * * *", true, "Every hour"),
+        ("0 */5 * * *", true, "0 */5 * * *"),
+        ("0 */2 * * *", true, "Every 2 h"),
+        ("30 14 * * *", false, "30 14 * * *"),
+    ] {
+        let job = create(&mut schedule, cron, recurring);
+        assert_eq!(job.description, description, "{cron}");
+    }
 }
 
 #[test]
