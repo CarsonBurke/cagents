@@ -256,11 +256,17 @@ impl TerminalEndReport {
         self.outcome = outcome;
     }
 
-    /// Says of a clone what became of the repository.
-    fn settle_clone(&mut self, folder: &Path, end: CloneEnd) {
+    /// Says of a clone what became of the repository. Without its final screen,
+    /// what there was to look at first is only known by running it again.
+    fn settle_clone(&mut self, folder: &Path, end: CloneEnd, screen_is_gone: bool) {
         let name = clone_name(folder);
         let (headline, status, outcome) = match end {
             CloneEnd::Cloned => (format!("Cloned {name}"), "Finished", TerminalOutcome::Clean),
+            CloneEnd::LookFirst if screen_is_gone => (
+                format!("{name} is in its folder. Try again to check it"),
+                "May be incomplete",
+                TerminalOutcome::Unknown,
+            ),
             CloneEnd::LookFirst => (
                 format!("{name} is in its folder"),
                 "Look above",
@@ -674,6 +680,18 @@ fn footer_surface(content: Element<'_, Message>) -> Element<'_, Message> {
 }
 
 impl Cagents {
+    /// Whether the card says that it can't show `session`'s final screen.
+    fn final_screen_is_gone(&self, session: &TerminalSession) -> bool {
+        matches!(
+            self.terminal_recovery.retained_outputs.get(&session.id),
+            Some(
+                RetainedOutput::Discarded
+                    | RetainedOutput::Missing { .. }
+                    | RetainedOutput::Attaching { again: Some(_) }
+            )
+        )
+    }
+
     /// The primary action an ended terminal's card offers.
     pub(super) fn terminal_relaunch(
         &self,
@@ -700,6 +718,9 @@ impl Cagents {
         }
         if let Some((_, end)) = clone_end(session) {
             return match end {
+                CloneEnd::LookFirst if self.final_screen_is_gone(session) => {
+                    TerminalRelaunch::CloneAgain
+                }
                 CloneEnd::Cloned | CloneEnd::LookFirst => TerminalRelaunch::OpenProject,
                 CloneEnd::Failed => TerminalRelaunch::CloneAgain,
             };
@@ -917,7 +938,7 @@ impl Cagents {
         }
         let clone = clone_end(session);
         if let Some((folder, end)) = clone {
-            report.settle_clone(folder, end);
+            report.settle_clone(folder, end, self.final_screen_is_gone(session));
         }
         let ended_time = report
             .at_unix_ms

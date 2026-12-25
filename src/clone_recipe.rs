@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use url::{Host, Url};
+use url::{Host, Position, Url};
 
 use crate::{git_requirement, login_script, model::LaunchRecipe};
 
@@ -201,6 +201,17 @@ impl Source {
         } else if !url.username().is_empty() {
             check_ssh_user(url.username(), url.host_str().unwrap_or_default())?;
         }
+        // A slash in a password that starts with digits ends the address's host
+        // early: `u:12/x@host` is port 12 of `u`. No repository has an `@` in
+        // its path, only GitHub's pages beneath one, which are left out.
+        let (rest, read) = if github {
+            (url.path(), 3)
+        } else {
+            (&url[Position::BeforePath..], usize::MAX)
+        };
+        if rest.split('/').take(read).any(|part| part.contains('@')) {
+            return Err(HAS_LOGIN);
+        }
         url.set_query(None);
         url.set_fragment(None);
 
@@ -345,6 +356,11 @@ mod tests {
                 "r",
             ),
             (
+                "https://github.com/o/r/releases/tag/pkg@1.0",
+                "https://github.com/o/r.git",
+                "r",
+            ),
+            (
                 "http://www.github.com/o/r",
                 "https://github.com/o/r.git",
                 "r",
@@ -416,6 +432,14 @@ mod tests {
             ("u:p@h/x", HAS_LOGIN),
             ("token@github.com/o/r", HAS_LOGIN),
             ("https://token@github.com/o/r", HAS_LOGIN),
+            ("https://u:123/w@host/x", HAS_LOGIN),
+            ("https://u:443/a/-/w@host/x", HAS_LOGIN),
+            ("https://u:123/a?w@host/x", HAS_LOGIN),
+            ("https://u:123/a#w@host/x", HAS_LOGIN),
+            ("https://github.com:123/w@host/x", HAS_LOGIN),
+            ("ssh://u:123/w@host/x", HAS_LOGIN),
+            ("u:123/w@host/x", HAS_LOGIN),
+            ("u:123/w@host:x", HAS_LOGIN),
             ("ghp_x@github.com:o/r", NOT_GITHUBS_USER),
             ("ghp_x@GitHub.com:o/r", NOT_GITHUBS_USER),
             ("ssh://ghp_x@github.com/o/r", NOT_GITHUBS_USER),

@@ -451,6 +451,33 @@ fn a_clone_ends_as_its_terminal_did() {
     }
 }
 
+/// The background service forgets a final screen when it restarts, and a
+/// clone's is saved nowhere, so there is nothing above the footer to look at.
+#[test]
+fn a_clone_to_look_at_first_is_checked_again_once_its_screen_is_gone() {
+    use terminal_end_ui::{RetainedOutput, TerminalRelaunch};
+    let mut app = app_with(&[(Provider::Codex, UsageStatus::Ok)]);
+    let card = press_clone(&mut app);
+    end_clone(&mut app, card, 3, None);
+    let session = app.ended_terminal(card).expect("the ended clone").clone();
+    let footer = app.ended_terminal_footer_props(card, &session, false);
+    assert_eq!(footer.report.status, "Look above");
+
+    app.terminal_recovery
+        .retained_outputs
+        .insert(session.id, RetainedOutput::Discarded);
+    let footer = app.ended_terminal_footer_props(card, &session, false);
+    assert_eq!(footer.report.status, "May be incomplete");
+    assert_eq!(
+        footer.report.headline,
+        "repository is in its folder. Try again to check it"
+    );
+    assert_eq!(
+        app.terminal_relaunch(card, &session),
+        TerminalRelaunch::CloneAgain
+    );
+}
+
 /// A second report of the same end is no news.
 #[test]
 fn a_clone_opens_once() {
