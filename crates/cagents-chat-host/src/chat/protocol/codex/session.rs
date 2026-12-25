@@ -68,6 +68,133 @@ impl Codex {
         Ok(())
     }
 
+    /// Whether the conversation is currently stopping work: either a Stop is
+    /// held waiting for its turn ID, or `turn/interrupt` has been sent for the
+    /// active turn and that turn has not yet ended.
+    pub(super) fn stopping(&self) -> bool {
+        if self.held_stop == HeldStop::Waiting {
+            return true;
+        }
+        let Some(interrupted) = self.interrupted_turn.as_deref() else {
+            return false;
+        };
+        self.turn() == Some(interrupted)
+            || self.turn().is_none()
+                && matches!(&self.interrupted, InterruptedTurn::Named(turn) if turn == interrupted)
+    }
+
+    /// Builds an `Event::Status` while preserving `TURN_STOPPING` for the
+    /// parent conversation whenever a Stop is held or in flight.
+    pub(super) fn status_event(&self, busy: bool, detail: String) -> Event {
+        if !self.is_child && self.stopping() {
+            Event::Status {
+                busy: true,
+                detail: chat::TURN_STOPPING.into(),
+            }
+        } else {
+            Event::Status { busy, detail }
+        }
+    }
+
+    pub(super) fn publish_stopping(&self, step: &mut Step) {
+        if !self.is_child {
+            step.events.push(Event::Status {
+                busy: true,
+                detail: chat::TURN_STOPPING.into(),
+            });
+        }
+    }
+
+    pub(super) fn hold_stop(&mut self, target: HeldStopTarget, step: &mut Step) {
+        self.held_stop = HeldStop::Waiting;
+        self.held_stop_target = Some(target);
+        self.publish_stopping(step);
+    }
+
+    pub(super) fn clear_held_stop(&mut self) {
+        self.held_stop = HeldStop::None;
+        self.held_stop_target = None;
+    }
+
+    pub(super) fn restored_status_detail(&self) -> String {
+        if !self.subagent_detail.is_empty() {
+            self.subagent_detail.clone()
+        } else if self.activity.is_busy() {
+            String::new()
+        } else {
+            "Ready".into()
+        }
+    }
+
+    pub(super) fn publish_stop_cleared(&self, step: &mut Step) {
+        if self.is_child || self.stopping() {
+            return;
+        }
+        let busy = self.activity.is_busy();
+        let detail = self.restored_status_detail();
+        if !busy && step.suppress_current_notification {
+            step.released_reservation
+                .get_or_insert_with(|| detail.clone());
+        }
+        step.events.push(Event::Status { busy, detail });
+    }
+
+    /// Drops a held Stop because its target ended or failed first, and clears
+    /// the `"Stopping"` status immediately.
+    pub(super) fn drop_held_stop(&mut self, ended: bool, step: &mut Step) -> bool {
+        if self.held_stop != HeldStop::Waiting {
+            return false;
+        }
+        self.held_stop = HeldStop::Dropped;
+        self.held_stop_target = None;
+        if ended {
+            self.interrupted = InterruptedTurn::Ended;
+        }
+        self.publish_stop_cleared(step);
+        true
+    }
+
+    /// Dispatches `turn/interrupt` once for a held Stop now that its turn ID is
+    /// known.
+    pub(super) fn send_held_stop(&mut self, turn: String, step: &mut Step) -> Result<bool, String> {
+        if self.held_stop != HeldStop::Waiting {
+            return Ok(false);
+        }
+        self.send_interrupt(turn.clone(), step)?;
+        self.held_stop = HeldStop::Sent;
+        self.held_stop_target = None;
+        self.interrupted = InterruptedTurn::Named(turn);
+        self.publish_stopping(step);
+        Ok(true)
+    }
+
+    pub(super) fn pending_current_history(&self) -> bool {
+        let current = (self.lifecycle_revision, self.notification_revision);
+        self.pending.values().any(|pending| {
+            matches!(
+                pending,
+                Pending::History {
+                    earlier: false,
+                    adoption_binding: Some(binding),
+                    ..
+                } if *binding == current
+            )
+        })
+    }
+
+    pub(super) fn history_can_name_turn(&self) -> bool {
+        self.activity.is_busy()
+            && (self.pending_current_history() || (self.history_loading && self.history_refresh))
+    }
+
+    pub(super) fn pending_queue_start(&self) -> Option<String> {
+        self.pending
+            .iter()
+            .filter_map(|(id, pending)| matches!(pending, Pending::QueueStart { .. }).then_some(id))
+            .max_by_key(|id| (id.len(), *id))
+            .cloned()
+    }
+
     pub(super) fn confirmed_turn(&self) -> Option<&str> {
         self.turn_boundary
             .current()
@@ -1222,6 +1349,21 @@ impl Codex {
         {
             self.initializing = false;
             self.ready = true;
+            if matches!(self.held_stop_target, Some(HeldStopTarget::Startup)) {
+                if let Some(turn) = self.turn().map(str::to_owned) {
+                    if let Err(message) = self.send_held_stop(turn, step) {
+                        self.drop_held_stop(false, step);
+                        step.events.push(Event::Error {
+                            message,
+                            fatal: false,
+                        });
+                    }
+                } else if self.history_can_name_turn() {
+                    self.held_stop_target = Some(HeldStopTarget::History);
+                } else {
+                    self.drop_held_stop(true, step);
+                }
+            }
             self.model_events(step);
             step.events.push(Event::Ready(true));
             self.goal_waits(step);
@@ -1271,7 +1413,7 @@ impl Codex {
             && !self.pending.values().any(|pending| {
                 matches!(
                     pending,
-                    Pending::QueueAdd(_) | Pending::QueueStart(..) | Pending::QueueList(_)
+                    Pending::QueueAdd(_) | Pending::QueueStart { .. } | Pending::QueueList(_)
                 )
             })
     }
@@ -1332,7 +1474,7 @@ impl Codex {
             || self.pending.values().any(|pending| {
                 matches!(
                     pending,
-                    Pending::QueueStart(..)
+                    Pending::QueueStart { .. }
                         | Pending::QueueDelete { .. }
                         | Pending::GoalStop { until: Some(_), .. }
                 )
@@ -1345,7 +1487,14 @@ impl Codex {
             step,
             "thread/queue/start",
             json!({"threadId":self.thread,"queuedSubmissionId":id}),
-            Pending::QueueStart(std::time::Instant::now(), id),
+            Pending::QueueStart {
+                since: std::time::Instant::now(),
+                auto_id: id,
+                early_completed: BTreeSet::new(),
+                terminal_ids_overflowed: false,
+                saw_start: false,
+                saw_completion: false,
+            },
         )
     }
 
@@ -2318,8 +2467,14 @@ impl Codex {
         self.turn_boundary.retire();
         self.history_turn = None;
         self.named_turn = None;
-        if self.held_stop == HeldStop::Waiting {
+        self.interrupted_turn = None;
+        self.queue_starting = false;
+        self.disconnected = true;
+        let dropped_stop = self.held_stop == HeldStop::Waiting;
+        if dropped_stop {
             self.held_stop = HeldStop::Dropped;
+            self.held_stop_target = None;
+            self.interrupted = InterruptedTurn::Ended;
         }
         self.ready = false;
         self.attached = false;
@@ -2336,6 +2491,12 @@ impl Codex {
         let interrupted = self.activity.is_busy();
         self.activity.end_turn();
         self.activity.set_reserved(false);
+        if dropped_stop && !self.is_child {
+            step.events.push(Event::Status {
+                busy: false,
+                detail: self.subagent_detail.clone(),
+            });
+        }
         // Nothing more comes of what it had under way.
         if let Err(error) = self.messages_abandoned(&turn, step) {
             tracing::debug!(%error, "Could not show a message Codex didn't record");

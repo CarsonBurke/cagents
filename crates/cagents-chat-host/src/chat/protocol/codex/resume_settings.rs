@@ -1131,6 +1131,11 @@ impl Codex {
             id: id.into(),
             title: thread_name(&thread["name"]),
         });
+        if matches!(self.held_stop_target, Some(HeldStopTarget::Startup)) {
+            self.held_stop = HeldStop::Dropped;
+            self.held_stop_target = None;
+            self.interrupted = InterruptedTurn::Ended;
+        }
         step.events.push(Event::Status {
             busy: false,
             detail: "Connected to Codex".into(),
@@ -1154,6 +1159,7 @@ impl Codex {
         }
         self.attached = false;
         self.ready = false;
+        self.disconnected = false;
         step.events.push(Event::Ready(false));
         self.opening = Some(settings);
         if self.thread.is_none() {

@@ -230,6 +230,9 @@ impl Codex {
                 }
                 if matches!(pending, Pending::Compact) {
                     self.compaction_starting = false;
+                    if matches!(self.held_stop_target, Some(HeldStopTarget::Compact { .. })) {
+                        self.drop_held_stop(true, &mut step);
+                    }
                     if self
                         .tracked_compaction
                         .take()
@@ -275,6 +278,11 @@ impl Codex {
                 }
                 if matches!(pending, Pending::History { .. }) {
                     self.finish_history(&mut step)?;
+                    if matches!(self.held_stop_target, Some(HeldStopTarget::History))
+                        && !self.history_can_name_turn()
+                    {
+                        self.drop_held_stop(true, &mut step);
+                    }
                 }
                 if let Pending::ChildResume(id) = &pending {
                     let message = error["message"]
@@ -318,15 +326,24 @@ impl Codex {
                 if matches!(pending, Pending::SideSource { .. }) {
                     return Ok(step);
                 }
-                if let Pending::Interrupt(turn) = &pending
-                    && self.closing
-                    && self.turn() != Some(turn.as_str())
-                {
-                    // The turn ended by itself first, and closing interrupts
-                    // one that follows it. After a Stop, one that follows can
-                    // run on, so the reader is told.
-                    tracing::debug!(%error, "Codex had ended the turn to interrupt");
-                    return Ok(step);
+                if let Pending::Interrupt(turn) = &pending {
+                    let cleared = self.interrupted_turn.as_deref() == Some(turn.as_str());
+                    if cleared {
+                        self.interrupted_turn = None;
+                    }
+                    if self.closing && self.turn() != Some(turn.as_str()) {
+                        // The turn ended by itself first, and closing interrupts
+                        // one that follows it. After a Stop, one that follows can
+                        // run on, so the reader is told.
+                        tracing::debug!(%error, "Codex had ended the turn to interrupt");
+                        if cleared {
+                            self.publish_stop_cleared(&mut step);
+                        }
+                        return Ok(step);
+                    }
+                    if cleared {
+                        self.publish_stop_cleared(&mut step);
+                    }
                 }
                 if matches!(pending, Pending::TurnModel { .. }) {
                     // The choice still waits for the next turn, as shown.
@@ -442,12 +459,23 @@ impl Codex {
                     self.models = std::mem::take(&mut self.listing);
                     self.model_events(&mut step);
                 }
-                if let Pending::QueueStart(_, Some(id)) = &pending
+                if matches!(pending, Pending::QueueStart { .. })
+                    && matches!(
+                        &self.held_stop_target,
+                        Some(HeldStopTarget::QueueStart { request: Some(held_id) }) if *held_id == id
+                    )
+                {
+                    self.drop_held_stop(true, &mut step);
+                }
+                if let Pending::QueueStart {
+                    auto_id: Some(queued_id),
+                    ..
+                } = &pending
                     && error["code"] == -32600
                 {
                     // Codex went on to its queue first, so the message has its
                     // turn already. What else was written may still wait.
-                    if error["message"] == format!("queued submission not found: {id}") {
+                    if error["message"] == format!("queued submission not found: {queued_id}") {
                         self.read_queue(&mut step)?;
                         return Ok(step);
                     }
@@ -479,8 +507,12 @@ impl Codex {
                 // notification to release that optimistic state. Only repair
                 // the lifecycle this request observed: a newer genuine turn
                 // must retain its own activity and waiting state.
-                if matches!(pending, Pending::Turn { .. }) && self.held_stop == HeldStop::Waiting {
+                let dropped_turn_stop = matches!(pending, Pending::Turn { .. })
+                    && matches!(self.held_stop_target, Some(HeldStopTarget::Turn))
+                    && self.held_stop == HeldStop::Waiting;
+                if dropped_turn_stop {
                     self.held_stop = HeldStop::Dropped;
+                    self.held_stop_target = None;
                 }
                 if let Pending::Turn {
                     notification_revision,
@@ -513,6 +545,8 @@ impl Codex {
                         busy: false,
                         detail: chat::TURN_FAILED.into(),
                     });
+                } else if dropped_turn_stop {
+                    self.publish_stop_cleared(&mut step);
                 }
                 if matches!(pending, Pending::Unloaded) && resume_settings::has_no_record(error) {
                     self.show_unsaved(&mut step)?;
@@ -583,6 +617,9 @@ impl Codex {
                         request,
                         result: Err(message.clone()),
                     });
+                }
+                if fatal && matches!(self.held_stop_target, Some(HeldStopTarget::Startup)) {
+                    self.drop_held_stop(true, &mut step);
                 }
                 step.events
                     .push(if matches!(pending, Pending::History { .. }) {
@@ -772,10 +809,6 @@ impl Codex {
                         step.events
                             .push(Event::ProviderTitleCleared { id: id.into() });
                     }
-                    step.events.push(Event::Status {
-                        busy: self.activity.is_busy(),
-                        detail: "Connected to Codex".into(),
-                    });
                     let commands = self.direct_input.then(goal::listed);
                     step.events
                         .push(Event::Commands(commands.into_iter().collect()));
@@ -807,6 +840,20 @@ impl Codex {
                     } else {
                         self.history(&mut step, None)?;
                     }
+                    if matches!(self.held_stop_target, Some(HeldStopTarget::Startup)) {
+                        if let Some(turn) = self.turn().map(str::to_owned) {
+                            self.send_held_stop(turn, &mut step)?;
+                        } else if self.history_can_name_turn() {
+                            self.held_stop_target = Some(HeldStopTarget::History);
+                        } else {
+                            self.held_stop = HeldStop::Dropped;
+                            self.held_stop_target = None;
+                            self.interrupted = InterruptedTurn::Ended;
+                        }
+                    }
+                    step.events.push(
+                        self.status_event(self.activity.is_busy(), "Connected to Codex".into()),
+                    );
                     self.tell_unconfirmed(&mut step);
                     if !fresh && self.terminals.joined_server {
                         self.list_terminals(&mut step)?;
@@ -1093,6 +1140,10 @@ impl Codex {
                     adoption_binding,
                 } => {
                     let turn = self.page(result, &mut step, earlier)?;
+                    let compact_in_progress = (!earlier
+                        && matches!(self.held_stop_target, Some(HeldStopTarget::Compact { .. })))
+                    .then(|| turn.clone())
+                    .flatten();
                     if !earlier {
                         self.observe_latest_turn_page(result, source_order);
                     }
@@ -1114,6 +1165,30 @@ impl Codex {
                         self.adopt_turn(id, &mut step);
                     }
                     self.finish_history(&mut step)?;
+                    if matches!(self.held_stop_target, Some(HeldStopTarget::History)) {
+                        if let Some(turn_id) = self.turn().map(str::to_owned) {
+                            self.send_held_stop(turn_id, &mut step)?;
+                        } else if !self.history_can_name_turn() {
+                            self.drop_held_stop(true, &mut step);
+                        }
+                    } else if !earlier
+                        && let Some(HeldStopTarget::Compact { previous_turn }) =
+                            self.held_stop_target.clone()
+                    {
+                        if let Some(turn_id) =
+                            compact_in_progress.or_else(|| self.turn().map(str::to_owned))
+                        {
+                            self.compaction_starting = false;
+                            self.send_held_stop(turn_id, &mut step)?;
+                        } else if let Some(newest) = result["data"].get(0)
+                            && let Some(newest_id) = newest["id"].as_str()
+                            && previous_turn.as_deref() != Some(newest_id)
+                            && newest["status"].as_str() != Some("inProgress")
+                        {
+                            self.compaction_starting = false;
+                            self.drop_held_stop(true, &mut step);
+                        }
+                    }
                 }
                 Pending::FastMode {
                     enabled,
@@ -1168,18 +1243,21 @@ impl Codex {
                     // request. A shared connection can announce another
                     // client's start before the answer names our turn. The
                     // ACK reports InProgress even if completion arrived first.
-                    if self.held_stop == HeldStop::Waiting {
+                    let mut dropped_held_stop = false;
+                    if self.held_stop == HeldStop::Waiting
+                        && matches!(self.held_stop_target, Some(HeldStopTarget::Turn))
+                    {
                         if terminal_ids_overflowed
                             || early_completion
                                 .as_ref()
                                 .is_some_and(|early| early.terminal_observed)
                         {
                             self.held_stop = HeldStop::Dropped;
+                            self.held_stop_target = None;
                             self.interrupted = InterruptedTurn::Ended;
+                            dropped_held_stop = true;
                         } else {
-                            self.send_interrupt(id.to_owned(), &mut step)?;
-                            self.held_stop = HeldStop::Sent;
-                            self.interrupted = InterruptedTurn::Named(id.to_owned());
+                            self.send_held_stop(id.to_owned(), &mut step)?;
                         }
                     }
                     // An active-status update may announce newer work before
@@ -1231,10 +1309,7 @@ impl Codex {
                     if owns_lifecycle && (announced_start || revision == self.lifecycle_revision) {
                         self.subagent_status = Some(ToolStatus::Running);
                         step.events.push(Event::Waiting(false));
-                        step.events.push(Event::Status {
-                            busy: true,
-                            detail: String::new(),
-                        });
+                        step.events.push(self.status_event(true, String::new()));
                     }
                     let execution_completion = if let Some(execution) = self.execution.as_mut()
                         && frame["id"].as_str() == Some(execution.request.as_str())
@@ -1272,7 +1347,9 @@ impl Codex {
                             step.events.extend(completion.events);
                             step.writes.extend(completion.writes);
                         }
-                    } else if !owns_lifecycle {
+                    } else if !owns_lifecycle
+                        && (!dropped_held_stop || execution_completion.is_some())
+                    {
                         step.suppress_current_notification = true;
                     }
                     if let Some(completed) = execution_completion
@@ -1288,6 +1365,26 @@ impl Codex {
                                 detail: turn_detail(&completed["status"]),
                             });
                         }
+                    }
+                    if dropped_held_stop
+                        && !step
+                            .events
+                            .iter()
+                            .any(|event| matches!(event, Event::Status { .. }))
+                    {
+                        if self.activity.is_busy()
+                            && !step.events.iter().any(|event| {
+                                matches!(
+                                    event,
+                                    Event::Error { .. }
+                                        | Event::TurnFinished { .. }
+                                        | Event::TurnSettled
+                                )
+                            })
+                        {
+                            step.suppress_current_notification = false;
+                        }
+                        self.publish_stop_cleared(&mut step);
                     }
                 }
                 // The one visible effect of compaction is the context figure,
@@ -1309,8 +1406,41 @@ impl Codex {
                     self.reread(&mut step)?;
                 }
                 Pending::QueueAdd(_) => self.read_queue(&mut step)?,
-                Pending::QueueStart(..) => {
+                Pending::QueueStart {
+                    early_completed,
+                    terminal_ids_overflowed,
+                    saw_start,
+                    saw_completion,
+                    ..
+                } => {
                     self.turn_taken_up(&frame["id"]);
+                    let named_turn = result["turn"]["id"]
+                        .as_str()
+                        .filter(|turn| !turn.is_empty())
+                        .map(str::to_owned);
+                    if named_turn.is_none() && !saw_start && !saw_completion {
+                        self.queue_starting = true;
+                    }
+                    if matches!(
+                        &self.held_stop_target,
+                        Some(HeldStopTarget::QueueStart { request: Some(held_id) }) if *held_id == id
+                    ) {
+                        if let Some(turn_id) = named_turn {
+                            if terminal_ids_overflowed || early_completed.contains(&turn_id) {
+                                self.drop_held_stop(true, &mut step);
+                            } else {
+                                self.send_held_stop(turn_id, &mut step)?;
+                            }
+                        } else if let Some(turn_id) = self.turn().map(str::to_owned) {
+                            self.send_held_stop(turn_id, &mut step)?;
+                        } else if saw_completion {
+                            self.drop_held_stop(true, &mut step);
+                        } else {
+                            self.held_stop_target =
+                                Some(HeldStopTarget::QueueStart { request: None });
+                            self.publish_stopping(&mut step);
+                        }
+                    }
                     self.read_queue(&mut step)?;
                 }
                 Pending::QueueDelete { id, .. } => {
@@ -1776,10 +1906,9 @@ impl Codex {
             "thread/status/changed" if thread.is_some() => {
                 if self.observe_thread_status(&params["status"], &mut step) {
                     step.events.push(Event::Waiting(self.subagent_waiting));
-                    step.events.push(Event::Status {
-                        busy: self.activity.is_busy(),
-                        detail: self.subagent_detail.clone(),
-                    });
+                    step.events.push(
+                        self.status_event(self.activity.is_busy(), self.subagent_detail.clone()),
+                    );
                 }
             }
             "thread/prediction/updated" => {
@@ -1923,6 +2052,31 @@ impl Codex {
                         return Ok(step);
                     }
                     self.compaction_starting = false;
+                    self.queue_starting = false;
+                    for pending in self.pending.values_mut() {
+                        if let Pending::QueueStart { saw_start, .. } = pending {
+                            *saw_start = true;
+                        }
+                    }
+                    match &self.held_stop_target {
+                        Some(
+                            HeldStopTarget::Compact { .. }
+                            | HeldStopTarget::QueueStart { request: None },
+                        ) => {
+                            self.send_held_stop(turn_id.to_owned(), &mut step)?;
+                        }
+                        Some(HeldStopTarget::History) => {
+                            self.held_stop = HeldStop::Dropped;
+                            self.held_stop_target = None;
+                            self.interrupted = InterruptedTurn::Ended;
+                        }
+                        Some(HeldStopTarget::Startup) if self.attached => {
+                            self.held_stop = HeldStop::Dropped;
+                            self.held_stop_target = None;
+                            self.interrupted = InterruptedTurn::Ended;
+                        }
+                        _ => {}
+                    }
                     if thread.is_some()
                         && !self.compaction_attribution_lost
                         && let Some(compaction) = &mut self.tracked_compaction
@@ -2040,9 +2194,53 @@ impl Codex {
                     compaction.turn.as_deref() == Some(turn_id) && !compaction.user_input
                 });
                 if method == "turn/completed" {
+                    for pending in self.pending.values_mut() {
+                        if let Pending::QueueStart {
+                            early_completed,
+                            terminal_ids_overflowed,
+                            saw_completion,
+                            ..
+                        } = pending
+                        {
+                            *saw_completion = true;
+                            if !early_completed.contains(turn_id) {
+                                if early_completed.len() >= MAX_EARLY_TURNS {
+                                    *terminal_ids_overflowed = true;
+                                } else {
+                                    early_completed.insert(turn_id.to_owned());
+                                }
+                            }
+                        }
+                    }
+                    if self.interrupted_turn.as_deref() == Some(turn_id) {
+                        self.interrupted_turn = None;
+                    }
                     if matches!(&self.interrupted, InterruptedTurn::Named(turn) if turn == turn_id)
                     {
                         self.interrupted = InterruptedTurn::Ended;
+                    }
+                    match &self.held_stop_target {
+                        Some(HeldStopTarget::History) => {
+                            if !current && !self.starting_turn() {
+                                self.observe_scalar_busy(false);
+                            }
+                            self.drop_held_stop(true, &mut step);
+                        }
+                        Some(HeldStopTarget::Startup) if self.attached => {
+                            if !current && !self.starting_turn() {
+                                self.observe_scalar_busy(false);
+                            }
+                            self.drop_held_stop(true, &mut step);
+                        }
+                        Some(HeldStopTarget::Compact { .. }) => {
+                            self.compaction_starting = false;
+                            self.drop_held_stop(true, &mut step);
+                        }
+                        Some(HeldStopTarget::QueueStart { request: None }) => {
+                            self.queue_starting = false;
+                            self.drop_held_stop(true, &mut step);
+                        }
+                        _ => {}
                     }
                     self.complete_compaction_turn(turn_id, turn, &mut step);
                 }
@@ -2172,14 +2370,13 @@ impl Codex {
                         // for the commands it left in the background.
                         self.end_turn_items(turn["status"] != "completed", &mut step);
                     }
-                    step.events.push(Event::Status {
-                        busy: self.activity.is_busy(),
-                        detail: if method == "turn/completed" && self.activity.is_busy() {
-                            "Waiting for Codex to acknowledge the prompt".into()
-                        } else {
-                            self.subagent_detail.clone()
-                        },
-                    });
+                    let detail = if method == "turn/completed" && self.activity.is_busy() {
+                        "Waiting for Codex to acknowledge the prompt".into()
+                    } else {
+                        self.subagent_detail.clone()
+                    };
+                    step.events
+                        .push(self.status_event(self.activity.is_busy(), detail));
                 }
                 if turn["error"].is_object() {
                     let message = errors::error_report(&turn["error"]);

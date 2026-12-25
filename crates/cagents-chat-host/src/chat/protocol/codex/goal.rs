@@ -1356,7 +1356,7 @@ impl Codex {
         }
         // Between two of the goal's turns there is none to interrupt, and
         // the goal is all there is to stop.
-        let between = self.turn().is_none() && !self.starting_turn();
+        let between = self.turn().is_none() && self.held_stop != HeldStop::Waiting;
         let mut step = match stopped {
             Err(_) if between => Step::default(),
             stopped => stopped?,
