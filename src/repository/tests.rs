@@ -2880,6 +2880,91 @@ fn discard_index_guard_releases_through_its_open_directory_after_a_move() {
     );
 }
 
+/// Git and other programs keep their locks, and so does a running cagents.
+#[test]
+fn only_a_lock_that_a_killed_cagents_left_is_taken_over() {
+    let directory = tempfile::tempdir().unwrap();
+    let index = directory.path().join("index");
+    let lock = directory.path().join("index.lock");
+
+    let running = GitFileLock::acquire(&index).unwrap();
+    assert!(GitFileLock::acquire(&index).is_err());
+    running.check().unwrap();
+    let ours = fs::read_to_string(&lock).unwrap();
+    running.leave_behind();
+    let next = GitFileLock::acquire(&index).unwrap();
+    next.check().unwrap();
+    drop(next);
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
+
+    // The last one is what another computer on the same disk writes.
+    let start = ours.strip_prefix("cagents ").unwrap();
+    for others in [
+        String::new(),
+        "1234\n".into(),
+        format!("{ours}more"),
+        format!("cagents {}", start.replace(|c: char| c != '\n', "0")),
+    ] {
+        fs::write(&lock, &others).unwrap();
+        assert!(GitFileLock::acquire(&index).is_err(), "{others:?}");
+        assert_eq!(fs::read_to_string(&lock).unwrap(), others);
+    }
+}
+
+#[test]
+fn a_git_command_that_was_given_a_lock_keeps_it_after_a_kill() {
+    use std::io::Write as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    let index = directory.path().join("index");
+    let held = GitFileLock::acquire(&index).unwrap();
+    let file = held.file.clone();
+    let mut command = std::process::Command::new("/bin/sh");
+    command
+        .args(["-c", "read line"])
+        .stdin(std::process::Stdio::piped());
+    // A duplicate descriptor shares the lock as an inherited one does.
+    command.stdout(file.try_clone().unwrap());
+    let mut git = command.spawn().unwrap();
+    drop(command);
+    // The kill closes this process's descriptors and unlinks nothing.
+    let mut held = held;
+    held.active = false;
+    drop((held, file));
+    assert!(GitFileLock::acquire(&index).is_err());
+
+    git.stdin.take().unwrap().write_all(b"done\n").unwrap();
+    git.wait().unwrap();
+    // A program that another test is starting may have the file for a moment.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while let Err(error) = GitFileLock::acquire(&index) {
+        assert!(std::time::Instant::now() < deadline, "{error}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_locked_file_stays_locked_when_it_is_replaced() {
+    use std::io::Write as _;
+
+    let directory = tempfile::tempdir().unwrap();
+    let index = directory.path().join("index");
+    let lock = GitFileLock::acquire(&index).unwrap();
+    let mut unused = lock.replacement().unwrap();
+    unused.file.write_all(b"unused").unwrap();
+    drop(unused);
+    assert!(!index.exists());
+
+    let mut new = lock.replacement().unwrap();
+    new.file.write_all(b"new").unwrap();
+    new.publish().unwrap();
+    assert_eq!(fs::read(&index).unwrap(), b"new");
+    lock.check().unwrap();
+    assert!(GitFileLock::acquire(&index).is_err());
+    drop(lock);
+    assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+}
+
 #[test]
 fn discard_index_guard_releases_owned_lock_during_unwind() {
     let directory = tempfile::tempdir().unwrap();

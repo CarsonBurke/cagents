@@ -6,9 +6,11 @@
 //! deletes it by hand. Only what was in the middle of being written is in a
 //! lock file: the file it stands beside still has its last whole contents.
 //!
-//! A lock made before the computer started has no owner, since no process
-//! outlives that. This is the one proof accepted here. A lock that is merely
-//! old stays, as `git commit` holds one for as long as its editor is open.
+//! Two locks are proven to have no owner. One made before the computer started,
+//! since no process outlives that. And one that [this program made](git_lock),
+//! once nobody holds it: that is looked for on every scan, as the app or the
+//! daemon can be killed at any time. A lock that is merely old stays, as `git
+//! commit` holds one for as long as its editor is open.
 use std::{
     collections::HashMap,
     ffi::{OsStr, OsString},
@@ -21,7 +23,7 @@ use std::{
 
 use crate::{
     fs_safety::{self, FileRevision, Root},
-    project_location,
+    git_lock, project_location,
 };
 
 /// How long before the computer started a lock has to have been made. It is
@@ -30,8 +32,8 @@ use crate::{
 /// since the start is what [`holder`] is for.
 const MARGIN: Duration = Duration::from_secs(2);
 
-/// How long after a lock was kept for a process that may hold it the next
-/// scan looks again.
+/// How long after a lock was kept for a process that may hold it, or after
+/// every branch was looked through, the next scan looks again.
 const AGAIN: Duration = Duration::from_secs(60);
 
 /// Locks on files that every worktree of a repository shares.
@@ -52,6 +54,7 @@ const PRIVATE: &[&str] = &[
     "HEAD.lock",
     "config.worktree.lock",
     "info/sparse-checkout.lock",
+    "reftable/tables.list.lock",
 ];
 
 /// Directory entries read in search of locks on single branches, which a
@@ -64,18 +67,23 @@ struct Computer<'a> {
     processes: &'a Path,
 }
 
-/// The repositories whose locks were kept for a process that may hold them.
 #[derive(Default)]
-pub(super) struct Held(Mutex<HashMap<PathBuf, Instant>>);
+pub(super) struct Held {
+    /// The repositories whose locks were kept for a process that may hold them.
+    kept: Mutex<HashMap<PathBuf, Instant>>,
+    /// When the locks on single branches were last looked for.
+    walked: Mutex<HashMap<PathBuf, Instant>>,
+}
 
 impl Held {
-    /// Removes the locks in the repository of `checkout` that were made before
-    /// this computer started. Whatever cannot be proven stays, for Git to
-    /// report. A scan that isn't the `first` of a project has nothing to look
-    /// for, as no such lock can appear while the computer runs, unless the
-    /// first one kept some.
+    /// Removes the locks in the repository of `checkout` that a killed cagents
+    /// left, and those that were made before this computer started. Whatever
+    /// cannot be proven stays, for Git to report. A scan that isn't the `first`
+    /// of a project has none of the second kind to look for, as no such lock
+    /// can appear while the computer runs, unless the first one kept some.
     pub(super) fn clear(&self, checkout: &Path, first: bool) {
-        let held = || self.0.lock().unwrap_or_else(|p| p.into_inner());
+        self.clear_abandoned(checkout, first);
+        let held = || self.kept.lock().unwrap_or_else(|p| p.into_inner());
         if !first
             && held()
                 .get(checkout)
@@ -99,6 +107,31 @@ impl Held {
             held.remove(checkout);
         }
     }
+
+    fn clear_abandoned(&self, checkout: &Path, first: bool) {
+        let Some(common) = project_location::common_directory(checkout) else {
+            return;
+        };
+        let mut locks = candidates(&common);
+        let branches = {
+            let mut walked = self.walked.lock().unwrap_or_else(|p| p.into_inner());
+            let due = first || walked.get(checkout).is_none_or(|at| at.elapsed() >= AGAIN);
+            if due {
+                walked.insert(checkout.to_owned(), Instant::now());
+            }
+            due
+        };
+        if branches {
+            locks.extend(on_branches(&common));
+        }
+        for path in locks {
+            if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+                && let Ok(parent) = Root::open(parent)
+            {
+                git_lock::clear_abandoned(&parent, name);
+            }
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -114,6 +147,7 @@ fn clear_on(computer: &Computer<'_>, checkout: &Path) -> Outcome {
     };
     let mut dead = candidates(&common)
         .into_iter()
+        .chain(on_branches(&common))
         .filter(|path| {
             fs::symlink_metadata(path).is_ok_and(|metadata| computer.made_before(&metadata))
         })
@@ -175,7 +209,7 @@ impl Computer<'_> {
     }
 }
 
-/// Every lock file of the kinds above that exists in a repository.
+/// Every lock file of the two kinds above that exists in a repository.
 fn candidates(common: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut look = |directory: &Path, names: &[&str]| {
@@ -195,6 +229,12 @@ fn candidates(common: &Path) -> Vec<PathBuf> {
             }
         }
     }
+    found
+}
+
+/// Every lock file on a single branch or another reference.
+fn on_branches(common: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
     let mut directories = vec![common.join("refs")];
     let mut left = MOST_REFERENCES;
     while let Some(directory) = directories.pop() {
