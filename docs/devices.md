@@ -240,8 +240,10 @@ to share more.
 A session outlasts an update of the device. Its background service is replaced
 behind it, and what the window opens next reaches the new one. The device's end
 of the session then becomes the installed cagents too, with its connections
-open. It stays the version it was if the installed one can't take a session
-over, as 0.2.19 and older can't, and works with either.
+open. It stays the version it was while the installed one can't take a session
+over, as 0.2.19 and older can't, and works with either. Such an older end starts
+no background service: where none runs, it has the window connect again, which
+starts the installed one.
 
 This covers the connection to the device itself. With `ProxyJump`, SSH
 connects to the jump host in a process of its own, by your configuration for

@@ -10,9 +10,10 @@
 //! streams stay, and what is in memory goes along in a file.
 //!
 //! That program first has to go on with an empty session, in a process of its
-//! own. One that can't, being too old or unable to run here, is left alone and
-//! the bridge stays what it is. Should the handover itself fail, the session
-//! ends and the window makes another, as after any lost connection.
+//! own. While it can't, being too old or unable to run here, the bridge stays
+//! what it is and tries again ever more rarely. Should the handover itself
+//! fail, the session ends and the window makes another, as after any lost
+//! connection.
 
 use super::*;
 use std::{
@@ -23,6 +24,7 @@ use std::{
         unix::process::CommandExt,
     },
     process::{Child, Command, Stdio},
+    sync::mpsc::TryRecvError,
 };
 
 /// The argument that names the descriptor of a session to go on with. The
@@ -30,7 +32,13 @@ use std::{
 const CARRY: &str = "--carry";
 /// How long a program may take to go on with an empty session.
 const REHEARSAL: Duration = Duration::from_secs(20);
-/// More than a session can hold is no session.
+/// How long after a program couldn't go on with a session it is tried again.
+/// It may have been for want of memory or of time while an update kept the
+/// computer busy, so it is; but it may be for good, so each wait is longer.
+const RETRY: Duration = Duration::from_secs(60);
+const LONGEST_RETRY: Duration = Duration::from_secs(60 * 60);
+/// The most bytes in one part of a note. More than a session can hold is no
+/// session.
 const NOTE_LIMIT: usize = 4 * 1024 * 1024;
 
 /// What goes along besides bytes: a JSON object, its length before it as four
@@ -84,6 +92,11 @@ impl Bridged {
             streams: streams.collect(),
         };
         let words = serde_json::to_vec(&note)?;
+        let waiting = note.streams.iter().map(|stream| stream.arrived);
+        let mut parts = waiting.chain([words.len(), note.arrived, note.leaving]);
+        if parts.any(|part| part > NOTE_LIMIT) {
+            return Err(io::Error::other("more is under way than can be handed on"));
+        }
         let mut bytes = Vec::from((words.len() as u32).to_be_bytes());
         bytes.extend(words);
         bytes.extend(self.decoder.rest());
@@ -172,60 +185,136 @@ fn identity(path: &Path) -> io::Result<Identity> {
 
 /// The program that the command this bridge was started as leads to, which an
 /// update makes another one.
-struct Successor {
+struct Installed {
     program: PathBuf,
+    /// Where it led when this bridge started.
+    running: Option<Identity>,
+}
+
+impl Installed {
+    fn new(program: PathBuf) -> Self {
+        // Just then an update may be changing it. What runs is known anyway.
+        let running = identity(&program)
+            .or_else(|_| identity(Path::new("/proc/self/exe")))
+            .or_else(|_| identity(&std::env::current_exe()?))
+            .ok();
+        Self { program, running }
+    }
+
+    /// Another program than the one that runs. One that is gone for the moment
+    /// is about to be one.
+    fn other(&self) -> Option<Identity> {
+        let now = identity(&self.program).ok()?;
+        self.running
+            .is_some_and(|running| running != now)
+            .then_some(now)
+    }
+}
+
+/// Finds out whether the installed program can go on with this session, and
+/// lets it.
+struct Successor {
+    installed: Arc<Installed>,
     arguments: Vec<OsString>,
-    /// The last one looked at, at first the one that runs.
-    seen: Identity,
+    /// The last other program that was tried.
+    tried: Option<Identity>,
+    /// When to try that one again, and how long to wait after that.
+    again: Instant,
+    pause: Duration,
     rehearsal: Option<Rehearsal>,
 }
 
+/// A program that goes on with an empty session, and whether it could.
 struct Rehearsal {
-    child: Child,
-    until: Instant,
+    child: Arc<Mutex<Child>>,
+    outcome: mpsc::Receiver<bool>,
+}
+
+impl Rehearsal {
+    /// Watched by a thread, since the session may have nothing to do for days.
+    fn watch(child: Child) -> io::Result<Self> {
+        let child = Arc::new(Mutex::new(child));
+        let (sender, outcome) = mpsc::channel();
+        let rehearsal = Self {
+            child: child.clone(),
+            outcome,
+        };
+        let until = Instant::now() + REHEARSAL;
+        thread::Builder::new()
+            .name("cagents-bridge-rehearsal".into())
+            .spawn(move || {
+                let went_on = loop {
+                    match lock(&child).try_wait() {
+                        Ok(Some(status)) => break status.success(),
+                        Ok(None) if Instant::now() < until => {}
+                        Ok(None) | Err(_) => break false,
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                };
+                end(&child);
+                let _ = sender.send(went_on);
+            })?;
+        Ok(rehearsal)
+    }
+}
+
+impl Drop for Rehearsal {
+    fn drop(&mut self) {
+        end(&self.child);
+    }
+}
+
+fn lock(child: &Mutex<Child>) -> std::sync::MutexGuard<'_, Child> {
+    child.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Ends `child` unless it has ended.
+fn end(child: &Mutex<Child>) {
+    let mut child = lock(child);
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 impl Successor {
-    fn new(program: PathBuf, arguments: Vec<OsString>) -> io::Result<Self> {
-        let seen = identity(&program)?;
-        Ok(Self {
-            program,
+    fn new(installed: Arc<Installed>, arguments: Vec<OsString>) -> Self {
+        Self {
+            installed,
             arguments,
-            seen,
+            tried: None,
+            again: Instant::now(),
+            pause: RETRY,
             rehearsal: None,
-        })
+        }
     }
 
     /// Whether another program is there and can go on with a session. Never
     /// waits: the answer comes at a later call.
     fn ready(&mut self) -> bool {
-        if let Some(rehearsal) = &mut self.rehearsal {
-            let went_on = match rehearsal.child.try_wait() {
-                Ok(None) if Instant::now() < rehearsal.until => return false,
-                Ok(None) | Err(_) => {
-                    let _ = rehearsal.child.kill();
-                    let _ = rehearsal.child.wait();
-                    false
-                }
-                Ok(Some(status)) => status.success(),
+        if let Some(rehearsal) = &self.rehearsal {
+            let went_on = match rehearsal.outcome.try_recv() {
+                Err(TryRecvError::Empty) => return false,
+                outcome => outcome.unwrap_or(false),
             };
             self.rehearsal = None;
             if !went_on {
-                tracing::info!(program = %self.program.display(), "the installed cagents can't go on with this session; this one stays");
+                tracing::info!(program = %self.installed.program.display(), "the installed cagents can't go on with this session; this one stays for now");
             }
-            // It may have been replaced again meanwhile.
-            return went_on && identity(&self.program).is_ok_and(|now| now == self.seen);
+            return went_on;
         }
-        // One that is gone for the moment is about to be another.
-        let Ok(now) = identity(&self.program) else {
+        let Some(now) = self.installed.other() else {
             return false;
         };
-        if now != self.seen {
-            self.seen = now;
-            match self.rehearse() {
-                Ok(rehearsal) => self.rehearsal = Some(rehearsal),
-                Err(error) => tracing::info!(%error, "the installed cagents doesn't start"),
-            }
+        if self.tried != Some(now) {
+            self.tried = Some(now);
+            self.pause = RETRY;
+        } else if Instant::now() < self.again {
+            return false;
+        }
+        self.again = Instant::now() + self.pause;
+        self.pause = (self.pause * 2).min(LONGEST_RETRY);
+        match self.rehearse() {
+            Ok(rehearsal) => self.rehearsal = Some(rehearsal),
+            Err(error) => tracing::info!(%error, "the installed cagents doesn't start"),
         }
         false
     }
@@ -246,14 +335,11 @@ impl Successor {
             .stdout(Stdio::null())
             .stderr(session.write_down()?)
             .spawn()?;
-        Ok(Rehearsal {
-            child,
-            until: Instant::now() + REHEARSAL,
-        })
+        Rehearsal::watch(child)
     }
 
     fn command(&self, session: RawFd) -> Command {
-        let mut command = Command::new(&self.program);
+        let mut command = Command::new(&self.installed.program);
         command
             .args(&self.arguments)
             .arg(CARRY)
@@ -264,6 +350,10 @@ impl Successor {
     /// Becomes the program and goes on with `session`. Returns only if that
     /// fails, with the session as it was.
     fn become_with(&self, session: &Bridged) -> io::Error {
+        // What was being opened may have taken a while.
+        if self.installed.other() != self.tried {
+            return io::Error::other("it was replaced again since it was tried");
+        }
         let file = match session.write_down() {
             Ok(file) => file,
             Err(error) => return error,
@@ -291,15 +381,6 @@ impl Successor {
     }
 }
 
-impl Drop for Successor {
-    fn drop(&mut self) {
-        if let Some(mut rehearsal) = self.rehearsal.take() {
-            let _ = rehearsal.child.kill();
-            let _ = rehearsal.child.wait();
-        }
-    }
-}
-
 /// The device side's session, from `cagents daemon bridge --multiplex`:
 /// `carried` is the descriptor of one that another version goes on with here.
 pub(in crate::device) fn serve_stdio(carried: Option<RawFd>) -> io::Result<()> {
@@ -317,13 +398,15 @@ pub(in crate::device) fn serve_stdio(carried: Option<RawFd>) -> io::Result<()> {
     // repoints a link to a new version is seen as well as one that replaces
     // the file.
     let program = invoked_executable().map_or_else(std::env::current_exe, Ok)?;
+    let installed = Arc::new(Installed::new(program));
     let arguments = std::env::args_os()
         .skip(1)
         .take_while(|argument| argument != CARRY)
         .collect();
-    let mut successor = Successor::new(program, arguments)?;
-    while let Some(open) = serve(session, Arc::new(open_stream), || successor.ready())? {
-        session = open;
+    let mut successor = Successor::new(installed.clone(), arguments);
+    let open: Open = Arc::new(move || open_stream(&installed));
+    while let Some(going_on) = serve(session, open.clone(), || successor.ready())? {
+        session = going_on;
         let error = successor.become_with(&session);
         tracing::warn!(%error, "could not hand this session on to the installed cagents");
     }
@@ -344,10 +427,15 @@ unsafe fn note(descriptor: RawFd) -> io::Result<File> {
     Ok(unsafe { File::from_raw_fd(descriptor) })
 }
 
-fn open_stream() -> Result<UnixStream, Refusal> {
-    connect_bridged_daemon().map_err(|error| {
+fn open_stream(installed: &Installed) -> Result<UnixStream, Refusal> {
+    connect_bridged_daemon(|| installed.other().is_some()).map_err(|error| {
         if daemon_absent(&error) {
             Refusal::Absent
+        } else if error
+            .get_ref()
+            .is_some_and(|cause| cause.is::<BridgeReplaced>())
+        {
+            Refusal::Stale
         } else if let Some(transition) = error
             .get_ref()
             .and_then(|cause| cause.downcast_ref::<DaemonTransitioning>())

@@ -315,6 +315,10 @@ fn upgrade_is_never_handed_to_an_older_owner_cli() {
         "--interrupt"
     ]));
     assert!(routed(&["cagents", "daemon", "prepare-upgrade", "--yes"]));
+    // A bridge that only passes bytes fits every owner, and has to see the
+    // next update. One that speaks to the daemon itself is the owner's.
+    assert!(!routed(&["cagents", "daemon", "bridge", "--multiplex"]));
+    assert!(routed(&["cagents", "daemon", "bridge", "--mobile"]));
     // An older one would neither look for running agents nor know the option.
     for options in [&[][..], &[cagents::upgrade::IGNORE_RUNNING_AGENTS]] {
         let abandon = [

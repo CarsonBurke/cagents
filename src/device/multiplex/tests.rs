@@ -400,6 +400,24 @@ fn a_device_that_says_it_was_replaced_is_reached_by_another_session() {
     assert_eq!(bridge.sessions.load(Ordering::SeqCst), 2);
 }
 
+/// One that was replaced and finds no daemon leaves it to the new one to start
+/// it.
+#[test]
+fn a_replaced_bridge_starts_no_daemon() {
+    let bridge = Bridge::start(|session| {
+        let open: Open = if session == 0 {
+            Arc::new(|| Err(Refusal::Stale))
+        } else {
+            Arc::new(echo_daemon)
+        };
+        device(open)
+    });
+    for _ in 0..2 {
+        round_trip(&mut bridge.connect(), b"started by the new cagents");
+    }
+    assert_eq!(bridge.sessions.load(Ordering::SeqCst), 2);
+}
+
 /// What an update does to a device: the daemon behind the session is another
 /// one, and the session with the window stays.
 #[test]
@@ -1125,10 +1143,9 @@ fn a_relayed_session_keeps_its_path_and_latency_on_the_stream() {
         rtt_ms: Some(80),
     };
     let bridge = Bridge::with_connector(CarrierDiagnostics::Peer(None), move |_| {
-        let mut link = device(
-            Arc::new(|| Err(Refusal::Failed("daemon unavailable".into()))),
-            false,
-        );
+        let mut link = device(Arc::new(|| {
+            Err(Refusal::Failed("daemon unavailable".into()))
+        }));
         link.diagnostics = CarrierDiagnostics::Peer(Some(connection));
         link.peer_reached = true;
         Ok(link)
@@ -1266,15 +1283,12 @@ fn connections_made_before_the_device_answers_wait_for_it() {
     let counted = opened.clone();
     let bridge = Bridge::start(move |_| {
         let counted = counted.clone();
-        device(
-            Arc::new(move || {
-                // As a daemon starting would.
-                thread::sleep(Duration::from_millis(200));
-                counted.fetch_add(1, Ordering::SeqCst);
-                echo_daemon()
-            }),
-            false,
-        )
+        device(Arc::new(move || {
+            // As a daemon starting would.
+            thread::sleep(Duration::from_millis(200));
+            counted.fetch_add(1, Ordering::SeqCst);
+            echo_daemon()
+        }))
     });
     let started = Instant::now();
     let mut streams = (0..10).map(|_| bridge.connect()).collect::<Vec<_>>();
@@ -1714,19 +1728,16 @@ fn a_device_speaking_another_version_is_left_to_a_stream_per_connection() {
 fn a_reply_sent_just_before_the_daemon_closes_arrives_whole() {
     const REPLY: usize = 1024 * 1024;
     let bridge = Bridge::start(|_| {
-        device(
-            Arc::new(|| {
-                let (ours, daemon) =
-                    UnixStream::pair().map_err(|error| Refusal::Failed(error.to_string()))?;
-                thread::spawn(move || {
-                    let mut daemon = daemon;
-                    let _ = daemon.write_all(&vec![9u8; REPLY]);
-                    // Closed entirely, not half closed.
-                });
-                Ok(ours)
-            }),
-            false,
-        )
+        device(Arc::new(|| {
+            let (ours, daemon) =
+                UnixStream::pair().map_err(|error| Refusal::Failed(error.to_string()))?;
+            thread::spawn(move || {
+                let mut daemon = daemon;
+                let _ = daemon.write_all(&vec![9u8; REPLY]);
+                // Closed entirely, not half closed.
+            });
+            Ok(ours)
+        }))
     });
     let mut stream = bridge.connect();
     // Read slowly, so the end arrives while some of the reply still waits

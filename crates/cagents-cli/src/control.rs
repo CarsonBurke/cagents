@@ -1316,6 +1316,12 @@ fn routes_to_staged_owner(command: &TopCommand) -> bool {
                     // one can archive a checkpoint that it can't decode.
                     | DaemonCommand::AbandonUpgrade { .. }
                     | DaemonCommand::Upgrade { .. }
+                    // It passes bytes to whichever daemon listens. As an
+                    // older one it would never learn of the next update.
+                    | DaemonCommand::Bridge {
+                        multiplex: true,
+                        ..
+                    }
                     | DaemonCommand::StoreSchema
                     | DaemonCommand::DowngradeStore { .. }
             }

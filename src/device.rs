@@ -1020,6 +1020,15 @@ impl std::fmt::Display for DaemonNotRunning {
     }
 }
 impl std::error::Error for DaemonNotRunning {}
+/// The command this bridge was started as leads to another version by now.
+#[derive(Debug)]
+struct BridgeReplaced;
+impl std::fmt::Display for BridgeReplaced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cagents was replaced on this device; connect again")
+    }
+}
+impl std::error::Error for BridgeReplaced {}
 pub fn daemon_absent(error: &io::Error) -> bool {
     error
         .get_ref()
@@ -3135,7 +3144,8 @@ fn bridge_daemon_socket() -> io::Result<PathBuf> {
 /// bytes; diagnostics stay on stderr. EOF detaches the UI, leaving jobs alive.
 pub fn serve_stdio() -> io::Result<()> {
     bridge_preflight()?;
-    let stream = connect_bridged_daemon()?;
+    // It lasts as long as its one connection, so it was started just now.
+    let stream = connect_bridged_daemon(|| false)?;
     // A single reader owns stdin. Use an unbuffered handle so a readiness
     // check cannot block while stdio still has bytes buffered in userspace.
     let stdin = fs::File::from(io::stdin().as_fd().try_clone_to_owned()?);
@@ -3154,8 +3164,9 @@ pub fn serve_multiplexed(carried: Option<std::os::fd::RawFd>) -> io::Result<()> 
 ///
 /// Whoever listens is the daemon, of whatever version, and what it can do for
 /// the computer at the other end is between those two. Only where nobody does
-/// is one started, by the version this bridge belongs to.
-fn connect_bridged_daemon() -> io::Result<UnixStream> {
+/// is one started, by the version this bridge belongs to; so not by one that
+/// was `replaced`, which would bring back the version before an update.
+fn connect_bridged_daemon(replaced: impl Fn() -> bool) -> io::Result<UnixStream> {
     let connect =
         |path: &Path| crate::control::connect_control_socket(path, Duration::from_secs(5));
     let path = crate::terminal::ipc::daemon_socket_path()?;
@@ -3186,6 +3197,7 @@ fn connect_bridged_daemon() -> io::Result<UnixStream> {
                 DaemonNotRunning,
             ));
         }
+        Err(_) if replaced() => return Err(io::Error::other(BridgeReplaced)),
         Err(_) => connect(&bridge_daemon_socket()?)?,
     };
     Ok(stream)
