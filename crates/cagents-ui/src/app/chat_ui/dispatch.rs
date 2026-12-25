@@ -611,7 +611,8 @@ impl Cagents {
         }
         if let Some(target) = action.mutation_target()
             && (self.chat_awaiting_admission(target.card)
-                || self.chat_start_pending(target.card)
+                || (self.chat_start_pending(target.card)
+                    && !self.page_takes_while_connecting(target.card, &action))
                 || self
                     .card_state(target.card)
                     .is_none_or(|state| !state.existence.is_open()))

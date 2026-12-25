@@ -2948,6 +2948,11 @@ impl Cagents {
         target: Target,
         pending: IdleResumeAction,
     ) -> Task<Message> {
+        if self.chat_opens_to_page(target.card) {
+            // The start it needs is already on its way.
+            self.run_once_started(target, pending, true);
+            return Task::none();
+        }
         if self.chat_start_pending(target.card) {
             return Task::none();
         }
@@ -3114,7 +3119,9 @@ impl Cagents {
         step: Option<QueuedStep>,
         latest_reader: LatestReader,
     ) -> Option<Task<Message>> {
-        if self.chat_start_pending(target.card) || self.chat_closed_elsewhere(target.card) {
+        let starting = self.chat_start_pending(target.card)
+            && !(saved_view::reads_history(&command) && self.chat_opens_to_page(target.card));
+        if starting || self.chat_closed_elsewhere(target.card) {
             return None;
         }
         if command.carries_attachments() && self.card_elsewhere(target.card) {

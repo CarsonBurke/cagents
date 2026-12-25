@@ -506,6 +506,13 @@ impl Runtime {
                     .into(),
             ));
         }
+        if fresh_available && self.disconnected {
+            return Some((
+                SendRefusal::ConversationUnavailable,
+                "The saved chat did not load, so it can't take messages. Start a new chat above to take your message along."
+                    .into(),
+            ));
+        }
         if self.can_send_after_idle_resume()
             || self.sends_by_reconnecting()
             || self.sends_by_resuming_saved()

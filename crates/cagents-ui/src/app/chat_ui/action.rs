@@ -1605,6 +1605,34 @@ impl Action {
         }
     }
 
+    /// Whether this only moves the reader through the conversation, for which
+    /// its saved page does.
+    pub(super) fn reads_page(&self) -> bool {
+        match self {
+            Self::Scrolled(..) | Self::RetryEarlierHistory(_) => true,
+            Self::Command(_, command) => saved_view::reads_history(command),
+            _ => false,
+        }
+    }
+
+    /// Whether this only changes what is written in the composer, which waits
+    /// for nothing of the agent's.
+    pub(super) fn writes_draft(&self) -> bool {
+        match self {
+            Self::Composer(_, action) => action.is_edit(),
+            Self::ComposerUndo(..)
+            | Self::Complete(..)
+            | Self::Attach(_)
+            | Self::Paste(_)
+            | Self::Dropped(..)
+            | Self::RemoveAttachment(..)
+            | Self::Quote(..)
+            | Self::QuoteWords(..)
+            | Self::RemoveQuote(..) => true,
+            _ => false,
+        }
+    }
+
     /// The chat whose draft the person changes with this, or whose request
     /// they answer.
     pub(super) fn writes_or_answers(&self) -> Option<Target> {
