@@ -754,6 +754,12 @@ files couldn't all be written, or you cancelled, Git removes the folder and keep
 the branch it made; the message says so, and creating the worktree again uses
 that branch.
 
+For a pull request, check it out again, also after a restart. Cagents finishes
+what Git had begun and opens the worktree, with your own files in it kept, or
+names the folder or files in the way and what to do. A file that you deleted
+there comes back if the pull request changes it and Cagents has to finish the
+update.
+
 ## Linear tickets from the CLI
 
 `cagents linear` reads and updates tickets directly through Linear's GraphQL
