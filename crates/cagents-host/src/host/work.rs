@@ -2242,6 +2242,10 @@ impl Handle {
         if first {
             // The forge needs a checkout to resolve the repository from.
             self.0.forge.notify();
+            // What GitHub had when a daemon last ran now has its branches.
+            if let Some(host) = self.0.host.upgrade() {
+                super::automations::merges::listing_changed(&host);
+            }
         }
         // New plans for the watcher, and changes that waited for this scan.
         self.0.scanner.notify();

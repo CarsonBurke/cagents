@@ -85,7 +85,7 @@ pub(in crate::host) fn automations_changed(host: &SharedHost) {
     }
 }
 
-/// Tells it that a project's pull requests were read anew, whatever it waits
+/// Tells it that a project's pull requests are known anew, whatever it waits
 /// for: one may be of work in the steward queue.
 pub(in crate::host) fn listing_changed(host: &SharedHost) {
     automations_changed(host);

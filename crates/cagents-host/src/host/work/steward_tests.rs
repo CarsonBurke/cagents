@@ -5,12 +5,12 @@ use super::{
     *,
 };
 use crate::{
-    agent_execution::Authority,
+    agent_execution::{Authority, mailbox::Seal},
     candidates::{
         items::ItemRef,
         steward::{Mode, Queue, Request, State},
     },
-    host::{automations::merges, candidates::steward::process},
+    host::{agent_execution::mailbox::Courier, automations::merges, candidates::steward::process},
     terminal_ipc::ProtocolError,
     work::ItemKey,
 };
@@ -73,7 +73,7 @@ fn only_work_that_an_open_project_shows_is_marked() {
 /// Nobody has to read the queue for it: the pull request's page would offer to
 /// queue the work again until then.
 #[test]
-fn a_pull_request_opened_by_a_run_is_noted_as_github_is_read() {
+fn the_pull_request_a_run_opened_last_is_noted_as_github_is_read() {
     let daemon = Daemon::new();
     let repository = daemon.repository();
     list(&daemon.work, &repository, Vec::new());
@@ -95,6 +95,10 @@ fn a_pull_request_opened_by_a_run_is_noted_as_github_is_read() {
         let queue = registry.lock().unwrap().steward_queue().unwrap();
         queue.entries[0].item.pull_request.clone()
     };
+    // Without one, the watcher heeds the update lock of whoever runs the test.
+    let seal = Arc::new(Seal::new([7; 32]));
+    daemon.host.services().set_mailbox_seal(Some(seal));
+    let _courier = Courier::start(&daemon.host).unwrap();
     let _watching = merges::start(&daemon.host).unwrap();
     assert_eq!(noted(), None);
 
@@ -104,20 +108,24 @@ fn a_pull_request_opened_by_a_run_is_noted_as_github_is_read() {
             .as_ref()
             .unwrap(),
     );
-    listing.pull_requests = vec![unmerged(9, "me", "fix/login")];
-    daemon
-        .work
-        .forge_tick(&mut tickets::Memory::default(), |_, _, _, _| {
-            forge::Outcome::Synced(listing.clone())
-        });
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while noted().is_none() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
+    for number in [9, 10] {
+        listing.pull_requests = vec![unmerged(number, "me", "fix/login")];
+        let mut shared = daemon.work.shared();
+        let tracked = shared.projects.get_mut(&repository).unwrap();
+        tracked.poll_requested = true;
+        drop(shared);
+        daemon
+            .work
+            .forge_tick(&mut tickets::Memory::default(), |_, _, _, _| {
+                forge::Outcome::Synced(listing.clone())
+            });
+        let address = format!("https://github.com/me/repo/pull/{number}");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while noted().as_ref() != Some(&address) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(noted(), Some(address));
     }
-    assert_eq!(
-        noted().as_deref(),
-        Some("https://github.com/me/repo/pull/9")
-    );
 }
 
 #[test]

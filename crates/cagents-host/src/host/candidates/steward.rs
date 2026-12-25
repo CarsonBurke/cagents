@@ -61,7 +61,6 @@ pub(in crate::host) fn process(
                 .map_err(invalid)?;
         }
     }
-    steward::note_opened(host, now_ms()).map_err(invalid)?;
     registry().steward_queue().map_err(invalid)
 }
 

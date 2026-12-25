@@ -178,20 +178,20 @@ pub(super) fn tick(
 }
 
 /// Has each item that was marked without a pull request, and that a run has or
-/// had within the last day, known by the one opened from its branch since. It
-/// is then found from the pull request's own page too, rather than offered
-/// there to be queued again. Only what the Work board already knows is used:
-/// nothing is waited for or read again.
-pub(in crate::host) fn note_opened(host: &SharedHost, now_ms: u64) -> Result<(), String> {
+/// had within the last day, known by the one open from its branch since, or by
+/// another that took that one's place. It is then found from the pull request's
+/// own page too, rather than offered there to be queued again. Only what the
+/// Work board already knows is used: nothing is waited for or read again.
+fn note_opened(host: &SharedHost, now_ms: u64) -> Result<(), String> {
     const DAY_MS: u64 = 24 * 60 * 60 * 1000;
     let Some(work) = host.services().work() else {
         return Ok(());
     };
     let registry = agent_execution::registry(host)?;
     let registry = || registry.lock().unwrap_or_else(|p| p.into_inner());
-    let unopened = registry().steward_items_unopened(now_ms.saturating_sub(DAY_MS))?;
+    let items = registry().steward_items_to_note(now_ms.saturating_sub(DAY_MS))?;
     let mut boards = BTreeMap::new();
-    for (id, item) in &unopened {
+    for (id, item) in &items {
         let board = boards
             .entry(&item.project)
             .or_insert_with(|| work.as_it_stands(host, &item.project).ok());
@@ -202,10 +202,15 @@ pub(in crate::host) fn note_opened(host: &SharedHost, now_ms: u64) -> Result<(),
     Ok(())
 }
 
-/// The address of the open pull request from the branch `item` names. One that
-/// is over may be of earlier work on a branch of that name.
+/// The address of the open pull request from the branch `item` names, whichever
+/// it was known by before. One that is over may be of earlier work on a branch
+/// of that name.
 fn opened(board: &Board, item: &ItemRef) -> Option<String> {
-    let shown = find(&board.items, item)?.pull_request.as_ref()?;
+    let branch = ItemRef {
+        pull_request: None,
+        ..item.clone()
+    };
+    let shown = find(&board.items, &branch)?.pull_request.as_ref()?;
     (shown.state == PullRequestState::Open).then(|| shown.url.clone())
 }
 

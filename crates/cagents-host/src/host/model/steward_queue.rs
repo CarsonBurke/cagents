@@ -790,8 +790,10 @@ impl Registry {
     }
 
     /// The items marked without a pull request that a run has, or had until
-    /// `since_ms` or later.
-    pub(crate) fn steward_items_unopened(
+    /// `since_ms` or later, with the one [`steward_item_opened`] noted.
+    ///
+    /// [`steward_item_opened`]: Self::steward_item_opened
+    pub(crate) fn steward_items_to_note(
         &self,
         since_ms: u64,
     ) -> Result<Vec<(Uuid, ItemRef)>, String> {
@@ -800,7 +802,8 @@ impl Registry {
             .prepare_cached(
                 "SELECT id, item FROM automation_steward_queue
                      WHERE firing IS NOT NULL AND (finished_ms IS NULL OR finished_ms >= ?1)
-                       AND json_extract(item, '$.pull_request') IS NULL",
+                       AND (json_extract(item, '$.pull_request') IS NULL
+                            OR json_extract(item, '$.noted') IS NOT NULL)",
             )
             .and_then(|mut query| {
                 query
@@ -820,12 +823,19 @@ impl Registry {
     }
 
     /// Has an item marked by its branch, and since taken by a run, known by the
-    /// pull request opened from it as well.
+    /// pull request opened from it as well. `noted` in its record tells that
+    /// from one the person marked, which stays; another may take its place.
+    /// One that is in the queue by itself is left to its own item.
     pub(crate) fn steward_item_opened(&mut self, id: Uuid, address: &str) -> Result<(), String> {
         self.db
             .execute(
-                "UPDATE automation_steward_queue SET item = json_set(item, '$.pull_request', ?2)
-                     WHERE id = ?1 AND json_extract(item, '$.pull_request') IS NULL",
+                "UPDATE automation_steward_queue
+                     SET item = json_set(item, '$.pull_request', ?2, '$.noted', json('true'))
+                     WHERE id = ?1
+                       AND (json_extract(item, '$.pull_request') IS NULL
+                            OR json_extract(item, '$.noted') IS NOT NULL)
+                       AND NOT EXISTS(SELECT 1 FROM automation_steward_queue
+                           WHERE json_extract(item, '$.pull_request') = ?2)",
                 params![id.to_string(), address],
             )
             .map(drop)

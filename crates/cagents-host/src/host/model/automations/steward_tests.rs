@@ -608,40 +608,58 @@ mod steward {
         queue.mark(&["a", "b"], Mode::Soft);
         let claim = queue.take();
         let id = queue.entry("a").id;
-        let unopened = |queue: &Queue, since| {
-            let items = queue.registry.steward_items_unopened(since).unwrap();
+        let to_note = |queue: &Queue, since| {
+            let items = queue.registry.steward_items_to_note(since).unwrap();
             items.into_iter().map(|(id, _)| id).collect::<Vec<_>>()
         };
         assert_eq!(
-            unopened(&queue, queue.now + 1_000),
+            to_note(&queue, queue.now + 1_000),
             [id],
             "not one that waits"
         );
         placement_finish(&mut queue.registry, claim, queue.now + 1);
         let finished = queue.entry("a").finished_at_unix_ms.unwrap();
-        assert_eq!(unopened(&queue, finished), [id]);
-        assert!(unopened(&queue, finished + 1).is_empty());
+        assert_eq!(to_note(&queue, finished), [id]);
+        assert!(to_note(&queue, finished + 1).is_empty());
         let address = "https://github.com/o/r/pull/7";
         queue.registry.steward_item_opened(id, address).unwrap();
-        assert!(unopened(&queue, finished).is_empty());
+        assert_eq!(to_note(&queue, finished), [id], "another may follow it");
     }
 
     #[test]
     fn an_item_marked_by_its_branch_is_found_by_the_pull_request_opened_from_it() {
         let mut queue = Queue::new(1);
+        let [first, second, third] =
+            [7, 8, 9].map(|number| format!("https://github.com/o/r/pull/{number}"));
         queue.mark(&["a"], Mode::Soft);
-        let id = queue.entry("a").id;
-        for address in [
-            "https://github.com/o/r/pull/7",
-            "https://github.com/o/r/pull/8",
-        ] {
-            queue.registry.steward_item_opened(id, address).unwrap();
+        let marked = ItemRef {
+            pull_request: Some(third.clone()),
+            ..queue.item("b")
+        };
+        queue
+            .registry
+            .mark_for_steward(&[marked], Mode::Soft, queue.now)
+            .unwrap();
+        let ids: Vec<_> = {
+            let entries = queue.registry.steward_queue().unwrap().entries;
+            entries.iter().map(|entry| entry.id).collect()
+        };
+        let known = |queue: &Queue| -> Vec<_> {
+            let entries = queue.registry.steward_queue().unwrap().entries;
+            let known = |entry: Entry| entry.item.pull_request;
+            entries.into_iter().map(known).collect()
+        };
+        for address in [&first, &second] {
+            queue.registry.steward_item_opened(ids[0], address).unwrap();
+            let expected = [Some(address.clone()), Some(third.clone())];
+            assert_eq!(known(&queue), expected, "the newer one takes its place");
         }
-        let entries = queue.registry.steward_queue().unwrap().entries;
+        queue.registry.steward_item_opened(ids[1], &first).unwrap();
+        queue.registry.steward_item_opened(ids[0], &third).unwrap();
         assert_eq!(
-            entries[0].item.pull_request.as_deref(),
-            Some("https://github.com/o/r/pull/7"),
-            "the first one stays"
+            known(&queue),
+            [Some(second), Some(third)],
+            "what the person marked stays, and stays one item"
         );
     }
 

@@ -199,6 +199,9 @@ fn a_pull_request_that_may_have_merged_since_it_was_read_waits_but_a_branch_does
 fn only_an_open_pull_request_is_taken_for_the_one_a_run_opened() {
     let marked = waiting("fix", None).item;
     let known = |state| opened(&board(vec![card("fix", state)]), &marked);
+    let noted = waiting("fix", Some("https://github.com/o/r/pull/6")).item;
+    let open = board(vec![card("fix", Some(PullRequestState::Open))]);
+    assert_eq!(opened(&open, &noted).as_deref(), Some(ADDRESS));
     assert_eq!(
         known(Some(PullRequestState::Open)).as_deref(),
         Some(ADDRESS)
