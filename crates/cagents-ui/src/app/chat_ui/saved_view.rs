@@ -275,11 +275,9 @@ impl Cagents {
             .partition(|(target, _)| self.page_waits_for_attachments(*target));
         self.chat_ui.held_ready = held;
         (!free.is_empty()).then(|| {
-            Task::batch(
-                free.into_iter().map(|(target, ready)| {
-                    Task::done(Message::ChatUi(Action::Ready(target, ready)))
-                }),
-            )
+            Task::batch(free.into_iter().map(|(target, ready)| {
+                cosmic::task::message(Message::ChatUi(Action::Ready(target, ready)))
+            }))
         })
     }
 
