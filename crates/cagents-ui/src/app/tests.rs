@@ -141,20 +141,6 @@ fn empty_workspace_new_terminal_uses_the_presented_starting_directory() {
 }
 
 #[test]
-fn update_prepare_vetoes_dirty_editor_without_closing_or_freezing() {
-    let (mut app, card) = dirty_repository_app();
-    let (response, receiver) = std::sync::mpsc::sync_channel(1);
-    let _ = app.update(Message::UiUpdate(instance::UiUpdateRequest {
-        action: instance::UiUpdateAction::Prepare,
-        response,
-    }));
-    assert!(receiver.try_recv().unwrap().starts_with("error:"));
-    assert!(!app.window_exit.update_prepared);
-    assert!(app.cards.contains_key(&card));
-    assert!(app.dialogs.dirty_repository_close.is_none());
-}
-
-#[test]
 fn cancelled_update_unfreezes_the_existing_window() {
     let mut app = context_inspector_test_app(true);
     app.window_exit.update_prepared = true;
@@ -1851,12 +1837,14 @@ async fn automation_draft_window_close_keeps_work_and_restarts_close_after_disca
     drop(app.update(reply));
     assert!(app.window_exit.exit.is_some());
 }
-/// An update restarts every window, so it waits for what is written only in
-/// one, wherever it was started.
+/// An update restarts every window, and each comes back with what was written
+/// in its forms. It waits only for one that is just being saved, which would
+/// come back as if it weren't.
 #[test]
-fn an_update_waits_for_automation_and_command_drafts() {
-    use crate::automation_ui;
-    let mut app = context_inspector_test_app(false);
+fn an_update_keeps_automation_and_command_drafts() {
+    use crate::{automation_ui, command_ui as pane_ui};
+    use cosmic::widget::text_editor;
+    let storage = tempfile::tempdir().unwrap();
     let prepare = |app: &mut Cagents| {
         let (response, answer) = std::sync::mpsc::sync_channel(1);
         drop(app.update(Message::UiUpdate(instance::UiUpdateRequest {
@@ -1865,15 +1853,55 @@ fn an_update_waits_for_automation_and_command_drafts() {
         })));
         answer.try_recv().ok()
     };
-    app.automation_ui.update(automation_ui::Action::New);
-    assert!(app.window_update_blocker().is_none(), "nothing typed yet");
-    app.automation_ui.update(automation_ui::Action::Field(
-        automation_ui::Field::Name,
-        "Unsaved automation".into(),
-    ));
+    let pane = |action| Message::Commands(command_ui::Action::Pane(action));
+    let write = |app: &mut Cagents| {
+        drop(app.update(Message::AutomationUi(automation_ui::Action::New)));
+        drop(
+            app.update(Message::AutomationUi(automation_ui::Action::Field(
+                automation_ui::Field::Name,
+                "Unsaved automation".into(),
+            ))),
+        );
+        drop(app.update(pane(pane_ui::Action::New)));
+        drop(app.update(pane(pane_ui::Action::Field(
+            pane_ui::Field::Name,
+            "Unsaved command".into(),
+        ))));
+    };
+
+    let mut app = context_inspector_test_app(false);
+    window_close::attach_writer(&mut app, storage.path());
+    write(&mut app);
+    assert_eq!(app.window_update_blocker(), None);
+    assert_eq!(prepare(&mut app), None, "nothing refuses it");
+    assert!(app.window_exit.update_prepared);
+    let kept = app.persistent_workspace().unsent_text.clone();
+    assert_eq!(
+        kept.automations
+            .iter()
+            .map(|draft| draft.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Unsaved automation"]
+    );
+    assert_eq!(
+        kept.commands
+            .iter()
+            .map(|draft| draft.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Unsaved command"]
+    );
+
+    let mut app = context_inspector_test_app(false);
+    write(&mut app);
+    drop(
+        app.update(pane(pane_ui::Action::Prompt(text_editor::Action::Edit(
+            text_editor::Edit::Paste(Arc::new("Summarize it".into())),
+        )))),
+    );
+    drop(app.update(pane(pane_ui::Action::Save)));
     let answer = prepare(&mut app).expect("the update hears why it waits");
     assert!(
-        answer.contains("automation has unsaved changes"),
+        answer.contains("Wait for the command save to finish."),
         "{answer}"
     );
     // The update asks twice a second; the window says it once.
@@ -1886,16 +1914,6 @@ fn an_update_waits_for_automation_and_command_drafts() {
         .map(|entry| entry.repeats)
         .collect::<Vec<_>>();
     assert_eq!(waiting, [1]);
-    assert!(app.automation_ui.discard_draft_before_close());
-
-    let pane = |action| Message::Commands(command_ui::Action::Pane(action));
-    drop(app.update(pane(crate::command_ui::Action::New)));
-    drop(app.update(pane(crate::command_ui::Action::Field(
-        crate::command_ui::Field::Name,
-        "Unsaved command".into(),
-    ))));
-    let answer = prepare(&mut app).expect("the update hears why it waits");
-    assert!(answer.contains("command has unsaved changes"), "{answer}");
 }
 #[test]
 fn automation_draft_window_close_rejects_discard_from_an_older_prompt() {
@@ -6696,7 +6714,7 @@ fn new_tab_menu_keys_step_from_the_row_the_keyboard_is_on() {
     let open = app.update(Message::ChromeUi(chrome_ui::Action::ToggleNewTab));
     frames.settle(&mut app, open);
     let rows: Vec<_> = chrome_ui::new_tab_choices()
-        .map(|(_, _, _, id)| widget::Id::new(id))
+        .map(|(_, _, id)| widget::Id::new(id))
         .collect();
     assert_eq!(frames.focused.as_ref(), Some(&rows[0]));
     frames.press(&mut app, Named::ArrowDown);
@@ -6722,7 +6740,7 @@ fn new_tab_menu_keys_step_from_the_row_the_keyboard_is_on() {
     assert_eq!(app.chrome_ui.open_popup(), Some(chrome_ui::Popup::NewTab));
     assert_eq!(frames.focused.as_ref(), Some(&rows[3]));
     assert!(
-        app.notices.is_empty(),
+        app.status.is_none() && app.notices.is_empty(),
         "pressing Enter on unavailable Editor must not flash a warning notice"
     );
     assert!(app.workspace.cards().is_empty());
@@ -6777,6 +6795,10 @@ fn new_tab_editor_opens_where_a_new_terminal_would() {
 
     launch_editor(&mut app, &mut frames);
     assert_eq!(app.workspace.order().collect::<Vec<_>>(), vec![opener]);
+    assert!(
+        app.status.is_none(),
+        "update drains the unavailable-editor status warning into notices"
+    );
     assert!(
         app.notices
             .entries
@@ -7660,15 +7682,26 @@ fn content_stays_out_of_the_resize_border_of_a_free_right_edge() {
 
     // A maximized or fullscreen window has no border at all, whether the
     // Wayland state or the backend query reports it.
-    let maximized =
-        window_edge_message(&state(WindowState::MAXIMIZED), main).expect("window state event");
-    let _ = app.update(maximized);
+    let _ = app.update(
+        window_edge_message(&state(WindowState::MAXIMIZED), main).expect("window state event"),
+    );
     assert_eq!(app.window_edge_inset(), 0.0);
-    let _ = app.update(Message::WindowFilled(main, false));
+    let filled = |window, maximized| Message::WindowFilled {
+        window,
+        fill: window_lifecycle::WindowFill {
+            maximized,
+            fullscreen: false,
+        },
+        asked_at: None,
+    };
+    // An answer the state has overtaken.
+    let _ = app.update(filled(main, false));
+    assert_eq!(app.window_edge_inset(), 0.0);
+    app.window_geometry = Default::default();
     assert_eq!(app.window_edge_inset(), design::WINDOW_RESIZE_BORDER);
-    let _ = app.update(Message::WindowFilled(window::Id::unique(), true));
+    let _ = app.update(filled(window::Id::unique(), true));
     assert_eq!(app.window_edge_inset(), design::WINDOW_RESIZE_BORDER);
-    let _ = app.update(Message::WindowFilled(main, true));
+    let _ = app.update(filled(main, true));
     assert_eq!(app.window_edge_inset(), 0.0);
     assert!(window_edge_message(&iced::Event::Window(window::Event::Focused), main).is_none());
 }
@@ -11193,6 +11226,7 @@ fn one_unreadable_project_keeps_every_other_project_listed() {
         github: GitHubAvailability::NotAssociated,
         review_binding: None,
         head_repositories: HashMap::new(),
+        default_remote: None,
     };
 
     // The failure lands last on purpose. A failure followed by a success
@@ -13359,6 +13393,254 @@ mod repository_clone_navigation {
         );
     }
 
+    /// A mounted diff pane on Worktree B whose own inspector is closed stays
+    /// live in `inspector_sources` while Worktree A is focused/primary, keeps
+    /// its Stage button and file stepper, targets Worktree B when staging,
+    /// reloads Worktree B on save and git-watch changes (even with all
+    /// inspectors closed), and evicts Worktree B once it leaves diff mode.
+    #[tokio::test]
+    async fn mounted_diff_pane_with_closed_inspector_stays_live_and_reloads_when_another_worktree_is_primary()
+     {
+        let fixture_a = Fixture::new().await;
+        let fixture_b = Fixture::new().await;
+        for name in ["current.txt", "other.txt"] {
+            std::fs::write(fixture_b.root.join(name), "changed\n").unwrap();
+        }
+        std::fs::write(fixture_b.root.join("new.txt"), "untracked\n").unwrap();
+
+        let (mut app, diff_pane) = fixture_b.app(false, false).await;
+        let project = runtime(&app, diff_pane).descriptor.project;
+
+        let mut pane_a = terminal_card_state();
+        pane_a.width_fraction = 0.5;
+        if let CardKind::Terminal(session) = &mut pane_a.kind {
+            session.launch.working_directory = fixture_a.root.clone();
+        }
+        let pane_a_id = pane_a.id;
+        let mut pane_b = app.card_state(diff_pane).unwrap().clone();
+        pane_b.width_fraction = 0.5;
+        install_workspace(&mut app, [pane_a, pane_b], Some(diff_pane));
+        app.cards.insert(pane_a_id, CardRuntime::Loading);
+        app.index_cards();
+        drop(app.workspace.resize_viewport(1800.0));
+
+        app.sidebar_model = SidebarModel::ready(
+            sidebar::SidebarMode::Expanded,
+            vec![SidebarProject::new(
+                project,
+                RepositoryId::new(),
+                "two worktrees".into(),
+                fixture_a.root.join(".git"),
+                vec![
+                    SidebarWorktree::from_durable(
+                        WorktreeId::new(),
+                        fixture_a.root.clone(),
+                        Some("main".into()),
+                    ),
+                    SidebarWorktree::from_durable(
+                        WorktreeId::new(),
+                        fixture_b.root.clone(),
+                        Some("feature".into()),
+                    ),
+                ],
+                Vec::new(),
+            )],
+        );
+        let key_a = app.sidebar_model.worktree_at(&fixture_a.root).unwrap();
+        let key_b = app.sidebar_model.worktree_at(&fixture_b.root).unwrap();
+
+        // Open Worktree A's inspector and keep diff_pane's inspector CLOSED.
+        app.context_sections
+            .set_open(context_sections::Section::Workspace, true);
+        app.open_pane_inspector_now(pane_a_id);
+        drop(app.workspace.focus(diff_pane));
+        app.sync_pane_inspectors();
+        drop(app.rebind_source_control());
+
+        let snap_a = snapshot(&fixture_a);
+        let snap_b = snapshot(&fixture_b);
+        app.sidebar_model.source_control = Some(SourceControlModel::ready(key_b.clone(), &snap_b));
+        let task = open_change(&mut app, &key_b, "current.txt", ChangeArea::Unstaged);
+        settle(&mut app, task).await;
+        assert_shows(&app, diff_pane, "current.txt", &DiffBasis::IndexToWorktree);
+
+        // Move focus to Pane 1 (Worktree A) so Worktree A becomes primary while
+        // diff_pane's inspector remains CLOSED.
+        drop(app.workspace.focus(pane_a_id));
+        app.sync_pane_inspectors();
+        drop(app.rebind_source_control());
+
+        assert!(!app.pane_inspectors.is_open(diff_pane));
+        assert_eq!(app.sidebar_state.active_worktree(), Some(&key_a));
+        assert!(
+            app.inspector_sources.entries.contains_key(&key_b),
+            "a mounted diff pane keeps its worktree in inspector_sources even when its inspector is closed"
+        );
+
+        let secondary_gen = app.inspector_sources.next_generation();
+        app.sidebar_model.source_control = Some(SourceControlModel::ready(key_a.clone(), &snap_a));
+        app.inspector_sources.entries.insert(
+            key_b.clone(),
+            source_control_ui::SecondarySource {
+                model: SourceControlModel::ready(key_b.clone(), &snap_b),
+                generation: secondary_gen,
+                cancel: None,
+                dirty: false,
+            },
+        );
+
+        let chords = crate::shortcut_hints::EditorChords::default();
+        assert!(app.finishes_file(diff_pane));
+        let review = app.diff_review(diff_pane, &chords);
+        assert!(
+            matches!(
+                review
+                    .action
+                    .as_ref()
+                    .and_then(|action| action.message.as_ref()),
+                Some(Message::ReviewFinishFile { card }) if *card == diff_pane
+            ),
+            "visible diff pane keeps its Stage button while another worktree is primary"
+        );
+        assert_eq!(review.stepper.as_ref().unwrap().position, "1 of 2 unstaged");
+
+        async fn finish(app: &mut Cagents, task: Task<Message>) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let mut pending = VecDeque::from([task]);
+                while let Some(task) = pending.pop_front() {
+                    let Some(mut stream) = iced::runtime::task::into_stream(task) else {
+                        continue;
+                    };
+                    while let Some(action) = stream.next().await {
+                        if let iced::runtime::Action::Output(cosmic::Action::App(
+                            message @ (Message::Repository(_)
+                            | Message::SourceControlMutated { .. }),
+                        )) = action
+                        {
+                            pending.push_back(app.update(message));
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("the stage and the loads it starts finish");
+        }
+
+        // Clicking Stage on diff_pane while Worktree A is primary stages
+        // current.txt in Worktree B (not Worktree A) and advances to other.txt.
+        let task = app.update(Message::ReviewFinishFile { card: diff_pane });
+        finish(&mut app, task).await;
+        assert_eq!(
+            git(&fixture_b, &["diff", "--cached", "--name-only"]),
+            "current.txt"
+        );
+        assert!(git(&fixture_a, &["diff", "--cached", "--name-only"]).is_empty());
+        assert_shows(&app, diff_pane, "other.txt", &DiffBasis::IndexToWorktree);
+
+        // Edit other.txt and return to diff view, then re-focus Pane 1 so
+        // Worktree A is primary again (diff_pane inspector still closed).
+        // Saving in diff_pane must reload only Worktree B's secondary source
+        // control.
+        edit_in_editor(&mut app, diff_pane).await;
+        let task = app.update(Message::Repository(RepositoryAction::ApplySourceSurface {
+            card: diff_pane,
+            diff: true,
+        }));
+        settle(&mut app, task).await;
+        assert!(runtime(&app, diff_pane).shows_diff());
+        assert!(runtime(&app, diff_pane).is_dirty());
+
+        drop(app.workspace.focus(pane_a_id));
+        app.sync_pane_inspectors();
+        drop(app.rebind_source_control());
+        assert!(!app.pane_inspectors.is_open(diff_pane));
+        assert_eq!(app.sidebar_state.active_worktree(), Some(&key_a));
+        assert!(app.inspector_sources.entries.contains_key(&key_b));
+
+        let secondary_gen = app.inspector_sources.next_generation();
+        app.sidebar_model.source_control = Some(SourceControlModel::ready(key_a.clone(), &snap_a));
+        app.inspector_sources.entries.insert(
+            key_b.clone(),
+            source_control_ui::SecondarySource {
+                model: SourceControlModel::ready(key_b.clone(), &snapshot(&fixture_b)),
+                generation: secondary_gen,
+                cancel: None,
+                dirty: false,
+            },
+        );
+        let primary_gen = app.refresh_ui.source_generation;
+
+        let save = app.update(Message::Repository(RepositoryAction::Save {
+            card: diff_pane,
+            overwrite: false,
+        }));
+        settle(&mut app, save).await;
+        assert!(!runtime(&app, diff_pane).is_dirty());
+        let entry = &app.inspector_sources.entries[&key_b];
+        assert!(
+            entry.generation > secondary_gen && entry.model.is_reloading(),
+            "saving in a mounted diff pane reloads its secondary source control"
+        );
+        assert_eq!(
+            app.refresh_ui.source_generation, primary_gen,
+            "saving in Worktree B must not reload primary Worktree A"
+        );
+
+        // Close Pane 1's inspector too so no inspector is open at all; git
+        // watch changes still mark and reload Worktree B for the mounted diff.
+        drop(app.set_pane_inspector_open(pane_a_id, false));
+        app.settle_pane_inspectors();
+        app.sync_pane_inspectors();
+        drop(app.rebind_source_control());
+        assert!(app.workspace_view_shown().is_none());
+        assert!(app.inspector_sources.entries.contains_key(&key_b));
+        let watch_gen = app.inspector_sources.next_generation();
+        app.inspector_sources.entries.insert(
+            key_b.clone(),
+            source_control_ui::SecondarySource {
+                model: SourceControlModel::ready(key_b.clone(), &snapshot(&fixture_b)),
+                generation: watch_gen,
+                cancel: None,
+                dirty: false,
+            },
+        );
+        let primary_gen_before_watch = app.refresh_ui.source_generation;
+        let change = crate::git_watch::Change {
+            worktrees: std::collections::BTreeSet::from([key_b.worktree_id]),
+            ..Default::default()
+        };
+        assert_eq!(
+            app.mark_secondary_inspector_watch_changes(key_b.project_id, &change),
+            Some(false)
+        );
+        assert!(app.inspector_sources.entries[&key_b].dirty);
+        app.refresh_ui.source_reload.owe(Instant::now(), false);
+        let due = app.refresh_ui.source_reload.due().unwrap();
+        drop(app.update_refresh(refresh_ui::Action::SourceReload(due)));
+        let entry = &app.inspector_sources.entries[&key_b];
+        assert!(
+            entry.generation > watch_gen && entry.cancel.is_some(),
+            "watch reload refreshes the mounted diff pane even with all inspectors closed"
+        );
+        assert_eq!(
+            app.refresh_ui.source_generation, primary_gen_before_watch,
+            "watch reload for Worktree B must not reload primary Worktree A"
+        );
+
+        // Leaving diff mode with inspector closed evicts Worktree B from
+        // inspector_sources.
+        let task = app.update(Message::Repository(RepositoryAction::ApplySourceSurface {
+            card: diff_pane,
+            diff: false,
+        }));
+        settle(&mut app, task).await;
+        assert!(!runtime(&app, diff_pane).shows_diff());
+        assert!(
+            !app.inspector_sources.entries.contains_key(&key_b),
+            "closing diff mode with inspector closed evicts the secondary entry"
+        );
+    }
+
     /// The palette goes to the line a query names, and back undoes it.
     #[tokio::test]
     async fn a_line_named_in_the_palette_is_gone_to_and_back_from() {
@@ -13887,7 +14169,7 @@ mod repository_clone_lsp_ownership {
     include!("repository_clone_lsp_ownership_tests.rs");
 }
 
-mod navigation_saves {
+pub(super) mod navigation_saves {
     include!("navigation_save_tests.rs");
 }
 
@@ -14504,28 +14786,65 @@ fn lsp_state(app: &mut Cagents, card: CardId) -> &mut LspInspectorState {
     app.lsp_ui.contexts.entry(card).or_default()
 }
 
-#[tokio::test]
-async fn duplicate_editor_can_attach_after_its_language_server_owner_closes() {
+/// Language tools for Rust from a program that isn't in `directory`.
+fn absent_server(directory: &Path) -> LspManager {
     use crate::settings::{LanguageServerLanguage, LanguageServerSettings};
-    let directory = tempfile::tempdir().unwrap();
-    let mut app = lsp_test_app();
-    app.lsp_ui.manager = LspManager::new(vec![LanguageServerSettings {
+    LspManager::new(vec![LanguageServerSettings {
         id: "fixture".into(),
         languages: vec![LanguageServerLanguage {
             language_id: "rust".into(),
             extensions: vec!["rs".into()],
         }],
-        command: vec![
-            directory
-                .path()
-                .join("absent-server")
-                .to_str()
-                .unwrap()
-                .into(),
-        ],
+        command: vec![directory.join("absent-server").to_str().unwrap().into()],
         root_markers: Vec::new(),
         initialization_options: None,
-    }]);
+    }])
+}
+
+/// A server that is still missing fails again at once, with the same words.
+#[tokio::test]
+async fn a_retry_that_finds_the_server_still_missing_shows_that_it_ran() {
+    async fn failure(app: &mut Cagents, card: CardId) -> String {
+        let events = app.lsp_ui.manager.events();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !matches!(
+                app.lsp_context(card).unwrap().status,
+                Some(LspStatus::Missing { .. } | LspStatus::Unavailable { .. })
+            ) {
+                app.apply_lsp_event(events.recv().await.unwrap());
+            }
+        })
+        .await
+        .unwrap();
+        let lines = crate::inspector::status_lines(card, app.lsp_context(card).unwrap());
+        lines[0].summary.clone()
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = lsp_test_app();
+    app.lsp_ui.manager = absent_server(directory.path());
+    let card = repository_card(&mut app, "/repo");
+    let (runtime, _) = RepositoryRuntime::open_fixture(card, "shared.rs", "fn main() {}\n");
+    app.cards
+        .insert(card, CardRuntime::Repository(Box::new(runtime)));
+    drop(app.drain_lsp_intents(card));
+
+    let first = failure(&mut app, card).await;
+    for tried in ["Retried", "Retried 2 times"] {
+        drop(app.update_lsp(InspectorAction::RestartLanguageServer(card)));
+        assert_eq!(
+            app.lsp_context(card).unwrap().status,
+            Some(LspStatus::Starting)
+        );
+        assert_eq!(failure(&mut app, card).await, format!("{tried}: {first}"));
+    }
+    app.close_lsp_document(card);
+}
+
+#[tokio::test]
+async fn duplicate_editor_can_attach_after_its_language_server_owner_closes() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = lsp_test_app();
+    app.lsp_ui.manager = absent_server(directory.path());
     let first = repository_card(&mut app, "/repo");
     let second = repository_card(&mut app, "/repo");
     for card in [first, second] {
@@ -14543,6 +14862,14 @@ async fn duplicate_editor_can_attach_after_its_language_server_owner_closes() {
         app.lsp_context(second).unwrap().status,
         Some(LspStatus::Unavailable { .. })
     ));
+
+    // Still open there: each Retry fails the same way, and says that it ran.
+    for tried in ["Retried: ", "Retried 2 times: "] {
+        drop(app.update_lsp(InspectorAction::RestartLanguageServer(second)));
+        assert!(app.lsp_ui.contexts[&second].blocked_by_other_buffer);
+        let lines = crate::inspector::status_lines(second, app.lsp_context(second).unwrap());
+        assert!(lines[0].summary.starts_with(tried), "{lines:?}");
+    }
 
     app.close_lsp_document(first);
     assert_eq!(app.lsp_ui.manager.document_version(original), None);
@@ -18860,6 +19187,8 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         chrome_ui: chrome_ui::State::default(),
         pull_request_inspector: pull_request_ui::State::default(),
         pull_request_memory: Default::default(),
+        carried: Default::default(),
+        succession: succession::State::default(),
         branch_ui: branch_ui::State::default(),
         history_ui: history_ui::State::default(),
         refresh_ui: refresh_ui::State::default(),

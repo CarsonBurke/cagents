@@ -757,7 +757,7 @@ impl Cagents {
             .shown
             .as_ref()
             .filter(|shown| shown.surface == surface && self.shows_open(shown.shows));
-        match shown {
+        let content = match shown {
             Some(Shown {
                 shows: Shows::Popup(popup),
                 ui_scale,
@@ -795,7 +795,8 @@ impl Cagents {
                     .unwrap_or_else(|| iced::widget::Space::new().into()),
             ),
             None => iced::widget::Space::new().into(),
-        }
+        };
+        self.carried.watching_places(content)
     }
 
     /// After an update's `task`, takes the shown surface down once what it
@@ -1035,6 +1036,12 @@ impl Cagents {
     /// typed into it before it had.
     pub(super) fn window_overlay_was_shown(&self) -> bool {
         self.chrome_popup.overlay_was_shown
+    }
+
+    /// Notes that the rename opens with a draft of the reader's own, which
+    /// isn't selected to be typed over.
+    pub(super) fn keep_overlay_draft(&mut self) {
+        self.chrome_popup.overlay_was_shown = true;
     }
 
     /// Text typed into the palette's or a rename's field while its surface

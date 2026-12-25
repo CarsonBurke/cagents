@@ -131,6 +131,7 @@ fn ready(pull_requests: Vec<crate::github::PullRequest>) -> Result<GitHubRead, S
             read: None,
         },
         head_repositories: vec![("/srv/device-only/demo".into(), key()), (linked, key())],
+        remotes: None,
     })
 }
 
@@ -322,6 +323,7 @@ fn a_device_reload_asks_only_what_changed_whatever_github_said() {
     device.read(Ok(GitHubRead {
         availability: GitHubAvailability::Unauthenticated,
         head_repositories: Vec::new(),
+        remotes: None,
     }));
     device.load(3);
     assert!(device.revalidated(), "signed out");
@@ -340,6 +342,7 @@ fn a_rate_limited_device_is_asked_again_only_after_the_reset() {
                 limit: crate::github::polling::RateLimit::secondary(retry_at),
             },
             head_repositories: Vec::new(),
+            remotes: None,
         })
     };
     let now = crate::github::polling::now();
@@ -847,6 +850,7 @@ fn device_github_and_device_review_share_the_device_rate_limit_budget() {
             read: None,
         },
         head_repositories: Vec::new(),
+        remotes: None,
     }));
     assert_eq!(
         device.app.device_github_host(device.project_id).as_deref(),
@@ -862,6 +866,7 @@ fn device_github_and_device_review_share_the_device_rate_limit_budget() {
             limit: crate::github::polling::RateLimit::primary("graphql", reset),
         },
         head_repositories: Vec::new(),
+        remotes: None,
     }));
     assert_eq!(
         crate::github::polling::with_scope(&scope, || {
@@ -884,6 +889,7 @@ fn device_github_and_device_review_share_the_device_rate_limit_budget() {
             read: None,
         },
         head_repositories: Vec::new(),
+        remotes: None,
     }));
     crate::github::polling::with_scope(&scope, || {
         crate::github::polling::pause(
@@ -912,6 +918,7 @@ fn device_github_rate_limit_preserves_pending_number_and_outdated_sets_unavailab
             read: None,
         },
         head_repositories: Vec::new(),
+        remotes: None,
     }));
     let repository = device.project().repository.clone();
     let card = CardId::new();
@@ -934,6 +941,7 @@ fn device_github_rate_limit_preserves_pending_number_and_outdated_sets_unavailab
             limit: crate::github::polling::RateLimit::primary("unknown", reset),
         },
         head_repositories: Vec::new(),
+        remotes: None,
     }));
     // Headerless "unknown" resource must bind to "graphql" in the device scope.
     let scope = Cagents::device_polling_scope();
@@ -1035,6 +1043,7 @@ fn device_reconnect_and_computer_wake_catch_up_pull_request_panes_respecting_rat
             read: None,
         },
         head_repositories: Vec::new(),
+        remotes: None,
     }));
     for card in [visible_card, hidden_card] {
         let reply = if let Some(CardRuntime::PullRequests(pane)) = device.app.cards.get_mut(&card) {
@@ -1189,6 +1198,7 @@ fn ready_on_host(
             ("/srv/device-only/demo".into(), repo_key.clone()),
             (linked, repo_key),
         ],
+        remotes: None,
     })
 }
 
@@ -1437,4 +1447,35 @@ fn device_reconnect_while_read_is_in_flight_defers_one_conditional_reread() {
         !limited.reading(),
         "deferred reconnect re-read must respect an active GitHub rate limit"
     );
+}
+
+#[test]
+fn device_github_updates_and_preserves_default_remote() {
+    let mut device = Device::new();
+    assert_eq!(device.project().default_remote, None);
+
+    device.read(Ok(GitHubRead {
+        availability: GitHubAvailability::NotAssociated,
+        head_repositories: Vec::new(),
+        remotes: Some(vec!["upstream".into(), "origin".into()]),
+    }));
+    assert_eq!(device.project().default_remote.as_deref(), Some("origin"));
+
+    // An older daemon omits `remotes`, which must not clear what was already known.
+    drop(device.app.read_device_github(device.project_id, false));
+    device.read(Ok(GitHubRead {
+        availability: GitHubAvailability::NotAssociated,
+        head_repositories: Vec::new(),
+        remotes: None,
+    }));
+    assert_eq!(device.project().default_remote.as_deref(), Some("origin"));
+
+    // An explicit empty remote list clears the configured remote.
+    drop(device.app.read_device_github(device.project_id, false));
+    device.read(Ok(GitHubRead {
+        availability: GitHubAvailability::NotAssociated,
+        head_repositories: Vec::new(),
+        remotes: Some(Vec::new()),
+    }));
+    assert_eq!(device.project().default_remote, None);
 }

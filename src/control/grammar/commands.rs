@@ -95,7 +95,7 @@ pub enum CommandCommand {
         /// Text for the command's input field, up to 4 KiB.
         #[arg(long)]
         input: Option<String>,
-        /// Path within an open project. Without a subject URL or agent, defaults to the current directory.
+        /// Path within an open project. Without a subject URL or agent, defaults to the current directory. A subject URL of another repository runs in that repository's project instead, and the answer says so.
         #[arg(long)]
         project: Option<PathBuf>,
         /// Send to this existing agent ID.

@@ -760,6 +760,10 @@ frames_turn() {
             fi
         fi
         kind=$(jq -r '.type' <<< "$frame")
+        # A status that names another permission mode puts the session in it.
+        if [ "$kind" = system ]; then
+            current_mode=$(jq -r --arg mode "$current_mode" '.permissionMode // $mode' <<< "$frame")
+        fi
         case $kind in
             control_request) track_open_control "$frame" ;;
             control_cancel_request) settle_control "$(jq -c '.request_id' <<< "$frame")" ;;
@@ -799,13 +803,13 @@ frames_turn() {
 # Optional real work: while the config directory holds an executable
 # fixture-work, each turn is that program's. It runs in the conversation's
 # directory with the transcript's path, the turn number and the step number as
-# arguments, the prompt on its input, and in FIXTURE_ANSWER the last answer the
-# turn got to a permission or question request, and prints frames as
-# fixture-frames.jsonl holds them. They are played, and it runs again for the
-# next step, until a frame ends the turn or it prints nothing. So a scene's
-# agents can really edit, commit and push, and wait for something with a short
-# `_sleep` each step, which leaves the turn open to a stop, an answer or the
-# provider's end.
+# arguments, the prompt on its input, in FIXTURE_ANSWER the last answer the turn
+# got to a permission or question request and in FIXTURE_MODE the permission mode
+# the session is in, and prints frames as fixture-frames.jsonl holds them. They
+# are played, and it runs again for the next step, until a frame ends the turn
+# or it prints nothing. So a scene's agents can really edit, commit and push,
+# and wait for something with a short `_sleep` each step, which leaves the turn
+# open to a stop, an answer or the provider's end.
 work_file=$config/fixture-work
 control_answer=
 work_turn() {
@@ -814,7 +818,7 @@ work_turn() {
     frames_ended=0
     while [ "$frames_ended" = 0 ]; do
         step=$((step + 1))
-        printf '%s' "$prompt" | FIXTURE_ANSWER=$control_answer \
+        printf '%s' "$prompt" | FIXTURE_ANSWER=$control_answer FIXTURE_MODE=$current_mode \
             "$work_file" "$history" "$turn" "$step" 3<&- >"$frames" || {
             printf '%s\n' "fixture: $work_file failed at step $step" >&2
             rm -f -- "$frames"

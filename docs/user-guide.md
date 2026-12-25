@@ -372,7 +372,9 @@ determine which models and permissions are available.
   a channel or worktree, in that order: `commit` goes to the commit message,
   not to a channel with the word in its title. Common other words for a command
   find it too, such as `theme` or `new chat`, and a command that would do
-  nothing now is left out. Start the search with `>` for actions only, `/` for saved
+  nothing now is left out. **New worktree…** and **New browser** are there, and
+  for the pane in front **Copy path**, **Close other panes** and **Fork chat…**,
+  as in its tab's menu. Start the search with `>` for actions only, `/` for saved
   commands, `@` for panes, or `#` for channels and worktrees. With a file open, `:42`
   or `:42:7` goes to that line and column of it, and so does its path with them, as
   a compiler prints it. **Up** and **Down**, or
@@ -1052,7 +1054,7 @@ problem, its reason and the projects it affects.
 cagents work                      # this project, the newest 10 cards of each column
 cagents work --all                # every open project
 cagents work --project redact     # one project, by name or path
-cagents work --column in-review   # one column
+cagents work --column in-review   # one column (active, started/in-progress, in-review, landed, stale)
 cagents work --limit 0            # every card
 cagents work --fresh              # rescan and poll GitHub first, up to 30 s
 cagents work --json               # the cards listed, as JSON, with their projects and scope
@@ -1088,7 +1090,8 @@ or an agent's work. A card's column is the first of these that applies:
 | **In review** | An open pull request that is not a draft; the card shows its checks and review |
 | **Started** | Everything else: commits, changes, drafts and closed drafts |
 
-`cagents work pin BRANCH in-review` keeps a card in a column of your choice until
+`cagents work pin BRANCH in-review` keeps a card in a column of your choice
+(`active`, `started` or `in-progress`, `in-review`, `landed` or `stale`) until
 `cagents work unpin BRANCH`; a worktree's path names a card too. A branch's
 pin outlasts its worktree, and goes once the branch is gone or its pull request has
 merged or closed. A worktree's goes with the worktree. Where several pull
@@ -1426,6 +1429,7 @@ too old to report its ID always holds them up.
 
 ```sh
 cagents work rm --landed --dry-run               # what would go, and why the rest stays
+cagents work rm --landed --fetch --dry-run       # fetch remotes and refresh before judging
 cagents work rm --landed --yes                   # remove them, keeping their branches
 cagents work rm --landed --delete-branch --yes   # delete their branches too
 ```
@@ -2025,14 +2029,16 @@ approve or decline them.
 
 ## What agents used
 
-`cagents usage` shows what agents used in the last seven days, by project.
-Every chat on this computer counts, open or closed, with its helpers, whether
-it ran in a chat, in a terminal or outside cagents.
+`cagents usage` shows what agents used in the last seven days, by project, along
+with the top chats. Every chat on this computer counts, open or closed, with its
+helpers, whether it ran in a chat, in a terminal or outside cagents.
 
 - `--by model` breaks the total down by model instead of project.
 - `--days N` counts N days, today among them.
 - `--account ACCOUNT` counts one account, and `--cagents-only` counts only
   cagents chats, not terminals or what ran outside cagents.
+- `--limit N` shows at most N groups and top chats, or `0` for all of them
+  (text shows up to 20 groups and 5 top chats by default).
 - `--json` gives scripts the same figures, with the use of every day and each
   account.
 
@@ -2156,11 +2162,13 @@ the moment an alert is sent can lose or repeat it.
   durability warnings stop autosave and stay visible; autosave never silently
   overwrites external changes. Turn off **Save files automatically** in Settings
   to save manually.
-- Unsaved edits are kept in a private file on this computer while you type. If
-  the app or the computer goes down, opening the file again brings them back
-  under **Recovered unsaved edits**. **Keep mine** keeps them, **Reload** takes the
-  file on disk, and **Compare** shows how they differ. Copies are deleted
-  after 30 days.
+- Unsaved edits are kept in a private file on this computer while you type, also
+  those of a file on another computer. If the app or the computer goes down, they are
+  there again when you open the file, still unsaved. If the file has changed in the
+  meantime, you choose under **Recovered unsaved edits**: **Keep mine** keeps them,
+  **Reload** takes the file on disk, and **Compare** shows how they differ. The
+  dialog that browses another computer's files says instead that the file isn't the
+  version you edited. Copies are deleted after 30 days.
 - A read-only file is never written over by autosave. Saving it asks first.
 - **Wrap long lines** is off by default. Markdown and plain text wrap anyway unless
   you turn off **Wrap Markdown and text**. Editor and terminal text default to 14
@@ -2458,7 +2466,11 @@ after its writers have stopped. Keep their paths relative to that home.
 
 To back up cagents' own list of chats, use SQLite's `.backup` command on the
 primary `sessions.sqlite3`, the `workspace-model.sqlite3` beside it, and each
-named-window `sessions.sqlite3` you use. Keep `daemon-upgrade/` with the backup
+named-window `sessions.sqlite3` you use. If a window is open, include the
+`carried.sqlite3` beside its database: it can hold text you typed a moment ago.
+In a device's window, include the `carried` directory too: it holds pasted
+pictures that haven't reached the device.
+Keep `daemon-upgrade/` with the backup
 too: it can hold parts of a stopped chat that exist nowhere else. Don't copy it during
 an update. Account homes also hold credentials: copy only the
 history files you intend to keep from them, and store the backup privately.
@@ -2999,15 +3011,16 @@ runs an agent follows the same rule while the agent is known to be working or
 waiting for you.
 
 A chat that loses its connection, as when the background service restarts, keeps its draft and
-reconnects by itself, starting its agent again if that went down too. Its pane shows
-**Reconnecting** meanwhile, and **Reconnect now** skips the wait. A chat that still
-cannot reconnect keeps **Reconnect** and the reason, and one notice says how many
-chats came back and how many did not. No message is sent again. One that was queued
-behind the interrupted turn returns to the composer for you to send; where the agent
-has no queue of its own, it is sent once the chat is ready. A chat whose agent had
-already stopped is not started again by itself, nor is one started with `cagents
-agent spawn`. A window opened on another computer reconnects by itself only the chats
-that computer still runs; use **Reconnect** for the others.
+reconnects by itself, starting its agent again if that went down too. When it is back within ten
+seconds, as after an update, you see nothing of it, and a message sent meanwhile goes once the
+chat is back. After that its pane shows **Reconnecting**, and **Reconnect now** skips the wait.
+A chat that still cannot reconnect keeps **Reconnect** and the reason, and one notice says how
+many chats came back and how many did not. No message is sent again. One that was queued behind
+the interrupted turn returns to the composer for you to send; where the agent has no queue of
+its own, it is sent once the chat is ready. A chat whose agent had already stopped is not
+started again by itself, nor is one started with `cagents agent spawn`. A window opened on
+another computer reconnects by itself only the chats that computer still runs; use **Reconnect**
+for the others.
 
 In a long chat, use **Load earlier history** to go back and **New activity**, shown
 when something arrives below where you are reading, to jump to the latest.

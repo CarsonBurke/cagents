@@ -5,6 +5,8 @@ use super::*;
 #[derive(Debug, Clone)]
 pub enum Message {
     MarkdownFencesReady,
+    /// Of this window and the programs before and after this one.
+    Succession(succession::Event),
     Device(device_ui::Action),
     DeviceUpdate(device_update_ui::Action),
     Phone(phone_ui::Action),
@@ -510,12 +512,23 @@ pub enum Message {
         window: window::Id,
         size: iced::Size,
     },
+    /// Where a window has settled, where the system says so.
+    WindowMoved {
+        window: window::Id,
+        position: iced::Point,
+    },
     WindowEdgeState {
         window: window::Id,
-        filled: bool,
+        fill: window_lifecycle::WindowFill,
+        tiled: bool,
         right_edge_tiled: bool,
     },
-    WindowFilled(window::Id, bool),
+    WindowFilled {
+        window: window::Id,
+        fill: window_lifecycle::WindowFill,
+        /// The size the window had when it was asked.
+        asked_at: Option<iced::Size>,
+    },
     ActivateUi {
         token: Option<String>,
     },

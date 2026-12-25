@@ -398,6 +398,7 @@ impl Cagents {
             }
             Message::DeviceUpdate(action) => self.update_device_update(action),
             Message::Phone(action) => self.update_phone(action),
+            Message::Succession(event) => self.update_succession(event),
             Message::Start(action) => self.update_start(action),
             Message::QuickChat(action) => {
                 if action.stays_in_box() {
@@ -1363,6 +1364,7 @@ impl Cagents {
                 // Read the daemon's receipts for closes left by the previous
                 // window and restore any notices it had already received.
                 let report = Task::batch([
+                    self.begin_succession(),
                     self.begin_startup_gate(),
                     self.resume_stopping_chats(),
                     self.release_owed_terminals(),
@@ -1412,6 +1414,7 @@ impl Cagents {
                         );
                         return Task::none();
                     }
+                    self.succession.closes();
                     iced::exit()
                 }
             },
@@ -1525,7 +1528,7 @@ impl Cagents {
                     };
                     let drafts = self.flush_settings_drafts();
                     self.persist();
-                    let save = self.capture_workspace_save();
+                    let save = self.capture_update_save();
                     let generation = self.window_exit.begin_update_prepare();
                     if !self.notices.has(NoticeKey::UpdateWaiting) {
                         self.status = Some(
@@ -1587,7 +1590,7 @@ impl Cagents {
                         return Task::none();
                     }
                     self.persist();
-                    let save = self.capture_workspace_save();
+                    let save = self.capture_update_save();
                     let generation = self
                         .window_exit
                         .begin_update_commit_flush()
@@ -2249,22 +2252,35 @@ impl Cagents {
             }
             Message::WindowEdgeState {
                 window,
-                filled,
+                fill,
+                tiled,
                 right_edge_tiled,
             } => {
                 if self.core.main_window_id() != Some(window) {
                     return Task::none();
                 }
-                self.window_geometry
-                    .observe_edge_state(filled, right_edge_tiled);
-                Task::none()
+                self.window_observed(|geometry, _| {
+                    geometry.observe_edge_state(fill, tiled, right_edge_tiled);
+                })
             }
-            Message::WindowFilled(window, filled) => {
+            Message::WindowMoved { window, position } => {
+                projection = Projection::Unchanged;
                 if self.core.main_window_id() != Some(window) {
                     return Task::none();
                 }
-                self.window_geometry.filled = filled;
-                Task::none()
+                self.window_observed(|geometry, ui_scale| {
+                    geometry.observe_position(position, ui_scale);
+                })
+            }
+            Message::WindowFilled {
+                window,
+                fill,
+                asked_at,
+            } => {
+                if self.core.main_window_id() != Some(window) {
+                    return Task::none();
+                }
+                self.window_observed(|geometry, _| geometry.observe_queried_fill(fill, asked_at))
             }
             Message::WindowResized { window, size } => {
                 // A popup is sized to its menu: taken for the window, it
@@ -2278,18 +2294,32 @@ impl Cagents {
                     #[cfg(not(target_os = "linux"))]
                     return Task::none();
                 }
-                self.window_geometry.observe_resize(size);
-                // Full screen hides the traffic lights, and AppKit may move
-                // them as the titlebar changes.
+                let kept = self.window_observed(|geometry, ui_scale| {
+                    geometry.observe_resize(size, ui_scale);
+                });
                 let filled = self.query_window_filled();
+                // Full screen hides the traffic lights, and AppKit may move
+                // them as the titlebar changes. Leaving it reports its last
+                // size while the window still counts as full screen, and
+                // nothing follows the transition's end, so both are asked
+                // again then.
                 #[cfg(target_os = "macos")]
-                let filled = Task::batch([
-                    filled,
-                    macos_window::measure_after_resize(window).map(|controls| {
-                        cosmic::Action::App(Message::WindowControlsMeasured(controls))
-                    }),
-                ]);
-                filled
+                let filled = {
+                    let measured = || {
+                        macos_window::measure(window).map(|controls| {
+                            cosmic::Action::App(Message::WindowControlsMeasured(controls))
+                        })
+                    };
+                    Task::batch([
+                        filled,
+                        measured(),
+                        macos_window::after_transition(Task::batch([
+                            self.query_window_filled(),
+                            measured(),
+                        ])),
+                    ])
+                };
+                Task::batch([filled, kept])
             }
             Message::ActivateUi { token } => Task::batch([
                 self.activate_main_window(token),
@@ -3335,7 +3365,7 @@ impl Cagents {
                 self.document_tone.mark_stale_for(self.settings.app_theme);
                 self.flush_document_tone()
             }
-            Message::NativeWindowAction(action) => Task::done(cosmic::Action::Cosmic(action)),
+            Message::NativeWindowAction(action) => self.native_window_action(action),
             Message::ChatUi(action) => {
                 let history_wake = match &action {
                     chat_ui::Action::Wake(target, crate::chat::client::Wake::Changed) => {
@@ -3377,7 +3407,10 @@ impl Cagents {
             Message::Lsp(event) => {
                 let effect = self.apply_lsp_event(event);
                 if let Some(lsp_ui::LspEffect::Edited(card)) = effect {
-                    return self.drain_lsp_intents(card);
+                    return Task::batch([
+                        self.drain_lsp_intents(card),
+                        self.note_editor_place(card),
+                    ]);
                 }
                 if let Some(lsp_ui::LspEffect::Definition(card, locations)) = effect {
                     if locations.len() == 1
@@ -3574,7 +3607,10 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                let put_aside = self.put_update_failure_aside(None);
+                let put_aside = Task::batch([
+                    self.put_update_failure_aside(None),
+                    self.put_update_news_aside(None),
+                ]);
                 self.status = None;
                 self.notices.clear();
                 // An update or save-health notice can keep the popup open
@@ -3585,7 +3621,10 @@ impl Cagents {
             Message::RetrySharedWorktreeClose(id) => self.retry_worktree_close(id),
             Message::DismissNotice(id) => {
                 let saved = self.acknowledge_notices(Some(id));
-                let put_aside = self.put_update_failure_aside(Some(id));
+                let put_aside = Task::batch([
+                    self.put_update_failure_aside(Some(id)),
+                    self.put_update_news_aside(Some(id)),
+                ]);
                 self.notices.dismiss(id);
                 let reconciled = self.reconcile_notice_popup();
                 Task::batch([saved, put_aside, reconciled, self.refocus_notices()])

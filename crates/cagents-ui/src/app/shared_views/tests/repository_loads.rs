@@ -246,6 +246,7 @@ impl RestoredWorkspace {
                     github: GitHubAvailability::NotAssociated,
                     review_binding: None,
                     head_repositories: HashMap::new(),
+                    default_remote: None,
                 })),
             })
             .collect();

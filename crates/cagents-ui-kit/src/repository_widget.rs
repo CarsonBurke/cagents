@@ -1681,6 +1681,10 @@ const DEVICE_SAVE_CONFLICT: &str = "The file changed on the device after it was 
 /// The same, noticed before any save.
 const NEWER_ON_DISK: &str =
     "The file has changed since this text was written. Overwriting replaces that newer version.";
+/// The same of text a window that is gone left, which can be the newer one: a
+/// power cut takes back a save the disk didn't confirm.
+const OTHER_ON_DISK: &str =
+    "The file on disk holds another version of this text. Overwriting replaces that version.";
 
 /// Why the open file can no longer be read as its buffer's text.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3176,23 +3180,82 @@ struct FileViewportAnchors {
     preview: f32,
     /// The comparison `diff` belongs to. Diff anchors name model rows and
     /// change indices of that comparison, so opening the same path on another
-    /// basis must not apply them.
+    /// comparison must not apply them.
     diff_basis: Option<DiffBasis>,
     diff: [Option<DiffViewportAnchor>; 2],
 }
 
 impl FileViewportAnchors {
-    /// Discards diff anchors unless they belong to `basis`, leaving editor and
-    /// preview scroll coordinates intact.
+    /// Discards diff anchors unless they belong to the same comparison as
+    /// `basis`, leaving editor and preview scroll coordinates intact.
     fn retain_diff_for_basis(&mut self, basis: &DiffBasis) {
-        if self.diff_basis.as_ref() != Some(basis) {
+        let Some(saved) = self.diff_basis.as_ref() else {
             self.clear_diff();
+            return;
+        };
+        if !same_retained_basis(saved, basis) {
+            self.clear_diff();
+        } else if saved != basis {
+            self.diff_basis = Some(basis.clone());
         }
     }
 
     fn clear_diff(&mut self) {
         self.diff_basis = None;
         self.diff = [None; 2];
+    }
+}
+
+/// Whether a diff viewport retained under `saved` still belongs to `next`.
+///
+/// Advances of the same ongoing comparison keep a file's place so a push to a
+/// pull request or a new commit on the branch does not reset every other file
+/// the reader already scrolled. Switching to a different pull request, base
+/// ref, commit, parent, viewed checkpoint, or comparison kind (such as full
+/// pull request vs changes since viewed, or unstaged vs staged) starts fresh.
+fn same_retained_basis(saved: &DiffBasis, next: &DiffBasis) -> bool {
+    match (saved, next) {
+        (DiffBasis::IndexToWorktree, DiffBasis::IndexToWorktree)
+        | (DiffBasis::HeadToIndex, DiffBasis::HeadToIndex) => true,
+        (
+            DiffBasis::MergeBaseToHead { base_ref: a, .. },
+            DiffBasis::MergeBaseToHead { base_ref: b, .. },
+        ) => a == b,
+        (
+            DiffBasis::CommitToParent {
+                oid: a,
+                parent: parent_a,
+            },
+            DiffBasis::CommitToParent {
+                oid: b,
+                parent: parent_b,
+            },
+        ) => a == b && parent_a == parent_b,
+        (
+            DiffBasis::PullRequest {
+                number: a,
+                base_ref: base_a,
+                ..
+            },
+            DiffBasis::PullRequest {
+                number: b,
+                base_ref: base_b,
+                ..
+            },
+        ) => a == b && base_a == base_b,
+        (
+            DiffBasis::PullRequestSince {
+                number: a,
+                viewed: viewed_a,
+                ..
+            },
+            DiffBasis::PullRequestSince {
+                number: b,
+                viewed: viewed_b,
+                ..
+            },
+        ) => a == b && viewed_a == viewed_b,
+        _ => false,
     }
 }
 

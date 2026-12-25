@@ -314,6 +314,11 @@ pub struct GitHubRead {
     pub availability: crate::github::GitHubAvailability,
     /// Each checkout asked about whose branch pushes to a GitHub repository.
     pub head_repositories: Vec<(PathBuf, crate::github_identity::GitHubRepoKey)>,
+    /// Configured remote names in Git config order, when reported by the
+    /// device. `None` when talking to an older daemon or when reading remotes
+    /// failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remotes: Option<Vec<String>>,
 }
 
 impl RepositoryRequest {

@@ -182,6 +182,9 @@ pub(super) enum NoticeKey {
     ClipboardWrite,
     /// A slot the workspace has no room for, past Panes side by side.
     SlotLimit,
+    /// Saving the window as it closed, which failed. Retrying the close, or
+    /// leaving the application, withdraws it so a repeated failure is
+    /// announced again.
     WindowCloseSave,
     /// An update waiting for this window to be ready, or for its review to be
     /// answered here once it is. The window getting ready, or the update
@@ -189,6 +192,12 @@ pub(super) enum NoticeKey {
     UpdateWaiting,
     /// A job whose update could not be verified.
     UpdateVerification(String),
+    /// cagents was updated to this version.
+    Updated(String),
+    /// This version didn't work here, so another one is back.
+    WentBack(String),
+    /// Updating couldn't begin. Trying again withdraws it.
+    UpdateRefused,
     /// Deleting this channel, which stopped short.
     ChannelDelete(crate::model::ChannelId),
     /// Opening this device file in this computer's app.
@@ -927,7 +936,9 @@ impl TransientNotice {
     /// work still under way.
     fn lifetime(&self) -> Option<Duration> {
         (self.severity == NoticeSeverity::Success && !self.kept).then_some(match self.key {
-            Some(NoticeKey::PaneMoved | NoticeKey::KeptDraft(_)) => NOTICE_OFFER_LIFETIME,
+            Some(NoticeKey::PaneMoved | NoticeKey::KeptDraft(_) | NoticeKey::Updated(_)) => {
+                NOTICE_OFFER_LIFETIME
+            }
             _ => NOTICE_SUCCESS_LIFETIME,
         })
     }
@@ -1600,10 +1611,10 @@ mod tests {
         // Narrow 260px pane: action stacks beneath the body, aligned with it,
         // and stays within the available width without crushing the body.
         let narrow = lay_out(wide_action_notice(), 260.0);
-        let [narrow_icon, narrow_main] = &narrow.children()[0].children()[..] else {
+        let [narrow_icon, narrow_main] = narrow.children()[0].children() else {
             panic!("expected icon and labeled_controls: {narrow:?}");
         };
-        let [narrow_body, narrow_action] = &narrow_main.children()[..] else {
+        let [narrow_body, narrow_action] = narrow_main.children() else {
             panic!("expected body and action: {narrow_main:?}");
         };
         let narrow_body = narrow_body.bounds();
@@ -1629,10 +1640,10 @@ mod tests {
 
         // Wide 600px pane: body and action stay inline on one row.
         let wide = lay_out(wide_action_notice(), 600.0);
-        let [_, wide_main] = &wide.children()[0].children()[..] else {
+        let [_, wide_main] = wide.children()[0].children() else {
             panic!("expected icon and labeled_controls: {wide:?}");
         };
-        let [wide_body, wide_action] = &wide_main.children()[..] else {
+        let [wide_body, wide_action] = wide_main.children() else {
             panic!("expected body and action: {wide_main:?}");
         };
         let wide_body = wide_body.bounds();
@@ -1671,10 +1682,10 @@ mod tests {
             )),
         );
         let popover = lay_out(popover_notice, 380.0);
-        let [_, popover_main] = &popover.children()[0].children()[..] else {
+        let [_, popover_main] = popover.children()[0].children() else {
             panic!("expected icon and labeled_controls: {popover:?}");
         };
-        let [popover_body, popover_dismiss] = &popover_main.children()[..] else {
+        let [popover_body, popover_dismiss] = popover_main.children() else {
             panic!("expected body and dismiss: {popover_main:?}");
         };
         let popover_body = popover_body.bounds();

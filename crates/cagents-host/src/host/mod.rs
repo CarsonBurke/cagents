@@ -36,10 +36,15 @@ mod fixture_hold;
 mod fixture_startup_recovery;
 #[cfg(test)]
 mod fixture_test;
+mod kept;
 mod lifecycle;
 mod lock;
 mod model;
+mod network;
+pub mod next_version;
 mod notifications;
+mod on_copies;
+mod parting;
 mod phone_access;
 mod private_store;
 #[cfg(all(test, target_os = "linux"))]
@@ -60,10 +65,14 @@ mod service;
 #[cfg(all(test, target_os = "linux"))]
 mod shutdown_tests;
 mod state;
+mod steps;
+mod taking_up;
 pub(crate) mod torture_fault;
 #[doc(hidden)]
 pub use torture_fault::init_from_env as init_torture_fault_from_env;
+mod try_out;
 mod unfinished;
+mod update_board;
 mod update_recovery;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../../../../tests/support/user_fixture.rs"]
@@ -91,14 +100,15 @@ use thiserror::Error;
 
 use crate::{
     daemon::{self, HostLease, PlatformError, RuntimePaths},
+    supervisor::{self, Supervision},
     terminal_ipc::{
         PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode, ServerEnvelope, ServerMessage,
         write_frame,
     },
 };
 
-use self::state::HostState;
 pub(crate) use self::state::SharedHost;
+use self::{state::HostState, taking_up::Reception};
 
 // A card, a chat and every CLI or tray invocation each hold their own
 // connection for its lifetime, so this must never be the limit that binds
@@ -312,6 +322,10 @@ impl From<PlatformError> for HostError {
     }
 }
 
+pub use try_out::{Outcome as TriedOut, try_back, try_out};
+
+pub use on_copies::start_in;
+
 /// Private retained-provider owner mode. Invoke before ordinary daemon setup;
 /// its captured account context and cleanup status belong to the launch owner.
 pub fn run_retained_actor_helper() -> Option<Result<std::process::ExitCode, String>> {
@@ -356,6 +370,7 @@ pub struct DaemonAdmission {
     #[cfg(target_os = "linux")]
     workspace_candidate: Option<std::path::PathBuf>,
     standby: Option<daemon::standby::Activated>,
+    supervision: Supervision,
     #[cfg(all(test, target_os = "linux"))]
     fixture_user: Option<FixtureUser>,
     #[cfg(test)]
@@ -594,6 +609,10 @@ impl DaemonAdmission {
     }
 }
 
+/// How long a daemon that was started again waits for the launch fence. Another
+/// that is starting may hold it for as long as it waits for the lease.
+const SUCCESSOR_PATIENCE: Duration = Duration::from_secs(10);
+
 /// Authenticate startup authority before diagnostics or runtime threads exist.
 ///
 /// # Safety
@@ -601,15 +620,35 @@ impl DaemonAdmission {
 /// markers so later terminal children cannot inherit a consumed descriptor.
 pub unsafe fn prepare_daemon_admission(
     #[cfg(target_os = "macos")] standby: Option<&daemon::standby::Activated>,
+    supervision: Supervision,
 ) -> Result<DaemonAdmission, HostError> {
     use crate::instance::DaemonAdmissionGuard;
     #[cfg(target_os = "macos")]
-    let admission = standby.map_or_else(
-        DaemonAdmissionGuard::acquire,
-        DaemonAdmissionGuard::acquire_for_standby,
-    )?;
+    let acquire = || {
+        standby.map_or_else(
+            DaemonAdmissionGuard::acquire,
+            DaemonAdmissionGuard::acquire_for_standby,
+        )
+    };
     #[cfg(not(target_os = "macos"))]
-    let admission = DaemonAdmissionGuard::acquire()?;
+    let acquire = DaemonAdmissionGuard::acquire;
+    // A window that starts in this moment holds the fence too. Whoever starts
+    // a daemon looks again; one that was started again does it itself.
+    let deadline = supervision
+        .successor()
+        .map(|_| Instant::now() + SUCCESSOR_PATIENCE);
+    let admission = loop {
+        match acquire() {
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock
+                    && deadline.is_some_and(|deadline| Instant::now() < deadline)
+                    && !daemon::termination_requested() =>
+            {
+                thread::sleep(Duration::from_millis(20));
+            }
+            admission => break admission?,
+        }
+    };
     // The authenticated inherited launch fence belongs to the updater until
     // it has reopened and verified every saved window. A plain cold start owns
     // its own post-Ready completion instead.
@@ -636,6 +675,7 @@ pub unsafe fn prepare_daemon_admission(
         #[cfg(target_os = "linux")]
         workspace_candidate,
         standby: None,
+        supervision,
         #[cfg(all(test, target_os = "linux"))]
         fixture_user: None,
         #[cfg(test)]
@@ -647,6 +687,11 @@ pub unsafe fn prepare_daemon_admission(
 /// longer need. The directory is RAM-backed, so leaving this to the next
 /// daemon start lets a long-running daemon hold it for days.
 const RUNTIME_COLLECT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// How often the daemon removes the temporary directories of Codex processes
+/// that have ended. What an agent leaves in one can be large, and `/tmp` is
+/// usually RAM-backed.
+const CODEX_TEMP_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// How often the daemon stops session scopes that are empty but still loaded.
 const SCOPE_COLLECT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
@@ -683,14 +728,24 @@ fn wait_for_deferred_maintenance(wake: &wake::Wake, delay: Duration) -> bool {
 
 fn start_deferred_maintenance() -> DeferredMaintenance {
     let wake = Arc::new(wake::Wake::default());
-    if let Err(error) = start_codex_temp_sweep_with(
+    // There can be thousands, and nothing waits for them.
+    let mut codex_temp = daemon::codex_temp::Sweep::default();
+    if let Err(error) = start_deferred_collection_with(
+        "cagents-codex-temp",
+        "unused Codex temporary directories",
         Arc::clone(&wake),
         DEFERRED_MAINTENANCE_DELAY,
-        daemon::codex_temp::sweep,
+        CODEX_TEMP_SWEEP_INTERVAL,
+        move || codex_temp.run(),
     ) {
-        tracing::warn!(%error, "stale Codex temporary directories could not be swept");
+        tracing::warn!(%error, "unused Codex temporary directories were not collected");
     }
-    if let Err(error) = start_scope_collection_with(
+    // An empty session scope stays loaded in the user manager until it exits.
+    // Enrollment withdraws its own, but a manager too slow to answer can
+    // outlast that, and earlier versions left them too.
+    if let Err(error) = start_deferred_collection_with(
+        "cagents-scope-collect",
+        "empty session scopes",
         Arc::clone(&wake),
         DEFERRED_MAINTENANCE_DELAY,
         SCOPE_COLLECT_INTERVAL,
@@ -699,26 +754,6 @@ fn start_deferred_maintenance() -> DeferredMaintenance {
         tracing::warn!(%error, "empty session scopes were not collected");
     }
     DeferredMaintenance { wake }
-}
-
-fn start_codex_temp_sweep_with(
-    wake: Arc<wake::Wake>,
-    delay: Duration,
-    sweep: impl FnOnce() -> io::Result<()> + Send + 'static,
-) -> io::Result<JoinHandle<()>> {
-    // There can be thousands, and nothing waits for them.
-    thread::Builder::new()
-        .name("cagents-codex-temp".into())
-        .spawn(move || {
-            if !wait_for_deferred_maintenance(&wake, delay) {
-                return;
-            }
-            if let Err(error) = service::attempt("stale Codex temporary directory sweep", || {
-                sweep().map_err(|error| error.to_string())
-            }) {
-                tracing::warn!(%error, "stale Codex temporary directories could not be swept");
-            }
-        })
 }
 
 fn start_transcript_collection(host: std::sync::Weak<state::HostLock>) -> io::Result<()> {
@@ -757,11 +792,12 @@ fn start_transcript_collection(host: std::sync::Weak<state::HostLock>) -> io::Re
     .map(drop)
 }
 
-/// An empty session scope stays loaded in the user manager until it exits.
-/// Enrollment withdraws its own, but a manager too slow to answer can outlast
-/// that, and earlier versions left them too. Collecting them waits on the
-/// manager, so it runs beside the daemon, for as long as the process lives.
-fn start_scope_collection_with(
+/// Collects `what` again and again. Collecting waits on the user manager or
+/// looks at every process, so it runs beside the daemon, for as long as the
+/// process lives.
+fn start_deferred_collection_with(
+    name: &'static str,
+    what: &'static str,
     wake: Arc<wake::Wake>,
     initial_delay: Duration,
     interval: Duration,
@@ -769,25 +805,21 @@ fn start_scope_collection_with(
 ) -> io::Result<JoinHandle<()>> {
     let mut next_wait = initial_delay;
     let mut failures = service::Backoff::new(interval);
-    service::spawn("cagents-scope-collect", interval, move || {
+    service::spawn(name, interval, move || {
         if !wait_for_deferred_maintenance(&wake, next_wait) {
             return service::Next::Stop;
         }
-        match service::attempt("empty session scope collection", || {
-            collect().map_err(|error| error.to_string())
-        }) {
-            Ok(0) => {
+        match service::attempt(name, || collect().map_err(|error| error.to_string())) {
+            Ok(collected) => {
                 failures.succeed();
                 next_wait = interval;
-            }
-            Ok(stopped) => {
-                failures.succeed();
-                next_wait = interval;
-                tracing::info!(stopped, "stopped empty session scopes");
+                if collected > 0 {
+                    tracing::info!(collected, "collected {what}");
+                }
             }
             Err(error) => {
                 next_wait = failures.fail();
-                tracing::warn!(%error, "empty session scopes were not collected");
+                tracing::warn!(%error, "{what} were not collected");
             }
         }
         service::Next::Continue
@@ -815,7 +847,7 @@ fn start_runtime_collection(
     let mut closed_session_attention = notifications::orphaned::Scan::default();
     let mut ended_actors = chat::retained_actor::EndedActorCollection::default();
     let mut model = None;
-    runtime_collector(host, RUNTIME_COLLECT_INTERVAL, move |host, first| {
+    runtime_collector(host, RUNTIME_COLLECT_INTERVAL, move |host, _| {
         if model.is_none() {
             let writer = host.services().workspace_registry();
             if let Some(writer) = writer {
@@ -882,7 +914,6 @@ fn start_runtime_collection(
             model.as_ref(),
             &mut closed_session_attention,
             &mut ended_actors,
-            first,
         )
     })
     .map(drop)
@@ -913,11 +944,8 @@ fn collect_runtime_directory(
     model: Option<&model::Registry>,
     closed_session_attention: &mut notifications::orphaned::Scan,
     ended_actors: &mut chat::retained_actor::EndedActorCollection,
-    first: bool,
 ) {
-    if !first {
-        collect_transcript_caches(root);
-    }
+    collect_transcript_caches(root);
     match service::attempt("retired actor receipt compaction", || {
         chat::retained_actor::compact_retired_receipts(&host)
     }) {
@@ -1015,18 +1043,19 @@ fn announce_compacted_views(
 
 /// Reserve and configure the serving socket before restore can take ownership
 /// of an original holder. The caller still holds HostLease and admission, and
-/// does not accept clients or publish readiness until restoration finishes.
+/// does not publish readiness until restoration finishes. Only an ordinary
+/// restore accepts clients meanwhile; see [`taking_up`].
 fn listener_before_restore(
     paths: &RuntimePaths,
     reserved: Option<UnixListener>,
-    restore: impl FnOnce() -> Result<(), HostError>,
+    restore: impl FnOnce(&UnixListener) -> Result<(), HostError>,
 ) -> Result<UnixListener, HostError> {
     let listener = match reserved {
         Some(listener) => listener,
         None => reserve_serving_listener(paths)?,
     };
     torture_fault::hit(torture_fault::STARTUP_AFTER_BIND_BEFORE_RESTORE);
-    restore()?;
+    restore(&listener)?;
     Ok(listener)
 }
 
@@ -1441,22 +1470,36 @@ fn workspace_reopening(_host: &SharedHost) -> bool {
     false
 }
 
+/// What a start does about a saved workspace that it can't open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnopenedWorkspace {
+    /// It repairs a damaged one, and otherwise serves without it.
+    Repaired,
+    /// It serves without it, and leaves it to the version that comes back.
+    Left,
+    /// It fails.
+    Refused,
+}
+
 /// Prepare the registry and its independent writers before publishing any of
 /// them. Linux updates need usable writers. Darwin also validates the effects
 /// of the strict workspace initialization used by its cutover.
 fn open_workspace(
     require_durable_workspace: bool,
     managed_candidate: bool,
+    unopened: UnopenedWorkspace,
 ) -> io::Result<(state::WorkspaceConnections, bool)> {
     // An update or its way back needs the registry as it was left.
-    let opened = if require_durable_workspace || managed_candidate {
-        model::Registry::open()
-    } else {
-        model::Registry::open_or_repair()
-    };
+    let opened =
+        if require_durable_workspace || managed_candidate || unopened == UnopenedWorkspace::Left {
+            model::Registry::open()
+        } else {
+            model::Registry::open_or_repair()
+        };
     let mut registry = opened.map_err(|error| {
         io::Error::other(format!("Cannot reopen the shared workspace model: {error}"))
     })?;
+    steps::done("registry");
     match crate::agent_execution::concurrency::Setting::configured() {
         Ok(setting) => registry.use_concurrency(setting),
         Err(error) => tracing::warn!(
@@ -1464,6 +1507,15 @@ fn open_workspace(
             "the agent concurrency limit cannot be configured; the default applies"
         ),
     }
+    prepare_workspace(registry, require_durable_workspace, managed_candidate)
+}
+
+/// Does a start's own work in `registry` and opens its writers.
+fn prepare_workspace(
+    mut registry: model::Registry,
+    require_durable_workspace: bool,
+    managed_candidate: bool,
+) -> io::Result<(state::WorkspaceConnections, bool)> {
     // A failed best-effort repair leaves the old strips readable. Only the
     // strict Darwin cutover requires this repair as part of its publication.
     let repaired = match registry.adopt_worktree_views() {
@@ -1490,11 +1542,14 @@ fn open_workspace(
             false
         }
     };
+    steps::done("worktree views");
     // Best effort: a title left behind goes at the next start or page load.
     if let Err(error) = registry.forget_page_titles() {
         tracing::warn!(%error, "saved page titles were not cleared");
     }
+    steps::done("page titles");
     let workspace = state::WorkspaceConnections::open(registry);
+    steps::done("writers");
     let durable = repaired && workspace.durable();
     if (require_durable_workspace && !durable)
         || (managed_candidate && !workspace.writers_available())
@@ -1573,6 +1628,7 @@ fn initialize_serving_host(
     first_this_boot: bool,
     require_durable_workspace: bool,
     managed_candidate: bool,
+    unopened: UnopenedWorkspace,
     notification_application: crate::notifications::Application,
 ) -> Result<
     (
@@ -1609,9 +1665,11 @@ fn initialize_serving_host(
             let _ = runtime.block_on(crate::account::probe::search_path());
         }
     }
+    steps::done("bundled CLI");
     let codex_listeners = chat::CodexListenerRoots::in_runtime_directory(&paths.directory);
     let native_chat_capacity = crate::native_chat_capacity::load_or_default() as usize;
     let (chat_deliveries, durable_deliveries) = open_chat_deliveries(require_durable_workspace)?;
+    steps::done("message ledger");
     let prompt_cache = Arc::new(agent_execution::prompt_cache::Calibration::installation());
     host.services().set_chat_deliveries(chat_deliveries);
     host.services().set_prompt_cache(prompt_cache);
@@ -1628,7 +1686,9 @@ fn initialize_serving_host(
     // and donating its state over and over.
     #[cfg(all(test, target_os = "linux"))]
     observe_fixture_startup("opening workspace model", None);
-    let durable_model = match open_workspace(require_durable_workspace, managed_candidate) {
+    steps::done("settings");
+    let opened = open_workspace(require_durable_workspace, managed_candidate, unopened);
+    let durable_model = match opened {
         Ok((workspace, durable)) => {
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
             state.install_workspace(workspace);
@@ -1638,7 +1698,9 @@ fn initialize_serving_host(
             }
             durable
         }
-        Err(error) if require_durable_workspace => return Err(error.into()),
+        Err(error) if require_durable_workspace || unopened == UnopenedWorkspace::Refused => {
+            return Err(error.into());
+        }
         Err(error) => {
             tracing::error!(%error, "the shared workspace is unavailable; the daemon can still host sessions");
             false
@@ -1648,6 +1710,7 @@ fn initialize_serving_host(
     workspace::terminal_metadata::install(host);
     #[cfg(all(test, target_os = "linux"))]
     observe_fixture_startup("workspace model opened", None);
+    steps::done("titles");
     let notification_broker = match notifications::Broker::start(host, notification_application) {
         Ok(broker) => Some(broker),
         Err(error) => {
@@ -1659,6 +1722,7 @@ fn initialize_serving_host(
         host.services().set_mobile_relay(broker.mobile_relay());
         host.services().set_notifications(Some(broker.handle()));
     }
+    steps::done("notifications");
     // Before any chat is restored, which it learns from.
     let chat_record = match unfinished::Handle::open() {
         Ok((handle, writer)) => {
@@ -1670,8 +1734,12 @@ fn initialize_serving_host(
             None
         }
     };
-    collect_transcript_caches(&paths.directory);
+    steps::done("unfinished chats");
+    if let Err(error) = crate::terminal::sweep_stale_report_sockets(&paths.directory) {
+        tracing::warn!(%error, "stale terminal report sockets could not be swept");
+    }
     look_for_damage();
+    steps::done("caches");
     // Git may take long over it on a slow disk.
     let creations = host.services().worktree_creations();
     let recovering = std::thread::Builder::new()
@@ -1688,6 +1756,7 @@ fn initialize_serving_host(
     let agent_activity = activity::Monitor::start(host)?;
     #[cfg(all(test, target_os = "linux"))]
     observe_fixture_startup("activity monitor started", None);
+    steps::done("activity monitor");
     Ok((
         notification_broker,
         agent_activity,
@@ -1699,6 +1768,7 @@ fn initialize_serving_host(
 pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     #[cfg(all(test, target_os = "linux"))]
     observe_fixture_startup("host run entered", None);
+    steps::begin();
     let executable = crate::process::current_executable()?;
     let editor_requested =
         std::env::args_os().any(|arg| arg == crate::instance::CEDITOR_NOTIFICATION_ARGUMENT);
@@ -1724,6 +1794,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     #[cfg(not(test))]
     let provider_scheduler_enabled = true;
     let mut standby = admission.standby.take();
+    let supervision = std::mem::take(&mut admission.supervision);
     #[cfg(target_os = "macos")]
     let mut ready_admission = standby
         .as_mut()
@@ -1740,10 +1811,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     };
     #[cfg(not(target_os = "macos"))]
     let proof = daemon::new_host_session_proof()?;
-    // The lock outlives every daemon but not the runtime directory, which a
-    // reboot removes: without it no daemon of this instance ran this boot.
-    let first_this_boot = fs::symlink_metadata(&paths.lock)
-        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+    let first_this_boot = paths.is_unserved();
     let acquire_runtime = |inherited| {
         #[cfg(target_os = "macos")]
         if let Some(ready) = &ready_admission {
@@ -1761,7 +1829,12 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                 .workspace_candidate
                 .as_ref()
                 .is_some_and(|path| path.canonicalize().is_ok_and(|path| path == executable)));
-    let lease = acquire_runtime(admission.lease.take())?;
+    steps::done("process");
+    let lease = match supervision.successor() {
+        Some(place) => place.acquire(&paths, &proof)?,
+        None => acquire_runtime(admission.lease.take())?,
+    };
+    steps::done("lease");
     // The lease excludes daemons only in this runtime directory. Before this
     // daemon restores, publishes or saves anything, it also claims the saved
     // data, which a daemon in another runtime directory may already serve.
@@ -1798,6 +1871,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             }
         },
     };
+    steps::done("claim");
     // Before anything is adopted or written. Without its projects and agents
     // cagents would look emptied, where the release that saved them has them.
     match model::Registry::newer_schema() {
@@ -1815,6 +1889,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         .then(|| RecoveredArchiveCollection(Arc::new(Mutex::new(true))));
     #[cfg(all(test, target_os = "linux"))]
     observe_fixture_startup("daemon lease acquired", None);
+    steps::done("schema");
     #[cfg(target_os = "linux")]
     let accepted_ready = if inherited_update {
         match crate::update::accept_linux_update_handoff(&proof) {
@@ -1871,6 +1946,12 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     state
         .services
         .set_background_chat_closes(Some(close_journal));
+    if let Err(error) = crate::terminal::recover_orphaned_freezes_in_runtime(
+        &paths.directory,
+        &state.proof().boot_id,
+    ) {
+        tracing::warn!(%error, "could not recover orphaned terminal freezes");
+    }
     let host: SharedHost = Arc::new(crate::host::state::HostLock::new(state));
     // Only the daemon that holds the saved state knows what the person allowed.
     if saved_state_claim.is_some() {
@@ -1883,15 +1964,14 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     let mut local_publication = standby
         .as_mut()
         .and_then(daemon::standby::Activated::take_local_publication);
-    // Inherited Ready custody must reserve its listener before selecting a
-    // staged build or claiming permission to change the workspace.
-    #[cfg(target_os = "macos")]
-    let reserved_listener = ready_admission
-        .as_ref()
-        .map(|_| reserve_serving_listener(&paths))
-        .transpose()?;
-    #[cfg(not(target_os = "macos"))]
-    let reserved_listener = None;
+    let reserved_listener = match supervision.successor() {
+        Some(place) => Some(place.listener(&paths, || reserve_serving_listener(&paths))?),
+        // Inherited Ready custody must reserve its listener before selecting a
+        // staged build or claiming permission to change the workspace.
+        #[cfg(target_os = "macos")]
+        None if ready_admission.is_some() => Some(reserve_serving_listener(&paths)?),
+        None => None,
+    };
     #[cfg(target_os = "macos")]
     let mut parked_installed = if let Some(ready) = &ready_admission
         && local_publication.is_some()
@@ -1952,16 +2032,133 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     };
     #[cfg(not(target_os = "macos"))]
     let require_durable_workspace = false;
-    // Dropping the chat record's writer waits for its last change.
-    let (_notification_broker, _agent_activity, _chat_record, _durable_workspace) =
-        initialize_serving_host(
+    // The version this one replaces comes back if this one can't open the
+    // saved workspace, which is better than running without it. On trial it
+    // says so once it serves, since the other may not be able to either.
+    let unopened = if supervision
+        .successor()
+        .is_some_and(supervisor::Successor::on_trial)
+    {
+        UnopenedWorkspace::Left
+    } else {
+        UnopenedWorkspace::Repaired
+    };
+    #[cfg(target_os = "linux")]
+    let unopened = if standby
+        .as_ref()
+        .is_some_and(|standby| standby.ended().is_some())
+    {
+        UnopenedWorkspace::Refused
+    } else {
+        unopened
+    };
+    steps::done("own records");
+    let next_client_id = Arc::new(AtomicU64::new(1));
+    let client_capacity = Arc::new(ClientCapacity::new(MAX_ACTIVE_CLIENTS));
+    // Who started this daemon to take over from another waits until it has
+    // everything, and until then takes any answer for one that it does.
+    let serves_first = standby.is_none() && !managed_candidate;
+    #[cfg(target_os = "macos")]
+    let serves_first = serves_first
+        && ready_admission.is_none()
+        && parked_installed.is_none()
+        && cutover_checkpoint
+            .as_ref()
+            .is_none_or(|entry| entry.saved_digest().is_none());
+    let let_in = |listener: &UnixListener| {
+        host.lifecycle().taking_up().begin();
+        let reception = Reception::open(
             &host,
-            &paths,
-            first_this_boot,
-            require_durable_workspace,
-            managed_candidate,
-            notification_application,
-        )?;
+            listener,
+            &next_client_id,
+            &client_capacity,
+            #[cfg(all(test, target_os = "linux"))]
+            fixture_user.clone(),
+        )
+        .inspect_err(|error| {
+            tracing::warn!(%error, "clients are let in once the start has finished");
+        })
+        .ok();
+        if reception.is_some() {
+            steps::answering();
+        }
+        reception
+    };
+    // From when it answers clients, another is started should it end, and
+    // another version can take its place.
+    let supervise = |supervision: Supervision, listener: &UnixListener| {
+        let arguments = if editor_requested {
+            vec![crate::instance::CEDITOR_NOTIFICATION_ARGUMENT.to_owned()]
+        } else {
+            Vec::new()
+        };
+        let line = host.services().supervisor();
+        let expected = supervision
+            .successor()
+            .and_then(supervisor::Successor::expects);
+        let supervised = supervision.serve(
+            listener,
+            &lease,
+            supervisor::Duties {
+                arguments,
+                line: Arc::clone(&line),
+                part: Box::new({
+                    let host = Arc::clone(&host);
+                    move || parting::let_go(&host)
+                }),
+                kept: Box::new({
+                    let line = Arc::clone(&line);
+                    move || kept::stays(&line)
+                }),
+            },
+        );
+        if let Some(expected) = expected
+            && let Err(error) = parting::watch_health(&host, expected, line)
+        {
+            // During a trial the supervisor hears nothing, and has the version
+            // from before back.
+            tracing::error!(%error, "nobody sees whether everything goes on in this daemon");
+        }
+        supervised
+    };
+    let mut supervision = Some(supervision);
+    let mut supervised = None;
+    // Who serves and how far the start has come needs nothing from the saved
+    // workspace. An update's checkpoint says first which way its sessions come
+    // back, and not each of them has clients let in before the end.
+    let mut reception = None;
+    let reserved_listener =
+        if serves_first && !crate::upgrade::handoff::Store::may_hold_checkpoint() {
+            let listener = match reserved_listener {
+                Some(listener) => listener,
+                None => reserve_serving_listener(&paths)?,
+            };
+            reception = let_in(&listener);
+            if reception.is_some() {
+                supervised = supervision
+                    .take()
+                    .and_then(|supervision| supervise(supervision, &listener));
+            }
+            steps::done("listener");
+            Some(listener)
+        } else {
+            reserved_listener
+        };
+    let initialized = initialize_serving_host(
+        &host,
+        &paths,
+        first_this_boot,
+        require_durable_workspace,
+        managed_candidate,
+        unopened,
+        notification_application,
+    );
+    #[cfg(target_os = "linux")]
+    if let (Err(error), Some(standby)) = (&initialized, &standby) {
+        standby.failed(error);
+    }
+    // Dropping the chat record's writer waits for its last change.
+    let (_notification_broker, _agent_activity, _chat_record, _durable_workspace) = initialized?;
     #[cfg(target_os = "linux")]
     let mut workspace_retry = if workspace_reopening(&host) {
         // Allocate the worker before adopting owners. It does not open or
@@ -1986,11 +2183,13 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     if let Err(error) = crate::chat::native_holder::maintain_close_receipts(&receipt_proof) {
         tracing::warn!(%error, "could not compact native close receipts");
     }
+    steps::done("close receipts");
     if saved_state_claim.is_some()
         && let Err(error) = model::floor::restore_rollback_history(&host)
     {
         tracing::warn!(%error, "Cannot restore protected chat history after downgrade");
     }
+    steps::done("downgraded history");
     // Read while the update's own record is there, before a conversation it
     // interrupted opens again and shows who stopped it.
     if saved_state_claim.is_some()
@@ -1998,10 +2197,17 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     {
         tracing::warn!(%error, "could not keep which turns the update stopped");
     }
+    #[cfg(target_os = "linux")]
+    if let Some(ended) = standby.as_ref().and_then(daemon::standby::Activated::ended)
+        && let Err(error) = update_recovery::continue_ended(&host, ended)
+    {
+        tracing::warn!(%error, "agents the update cut off do not go on by themselves");
+    }
+    steps::done("stopped turns");
     let mut recovered_prepared = false;
     #[cfg(target_os = "macos")]
     let mut installed_restoration = None;
-    let listener = listener_before_restore(&paths, reserved_listener, || {
+    let listener = listener_before_restore(&paths, reserved_listener, |listener| {
         #[cfg(target_os = "macos")]
         if parked_installed.is_some() {
             return Ok(());
@@ -2036,6 +2242,14 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             }
             #[cfg(all(test, target_os = "linux"))]
             observe_fixture_startup("restore ordinary", None);
+            if serves_first && reception.is_none() {
+                reception = let_in(listener);
+                if reception.is_some() {
+                    supervised = supervision
+                        .take()
+                        .and_then(|supervision| supervise(supervision, listener));
+                }
+            }
             #[cfg(target_os = "macos")]
             let ordinary = cutover_checkpoint
                 .as_ref()
@@ -2062,10 +2276,10 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             Ok(())
         })();
         // After restore has reattached every holder it could, and before
-        // the listener accepts a client that would restore a chat afresh. A
-        // failed restore may not have reached a holder yet; a later start
+        // a client is admitted that would restore a chat afresh. A failed or
+        // interrupted restore may not have reached a holder yet; a later start
         // saves them instead.
-        if restored.is_ok() {
+        if restored.is_ok() && !host.lifecycle().taking_up().is_interrupted() {
             save_abandoned_identities(&host);
             // A second daemon over the same data may have stamped panes of
             // chats this one serves with its own proof (#4118).
@@ -2102,8 +2316,9 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             }
         }
     })?;
-    let next_client_id = AtomicU64::new(1);
-    let client_capacity = ClientCapacity::new(MAX_ACTIVE_CLIENTS);
+    host.lifecycle().taking_up().all_settled();
+    steps::done("panes");
+    let interrupted = host.lifecycle().taking_up().is_interrupted();
     let mut clients = Vec::new();
     #[cfg(target_os = "macos")]
     if let Some(parked) = parked_installed {
@@ -2213,6 +2428,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     let mut deferred_maintenance = Some(start_deferred_maintenance());
 
     let recovery_only = recovered_prepared
+        || interrupted
         || host
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -2230,6 +2446,8 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     {
         tracing::warn!(%error, "released account markers will not be repaired automatically");
     }
+    #[cfg(feature = "development")]
+    update_board::follow_fixture(host.services().update_board());
     if !recovery_only {
         // macOS already uses a disk-backed runtime directory. Its parked
         // update rollback can return directly to the older receipt reader.
@@ -2247,11 +2465,12 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             runtime_root,
             recovered_archives.as_ref().map(|scope| scope.0.clone()),
         ) {
-            tracing::warn!(%error, "runtime directory caches will be reclaimed only at startup");
+            tracing::warn!(%error, "runtime directory caches will not be reclaimed automatically");
         }
     }
     #[cfg(all(test, target_os = "linux"))]
     observe_fixture_startup("starting automation broker", None);
+    steps::done("maintenance");
     let _provider_update_scheduler = if !provider_scheduler_enabled || recovery_only {
         None
     } else {
@@ -2320,6 +2539,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             .ok()
             .flatten()
     };
+    steps::done("automations");
     let mut schedule_service = if recovery_only || workspace_reopening(&host) {
         None
     } else {
@@ -2329,6 +2549,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     };
     #[cfg(all(test, target_os = "linux"))]
     observe_fixture_startup("starting Work board", None);
+    steps::done("schedules");
     let mut work_board = if recovery_only {
         None
     } else {
@@ -2345,6 +2566,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     };
     #[cfg(all(test, target_os = "linux"))]
     observe_fixture_startup("starting mailbox courier", None);
+    steps::done("Work board");
     let mut courier = if recovery_only || workspace_reopening(&host) {
         None
     } else {
@@ -2358,8 +2580,18 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         }
     };
 
+    steps::done("mail");
     let mut account_refresh = None;
+    let mut next_version = None;
     if !recovery_only {
+        match next_version::start() {
+            Ok(keeper) => {
+                host.services()
+                    .set_next_version(keeper.as_ref().map(next_version::Keeper::handle));
+                next_version = keeper;
+            }
+            Err(error) => tracing::warn!(%error, "new versions will not be prepared"),
+        }
         match account_refresh::start(&host) {
             Ok(refresh) => account_refresh = refresh,
             Err(error) => {
@@ -2405,6 +2637,18 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         retry.begin();
     }
 
+    if interrupted {
+        // From here on the shutdown says what is still answered.
+        host.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .request_shutdown();
+    }
+    // One that ends before this couldn't start, though it answered clients.
+    // Whoever sees that the start is finished can rely on this being said.
+    host.services().supervisor().started();
+    taking_up::again::start(&host);
+    host.lifecycle().taking_up().open();
+
     let mut runtime_error = None;
     let mut ordinary_exit_drain: Option<crate::daemon::child_reaper::ExitDrain> = None;
     let mut ordinary_cleanup = None;
@@ -2415,9 +2659,14 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     let mut accept_warned = false;
     let mut sealed_deliveries = None;
     let mut lifecycle = lifecycle::Lifecycle::new();
+    steps::done("other services");
+    let start = steps::finish();
     tracing::info!(
         instance = crate::instance::NAME,
         socket = %paths.socket.display(),
+        answering_ms = start.as_ref().map(|start| start.answering.as_millis() as u64),
+        ready_ms = start.as_ref().map(|start| start.ready.as_millis() as u64),
+        parts_ms = start.as_ref().map(|start| start.parts.as_str()),
         "cagents daemon is ready"
     );
 
@@ -2442,10 +2691,19 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     }
     #[cfg(target_os = "linux")]
     acknowledge_standby(standby.take());
+    let _supervised = supervised
+        .or_else(|| supervision.and_then(|supervision| supervise(supervision, &listener)));
+    // It goes by what the supervisor's line says from its first look on.
+    if let Err(error) = network::start(&host) {
+        tracing::warn!(%error, "this computer won't go on to new versions by itself");
+    }
     // The settlement thread authenticates the serving socket. Start it only
     // when synchronous startup work is done and the accept loop can answer.
     #[cfg(not(target_os = "macos"))]
     crate::update::settle_as_successor(host.proof().clone());
+    if let Some(reception) = reception {
+        clients.extend(reception.close());
+    }
     loop {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         publish_restored_selection(&host, &mut pending_publication);
@@ -2492,6 +2750,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         let exit_requested = host.is_shutting_down();
         if exit_requested {
             drop(account_refresh.take());
+            drop(next_version.take());
             drop(deferred_maintenance.take());
         }
         #[cfg(target_os = "linux")]
@@ -2612,8 +2871,15 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         } else if exit_requested {
             match begin_ordinary_exit(&host, runtime_error.is_none()) {
                 OrdinaryExit::WaitingForControl => {}
-                OrdinaryExit::CommittedUpgrade => break,
+                OrdinaryExit::CommittedUpgrade => {
+                    daemon::supervision::SERVICE.leave();
+                    break;
+                }
                 OrdinaryExit::Draining(drain) => {
+                    // One that ends because its listener broke comes back.
+                    if runtime_error.is_none() {
+                        daemon::supervision::SERVICE.leave();
+                    }
                     ordinary_exit_drain = Some(drain);
 
                     // Stop autonomous producers once, then use the original
@@ -2675,6 +2941,10 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                 thread::sleep(Duration::from_secs(1));
             }
             continue;
+        }
+        // Whoever connects from now on waits at the socket for the next daemon.
+        if host.control_gate().is_closed() {
+            parting::shut_out();
         }
         let fatal = match accept_client(
             &listener,
@@ -2743,6 +3013,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     }
 
     drop(account_refresh.take());
+    drop(next_version.take());
     drop(deferred_maintenance.take());
     #[cfg(target_os = "linux")]
     drop(workspace_retry.take());
@@ -2883,18 +3154,10 @@ fn begin_ordinary_exit(host: &SharedHost, listener_available: bool) -> OrdinaryE
 }
 
 fn close_shutdown_deliveries(host: &SharedHost, deliveries: &[Arc<delivery::DeliveryQueue>]) {
-    let proof = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .proof()
-        .clone();
     for delivery in deliveries {
-        let _ = delivery.push(ServerEnvelope {
-            version: PROTOCOL_VERSION,
-            request_id: None,
-            proof: proof.clone(),
-            message: ServerMessage::HostShuttingDown,
-        });
+        // A client with a request still in hand doesn't hear that it was left
+        // undone.
+        delivery.part(host.proof());
         delivery.close_after_drain();
     }
 }
@@ -3190,31 +3453,7 @@ mod tests {
     }
 
     #[test]
-    fn deferred_codex_temp_sweep_cancels_promptly_before_delay_without_running() {
-        let wake = Arc::new(wake::Wake::default());
-        let maintenance = DeferredMaintenance {
-            wake: Arc::clone(&wake),
-        };
-        let ran = Arc::new(AtomicUsize::new(0));
-        let ran_in_worker = Arc::clone(&ran);
-        let worker = start_codex_temp_sweep_with(wake, Duration::from_secs(60), move || {
-            ran_in_worker.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        })
-        .unwrap();
-
-        let stopping = Instant::now();
-        drop(maintenance);
-        worker.join().unwrap();
-        assert!(
-            stopping.elapsed() < Duration::from_secs(5),
-            "deferred codex temp sweep did not cancel promptly"
-        );
-        assert_eq!(ran.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn deferred_scope_collection_waits_initial_delay_and_cancels_promptly() {
+    fn a_deferred_collection_waits_initial_delay_and_cancels_promptly() {
         // Cancelling before the initial delay skips the first pass entirely.
         let wake = Arc::new(wake::Wake::default());
         let maintenance = DeferredMaintenance {
@@ -3222,7 +3461,9 @@ mod tests {
         };
         let ran = Arc::new(AtomicUsize::new(0));
         let ran_in_worker = Arc::clone(&ran);
-        let worker = start_scope_collection_with(
+        let worker = start_deferred_collection_with(
+            "cagents-test-collect",
+            "test leftovers",
             wake,
             Duration::from_secs(60),
             Duration::from_secs(60),
@@ -3237,7 +3478,7 @@ mod tests {
         worker.join().unwrap();
         assert!(
             stopping.elapsed() < Duration::from_secs(5),
-            "deferred scope collection did not cancel promptly before initial delay"
+            "deferred collection did not cancel promptly before initial delay"
         );
         assert_eq!(ran.load(Ordering::SeqCst), 0);
 
@@ -3249,7 +3490,9 @@ mod tests {
         };
         let (passes, passed) = std::sync::mpsc::channel();
         let started = Instant::now();
-        let worker = start_scope_collection_with(
+        let worker = start_deferred_collection_with(
+            "cagents-test-collect",
+            "test leftovers",
             wake,
             Duration::from_millis(150),
             Duration::from_secs(60),
@@ -3261,10 +3504,10 @@ mod tests {
         .unwrap();
         let first_pass = passed
             .recv_timeout(Duration::from_secs(5))
-            .expect("scope collection should run after initial delay");
+            .expect("collection should run after initial delay");
         assert!(
             first_pass.saturating_duration_since(started) >= Duration::from_millis(100),
-            "scope collection ran before initial delay elapsed: {:?}",
+            "collection ran before initial delay elapsed: {:?}",
             first_pass.saturating_duration_since(started)
         );
         let stopping = Instant::now();
@@ -3272,12 +3515,12 @@ mod tests {
         worker.join().unwrap();
         assert!(
             stopping.elapsed() < Duration::from_secs(5),
-            "deferred scope collection did not cancel promptly during interval"
+            "deferred collection did not cancel promptly during interval"
         );
         assert_eq!(
             passed.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Disconnected),
-            "scope collection ran an extra pass during cancellation"
+            "collection ran an extra pass during cancellation"
         );
     }
 }

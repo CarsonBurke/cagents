@@ -39,7 +39,10 @@ pub mod courier_tests;
 mod delivery;
 mod login_probe;
 use crate::chat::DeliveryKey;
-pub use delivery::{Deliveries, Delivery, Unanswered};
+pub use delivery::{
+    Deliveries, Delivery, Unanswered, try_out as try_deliveries,
+    try_writing as try_writing_deliveries,
+};
 mod actor;
 mod execution;
 mod handle;
@@ -47,8 +50,8 @@ mod local_handle;
 mod process;
 pub(super) use execution::STDERR_KEPT;
 use process::{
-    ChildGuard, DetachedDecision, QueuedPromptWrite, QueuedWrite, REMAINING_OUTPUT_WAIT,
-    limit_to_buffered_pipe_bytes, next_newline, nonblocking, spawn_provider,
+    ChildGuard, DetachedDecision, FlushedCommand, QueuedPromptWrite, QueuedWrite,
+    REMAINING_OUTPUT_WAIT, limit_to_buffered_pipe_bytes, next_newline, nonblocking, spawn_provider,
 };
 mod projection;
 mod request_ids;
@@ -593,7 +596,9 @@ pub enum Update {
         model: Option<super::ActiveModel>,
     },
     ConversationNameChanged,
-    /// A local conversation's record changed for its Work reader.
+    /// The conversation's record changed for its Work reader. A retained
+    /// helper's is read from its resident metadata, so this never crosses its
+    /// wire.
     #[serde(skip)]
     RecordChanged,
     /// Local edge for directory readers. Retained helpers carry the failure
@@ -805,7 +810,7 @@ struct Inner {
     compaction_receipts: Arc<Mutex<CompactionReceipts>>,
     visible: Arc<AtomicBool>,
     observe_next: Arc<AtomicBool>,
-    record_observer: Option<Arc<AtomicBool>>,
+    record_observer: Option<Arc<RecordObserver>>,
     stop: Arc<AtomicBool>,
     provider_parked: Arc<AtomicBool>,
     completed: Arc<AtomicBool>,
@@ -859,6 +864,34 @@ struct Inner {
     #[cfg(any(test, feature = "test-support"))]
     #[cfg_attr(not(test), allow(dead_code))]
     idle_frame_buffer_capacity: Arc<AtomicUsize>,
+}
+
+/// Tells whoever follows a conversation's record that it changed, once after
+/// each time they read it.
+#[derive(Default)]
+struct RecordObserver {
+    armed: AtomicBool,
+    changes: AtomicU64,
+}
+
+impl RecordObserver {
+    fn arm(&self) {
+        self.armed.store(true, Ordering::Release);
+    }
+
+    /// Whether the follower is to be told of a change now.
+    fn tell(&self) -> bool {
+        let tell = self.armed.swap(false, Ordering::AcqRel);
+        if tell {
+            self.changes.fetch_add(1, Ordering::AcqRel);
+        }
+        tell
+    }
+
+    /// How often it was told, for a follower in another process.
+    fn changes(&self) -> u64 {
+        self.changes.load(Ordering::Acquire)
+    }
 }
 
 /// What a running provider process was launched to allow.
@@ -1160,7 +1193,7 @@ struct Actor {
     /// What the adapter was last told of `visible`.
     adapter_visible: bool,
     observe_next: Arc<AtomicBool>,
-    record_observer: Option<Arc<AtomicBool>>,
+    record_observer: Option<Arc<RecordObserver>>,
     stop: Arc<AtomicBool>,
     release_native: Arc<AtomicBool>,
     /// What teardown leaves running; see [`CommandRequest::CloseIfIdle`].

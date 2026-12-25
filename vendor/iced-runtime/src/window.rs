@@ -13,6 +13,21 @@ use crate::task::{self, Task};
 pub use raw_window_handle;
 
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, WindowHandle};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static IN_BACKGROUND: AtomicBool = AtomicBool::new(false);
+
+/// Leaves the program the person works in its place in front when this one's
+/// windows open. Only macOS brings a program to the front by itself as it
+/// starts, and only before the shell runs does this change anything.
+pub fn open_in_background() {
+    IN_BACKGROUND.store(true, Ordering::Relaxed);
+}
+
+/// Whether [`open_in_background`] was called.
+pub fn opens_in_background() -> bool {
+    IN_BACKGROUND.load(Ordering::Relaxed)
+}
 
 /// An operation to be performed on some window.
 pub enum Action {

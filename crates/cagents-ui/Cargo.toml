@@ -107,6 +107,9 @@ raw-window-handle = "=0.6.2"
 wayland-client = { workspace = true, features = ["system"] }
 wayland-protocols = { version = "=0.32.13", features = ["client"] }
 wayland-server = { version = "=0.31.14", optional = true }
+# Draws over the connection a window keeper gave this program. The same
+# package that winit links.
+winit-wayland = { git = "https://github.com/pop-os/winit.git", tag = "cosmic-0.14", default-features = false }
 # Asks systemd for the window's scope; the same zbus the Secret Service client
 # and libcosmic use.
 zbus = { workspace = true, features = ["tokio"] }

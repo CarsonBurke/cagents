@@ -279,9 +279,11 @@ impl Stager<'_> {
         let error = prepared.as_ref().err().map(ToString::to_string);
         let recorded = self.install.lock().and_then(|lock| {
             self.install.update_state(&lock, |state| {
+                // What was offered last still tells more than nothing does.
+                let before = state.checked.take().filter(|_| error.is_some());
                 state.checked = Some(Checked {
                     at: now(),
-                    version,
+                    version: version.or(before.and_then(|before| before.version)),
                     error,
                 });
             })
@@ -321,7 +323,7 @@ impl Stager<'_> {
                 self.forget(&lock, gone)?;
             }
         }
-        let wanted = wanted.map(|wanted| wanted.version.clone());
+        let wanted = wanted.map(|wanted| (wanted.version.clone(), wanted.named));
         let mut unusable = gone.map(|gone| Error::Gone {
             version: gone.version.clone(),
         });
@@ -333,8 +335,8 @@ impl Stager<'_> {
         let candidate = state.candidate.filter(|_| self.early);
         let candidate = candidate.filter(ahead);
         let first = wanted
-            .map(|version| {
-                let asked = self.first == Some(version.as_str());
+            .map(|(version, named)| {
+                let asked = named || self.first == Some(version.as_str());
                 (version, asked)
             })
             .into_iter()
@@ -432,8 +434,9 @@ impl Stager<'_> {
     /// after it.
     fn offered(&self, state: &State, version: &str, latest: &str) -> bool {
         let asked = || {
-            let staged = state.staged.as_ref();
+            let (staged, wanted) = (state.staged.as_ref(), state.wanted.as_ref());
             staged.is_some_and(|staged| staged.version == version && staged.asked)
+                || wanted.is_some_and(|wanted| wanted.version == version && wanted.named)
         };
         !state.withdrawn.iter().any(|it| it.version == version)
             && (!newer(version, latest).unwrap_or(false)
@@ -467,28 +470,35 @@ impl Stager<'_> {
     /// Everything known about the versions, with what the publisher says about
     /// them now. Without a word from them, what they said before stands.
     fn read_status(&self, patience: &mut Patience) -> Result<State> {
+        let status = self.feed.status(patience)?;
+        // Not before that, which can take minutes.
         let mut state = self.install.state();
-        let Some(status) = self.feed.status(patience)? else {
+        let Some(status) = status else {
             return Ok(state);
         };
-        if status.number <= state.status_number {
+        let newer = |state: &State| status.age() > (state.status_turn, state.status_number);
+        if !newer(&state) {
             return Ok(state);
         }
         let note = |state: &mut State| {
-            state.status_number = status.number;
+            // Somebody else may have read a newer one meanwhile.
+            if !newer(state) {
+                return;
+            }
+            (state.status_turn, state.status_number) = status.age();
             state.withdrawn = status.withdrawn(self.feed.target);
             state.candidate.clone_from(&status.candidate);
         };
         note(&mut state);
-        // It counts now, also if the disk is full.
         let noted = self
             .install
             .lock()
             .and_then(|lock| self.install.update_state(&lock, note));
-        if let Err(error) = noted {
+        Ok(noted.unwrap_or_else(|error| {
+            // It counts now, also if the disk is full.
             tracing::warn!(%error, "could not remember what became of the releases");
-        }
-        Ok(state)
+            state
+        }))
     }
 }
 
@@ -515,8 +525,13 @@ fn only_one(install: &Install) -> Result<Only> {
     }
 }
 
+/// Whether `text` is how cagents writes a version.
+pub fn is_version(text: &str) -> bool {
+    Version::parse(text).is_ok_and(|version| version.to_string() == text)
+}
+
 /// Whether version `one` comes after `other`.
-fn newer(one: &str, other: &str) -> Result<bool> {
+pub fn newer(one: &str, other: &str) -> Result<bool> {
     let parse = |text: &str| {
         Version::parse(text)
             .map_err(|_| Error::Invalid(format!("{text:?} is not a version of cagents")))

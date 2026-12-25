@@ -1,7 +1,10 @@
 //! Reattach only authenticated, still-owned provider servers. A saved recipe
 //! never authorizes launching a replacement for a lost durable server.
 use super::*;
-use crate::daemon::holder_registry::{self as registry, Kind};
+use crate::{
+    daemon::holder_registry::{self as registry, Kind},
+    host::taking_up::Left,
+};
 use chat::protocol::SetupError;
 
 pub(super) fn workspace_defers_adoption(host: &SharedHost, client: ClientId) -> bool {
@@ -788,17 +791,9 @@ fn restore_authenticated(
     {
         drop(state);
         let _ = handle.close();
-        return Err(if !pair_unchanged {
-            SetupError::Invalid(
-                "Native adoption was interrupted before its paired ownership could be installed"
-                    .into(),
-            )
-        } else {
-            SetupError::Unavailable(
-                "Native adoption was interrupted before its paired ownership could be installed"
-                    .into(),
-            )
-        });
+        return Err(SetupError::Unavailable(
+            "Native adoption was interrupted before its paired ownership could be installed".into(),
+        ));
     }
     let observation = Observation {
         after_generation: handle.observe_next_update(),
@@ -855,11 +850,9 @@ fn restore_authenticated(
     {
         drop(state);
         let _ = record.handle().close();
-        return Err(if pair_current {
-            SetupError::Unavailable("Native adoption changed before attachment publication".into())
-        } else {
-            SetupError::Invalid("Native adoption changed before attachment publication".into())
-        });
+        return Err(SetupError::Unavailable(
+            "Native adoption changed before attachment publication".into(),
+        ));
     }
     // This path constructs a Local adopted handle: committing is an atomic
     // flag, not a holder RPC. Keep it uncommitted through every refusal above
@@ -1117,59 +1110,225 @@ pub(in crate::host) fn restore_orphaned_native_preserving(
         .clone();
     let directory = registry::directory(Kind::Native)?;
     let stopped = crate::upgrade::floor::load()?;
-    for record in registry::recovery_candidates(&directory, &proof.boot_id, Kind::Native)? {
-        if (stopped.blocks_id(record.terminal) && !preserved.contains(&record.terminal))
-            || refused.contains(&record.terminal)
-        {
-            continue;
+    let mut records = registry::recovery_candidates(&directory, &proof.boot_id, Kind::Native)?;
+    {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        records.retain(|record| {
+            (!stopped.blocks_id(record.terminal) || preserved.contains(&record.terminal))
+                && !refused.contains(&record.terminal)
+                && !state.chats.contains_key(&record.terminal)
+        });
+    }
+    let taking_up = host.lifecycle().taking_up();
+    taking_up.expect(records.len());
+    let begun = Begun::default();
+    let done = super::super::state::side_by_side::each(&records, |record| {
+        if crate::daemon::termination_requested() {
+            taking_up.interrupt();
+            taking_up.settled(host, Kind::Native, record.terminal, Left::Returning);
+            return true;
         }
-        if host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .chats
-            .contains_key(&record.terminal)
-        {
-            continue;
-        }
-        let result = if Handle::is_remote_record(&record) {
-            match super::retained_actor::finish_interrupted_exit(host, &record) {
-                Ok(true) => continue,
-                Ok(false) => {}
-                Err(error) => {
-                    tracing::warn!(session = %record.terminal, %error, "an interrupted exit could not be finished; holder evidence preserved");
-                    continue;
-                }
-            }
-            Handle::inspect_remote(&record, proof.clone()).and_then(|inspection| {
-                restore_with_policy(
-                    host,
-                    0,
-                    &inspection.source,
-                    None,
-                    preserved.contains(&inspection.source.id),
-                )
-            })
-        } else {
-            chat::native_holder::inspect_sources(&record, &proof, &[]).and_then(|(recovery, _)| {
-                restore_with_policy(
-                    host,
-                    0,
-                    &recovery.source,
-                    None,
-                    preserved.contains(&recovery.source.id),
-                )
-            })
+        let otherwise = match reattach_orphan(host, record, &proof, preserved, |orphan| {
+            begun.first(orphan)
+        }) {
+            // One that is still being reattached can fail and give its room back.
+            Err(error) if error.code == ProtocolErrorCode::ChatCapacity => return false,
+            Err(error) => unattached(record, &error),
+            Ok(false) => return false,
+            Ok(true) => Left::Refused,
         };
-        if let Err(error) = result {
-            tracing::warn!(session = %record.terminal, %error, "retained native conversation could not be reattached; holder evidence preserved");
-        }
+        taking_up.settled(host, Kind::Native, record.terminal, otherwise);
+        true
+    });
+    for (record, _) in records.iter().zip(done).filter(|(_, done)| !done) {
+        let otherwise = if crate::daemon::termination_requested() {
+            taking_up.interrupt();
+            Left::Returning
+        } else {
+            match reattach_orphan(host, record, &proof, preserved, |_| true) {
+                Err(error) => unattached(record, &error),
+                Ok(_) => Left::Refused,
+            }
+        };
+        taking_up.settled(host, Kind::Native, record.terminal, otherwise);
     }
     Ok(())
+}
+
+/// What a helper that an earlier daemon left says it has.
+struct Orphan {
+    source: Session,
+    /// The conversation as its provider names it. The source of a chat that was
+    /// started under the daemon that left doesn't name it yet.
+    confirmed: Option<String>,
+}
+
+impl Orphan {
+    fn names(&self) -> impl Iterator<Item = &str> {
+        let launched = &self.source.launch.session_id;
+        launched.iter().chain(&self.confirmed).map(String::as_str)
+    }
+}
+
+/// The conversations whose reattachment has begun. Two helpers can hold one
+/// conversation, and only one of them can be its writer here. The second waits
+/// for what becomes of the first, which would refuse it while it is still
+/// being reattached. One that has no name yet can't be told from another later
+/// either, so it waits for none.
+#[derive(Default)]
+struct Begun(Mutex<Vec<(Provider, String)>>);
+
+impl Begun {
+    fn first(&self, orphan: &Orphan) -> bool {
+        let provider = orphan.source.launch.provider;
+        let mut begun = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut named = begun.iter().filter(|(other, _)| *other == provider);
+        if named.any(|(_, taken)| orphan.names().any(|name| name == taken)) {
+            return false;
+        }
+        begun.extend(orphan.names().map(|name| (provider, name.to_owned())));
+        true
+    }
+}
+
+/// How long a helper that runs its conversation itself may take to say which.
+const ACTOR_INSPECTION: Duration = Duration::from_secs(5);
+/// The same for one that only holds its provider, which first saves what the
+/// provider said.
+const HOLDER_INSPECTION: Duration = Duration::from_secs(20);
+
+fn unattached(record: &registry::Record, error: &ProtocolError) -> Left {
+    tracing::warn!(session = %record.terminal, error = %error.message, "retained native conversation could not be reattached; holder evidence preserved");
+    // Room comes back too, though a client has to give it.
+    if error.retryable || error.code == ProtocolErrorCode::ChatCapacity {
+        Left::Returning
+    } else {
+        Left::Refused
+    }
+}
+
+/// Asks the helper of a chat that the start left once more. The chat is
+/// reattached if it answers and `admit` lets it, for as long as what that
+/// returns is kept. Returns why it is still left, if it is.
+pub(in crate::host) fn reattach_left<A>(
+    host: &SharedHost,
+    record: &registry::Record,
+    proof: &HostSessionProof,
+    admit: impl FnOnce() -> Option<A>,
+) -> Option<Left> {
+    let reattached = inspect_orphan(host, record, proof).and_then(|orphan| {
+        let Some(_admitted) = admit() else {
+            return Ok(false);
+        };
+        // The start had already found that no update stopped it.
+        reattach(host, record, &orphan.source, true).map(|()| true)
+    });
+    match reattached {
+        Ok(true) => None,
+        Ok(false) => Some(Left::Returning),
+        Err(error) => Some(unattached(record, &error)),
+    }
+}
+
+/// Reattaches the conversation of one helper that an earlier daemon left, or
+/// finishes the exit that daemon had begun. Its failure is this conversation's
+/// alone. Returns false, changing nothing, when `begin` refuses it.
+fn reattach_orphan(
+    host: &SharedHost,
+    record: &registry::Record,
+    proof: &HostSessionProof,
+    preserved: &std::collections::BTreeSet<TerminalId>,
+    begin: impl FnOnce(&Orphan) -> bool,
+) -> Result<bool, ProtocolError> {
+    let orphan = inspect_orphan(host, record, proof)?;
+    if !begin(&orphan) {
+        return Ok(false);
+    }
+    let source = &orphan.source;
+    reattach(host, record, source, preserved.contains(&source.id)).map(|()| true)
+}
+
+/// Which conversation the helper says it has.
+fn inspect_orphan(
+    host: &SharedHost,
+    record: &registry::Record,
+    proof: &HostSessionProof,
+) -> Result<Orphan, ProtocolError> {
+    let taking_up = host.lifecycle().taking_up();
+    if Handle::is_remote_record(record) {
+        taking_up.ask(ACTOR_INSPECTION, |answer_by| {
+            Handle::inspect_remote_until(record, proof.clone(), answer_by).map(|inspection| {
+                Orphan {
+                    source: inspection.source,
+                    confirmed: inspection.state.session_id,
+                }
+            })
+        })
+    } else {
+        taking_up.ask(HOLDER_INSPECTION, |answer_by| {
+            chat::native_holder::inspect_sources_until(record, proof, &[], answer_by).map(
+                |(recovery, _)| Orphan {
+                    source: recovery.source,
+                    confirmed: recovery.confirmed_thread,
+                },
+            )
+        })
+    }
+    .map_err(retryable_unavailable)
+}
+
+fn reattach(
+    host: &SharedHost,
+    record: &registry::Record,
+    source: &Session,
+    previously_adopted: bool,
+) -> Result<(), ProtocolError> {
+    if Handle::is_remote_record(record)
+        && super::retained_actor::finish_interrupted_exit(host, record).map_err(|error| {
+            retryable_unavailable(format!(
+                "An interrupted exit could not be finished: {error}"
+            ))
+        })?
+    {
+        return Ok(());
+    }
+    restore_with_policy_for_start(host, 0, source, None, previously_adopted).map(|_| ())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_conversation_begins_once_by_either_of_its_names() {
+        let orphan = |launched: Option<&str>, confirmed: Option<&str>| {
+            let mut source = crate::chat::fresh_session(
+                Provider::Codex,
+                TerminalId::new(),
+                "/var/tmp".into(),
+                &crate::account::Account::system(Provider::Codex),
+            )
+            .unwrap();
+            source.launch.session_id = launched.map(Into::into);
+            Orphan {
+                source,
+                confirmed: confirmed.map(Into::into),
+            }
+        };
+        let begun = Begun::default();
+        // Started under the daemon that left, so only its provider names it.
+        assert!(begun.first(&orphan(None, Some("one"))));
+        assert!(!begun.first(&orphan(Some("one"), Some("one"))));
+        assert!(begun.first(&orphan(Some("another"), Some("cleared since"))));
+        assert!(!begun.first(&orphan(None, Some("another"))));
+        assert!(!begun.first(&orphan(Some("cleared since"), None)));
+        // Nothing would tell these apart after the others either.
+        assert!(begun.first(&orphan(None, None)));
+        assert!(begun.first(&orphan(None, None)));
+        let mut elsewhere = orphan(Some("one"), None);
+        elsewhere.source.launch.provider = Provider::Claude;
+        assert!(begun.first(&elsewhere));
+    }
 
     #[test]
     fn adoption_diagnostics_are_bounded_exact_and_retired() {
