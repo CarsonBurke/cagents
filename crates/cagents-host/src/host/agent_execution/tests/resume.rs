@@ -306,6 +306,120 @@ fn the_person_resumes_a_stopped_agent_in_place_and_its_pane_and_agent_follow() {
     assert_eq!(settled(&host, next.run.id).state, State::Succeeded);
 }
 
+/// A session the person starts in `mode`, once its first run has settled.
+fn session_in_mode(host: &SharedHost, mode: &str) -> Authority {
+    let project = std::path::PathBuf::from(std::env::var_os("CAGENTS_EXECUTION_FIXTURE").unwrap())
+        .join("project");
+    let started = submit(
+        host,
+        &Authority::default(),
+        Submit {
+            name: None,
+            destination: Destination::New(Spec {
+                provider: Provider::Claude,
+                account: None,
+                target: Target {
+                    repository: project.clone(),
+                    directory: project,
+                    placement: None,
+                },
+                surface: Surface::Chat,
+                model: None,
+                permission_mode: Some(mode.into()),
+                reasoning_effort: None,
+            }),
+            prompt: "Read the owned fixture".into(),
+            idempotency_key: format!("in-{mode}"),
+        },
+    )
+    .unwrap();
+    assert_eq!(settled(host, started.run.id).state, State::Succeeded);
+    agent_authority(host, started.agent.id)
+}
+
+/// An agent with Full approvals resumes what it didn't start, as the person
+/// does, and leaves it with its owner. One whose approvals are limited, and a
+/// linked computer's session whatever its approvals, resume only their own.
+#[test]
+fn a_full_agent_resumes_another_owners_agent_and_leaves_it_theirs() {
+    if in_child("a_full_agent_resumes_another_owners_agent_and_leaves_it_theirs") {
+        return;
+    }
+    let (host, accepted, conversation) = stopped_agent(crate::daemon::read_boot_id().unwrap());
+    let before = session_of(&host, accepted.agent.id);
+    let full = session_in_mode(&host, "bypassPermissions");
+    let limited = session_in_mode(&host, "default");
+    let token = host.lock().unwrap().peers.issue(
+        91,
+        uuid::Uuid::new_v4(),
+        crate::agent_execution::Lineage(crate::model::TerminalId::new()),
+        crate::agent_execution::permission::Ceiling::confirmed(
+            Provider::Claude,
+            Some("bypassPermissions"),
+        ),
+    );
+    let resume_as = |authority: &Authority| {
+        process(
+            &host,
+            authority.clone(),
+            Operation::Resume(before.id.to_string()),
+        )
+    };
+    let lists = |authority: &Authority| match process(
+        &host,
+        authority.clone(),
+        Operation::Stopped(Scope::Sessions(Sessions::All)),
+    ) {
+        Ok(Reply::Stopped(stopped)) => stopped
+            .sessions
+            .iter()
+            .any(|stopped| stopped.id == before.id),
+        Ok(other) => panic!("{other:?}"),
+        Err(_) => false,
+    };
+    for refused in [&limited, &Authority::session(token)] {
+        assert!(!lists(refused));
+        let error = resume_as(refused).unwrap_err();
+        assert!(error.contains("not yours to resume"), "{error}");
+    }
+    assert!(!host.lock().unwrap().chats.contains_key(&before.id));
+
+    assert!(lists(&full));
+    let Reply::Resumed(resumed) = resume_as(&full).unwrap() else {
+        panic!("resume reply");
+    };
+    assert_eq!(resumed.session, before.id, "it reopens in place");
+    assert!(!resumed.already_running);
+    assert_eq!(resumed.agent, Some(accepted.agent.id));
+    let after = session_of(&host, accepted.agent.id);
+    assert_eq!(after.launch.session_id, Some(conversation));
+    {
+        let registry = registry(&host).unwrap();
+        let registry = registry.lock().unwrap();
+        assert_eq!(
+            registry.agent(accepted.agent.id).unwrap().origin,
+            Origin::User
+        );
+        assert!(!registry.agent_is_interactive(accepted.agent.id).unwrap());
+    }
+    // Its owner goes on with it, and nobody else does.
+    let next = |authority: &Authority, key: &str| {
+        submit(
+            &host,
+            authority,
+            Submit {
+                name: None,
+                destination: Destination::Existing(accepted.agent.id),
+                prompt: "Carry on".into(),
+                idempotency_key: key.into(),
+            },
+        )
+    };
+    assert!(next(&full, "from-another").is_err());
+    let next = next(&Authority::default(), "from-its-owner").unwrap();
+    assert_eq!(settled(&host, next.run.id).state, State::Succeeded);
+}
+
 /// A prompt for an agent whose conversation an earlier boot ran reopens it by
 /// itself, whichever provider runs it: that boot's processes are all gone.
 #[test]
@@ -761,6 +875,16 @@ fn a_message_to_a_stopped_session_names_resume_only_to_who_may_run_it() {
         "{agent}"
     );
     assert!(!agent.contains("Resume its conversation first"), "{agent}");
+
+    // One with Full approvals may, and is told how.
+    let full = send(session_in_mode(&host, "bypassPermissions"));
+    assert!(
+        full.contains(&format!(
+            "Resume its conversation first with `cagents resume {}`",
+            paned.id
+        )),
+        "{full}"
+    );
 }
 
 /// Whether the person asked for sessions to resume when this computer starts.

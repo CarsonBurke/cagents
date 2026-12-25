@@ -415,6 +415,7 @@ fn add_saved_consoles(
         Err(crate::host::model::AuthorityError::Denied(_)) => return Ok(durable_consoles),
         Err(error) => return Err(error.to_string()),
     };
+    let asker = super::resume::Asker::of(host, authority, &origin);
     let registry = super::registry(host)?;
     let store = registry.lock().unwrap_or_else(|p| p.into_inner());
     let mut bindings = store.open_agent_console_bindings_with_provider_prefix(&prefix)?;
@@ -436,7 +437,7 @@ fn add_saved_consoles(
         else {
             continue;
         };
-        if !super::resume::may_resume(&origin, Some(&agent))
+        if !asker.may_resume(Some(&agent))
             || agent.spec.surface != Surface::Terminal
             || session.launch.provider != agent.spec.provider
             || session.id != id

@@ -133,7 +133,7 @@ impl Guardrail {
             ),
             Self::WindowSessions => (
                 "A window writes what its panes show, and starts, resumes and hands over the person's own conversations and terminals, which records them as the person's",
-                "Use `cagents agent spawn`, `cagents agent resume`, `cagents terminal spawn` or `cagents channel move`, which record this agent.",
+                "Use `cagents agent spawn`, `cagents resume`, `cagents terminal spawn` or `cagents channel move`, which record this agent.",
             ),
             Self::Attention => (
                 "Only the person's window and phone say where the person is watching and what they have seen, which decides whether a request for their decision reaches them",
@@ -936,7 +936,7 @@ pub(in crate::host) fn attribute(lineage: Lineage, request: &str, terminal: Opti
             agent_lineage = %lineage.0,
             request,
             %terminal,
-            "an agent with Full approvals changed another session's terminal"
+            "an agent with Full approvals changed another session"
         ),
         None => tracing::info!(
             agent_lineage = %lineage.0,

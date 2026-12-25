@@ -58,8 +58,9 @@ pub(super) enum Basis<'a> {
 }
 
 /// The stopped sessions in `scope` that the caller may resume, one for each
-/// lineage: every one for the person, and a session's own agents for a
-/// session. Stopped chats only their pane can reopen are counted instead.
+/// lineage: every one for the person and an agent with Full approvals, and a
+/// session's own agents for any other session. Stopped chats only their pane
+/// can reopen are counted instead.
 pub(super) fn stopped(
     host: &SharedHost,
     authority: &Authority,
@@ -97,6 +98,7 @@ fn listed(
     purpose: ListingPurpose,
 ) -> Result<Listing, String> {
     let (origin, _) = caller(host, authority)?;
+    let asker = Asker::of(host, authority, &origin);
     let wanted = match scope {
         Scope::Sessions(scope) => directory::Wanted::Scope(scope),
         Scope::Channel(channel) => directory::Wanted::Channel(channel),
@@ -173,7 +175,7 @@ fn listed(
             // snapshot as explicit resume. Consult the exact binding for the
             // boot pass and to keep a missing console out of a person's list.
             let bound = if matches!(purpose, ListingPurpose::Boot)
-                || (listed_agent.is_none() && may_resume(&origin, None))
+                || (listed_agent.is_none() && asker.may_resume(None))
             {
                 match store.agent_for_session(id) {
                     Ok(agent) => agent,
@@ -189,7 +191,7 @@ fn listed(
                 ListingPurpose::Requested => listed_agent,
                 ListingPurpose::Boot => bound.as_ref(),
             };
-            if !may_resume(&origin, agent) {
+            if !asker.may_resume(agent) {
                 return Candidate::NotTheirs;
             }
             let read = descriptor_in(host, &store, id, agent);
@@ -262,7 +264,7 @@ fn listed(
             || !in_scope(&agent.placement, &agent.spec.target.repository)
             || !resumable(host, session)
             || needs_saved_console(host, session, agent)
-            || !may_resume(&origin, Some(agent))
+            || !asker.may_resume(Some(agent))
         {
             continue;
         }
@@ -483,6 +485,7 @@ pub(super) fn resume(
     handle: &str,
 ) -> Result<Resumed, String> {
     let (origin, _) = caller(host, authority)?;
+    let asker = Asker::of(host, authority, &origin);
     let listing = directory::list(
         host,
         authority,
@@ -516,7 +519,7 @@ pub(super) fn resume(
                     .unwrap_or_else(|p| p.into_inner())
                     .lineage_succession(lineage)
             },
-            |id| may_resume(&origin, open_agent(&agents, id)),
+            |id| asker.may_resume(open_agent(&agents, id)),
         )
     };
     let found = match find(handle) {
@@ -544,7 +547,7 @@ pub(super) fn resume(
     };
     let named = match found {
         Resolved::Running(member) => {
-            let repaired = retry_codex_pair(host, &registry, &origin, &agents, member)?;
+            let repaired = retry_codex_pair(host, &registry, asker, &agents, member)?;
             let id = member.session.id;
             let resumed = Resumed {
                 stopped: repaired.as_ref().map_or(id, |(stopped, _)| *stopped),
@@ -576,9 +579,9 @@ pub(super) fn resume(
     };
     let (id, title) = named;
     let agent = open_agent(&agents, id).cloned();
-    if !may_resume(&origin, agent.as_ref()) {
+    if !asker.may_resume(agent.as_ref()) {
         return Err(format!(
-            "Session {id} is not yours to resume: a session may resume only the agents it started"
+            "Session {id} is not yours to resume: a session may resume only the agents it started, unless it runs on this computer with Full approvals. Ask the person to resume it"
         ));
     }
     // An agent's own start resumes it too. Serialize the provider start
@@ -617,6 +620,12 @@ pub(super) fn resume(
     // This request already holds the shared control admission; taking it
     // again could wait behind a queued exclusive request that waits on it.
     open_for_work(host)?;
+    if !asker.owns(agent.as_ref())
+        && let Origin::Child { parent } = origin
+    {
+        // Its agent keeps its owner, so nothing else says who reopened it.
+        super::terminals::attribute(parent, "Resume", Some(id));
+    }
     let reopened = reopen(host, &source, Basis::Explicit(&origin))?;
     drop(starting_gate);
     let starting = match reopened.starting {
@@ -1299,7 +1308,7 @@ fn will_reopen_codex_terminal(source: &Session) -> Result<bool, String> {
 fn retry_codex_pair(
     host: &SharedHost,
     registry: &super::SharedRegistry,
-    origin: &Origin,
+    asker: Asker<'_>,
     agents: &[Agent],
     running: &Member,
 ) -> Result<Option<(TerminalId, Reopened)>, String> {
@@ -1318,7 +1327,7 @@ fn retry_codex_pair(
     let mut floor = None;
     let mut source = None;
     for id in prior {
-        if id == started.id || !may_resume(origin, open_agent(agents, id)) {
+        if id == started.id || !asker.may_resume(open_agent(agents, id)) {
             continue;
         }
         let Some(pane) = registry
@@ -1620,9 +1629,36 @@ pub(super) fn open_agent(agents: &[Agent], id: TerminalId) -> Option<&Agent> {
     })
 }
 
-/// The person resumes anything; a session or automation only what it started.
-pub(super) fn may_resume(origin: &Origin, agent: Option<&Agent>) -> bool {
-    *origin == Origin::User || agent.is_some_and(|agent| agent.origin == *origin)
+/// Who asks to resume conversations, read once for a whole request, before
+/// the registry is locked: reading an agent's approvals takes that lock.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Asker<'a> {
+    origin: &'a Origin,
+    /// Whether it is the person, or an agent on this computer with Full
+    /// approvals.
+    any: bool,
+}
+
+impl<'a> Asker<'a> {
+    /// `origin`, which asks under `authority`. Approvals that can't be read
+    /// count as limited.
+    pub(super) fn of(host: &SharedHost, authority: &Authority, origin: &'a Origin) -> Self {
+        Self {
+            origin,
+            any: *origin == Origin::User
+                || super::terminals::full_agent(host, authority).unwrap_or(false),
+        }
+    }
+
+    /// The person and an agent with Full approvals resume anything; any other
+    /// session, and an automation, only what it started.
+    pub(super) fn may_resume(self, agent: Option<&Agent>) -> bool {
+        self.any || self.owns(agent)
+    }
+
+    fn owns(self, agent: Option<&Agent>) -> bool {
+        agent.is_some_and(|agent| agent.origin == *self.origin)
+    }
 }
 
 pub(super) enum Resolved<'a> {
