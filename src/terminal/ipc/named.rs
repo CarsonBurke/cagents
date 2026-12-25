@@ -910,6 +910,12 @@ impl Operation for crate::device_trust::RelayStatuses {
     type Reply = Vec<crate::device_trust::DeviceRelayStatus>;
 }
 
+/// Lists sessions on linked devices: see [`crate::device_trust::Sessions`].
+impl Operation for crate::device_trust::Sessions {
+    const CAPABILITY: Capability = Capability::DeviceSessions;
+    type Reply = crate::device_trust::SessionsReply;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidateRevision;
 
@@ -1586,6 +1592,13 @@ impl Operation for PhoneWatching {
 impl Operation for crate::mobile::access::Request {
     const CAPABILITY: Capability = Capability::PhoneAccess;
     type Reply = crate::mobile::access::Reply;
+}
+
+/// Reads and changes which projects chats on the daemon's computer trust: see
+/// [`crate::device_service::project_trust`].
+impl Operation for crate::device_service::project_trust::Request {
+    const CAPABILITY: Capability = Capability::ProjectTrust;
+    type Reply = crate::device_service::project_trust::Reply;
 }
 
 /// How long a [`PhoneWatching`] report that the phone is watching holds
@@ -4017,6 +4030,124 @@ mod tests {
         );
     }
 
+    /// Two linked computers' daemons may be of different releases, and so may
+    /// a CLI and its daemon, so both lists of sessions are pinned.
+    #[test]
+    fn device_sessions_frames_match_the_recordings() {
+        use crate::{
+            agent_execution::{Authority, Lineage},
+            device_trust::{
+                DeviceSessions, DirectoryRow, ElsewhereRow, RelayDirectory, RelayNews, RelayState,
+                RelayWatch, RelayedMail, RowOwner, RowState, Sessions, SessionsReply,
+            },
+            model::{AgentId, MessageId, RunId},
+        };
+
+        let session = |number| TerminalId::from_uuid(uuid::Uuid::from_u128(number));
+        let yours = DirectoryRow {
+            session: session(10),
+            lineage: Lineage(session(11)),
+            agent: Some(AgentId::from_uuid(uuid::Uuid::from_u128(12))),
+            run: Some(RunId::from_uuid(uuid::Uuid::from_u128(13))),
+            name: Some("tests".into()),
+            provider: Some("codex".into()),
+            title: Some("Fix login".into()),
+            project: Some("cagents".into()),
+            terminal: true,
+            state: RowState::Working,
+            owner: RowOwner::Yours(Lineage(session(1))),
+        };
+        let other = DirectoryRow {
+            session: session(14),
+            lineage: Lineage(session(14)),
+            agent: None,
+            run: None,
+            name: None,
+            provider: None,
+            title: None,
+            project: None,
+            terminal: false,
+            state: RowState::Stopping,
+            owner: RowOwner::Other,
+        };
+        let news = (
+            Sessions::Watch(RelayWatch {
+                refused: vec![Lineage(session(8))],
+                seen: Some([5; 32]),
+            }),
+            SessionsReply::News(RelayNews {
+                mail: vec![RelayedMail {
+                    lineage: Lineage(session(1)),
+                    id: MessageId::from_uuid(uuid::Uuid::from_u128(2)),
+                    sender_lineage: Some(Lineage(session(4))),
+                    sender_title: Some("Review".into()),
+                    reply_to: Some(MessageId::from_uuid(uuid::Uuid::from_u128(6))),
+                    body: "Done".into(),
+                    waiting_ms: Some(9),
+                }],
+                directory: Some(RelayDirectory {
+                    digest: [7; 32],
+                    rows: vec![yours.clone(), other.clone()],
+                    left_out: 3,
+                }),
+            }),
+        );
+        let elsewhere = (
+            Sessions::Elsewhere {
+                authority: Authority::default(),
+            },
+            SessionsReply::Elsewhere(vec![
+                DeviceSessions {
+                    device: "buildbox".into(),
+                    state: RelayState::Connected,
+                    rows: vec![
+                        ElsewhereRow {
+                            row: yours,
+                            yours: true,
+                        },
+                        ElsewhereRow {
+                            row: other,
+                            yours: false,
+                        },
+                    ],
+                    left_out: 3,
+                },
+                DeviceSessions {
+                    device: "lab".into(),
+                    state: RelayState::BackingOff {
+                        reason: "connection refused".into(),
+                    },
+                    rows: Vec::new(),
+                    left_out: 0,
+                },
+            ]),
+        );
+
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/capabilities/device.sessions.v1.json"
+        ))
+        .unwrap();
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = Sessions::CAPABILITY;
+        assert_eq!(fixture["feature"], feature.name());
+        for (index, (request, reply)) in [news, elsewhere].into_iter().enumerate() {
+            let sent = NamedEnvelope::new(311, 42, proof.clone(), feature, &request).unwrap();
+            let answered = NamedEnvelope::new(311, 42, proof.clone(), feature, &reply).unwrap();
+            for (name, envelope) in [("requests", &sent), ("responses", &answered)] {
+                let mut bytes = Vec::new();
+                write_frame(&mut bytes, &envelope.wire()).unwrap();
+                let recorded = fixture[name][index].as_str().unwrap();
+                assert_eq!(hex(&bytes), recorded, "{name} {index}");
+            }
+            assert_eq!(sent.decode_payload::<Sessions>().unwrap(), request);
+            assert_eq!(answered.decode_payload::<SessionsReply>().unwrap(), reply);
+        }
+    }
+
     #[test]
     fn chat_activity_frames_match_the_recordings() {
         use crate::{
@@ -5689,6 +5820,75 @@ mod tests {
     }
 
     #[test]
+    fn project_trust_frames_match_the_recording() {
+        use crate::device_service::project_trust::{Answers, InForce, Reply, Request};
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/project.trust.v1.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = Request::CAPABILITY;
+        // Fixed at the baseline this feature was introduced beside.
+        let version = 322;
+        let frame = |envelope: NamedEnvelope| {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            hex(&bytes)
+        };
+        let requests = [
+            Request::Read,
+            Request::SetAutomatic(false),
+            Request::SetProject {
+                project: "/work/example".into(),
+                trusted: true,
+            },
+        ];
+        let replies = [
+            Reply::Answers(Answers {
+                automatic: true,
+                projects: [
+                    (
+                        "/work/example".to_owned(),
+                        InForce {
+                            trusted: false,
+                            off_with: Some("/work".into()),
+                        },
+                    ),
+                    (
+                        "/work/other".to_owned(),
+                        InForce {
+                            trusted: true,
+                            off_with: None,
+                        },
+                    ),
+                ]
+                .into(),
+            }),
+            Reply::Unusable,
+        ];
+        let recording = serde_json::json!({
+            "feature": feature.name(),
+            "requests": requests.iter().map(|request| {
+                frame(NamedEnvelope::new(version, 48, proof.clone(), feature, request).unwrap())
+            }).collect::<Vec<_>>(),
+            "responses": replies.iter().map(|reply| {
+                frame(NamedEnvelope::new(version, 48, proof.clone(), feature, reply).unwrap())
+            }).collect::<Vec<_>>(),
+        });
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&recording).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(recording, recorded);
+    }
+
+    #[test]
     fn device_worktree_removal_frames_match_the_recording() {
         use crate::device_service::worktree_removal::{
             CheckOutcome, CheckoutIdentity, Reply, Request,
@@ -5895,6 +6095,45 @@ mod tests {
             sessions: Vec::new(),
         }));
         exchange_matches_the_recording_of(Capability::WorktreeDisconnected, 330, &request, &reply);
+    }
+
+    #[test]
+    fn a_review_that_names_discards_matches_its_recording() {
+        use crate::{
+            worktree_content::{Inspection, Verdict},
+            worktree_deletion::{Content, Reply, Request, Review},
+        };
+
+        let request = Request::Review {
+            repository: "/project".into(),
+            path: "/project/.worktrees/feature".into(),
+        };
+        let content = Content::WithDiscards {
+            inspection: Inspection {
+                path: "/project/.worktrees/feature".into(),
+                branch: Some("feature".into()),
+                head: Some("1".repeat(40)),
+                verdict: Verdict::CommitsKept,
+                landed_in: None,
+                staged: 0,
+                modified: 0,
+                untracked: 0,
+                untracked_bytes: 0,
+                filtered: Vec::new(),
+                nested: Vec::new(),
+                ignored: Vec::new(),
+                ignored_total: 0,
+                token: Some("token".into()),
+            },
+            discarded: "discarded".into(),
+        };
+        let reply = Reply::Reviewed(Box::new(Review {
+            content,
+            merged_pull_request: None,
+            unpushed: Some(2),
+            sessions: Vec::new(),
+        }));
+        exchange_matches_the_recording_of(Capability::WorktreeDiscards, 330, &request, &reply);
     }
 
     #[test]

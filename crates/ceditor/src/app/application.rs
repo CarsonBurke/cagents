@@ -1072,6 +1072,9 @@ impl Application for Editor {
                         self.push_notice(format!("{reason}."));
                         return Task::none();
                     }
+                    if let RepositoryAction::ResolveConflict { shown, keep, .. } = &action {
+                        return self.resolve_conflict(id, shown, *keep);
+                    }
                     if let RepositoryAction::RefreshFiles { .. } = action {
                         return self.refresh(id);
                     }
@@ -1246,7 +1249,7 @@ impl Application for Editor {
                         && !tab.runtime.file_list_loading();
                     let read = tab
                         .review
-                        .changes_read(&tab.runtime)
+                        .changes_read(id, &tab.runtime)
                         .map(move |action| Message::PullRequestReview(id, action))
                         .map(cosmic::Action::App);
                     let mut tasks = vec![task, read];

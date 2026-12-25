@@ -26,10 +26,10 @@ pub mod lost_processes;
 pub mod owned_children;
 #[cfg(feature = "host")]
 mod peer_scope;
-#[cfg(feature = "host")]
-pub use peer_scope::peer_requires_session_authority;
 #[cfg(all(feature = "host", target_os = "linux"))]
 pub use peer_scope::{HostedAncestry, hosted_ancestry};
+#[cfg(feature = "host")]
+pub use peer_scope::{peer_process, peer_requires_session_authority};
 #[cfg(feature = "host")]
 pub mod process_scope;
 pub mod restart;

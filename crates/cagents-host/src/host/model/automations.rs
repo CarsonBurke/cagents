@@ -2260,7 +2260,7 @@ impl Registry {
         let interrupted_owned =
             state == FiringState::Interrupted && interruption_pauses(&tx, &firing)?;
         if interrupted_owned {
-            automation.blocked = Some("Its last run was cut off, and its agent may still be at work. End its agent, then enable the automation again.".into());
+            automation.blocked = Some("Its last run was cut off. Check what its chat got done, end that chat, then enable the automation again.".into());
             automation.enabled = false;
             automation.next = None;
             // Keep the exact firing as the unresolved owner even though its
@@ -2355,9 +2355,9 @@ impl Registry {
             .collect()
     }
 
-    /// The summary saved as `record`, with how the run it tells of stands now
-    /// and why the system paused it.
-    fn listed(&self, record: &str) -> Result<Summary, String> {
+    /// The summary saved as `record`, with how the run it tells of stands now.
+    /// A run held for its account changes without its automation.
+    pub(super) fn summary_now(&self, record: &str) -> Result<Summary, String> {
         let mut summary: Summary = decode(record)?;
         if summary.active_firing.is_some() {
             let automation = read_automation(&self.db, summary.id)?;
@@ -2366,6 +2366,12 @@ impl Registry {
                 summary.last_state = Some(firing.state);
             }
         }
+        Ok(summary)
+    }
+
+    /// As [`summary_now`](Self::summary_now), with why the system paused it.
+    fn listed(&self, record: &str) -> Result<Summary, String> {
+        let mut summary = self.summary_now(record)?;
         if !summary.enabled {
             summary.paused_because = self.why_paused(
                 summary.id,

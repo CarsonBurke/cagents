@@ -137,17 +137,7 @@ fn item_link(value: &str) -> Option<String> {
 /// Commands support the public GitHub host. Restrict names before using them
 /// in a URL or an API path, including identifiers decoded directly from IPC.
 fn validate_repository(repository: &GitHubRepoKey) -> Result<(), String> {
-    if repository.host != "github.com"
-        || repository.port.is_some()
-        || repository.validate().is_err()
-        || [&repository.owner, &repository.name]
-            .into_iter()
-            .any(|value| {
-                !value
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-            })
-    {
+    if repository.host != "github.com" || repository.port.is_some() || !repository.is_plain() {
         return Err("Use a repository on github.com with a valid owner and repository name".into());
     }
     Ok(())

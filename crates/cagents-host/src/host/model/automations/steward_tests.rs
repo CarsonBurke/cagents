@@ -228,7 +228,14 @@ mod steward {
                     |row| row.get(0),
                 )
                 .unwrap();
-            assert_eq!(prompt, format!("Review branch-{turn} (none), soft"));
+            assert!(
+                prompt.starts_with("Review <branch> (none), soft\n\n"),
+                "{prompt}"
+            );
+            assert!(
+                prompt.contains(&format!("\"branch\": \"branch-{turn}\"")),
+                "{prompt}"
+            );
             // The same item isn't started twice, nor another beside it.
             assert!(!queue.claim(&next).unwrap().created);
             assert!(!queue.registry.stewards().unwrap()[0].has_room);
@@ -953,5 +960,44 @@ mod steward {
                 .entries
                 .is_empty()
         );
+    }
+
+    /// A run the queue started that was never sent would read, on an older
+    /// daemon, as one whose prompt may have had effects.
+    #[test]
+    fn going_back_a_release_settles_the_queues_runs_that_were_never_sent() {
+        let mut queue = Queue::new(2);
+        queue.mark(&["a", "b"], Mode::Soft);
+        let held = [queue.take(), queue.take()];
+        let automation = queue.registry.automation(queue.automation.id).unwrap();
+        assert_eq!(automation.held().count(), 2);
+        let path = queue.directory.path().join("model.sqlite3");
+        drop(queue.registry);
+        Registry::downgrade_at(&path, 65).unwrap();
+        let db = super::super::super::schema::open_readonly(&path).unwrap();
+        for claimed in held {
+            let run = claimed.accepted.as_ref().expect("a run").run.id;
+            let record: String = db
+                .query_row(
+                    "SELECT record FROM agent_runs WHERE id=?1",
+                    [run.to_string()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let run: crate::agent_execution::Run = decode(&record).unwrap();
+            assert_eq!(run.state, crate::agent_execution::State::Failed);
+            let said = run.result.diagnostic.unwrap();
+            assert!(said.contains("hadn't started"), "{said}");
+            let record: String = db
+                .query_row(
+                    "SELECT record FROM automation_firings WHERE id=?1",
+                    [claimed.firing.id.to_string()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let firing: Firing = decode(&record).unwrap();
+            assert_eq!(firing.state, FiringState::Failed);
+            assert_eq!(firing.diagnostic, Some(said));
+        }
     }
 }

@@ -10,7 +10,7 @@ use crate::{
         HostIncarnation, HostSessionId, LaunchRecipe, TerminalContinuity, TerminalId,
         TerminalSession,
     },
-    terminal::{TerminalEvent, TerminalHandle, TerminalSpawnOptions},
+    terminal::{TerminalEvent, TerminalHandle, TerminalSendError, TerminalSpawnOptions},
     terminal_ipc::TerminalCloseResult,
 };
 use cagents_terminal_client::HostedTerminalHandle;
@@ -401,6 +401,16 @@ fn adapter(
         |_| {},
     )
     .unwrap()
+}
+
+/// Types into a terminal whose attachment is about to be refused. It connects
+/// in the background, so the refusal may have closed it already.
+fn input_before_refusal(handle: &HostedTerminalHandle, input: &[u8]) {
+    let sent = handle.input(input);
+    assert!(
+        matches!(sent, Ok(()) | Err(TerminalSendError::Closed)),
+        "{sent:?}"
+    );
 }
 
 fn wait_error(handle: &HostedTerminalHandle) -> String {
@@ -986,9 +996,7 @@ fn actual_server_refuses_foreign_input_and_reused_or_changed_original_sources_be
         .arguments
         .push("different-original-recipe".into());
     let mismatch = adapter(&server, changed, authority.clone());
-    mismatch
-        .input(b"MUST_NOT_REACH_CHANGED_SOURCE\n".to_vec())
-        .unwrap();
+    input_before_refusal(&mismatch, b"MUST_NOT_REACH_CHANGED_SOURCE\n");
     assert!(wait_error(&mismatch).contains("different original source"));
     assert!(mismatch.wait_until_attached(Duration::ZERO).is_err());
     mismatch.stop_for_test();
@@ -1006,7 +1014,7 @@ fn actual_server_refuses_foreign_input_and_reused_or_changed_original_sources_be
     let mut reused = terminal(&root, "forbidden-relaunch");
     reused.predecessor = Some(caller.id);
     let refused = adapter(&server, reused.clone(), authority);
-    refused.input(b"MUST_NOT_START\n".to_vec()).unwrap();
+    input_before_refusal(&refused, b"MUST_NOT_START\n");
     assert!(wait_error(&refused).contains("may start a new terminal but not relaunch one"));
     assert!(refused.wait_until_attached(Duration::ZERO).is_err());
     refused.stop_for_test();

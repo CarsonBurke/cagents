@@ -834,7 +834,11 @@ fn offstrip_close_requires_original_source_but_allows_its_legitimate_exit() {
                 };
                 current.launch.arguments.push("changed-command".into());
             }
-            "kind" => state.kind = CardKind::Settings,
+            "kind" => {
+                state.kind = CardKind::Settings;
+                // Open settings read the projects' trust once.
+                drop(app.refresh_project_trust_answers());
+            }
             "closed" => {
                 state.existence = Existence::Closed {
                     tombstone: crate::model::Tombstone {
@@ -1360,6 +1364,8 @@ fn stale_account_home_replies_cannot_update_or_open_a_replacement() {
     app.account_ui.preparing_logins.insert(owner);
     let now = app.account_ui.now_ms;
     let cards = app.durable.cards.len();
+    app.status = None;
+    app.notices.clear();
     let _ = app.update(stale_probe);
     assert_eq!(app.account_ui.now_ms, now);
     assert!(
@@ -1377,7 +1383,7 @@ fn stale_account_home_replies_cannot_update_or_open_a_replacement() {
         device: false,
         program: Err("stale failure".into()),
     }));
-    assert!(app.status.is_none());
+    assert_eq!(crate::app::tests::last_notice(&app), None);
     assert_eq!(app.durable.cards.len(), cards);
     assert!(app.account_sign_in_running(&original));
     assert!(app.account_ui.preparing_logins.contains(&owner));
@@ -1388,7 +1394,7 @@ fn stale_account_home_replies_cannot_update_or_open_a_replacement() {
         old_owner,
         Err("stale remote failure".into()),
     )));
-    assert!(app.status.is_none());
+    assert_eq!(crate::app::tests::last_notice(&app), None);
     assert_eq!(app.durable.cards.len(), cards);
 }
 
@@ -2155,6 +2161,72 @@ async fn an_account_added_from_a_terminal_joins_the_accounts_on_show() {
         drop(app.update(loaded));
         assert!(added(&app));
     }
+}
+
+/// The same for a device, whose list no tick reads: coming back to the pane
+/// from the terminal reads it, though every figure is fresh.
+#[test]
+fn a_devices_accounts_are_read_again_as_their_pane_comes_into_view() {
+    const CHILD: &str = "CAGENTS_TEST_DEVICE_ACCOUNTS_SHOWN";
+    if std::env::var_os(CHILD).is_none() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!(
+                    "{module}::a_devices_accounts_are_read_again_as_their_pane_comes_into_view"
+                ),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("HOME", directory.path())
+            .env("XDG_CONFIG_HOME", directory.path().join("config"))
+            .env("XDG_DATA_HOME", directory.path().join("data"))
+            .env("XDG_STATE_HOME", directory.path().join("state"))
+            .env("XDG_CACHE_HOME", directory.path().join("cache"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let mut app = context_inspector_test_app(false);
+    // Nothing is due for a check of its own.
+    app.account_ui.accounts.clear();
+    app.account_ui.registry_ready = false;
+    let read = app.account_ui.discovery_generation;
+    drop(app.accounts_pane_shown_again());
+    assert_eq!(app.account_ui.discovery_generation, read);
+
+    let configuration = crate::device::configuration_path().unwrap();
+    std::fs::create_dir_all(configuration.parent().unwrap()).unwrap();
+    std::fs::write(
+        configuration,
+        br#"{"devices":[{"name":"fixture","host":"fixture.invalid"}]}"#,
+    )
+    .unwrap();
+    // Selection is configuration-only, and the read itself is dropped: no SSH
+    // is started.
+    crate::device::select(Some("fixture")).unwrap();
+    drop(app.accounts_pane_shown_again());
+    assert_ne!(app.account_ui.discovery_generation, read);
+    // Coming back while the accounts are being looked for replaces that read,
+    // so it must ask for no less: only this one looks for the agents anew.
+    let refresh = Some(crate::device_service::Operation::AccountsRefresh);
+    drop(app.locate_accounts());
+    assert_eq!(app.account_ui.device_read, refresh);
+    let read = app.account_ui.discovery_generation;
+    drop(app.accounts_pane_shown_again());
+    assert_ne!(app.account_ui.discovery_generation, read);
+    assert_eq!(app.account_ui.device_read, refresh);
+    let read = app.account_ui.discovery_generation;
+    drop(app.update(Message::AccountUi(Action::Tick)));
+    assert_eq!(app.account_ui.discovery_generation, read);
 }
 
 #[test]

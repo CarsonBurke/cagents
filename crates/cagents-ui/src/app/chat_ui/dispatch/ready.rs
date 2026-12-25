@@ -251,6 +251,7 @@ impl Cagents {
                         self.chat_ui
                             .phases
                             .insert(target.card, Phase::Starting(attempt));
+                        self.chat_ui.rebinding.insert(target);
                         let ready = Ready(Arc::new(Mutex::new(Some(Ok(handle)))));
                         return cosmic::task::future(async move {
                             let result = rebind_receipt(receipt)
@@ -293,6 +294,7 @@ impl Cagents {
                         self.chat_ui
                             .phases
                             .insert(target.card, Phase::Starting(attempt));
+                        self.chat_ui.rebinding.insert(target);
                         let ready = Ready(Arc::new(Mutex::new(Some(Ok(handle)))));
                         return cosmic::task::future(async move {
                             let result = rebind_receipt(receipt)
@@ -399,6 +401,7 @@ impl Cagents {
                 handle.take_observed();
                 let visible =
                     self.workspace.visibility(target.card) == Some(VisibilityClass::Visible);
+                let mut keeps_place = false;
                 if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
                     // A provider that ended took its queue with it,
                     // whichever daemon starts the next one.
@@ -421,6 +424,12 @@ impl Cagents {
                         runtime.settle_recalls(&snapshot);
                         waiting.clear();
                     }
+                    // An ended conversation goes on under a chat ID of its own.
+                    let read_as = resumed_source
+                        .as_ref()
+                        .map_or(session.id, |source| source.id);
+                    let kept_place = runtime.place_to_keep(read_as).filter(|_| visible);
+                    keeps_place = kept_place.is_some();
                     runtime.preparation.clear();
                     runtime.forget_local_presentations();
                     if runtime.retains_source_body() {
@@ -484,7 +493,10 @@ impl Cagents {
                         runtime.terminal_handoff_stopped = false;
                     }
                     runtime.start_blocked = None;
-                    runtime.logical_prose.release();
+                    if !keeps_place {
+                        runtime.logical_prose.release();
+                    }
+                    runtime.kept_place = kept_place;
                     runtime.resume_source_pinned = false;
                     runtime.load_recovered_prompts(&self.durable.recovered_chat_prompts);
                     runtime.awaits_answer = activity.state.waits_on_user().then(warm::stamp);
@@ -780,6 +792,11 @@ impl Cagents {
                     self.check_update_resume_history(),
                     submitted,
                     disconnect_task,
+                    if keeps_place {
+                        Self::await_kept_place(target)
+                    } else {
+                        Task::none()
+                    },
                     usage,
                     limits,
                     opening_name,
@@ -1023,13 +1040,16 @@ impl Cagents {
                 } else {
                     self.chat_ui.fresh_offers.remove(&target.card);
                 }
-                // A chat that only couldn't be reached still has its saved
-                // conversation to read, so it opens as one that isn't
-                // connected rather than as a pane that failed.
+                // A chat that only couldn't be reached, or that stopped with
+                // its service, still has its saved conversation to read, so
+                // it opens as one that isn't connected rather than as a pane
+                // that failed.
                 // One another window handed over, or whose place couldn't be
                 // saved, was reached: that failure stays the pane's own.
-                if failure.recovery == chat::Recovery::Retry
-                    && !account_removed
+                if matches!(
+                    failure.recovery,
+                    chat::Recovery::Retry | chat::Recovery::DaemonLost
+                ) && !account_removed
                     && attempt.shared_attachment.is_none()
                     && !attempt.upgrade_unsaved
                     && matches!(
@@ -1042,6 +1062,7 @@ impl Cagents {
                 {
                     self.open_unconnected_chat(target, attempt.session.clone());
                 }
+                let coming_up = failure.is_ownership_changing();
                 let switch_notice = if let Some(CardRuntime::Chat(runtime)) =
                     self.cards.get_mut(&target.card)
                 {
@@ -1060,7 +1081,11 @@ impl Cagents {
                     runtime.retry_saved_view();
                     self.end_idle_resume(target);
                     self.observe_agent_activity_for_card(target.card, None);
-                    Task::none()
+                    if coming_up {
+                        self.chat_still_coming_up(target.card, Instant::now())
+                    } else {
+                        Task::none()
+                    }
                 } else if matches!(
                     self.card_state(target.card).map(|state| &state.kind),
                     Some(CardKind::Chat(_))

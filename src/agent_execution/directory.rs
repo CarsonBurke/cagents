@@ -296,9 +296,15 @@ impl Shown {
     /// to speak for itself.
     pub fn correcting(reported: ActivityState, known: Standing) -> Option<Self> {
         let nothing_reported = matches!(reported, ActivityState::Idle | ActivityState::Unknown);
+        // The turn is over: what it started, or planned, goes on without it.
+        let turn_over = nothing_reported
+            || matches!(
+                reported,
+                ActivityState::LeftRunning | ActivityState::Scheduled
+            );
         match known {
             Standing::Limited => Some(Self::Limited),
-            Standing::Failed(failure) if nothing_reported => Some(Self::Failed(failure)),
+            Standing::Failed(failure) if turn_over => Some(Self::Failed(failure)),
             Standing::Starting if nothing_reported => Some(Self::Starting),
             Standing::Stopping if reported == ActivityState::Working => Some(Self::Stopping),
             Standing::NotConnected if nothing_reported => {
