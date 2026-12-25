@@ -1014,21 +1014,47 @@ impl Cagents {
         &mut self,
         key: &ActiveWorktreeKey,
         operation: uuid::Uuid,
-    ) {
-        if self
+    ) -> Task<Message> {
+        let cancellable = if crate::device::is_remote() {
+            crate::device_service::repository_change::device_stops_changes()
+        } else {
+            Some(true)
+        };
+        self.mutation_slow(key, operation, cancellable)
+    }
+
+    /// `cancellable` is `None` while the device has yet to say whether it can
+    /// stop a mutation, which this then looks at again.
+    pub(super) fn mutation_slow(
+        &mut self,
+        key: &ActiveWorktreeKey,
+        operation: uuid::Uuid,
+        cancellable: Option<bool>,
+    ) -> Task<Message> {
+        let waiting = self
             .source_control_mutations
             .get(&key.canonical_path)
             .is_some_and(|mutation| {
-                mutation.id == operation && mutation.wait == sidebar::MutationWait::Brief
-            })
-        {
-            self.set_mutation_wait(
-                key,
-                sidebar::MutationWait::Long {
-                    // The daemon of another device runs Git to its end.
-                    cancellable: !crate::device::is_remote(),
-                },
-            );
+                mutation.id == operation
+                    && matches!(
+                        mutation.wait,
+                        sidebar::MutationWait::Brief
+                            | sidebar::MutationWait::Long { cancellable: false }
+                    )
+            });
+        if !waiting {
+            return Task::none();
+        }
+        self.set_mutation_wait(
+            key,
+            sidebar::MutationWait::Long {
+                cancellable: cancellable == Some(true),
+            },
+        );
+        if cancellable.is_none() {
+            slow_after_a_moment(key.clone(), operation)
+        } else {
+            Task::none()
         }
     }
 
@@ -1051,7 +1077,8 @@ impl Cagents {
             .drain()
             .map(|(_, mutation)| mutation.cancellation)
             .collect();
-        if running.is_empty() {
+        // A device's Git doesn't need this process, and has limits of its own.
+        if running.is_empty() || crate::device::is_remote() {
             return;
         }
         let _ = std::thread::Builder::new()
@@ -1211,11 +1238,7 @@ impl Cagents {
             .filter(|mutation| mutation.id == operation);
         let cancellation = self.mutation_cancellation(&key, operation);
         let slow = if mutation.is_some_and(|mutation| mutation.kind.runs_long()) {
-            let key = key.clone();
-            cosmic::task::future(async move {
-                tokio::time::sleep(MUTATION_BRIEF).await;
-                Message::SourceControlMutationSlow { key, operation }
-            })
+            slow_after_a_moment(key.clone(), operation)
         } else {
             Task::none()
         };
@@ -1243,6 +1266,14 @@ impl Cagents {
         });
         Task::batch([run, slow])
     }
+}
+
+/// Looks at `operation` once it has run for [`MUTATION_BRIEF`] more.
+fn slow_after_a_moment(key: ActiveWorktreeKey, operation: uuid::Uuid) -> Task<Message> {
+    cosmic::task::future(async move {
+        tokio::time::sleep(MUTATION_BRIEF).await;
+        Message::SourceControlMutationSlow { key, operation }
+    })
 }
 
 async fn ask_repository(

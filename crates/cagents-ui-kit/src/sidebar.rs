@@ -3220,8 +3220,8 @@ pub enum MutationWait {
     /// Most finish before anything could be read or pressed.
     #[default]
     Brief,
-    /// `cancellable` where this window can stop it: Git on another device
-    /// runs to its end.
+    /// `cancellable` where this window can stop it: a device's cagents may
+    /// predate that.
     Long { cancellable: bool },
     /// The user cancelled it, and Git has not stopped yet.
     Cancelling,

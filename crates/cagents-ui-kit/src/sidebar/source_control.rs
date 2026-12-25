@@ -1108,8 +1108,9 @@ pub struct MutationReport {
     pub cause: String,
     /// Everything Git and its hooks printed, when `cause` leaves some out.
     pub output: Option<String>,
-    /// Git ended by itself, so cancelling afterwards didn't cause this.
-    git_exited: bool,
+    /// Cancelling didn't cause this, so its reason is still what the user
+    /// needs: Git ended by itself, or the device stopped answering.
+    reason_stands: bool,
     /// Git turned the request down, perhaps because of only one of the paths
     /// it named.
     pub refused: bool,
@@ -1123,8 +1124,8 @@ pub struct MutationReport {
 struct Cause {
     summary: String,
     output: Option<String>,
-    /// See [`MutationReport::git_exited`].
-    git_exited: bool,
+    /// See [`MutationReport::reason_stands`].
+    reason_stands: bool,
     /// See [`MutationReport::behind`].
     behind: bool,
 }
@@ -1138,7 +1139,7 @@ impl Cause {
         Self {
             summary: reason,
             output: None,
-            git_exited: false,
+            reason_stands: false,
             behind: false,
         }
     }
@@ -1148,6 +1149,15 @@ impl Cause {
             crate::repository::MutationFailure::Process(failure) => Self::of_process(failure),
             other => Self::said(other.to_string()),
         }
+    }
+
+    /// Why nobody knows what became of a mutation. A reason in words, rather
+    /// than how Git ended, is a device's that stopped answering.
+    fn of_unknown(failure: &crate::repository::MutationFailure) -> Self {
+        let mut cause = Self::of(failure);
+        cause.reason_stands |=
+            matches!(failure, crate::repository::MutationFailure::Rejected { .. });
+        cause
     }
 
     fn of_all(failures: &[crate::repository::MutationFailure]) -> Self {
@@ -1170,7 +1180,7 @@ impl Cause {
                     .collect::<Vec<_>>()
                     .join("\n"),
             ),
-            git_exited: false,
+            reason_stands: false,
             behind: false,
         }
     }
@@ -1180,7 +1190,7 @@ impl Cause {
     fn of_process(failure: &crate::process::ProcessFailure) -> Self {
         use crate::process::ProcessFailureKind;
         let lines = failure.output_lines();
-        let git_exited = failure.kind == ProcessFailureKind::Exit;
+        let reason_stands = failure.kind == ProcessFailureKind::Exit;
         let mut summary: Vec<&str> = Vec::new();
         match failure.kind {
             ProcessFailureKind::Exit => {}
@@ -1196,7 +1206,7 @@ impl Cause {
         {
             return Self {
                 output: Some(lines.join("\n")),
-                git_exited,
+                reason_stands,
                 ..Self::said(remedy)
             };
         }
@@ -1224,7 +1234,7 @@ impl Cause {
         }
         if summary.is_empty() {
             return Self {
-                git_exited,
+                reason_stands,
                 ..Self::said(match failure.exit_code {
                     Some(code) => format!("Git exited with status {code} without saying why."),
                     None => failure.to_string(),
@@ -1235,7 +1245,7 @@ impl Cause {
         Self {
             summary: summary.join("\n"),
             output: (lines.len() > shown || telling.len() != lines.len()).then(|| lines.join("\n")),
-            git_exited,
+            reason_stands,
             behind,
         }
     }
@@ -1278,7 +1288,7 @@ impl MutationReport {
             paths: Vec::new(),
             cause: cause.summary,
             output: cause.output,
-            git_exited: cause.git_exited,
+            reason_stands: cause.reason_stands,
             refused: false,
             behind: cause.behind,
             conflict_markers: false,
@@ -1286,10 +1296,10 @@ impl MutationReport {
     }
 
     /// The report of a mutation the user asked to cancel. One that failed
-    /// failed because of that, unless Git had already ended by itself and its
-    /// reason still stands; one that got further says so itself.
+    /// failed because of that, unless its reason still stands; one that got
+    /// further says so itself.
     pub fn cancelled(mut self) -> Self {
-        if self.git_exited {
+        if self.reason_stands {
             return self;
         }
         let outcome = match self.outcome {
@@ -1674,7 +1684,7 @@ pub fn mutation_report(
             ..MutationReport::new(
                 operation,
                 MutationReportOutcome::Uncertain,
-                Cause::of(&failure),
+                Cause::of_unknown(&failure),
             )
         }),
         Err(error) => Some(MutationReport::new(
@@ -1733,7 +1743,7 @@ pub fn commit_report(
             Some(MutationReport::new(
                 MutationOperation::Commit,
                 MutationReportOutcome::Uncertain,
-                Cause::of(&failure),
+                Cause::of_unknown(&failure),
             )),
             false,
         ),
@@ -1777,7 +1787,7 @@ pub fn push_report(
         Ok(PushOutcome::OutcomeUnknown { failure }) => Some(MutationReport::new(
             MutationOperation::Push,
             MutationReportOutcome::Uncertain,
-            Cause::of(&failure),
+            Cause::of_unknown(&failure),
         )),
         Err(error) => Some(MutationReport::new(
             MutationOperation::Push,
@@ -1990,6 +2000,21 @@ mod report_tests {
             push.headline_for(None),
             "Push cancelled, but it may already have reached the remote."
         );
+
+        // The device was lost before it said what it stopped.
+        let lost = commit_report(Ok(CommitOutcome::OutcomeUnknown {
+            failure: MutationFailure::Rejected {
+                reason: "workshop stopped answering".into(),
+            },
+        }))
+        .0
+        .unwrap()
+        .cancelled();
+        assert_eq!(
+            lost.headline_for(None),
+            "Commit may or may not have been created. Checking what Git holds now."
+        );
+        assert_eq!(lost.cause, "workshop stopped answering");
 
         // Cancelled while the remote was asked what became of a push that
         // had already failed: why it failed is still what they need.

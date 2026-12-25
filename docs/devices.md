@@ -105,6 +105,13 @@ browses any folder there, edits UTF-8 text files up to 512 KiB, and runs Git
 status, unstaged/staged diff, stage, unstage, and commit. It can also list
 worktrees and remove a clean one without forcing deletion.
 
+**Cancel** in **Source control** stops a commit, push, pull or fetch on the
+device as it does here, hooks included. Only the window that started one can
+cancel it. If the connection goes before the device says what became of it, the
+panel says that it may or may not have finished and reads the checkout again.
+Closing the window or losing the connection by itself cancels nothing. A device
+on an older cagents runs each to its end, and the window offers no **Cancel**.
+
 **Open in this computer's app** in Device files copies a file of any size here,
 while this computer's disk has room, and opens it in its usual app.
 A file opened in this computer's app, whether text, an image, a document or

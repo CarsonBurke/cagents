@@ -135,3 +135,44 @@ fn a_branch_switched_meanwhile_gets_no_commit() {
     assert_eq!(commits(root), 1);
     assert_eq!(staged(root), "");
 }
+
+/// Commits everything, cancelled as Git is asked to commit, which is answered
+/// with `committed`.
+fn commit_cancelled(root: &Path, committed: Result<CommitOutcome, String>) -> CommitAll {
+    let cancellation = CancellationToken::default();
+    commit_all(
+        root.to_owned(),
+        "Change both".into(),
+        vec![PathSelection {
+            path: RepoPath::parse("new.txt").unwrap(),
+            old_path: None,
+        }],
+        None,
+        &cancellation,
+        |request, asked| {
+            if matches!(request, RepositoryRequest::Commit { .. }) {
+                cancellation.cancel();
+                return committed.clone().map(RepositoryReply::Commit);
+            }
+            crate::run(request, &service(), None, asked).map_err(|error| error.to_string())
+        },
+    )
+}
+
+/// Wherever the worktree is: a device refuses a commit cancelled before it
+/// began, but one that stopped answering may still be committing.
+#[test]
+fn a_cancelled_commit_is_unstaged_unless_it_may_still_run() {
+    let directory = changed();
+    let root = directory.path();
+    commit_cancelled(root, Err("It was cancelled before it began.".into()));
+    assert_eq!(staged(root), "");
+
+    let lost = CommitOutcome::OutcomeUnknown {
+        failure: cagents::repository::MutationFailure::Rejected {
+            reason: "The device stopped answering.".into(),
+        },
+    };
+    commit_cancelled(root, Ok(lost));
+    assert_eq!(staged(root), "new.txt\n");
+}

@@ -484,7 +484,8 @@ pub fn answer_within_limit(
 
 /// Answers a source-control request where the window's worktrees are: on
 /// this computer with its own Git, or in a device window by the device's.
-/// `cancellation` stops a local answer; a device's runs to its end.
+/// `cancellation` stops a local answer, and one a device is asked for that is
+/// [`RepositoryRequest::stoppable`]; anything else there runs to its end.
 #[cfg(feature = "ui")]
 pub fn answer_repository(
     request: RepositoryRequest,
@@ -500,7 +501,52 @@ pub fn answer_repository(
         )
         .map_err(|error| error.to_string());
     }
+    if request.stoppable() {
+        return change_device(&request, cancellation);
+    }
     ask_device(request, cagents::device_service::request_for_reader)
+}
+
+/// Has the device make a change that `cancellation` stops there. An error
+/// says that it wasn't made, or wasn't cancelled: one that was, and whose
+/// answer never came, is an outcome nobody knows.
+#[cfg(feature = "ui")]
+fn change_device(
+    request: &RepositoryRequest,
+    cancellation: &CancellationToken,
+) -> Result<RepositoryReply, String> {
+    use cagents::device_service::repository_change::{Failure, change};
+
+    let encoded = serde_json::to_string(request).map_err(|error| error.to_string())?;
+    match change(encoded, cancellation) {
+        Ok(reply) => serde_json::from_str(&reply).or_else(|error| {
+            let message = format!("The device's answer could not be read: {error}");
+            if cancellation.is_cancelled() {
+                Ok(outcome_unknown(request, message))
+            } else {
+                Err(message)
+            }
+        }),
+        Err(Failure::Unknown(reason)) => Ok(outcome_unknown(request, reason)),
+        Err(Failure::Failed(message)) => Err(message),
+    }
+}
+
+/// The reply to a stoppable `request` whose own was lost for `reason`.
+#[cfg(feature = "ui")]
+fn outcome_unknown(request: &RepositoryRequest, reason: String) -> RepositoryReply {
+    use cagents::repository::{CommitOutcome, MutationFailure, MutationOutcome, PushOutcome};
+
+    let failure = MutationFailure::Rejected { reason };
+    match request {
+        RepositoryRequest::Commit { .. } => {
+            RepositoryReply::Commit(CommitOutcome::OutcomeUnknown { failure })
+        }
+        RepositoryRequest::Push(_) | RepositoryRequest::PushCommit { .. } => {
+            RepositoryReply::Push(PushOutcome::OutcomeUnknown { failure })
+        }
+        _ => RepositoryReply::Mutation(MutationOutcome::OutcomeUnknown { failure }),
+    }
 }
 
 #[cfg(feature = "ui")]

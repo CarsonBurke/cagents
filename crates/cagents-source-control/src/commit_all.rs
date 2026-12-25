@@ -99,10 +99,10 @@ pub fn commit_all(
     )
     .and_then(RepositoryReply::into_commit);
     // An answer that was lost may belong to a commit still running, whose
-    // index must be left alone. Cancelling ends the commit only on this
-    // computer: another one's may go on.
+    // index must be left alone. Once cancelled, an error means there is no
+    // such commit: a device that stopped answering is an unknown outcome.
     if matches!(committed, Ok(CommitOutcome::NotCreated { .. }))
-        || (committed.is_err() && cancellation.is_cancelled() && !cagents::device::is_remote())
+        || (committed.is_err() && cancellation.is_cancelled())
     {
         unstage();
     }
