@@ -3162,16 +3162,20 @@ impl Cagents {
             Message::PullRequestReview { card, action } => {
                 self.handle_pull_request_review(card, action)
             }
-            Message::AgentAsked { card, ask, workers } => {
-                self.put_in_agents_chat(card, *ask, &workers)
-            }
+            Message::AgentAsked {
+                card,
+                ask,
+                workers,
+                worktree,
+            } => self.put_in_agents_chat(card, *ask, &workers, worktree),
             Message::LinesAsked {
                 card,
                 focused,
                 quote,
                 target,
                 workers,
-            } => self.put_lines_in_agents_chat(card, focused, quote, *target, &workers),
+                worktree,
+            } => self.put_lines_in_agents_chat(card, focused, quote, *target, &workers, worktree),
             Message::DiffLinesAsked {
                 card,
                 focused,

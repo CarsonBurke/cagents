@@ -45,19 +45,19 @@ impl PullRequestChatKey {
 impl Cagents {
     /// Looks up, off the UI thread, whose work the pull request is, for
     /// [`Self::put_in_agents_chat`].
-    pub(in crate::app) fn ask_agent_about(&self, card: CardId, mut ask: AgentAsk) -> Task<Message> {
+    pub(in crate::app) fn ask_agent_about(&self, card: CardId, ask: AgentAsk) -> Task<Message> {
         let elsewhere = self.card_elsewhere_device(card).is_some();
         let work = (!elsewhere).then(|| pull_request_work(pull_request(&ask.target)));
         cosmic::task::future(async move {
-            let work = match work {
+            let PullRequestWork { workers, worktree } = match work {
                 Some(work) => work.await,
                 None => PullRequestWork::default(),
             };
-            let workers = work.apply(&mut ask.target);
             Message::AgentAsked {
                 card,
                 ask: Box::new(ask),
                 workers,
+                worktree,
             }
         })
     }
@@ -71,7 +71,7 @@ impl Cagents {
         let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) else {
             return Task::none();
         };
-        let Some(mut target) = pane.review.target().cloned() else {
+        let Some(target) = pane.review.target().cloned() else {
             return Task::none();
         };
         if pane.asking_about.iter().any(|asked| asked.quote == quote) {
@@ -85,26 +85,28 @@ impl Cagents {
         self.status = Some(ask_about_lines::finding_chat(card));
         let work = (!elsewhere).then(|| pull_request_work(pull_request(&target)));
         cosmic::task::future(async move {
-            let work = match work {
+            let PullRequestWork { workers, worktree } = match work {
                 Some(work) => work.await,
                 None => PullRequestWork::default(),
             };
-            let workers = work.apply(&mut target);
             Message::LinesAsked {
                 card,
                 focused,
                 quote,
                 target: Box::new(target),
                 workers,
+                worktree,
             }
         })
     }
 
     /// Puts `quote` in the chat [`Self::chat_working_on`] the pull request, in
     /// the chat this window opened for it while that chat stays open and can
-    /// take a message, or else in a new one. Whoever went to another pane since
-    /// is not taken from it, and whoever went on to another file there keeps
-    /// reading it. Nothing is sent.
+    /// take a message, in a chat [`Self::chat_beside`] `card` when `worktree`
+    /// names the pull request's own checked-out worktree (or `card` is on
+    /// another device), or else in a new one. Whoever went to another pane
+    /// since is not taken from it, and whoever went on to another file there
+    /// keeps reading it. Nothing is sent.
     pub(in crate::app) fn put_lines_in_agents_chat(
         &mut self,
         card: CardId,
@@ -112,6 +114,7 @@ impl Cagents {
         quote: String,
         target: ReviewTarget,
         workers: &[TerminalId],
+        worktree: Option<PathBuf>,
     ) -> Task<Message> {
         let (mut still_there, mut read_on, mut waiting) = (false, false, false);
         if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) {
@@ -127,7 +130,7 @@ impl Cagents {
             self.resolve_notice(NoticeKey::AskedLines(card));
         }
         let key = PullRequestChatKey::of(&target);
-        let chat = self.pull_request_chat(&target, workers);
+        let chat = self.pull_request_chat(card, &target, workers, worktree.as_deref());
         let to = chat.as_ref().map(|(chat, _)| *chat);
         if !still_there || self.went_on(focused, to) {
             self.status = Some(TransientNotice::warning(
@@ -147,7 +150,8 @@ impl Cagents {
                 self.refuse_elsewhere(device);
                 return Task::none();
             }
-            let (chat, opened) = self.draft_new_chat_at(target.worktree, &quote);
+            let directory = worktree.unwrap_or(target.worktree);
+            let (chat, opened) = self.draft_new_chat_at(directory, &quote);
             if let Some(chat) = chat {
                 self.remember_pull_request_chat(key, chat);
             }
@@ -158,14 +162,27 @@ impl Cagents {
 
     /// The open chat to route a pull request's questions or quoted lines to:
     /// first one [`Self::chat_working_on`] it, else the chat this window opened
-    /// for it while that chat is still open and can take a message.
+    /// for it while that chat is still open and can take a message, else a chat
+    /// [`Self::chat_beside`] `card` when `worktree` names the pull request's
+    /// own checked-out worktree (or `card` belongs to another device, where
+    /// primary work lookup does not apply and a local draft cannot open).
     fn pull_request_chat(
         &self,
+        card: CardId,
         target: &ReviewTarget,
         workers: &[TerminalId],
+        worktree: Option<&Path>,
     ) -> Option<(CardId, chat::Session)> {
         self.chat_working_on(target, workers)
             .or_else(|| self.remembered_pull_request_chat(target))
+            .or_else(|| {
+                let directory = worktree.or_else(|| {
+                    self.card_elsewhere(card)
+                        .then_some(target.worktree.as_path())
+                })?;
+                let beside = self.chat_beside(card, directory)?;
+                self.find_open_chat(beside)
+            })
     }
 
     /// The chat this window opened for `target`, while it is still open and
@@ -220,7 +237,9 @@ impl Cagents {
 
     /// Puts `ask` in the chat [`Self::chat_working_on`] the pull request, in
     /// the chat this window opened for it while that chat stays open and can
-    /// take a message, or else in a new one, unless the page has gone on to
+    /// take a message, in a chat [`Self::chat_beside`] `card` when `worktree`
+    /// names the pull request's own checked-out worktree (or `card` is on
+    /// another device), or else in a new one, unless the page has gone on to
     /// something else since. The page keeps it if the person went to another
     /// pane meanwhile. Nothing is sent.
     pub(in crate::app) fn put_in_agents_chat(
@@ -228,6 +247,7 @@ impl Cagents {
         card: CardId,
         ask: AgentAsk,
         workers: &[TerminalId],
+        worktree: Option<PathBuf>,
     ) -> Task<Message> {
         let waits = matches!(
             self.cards.get(&card),
@@ -246,10 +266,14 @@ impl Cagents {
             .pull_request_url(target.pull_request.number);
         let message = format!("{about}\n\n{text}");
         let key = PullRequestChatKey::of(&target);
-        let chat = self.pull_request_chat(&target, workers);
+        let chat = self.pull_request_chat(card, &target, workers, worktree.as_deref());
         let (handed, shown) = match chat {
             Some((chat, session)) => {
-                let (revealed, shown) = self.reveal_conversation_card(chat, &session);
+                let (revealed, shown) = if self.workspace.card(chat).is_some() {
+                    (true, cosmic::task::message(Message::FocusCard(chat)))
+                } else {
+                    self.reveal_conversation_card(chat, &session)
+                };
                 if revealed {
                     self.add_to_draft(chat, &message);
                 } else {
@@ -262,7 +286,8 @@ impl Cagents {
                     self.refuse_elsewhere(device);
                     (false, Task::none())
                 } else {
-                    let (chat, opened) = self.draft_new_chat_at(target.worktree, &message);
+                    let directory = worktree.unwrap_or(target.worktree);
+                    let (chat, opened) = self.draft_new_chat_at(directory, &message);
                     if let Some(chat) = chat {
                         self.remember_pull_request_chat(key, chat);
                     }
@@ -313,15 +338,6 @@ fn pull_request(target: &ReviewTarget) -> Subject {
 struct PullRequestWork {
     workers: Vec<TerminalId>,
     worktree: Option<PathBuf>,
-}
-
-impl PullRequestWork {
-    fn apply(self, target: &mut ReviewTarget) -> Vec<TerminalId> {
-        if let Some(worktree) = self.worktree {
-            target.worktree = worktree;
-        }
-        self.workers
-    }
 }
 
 /// The sessions that made the changes of `subject` and still remember them,
@@ -404,7 +420,7 @@ fn work_from_shown(shown: Shown, remote: bool) -> PullRequestWork {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{chat_runtime, chat_runtime_mut, live_chat_in, write};
+    use super::super::tests::{chat_runtime, chat_runtime_mut, draft_chat_in, live_chat_in, write};
     use super::*;
     use crate::app::tests::{pull_request_test_app, task_focuses};
     use crate::pull_request_review::test_support as review;
@@ -533,7 +549,7 @@ mod tests {
             session(&app, maker),
             session(&app, other),
         ];
-        drop(app.put_in_agents_chat(card, ask.clone(), &workers));
+        drop(app.put_in_agents_chat(card, ask.clone(), &workers, None));
 
         let asked = format!("First this.\n\n{ABOUT}\n\nWhy two reads?");
         let runtime = chat_runtime(&app, maker);
@@ -543,7 +559,7 @@ mod tests {
         assert_eq!(chats(&app), 2);
 
         // The same press answered again puts nothing more there.
-        drop(app.put_in_agents_chat(card, ask, &workers));
+        drop(app.put_in_agents_chat(card, ask, &workers, None));
         let runtime = chat_runtime(&app, maker);
         assert_eq!(runtime.composer.text().trim_end(), asked);
     }
@@ -581,7 +597,7 @@ mod tests {
             assert!(app.pull_request_memory.remember(chat, &listed));
         }
         drop(app.workspace.focus(card));
-        drop(app.put_in_agents_chat(card, ask, &[TerminalId::new()]));
+        drop(app.put_in_agents_chat(card, ask, &[TerminalId::new()], None));
 
         assert_eq!(
             chat_runtime(&app, maker).composer.text().trim_end(),
@@ -599,7 +615,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let other = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("other"));
         drop(app.workspace.focus(card));
-        drop(app.put_in_agents_chat(card, ask, &[TerminalId::new()]));
+        drop(app.put_in_agents_chat(card, ask, &[TerminalId::new()], None));
 
         assert_eq!(chat_runtime(&app, other).composer.text().trim(), "");
         let opened = app.workspace.focused().expect("the new chat is shown");
@@ -627,7 +643,7 @@ mod tests {
         app.workspace.focus(card).unwrap();
         let workers = [session(&app, maker)];
         let target = ask.target.clone();
-        drop(app.put_lines_in_agents_chat(card, Some(card), LINES.into(), target, &workers));
+        drop(app.put_lines_in_agents_chat(card, Some(card), LINES.into(), target, &workers, None));
         assert_eq!(
             chat_runtime(&app, maker).composer.text().trim_end(),
             format!("{LINES}First this.")
@@ -639,7 +655,7 @@ mod tests {
         // still follow.
         app.workspace.focus(maker).unwrap();
         let more = LINES.replace(":6", ":9");
-        drop(app.put_lines_in_agents_chat(card, Some(card), more, ask.target, &workers));
+        drop(app.put_lines_in_agents_chat(card, Some(card), more, ask.target, &workers, None));
         let written = chat_runtime(&app, maker).composer.text();
         assert!(written.contains("a.rs:6") && written.contains("a.rs:9"));
     }
@@ -652,7 +668,14 @@ mod tests {
         let other = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("other"));
         app.workspace.focus(card).unwrap();
         let workers = [TerminalId::new()];
-        drop(app.put_lines_in_agents_chat(card, Some(card), LINES.into(), ask.target, &workers));
+        drop(app.put_lines_in_agents_chat(
+            card,
+            Some(card),
+            LINES.into(),
+            ask.target,
+            &workers,
+            None,
+        ));
         assert_eq!(chat_runtime(&app, other).composer.text().trim(), "");
         assert_eq!(chats(&app), 2);
     }
@@ -676,7 +699,14 @@ mod tests {
             assert!(app.notice_stands(NoticeKey::AskedLines(card)));
         }
         drop(app.workspace.focus(other));
-        drop(app.put_lines_in_agents_chat(card, Some(card), LINES.into(), ask.target, &workers));
+        drop(app.put_lines_in_agents_chat(
+            card,
+            Some(card),
+            LINES.into(),
+            ask.target,
+            &workers,
+            None,
+        ));
         assert_eq!(app.workspace.focused(), Some(other));
         assert!(!app.notice_stands(NoticeKey::AskedLines(card)));
         assert_eq!(chat_runtime(&app, maker).composer.text().trim(), "");
@@ -710,8 +740,14 @@ mod tests {
         };
         // The page showed another file when they were asked about.
         pane.asking_about[0].file = Some("src/a.rs".into());
-        let task =
-            app.put_lines_in_agents_chat(card, Some(card), LINES.into(), ask.target, &workers);
+        let task = app.put_lines_in_agents_chat(
+            card,
+            Some(card),
+            LINES.into(),
+            ask.target,
+            &workers,
+            None,
+        );
         let executor = crate::app::tests::current_thread_runtime();
         let _entered = executor.enter();
         let after = crate::app::tests::ready_app_messages(task);
@@ -735,7 +771,7 @@ mod tests {
         let other = live_chat_in(&mut app, Provider::Claude, folder.path(), Some("other"));
         drop(app.workspace.focus(other));
         let workers = [session(&app, maker)];
-        drop(app.put_in_agents_chat(card, ask.clone(), &workers));
+        drop(app.put_in_agents_chat(card, ask.clone(), &workers, None));
 
         assert_eq!(app.workspace.focused(), Some(other));
         assert_eq!(chat_runtime(&app, maker).composer.text().trim(), "");
@@ -748,7 +784,7 @@ mod tests {
         // The words are still there to ask with.
         press(&mut app, card, discussion_ui::Action::AskAgent);
         drop(app.workspace.focus(card));
-        drop(app.put_in_agents_chat(card, ask, &workers));
+        drop(app.put_in_agents_chat(card, ask, &workers, None));
         let runtime = chat_runtime(&app, maker);
         assert!(runtime.composer.text().contains("Why two reads?"));
     }
@@ -757,7 +793,7 @@ mod tests {
     fn a_question_is_dropped_once_its_pull_request_is_closed() {
         let (mut app, card, ask) = asking("Why two reads?");
         drop(app.apply_pull_request_review(card, ReviewAction::Close));
-        drop(app.put_in_agents_chat(card, ask, &[]));
+        drop(app.put_in_agents_chat(card, ask, &[], None));
         assert_eq!(chats(&app), 0);
     }
 
@@ -774,7 +810,14 @@ mod tests {
         assert_eq!(app.chat_beside(card, &ask.target.worktree), Some(unrelated));
 
         let workers = [TerminalId::new()];
-        drop(app.put_lines_in_agents_chat(card, Some(card), LINES.into(), ask.target, &workers));
+        drop(app.put_lines_in_agents_chat(
+            card,
+            Some(card),
+            LINES.into(),
+            ask.target,
+            &workers,
+            None,
+        ));
 
         assert_eq!(chat_runtime(&app, unrelated).composer.text().trim(), "");
         assert_eq!(chats(&app), 2);
@@ -821,7 +864,7 @@ mod tests {
 
         ask.target.repository = GitHubRepoKey::new("GitHub.com", None, "O", "R").unwrap();
         app.workspace.focus(card).unwrap();
-        drop(app.put_lines_in_agents_chat(card, Some(card), LINES.into(), ask.target, &[]));
+        drop(app.put_lines_in_agents_chat(card, Some(card), LINES.into(), ask.target, &[], None));
 
         assert_eq!(
             chat_runtime(&app, maker).composer.text().trim_end(),
@@ -886,10 +929,9 @@ mod tests {
 
         // When none of those sessions is open, drafting a new chat starts it in
         // the pull request's checked-out worktree instead of the main checkout.
-        let (mut app, card, mut ask) = asking("Why two reads?");
-        let workers = work.apply(&mut ask.target);
+        let (mut app, card, ask) = asking("Why two reads?");
         drop(app.workspace.focus(card));
-        drop(app.put_in_agents_chat(card, ask, &workers));
+        drop(app.put_in_agents_chat(card, ask, &work.workers, work.worktree));
         let opened = app.workspace.focused().expect("the new chat is shown");
         assert_ne!(opened, card);
         let runtime = chat_runtime(&app, opened);
@@ -928,7 +970,7 @@ mod tests {
     #[test]
     fn lines_route_to_an_open_occupant_of_the_pull_request_worktree() {
         const LINES: &str = "About src/a.rs:6, in pull request #7:\n\n```rs\nlet a;\n```\n\n";
-        let (mut app, card, mut ask) = asking("");
+        let (mut app, card, ask) = asking("");
         let pr_worktree = tempfile::tempdir().unwrap();
         let present = live_chat_in(&mut app, Provider::Claude, pr_worktree.path(), Some("new"));
         let shown = Shown {
@@ -937,9 +979,15 @@ mod tests {
             ..Shown::default()
         };
         let work = work_from_shown(shown, false);
-        let workers = work.apply(&mut ask.target);
         app.workspace.focus(card).unwrap();
-        drop(app.put_lines_in_agents_chat(card, Some(card), LINES.into(), ask.target, &workers));
+        drop(app.put_lines_in_agents_chat(
+            card,
+            Some(card),
+            LINES.into(),
+            ask.target,
+            &work.workers,
+            work.worktree,
+        ));
 
         assert_eq!(
             chat_runtime(&app, present).composer.text().trim_end(),
@@ -964,7 +1012,14 @@ mod tests {
         app.workspace.focus(card).unwrap();
         assert_eq!(app.chat_beside(card, &ask.target.worktree), Some(unrelated));
 
-        drop(app.put_lines_in_agents_chat(card, Some(card), FIRST.into(), ask.target.clone(), &[]));
+        drop(app.put_lines_in_agents_chat(
+            card,
+            Some(card),
+            FIRST.into(),
+            ask.target.clone(),
+            &[],
+            None,
+        ));
         let opened = app.workspace.focused().expect("the new draft is shown");
         assert!(opened != card && opened != unrelated);
         assert_eq!(chats(&app), 2);
@@ -978,6 +1033,7 @@ mod tests {
             SECOND.into(),
             ask.target.clone(),
             &[],
+            None,
         ));
         assert_eq!(chats(&app), 2);
         assert_eq!(chat_runtime(&app, unrelated).composer.text().trim(), "");
@@ -996,7 +1052,8 @@ mod tests {
             panic!("a pull request pane");
         };
         pane.asking_about[0].file = Some("src/b.rs".into());
-        let task = app.put_lines_in_agents_chat(card, Some(card), THIRD.into(), ask.target, &[]);
+        let task =
+            app.put_lines_in_agents_chat(card, Some(card), THIRD.into(), ask.target, &[], None);
         let executor = crate::app::tests::current_thread_runtime();
         let _entered = executor.enter();
         let after = crate::app::tests::ready_app_messages(task);
@@ -1035,7 +1092,14 @@ mod tests {
         drop(app.ask_about_lines(card, SECOND.into()));
         assert!(app.notice_stands(NoticeKey::AskedLines(card)));
 
-        drop(app.put_lines_in_agents_chat(card, Some(card), FIRST.into(), ask.target.clone(), &[]));
+        drop(app.put_lines_in_agents_chat(
+            card,
+            Some(card),
+            FIRST.into(),
+            ask.target.clone(),
+            &[],
+            None,
+        ));
         let opened = app.workspace.focused().expect("the new draft is shown");
         assert!(opened != card && opened != unrelated);
         assert!(
@@ -1045,7 +1109,7 @@ mod tests {
 
         // The first lookup focused the new draft; the second lookup still
         // routes into it because `to` includes the remembered draft chat.
-        drop(app.put_lines_in_agents_chat(card, Some(card), SECOND.into(), ask.target, &[]));
+        drop(app.put_lines_in_agents_chat(card, Some(card), SECOND.into(), ask.target, &[], None));
         assert!(!app.notice_stands(NoticeKey::AskedLines(card)));
         assert!(
             app.status.is_none(),
@@ -1079,7 +1143,14 @@ mod tests {
         let unrelated = live_chat_in(&mut app, Provider::Claude, repo.path(), Some("unrelated"));
         app.workspace.focus(card).unwrap();
 
-        drop(app.put_lines_in_agents_chat(card, Some(card), FIRST.into(), ask.target.clone(), &[]));
+        drop(app.put_lines_in_agents_chat(
+            card,
+            Some(card),
+            FIRST.into(),
+            ask.target.clone(),
+            &[],
+            None,
+        ));
         let first_draft = app.workspace.focused().expect("the first draft is shown");
         assert!(first_draft != card && first_draft != unrelated);
 
@@ -1087,7 +1158,14 @@ mod tests {
         let mut mixed_target = ask.target.clone();
         mixed_target.repository = GitHubRepoKey::new("GitHub.com", None, "O", "R").unwrap();
         app.workspace.focus(card).unwrap();
-        drop(app.put_lines_in_agents_chat(card, Some(card), SECOND.into(), mixed_target, &[]));
+        drop(app.put_lines_in_agents_chat(
+            card,
+            Some(card),
+            SECOND.into(),
+            mixed_target,
+            &[],
+            None,
+        ));
         assert_eq!(chats(&app), 2);
         assert_eq!(chat_runtime(&app, first_draft).composer.quotes().len(), 2);
         assert_eq!(chat_runtime(&app, unrelated).composer.text().trim(), "");
@@ -1096,7 +1174,14 @@ mod tests {
         chat_runtime_mut(&mut app, first_draft).closed_elsewhere = true;
         assert!(!app.takes_messages(first_draft));
         app.workspace.focus(card).unwrap();
-        drop(app.put_lines_in_agents_chat(card, Some(card), THIRD.into(), ask.target.clone(), &[]));
+        drop(app.put_lines_in_agents_chat(
+            card,
+            Some(card),
+            THIRD.into(),
+            ask.target.clone(),
+            &[],
+            None,
+        ));
         let second_draft = app.workspace.focused().expect("a replacement draft opens");
         assert!(second_draft != card && second_draft != unrelated && second_draft != first_draft);
         assert_eq!(
@@ -1115,7 +1200,7 @@ mod tests {
                 .any(|remembered| *remembered == second_draft)
         );
         app.workspace.focus(card).unwrap();
-        drop(app.put_lines_in_agents_chat(card, Some(card), FOURTH.into(), ask.target, &[]));
+        drop(app.put_lines_in_agents_chat(card, Some(card), FOURTH.into(), ask.target, &[], None));
         let third_draft = app
             .workspace
             .focused()
@@ -1131,5 +1216,125 @@ mod tests {
             FOURTH.trim_end()
         );
         assert_eq!(chat_runtime(&app, unrelated).composer.text().trim(), "");
+    }
+
+    /// When the pull request has its own checked-out worktree, quoted lines
+    /// route to an existing chat beside the pull request pane in that worktree
+    /// (such as an unstarted draft), leaving an unrelated chat in the main
+    /// checkout untouched and opening no new chat.
+    #[test]
+    fn lines_route_to_a_chat_beside_in_the_pull_request_worktree() {
+        const LINES: &str = "About src/a.rs:6, in pull request #7:\n\n```rs\nlet a;\n```\n\n";
+        let (mut app, card, mut ask) = asking("");
+        let repo = tempfile::tempdir().unwrap();
+        let pr_worktree = repo.path().join(".worktrees/pr-7");
+        std::fs::create_dir_all(&pr_worktree).unwrap();
+        ask.target.worktree = repo.path().to_owned();
+        app.known_worktree_roots
+            .extend([repo.path().to_owned(), pr_worktree.clone()]);
+        let unrelated = live_chat_in(&mut app, Provider::Claude, repo.path(), Some("unrelated"));
+        let beside = draft_chat_in(&mut app, Provider::Claude, &pr_worktree);
+        app.workspace.focus(card).unwrap();
+        assert_eq!(app.chat_beside(card, repo.path()), Some(unrelated));
+        assert_eq!(app.chat_beside(card, &pr_worktree), Some(beside));
+
+        let shown = Shown {
+            worktree: Some(pr_worktree.clone()),
+            ..Shown::default()
+        };
+        let work = work_from_shown(shown, false);
+        assert!(work.workers.is_empty());
+        assert_eq!(work.worktree.as_deref(), Some(pr_worktree.as_path()));
+
+        drop(app.put_lines_in_agents_chat(
+            card,
+            Some(card),
+            LINES.into(),
+            ask.target,
+            &work.workers,
+            work.worktree,
+        ));
+
+        assert_eq!(
+            chat_runtime(&app, beside).composer.text().trim_end(),
+            LINES.trim_end()
+        );
+        assert_eq!(chat_runtime(&app, unrelated).composer.text().trim(), "");
+        assert_eq!(chats(&app), 2);
+    }
+
+    /// A discussion question routes to an existing chat beside the pull request
+    /// pane when the lookup resolves the pull request's own worktree, leaving
+    /// an unrelated chat in the main checkout untouched.
+    #[test]
+    fn a_question_routes_to_a_chat_beside_in_the_pull_request_worktree() {
+        let (mut app, card, mut ask) = asking("Why two reads?");
+        let repo = tempfile::tempdir().unwrap();
+        let pr_worktree = repo.path().join(".worktrees/pr-7");
+        std::fs::create_dir_all(&pr_worktree).unwrap();
+        ask.target.worktree = repo.path().to_owned();
+        app.known_worktree_roots
+            .extend([repo.path().to_owned(), pr_worktree.clone()]);
+        let unrelated = live_chat_in(&mut app, Provider::Claude, repo.path(), Some("unrelated"));
+        let beside = draft_chat_in(&mut app, Provider::Claude, &pr_worktree);
+        app.workspace.focus(card).unwrap();
+
+        drop(app.put_in_agents_chat(card, ask, &[], Some(pr_worktree)));
+
+        assert_eq!(
+            chat_runtime(&app, beside).composer.text().trim_end(),
+            format!("{ABOUT}\n\nWhy two reads?")
+        );
+        assert_eq!(chat_runtime(&app, unrelated).composer.text().trim(), "");
+        assert_eq!(chats(&app), 2);
+    }
+
+    /// A pull request pane on another device quotes into a chat beside it on
+    /// that same device in the repository's checkout, ignoring primary chats,
+    /// and refuses to draft a local chat when no such chat is open.
+    #[test]
+    fn elsewhere_pull_request_lines_use_a_chat_beside_on_that_device_or_refuse() {
+        use crate::app::device_keys::{away, place_card_on};
+
+        const FIRST: &str = "About src/a.rs:6, in pull request #7:\n\n```rs\nlet a;\n```\n\n";
+        const SECOND: &str = "About src/a.rs:12, in pull request #7:\n\n```rs\nlet b;\n```\n\n";
+        let (mut app, card, mut ask) = asking("");
+        let repo = tempfile::tempdir().unwrap();
+        ask.target.worktree = repo.path().to_owned();
+        let primary = live_chat_in(&mut app, Provider::Claude, repo.path(), Some("primary"));
+        let remote = live_chat_in(&mut app, Provider::Claude, repo.path(), Some("remote"));
+        place_card_on(&mut app, card, away());
+        place_card_on(&mut app, remote, away());
+        app.workspace.focus(card).unwrap();
+        assert_eq!(app.chat_beside(card, &ask.target.worktree), Some(remote));
+
+        drop(app.put_lines_in_agents_chat(
+            card,
+            Some(card),
+            FIRST.into(),
+            ask.target.clone(),
+            &[],
+            None,
+        ));
+        assert_eq!(
+            chat_runtime(&app, remote).composer.text().trim_end(),
+            FIRST.trim_end()
+        );
+        assert_eq!(chat_runtime(&app, primary).composer.text().trim(), "");
+        assert_eq!(chats(&app), 2);
+        assert!(app.status.is_none());
+
+        // Without an open chat beside it on that device, the window refuses
+        // instead of hijacking the primary chat or drafting a local one.
+        chat_runtime_mut(&mut app, remote).closed_elsewhere = true;
+        assert_eq!(app.chat_beside(card, &ask.target.worktree), None);
+        app.workspace.focus(card).unwrap();
+        drop(app.put_lines_in_agents_chat(card, Some(card), SECOND.into(), ask.target, &[], None));
+        assert_eq!(chat_runtime(&app, primary).composer.text().trim(), "");
+        assert_eq!(chats(&app), 2);
+        assert_eq!(
+            app.status.as_ref().map(|notice| notice.message.as_str()),
+            Some(crate::app::device_refusals::elsewhere_notice(away()).as_str())
+        );
     }
 }
