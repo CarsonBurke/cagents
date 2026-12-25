@@ -90,9 +90,9 @@ again.
 
 For Debian and Ubuntu. APT installs the libraries cagents needs. The package
 doesn't update inside the app, and `apt upgrade` doesn't find new releases. **Settings →
-About** says when there is one: run the same command again to install it. If APT says
-the upgrade is deferred, finish your chats and terminals, run
-`cagents daemon stop --require-empty`, and try again.
+About** says when there is one: run the same command again to install it, then open
+cagents. Windows that were open close and open again with the new version, and your
+chats and terminals go on.
 
 ```sh
 (
@@ -352,9 +352,8 @@ Other agents are refused.
 `cagents daemon upgrade --version 0.2.21` shows the app's review first and asks you to
 confirm; `--wait-for-idle` lets agents that are working finish.
 
-On Linux, running the installer again also updates. If cagents is running, the new
-version is installed beside it and your chats and terminals keep running. Run
-`cagents update` to switch to it. The update notice offers the same.
+On Linux, running the installer again also updates. If cagents is running, its windows
+close and open again, and your chats and terminals go on.
 
 On a Mac, the installer doesn't replace a running installation. Finish or close every
 chat and terminal, quit cagents, and stop the background service before you run it:

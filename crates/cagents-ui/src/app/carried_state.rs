@@ -11,10 +11,11 @@
 //! the disk together.
 
 use super::*;
-use cagents_window_store::{Carried, CarriedKey, CarriedState, StateStore};
+use cagents_window_store::{Carried, CarriedBarrier, CarriedKey, CarriedState, StateStore};
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use std::{rc::Rc, sync::Weak};
 
+mod chats;
 mod editors;
 mod looks;
 mod open;
@@ -25,6 +26,11 @@ mod window;
 /// Every facet this version keeps up to date. A facet that isn't listed is
 /// marked as missed when this version opens the window.
 const FACETS: &[&str] = &[
+    chats::DRAFT,
+    chats::DRAFT_ASIDE,
+    chats::PANE,
+    chats::KEPT,
+    chats::KEPT_ASIDE,
     typed::UNSENT,
     typed::UNSENT_ASIDE,
     editors::PLACE,
@@ -33,17 +39,19 @@ const FACETS: &[&str] = &[
     places::PLACES,
     looks::PLACES,
     looks::LOOK,
+    open::CLONE,
     open::FILES,
     open::WORKTREE,
     open::PULL_REQUEST,
     open::RESUME,
     open::QUICK_CHAT,
+    open::RENAME,
     open::PALETTE,
     open::AUTOMATIONS,
 ];
 
 /// Those of them that hold what a person typed and hasn't sent.
-const UNSENT: &[&str] = &[typed::UNSENT];
+const UNSENT: &[&str] = &[chats::DRAFT, chats::KEPT, typed::UNSENT];
 
 /// How much of a text that gave way is kept.
 const ASIDE_BYTES: usize = 1 << 20;
@@ -78,6 +86,7 @@ pub(super) struct State {
     aside: u64,
     /// The last snapshot of the window that says which changes it has.
     marked: Weak<WorkspaceState>,
+    chats: chats::Chats,
     typed: typed::Typed,
     /// Where the editors were when that was last handed over.
     editor_places: HashMap<CardId, crate::model::RepositoryNavigation>,
@@ -168,6 +177,13 @@ impl State {
         }
     }
 
+    /// What a task waits with for what was handed over by then to be on disk.
+    /// A task that an update returns starts after its
+    /// [`Cagents::carry_changes`].
+    pub(super) fn barrier(&self) -> Option<CarriedBarrier> {
+        self.store.as_ref().map(|store| store.barrier())
+    }
+
     #[cfg(test)]
     pub(super) fn flush(&self) -> bool {
         (self.store.as_ref()).is_some_and(|store| store.flush(Duration::from_secs(5)))
@@ -203,6 +219,7 @@ impl Cagents {
             return;
         };
         store.hold();
+        self.carry_chats();
         self.carry_typed();
         self.carry_editor_places();
         self.carry_view();

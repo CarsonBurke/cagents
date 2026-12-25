@@ -425,6 +425,7 @@ impl Cagents {
                 } else {
                     (Vec::new(), Vec::new())
                 };
+                let returning = saved.returning;
                 let channel_name = self.observe_channel_name(target, &snapshot);
                 let title = channel_name.clone();
                 let (state, background) = handle.take_activity();
@@ -437,6 +438,7 @@ impl Cagents {
                     // A provider that ended took its queue with it,
                     // whichever daemon starts the next one.
                     let previous = runtime.latest_snapshot();
+                    let mut asked_back = Vec::new();
                     if previous.exited
                         || runtime.resume_failed
                         || other_daemon
@@ -453,7 +455,12 @@ impl Cagents {
                         // What the daemon says of them already is taken here:
                         // a chat out of sight reads no snapshot until shown.
                         runtime.settle_recalls(&snapshot);
-                        waiting.clear();
+                        // A page that was shown until now has asked for none
+                        // of what an earlier window asked back.
+                        waiting.retain(|message| returning.contains(&message.id));
+                        if !ended_here {
+                            asked_back = std::mem::take(&mut waiting);
+                        }
                     }
                     // An ended conversation goes on under a chat ID of its own.
                     let read_as = resumed_source
@@ -538,6 +545,7 @@ impl Cagents {
                     runtime.show(visible);
                     // It may have asked since it was attached.
                     runtime.follow_waiting(activity.state);
+                    runtime.go_on_returning(asked_back, &snapshot);
                     // Show the new connection's state at once, as a
                     // new runtime does, rather than the ended one's
                     // until the next publication: a resumed card must
@@ -566,6 +574,13 @@ impl Cagents {
                     runtime.show(visible);
                     // It may have asked since it was attached.
                     runtime.follow_waiting(activity.state);
+                    // The same daemon still hosts the provider that
+                    // held the saved queue, and lists what it holds.
+                    // It may have let go of what was asked back.
+                    if !other_daemon && resumed_source.is_none() && !ended_here {
+                        waiting.retain(|message| returning.contains(&message.id));
+                        runtime.go_on_returning(std::mem::take(&mut waiting), &snapshot);
+                    }
                     if let Some(CardRuntime::Terminal(terminal)) = self
                         .cards
                         .insert(target.card, CardRuntime::Chat(Box::new(runtime)))
@@ -574,15 +589,11 @@ impl Cagents {
                     }
                     self.decision_inbox.clear_disconnected(session.id);
                     self.sync_decision_inbox_summary();
-                    // The same daemon still hosts the provider that
-                    // held the saved queue, and lists what it holds.
-                    if !other_daemon && resumed_source.is_none() {
-                        waiting.clear();
-                    }
                 }
-                // This chat's own last queue names all of it that was left.
+                // This chat's own last queue names all of it that was left,
+                // but for what had been asked back.
                 if ended_here {
-                    waiting.clear();
+                    waiting.retain(|message| returning.contains(&message.id));
                 }
                 // What the new provider lists is still waiting there,
                 // and what its history shows sent has arrived. The

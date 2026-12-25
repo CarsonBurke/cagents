@@ -33,6 +33,7 @@ fn status_mark(
         .filter(|mark| !(compact && marked.pages != 0 && *mark == TabMark::Spinner))
 }
 
+mod kept;
 mod notice_visibility;
 
 /// What a tab spends beside its title at its natural width: its frame and

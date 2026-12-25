@@ -1369,6 +1369,48 @@ mod tests {
         assert_eq!(runtime.composer.text().trim_end(), "Other words");
     }
 
+    /// An earlier window asked for a waiting message back and ended before it
+    /// had the text. The provider has let go of it, and the page shown since
+    /// doesn't lose it.
+    #[test]
+    fn a_message_asked_back_before_the_page_still_returns() {
+        let (mut app, card, target) = unconnected(Provider::Claude);
+        let message = chat::QueuedMessage::new("asked-1".into(), "Asked back".into());
+        let host = chat_runtime(&app, card).session.proof.clone();
+        assert!(host.is_some());
+        app.chat_ui.waiting.insert(
+            card,
+            crate::model::SavedQueue {
+                host,
+                messages: vec![message.clone()],
+                returning: vec![message.id.clone()],
+                ..Default::default()
+            },
+        );
+        drop(app.handle_chat_ui(Action::Reconnect(target)));
+        let attempt = chat_runtime_attempt(&app, card);
+        let session = chat_runtime(&app, card).session.clone();
+        let handle = Arc::new(ClientHandle::fixture(
+            session.clone(),
+            Snapshot {
+                ready: true,
+                session_id: session.launch.session_id.clone(),
+                queue_removals: vec![chat::QueueRemoval {
+                    id: message.id.clone(),
+                    removed: true,
+                }],
+                ..Snapshot::default()
+            },
+        ));
+        answer_start(&mut app, attempt, Ok(handle));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.connected());
+        let draft = runtime.composer.text();
+        assert_eq!(draft.matches("Asked back").count(), 1, "{draft}");
+        assert!(draft.contains("Kept words"), "{draft}");
+        assert!(runtime.taken_back.contains(&message.id));
+    }
+
     /// Closed in another window, the chat no longer has the line that keeps
     /// its reason, so the transcript has it again with the error unchanged.
     #[test]

@@ -7,6 +7,7 @@
 use crate::{Error, Fetch, FetchError, Folder, Patience, Result, Web};
 use cagents_install::{
     Digest, FileList, Withdrawn,
+    network::{SENTENCE, plain},
     signature::{self, Purpose, TrustedKey},
 };
 use serde::Deserialize;
@@ -62,6 +63,19 @@ struct Envelope {
     /// The status itself, exactly as it was signed.
     signed: String,
     signatures: String,
+    /// The [`StatusKey`] that signed it, unless a release key did.
+    #[serde(default)]
+    key: Option<serde_json::Value>,
+}
+
+/// The word of a release key that another key signs the status: one that is at
+/// hand whenever a version has to be taken back, and good for nothing else.
+#[derive(Deserialize)]
+struct StatusKey {
+    product: String,
+    schema: u32,
+    turn: u64,
+    key: String,
 }
 
 /// Which versions their publisher took back, and which one is offered early.
@@ -71,7 +85,11 @@ struct Envelope {
 pub(crate) struct Status {
     product: String,
     schema: u32,
-    pub(crate) number: u64,
+    /// Counts before the number, and only a release key can raise it. So
+    /// whoever got hold of the status key cannot have the last word.
+    #[serde(default)]
+    turn: u64,
+    number: u64,
     #[serde(default)]
     pub(crate) candidate: Option<String>,
     #[serde(default)]
@@ -88,6 +106,11 @@ struct TakenBack {
 }
 
 impl Status {
+    /// A status is newer than those with a lower age.
+    pub(crate) fn age(&self) -> (u64, u64) {
+        (self.turn, self.number)
+    }
+
     /// What was taken back for `target`.
     pub(crate) fn withdrawn(&self, target: &str) -> Vec<Withdrawn> {
         self.withdrawn
@@ -213,17 +236,52 @@ impl Feed {
         let unreadable = |error: serde_json::Error| invalid(format!("unreadable status: {error}"));
         let bytes = patience.persist(|| self.fetch.small(STATUS, STATUS_LIMIT))?;
         let envelope: Envelope = serde_json::from_slice(&bytes).map_err(unreadable)?;
+        let signed_by = |keys: &[TrustedKey]| {
+            let (signed, signatures) = (envelope.signed.as_bytes(), &envelope.signatures);
+            signature::verify(Purpose::Status, signed, signatures, keys)
+        };
+        let turn = match (signed_by(&self.keys), &envelope.key) {
+            (Ok(()), _) => None,
+            (Err(error), None) => return Err(error.into()),
+            (Err(_), Some(key)) => {
+                let (turn, key) = self.status_key(key)?;
+                signed_by(&[key])?;
+                Some(turn)
+            }
+        };
+        let mut status: Status = serde_json::from_str(&envelope.signed).map_err(unreadable)?;
+        if status.product != "cagents" || status.schema != STATUS_SCHEMA {
+            return Err(invalid("the status is not one this version reads"));
+        }
+        if turn.is_some_and(|turn| turn != status.turn) {
+            return Err(invalid("the status is signed with the key of another turn"));
+        }
+        for TakenBack { withdrawn, .. } in &mut status.withdrawn {
+            // People read it in cagents' own words.
+            withdrawn.reason = plain(&withdrawn.reason, SENTENCE);
+            // Offering a version less takes nothing away. Leaving the one that
+            // runs does, so that needs a release key's word.
+            withdrawn.go_back &= turn.is_none();
+        }
+        Ok(status)
+    }
+
+    /// The key that a release key lets sign the status, and in which turn.
+    fn status_key(&self, envelope: &serde_json::Value) -> Result<(u64, TrustedKey)> {
+        let unreadable =
+            |error: serde_json::Error| invalid(format!("unreadable status key: {error}"));
+        let envelope = Envelope::deserialize(envelope).map_err(unreadable)?;
         signature::verify(
-            Purpose::Status,
+            Purpose::StatusKey,
             envelope.signed.as_bytes(),
             &envelope.signatures,
             &self.keys,
         )?;
-        let status: Status = serde_json::from_str(&envelope.signed).map_err(unreadable)?;
-        if status.product != "cagents" || status.schema != STATUS_SCHEMA {
-            return Err(invalid("the status is not one this version reads"));
+        let key: StatusKey = serde_json::from_str(&envelope.signed).map_err(unreadable)?;
+        if key.product != "cagents" || key.schema != STATUS_SCHEMA {
+            return Err(invalid("the status key is not one this version reads"));
         }
-        Ok(status)
+        Ok((key.turn, TrustedKey::parse(&key.key)?))
     }
 }
 

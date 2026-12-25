@@ -507,6 +507,11 @@ pub enum TopCommand {
         #[arg(help = "Detached update job ID.")]
         job_id: String,
     },
+    /// Go on with this version where a package manager put it over a running
+    /// one.
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    FinishPackageUpgrade,
     /// Finish an accepted Linux application update after the updater exits.
     #[cfg(target_os = "linux")]
     #[command(hide = true)]

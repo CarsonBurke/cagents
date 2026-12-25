@@ -4337,3 +4337,95 @@ fn source_control_untracked_status_survives_membership_read_after_leaving_panel(
     assert_eq!(sidebar::worktree_indicators(row(&app)).dirty_count, None);
     assert_eq!(sidebar::worktree_indicators(row(&app)).dirty, None);
 }
+
+#[test]
+fn apply_local_with_panels_preserves_secondary_inspector_untracked_counts() {
+    let directory = tempfile::tempdir().unwrap();
+    let root_a = directory.path().join("repo");
+    let _ = fixture(&root_a);
+    let root_b = directory.path().join("wt-b");
+    git(
+        &root_a,
+        &["worktree", "add", "-b", "feature", root_b.to_str().unwrap()],
+    );
+
+    let service = RepositoryService::system("git");
+    let cancellation = CancellationToken::default();
+    let repository = service.discover(&root_a, &cancellation).unwrap();
+    let worktrees: Vec<(WorktreeRecord, Option<StatusSnapshot>)> = service
+        .list_worktrees(&repository.common_dir, &cancellation)
+        .unwrap()
+        .into_iter()
+        .map(|record| {
+            let status = service
+                .status_with_untracked(&record.path, false, &cancellation)
+                .unwrap();
+            (record, Some(status))
+        })
+        .collect();
+    assert_eq!(worktrees.len(), 2);
+
+    let project_id = ProjectId::new();
+    let mut project = SidebarProject::new(
+        project_id,
+        repository.id,
+        "Checkout".into(),
+        repository.common_dir.clone(),
+        worktrees
+            .iter()
+            .map(|(record, status)| SidebarWorktree::from_repository(record, status.as_ref()))
+            .collect(),
+        Vec::new(),
+    );
+    let snapshot = Snapshot {
+        repository,
+        primary: None,
+        default_remote: None,
+        worktrees: worktrees.clone(),
+        unavailable_checkouts: BTreeSet::new(),
+        status_reads: HashMap::new(),
+        heads: HashMap::new(),
+        tracks: HashMap::new(),
+        pushed: None,
+        archived: Arc::new(ArchivedPrs::default()),
+    };
+
+    let make_panel = |record: &WorktreeRecord, untracked: u32| {
+        let key = ActiveWorktreeKey {
+            project_id,
+            worktree_id: record.id,
+            canonical_path: record.path.clone(),
+        };
+        let repo_snapshot = Arc::new(crate::repository::RepositorySnapshot {
+            status: StatusSnapshot {
+                dirty: crate::repository::DirtyState {
+                    untracked,
+                    ..Default::default()
+                },
+                ..StatusSnapshot::default()
+            },
+            files: crate::repository::WorkingFiles::default(),
+            remotes: Vec::new(),
+            local_refs: Vec::new(),
+            remote_refs: Vec::new(),
+            remote_heads: Vec::new(),
+            operation: None,
+            upstream_replaced: 0,
+            upstream_others: None,
+            created_base: None,
+        });
+        SourceControlModel::ready(key, &repo_snapshot).built_from(repo_snapshot, None)
+    };
+    let panel_a = make_panel(&worktrees[0].0, 2);
+    let panel_b = make_panel(&worktrees[1].0, 3);
+
+    apply_local_with_panels(&mut project, &snapshot, &[&panel_a, &panel_b]);
+    assert_eq!(
+        sidebar::worktree_indicators(&project.worktrees[0]).dirty_count,
+        Some(2)
+    );
+    assert_eq!(
+        sidebar::worktree_indicators(&project.worktrees[1]).dirty_count,
+        Some(3)
+    );
+}
