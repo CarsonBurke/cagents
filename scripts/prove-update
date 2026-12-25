@@ -687,10 +687,21 @@ def comes_true(condition, seconds):
     return true
 
 
-def given_up(text):
-    """What a window says of a chat it no longer tries to reconnect, read from its picture."""
-    found = re.search(r"Could not reconnect[^\n\"]*", text)
-    return found and found[0]
+def chat_to_open(seen):
+    """The words by which a click finds one chat in the list of a window, read from its picture."""
+    texts = re.findall(r'"([^"\n]*)"', seen)
+    for kind in ("Initial check for", "Work of"):  # chat-1 is in chat-10 too
+        for words in re.findall(rf"{kind} \w+-\d+", seen):
+            if sum(words in text for text in texts) == 1:
+                return words
+    raise RuntimeError(f"the window lists no chat: {texts}")
+
+
+def chat_trouble(seen, over):
+    """What is wrong with the chat in a window, read from its picture. It may still be trying unless all is `over`."""
+    if says := re.search(r"Could not reconnect[^\n\"]*|\bDisconnected\b" + (r"|\bReconnecting\b" if over else ""), seen):
+        return f"says {says[0]!r}"
+    return "shows nothing of it" if over and not re.search(r"Completed prompt|step-\d", seen) else None
 
 
 def turns_in_hand(events, tokens, at=None):
@@ -1542,9 +1553,10 @@ class InstalledProof(Proof):
         super().seed_workload()
         if self.windows:
             # The window has only heard of the agents so far. Now it shows one, as whoever started it would.
-            self.rehearse("drive", "click", "Initial check for chat-1")
-            self.windows.wait_for(lambda titles: any("Initial check" in title for title in titles),
-                                  "chat in the window")
+            words = chat_to_open(self.rehearse("drive", "observe"))
+            self.rehearse("drive", "click", words)
+            self.windows.wait_for(lambda titles: any(words.split()[-1] in title for title in titles),
+                                  f"{words.split()[-1]} in the window")
 
     def before_chats(self):
         """Open a window, so that it is there when agents are started from the command line."""
@@ -1595,6 +1607,10 @@ class InstalledProof(Proof):
             return
         shown, self.shown = self.shown, None
         began = time.monotonic()
+        # A window that is busy looks again after up to 15 s, and what it replaces may end 10 s later.
+        if not comes_true(lambda: self.window_versions() == [self.version], 30.0):
+            self.record_failure("window_stayed", "windows", f"the service is {self.version}, the window runs "
+                                f"{self.window_versions()}", kill_index=kill_index)
         time.sleep(3.0)
         self.rehearse("shot", f"after-{kill_index}")
         self.windows.stopped.set()
@@ -1607,14 +1623,23 @@ class InstalledProof(Proof):
         leg["without_its_pane_ms"] = self.windows.longest_without_ms(shown)
         if (shows := self.windows.now()) != [shown]:
             self.record_failure("window_differs", "windows", f"showed {shown!r}, now {shows}", kill_index=kill_index)
-        # A window that is busy looks again after up to 15 s, and what it replaces may end 10 s later.
-        if not comes_true(lambda: self.window_versions() == [self.version], 30.0):
-            self.record_failure("window_stayed", "windows", f"the service is {self.version}, the window runs "
-                                f"{self.window_versions()}", kill_index=kill_index)
-        if given_up(text := self.rehearse("drive", "observe")):
-            self.record_failure("chat_not_reconnected", "windows", f"the window says {given_up(text)!r}",
-                                kill_index=kill_index)
+        self.verify_chat_in_window(kill_index)
         leg["looked_at_windows_ms"] = (time.monotonic() - began) * 1000.0
+
+    def verify_chat_in_window(self, kill_index=None):
+        """After a switch the window mustn't have given its chat up. In the end it has to be connected and show it."""
+        over, trouble = kill_index is None, None
+
+        def connected():
+            nonlocal trouble
+            trouble = chat_trouble(self.rehearse("drive", "observe"), over)
+            return not trouble
+        try:
+            if not comes_true(connected, 20.0 if over else 0.0):
+                self.record_failure("chat_not_reconnected", "windows", f"the window with a chat {trouble}",
+                                    kill_index=kill_index)
+        except (RuntimeError, subprocess.SubprocessError) as error:
+            self.record_failure("window_unread", "harness", str(error), kill_index=kill_index)
 
     def window_versions(self, watchers=False):
         """What the windows run, or the watchers: the version before stays for 10 s, in case the new window crashes."""
@@ -1625,7 +1650,10 @@ class InstalledProof(Proof):
 
     def settle_and_verify_end(self):
         super().settle_and_verify_end()
-        if self.has_desktop and not comes_true(lambda: not self.window_versions(watchers=True), 15.0):
+        if not self.has_desktop:
+            return
+        self.verify_chat_in_window()
+        if not comes_true(lambda: not self.window_versions(watchers=True), 15.0):
             self.record_failure("watcher_stayed", "windows", "what watches a new window for its first 10 s goes on: "
                                 f"{self.window_versions(watchers=True)}")
 

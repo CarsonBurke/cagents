@@ -4925,9 +4925,10 @@ scripts/prove-update --install RELEASE_DIR --feed FEED --windows --back
 It fails when a prompt, a terminal's line, an approval or a run is lost, doubled
 or stuck, when a chat's permission mode differs, when a turn finished and its run
 says otherwise, when another version serves than was asked for, or when no chat was at
-work, and names each. With `--windows` it also fails when the window shows something
-else afterwards, stays on the old version, or says that it couldn't reconnect the chat
-it shows, which was started from the command line. Where commands go on
+work, and names each. With `--windows` it also fails when the window stays on the old
+version or shows something else once it has followed, when it gave up on the chat it
+shows, which was started from the command line, and when that chat isn't connected and
+in view at the end. Where commands go on
 during the switch, none may fail, and none may wait: 300 ms without a service that
 serves is the most, 2 s after a strike, and a command may take that much longer than
 twice what it took before. Updates from 0.2.19 are timed without a limit.

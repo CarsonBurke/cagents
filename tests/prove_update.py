@@ -192,31 +192,52 @@ class Ending(unittest.TestCase):
             with patch.object(proof.torture, "discover_root_processes", return_value=running):
                 self.assertEqual((run.window_versions(), run.window_versions(watchers=True)), (["old"], ["new"]))
 
-    def after_a_switch(self, runs, watchers=(), says=""):
-        """What is found wrong when the window runs each of `runs` in turn, and `watchers` in the end."""
-        run, failures = object.__new__(proof.InstalledProof), []
+    def after_a_switch(self, follows=1.0, watcher_ends=11.0, titles=lambda at: ["a chat"],
+                       says=lambda at: "Completed prompt t1 in 2 steps."):
+        """What is found wrong with a window that follows and changes at these seconds after the switch."""
+        run, failures, at = object.__new__(proof.InstalledProof), [], [0.0]
+
+        def rehearse(*arguments):
+            return says(at[0]) if arguments == ("drive", "observe") else ""
+
+        def window_versions(watchers=False):
+            return ["old"] * (at[0] < watcher_ends) if watchers else ["new" if at[0] >= follows else "old"]
         run.shown, run.version, run.legs, run.has_desktop = "a chat", "new", [{"leg": 1}], True
-        run.rehearse = lambda *arguments: says if arguments == ("drive", "observe") else ""
         run.windows = SimpleNamespace(stopped=threading.Event(), join=lambda timeout: None, error=None,
-                                      is_alive=lambda: False, now=lambda: ["a chat"],
+                                      is_alive=lambda: False, now=lambda: titles(at[0]),
                                       longest_without_ms=lambda title=None: 90)
-        runs = list(runs)
-        run.window_versions = lambda watchers=False: found if watchers else runs.pop(0) if runs[1:] else runs[0]
-        found = list(watchers)
-        run.record_failure = lambda kind, area, detail, kill_index=None: failures.append(kind)
-        steps = iter(range(10_000))
+        run.rehearse, run.window_versions = rehearse, window_versions
+        run.record_failure = lambda kind, area, detail, kill_index=None: failures.append((kind, kill_index))
         with patch.object(proof.Proof, "verify_post_restart"), patch.object(proof.Proof, "settle_and_verify_end"), \
-                patch.object(proof.time, "sleep"), patch.object(proof.time, "monotonic", lambda: next(steps) * 0.5):
+                patch.object(proof.time, "sleep", lambda seconds: at.__setitem__(0, at[0] + seconds)), \
+                patch.object(proof.time, "monotonic", lambda: at[0]):
             run.verify_post_restart(1, 10, 20)
             run.settle_and_verify_end()
         return failures
 
     def test_a_window_has_a_moment_to_follow_and_its_watcher_to_end(self):
-        self.assertEqual(self.after_a_switch([["old"], ["new", "old"], ["new"]]), [])
-        self.assertEqual(self.after_a_switch([["old"]]), ["window_stayed"])
-        self.assertEqual(self.after_a_switch([["new"]], watchers=["old"]), ["watcher_stayed"])
-        self.assertEqual(self.after_a_switch([["new"]], says='"Could not reconnect this chat. Retry to"'),
-                         ["chat_not_reconnected"])
+        self.assertEqual(self.after_a_switch(follows=20.0, watcher_ends=30.0), [])
+        self.assertEqual(self.after_a_switch(follows=60.0), [("window_stayed", 1)])
+        self.assertEqual(self.after_a_switch(watcher_ends=60.0), [("watcher_stayed", None)])
+
+    def test_a_window_is_judged_after_it_followed(self):
+        for then in ([], ["another chat"], ["a chat", "a chat"]):
+            self.assertEqual(self.after_a_switch(follows=7.0, titles=lambda at: ["a chat"] if at < 8.0 else then),
+                             [("window_differs", 1)])
+        self.assertEqual(self.after_a_switch(follows=3.5, titles=lambda at: ["a chat"] * (not 2.5 < at < 3.5)), [])
+
+    def test_the_chat_in_a_window_is_connected_again_in_the_end(self):
+        gave_up, tries = '"Could not reconnect this chat. Retry to"', '"Reconnecting" "Completed prompt t1"'
+        self.assertEqual(self.after_a_switch(follows=7.0, says=lambda at: gave_up if at > 9.0 else ""),
+                         [("chat_not_reconnected", 1), ("chat_not_reconnected", None)])
+        for wrong in ('"Reconnecting" "Completed prompt t1"', '"Message"', ""):
+            self.assertEqual(self.after_a_switch(says=lambda at: wrong), [("chat_not_reconnected", None)])
+        self.assertEqual(self.after_a_switch(says=lambda at: tries if at < 12.0 else '"Ran echo step-1-t1"'), [])
+
+    def test_a_window_nobody_can_read_ends_no_run(self):
+        def unread(at):
+            raise RuntimeError("no picture")
+        self.assertEqual(self.after_a_switch(says=unread), [("window_unread", 1), ("window_unread", None)])
 
 
 class Environment(unittest.TestCase):
@@ -783,10 +804,21 @@ class Installed(unittest.TestCase):
         windows.seen.append((9.1, []))
         self.assertEqual(windows.longest_without_ms(), 6000)
 
-    def test_a_chat_the_window_gave_up_on_is_read_from_its_picture(self):
-        seen = '12 text 640,410 "Could not reconnect this chat. Retry to"\n13 text 640,430 "reconnect."\n'
-        self.assertEqual(proof.given_up(seen), "Could not reconnect this chat. Retry to")
-        self.assertIsNone(proof.given_up('12 text 640,410 "Reconnecting"\n'))
+    def test_what_is_wrong_with_a_chat_is_read_from_the_picture(self):
+        seen = '3 text 320,16 "chat-1"\n12 text 640,410 "Could not reconnect this chat. Retry to"\n13 text 1,2 "Retry"\n'
+        self.assertEqual(proof.chat_trouble(seen, over=False), "says 'Could not reconnect this chat. Retry to'")
+        self.assertEqual(proof.chat_trouble('12 text 640,410 "Disconnected"\n', over=False), "says 'Disconnected'")
+        self.assertIsNone(proof.chat_trouble('12 text 640,410 "Reconnecting"\n', over=False))
+
+    def test_the_chat_to_open_is_one_that_a_click_finds(self):
+        def seen(*texts):
+            return "".join(f't{number} text 9,{number} "{text}"\n' for number, text in enumerate(texts))
+        claude, others = ["“ Initial check for chat-1...", "Initial check for chat-10..."], ["Work of omp-5 [torture-pro"]
+        self.assertEqual(proof.chat_to_open(seen(*others, *claude)), "Initial check for chat-10")
+        self.assertEqual(proof.chat_to_open(seen(*others, claude[0])), "Initial check for chat-1")
+        self.assertEqual(proof.chat_to_open(seen("quiet-heron", *others)), "Work of omp-5")
+        with self.assertRaises(RuntimeError):
+            proof.chat_to_open(seen("quiet-heron"))
 
     def test_a_window_is_back_once_it_shows_what_it_showed(self):
         windows = self.windows()
