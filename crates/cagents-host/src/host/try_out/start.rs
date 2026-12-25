@@ -18,7 +18,7 @@ use std::{
 use super::{RESERVE, Refusal, free_space, no_place, passes, unquoted};
 use crate::{
     control::{ControlClient, ControlError, is_timeout_error},
-    daemon::NEWER_STORE_EXIT,
+    daemon::{NEWER_STORE_EXIT, supervision::SUPERVISOR_ENV},
     secure_file,
     terminal_ipc::any_version::{AskError, hello},
 };
@@ -50,7 +50,7 @@ impl Start<'static> {
                 .arg("--start-in")
                 .arg(directory)
                 // Nor would anybody start it again once it is killed here.
-                .env("CAGENTS_DAEMON_SUPERVISOR", "off");
+                .env(SUPERVISOR_ENV, "off");
             Ok(command)
         },
         window: first_window,
