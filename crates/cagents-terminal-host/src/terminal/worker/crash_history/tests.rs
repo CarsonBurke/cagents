@@ -288,7 +288,7 @@ fn a_full_screen_program_comes_back_with_the_screen_it_covers() {
         for _ in 0..200 {
             frames.push_str("\x1b[H");
             for row in 0..ROWS {
-                let text = format!("{row} frame {index:010}");
+                let text = format!("{row:2} frame {index:010}");
                 frames.push_str(&format!("\x1b[{};1H\x1b[4{}m{text}", row + 1, index % 8));
                 assert_eq!(text.len(), usize::from(COLUMNS) - 1);
                 frames.push('|');
@@ -445,7 +445,7 @@ fn a_history_that_cannot_be_replayed_starts_again_at_the_next_checkpoint() {
     emit(&mut recorder, &mut parser, &pipe, b"kept\r\n");
     recorder.invalidate();
     assert_eq!(holder.available(), None);
-    recorder.checkpoint(&mut parser, terminal_size());
+    recorder.checkpoint(&parser, terminal_size());
     let mut recovered = terminal();
     holder.replay(&mut recovered).unwrap();
     assert_eq!(rows(&recovered)[0], "kept");
@@ -458,7 +458,7 @@ fn a_history_that_cannot_be_replayed_starts_again_at_the_next_checkpoint() {
     daemon.rebase();
     let mut parser = terminal();
     let mut recorder = Recorder::new(Arc::clone(&daemon), daemon.written());
-    recorder.checkpoint(&mut parser, terminal_size());
+    recorder.checkpoint(&parser, terminal_size());
     holder.commit_detached(b"detached\r\n");
     parser.vt_write(b"detached\r\n");
     recorder.parsed(b"detached\r\n");
