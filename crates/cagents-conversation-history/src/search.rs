@@ -390,6 +390,8 @@ struct Index {
     seen: std::collections::HashSet<(Provider, String)>,
     opened: Instant,
     used: Instant,
+    /// What was said of the last query, for the later pages of its answer.
+    heard: Option<(String, Arc<[Heard]>)>,
 }
 
 #[cfg(feature = "host")]
@@ -423,7 +425,16 @@ impl Index {
             seen: Default::default(),
             opened: now,
             used: now,
+            heard: None,
         }
+    }
+
+    /// What was said of `search` when its first page was answered. A later
+    /// page takes the same, or what was read in between could move a
+    /// conversation to a page already given, or give it twice.
+    fn heard_before(&self, search: &Search) -> Option<Arc<[Heard]>> {
+        let (query, heard) = self.heard.as_ref()?;
+        (search.from > 0 && *query == search.query).then(|| Arc::clone(heard))
     }
 
     fn reading(&self) -> bool {
@@ -632,15 +643,22 @@ pub(crate) fn installation(search: Search, store: Option<PathBuf>) -> Result<wir
     };
     // What was said is searched as far as it was read: a client takes
     // `reading` to mean the listing, and waits for that.
-    let heard = match &search.exact {
-        Some(_) => Vec::new(),
-        None => crate::messages::installation(&search.query, store.as_deref())
-            .map_or_else(|_| Vec::new(), |messages| messages.heard),
+    let kept = || KEPT.index.lock().unwrap_or_else(|p| p.into_inner());
+    // Only for a later page: another search can hold the reading for a while.
+    let before = if search.from > 0 {
+        kept()
+            .as_ref()
+            .and_then(|index| index.heard_before(&search))
+    } else {
+        None
     };
-    let mut index = KEPT
-        .index
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
+    let heard: Arc<[Heard]> = match before {
+        Some(heard) => heard,
+        None if search.exact.is_some() => Arc::default(),
+        None => crate::messages::installation(asked_of_messages(&search.query), store.as_deref())
+            .map_or_else(|_| Arc::default(), |messages| messages.heard.into()),
+    };
+    let mut index = kept();
     let now = Instant::now();
     // Held across a new reading, which then reads only what changed.
     let cache = crate::device::cache();
@@ -670,7 +688,19 @@ pub(crate) fn installation(search: Search, store: Option<PathBuf>) -> Result<wir
     index.used = now;
     KEPT.expire(IDLE);
     index.read_on(now + READING);
-    Ok(index.search(&search, &heard))
+    let found = index.search(&search, &heard);
+    if search.exact.is_none() {
+        index.heard = Some((search.query, heard));
+    }
+    Ok(found)
+}
+
+/// What to look for in every message. One letter is in nearly every
+/// conversation, so only the listing is searched for it; in other scripts one
+/// character, of more bytes, can be a word.
+#[cfg(feature = "host")]
+fn asked_of_messages(query: &str) -> &str {
+    if query.trim().len() == 1 { "" } else { query }
 }
 
 #[cfg(all(test, feature = "host"))]
@@ -920,6 +950,30 @@ mod tests {
         // So does a later one.
         search();
         gone();
+    }
+
+    #[test]
+    fn a_later_page_is_of_what_the_first_was_found_by() {
+        let mut index = Index::open(Vec::new(), None, Arc::default());
+        let search = |query: &str, from| Search {
+            query: query.into(),
+            from,
+            ..Default::default()
+        };
+        assert!(index.heard_before(&search("invoice", 30)).is_none());
+        let heard: Arc<[Heard]> = Arc::default();
+        index.heard = Some(("invoice".into(), Arc::clone(&heard)));
+        let page = index.heard_before(&search("invoice", 30)).unwrap();
+        assert!(Arc::ptr_eq(&page, &heard));
+        assert!(index.heard_before(&search("invoice", 0)).is_none());
+        assert!(index.heard_before(&search("invoices", 30)).is_none());
+    }
+
+    #[test]
+    fn one_letter_is_not_looked_for_in_every_message() {
+        assert_eq!(asked_of_messages(" a "), "");
+        assert_eq!(asked_of_messages("ab"), "ab");
+        assert_eq!(asked_of_messages("税"), "税");
     }
 
     #[test]
