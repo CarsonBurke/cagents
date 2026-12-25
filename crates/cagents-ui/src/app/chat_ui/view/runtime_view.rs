@@ -1294,7 +1294,7 @@ impl Runtime {
             // Where Stop also ends background work, say so: that is the
             // difference that makes Send now worth choosing.
             let stop = if self.snapshot.capabilities.interrupt_stops_background {
-                " Stop cancels the turn and its background work."
+                " Stop ends the turn and its background work."
             } else {
                 ""
             };

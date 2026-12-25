@@ -2459,11 +2459,11 @@ including the Claude Code and Oh My Pi copies you installed separately.
 
 Supported OMP, Claude, Codex, Antigravity and Muse terminal sessions offer
 **Switch to chat**,
-and the New tab menu starts a native chat without a terminal.
+and the New tab menu starts a chat without a terminal.
 The focused tab has a switch button next to its close control; the same action
-is in its context menu. **Return to terminal** resumes an existing chat
-in the provider's TUI. **Open in terminal** starts the selected provider's CLI
-when the chat has not started, preserving its account and permission settings.
+is in its context menu. On a chat it is **Open in terminal**, which goes on with
+the chat in the agent's own terminal program. A chat that has not started starts
+there, with the account and permissions you chose.
 
 The switch goes on with the same chat; it never copies it or picks another. If
 cagents can't tell which chat a terminal is in, the terminal stays as it is. For
@@ -2480,10 +2480,10 @@ terminal and try again.
   otherwise say which chat it is in. On macOS a terminal can't switch. cagents
   always runs Antigravity's chats with telemetry off.
 - **Muse** switches the same way, except that on macOS its terminal can't. Before
-  returning to the terminal, choose a permission mode in chat that Muse's terminal
+  opening one in a terminal, choose a permission mode in chat that Muse's terminal
   also has.
 - **Codex** can switch while it answers, and keeps drafts and attachments. Only a
-  chat you returned to its terminal, or an agent run in one, can switch to chat. If
+  chat you opened in a terminal, or an agent run in one, can switch to chat. If
   you typed `codex` in a shell, quit Codex and open the chat from **Resume chat**.
 
 The switch keeps the account and environment the terminal had. If cagents can't

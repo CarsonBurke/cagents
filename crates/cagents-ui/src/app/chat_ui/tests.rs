@@ -15560,7 +15560,7 @@ fn enter_while_a_pane_changes_says_what_it_waits_for() {
         ),
         (
             &returning,
-            "This chat is going back to its terminal, so it can't take messages here. Your message is kept for when you open it in chat again.",
+            "This chat is opening in a terminal, so it can't take messages here. Your message is kept for when you open it in chat again.",
         ),
         (
             &starting_fresh,
@@ -27849,7 +27849,7 @@ fn assert_replaced_by_terminal(app: &mut Cagents, card: CardId, launch: &LaunchR
     assert!(!app.chat_ui.transition_pending());
 }
 
-/// "Return to terminal" refused a conversation the provider had not named
+/// "Open in terminal" refused a conversation the provider had not named
 /// yet, and silently did nothing for one that never started, so a chat
 /// that could not go back had no terminal to offer at all.
 #[test]
@@ -27927,7 +27927,7 @@ fn a_failed_chat_with_a_known_conversation_resumes_it_in_its_cli() {
         };
         session.launch.session_id = Some(KNOWN_THREAD.into());
         let resume = session.launch.terminal_recipe().unwrap();
-        assert_eq!(app.chat_switch_label(card), "Return to terminal");
+        assert_eq!(app.chat_switch_label(card), "Open in terminal");
         let _ = app.update(Message::ChatUi(Action::Switch(card)));
         assert!(errors(&app).is_empty(), "{:?}", errors(&app));
         let (target, plan) = local_return(&app);
@@ -35055,7 +35055,7 @@ fn a_return_that_outlasts_the_daemon_is_reported_under_the_health_banner() {
     let [entry] = app.notices.entries.make_contiguous() else {
         panic!("the failure is kept");
     };
-    assert!(entry.notice.message.ends_with("to a terminal."));
+    assert!(entry.notice.message.ends_with("in a terminal."));
     assert_eq!(entry.notice.details.as_deref(), Some(reason));
 }
 

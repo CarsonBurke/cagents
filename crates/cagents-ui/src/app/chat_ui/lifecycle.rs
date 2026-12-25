@@ -2761,22 +2761,7 @@ impl Cagents {
     }
     pub(in crate::app) fn chat_switch_label(&self, card: CardId) -> &'static str {
         match self.card_state(card).map(|state| &state.kind) {
-            Some(CardKind::Chat(session)) => {
-                let named = match self.cards.get(&card) {
-                    Some(CardRuntime::Chat(runtime)) => {
-                        runtime.session.launch.session_id.is_some()
-                            || runtime.snapshot.session_id.is_some()
-                    }
-                    _ => session.launch.session_id.is_some(),
-                };
-                // A conversation the provider never named has no terminal to
-                // go back to, only a place to open one.
-                if named {
-                    "Return to terminal"
-                } else {
-                    "Open in terminal"
-                }
-            }
+            Some(CardKind::Chat(_)) => "Open in terminal",
             _ => "Switch to chat",
         }
     }
@@ -3051,7 +3036,9 @@ impl Cagents {
                     "Saving this chat before connecting."
                 }
                 Phase::Starting(_) => "Connecting to chat. Wait for the connection to finish.",
-                Phase::Returning { .. } => "Returning to the terminal. Wait for it to finish.",
+                Phase::Returning { .. } => {
+                    "The chat is opening in a terminal. Wait for it to finish."
+                }
                 Phase::Closing { .. } => "The chat is closing. Wait for it to finish.",
             }));
         }
@@ -3153,7 +3140,7 @@ impl Cagents {
         self.status = Some(
             TransientNotice::error(
                 Raised::Asked,
-                format!("Could not return {pane} to a terminal."),
+                format!("Could not open {pane} in a terminal."),
             )
             .with_details(reason)
             .with_key(NoticeKey::ChatReturn(card)),
