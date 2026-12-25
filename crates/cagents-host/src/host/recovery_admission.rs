@@ -74,6 +74,17 @@ enum Access<'a> {
     Everything,
 }
 
+/// The one hosted session that `request` acts on. A close that asks the helper
+/// of a chat itself, and a start, need no session to be here.
+pub(super) fn session(request: &ClientRequest) -> Option<TerminalId> {
+    use ClientRequest as R;
+    match (request, access(request)) {
+        (R::ChatCloseRetained { .. } | R::BeginChatClose { .. }, _) => None,
+        (_, Access::Target(id) | Access::Attach(id) | Access::Close(Some(id))) => Some(id),
+        _ => None,
+    }
+}
+
 /// Classified without a fallback arm, so every new request has to choose.
 fn access(request: &ClientRequest) -> Access<'_> {
     use ClientRequest as R;
