@@ -3877,7 +3877,11 @@ fn close_captured_with_startup(
         retained_actor::prove_local_startup_closed(host, &source, &current).map_err(unavailable)?;
     let detached = super::agent_execution::detached_work_on_close(host, source.id);
     handle.decide_detached_work(detached);
+    // Before its provider ends, or a daemon lost meanwhile would leave it to the
+    // next one as cut off.
+    super::unfinished::closing(host, chat_id, true);
     if let Err(error) = handle.close_for_resume() {
+        super::unfinished::closing(host, chat_id, false);
         // Its Release failed. When that is because the helper died while the
         // provider runs on, say what holds the conversation; the pane offers
         // to end it.

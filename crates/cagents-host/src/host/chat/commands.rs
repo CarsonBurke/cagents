@@ -66,6 +66,8 @@ pub(in crate::host) fn find(
 pub(in crate::host) struct Unanswered {
     answer: chat::runtime::Unanswered,
     sending: Option<Sending>,
+    /// Where the message lifted a Stop, which is on disk before it is answered.
+    lifted: Option<unfinished::Handle>,
 }
 
 impl Unanswered {
@@ -73,8 +75,11 @@ impl Unanswered {
     pub(in crate::host) fn settle(self) -> Result<ServerResponse, ProtocolError> {
         // It was given only once every earlier sending under its key was
         // refused, or is that sending, so its refusal is of them all.
-        self.answer
-            .settle()
+        let settled = self.answer.settle();
+        if let Some(record) = &self.lifted {
+            record.keep();
+        }
+        settled
             .map(|()| ServerResponse::Accepted)
             .map_err(|rejection| {
                 if let (chat::runtime::Rejection::Refused(_), Some(sending)) =
@@ -306,7 +311,7 @@ pub(super) fn begin_chat_command(
             begin().map(|work| move |accepted| work.finish(accepted))
         }) {
             chat::runtime::Delivery::Unanswered(unanswered) if aside => {
-                unfinished::wrote(host, chat_id, unfinished::Who::Person, stops);
+                let lifted = unfinished::lift_stop(host, chat_id, unfinished::Who::Person, stops);
                 // One already sent under its key was noted then.
                 if let Some(again) = sending.take_if(|_| !tried.get()) {
                     again.withdraw();
@@ -314,6 +319,7 @@ pub(super) fn begin_chat_command(
                 return Ok(Begun::Unanswered(Unanswered {
                     answer: unanswered,
                     sending,
+                    lifted,
                 }));
             }
             delivery => delivery.settle(),

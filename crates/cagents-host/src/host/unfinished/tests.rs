@@ -875,3 +875,89 @@ fn a_damaged_record_opens_with_what_can_be_read() {
         assert_eq!((halted, latest), expected, "{part}");
     });
 }
+
+/// Does `act` while something else keeps the record from being written for a
+/// moment, so that what is there right after was waited for.
+pub(in crate::host) fn on_a_busy_disk<T>(path: &Path, act: impl FnOnce() -> T) -> T {
+    let other = rusqlite::Connection::open(path).unwrap();
+    other
+        .busy_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let freed = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        other.execute_batch("COMMIT").unwrap();
+    });
+    let done = act();
+    freed.join().unwrap();
+    done
+}
+
+/// How many rows a daemon that started now would find of those `rows` names,
+/// a table and what follows it.
+pub(in crate::host) fn on_disk(path: &Path, rows: &str) -> i64 {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row(&format!("SELECT count(*) FROM {rows}"), [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+}
+
+/// The daemon can be killed as soon as it answered.
+#[test]
+fn what_someone_says_of_a_chat_is_on_disk_when_it_is_answered() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(FILE_NAME);
+    let (handle, _writer) = Handle::at(&path).unwrap();
+    let host = crate::host::service::test_host();
+    host.services().set_unfinished(Some(handle.clone()));
+    let chat = session(None);
+    on_a_busy_disk(&path, || {
+        interrupted(&host, chat.id, Who::Person);
+        assert_eq!(on_disk(&path, "halted"), 1);
+    });
+    on_a_busy_disk(&path, || {
+        wrote(&host, chat.id, Who::Person, stops(&host));
+        assert_eq!(on_disk(&path, "halted"), 0);
+    });
+
+    let _ = handle.observe(&chat, Some(true), None);
+    assert!(handle.ended(chat.id, false, None));
+    handle.keep();
+    assert_eq!(on_disk(&path, "unfinished WHERE state = 'crashed'"), 1);
+    on_a_busy_disk(&path, || {
+        handle.serve(&host, Request::Settle(vec![chat.id]));
+        assert_eq!(on_disk(&path, "unfinished WHERE state = 'settled'"), 1);
+    });
+}
+
+/// Nobody waits for a record that is written no more.
+#[test]
+fn nothing_waits_once_the_writer_is_gone() {
+    let directory = tempfile::tempdir().unwrap();
+    let (handle, writer) = Handle::at(&directory.path().join(FILE_NAME)).unwrap();
+    drop(writer);
+    handle.halt(TerminalId::new(), Who::Person);
+    let asked = std::time::Instant::now();
+    handle.keep();
+    assert!(asked.elapsed() < KEEP_WAIT);
+}
+
+/// A daemon lost while someone closes a chat cut nothing off, and one whose
+/// close failed still can be.
+#[test]
+fn a_chat_being_closed_is_at_work_on_disk_only_if_it_stays() {
+    let mut chat = Daemon::new();
+    chat.works();
+    chat.runs(&["Run host tests"]);
+    let id = chat.1.id;
+    chat.0.unwritten.clear();
+    chat.0.set_closing(id, true);
+    assert!(chat.0.unwritten.contains(&id));
+    assert_eq!(chat.0.on_disk(id), None);
+    chat.0.unwritten.clear();
+    chat.0.set_closing(id, false);
+    assert!(chat.0.unwritten.contains(&id));
+    assert_eq!(chat.0.on_disk(id).as_ref(), chat.0.entries.get(&id));
+}

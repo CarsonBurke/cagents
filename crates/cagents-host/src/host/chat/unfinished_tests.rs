@@ -654,6 +654,40 @@ fn closing_a_chat_at_work_leaves_nothing() {
     assert_eq!(fixture.left(), []);
 }
 
+/// The daemon can be killed as soon as the provider has ended, and the next one
+/// doesn't take the chat for one that was cut off.
+#[test]
+fn a_stop_or_a_close_is_on_disk_before_the_provider_ends_by_it() {
+    use crate::host::unfinished::tests::{on_a_busy_disk, on_disk};
+
+    let at_work = || {
+        let fixture = Fixture::at_work();
+        fixture.unfinished.keep();
+        let path = fixture.directory.path().join("chats.sqlite3");
+        assert_eq!(on_disk(&path, "unfinished"), 1);
+        (fixture, path)
+    };
+    let (fixture, path) = at_work();
+    on_a_busy_disk(&path, || {
+        crate::host::unfinished::stopping(&fixture.host, Some(fixture.id), &fixture.handle, || {
+            assert_eq!(on_disk(&path, "unfinished"), 0);
+            Ok(())
+        })
+        .unwrap();
+    });
+    fixture.handle.close().unwrap();
+
+    let (fixture, path) = at_work();
+    let target = {
+        let state = fixture.host.lock().unwrap();
+        CloseTarget::from_record(&state.chats[&fixture.id])
+    };
+    on_a_busy_disk(&path, || {
+        close_captured(&fixture.host, target).unwrap();
+        assert_eq!(on_disk(&path, "unfinished"), 0);
+    });
+}
+
 /// What the next daemon finds after this one exits by `exit`.
 fn left_after(exit: impl FnOnce(&mut HostState)) -> Vec<String> {
     let mut fixture = Fixture::at_work();

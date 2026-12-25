@@ -2787,6 +2787,11 @@ fn finish_shutdown_owners(
     runtime_error: &mut Option<io::Error>,
     close_deliveries: bool,
 ) -> bool {
+    // That the person confirmed the exit is on disk before their agents end by
+    // it, or a daemon killed meanwhile would leave them to the next as cut off.
+    if let Some(unfinished) = host.services().unfinished() {
+        unfinished.keep();
+    }
     let (handles, deliveries) = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         if !close_deliveries && state.ordinary_exit_cleanup_blocked() {
