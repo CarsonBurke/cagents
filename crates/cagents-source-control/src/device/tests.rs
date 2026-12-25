@@ -31,6 +31,7 @@ fn a_missing_device_checkout_names_its_path() {
         },
         MAX_DEVICE_IMAGE_BYTES,
         None,
+        BootInstant::now(),
         None,
     )
     .unwrap_err();

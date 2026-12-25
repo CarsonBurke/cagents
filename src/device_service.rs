@@ -1151,10 +1151,13 @@ fn git(
     };
     command.stdout_limit = MAX_TEXT_BYTES as usize;
     if changes {
-        // Making a worktree takes several commands before this one.
+        // Making a worktree takes several commands before this one, which may
+        // have made the folder it goes in and had Git ignore that.
         let left = (asked + DEVICE_GIT_ENDS_WITHIN).remaining();
         if left.is_zero() {
-            return Err(STARTED_TOO_LATE.into());
+            return Err(
+                "The device ran out of time before it could make this change. Try again.".into(),
+            );
         }
         command.timeout = Some(left.min(DEVICE_GIT_TIMEOUT));
     }
