@@ -1601,9 +1601,10 @@ fn only_accounts_that_need_attention_are_tabled() {
     assert_eq!(listed(agy_special_only.clone(), false), (false, true));
 
     // Once the main week itself runs low, the account is tabled.
-    agy_special_only.remaining[0].window.used = 0.85;
-    agy_special_only.remaining[0].remaining_fraction = 0.15;
-    assert_eq!(listed(agy_special_only.clone(), false), (true, false));
+    let mut low_week = agy_special_only.clone();
+    low_week.remaining[0].window.used = 0.85;
+    low_week.remaining[0].remaining_fraction = 0.15;
+    assert_eq!(listed(low_week, false), (true, false));
 
     // Account phrases lead with the Gemini week for Gemini chats and switch
     // to the third-party pool's week for a chat on a Claude model.

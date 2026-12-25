@@ -2168,12 +2168,22 @@ fn summarize<'a>(
             (window, state)
         })
     };
-    let any_window_warns = windows
-        .clone()
-        .any(|(w, reset)| !reset && w.used > WARNING_FRACTION);
+    let longer_refilled = lead.is_some_and(|lead| {
+        windows.clone().any(|(w, reset)| {
+            reset
+                && in_target(w)
+                && (effective_span(w), window_kind_length_rank(w.kind))
+                    > (effective_span(lead), window_kind_length_rank(lead.kind))
+        })
+    });
+    let warned_elsewhere = windows.clone().any(|(w, reset)| {
+        !reset
+            && lead.is_none_or(|lead| !std::ptr::eq(lead, w))
+            && (w.used > WARNING_FRACTION || w.binding)
+    });
     let needs_attention = limited_beyond
-        || lead.is_some_and(|w| w.used > WARNING_FRACTION)
-        || (current_standing == UsageStatus::Warning && !any_window_warns);
+        || (!longer_refilled && lead.is_some_and(|w| w.used > WARNING_FRACTION))
+        || (current_standing == UsageStatus::Warning && !warned_elsewhere && !longer_refilled);
     UsageSummary {
         standing: current_standing,
         lead,
@@ -2887,18 +2897,34 @@ mod tests {
             ]
         );
 
-        // A refilled weekly window falls back to the main shorter window, never
-        // to a special pool.
+        // A refilled weekly window falls back to the main shorter window for
+        // display, never to a special pool, and does not put the freshly
+        // refilled account in needs_attention just because 5-hour is critical.
         let mut refilled = usage.clone();
         refilled.windows[1].resets_at = Some(10);
+        let refilled_summary = refilled.summary(20_000);
         assert_eq!(
-            refilled.lead_window(20_000).unwrap().key,
+            refilled_summary.lead.unwrap().key,
             "agy:Gemini Models:gemini-5h"
         );
+        assert!(!refilled_summary.needs_attention);
         // Once every main window has refilled, the special pool still never leads.
         refilled.windows[0].resets_at = Some(10);
         assert_eq!(refilled.lead_window(20_000), None);
         assert!(refilled.refilled(20_000));
+
+        // A provider warning marked as binding on a shorter window below the
+        // warning fraction still does not put a healthy-week account in
+        // needs_attention.
+        let mut binding_shorter = snapshot(vec![
+            UsageWindow {
+                binding: true,
+                ..window("session", WindowKind::Session, 0.70, Some(3_300))
+            },
+            window("weekly", WindowKind::Weekly, 0.30, Some(500_000)),
+        ]);
+        binding_shorter.status = UsageStatus::Warning;
+        assert!(!binding_shorter.summary(0).needs_attention);
 
         // Session exhausted with plenty of week left: lead stays Weekly, while
         // waiting_window names the session that holds the account.

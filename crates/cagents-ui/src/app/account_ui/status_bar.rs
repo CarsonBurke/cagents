@@ -1,10 +1,11 @@
 //! The bar along the bottom of the window, and its accounts popup.
 //!
-//! The bar speaks up when an agent may soon not keep going. It names the
-//! account the agent in front runs on once that is nearly out, with what is
-//! left of the limit that will stop it first and when that resets, then any
-//! other account in use that is. What a chat in view says already it leaves
-//! out. Every other account, and every other figure, is in the popup.
+//! The bar speaks up when an agent's main weekly allowance runs low (or an
+//! account needs sign-in). It names the account the agent in front runs on
+//! when its main week is low or the reader chose rows for its provider, then
+//! any other account in use whose main week is low. What a chat in view says
+//! already it leaves out. Every other account, and every other figure, is in
+//! the popup.
 
 use super::*;
 use crate::app::chat_ui::limit_wait::SaidOut;
@@ -158,6 +159,9 @@ fn account_attention(account: &AccountState, now: Millis) -> (bool, bool, (u8, f
         return (false, false, (3, 0.0));
     }
     let summary = snapshot.summary(now);
+    if !summary.needs_attention {
+        return (false, false, (3, 0.0));
+    }
     let lead_tone = if summary.limited_beyond {
         if is_stale(snapshot, now) {
             ChipTone::Stale

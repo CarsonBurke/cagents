@@ -642,7 +642,10 @@ pub(super) fn meter<'a>(
         .align_y(Alignment::Center)
         .into(),
         None if !is_lead && !account::is_special_allowance(window) && !dim && !reset_passed => {
-            if window.used >= 1.0 {
+            let ordinary_allowed = account
+                .and_then(|account| account.usage().snapshot.as_ref())
+                .and_then(|snapshot| snapshot.ordinary_usage_allowed);
+            if window.used >= 1.0 && ordinary_allowed != Some(true) {
                 let words = match &countdown {
                     Some(countdown) if !narrow => format!("out · {countdown}"),
                     Some(countdown) => countdown.clone(),
@@ -705,10 +708,11 @@ pub(super) fn meter<'a>(
         verdict
             .as_ref()
             .filter(|_| {
-                matches!(
-                    forecast.map(|forecast| forecast.verdict),
-                    Some(Verdict::RunsOut { .. } | Verdict::MayRunOut { .. })
-                )
+                is_lead
+                    && matches!(
+                        forecast.map(|forecast| forecast.verdict),
+                        Some(Verdict::RunsOut { .. } | Verdict::MayRunOut { .. })
+                    )
             })
             .map(|words| words.detail.clone()),
     ]

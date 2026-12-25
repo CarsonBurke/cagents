@@ -823,6 +823,33 @@ fn session_out_account_keeps_its_week_bar_and_stays_in_week_order() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(!labels.contains("Running low"), "{labels}");
+
+    // When ordinary usage is still allowed, a 100% shorter limit does not say "out".
+    let mut allowed = state.accounts[0].clone();
+    allowed
+        .usage_for_test()
+        .snapshot
+        .as_mut()
+        .unwrap()
+        .ordinary_usage_allowed = Some(true);
+    let allowed_win = &figures(&allowed).unwrap().windows[0];
+    let allowed_texts = rendered_texts(
+        meter(
+            Ok(allowed_win),
+            None,
+            None,
+            state.now_ms,
+            AccountUsageDisplay::Left,
+            Some(&allowed),
+            false,
+            false,
+        ),
+        METER_WIDTH,
+    );
+    assert!(
+        !allowed_texts.iter().any(|text| text.starts_with("out")),
+        "{allowed_texts:?}"
+    );
 }
 
 #[test]
