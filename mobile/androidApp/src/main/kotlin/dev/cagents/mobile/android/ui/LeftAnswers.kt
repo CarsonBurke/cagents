@@ -9,13 +9,23 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
-/**
- * Says, as the desktop does, that a question went before its answer did,
- * and where what was typed is: [here], or with the chat it was asked in.
- */
-internal fun leftAnswerNote(inDoubt: Boolean, here: Boolean): String =
-    (if (inDoubt) "The question you answered is no longer open, and your answer may have reached the agent." else "The question you were answering is no longer open.") +
-        if (here) " What you typed is here." else " What you typed is kept with its chat."
+/** Where what was typed towards a question that is gone is now. */
+internal enum class LeftPlace(val says: String) {
+    /** In the message box in front of the person. */
+    Here("What you typed is here."),
+
+    /** Beside that message box, which holds a message of its own. */
+    Beside("What you typed is kept."),
+
+    /** With a chat whose message box isn't in front of them. */
+    Chat("What you typed is kept with its chat."),
+}
+
+/** Says, as the desktop does, that a question went before its answer did, and where what was typed is. */
+internal fun leftAnswerNote(inDoubt: Boolean, place: LeftPlace): String {
+    val gone = if (inDoubt) "The question you answered is no longer open, and your answer may have reached the agent." else "The question you were answering is no longer open."
+    return "$gone ${place.says}"
+}
 
 /**
  * What the person typed towards a question or a refusal that was settled on
@@ -40,7 +50,7 @@ internal class LeftAnswers(
         val free = draft.draft.isEmpty
         if (free) draft.add(left.text) else keep(chat, left)
         // Beside a message box that shows, a notice says what waits for it.
-        if (free || !boxShows) say(leftAnswerNote(left.inDoubt, here = boxShows))
+        if (free || !boxShows) say(leftAnswerNote(left.inDoubt, if (boxShows) LeftPlace.Here else LeftPlace.Chat))
     }
 
     /** Adds what waits for [session] to its message. */

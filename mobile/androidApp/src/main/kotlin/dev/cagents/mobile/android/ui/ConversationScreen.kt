@@ -743,7 +743,7 @@ private fun LeftAnswerNotice(vm: MainViewModel, session: String) {
     val waiting by vm.leftAnswers.waiting.collectAsStateWithLifecycle()
     val left = waiting[vm.now(session)] ?: return
     Box(Modifier.semantics { liveRegion = LiveRegionMode.Polite }) {
-        Notice(leftAnswerNote(left.inDoubt, here = true), action = "Add to message") { vm.leftAnswers.bringBack(session) }
+        Notice(leftAnswerNote(left.inDoubt, LeftPlace.Beside), action = "Add to message") { vm.leftAnswers.bringBack(session) }
     }
 }
 
