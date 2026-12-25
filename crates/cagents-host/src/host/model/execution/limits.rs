@@ -958,12 +958,13 @@ pub(super) fn went_down(db: &Connection, run: &Run, now_ms: u64) -> Result<bool,
     {
         return Ok(false);
     }
-    #[cfg(test)]
-    if WENT_DOWN.get() {
-        return Ok(true);
-    }
     let began = left.and_then(|left| left.went_on_ms).or(run.started_ms);
-    Ok(started_since(began, now_ms))
+    // A test's times are its own, so when this computer started says nothing.
+    #[cfg(test)]
+    let went_down = WENT_DOWN.get() && began <= Some(now_ms);
+    #[cfg(not(test))]
+    let went_down = started_since(began, now_ms);
+    Ok(went_down)
 }
 
 /// Whether the computer started after `then_ms`, if that is known.
