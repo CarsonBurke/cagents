@@ -4511,6 +4511,7 @@ pub fn load_directory_listing(root: &Path, relative: &Path) -> Result<Vec<Reposi
     // links among its entries are still listed rather than followed.
     let root = std::fs::canonicalize(root).map_err(|error| error.to_string())?;
     let handle_root = crate::fs_safety::Root::open(&root).map_err(|error| error.to_string())?;
+    crate::editor::retained_save::interrupted::finish(&handle_root, relative);
     let (names, more) = crate::fs_safety::first_entries_beneath(&handle_root, relative, LIMIT)
         .map_err(|error| error.to_string())?;
     if more {
