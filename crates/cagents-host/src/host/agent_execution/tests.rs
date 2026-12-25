@@ -258,6 +258,10 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
+# Starts in another one, as settings above its launch can have it.
+if [ -e "$HOME/../starts-in-mode" ]; then
+  confirmed="{\"current_permission_mode\":\"$(cat "$HOME/../starts-in-mode")\"}"
+fi
 if [ -e "$HOME/../runtime-settings" ]; then
   confirmed='{"current_permission_mode":"manual","model":"launch-model","models":[{"value":"updated-model","supportedEffortLevels":["high"]}],"fast_mode_state":"off"}'
 fi
@@ -12679,6 +12683,117 @@ fn a_prompt_past_the_agent_limit_waits_unsent_and_runs_when_a_slot_frees() {
         assert_eq!(ran.result.diagnostic, None);
     }
     assert_eq!(prompts(root), sent + 2);
+    drop(courier);
+}
+
+/// With every agent slot taken, asking an idle agent whose queued prompt waits
+/// for a slot wakes the courier and starts that prompt and then the question
+/// past the limit without waiting for unrelated runs to end.
+#[test]
+fn a_question_behind_a_slot_waiting_prompt_starts_both_past_the_limit() {
+    use crate::agent_execution::{
+        WAITS_FOR_SLOT,
+        concurrency::Setting,
+        mailbox::{Handoff, Outgoing, To},
+    };
+    if isolated("a_question_behind_a_slot_waiting_prompt_starts_both_past_the_limit").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let helper = submit(&host, &Authority::default(), request.clone()).unwrap();
+    assert_eq!(settled(&host, helper.run.id).state, State::Succeeded);
+    registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .use_concurrency(Setting::fixed(1));
+    let other = Submit {
+        idempotency_key: "takes-the-slot".into(),
+        ..request.clone()
+    };
+    let busy = busy_agent(&host, other, root);
+    let sent = prompts(root);
+
+    let courier = mailbox::Courier::start(&host).unwrap();
+    let (waiting, start) = super::prompt(
+        &host,
+        &Authority::default(),
+        Submit {
+            destination: Destination::Existing(helper.agent.id),
+            prompt: "Do this next".into(),
+            idempotency_key: "past-the-limit".into(),
+            ..request.clone()
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(start, Start::Queued { behind: None });
+    assert_eq!(
+        waiting.run.result.diagnostic.as_deref(),
+        Some(WAITS_FOR_SLOT)
+    );
+    let bystander = submit(
+        &host,
+        &Authority::default(),
+        Submit {
+            idempotency_key: "bystander".into(),
+            ..request
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        bystander.run.result.diagnostic.as_deref(),
+        Some(WAITS_FOR_SLOT)
+    );
+    courier.wake_and_wait_for_scan();
+    assert_eq!(prompts(root), sent, "nothing starts without a slot");
+
+    let asked = mailbox::hand(
+        &host,
+        &Authority::default(),
+        Outgoing {
+            to: To::Session(helper.agent.id.to_string()),
+            body: "Which one?".into(),
+            wait_ms: Some(60_000),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        asked.agent,
+        Some(Handoff::Waiting {
+            agent: helper.agent.id,
+            behind: Some(waiting.run.id),
+        })
+    );
+
+    // Without releasing `busy`, both the queued prompt and the question behind
+    // it run past the limit, while the unrelated bystander still waits.
+    let ran = settled(&host, waiting.run.id);
+    assert_eq!(ran.state, State::Succeeded, "{ran:?}");
+    assert_eq!(ran.result.diagnostic, None);
+    eventually(
+        || prompts(root) == sent + 2,
+        "the question behind the queued prompt never ran",
+    );
+    let question_id = asked.delivery.sent.message.id;
+    let question_key = format!("{}{question_id}", crate::agent_execution::MESSAGE_RUN_KEY);
+    let question_run = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .submitted(&Origin::User, &question_key)
+        .unwrap()
+        .expect("the question became a run")
+        .accepted
+        .run
+        .id;
+    assert_eq!(settled(&host, question_run).state, State::Succeeded);
+    assert!(waits_for_slot(&host, bystander.run.id));
+
+    std::fs::write(root.join("cleanup-release"), "").unwrap();
+    assert_eq!(settled(&host, busy.run.id).state, State::Succeeded);
+    assert_eq!(settled(&host, bystander.run.id).state, State::Succeeded);
     drop(courier);
 }
 

@@ -925,6 +925,30 @@ impl Operation for ChatStop {
     type Reply = ChatStopReply;
 }
 
+/// Stops one task an agent left running in a conversation the client has
+/// attached, and nothing else that runs there: neither a turn nor another
+/// task. A daemon without this capability is never asked, and its chats show
+/// no control for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatTaskStop {
+    pub chat: TerminalId,
+    /// The [`Task::item`](crate::agent::background::Task::item) of the task.
+    /// None only asks whether this conversation's agent can stop one.
+    pub item: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChatTaskStopReply {
+    /// Whether one task can be stopped here.
+    Able(bool),
+    Stop(crate::chat::TaskStop),
+}
+
+impl Operation for ChatTaskStop {
+    const CAPABILITY: Capability = Capability::ChatTaskStop;
+    type Reply = ChatTaskStopReply;
+}
+
 /// Lists the agents a conversation started through cagents: those whose
 /// origin is its lineage, open or closed, newest first. The person's window
 /// may read any conversation's; an agent session only its own lineage's.
@@ -1088,6 +1112,12 @@ pub struct AgentStanding {
     pub session: TerminalId,
     /// A [`Standing::name`](crate::agent::standing::Standing::name).
     pub standing: String,
+    /// What it asked to save or schedule that waits for the person, in a line
+    /// such as `Save the command “Release notes”`. Its provider knows nothing
+    /// of it, so it is among no pending requests, and it is decided only in
+    /// the window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_request: Option<String>,
 }
 
 impl Operation for AgentStandings {
@@ -2906,6 +2936,18 @@ mod tests {
                     agent: crate::model::AgentId::from_uuid(uuid::Uuid::from_u128(3)),
                 }),
             }),
+        );
+    }
+
+    #[test]
+    fn chat_task_stop_frames_match_the_recording() {
+        exchange_matches_its_recording(
+            330,
+            &ChatTaskStop {
+                chat: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+                item: Some("call".into()),
+            },
+            &ChatTaskStopReply::Stop(crate::chat::TaskStop::Refused("no".into())),
         );
     }
 
@@ -5217,6 +5259,7 @@ mod tests {
         let reply = AgentStandingsReply(vec![AgentStanding {
             session: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
             standing: Standing::Failed(Failure::CutOff).name().into(),
+            saved_request: None,
         }]);
         let response = NamedEnvelope::new(319, 47, proof, feature, &reply).unwrap();
         assert_eq!(
@@ -5224,6 +5267,24 @@ mod tests {
             reply
         );
         check_recorded_frames(feature, &framed, &response);
+    }
+
+    /// A client reads what an agent asked to save, and an older one the rest.
+    #[test]
+    fn an_agent_standing_names_the_saved_request_it_waits_on() {
+        #[derive(Deserialize)]
+        struct Older {
+            standing: String,
+        }
+        let waits = AgentStanding {
+            session: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+            standing: "approval".into(),
+            saved_request: Some("Save the command “Release notes”".into()),
+        };
+        let sent = serde_json::to_string(&waits).unwrap();
+        assert_eq!(serde_json::from_str::<AgentStanding>(&sent).unwrap(), waits);
+        let older: Older = serde_json::from_str(&sent).unwrap();
+        assert_eq!(older.standing, "approval");
     }
 
     #[test]

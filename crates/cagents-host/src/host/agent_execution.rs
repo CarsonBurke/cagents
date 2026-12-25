@@ -1574,7 +1574,7 @@ fn start_with_interrupt(
             drop(store);
             return Err(fail(format!("Not started: {error}")));
         }
-        if !store.take_agent_slot(id)? {
+        if !store.take_agent_slot(id, now())? {
             return Ok((Start::Queued { behind: None }, None));
         }
         run = store.agent_run(id)?;
@@ -5610,6 +5610,21 @@ pub(in crate::host) fn standings(
     host: &SharedHost,
 ) -> Vec<(TerminalId, crate::agent::standing::Standing)> {
     directory::standings(host)
+}
+
+/// What [`standings`] judges each agent by.
+pub(in crate::host) fn evidence(
+    host: &SharedHost,
+) -> Vec<(TerminalId, crate::agent::standing::Evidence)> {
+    directory::evidence(host)
+}
+
+/// What the conversation of each session asked to save or schedule that waits
+/// for the person, in a line.
+pub(in crate::host) fn undecided_requests(
+    host: &SharedHost,
+) -> std::collections::HashMap<TerminalId, String> {
+    directory::undecided_requests(host)
 }
 
 pub(super) fn process(

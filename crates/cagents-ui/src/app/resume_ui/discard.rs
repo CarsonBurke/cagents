@@ -33,7 +33,11 @@ impl Cagents {
         if entry.open {
             return self.closed_panes_of_open_chat(entry);
         }
-        let draft = self.durable.kept_chat_drafts.get(&entry.card);
+        let draft = self
+            .durable
+            .kept_chat_drafts
+            .get(&entry.card)
+            .or_else(|| self.carried.aside_kept_draft(entry.card));
         draft
             .filter(|draft| draft.waiting.is_empty())
             .map(|_| entry.card)
@@ -70,7 +74,16 @@ impl Cagents {
         let cards = self.discardable_drafts(&rows[at]);
         let drafts: Vec<_> = cards
             .into_iter()
-            .filter_map(|card| Some((card, self.durable.kept_chat_drafts.get(&card)?.clone())))
+            .filter_map(|card| {
+                Some((
+                    card,
+                    self.durable
+                        .kept_chat_drafts
+                        .get(&card)
+                        .or_else(|| self.carried.aside_kept_draft(card))?
+                        .clone(),
+                ))
+            })
             .collect();
         if drafts.is_empty() {
             return Task::none();
@@ -131,6 +144,8 @@ impl Cagents {
         for (card, listed) in discarded.into_iter().flat_map(|it| it.drafts) {
             if self.durable.kept_chat_drafts.get(&card) == Some(&listed) {
                 self.discard_kept_text(card);
+            } else if self.carried.aside_kept_draft(card) == Some(&listed) {
+                self.carried.forget_aside_kept_draft(card);
             }
         }
         self.persist();

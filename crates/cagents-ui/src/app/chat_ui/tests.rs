@@ -11618,10 +11618,10 @@ fn omp_snapshot_error_renders_provider_reason_once_while_idle() {
     let text = visible_text(&app, card);
     assert_eq!(
         text.iter()
-            .map(|text| text.matches("API quota exhausted").count())
+            .map(|text| text.matches("Oh My Pi usage limit reached").count())
             .sum::<usize>(),
         1,
-        "the provider reason must appear once in the chat view: {text:#?}"
+        "the classified usage-limit summary must appear once in the chat view: {text:#?}"
     );
     let runtime = chat_runtime(&app, card);
     assert!(runtime.snapshot.ready);
@@ -11629,6 +11629,25 @@ fn omp_snapshot_error_renders_provider_reason_once_while_idle() {
     assert_eq!(
         runtime.snapshot.activity(),
         crate::agent::ActivityState::Idle
+    );
+
+    show_chat_snapshot_for_test(
+        &mut app,
+        card,
+        Snapshot {
+            ready: true,
+            busy: false,
+            error: Some("Upstream model rejected the request".into()),
+            ..Snapshot::default()
+        },
+    );
+    let text = visible_text(&app, card);
+    assert_eq!(
+        text.iter()
+            .map(|text| text.matches("Upstream model rejected the request").count())
+            .sum::<usize>(),
+        1,
+        "an unclassified provider reason must appear once in the chat view: {text:#?}"
     );
 }
 
@@ -12094,31 +12113,35 @@ fn a_message_refused_between_two_processes_is_reported_as_held() {
 }
 
 /// A conversation whose provider exited during the wait keeps its exit as
-/// the reason, not advice to send again.
+/// the reason, not advice to send again, also where nothing answered.
 #[test]
 fn a_refusal_after_a_known_exit_leaves_the_exit_as_the_reason() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target) = limited_automatic_chat(&mut app, "Keep this message");
-    let handle = chat_runtime(&app, card).handle().unwrap().clone();
-    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
-    let attempt = chat_runtime_attempt(&app, card);
-    // The provider exits while the switch waits; its wake goes unread
-    // while the switch is pending.
-    republish(&handle, |snapshot| snapshot.exited = true);
-    drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
-    assert!(!chat_runtime(&app, card).snapshot.exited);
-    fail_start(
-        &mut app,
-        attempt,
-        crate::terminal_ipc::DAEMON_BUSY,
-        chat::Recovery::Busy,
-    );
-    let runtime = chat_runtime(&app, card);
-    assert!(runtime.snapshot.exited, "the refusal reads the exit");
-    assert_eq!(runtime.composer_note(), None);
-    assert_eq!(runtime.composer.text().trim(), "Keep this message");
-    assert!(!app.chat_ui.removed_accounts.contains(&card));
-    assert!(!app.chat_ui.restorable_accounts.contains_key(&card));
+    for (message, recovery) in [
+        (crate::terminal_ipc::DAEMON_BUSY, chat::Recovery::Busy),
+        // The switch closed the original, and its answer was lost.
+        (
+            "the daemon did not answer within 70 s",
+            chat::Recovery::Unresponsive,
+        ),
+    ] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let (card, target) = limited_automatic_chat(&mut app, "Keep this message");
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        let attempt = chat_runtime_attempt(&app, card);
+        // The provider exits while the switch waits; its wake goes unread
+        // while the switch is pending.
+        republish(&handle, |snapshot| snapshot.exited = true);
+        drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
+        assert!(!chat_runtime(&app, card).snapshot.exited);
+        fail_start(&mut app, attempt, message, recovery);
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.snapshot.exited, "the refusal reads the exit");
+        assert_eq!(runtime.composer_note(), None);
+        assert_eq!(runtime.composer.text().trim(), "Keep this message");
+        assert!(!app.chat_ui.removed_accounts.contains(&card));
+        assert!(!app.chat_ui.restorable_accounts.contains_key(&card));
+    }
 }
 
 /// A switch that never reached a daemon able to answer it asked nothing,
@@ -13092,7 +13115,11 @@ pub(in crate::app) fn draft_chat_for_provider(app: &mut Cagents, provider: Provi
     draft_chat_in(app, provider, Path::new(FIXTURE_DIRECTORY))
 }
 
-pub(super) fn draft_chat_in(app: &mut Cagents, provider: Provider, directory: &Path) -> CardId {
+pub(in crate::app) fn draft_chat_in(
+    app: &mut Cagents,
+    provider: Provider,
+    directory: &Path,
+) -> CardId {
     let _ = app.new_native_chat(provider, Some(directory.to_owned()));
     let card = app.workspace.focused().unwrap();
     assert!(
@@ -14425,7 +14452,7 @@ fn a_codex_agents_later_report_answers_the_message_before_it() {
     preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
     let shown = visible_text(&app, card);
     assert!(
-        shown.contains(&"Finished · gpt-5.5 · low effort".to_owned()),
+        shown.contains(&"Finished · gpt-5.5 · Low effort".to_owned()),
         "{shown:?}"
     );
     assert!(
@@ -48977,6 +49004,79 @@ fn a_chat_waiting_for_its_view_asks_and_is_stopped_when_closed() {
     drop(app.begin_chat_close(card));
     assert!(!app.card_state(card).unwrap().existence.is_open());
     assert!(app.background_close_for_test(card).is_none());
+}
+
+/// Saved text awaiting admission that no view lists, or whose view already
+/// retired or closed it, or whose agent had already exited, closes without
+/// asking and without scheduling a stop when it isn't listed in a live view
+/// (#9818).
+#[test]
+fn an_unlisted_retired_or_exited_chat_awaiting_admission_closes_unasked() {
+    // Saved text no view lists (`disconnected == false`, as from
+    // `await_shared_chat_admission`) has nothing to ask about or stop.
+    let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
+    app.chat_runtime_mut(target).unwrap().connection = Connection::AwaitingAdmission;
+    app.sidebar_state.clear_agent_activity(card);
+    assert!(!app.chat_awaits_its_view(card));
+    assert_eq!(app.chat_working_session(card), None);
+    drop(app.update(Message::EndCard(card)));
+    assert!(!app.chat_close_asked(card));
+    assert!(!app.card_state(card).unwrap().existence.is_open());
+    assert!(app.background_close_for_test(card).is_none());
+
+    // A view that already retired the pane, or a closed shared pane, is not
+    // awaiting admission to a live view.
+    for closed_elsewhere in [false, true] {
+        let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
+        share_close_source(&mut app, card);
+        if closed_elsewhere {
+            app.shared_views.closed.insert(card);
+        } else {
+            app.workspace_model.views[0].retired.push(card);
+        }
+        app.chat_runtime_mut(target).unwrap().connection = Connection::AwaitingAdmission;
+        app.sidebar_state.clear_agent_activity(card);
+        assert!(
+            !app.chat_awaits_its_view(card),
+            "closed_elsewhere: {closed_elsewhere}"
+        );
+        assert_eq!(
+            app.chat_working_session(card),
+            None,
+            "closed_elsewhere: {closed_elsewhere}"
+        );
+        drop(app.update(Message::CloseCard(card)));
+        assert!(
+            !app.chat_close_asked(card),
+            "closed_elsewhere: {closed_elsewhere}"
+        );
+        assert!(
+            !app.is_put_away(card),
+            "closed_elsewhere: {closed_elsewhere}"
+        );
+        assert!(
+            !app.card_state(card).unwrap().existence.is_open(),
+            "closed_elsewhere: {closed_elsewhere}"
+        );
+        assert!(
+            app.background_close_for_test(card).is_none(),
+            "closed_elsewhere: {closed_elsewhere}"
+        );
+    }
+
+    // A listed chat awaiting admission whose agent had already stopped closes
+    // without asking, even while `disconnected == false`.
+    let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
+    share_close_source(&mut app, card);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    Arc::make_mut(&mut runtime.snapshot).exited = true;
+    runtime.connection = Connection::AwaitingAdmission;
+    app.sidebar_state.clear_agent_activity(card);
+    assert!(app.chat_awaits_its_view(card));
+    assert_eq!(app.chat_working_session(card), None);
+    drop(app.update(Message::EndCard(card)));
+    assert!(!app.chat_close_asked(card));
+    assert!(!app.card_state(card).unwrap().existence.is_open());
 }
 
 /// Claude Code's to-do list is the plan the card above the transcript pins,

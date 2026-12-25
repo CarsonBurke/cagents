@@ -1202,23 +1202,39 @@ fn open(
                 },
                 ..iced::window::Settings::default()
             });
-            let mode = if window_settings.fullscreen {
+            // On macOS, a window taking over starts hidden until its first
+            // frame presents; asking AppKit for full screen before it is
+            // visible fails, so succession enters native full screen once the
+            // window is shown and the previous process has exited.
+            let mode = if window_settings.fullscreen && !cfg!(target_os = "macos") {
                 iced::window::Mode::Fullscreen
             } else {
                 iced::window::Mode::Windowed
             };
             let (window, open) = iced::window::open(window_settings);
             let release_writes = release_writes.borrow_mut().take();
-            if let Some(host) = host.clone() {
+            let presented = if let Some(host) = host.clone() {
+                let (presented_tx, presented_rx) = tokio::sync::oneshot::channel();
                 iced::runtime::frame::after_next(window, move || {
                     let _ = host.say(Word::Show);
                     if let Some(release) = release_writes {
                         release.release();
                     }
+                    let _ = presented_tx.send(());
                 });
-            } else if let Some(release) = release_writes {
-                release.release();
-            }
+                iced::Task::future(presented_rx).then(|presented| {
+                    if presented.is_ok() {
+                        iced::Task::done(cosmic::Action::App(cagents_ui::app::window_presented()))
+                    } else {
+                        iced::Task::none()
+                    }
+                })
+            } else {
+                if let Some(release) = release_writes {
+                    release.release();
+                }
+                iced::Task::none()
+            };
             let open = if takes_over {
                 open.then(move |window| {
                     iced::window::set_mode(window, mode).chain(iced::Task::done(window))
@@ -1245,7 +1261,7 @@ fn open(
                     cosmic::Action::App(cagents_ui::app::Message::StartupWindowOpened(window))
                 })
             };
-            (shell, iced::Task::batch([opened, initialize]))
+            (shell, iced::Task::batch([opened, presented, initialize]))
         },
         Shell::update,
         Shell::view,

@@ -32,6 +32,7 @@ pub use recorded_mode::{RecordedMode, recorded_mode};
 #[derive(Default)]
 pub struct HostedTranscriptSessions {
     pub claude: HashSet<String>,
+    pub codex: HashSet<String>,
     pub antigravity: HashSet<uuid::Uuid>,
     antigravity_scope_unknown: bool,
     antigravity_legacy_scopes: HashSet<String>,
@@ -41,6 +42,7 @@ impl HostedTranscriptSessions {
     pub fn include(&mut self, provider: crate::agent::Provider, id: Option<&str>) {
         match provider {
             crate::agent::Provider::Claude => self.claude.extend(id.map(str::to_owned)),
+            crate::agent::Provider::Codex => self.codex.extend(id.map(str::to_owned)),
             crate::agent::Provider::Antigravity => self.include_antigravity(id, None, None),
             _ => {}
         }
@@ -1317,6 +1319,12 @@ pub trait Adapter: Send {
         None
     }
     fn command(&mut self, command: Command) -> Result<Step, String>;
+    /// Stops the one task [`super::Snapshot::left_running`] lists as `item`,
+    /// and nothing else that runs. The step's acknowledgement is
+    /// [`PromptAcknowledgement::Pending`] until the provider says how it went.
+    fn stop_task(&mut self, _item: &str) -> Result<Step, String> {
+        Err("This agent can't stop one command".into())
+    }
     /// An earlier page nobody asked for, to fill a window that has room for
     /// it. `None` if it would take reading far more than a page, which waits
     /// until someone pages back.
@@ -1547,6 +1555,11 @@ pub trait Adapter: Send {
     }
     /// Releases an unprepared successor reservation while retaining its input.
     fn defer_queued_turn(&mut self) {}
+    /// The runtime verified that the conversation's sign-in failure recovered
+    /// while the conversation is idle. An adapter that held its queue for that
+    /// sign-in failure may release it here and reserve the queued turn for
+    /// [`Self::prepare_queued_turn`].
+    fn login_recovered(&mut self) {}
     /// A local send step with one `session/prompt` write. The events start
     /// with the new queue listing, followed by the transcript items and
     /// turn-start state. The actor commits them before releasing the writes.

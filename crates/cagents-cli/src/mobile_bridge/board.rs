@@ -247,7 +247,7 @@ fn says(item: &Item, step: &NextStep) -> bool {
     };
     match step {
         // Its agent can work elsewhere than in its checkout.
-        NextStep::NeedsYou(Need::Answer) => agent(|session| session.state.waits_on_user()),
+        NextStep::NeedsYou(Need::Answer) => agent(Session::waits_on_user),
         NextStep::UnderWay(Going::AtWork) => agent(Session::at_work),
         NextStep::NeedsYou(
             Need::ChangesRequested

@@ -6,6 +6,7 @@ mod chat_terminal_handoff;
 #[cfg(feature = "ui")]
 mod damaged;
 mod held_queue;
+mod keep_unknown;
 #[cfg(feature = "ui")]
 mod lend;
 #[cfg(feature = "ui")]
@@ -26,6 +27,7 @@ mod history_scale;
 #[cfg(test)]
 use schema::{migrate_to_v1, migrate_to_v2, migrate_to_v3, migrate_to_v4};
 
+use keep_unknown::{keep_unknown, keep_unknown_with};
 mod load;
 #[cfg(test)]
 use load::OPEN_EXISTENCE_JSON;
@@ -36,8 +38,8 @@ use load::{
     i64_to_u64, i64_to_usize, load_card_connection, load_card_kind, load_terminal_record,
     load_workspace_manifest_connection, metadata, next_generation, now_unix_ms, ordered_map_json,
     ordered_set_json, parse_id, reject_tombstone_resurrection, retarget_dropped_cards,
-    save_device_layouts, select_existence, select_generation, set_metadata, to_json, u64_to_i64,
-    unsent_text_key, usize_to_i64, validate_browser_descriptor,
+    save_device_layouts, select_existence, select_generation, set_json_metadata, set_map_metadata,
+    set_metadata, to_json, u64_to_i64, unsent_text_key, usize_to_i64, validate_browser_descriptor,
 };
 #[cfg(any(feature = "host", test))]
 use load::{load_terminal_record_at_schema, terminal_provenance_columns};

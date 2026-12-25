@@ -6,8 +6,16 @@ use super::*;
 fn held_prompt_write(writes: &[serde_json::Value], request: u64) -> Result<usize, String> {
     writes
         .iter()
-        .position(|frame| frame["method"] == "session/prompt" && frame["id"] == request)
-        .ok_or_else(|| "Missing the write of an ACP prompt held for recovery".into())
+        .position(|frame| {
+            (frame["method"] == "session/prompt" && frame["id"] == request)
+                || (frame["type"] == "prompt"
+                    && frame["id"]
+                        .as_str()
+                        .and_then(|id| id.rsplit_once('-'))
+                        .and_then(|(_, seq)| seq.parse::<u64>().ok())
+                        == Some(request))
+        })
+        .ok_or_else(|| "Missing the write of a prompt held for recovery".into())
 }
 
 impl Actor {
@@ -501,6 +509,7 @@ impl Actor {
             // outcome, even if it takes another pass to reach it.
             if !frames_ready {
                 let now = Instant::now();
+                self.expire_task_stops(now);
                 while let Some(step) = self.adapter.expire_outcome(now) {
                     self.provider_step(step)?;
                 }
@@ -522,9 +531,25 @@ impl Actor {
                     .as_mut()
                     .and_then(login_probe::Probe::completed)
             {
-                #[cfg(test)]
-                let recovered = matches!(event, Event::LoginRecovered { .. });
+                let recovered = matches!(
+                    &event,
+                    Event::LoginRecovered { failure }
+                        if self.login_recovery.as_ref() == Some(failure)
+                            && self
+                                .state
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .error
+                                .as_ref()
+                                == Some(failure)
+                );
                 self.apply(event);
+                if recovered && stdin_closed.is_none() {
+                    self.adapter.login_recovered();
+                    if self.adapter.queued_turn_pending() {
+                        self.stage_queued_turn()?;
+                    }
+                }
                 #[cfg(test)]
                 (self.notify)(Update::LoginVerificationFinished { recovered });
             }
@@ -704,6 +729,7 @@ impl Actor {
             let deadline = [
                 self.adapter.outcome_deadline(),
                 self.adapter.observation_deadline(),
+                self.task_stop_deadline(),
             ]
             .into_iter()
             .flatten()
@@ -946,6 +972,19 @@ impl Actor {
         for write in &mut self.pending {
             write.on_flush.clear();
         }
+    }
+
+    pub(super) fn expire_task_stops(&mut self, now: Instant) {
+        for (_, _, reply) in self
+            .task_stops
+            .extract_if(.., |(_, until, _)| *until <= now)
+        {
+            let _ = reply.send(Err(unacknowledged_command()));
+        }
+    }
+
+    pub(super) fn task_stop_deadline(&self) -> Option<Instant> {
+        self.task_stops.iter().map(|(_, until, _)| *until).min()
     }
     /// The provider read input or wrote more than text, so it may be about
     /// to start a command: move it to a leaf of its own soon.
@@ -1526,6 +1565,25 @@ impl Actor {
                     // A partial control reply must never be reused.
                     if failed {
                         return Err("Native ownership update was not acknowledged".into());
+                    }
+                    continue;
+                }
+                ActorCommand::StopTask(item) => {
+                    // Whoever asked hears how it went. Nothing of it touches
+                    // the turn, and a refusal leaves the conversation as is.
+                    match self.adapter.stop_task(&item) {
+                        Ok(step) => {
+                            if let Some(PromptAcknowledgement::Pending(request)) =
+                                &step.prompt_acknowledgement
+                            {
+                                let until = Instant::now() + COMMAND_ACKNOWLEDGEMENT;
+                                self.task_stops.push((request.clone(), until, reply));
+                            }
+                            self.step(step)?;
+                        }
+                        Err(error) => {
+                            let _ = refuse(error);
+                        }
                     }
                     continue;
                 }
@@ -2382,11 +2440,15 @@ impl Actor {
         }
         let step = self.adapter.prepare_queued_turn()?;
         self.pending_scheduled_turn = false;
-        self.project_queued_turn(step)
+        if matches!(step.held_prompt, Some(HeldPrompt::Turn(_))) {
+            self.project_queued_turn(step)
+        } else {
+            self.apply_step(step, None)
+        }
     }
 
-    /// Starts a turn with messages from the ACP queue. Their transcript rows
-    /// belong to the prompt's write until its last byte is written.
+    /// Starts a turn with messages from an adapter-held queue. Their transcript
+    /// rows belong to the prompt's write until its last byte is written.
     pub(super) fn project_queued_turn(&mut self, step: Step) -> Result<(), String> {
         let Step {
             writes,
@@ -2407,7 +2469,7 @@ impl Actor {
             held_prompt: Some(HeldPrompt::Turn(request)),
         } = step
         else {
-            return Err("Unexpected provider effects in an ACP queued turn".into());
+            return Err("Unexpected provider effects in a queued turn".into());
         };
         let prompt = held_prompt_write(&writes, request)?;
         let pending_len = self.pending.len();
@@ -2996,22 +3058,30 @@ impl Actor {
             .prompt_acknowledgement
             .map_or_else(Vec::new, PromptAcknowledgement::settled)
         {
+            let result = result.map_err(|reason| {
+                // The adapter may be unable to tell what became of it.
+                if crate::chat::failure::DeliveryOutcome::parse(&reason)
+                    .is_some_and(|outcome| outcome.unknown)
+                {
+                    Rejection::Unacknowledged(reason)
+                } else {
+                    Rejection::Refused(reason)
+                }
+            });
             if let Some(index) = self
                 .prompt_replies
                 .iter()
                 .position(|(pending, _)| *pending == request)
                 && let Some((_, reply)) = self.prompt_replies.remove(index)
             {
-                let _ = reply.send(result.map_err(|reason| {
-                    // The adapter may be unable to tell what became of it.
-                    if crate::chat::failure::DeliveryOutcome::parse(&reason)
-                        .is_some_and(|outcome| outcome.unknown)
-                    {
-                        Rejection::Unacknowledged(reason)
-                    } else {
-                        Rejection::Refused(reason)
-                    }
-                }));
+                let _ = reply.send(result);
+            } else if let Some(index) = self
+                .task_stops
+                .iter()
+                .position(|(pending, ..)| *pending == request)
+            {
+                let (_, _, reply) = self.task_stops.swap_remove(index);
+                let _ = reply.send(result);
             }
         }
         if self.first_model_reply.is_some()

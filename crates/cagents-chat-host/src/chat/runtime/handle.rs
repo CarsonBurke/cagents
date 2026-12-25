@@ -544,6 +544,19 @@ impl Handle {
             Owner::Remote(remote) => remote.submit(None, command),
         }
     }
+    /// As [`Self::try_command`], deduplicating under `name` on a surviving
+    /// `takes_once` retained helper when `name` is provided.
+    pub fn try_command_once(
+        &self,
+        command: Command,
+        name: Option<String>,
+    ) -> Result<(), Rejection> {
+        match (&self.0, name) {
+            (Owner::Remote(remote), Some(name)) => remote.submit_once(name, None, command),
+            (Owner::Remote(remote), None) => remote.submit(None, command),
+            (Owner::Local(local), _) => local.try_command(command),
+        }
+    }
     /// Delivers work through the daemon's ledger, which outlives this owner.
     /// The callback starts only on a fresh attempt and reports whether the
     /// work was accepted or may already have reached the provider.
@@ -890,6 +903,26 @@ impl Handle {
         match &self.0 {
             Owner::Local(local) => local.interrupt_turn(turn.generation),
             Owner::Remote(remote) => remote.interrupt_turn(turn.generation),
+        }
+    }
+    /// Whether the conversation's owner knows [`Self::stop_task`].
+    pub fn stops_tasks(&self) -> bool {
+        match &self.0 {
+            Owner::Local(_) => true,
+            Owner::Remote(remote) => remote.state().stops_one_task,
+        }
+    }
+    /// Stops the one task the snapshot's `left_running` lists as `item`, and
+    /// waits up to 10 seconds to hear how that went.
+    pub fn stop_task(&self, item: String) -> Result<(), Rejection> {
+        if !self.stops_tasks() {
+            return Err(Rejection::Refused(
+                "This chat can't stop one command until its agent is restarted".into(),
+            ));
+        }
+        match &self.0 {
+            Owner::Local(local) => local.stop_task(item),
+            Owner::Remote(remote) => remote.stop_task(item),
         }
     }
     pub fn update_native_source(
