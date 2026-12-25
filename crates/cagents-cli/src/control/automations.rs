@@ -4,6 +4,8 @@ use super::*;
 use cagents::automations::{
     Automation, Definition, HistoryCursor, Request, Response, StartProblem, Visibility,
 };
+use cagents::hidden_text;
+use std::borrow::Cow;
 
 pub(super) fn execute(command: AutomationCommand) -> Result<CommandOutput, AppError> {
     execute_with_context(command, &ServiceRequestContext::capture())
@@ -211,9 +213,15 @@ fn automation_human(automation: &Automation, unchanged: bool, hosted: bool) -> S
     );
     if let Some(command) = &automation.definition.command {
         human.push_str("\nruns the saved command ");
-        human.push_str(&command.name);
+        human.push_str(&shown(&command.name, hidden_text::reveal_line));
         if let Some(revision) = command.revision {
             human.push_str(&format!(" at command revision {revision}"));
+        }
+        // What enabling or running it with that revision agrees to.
+        human.push_str(", which tells the agent:");
+        for line in shown(&automation.definition.prompt, hidden_text::reveal).lines() {
+            human.push_str("\n    ");
+            human.push_str(line);
         }
     }
     let why = automation.paused_because.as_deref();
@@ -248,6 +256,11 @@ fn automation_human(automation: &Automation, unchanged: bool, hosted: bool) -> S
         )]));
     }
     human
+}
+
+/// `text` with what it hides written out.
+fn shown(text: &str, reveal: fn(&str) -> Option<String>) -> Cow<'_, str> {
+    reveal(text).map_or(Cow::Borrowed(text), Cow::Owned)
 }
 
 /// How to confirm the folder now at `automation`'s path from here.
@@ -865,6 +878,7 @@ mod tests {
             said: None,
             stopped_by: None,
             command: None,
+            agreed_command: None,
         };
         let id = "00000000-0000-0000-0000-000000000001";
         assert_eq!(
@@ -906,6 +920,7 @@ mod tests {
             said: None,
             stopped_by: None,
             command: None,
+            agreed_command: None,
         };
         let id = "00000000-0000-0000-0000-000000000001\tFailed";
         let failed = ResultSummary {
@@ -1021,6 +1036,7 @@ mod tests {
             said: None,
             stopped_by: None,
             command: None,
+            agreed_command: None,
         };
         let page = HistoryPage {
             firings: vec![firing],
@@ -1543,10 +1559,17 @@ mod tests {
             input: None,
             question: None,
         });
+        automation.definition.prompt = "Look into it\nthen\u{200b} report".into();
+        let human = automation_human(&automation, true, false);
         assert!(
-            automation_human(&automation, true, false)
-                .contains("--revision 5 --command-revision 3 --confirm`"),
+            human.contains("--revision 5 --command-revision 3 --confirm`"),
             "what turns it on names the command it would run"
+        );
+        assert!(
+            human.contains(
+                "runs the saved command Look into at command revision 3, which tells the agent:\n    Look into it\n    then\\u{200b} report\n"
+            ),
+            "and it can be read there first: {human}"
         );
     }
 

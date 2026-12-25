@@ -436,8 +436,8 @@ pub struct FolderPress {
     /// goes by that one, whatever saving the folder reads back.
     shown_command: Option<u64>,
     /// Whether the automation is to be on afterwards: it still is, or only
-    /// this doubt turned it off. One that its owner paused, or that something
-    /// else paused, stays off.
+    /// this doubt turned it off. One that its owner paused, that something
+    /// else paused, or that runs a saved command stays off.
     resumes: bool,
 }
 
@@ -3281,9 +3281,12 @@ impl State {
             revision: selected.revision,
             doubt: self.refused_folder().or(recorded)?,
             shown_command: shown_command(selected),
+            // A saved command may say something else by now, which Enable…
+            // shows before it is agreed to.
             resumes: selected.enabled
-                || recorded.is_some()
-                || self.unresumed == Some((selected.id, selected.revision)),
+                || selected.definition.command.is_none()
+                    && (recorded.is_some()
+                        || self.unresumed == Some((selected.id, selected.revision))),
         })
     }
 

@@ -97,6 +97,8 @@ struct BaselineFiring {
     stopped_by: Option<StartProblem>,
     #[serde(skip)]
     command: Option<String>,
+    #[serde(skip)]
+    agreed_command: Option<u64>,
 }
 
 fn baseline_visibility() -> Visibility {

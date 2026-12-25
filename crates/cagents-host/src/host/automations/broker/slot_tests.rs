@@ -121,6 +121,7 @@ impl SlotFixture {
                 Uuid::new_v4(),
                 automation.next.clone(),
                 true,
+                None,
                 &routed.route,
                 now,
             )

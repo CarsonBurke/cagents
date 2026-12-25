@@ -1515,7 +1515,8 @@ and the run's page names it. Only the instructions come from the command: the
 agent, its account and its permissions are the automation's own, so editing the
 command never lets the automation do more. **Enable** and **Run now** agree to
 the command as the page shows it: if it was changed since, nothing starts until
-you have read what it says now. An answer to what a command asks counts only for
+you have read what it says now. That also goes for a run you started that is
+still waiting to begin. An answer to what a command asks counts only for
 that question. A command that runs on a pull request
 or an issue, or whose instructions name `{{repo}}`, can't run this way. If the
 command is removed or starts asking for something the automation doesn't give it,

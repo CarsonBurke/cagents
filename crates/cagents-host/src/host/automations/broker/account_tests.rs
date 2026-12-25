@@ -140,6 +140,7 @@ impl Fixture {
                 Uuid::new_v4(),
                 automation.next.clone(),
                 true,
+                None,
                 &routed.route,
                 service::now().unwrap(),
             )

@@ -469,6 +469,7 @@ fn history_firing(created_ms: u64, state: crate::automations::FiringState) -> Fi
         said: None,
         stopped_by: None,
         command: None,
+        agreed_command: None,
     }
 }
 
@@ -8396,27 +8397,42 @@ fn confirming_the_folder_saves_the_unchanged_automation_and_resumes_it() {
     assert!(state.error.is_none() && state.notice.is_none());
 }
 
-/// Saving the folder reads the automation back, perhaps with a command that
-/// changed since the press. Resuming still names the one the person read.
+/// What a saved command says may have changed while the folder kept its
+/// automation off, so confirming the folder leaves turning it on to Enable…,
+/// which shows it.
 #[test]
-fn resuming_after_the_folder_is_saved_names_the_command_that_was_shown() {
+fn confirming_the_folder_of_one_that_runs_a_command_does_not_turn_it_on() {
     let doubt = StartProblem::FolderUnconfirmed;
     let mut state = paused_by_folder(doubt);
-    let running = |revision| {
-        Some(CommandChoice {
-            id: Uuid::from_u128(5),
-            name: "Look into".into(),
-            revision: Some(revision),
-            input: None,
-            question: None,
-        })
-    };
     state.selected.as_mut().unwrap().definition.command = running(7);
     let paused = state.selected.clone().unwrap();
-    assert_eq!(use_folder(&mut state), Some(turn_on(&paused, true)));
+    assert!(buttons(&state, 900.0).contains(&("Use this folder".into(), true)));
+    assert_eq!(use_folder(&mut state), Some(turn_on(&paused, false)));
     assert_eq!(
         answer(&mut state, refusal(doubt.why_paused())),
         Some(save_unchanged(&paused))
+    );
+    let off = saved(&state, false);
+    let next = answer(&mut state, Ok(Response::Automation(Box::new(off))));
+    assert!(matches!(next, Some(Request::History { .. })));
+    assert_eq!(state.notice.as_deref(), Some(SAVED_PAUSED));
+}
+
+/// Saving the folder of one that was on reads it back, perhaps with a command
+/// that changed since the press. Turning it on again still names the one the
+/// person read.
+#[test]
+fn resuming_after_the_folder_is_saved_names_the_command_that_was_shown() {
+    let doubt = StartProblem::FolderUnconfirmed;
+    let mut state = refused_for_folder(doubt);
+    let selected = state.selected.as_mut().unwrap();
+    selected.enabled = true;
+    selected.definition.command = running(7);
+    let shown = state.selected.clone().unwrap();
+    assert_eq!(use_folder(&mut state), Some(turn_on(&shown, true)));
+    assert_eq!(
+        answer(&mut state, refusal(doubt.why_paused())),
+        Some(save_unchanged(&shown))
     );
     let mut off = saved(&state, false);
     off.definition.command = running(8);
@@ -8426,6 +8442,17 @@ fn resuming_after_the_folder_is_saved_names_the_command_that_was_shown() {
         panic!("it resumes");
     };
     assert_eq!(shown_command, Some(7));
+}
+
+/// A saved command an automation runs, read at `revision`.
+fn running(revision: u64) -> Option<CommandChoice> {
+    Some(CommandChoice {
+        id: Uuid::from_u128(5),
+        name: "Look into".into(),
+        revision: Some(revision),
+        input: None,
+        question: None,
+    })
 }
 
 #[test]
