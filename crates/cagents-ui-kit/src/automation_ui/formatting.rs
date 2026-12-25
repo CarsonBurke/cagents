@@ -227,7 +227,6 @@ pub(super) fn folder_name(path: &std::path::Path) -> String {
         .into_owned()
 }
 
-/// What the header's progress says a command in flight is doing.
 /// What was read of why the system paused an automation; see
 /// [`State::pause_cause`].
 #[derive(Clone, Copy, Debug)]
@@ -254,6 +253,7 @@ pub(super) fn last_system_pause(
     })
 }
 
+/// What the header's progress says a command in flight is doing.
 pub(super) fn progress_label(pending: Pending) -> &'static str {
     match pending {
         Pending::List { .. } => "Loading automations…",
