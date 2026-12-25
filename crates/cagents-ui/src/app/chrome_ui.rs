@@ -2751,7 +2751,8 @@ impl Cagents {
                     Ok(None) => Err(crate::device_service::device_outdated(
                         crate::device::selected().map(|device| device.name.as_str()),
                         "can't remove an agent's name",
-                    )),
+                    )
+                    .into()),
                     Err(error) => Err(super::request_failure::Failure::control(
                         error, activity, scoped,
                     )),
