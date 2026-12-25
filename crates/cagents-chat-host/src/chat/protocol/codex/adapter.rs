@@ -1066,7 +1066,7 @@ impl Codex {
         let client = uuid::Uuid::new_v4().to_string();
         match mode {
             PromptMode::Send => {
-                let was_stopping = self.stopping();
+                let was_stopping = self.stopping_turn();
                 self.clear_held_stop();
                 self.interrupted_turn = None;
                 self.queue_starting = false;

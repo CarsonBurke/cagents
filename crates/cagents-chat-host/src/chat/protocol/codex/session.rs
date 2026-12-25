@@ -21,7 +21,7 @@ impl Codex {
     }
 
     pub(super) fn publish_released_start(&self, step: &mut Step) {
-        if self.activity.is_busy() || (!self.is_child && self.stopping()) {
+        if self.activity.is_busy() || (!self.is_child && self.stopping_turn()) {
             return;
         }
         let detail = || {
@@ -71,7 +71,7 @@ impl Codex {
     /// Whether the conversation is currently stopping work: either a Stop is
     /// held waiting for its turn ID, or `turn/interrupt` has been sent for the
     /// active turn and that turn has not yet ended.
-    pub(super) fn stopping(&self) -> bool {
+    pub(super) fn stopping_turn(&self) -> bool {
         if self.held_stop == HeldStop::Waiting {
             return true;
         }
@@ -86,7 +86,7 @@ impl Codex {
     /// Builds an `Event::Status` while preserving `TURN_STOPPING` for the
     /// parent conversation whenever a Stop is held or in flight.
     pub(super) fn status_event(&self, busy: bool, detail: String) -> Event {
-        if !self.is_child && self.stopping() {
+        if !self.is_child && self.stopping_turn() {
             Event::Status {
                 busy: true,
                 detail: chat::TURN_STOPPING.into(),
@@ -116,6 +116,15 @@ impl Codex {
         self.held_stop_target = None;
     }
 
+    /// Drops a startup-held Stop silently (caller emits the replacement status).
+    pub(super) fn drop_startup_stop_quietly(&mut self) {
+        if matches!(self.held_stop_target, Some(HeldStopTarget::Startup)) {
+            self.held_stop = HeldStop::Dropped;
+            self.held_stop_target = None;
+            self.interrupted = InterruptedTurn::Ended;
+        }
+    }
+
     pub(super) fn restored_status_detail(&self) -> String {
         if !self.subagent_detail.is_empty() {
             self.subagent_detail.clone()
@@ -127,7 +136,7 @@ impl Codex {
     }
 
     pub(super) fn publish_stop_cleared(&self, step: &mut Step) {
-        if self.is_child || self.stopping() {
+        if self.is_child || self.stopping_turn() {
             return;
         }
         let busy = self.activity.is_busy();
