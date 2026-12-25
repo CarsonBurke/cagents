@@ -1286,6 +1286,9 @@ pub(super) struct State {
     capacity_offers: HashSet<CardId>,
     /// Starts refused as nonretryable before a runtime exists.
     blocked_starts: HashMap<CardId, blocked_recovery::BlockedStart>,
+    /// Chats that have started, and take over their pages once the files being
+    /// attached there are in their drafts.
+    held_ready: Vec<(Target, Ready)>,
     /// Fresh starts that need the daemon to acknowledge their shared source edit.
     fresh_starts: HashMap<CardId, blocked_recovery::PendingFreshStart>,
     deferred_pane_resumes: HashMap<CardId, pane_resume::DeferredResume>,
@@ -1397,6 +1400,7 @@ impl Default for State {
             fresh_offers: HashSet::new(),
             capacity_offers: HashSet::new(),
             blocked_starts: HashMap::new(),
+            held_ready: Vec::new(),
             fresh_starts: HashMap::new(),
             deferred_pane_resumes: HashMap::new(),
             held_for_start: HashMap::new(),
@@ -1536,6 +1540,8 @@ impl State {
             returns_to_remove: _,
             returns_await_removal: _,
             hidden_returns: _,
+            // Offered again once its page is gone, to let go of what started.
+            held_ready: _,
             pending_queue_checkpoints: _,
             update_recovery: _,
             reattach: _,

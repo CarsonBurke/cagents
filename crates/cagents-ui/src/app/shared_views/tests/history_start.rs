@@ -548,6 +548,46 @@ fn history_echo_keeps_the_original_start_and_usable_ready() {
     );
 }
 
+/// Writes in the page of a chat that is still connecting.
+fn write_meanwhile(app: &mut Cagents, card: CardId) {
+    let page = unconnected_page(app, card);
+    drop(app.update(Message::ChatUi(chat_ui::Action::Composer(
+        page,
+        cosmic::iced::widget::text_editor::Action::Edit(
+            cosmic::iced::widget::text_editor::Edit::Paste(Arc::new("Written meanwhile".into())),
+        ),
+    ))));
+}
+
+/// Another window can put a different chat into the pane meanwhile.
+#[test]
+fn another_chat_in_the_pane_opens_with_what_was_written() {
+    if isolated("another_chat_in_the_pane_opens_with_what_was_written") {
+        return;
+    }
+    let _daemon = Daemon::start(false);
+    let (_root, mut app, scope, task) = begin_history();
+    let (original, _ready) = hold_ready(&mut app, task);
+    write_meanwhile(&mut app, original.card);
+    drop(echo(&mut app, &scope, |pane| {
+        let CardKind::Chat(session) = &mut pane.kind else {
+            unreachable!()
+        };
+        session.id = crate::model::TerminalId::new();
+        session.launch.session_id = Some("00000000-0000-4000-8000-000000000002".into());
+    }));
+    assert!(
+        !matches!(app.cards.get(&original.card), Some(CardRuntime::Chat(runtime)) if runtime.target == original)
+    );
+    assert_eq!(
+        app.persistent_workspace()
+            .chat_drafts
+            .get(&original.card)
+            .map(|draft| draft.trim_end()),
+        Some("Written meanwhile")
+    );
+}
+
 #[test]
 fn changed_history_descriptor_supersedes_the_pending_start() {
     if isolated("changed_history_descriptor_supersedes_the_pending_start") {
@@ -556,13 +596,7 @@ fn changed_history_descriptor_supersedes_the_pending_start() {
     let daemon = Daemon::start(false);
     let (_root, mut app, scope, task) = begin_history();
     let (original, stale) = hold_ready(&mut app, task);
-    let page = unconnected_page(&app, original.card);
-    drop(app.update(Message::ChatUi(chat_ui::Action::Composer(
-        page,
-        cosmic::iced::widget::text_editor::Action::Edit(
-            cosmic::iced::widget::text_editor::Edit::Paste(Arc::new("Written meanwhile".into())),
-        ),
-    ))));
+    write_meanwhile(&mut app, original.card);
     let changed = echo(&mut app, &scope, |pane| {
         let CardKind::Chat(session) = &mut pane.kind else {
             unreachable!()

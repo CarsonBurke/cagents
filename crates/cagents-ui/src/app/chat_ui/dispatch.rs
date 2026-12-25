@@ -18,7 +18,8 @@ impl Cagents {
             && ready.connects()
             && self.page_waits_for_attachments(*target)
         {
-            return saved_view::connect_later(*target, ready.clone());
+            self.chat_ui.held_ready.push((*target, ready.clone()));
+            return Task::none();
         }
         if self.workspace_write_held() {
             let completing = match &action {
@@ -2695,7 +2696,7 @@ impl Cagents {
                 // work from where it opened. Closing leaves focus alone: a
                 // press elsewhere has already put it where the person meant,
                 // and Escape returns it to the draft on its own.
-                let transitioning = self.chat_ui.phases.contains_key(&target.card);
+                let transitioning = self.chat_menu_waits(target.card);
                 let first = match self.cards.get(&target.card) {
                     Some(CardRuntime::Chat(runtime)) if open => {
                         if runtime.composer_menu_searchable() {
@@ -2728,7 +2729,7 @@ impl Cagents {
                 }
             }
             Action::ComposerActionsSubmit(target) => {
-                let transitioning = self.chat_ui.phases.contains_key(&target.card);
+                let transitioning = self.chat_menu_waits(target.card);
                 let Some(CardRuntime::Chat(runtime)) = self.cards.get(&target.card) else {
                     return Task::none();
                 };
@@ -2772,7 +2773,7 @@ impl Cagents {
                 ]);
             }
             Action::ComposerName(target, insertion) => {
-                let transitioning = self.chat_ui.phases.contains_key(&target.card);
+                let transitioning = self.chat_menu_waits(target.card);
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };

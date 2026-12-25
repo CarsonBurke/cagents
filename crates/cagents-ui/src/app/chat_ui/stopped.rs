@@ -524,7 +524,6 @@ impl Runtime {
                         "{} couldn't continue this chat, so it can't take messages. Start a new chat above to take your message along.",
                         self.session.launch.provider.label()
                     )
-                    .into()
                 },
             ));
         }
