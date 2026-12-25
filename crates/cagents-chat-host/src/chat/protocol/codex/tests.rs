@@ -3819,6 +3819,8 @@ pub(super) fn adapter() -> Codex {
         courier_refused_turn: None,
         cursor: None,
         history_initialized: false,
+        renumbers_items: false,
+        live_turns: HashSet::new(),
         received_live_plan: false,
         history_loading: false,
         history_refresh: false,
@@ -5925,6 +5927,44 @@ fn child_hydration_overflow_replays_live_frames_in_order() {
             "{limit}"
         );
     }
+}
+
+/// A subagent's first turn can start while its transcript is being read, so
+/// that both the page and the waiting notifications hold its messages.
+#[test]
+fn an_older_child_turn_started_during_its_first_read_is_shown_once() {
+    let mut parent = adapter();
+    let mut state = chat::Snapshot::default();
+    let mut discovered = Step::default();
+    parent
+        .discover_child("child", &json!({"status":"running"}), &mut discovered)
+        .unwrap();
+    crate::chat::runtime::project_events_for_test(&mut state, discovered.events);
+    for frame in [
+        json!({"method":"turn/started","params":{"threadId":"child",
+            "turn":{"id":"turn","status":"inProgress","items":[]}}}),
+        json!({"method":"item/completed","params":{"threadId":"child","turnId":"turn",
+            "item":{"id":"msg_1","type":"agentMessage","text":"Looking"}}}),
+    ] {
+        assert!(parent.receive(frame).unwrap().events.is_empty());
+    }
+    let hydrated = parent
+        .receive(json!({"id":discovered.writes[0]["id"],"result":{
+            "thread":{"id":"child","status":{"type":"active"},"historyMode":"legacy"},
+            "initialTurnsPage":{"data":[
+                {"id":"turn","status":"inProgress","items":[
+                    {"id":"item-2","type":"agentMessage","text":"Looking"}]},
+                {"id":"before","status":"completed","items":[
+                    {"id":"item-1","type":"agentMessage","text":"Ready"}]}
+            ],"nextCursor":null}}}))
+        .unwrap();
+    crate::chat::runtime::project_events_for_test(&mut state, hydrated.events);
+    let rows: Vec<_> = state.subagents[0]
+        .items
+        .iter()
+        .map(|item| item.id.as_str())
+        .collect();
+    assert_eq!(rows, ["before/item-1", "turn/msg_1"]);
 }
 
 #[test]

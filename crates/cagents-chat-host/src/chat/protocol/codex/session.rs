@@ -1884,6 +1884,10 @@ impl Codex {
         for turn in turns.iter().rev() {
             let turn_id = string(turn, "id")?;
             let active = turn["status"] == "inProgress";
+            // The transcript holds this turn's messages under their live IDs,
+            // by which these copies can't be matched. A turn known only from
+            // pages is numbered alike each time, so its rows still merge.
+            let shown = self.renumbers_items && self.live_turns.contains(turn_id);
             // Codex keeps a message steered into a turn among that turn's
             // items, after what the agent had done by then.
             let mut placing = crate::chat::turn_work::TurnWork::default();
@@ -1960,7 +1964,8 @@ impl Codex {
                     self.note_file_change(turn_id, value, step);
                 }
                 let mut windows = BTreeMap::new();
-                let parsed = if self.repeats_spawn(turn_id, value) {
+                let parsed = if (shown && is_numbered(value)) || self.repeats_spawn(turn_id, value)
+                {
                     Vec::new()
                 } else {
                     parse_item_with_windows(value, !active, turn_id, |id, window| {
@@ -1991,6 +1996,15 @@ impl Codex {
                 items.push(marker);
             }
         }
+        // Only now is the page known to be valid. One refused above shows
+        // nothing, and is read again.
+        self.live_turns.extend(
+            turns
+                .iter()
+                .filter(|turn| turn["status"] == "inProgress")
+                .filter_map(|turn| turn["id"].as_str())
+                .map(str::to_owned),
+        );
         if !earlier {
             self.child_history_outcome(turns.first(), step);
         }

@@ -542,6 +542,7 @@ impl Codex {
                         self.goals.fresh();
                     }
                     self.thread = Some(id.into());
+                    self.renumbers_items = renumbers_items(thread);
                     self.attached = true;
                     self.direct_input = thread["canAcceptDirectInput"].as_bool() == Some(true);
                     self.idle_retirement.launch_approval = result["approvalPolicy"].clone();
@@ -971,6 +972,8 @@ impl Codex {
                     // Even a late reply identifies its turn. Remember it so
                     // a delayed start cannot replace a newer turn's status.
                     self.remember_model_turn(id);
+                    // A page can overtake the start; the items follow it.
+                    self.live_turns.insert(id.to_owned());
                     self.remember_turn_pricing(id, model, tier);
                     // Notifications can finish this turn or start another before
                     // its RPC reply. An acknowledgement only fills missing state.
@@ -1219,6 +1222,7 @@ impl Codex {
                         child.thread_state(&result["thread"], true, true, &mut content)?;
                         child.ready = true;
                         child.materialized = true;
+                        child.renumbers_items = renumbers_items(&result["thread"]);
                         if result["initialTurnsPage"].is_object() {
                             let turn =
                                 child.page(&result["initialTurnsPage"], &mut content, false)?;
@@ -1447,6 +1451,14 @@ impl Codex {
                     )?;
                 }
                 if let Some(buffer) = self.child_buffer.get_mut(id) {
+                    // The page being read can hold this turn too. These
+                    // frames follow the page and show all of it.
+                    if method == "turn/started"
+                        && let Some(turn) = params["turn"]["id"].as_str()
+                        && let Some(child) = self.children.get_mut(id)
+                    {
+                        child.live_turns.insert(turn.to_owned());
+                    }
                     if let Some(encoded_bytes) = buffer.encoded_bytes_after(&frame) {
                         buffer.frames.push(frame);
                         buffer.encoded_bytes = encoded_bytes;
@@ -1596,6 +1608,7 @@ impl Codex {
                 let turn = &params["turn"];
                 let turn_id = string(turn, "id")?;
                 if method == "turn/started" {
+                    self.live_turns.insert(turn_id.to_owned());
                     self.idle_retirement.refresh_goal();
                     let same_model_turn = self.model_turn.as_deref() == Some(turn_id);
                     if (self.recent_model_turns.iter().any(|id| id == turn_id) && !same_model_turn)

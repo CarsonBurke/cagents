@@ -812,6 +812,8 @@ fn create_inner(
             courier_refused_turn: None,
             cursor: None,
             history_initialized: false,
+            renumbers_items: false,
+            live_turns: HashSet::new(),
             received_live_plan: false,
             history_loading: false,
             history_refresh: false,
@@ -1407,6 +1409,14 @@ struct Codex {
     courier_refused_turn: Option<String>,
     cursor: Option<String>,
     history_initialized: bool,
+    /// The thread keeps Codex's older history, which numbers messages and
+    /// reasoning anew when they are read back: the copies carry other IDs
+    /// than the rows their live items made. Turns keep their IDs.
+    renumbers_items: bool,
+    /// The turns whose rows come from their live items: those Codex accepted
+    /// from here or announced, and those read while they ran, whose rest
+    /// arrived live.
+    live_turns: HashSet<String>,
     received_live_plan: bool,
     history_loading: bool,
     history_refresh: bool,
@@ -1962,6 +1972,21 @@ fn unique_answer<'a>(answers: &'a [Answer], field: &str) -> Result<&'a Answer, S
         return Err(format!("Duplicate answer for {field}"));
     }
     Ok(answer)
+}
+/// Whether `thread` gives its items other IDs when they are read back. Codex
+/// takes a thread that doesn't name its history for one of the older kind.
+fn renumbers_items(thread: &Value) -> bool {
+    thread["historyMode"] != "paginated"
+}
+/// Whether Codex numbered `item` as it read it back. File changes, tool
+/// calls and other work keep the IDs they had live.
+fn is_numbered(item: &Value) -> bool {
+    item["id"]
+        .as_str()
+        .and_then(|id| id.strip_prefix("item-"))
+        .is_some_and(|number| {
+            !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+        })
 }
 fn item_key(turn: &str, item: &str) -> String {
     format!("{turn}/{item}")
