@@ -1438,16 +1438,23 @@ mod tests {
         let text = dialog_text(&app);
         assert!(!text.contains("working"), "{text}");
         assert!(!text.contains("Stop"), "{text}");
-        close(&mut app, card);
+        close_confirmed(&mut app, card);
     }
 
-    /// Closes `card` as its close button does, answering any question with
-    /// its confirmation, and checks the card is gone.
+    /// Closes `card` as its close button does, which has nothing to ask, and
+    /// checks the card is gone.
     fn close(app: &mut Cagents, card: CardId) {
         drop(app.update(Message::EndCard(card)));
-        if app.chat_close_asked(card) {
-            drop(app.update(Message::ConfirmChatClose));
-        }
+        assert!(!app.chat_close_asked(card), "the close asks a question");
+        finish_close(app, card);
+    }
+
+    /// [`close`], for a chat that still works or sends: its close asks first,
+    /// and this confirms it.
+    fn close_confirmed(app: &mut Cagents, card: CardId) {
+        drop(app.update(Message::EndCard(card)));
+        assert!(app.chat_close_asked(card), "the close asks no question");
+        drop(app.update(Message::ConfirmChatClose));
         finish_close(app, card);
     }
 
@@ -1694,7 +1701,7 @@ mod tests {
             ),
             "{text}"
         );
-        close(&mut app, card);
+        close_confirmed(&mut app, card);
 
         let kept = app.durable.kept_chat_drafts[&card].clone();
         assert_eq!(kept.text, "held for the next turn\nstill writing");
@@ -1732,51 +1739,40 @@ mod tests {
         );
     }
 
-    /// Attachments the chat's computer didn't receive are held by this window
-    /// alone. A close says it discards them, and keeps the text around them.
+    /// Closing a chat keeps the attachments its device didn't receive, so it
+    /// neither asks about them nor says that they are discarded. The window
+    /// itself can't go, nor be updated, while they are there.
     #[test]
-    fn a_close_asks_before_discarding_attachments_a_device_did_not_receive() {
+    fn a_close_asks_nothing_about_attachments_it_keeps() {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let project = tempfile::tempdir().unwrap();
         let card = live_chat_in(&mut app, Provider::Claude, project.path(), Some("unsent"));
         write(&mut app, card, "read this");
         app.leave_attachment_unsent(card);
-        assert!(app.window_close_transient_blocker().is_some());
+        assert_eq!(
+            app.window_close_transient_blocker(),
+            Some(UNSENT_ATTACHMENT_BLOCKER)
+        );
         assert!(app.window_update_blocker().is_some());
 
-        drop(app.update(Message::CloseCard(card)));
-        assert!(app.chat_close_asked(card));
-        let text = dialog_text(&app);
-        assert!(
-            text.contains("discards the attachments its computer hasn't received"),
-            "{text}"
-        );
-        assert!(
-            text.contains("Unsent and queued messages come back"),
-            "{text}"
-        );
-        drop(app.update(Message::CancelChatClose));
-        assert!(app.close_loses_attachments(card), "Keep open keeps them");
-
-        // A working chat's own question says so too.
+        // A working chat asks whether to stop it, and only that.
         let handle = chat_runtime(&app, card).handle().unwrap().clone();
         let mut snapshot = (*handle.snapshot()).clone();
         snapshot.busy = true;
-        handle.publish_snapshot_for_test(snapshot);
+        handle.publish_snapshot_for_test(snapshot.clone());
         drop(app.update(Message::EndCard(card)));
         let text = dialog_text(&app);
         assert!(text.contains("It is still working"), "{text}");
-        assert!(
-            text.contains("Attachments its computer hasn't received are discarded."),
-            "{text}"
-        );
+        assert!(text.contains("come back when you reopen"), "{text}");
+        assert!(!text.to_lowercase().contains("discard"), "{text}");
         drop(app.update(Message::CancelChatClose));
 
-        // A pane that isn't live to say so holds the window all the same.
-        app.chat_forget(card);
-        app.cards.insert(card, CardRuntime::Loading);
-        assert!(app.close_loses_attachments(card));
-        assert!(app.window_close_transient_blocker().is_some());
+        snapshot.busy = false;
+        snapshot.generation += 1;
+        handle.publish_snapshot_for_test(snapshot);
+        close(&mut app, card);
+        assert!(app.chat_ui.kept_attachments.contains_key(&card));
+        assert_eq!(app.durable.kept_chat_drafts[&card].text, "read this");
     }
 
     /// A message the reopened conversation's history shows arrived is not
@@ -1791,7 +1787,7 @@ mod tests {
         snapshot.busy = true;
         snapshot.queued_messages = vec![queued("q-1", "it got there")];
         handle.publish_snapshot_for_test(snapshot);
-        close(&mut app, card);
+        close_confirmed(&mut app, card);
 
         let reopened = reopen_with(&mut app, card, vec![user_said("q-1", "it got there")]);
         let runtime = chat_runtime(&app, reopened);
@@ -1811,14 +1807,14 @@ mod tests {
         snapshot.busy = true;
         snapshot.queued_messages = vec![queued("q-1", "not yet read")];
         handle.publish_snapshot_for_test(snapshot);
-        close(&mut app, card);
+        close_confirmed(&mut app, card);
 
         let reopened = begin_reopen(&mut app, card);
         let saved = app.persistent_workspace().chat_waiting_messages[&reopened].clone();
         assert!(saved.stopped, "no provider holds them: {saved:?}");
         assert_eq!(saved.messages, vec![queued("q-1", "not yet read")]);
 
-        close(&mut app, reopened);
+        close_confirmed(&mut app, reopened);
         assert_eq!(
             app.durable.kept_chat_drafts[&reopened].waiting,
             vec![queued("q-1", "not yet read")]
@@ -1839,7 +1835,7 @@ mod tests {
                 chat_runtime(&app, card).commands.in_flight().is_some(),
                 "still sending"
             );
-            close(&mut app, card);
+            close_confirmed(&mut app, card);
             let kept = &app.durable.kept_chat_drafts[&card];
             assert_eq!(kept.text, "run the migration");
             assert!(kept.sending);
@@ -1878,7 +1874,7 @@ mod tests {
             write(&mut app, card, "run the migration");
             submit(&mut app, card);
             write(&mut app, card, "then the seed");
-            close(&mut app, card);
+            close_confirmed(&mut app, card);
             let kept = &app.durable.kept_chat_drafts[&card];
             assert_eq!(kept.text, "run the migration\nthen the seed");
             assert!(kept.sending);
@@ -1912,7 +1908,7 @@ mod tests {
         let card = live_chat_in(&mut app, Provider::Claude, project, Some("kept"));
         write(&mut app, card, "run the migration");
         submit(&mut app, card);
-        close(&mut app, card);
+        close_confirmed(&mut app, card);
         let reopened = reopen_with(&mut app, card, Vec::new());
         assert!(chat_runtime(&app, reopened).may_have_arrived());
         (app, reopened)
@@ -2044,7 +2040,7 @@ mod tests {
             .replace_attachments(vec![file.clone()]);
         submit(&mut app, card);
         assert!(chat_runtime(&app, card).commands.in_flight().is_some());
-        close(&mut app, card);
+        close_confirmed(&mut app, card);
         let kept = &app.durable.kept_chat_drafts[&card];
         assert!(kept.sending);
         assert_eq!(kept.sent_after, SentAfter::Unseen);
@@ -2246,7 +2242,7 @@ mod tests {
             chat_runtime(&app, card).commands.in_flight().is_some(),
             "still sending"
         );
-        close(&mut app, card);
+        close_confirmed(&mut app, card);
         assert!(app.durable.kept_chat_drafts[&card].sending);
         (app, card)
     }
@@ -2515,7 +2511,7 @@ mod tests {
         write(&mut app, card, "continue");
         submit(&mut app, card);
         assert_eq!(chat_runtime(&app, card).commands.waiting(), 1);
-        close(&mut app, card);
+        close_confirmed(&mut app, card);
         assert!(!app.durable.kept_chat_drafts[&card].sending);
         let reopened = reopen_with(&mut app, card, vec![original, user_said("u-2", "continue")]);
         assert_eq!(
@@ -2536,7 +2532,7 @@ mod tests {
         super::super::show_chat_snapshot_for_test(&mut app, card, snapshot);
         write(&mut app, card, "continue\nwith the plan");
         submit(&mut app, card);
-        close(&mut app, card);
+        close_confirmed(&mut app, card);
         let reopened = reopen_with(&mut app, card, vec![original]);
         let handle = chat_runtime(&app, reopened).handle().unwrap().clone();
         let mut snapshot = (*handle.snapshot()).clone();
@@ -2954,7 +2950,7 @@ mod tests {
                 written.is_some(),
                 "{text}"
             );
-            close(&mut app, card);
+            close_confirmed(&mut app, card);
             assert_eq!(
                 app.durable
                     .kept_chat_drafts
