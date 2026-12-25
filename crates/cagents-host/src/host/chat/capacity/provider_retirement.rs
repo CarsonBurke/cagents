@@ -320,7 +320,10 @@ impl Retirement {
         // well as the composer admission shared by all panes.
         let agent = agent.map(|agent| agent.id);
         let gate = agent.map(|agent| agent_execution::start_gate(host, agent));
-        let _starts = gate.as_ref().map(|gate| gate.try_lock()).transpose().ok()?;
+        let _starts = match gate.as_deref().map(agent_execution::begin_start) {
+            Some(None) => return None,
+            starts => starts.flatten(),
+        };
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         let waiting = registry.pending_message_lineages().ok()?;
         let lineage = registry
@@ -472,8 +475,9 @@ fn retire_exited_outdated(
         agent.map(|agent| agent.id)
     };
     let gate = agent.map(|agent| agent_execution::start_gate(host, agent));
-    let Ok(_starts) = gate.as_ref().map(|gate| gate.try_lock()).transpose() else {
-        return false;
+    let _starts = match gate.as_deref().map(agent_execution::begin_start) {
+        Some(None) => return false,
+        starts => starts.flatten(),
     };
     let fence = {
         // Hold `registry` across `host.lock()` and `Reservation::closing`
@@ -1810,6 +1814,47 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         assert_eq!(
             std::fs::read_to_string(root.join("compactions")).unwrap(),
             "compact\n"
+        );
+        crate::host::finish_chat_shutdown(&host).unwrap();
+    }
+
+    /// A start that panicked poisons its agent's gate, and holds it no longer.
+    #[test]
+    fn a_start_that_panicked_keeps_no_provider_from_parking_or_reopening() {
+        if isolated_retained() {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let _lease = lease(&host);
+        let _notifications = notifications(&host);
+        let accepted = agent_execution::submit(&host, &Authority::default(), request).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+        let (source, conversation) = confirmed_conversation(&host, &path, &accepted);
+        let handle = host.lock().unwrap().chats[&source.id].handle();
+        // Forgotten once nobody has it, so this keeps it.
+        let gate = agent_execution::start_gate(&host, accepted.agent.id);
+        let starting = Arc::clone(&gate);
+        thread::spawn(move || {
+            let _start = starting.lock().unwrap();
+            panic!("a start fails");
+        })
+        .join()
+        .unwrap_err();
+        assert!(gate.is_poisoned());
+        agent_execution::tests::eventually(
+            || {
+                Sweep::default().collect(&host, u64::MAX);
+                handle.provider_parked()
+            },
+            "the idle provider did not park",
+        );
+        let (reopened, replacement) = agent_execution::reopen_parked(&host, source.id, &handle)
+            .unwrap()
+            .expect("nothing else starts the agent");
+        assert_ne!(reopened, source.id);
+        assert_eq!(
+            replacement.confirmed_session_id().as_deref(),
+            Some(conversation.as_str())
         );
         crate::host::finish_chat_shutdown(&host).unwrap();
     }
