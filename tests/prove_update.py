@@ -1061,5 +1061,248 @@ class DarwinProof(unittest.TestCase):
             self.assertIn("--then-feed", buf.getvalue())
 
 
+class FreshEyesTrials(unittest.TestCase):
+    def test_link_and_state_helpers_read_installation_state(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
+            prefix = Path(folder)
+            self.assertIsNone(proof.install_link(prefix, "current"))
+            self.assertEqual(proof.install_state(prefix), {})
+            (prefix / "current").symlink_to("versions/0.2.21-1c7fc09e3d79")
+            self.assertEqual(proof.install_link(prefix, "current"), "versions/0.2.21-1c7fc09e3d79")
+            self.assertEqual(proof.link_version(proof.install_link(prefix, "current")), "0.2.21")
+            (prefix / "state.json").write_text(json.dumps({
+                "failed": [{"tree": "0.2.21-1c7fc09e3d79", "version": "0.2.21", "reason": "went back"}]
+            }))
+            self.assertEqual(proof.failed_versions(proof.install_state(prefix)), ["0.2.21"])
+            watch = proof.LinkWatch(prefix, "current")
+            watch.sample()
+            (prefix / "current").unlink()
+            (prefix / "current").symlink_to("versions/0.2.20")
+            watch.sample()
+            self.assertEqual(watch.seen, ["versions/0.2.21-1c7fc09e3d79", "versions/0.2.20"])
+
+    def test_window_button_and_false_error_detection(self):
+        seen = {"r1": "chat-1", "r2": "Update to 0.2.21"}
+        self.assertEqual(proof.update_button_ref(seen, "0.2.21"), "r2")
+        self.assertIsNone(proof.update_button_ref({"r1": "chat-1"}, "0.2.21"))
+        self.assertIsNone(proof.window_update_error(seen))
+        self.assertEqual(
+            proof.window_update_error({"r1": "Couldn't update to 0.2.21"}),
+            "Couldn't update",
+        )
+        self.assertEqual(
+            proof.window_update_error({"r1": "This version has only just taken over. Try again in a minute"}),
+            "Try again in a minute",
+        )
+
+    def test_back_in_trial_checks_links_and_state_failed(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
+            prefix = Path(folder)
+            (prefix / "current").symlink_to("versions/0.2.20")
+            (prefix / "state.json").write_text(json.dumps({
+                "failed": [{"tree": "0.2.21-abc", "version": "0.2.21", "reason": "Somebody went back to 0.2.20"}]
+            }))
+            run = object.__new__(proof.InstalledProof)
+            run.prefix = prefix
+            run.initial_current = "versions/0.2.20"
+            run.initial_previous = None
+            run.serving_since = 100.0
+            run.current_watch = SimpleNamespace(seen=["versions/0.2.20"], stop=lambda: None)
+            failures = []
+            run.record_failure = lambda kind, area, detail, kill_index=None: failures.append((kind, area, kill_index))
+            leg = {"leg": 2, "from": "0.2.21", "to": "0.2.20"}
+            with patch.object(proof.time, "monotonic", lambda: 115.0):
+                run.check_trial_before_back(leg)
+            run.verify_back_in_trial(leg)
+            self.assertEqual(failures, [])
+            self.assertEqual(leg["trial_elapsed_ms"], 15000)
+            self.assertEqual(leg["state_failed"], ["0.2.21"])
+
+            # Detect when current moved during the trial or previous changed.
+            run.current_watch = SimpleNamespace(seen=["versions/0.2.20", "versions/0.2.21-abc"], stop=lambda: None)
+            (prefix / "previous").symlink_to("versions/0.2.20")
+            (prefix / "state.json").write_text(json.dumps({"failed": []}))
+            with patch.object(proof, "comes_true", lambda cond, seconds: cond()):
+                run.verify_back_in_trial(leg)
+            self.assertEqual(
+                [kind for kind, _, _ in failures],
+                ["current_moved_during_trial", "previous_changed_during_trial", "failed_not_recorded"],
+            )
+
+    def test_broken_current_recovery_checks_links_and_refusal(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
+            prefix = Path(folder)
+            (prefix / "current").symlink_to("versions/0.2.20")
+            (prefix / "state.json").write_text(json.dumps({
+                "failed": [{"tree": "0.2.21-abc", "version": "0.2.21", "reason": "it could not start on this computer"}]
+            }))
+            run = object.__new__(proof.InstalledProof)
+            run.prefix = prefix
+            run.broken_name = "0.2.21-abc"
+            run.broken_previous = "versions/0.2.20"
+            run.serving_since = 0.0
+            run.legs = [{"leg": 2}]
+            failures = []
+            run.record_failure = lambda kind, area, detail, kill_index=None: failures.append((kind, kill_index))
+            with patch.object(proof, "comes_true", lambda cond, seconds: cond()):
+                run.wait_for_broken_current_recovery("0.2.21", 3)
+            self.assertEqual(failures, [])
+            self.assertEqual(run.legs[-1]["recovered_current"], "versions/0.2.20")
+            self.assertEqual(run.legs[-1]["state_failed"], ["0.2.21"])
+
+            # Missing replacement and refusal are reported as switch failures on leg 2.
+            (prefix / "current").unlink()
+            (prefix / "current").symlink_to("versions/0.2.21-abc")
+            (prefix / "previous").symlink_to("versions/0.2.20")
+            (prefix / "state.json").write_text(json.dumps({"failed": []}))
+            with patch.object(proof, "comes_true", lambda cond, seconds: cond()):
+                run.wait_for_broken_current_recovery("0.2.21", 3)
+            self.assertEqual(
+                failures,
+                [("broken_current_not_replaced", 2), ("previous_not_cleared", 2), ("broken_current_not_refused", 2)],
+            )
+
+    def test_double_press_in_trial_records_presses_and_rejects_failures(self):
+        run = object.__new__(proof.InstalledProof)
+        run.version = "0.2.21"
+        run.serving_since = 100.0
+        run.legs = [{"leg": 1}]
+        run.extra_presses_lock = threading.Lock()
+        run.second_window_opened = False
+        failures, commands = [], []
+        run.record_failure = lambda kind, area, detail, kill_index=None: failures.append((kind, detail, kill_index))
+
+        def cli(*args, **kwargs):
+            commands.append(args)
+            return (0, {"ok": True}, "", "") if args == ("update", "0.2.21") else (1, None, "", "Try again in a minute")
+
+        run.cli = cli
+        with patch.object(proof.time, "monotonic", lambda: 110.0):
+            run.double_press_in_trial(1)
+        self.assertEqual(commands, [("update", "0.2.21"), ("update",)])
+        self.assertEqual(len(run.legs[-1]["extra_presses"]), 2)
+        self.assertEqual(len(failures), 1)
+        self.assertEqual(failures[0][0], "double_press_failed")
+        self.assertIn("Try again in a minute", failures[0][1])
+
+    def test_link_watch_start_stop_and_stop_before_start(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
+            prefix = Path(folder)
+            (prefix / "current").symlink_to("versions/0.2.20")
+            unstarted = proof.LinkWatch(prefix, "current")
+            unstarted.stop()
+            self.assertEqual(unstarted.seen, ["versions/0.2.20"])
+
+            watch = proof.LinkWatch(prefix, "current")
+            watch.start()
+            time.sleep(0.06)
+            (prefix / "current").unlink()
+            (prefix / "current").symlink_to("versions/0.2.21-abc")
+            time.sleep(0.06)
+            watch.stop()
+            self.assertEqual(watch.seen, ["versions/0.2.20", "versions/0.2.21-abc"])
+
+    def test_broken_current_fallback_preserves_hard_linked_previous(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
+            root = Path(folder)
+            prefix = root / "install"
+            (root / "bin").mkdir()
+            prev_bin = prefix / "versions/0.2.20/bin"
+            cur_bin = prefix / "versions/0.2.21-abc/bin"
+            prev_bin.mkdir(parents=True)
+            cur_bin.mkdir(parents=True)
+            for name in ("cagents", "cagentsd"):
+                src = prev_bin / name
+                src.write_bytes(b"#!/bin/sh\necho intact\n")
+                src.chmod(0o755)
+                os.link(src, cur_bin / name)
+            (prefix / "current").symlink_to("versions/0.2.21-abc")
+            (prefix / "previous").symlink_to("versions/0.2.20")
+            starter = prefix / "start"
+            starter.write_text("#!/bin/sh\nexit 0\n")
+            starter.chmod(0o755)
+
+            run = object.__new__(proof.InstalledProof)
+            run.root = root
+            run.prefix = prefix
+            run.project = root
+            run.runtime_subdir = root / "rt"
+            run.socket_path = root / "rt/cagentsd.sock"
+            run.command = root / "bin/cagents"
+            run.starter_cli = root / "bin/cagents-via-start"
+            run.broken_name = "0.2.21-abc"
+            run.versions = {"0.2.20": prev_bin, "0.2.21": cur_bin}
+            run.use_starter = False
+            run.stop_keeper = lambda: None
+            run.env = lambda: dict(os.environ)
+            run.type_across = lambda *_: None
+            run.service_ended = lambda *_: None
+            failures = []
+            run.record_failure = lambda kind, area, detail, kill_index=None: failures.append((kind, detail))
+            leg = {"leg": 2, "from": "0.2.21", "to": "0.2.20", "way": "fallback"}
+            with patch.object(proof.torture, "kill_pidfd", return_value=1.0), \
+                    patch.object(proof, "ask", return_value={"hello": {"serving": True}}), \
+                    patch.object(proof.torture, "verify_owned_daemon", return_value=(42, 99)), \
+                    patch.object(proof.torture, "close_process_pin"):
+                ended, _, pid = run.broken_current_fallback(leg, "0.2.20", 10, 11)
+            self.assertEqual((ended, pid, failures), (1.0, 42, []))
+            self.assertEqual((cur_bin / "cagents").read_bytes(), b"")
+            self.assertEqual((cur_bin / "cagentsd").read_bytes(), b"#!/bin/sh\nexit 126\n")
+            self.assertEqual((prev_bin / "cagents").read_bytes(), b"#!/bin/sh\necho intact\n")
+            self.assertEqual((prev_bin / "cagentsd").read_bytes(), b"#!/bin/sh\necho intact\n")
+            self.assertTrue(run.use_starter)
+            self.assertEqual(run.cli_bin, run.starter_cli)
+
+    def test_computer_proof_double_press_skips_peer_forward_update_on_back_leg(self):
+        started = []
+        desk = object.__new__(proof.ComputerProof)
+        laptop = object.__new__(proof.ComputerProof)
+        computers = SimpleNamespace(proofs=[desk, laptop], meet=lambda: None, wait_for_press=lambda leg: 5.0)
+        laptop.computers = computers
+        laptop.route = ["0.2.20", "0.2.21", "0.2.20"]
+        laptop.options = SimpleNamespace(double_press=True, back=True, back_in_trial=False)
+        laptop.start_extra_press = lambda leg, label, command, delay: started.append((leg["leg"], label, command))
+
+        laptop.legs = [{"leg": 1}]
+        laptop.press("0.2.21")
+        laptop.legs = [{"leg": 2}]
+        laptop.press("0.2.20")
+        self.assertEqual(started, [(1, "peer_while_switching", ("update",))])
+
+    def test_window_focus_uses_niri_window_id_not_column_position(self):
+        run = object.__new__(proof.InstalledProof)
+        calls, failures = [], []
+        run.shown = "chat-1 · Initial check…"
+        run.windows = SimpleNamespace(list_windows=lambda: [(10, "cagents"), (22, "chat-1 · Initial check…")])
+        run.rehearse = lambda *args: calls.append(args) or ""
+        run.seen = lambda: {"r1": "chat-1"}
+        run.record_failure = lambda kind, area, detail, kill_index=None: failures.append((kind, detail))
+        run.focus_chat_window(1, shown="chat-1 · Initial check…")
+        run.check_windows_for_update_errors(1, shown="chat-1 · Initial check…")
+        self.assertEqual(failures, [])
+        self.assertEqual(calls, [
+            ("wm", "action", "focus-window", "--id", "22"),
+            ("wm", "action", "focus-window", "--id", "10"),
+            ("wm", "action", "focus-window", "--id", "22"),
+            ("wm", "action", "focus-window", "--id", "22"),
+        ])
+
+    def test_fresh_eyes_flags_validation(self):
+        import contextlib, io
+        with patch.object(proof.torture, "check_caller_authority"):
+            for argv, expected in (
+                (["--version", "a=/tmp", "--route", "a,a", "--back-in-trial"], "--back-in-trial"),
+                (["--install", "/tmp/a", "--feed", "/tmp/b", "--back", "--back-in-trial"], "cannot be combined"),
+                (["--install", "/tmp/a", "--feed", "/tmp/b", "--back-in-trial", "--double-press"], "--back-in-trial"),
+                (["--install", "/tmp/a", "--feed", "/tmp/b", "--broken-current", "--windows"], "--broken-current"),
+                (["--install", "/tmp/a", "--feed", "/tmp/b", "--broken-current", "--steps"], "--broken-current"),
+            ):
+                buf = io.StringIO()
+                with contextlib.redirect_stderr(buf), self.assertRaises(SystemExit) as cm:
+                    proof.main(argv)
+                self.assertEqual(cm.exception.code, 2, argv)
+                self.assertIn(expected, buf.getvalue(), argv)
+
+
 if __name__ == "__main__":
     unittest.main()
