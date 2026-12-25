@@ -1707,7 +1707,7 @@ fn an_automation_whose_chat_cannot_be_closed_says_what_to_do() {
     assert_eq!(
         fixture.saved().blocked.as_deref(),
         Some(
-            "The run ended, but its chat could not be closed. End the chat, then enable the automation again."
+            "The run ended, but its chat can't be used again as it is. End the chat, then enable the automation again."
         )
     );
 }

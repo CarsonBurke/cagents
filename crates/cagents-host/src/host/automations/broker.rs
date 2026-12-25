@@ -1716,7 +1716,7 @@ impl Handle {
             Err(error) => {
                 let news = registry.block_automation_release(
                     firing.id,
-                    "The run ended, but its chat could not be closed. End the chat, then enable the automation again.".into(),
+                    "The run ended, but its chat can't be used again as it is. End the chat, then enable the automation again.".into(),
                     now,
                 )?;
                 if news {
