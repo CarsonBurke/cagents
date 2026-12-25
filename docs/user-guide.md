@@ -1746,8 +1746,11 @@ pages and JSON.
 An agent can't create or change an automation. It can ask you to:
 
 ```sh
-cagents automation propose --request-id UUID --definition automation.json --wait
+cagents automation propose --definition automation.json --wait
 ```
+
+`cagents automation propose --help` shows what a definition looks like. Unless
+it says otherwise, the automation works in the folder the agent asked from.
 
 The request appears in the chat that asked, above its message box, or above the
 terminal for an agent in one. The sidebar marks that chat as waiting for you. If the
