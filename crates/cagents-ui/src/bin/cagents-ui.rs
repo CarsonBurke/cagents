@@ -116,7 +116,7 @@ impl StartupTrouble {
             ),
             Self::UpdateInterrupted => (
                 "An update was interrupted",
-                "cagents or this computer stopped while an update was reopening your chats. Your projects and chats are kept.".to_owned(),
+                "cagents stopped while an update was reopening your chats. Your projects and chats are kept.".to_owned(),
                 vec![
                     "Open cagents starts without reopening them for you. Open a chat to continue it. Terminals that were running may need to be started again.",
                 ],
