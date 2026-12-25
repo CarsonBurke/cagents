@@ -47,13 +47,16 @@ use save::ChatHandoffSource;
 #[cfg(test)]
 use save::{CARD_WRITES_BUILT, save_prior_terminal_output};
 use save::{
-    CarriedMark, PayloadIdentity, SNAPSHOT_ABSENCE_REASON, WindowViewMark,
-    adopt_chat_identity_transaction, backfill_peer_prior_terminal_output,
-    backfill_prior_terminal_output, is_explicit_close, nullable_chat_content,
-    replace_chat_identity_transaction, replace_terminal_identity_transaction, save_card,
+    CarriedMark, PayloadIdentity, WindowViewMark, adopt_chat_identity_transaction,
+    backfill_peer_prior_terminal_output, backfill_prior_terminal_output, is_explicit_close,
+    nullable_chat_content, replace_chat_identity_transaction,
+    replace_terminal_identity_transaction, retract_chat_close_transaction, save_card,
     save_workspace_transaction,
 };
-pub use save::{chat_identity_change, chat_may_return, is_snapshot_absence};
+pub use save::{
+    SNAPSHOT_ABSENCE_REASON, card_kind_may_return_as_chat, card_may_return_as_chat,
+    chat_identity_change, chat_may_return, is_snapshot_absence,
+};
 mod transcripts;
 #[cfg(feature = "host")]
 pub use transcripts::read_saved_chat_ids_with_budget;
@@ -66,10 +69,10 @@ pub use transcripts::{
     MigrationInspectionBudget, MigrationPane, read_labeled_migration_sessions_with_budget,
 };
 pub use transcripts::{
-    PriorTerminalTranscript, TranscriptClaims, TranscriptListing, TranscriptOwners,
-    TranscriptPruneReport, TranscriptRetention, read_claimed_transcript_names,
-    read_claimed_transcript_names_for_pruning, read_navigable_session_ids,
-    releasable_chat_close_receipts, transcript_name,
+    PriorTerminalTranscript, TRANSCRIPT_PRUNE_GRACE, TranscriptClaims, TranscriptListing,
+    TranscriptOwners, TranscriptPruneReport, TranscriptRetention, collect_window_transcript_owners,
+    read_claimed_transcript_names, read_claimed_transcript_names_for_pruning,
+    read_navigable_session_ids, releasable_chat_close_receipts, transcript_name,
 };
 #[cfg(test)]
 use transcripts::{

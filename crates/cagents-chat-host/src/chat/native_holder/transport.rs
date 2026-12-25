@@ -1,7 +1,7 @@
 //! Bounded local control for the process owner. Provider JSON goes directly
 //! between the daemon and app-server; this process never sees a prompt.
 
-use super::Recovery;
+use super::{ProjectLimits, Recovery};
 use crate::{
     chat::{
         NATIVE_HOLDER_START_IO_TIMEOUT as START_TIMEOUT, Session,
@@ -881,7 +881,12 @@ impl Drop for Holder {
     }
 }
 
-pub fn spawn(mut spec: ProcessSpec, source: Session) -> Result<Holder, String> {
+/// `project_limits` go with the server, for whoever takes its conversation up.
+pub fn spawn(
+    mut spec: ProcessSpec,
+    source: Session,
+    project_limits: ProjectLimits,
+) -> Result<Holder, String> {
     // Every image that can start a holder has to be able to serve as one.
     // Referencing the initializer keeps the linker from discarding the object
     // that holds its entry. Not the entry itself: Apple's linker turns
@@ -920,6 +925,7 @@ pub fn spawn(mut spec: ProcessSpec, source: Session) -> Result<Holder, String> {
         execution_environment: crate::terminal_ipc::ChatExecutionEnvironment(
             spec.environment.clone(),
         ),
+        project_limits,
     };
     recovery.validate(&crate::daemon::read_boot_id().map_err(|error| error.to_string())?)?;
     let source_proof = retained_source

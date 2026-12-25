@@ -70,6 +70,7 @@ mod taking_up;
 pub(crate) mod torture_fault;
 #[doc(hidden)]
 pub use torture_fault::init_from_env as init_torture_fault_from_env;
+mod transcript_prune;
 mod try_out;
 mod unfinished;
 mod update_board;
@@ -369,6 +370,7 @@ pub struct DaemonAdmission {
     retirement_owned_by_updater: bool,
     #[cfg(target_os = "linux")]
     workspace_candidate: Option<std::path::PathBuf>,
+    replaced_current: Option<String>,
     standby: Option<daemon::standby::Activated>,
     supervision: Supervision,
     #[cfg(all(test, target_os = "linux"))]
@@ -679,12 +681,16 @@ pub unsafe fn prepare_daemon_admission(
     #[cfg(target_os = "linux")]
     let workspace_candidate =
         std::env::var_os(crate::install_guard::INSTALL_CANDIDATE_DAEMON_ENV).map(Into::into);
+    let replaced_current = std::env::var(crate::install::REPLACED_CURRENT_ENV)
+        .ok()
+        .filter(|name| !name.is_empty());
     // SAFETY: the caller guarantees that no other thread accesses environment.
     unsafe {
         std::env::remove_var(crate::instance::DAEMON_FENCE_ENV);
         std::env::remove_var(crate::instance::INSTALL_GUARD_ENV);
         #[cfg(target_os = "linux")]
         std::env::remove_var(crate::install_guard::INSTALL_CANDIDATE_DAEMON_ENV);
+        std::env::remove_var(crate::install::REPLACED_CURRENT_ENV);
         crate::instance::take_daemon_at_boot_marker();
     }
     // SAFETY: this is still the single-threaded entry point.
@@ -695,6 +701,7 @@ pub unsafe fn prepare_daemon_admission(
         retirement_owned_by_updater,
         #[cfg(target_os = "linux")]
         workspace_candidate,
+        replaced_current,
         standby: None,
         supervision,
         #[cfg(all(test, target_os = "linux"))]
@@ -729,6 +736,12 @@ const TRANSCRIPT_COLLECTION_RETRY: std::time::Duration = std::time::Duration::fr
 /// active sweep.
 struct DeferredMaintenance {
     wake: Arc<wake::Wake>,
+}
+
+impl DeferredMaintenance {
+    fn wake(&self) -> Arc<wake::Wake> {
+        Arc::clone(&self.wake)
+    }
 }
 
 impl Drop for DeferredMaintenance {
@@ -2144,6 +2157,8 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         }
         supervised
     };
+    let from_supervisor = supervision.successor().is_some();
+    let replaced_current = admission.replaced_current.take();
     let mut supervision = Some(supervision);
     let mut supervised = None;
     // Who serves and how far the start has come needs nothing from the saved
@@ -2481,6 +2496,12 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         if let Err(error) = start_transcript_collection(Arc::downgrade(&host)) {
             tracing::warn!(%error, "saved transcript cleanup service could not start");
         }
+        if let Err(error) = transcript_prune::start(
+            Arc::downgrade(&host),
+            deferred_maintenance.as_ref().unwrap().wake(),
+        ) {
+            tracing::warn!(%error, "terminal transcript pruning service could not start");
+        }
         let collect_host = Arc::downgrade(&host);
         let runtime_root = paths.directory.clone();
         if let Err(error) = start_runtime_collection(
@@ -2672,6 +2693,12 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     // One that ends before this couldn't start, though it answered clients.
     // Whoever sees that the start is finished can rely on this being said.
     host.services().supervisor().started();
+    if !recovery_only
+        && !from_supervisor
+        && let Some(broken_current) = replaced_current
+    {
+        kept::recover_from_broken_current(&host, broken_current);
+    }
     taking_up::again::start(&host);
     host.lifecycle().taking_up().open();
 

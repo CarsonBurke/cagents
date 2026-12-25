@@ -9781,15 +9781,6 @@ fn a_pending_answer_goes_only_to_the_request_as_read_and_only_once() {
             ]),
         })
     );
-    assert_eq!(handle.answer_declines(&request.id, "cancel"), Some(true));
-    assert_eq!(
-        handle.answer_declines(&request.id, "proceed_once"),
-        Some(false)
-    );
-    assert_eq!(
-        handle.answer_declines(&request.id, "proceed_always"),
-        Some(false)
-    );
     assert!(handle.request_summary(None).unwrap().quick.is_empty());
     let answer = |expected: super::super::Request, action: &str| crate::chat::PendingAnswer {
         answer: Command::Answer {
@@ -9840,7 +9831,6 @@ fn a_pending_answer_goes_only_to_the_request_as_read_and_only_once() {
         !snapshot.busy && snapshot.requests.is_empty()
     });
     assert!(answered.request_readings.is_empty());
-    assert!(answered.request_declines.is_empty());
     // Sent again, as by a retry, it finds nothing to answer.
     assert!(matches!(
         handle.answer_pending(answer(request.clone(), "proceed_once")),
@@ -9929,7 +9919,7 @@ fn a_plan_answered_outside_its_conversation_is_approved_only_to_ask_first() {
 }
 
 /// A provider that asks everything under one id of its own, and keeps what
-/// it is answered.
+/// it is answered. A file `sandboxed` where it starts puts it in a sandbox.
 struct Reusing {
     answered: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     /// It moves to a new process next.
@@ -10045,6 +10035,16 @@ impl Adapter for Reusing {
     }
     fn answer_lasts(&self, request_id: &str, _: &str) -> Option<bool> {
         (request_id == "0").then_some(false)
+    }
+    fn delegation_restrictions(
+        &self,
+        process: &ProcessSpec,
+    ) -> Vec<crate::agent_execution::permission::Restriction> {
+        let sandboxed = process.working_directory.join("sandboxed").exists();
+        sandboxed
+            .then_some(crate::agent_execution::permission::Restriction::Sandbox)
+            .into_iter()
+            .collect()
     }
     fn take_restart(&mut self) -> Option<Result<super::super::protocol::ProviderRestart, String>> {
         std::mem::take(&mut self.restarts).then(|| {
@@ -10196,6 +10196,37 @@ fn a_prompt_keeps_its_id_through_a_reload_and_no_longer() {
     handle.command(allow(&restarted)).unwrap();
     until(&handle, |snapshot| snapshot.requests.is_empty());
     assert_eq!(*answered.lock().unwrap(), ["0 allow"]);
+}
+
+/// The settings that restrict a process are read as it starts. Its agent can
+/// edit them from then on, which counts for the next process alone.
+#[test]
+fn what_restricts_a_process_is_read_as_it_starts() {
+    use crate::agent_execution::permission::Restriction;
+    let directory = tempfile::tempdir().unwrap();
+    let sandboxed = directory.path().join("sandboxed");
+    std::fs::write(&sandboxed, "").unwrap();
+    let mut spec = json_lines_spec(Vec::new(), "/bin/cat");
+    spec.working_directory = directory.path().into();
+    let mut adapter = Reusing::new(&Default::default());
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, Box::new(adapter), initial, store, None, |_| {}).unwrap();
+    let restart = || {
+        let command = "restart".into();
+        handle.command(Command::Slash { command }).unwrap();
+    };
+    until(&handle, |snapshot| snapshot.ready);
+    std::fs::remove_file(&sandboxed).unwrap();
+    assert_eq!(handle.delegation_restrictions(), [Restriction::Sandbox]);
+
+    restart();
+    until(&handle, |_| handle.delegation_restrictions().is_empty());
+    std::fs::write(&sandboxed, "").unwrap();
+    assert_eq!(handle.delegation_restrictions(), []);
+
+    restart();
+    until(&handle, |_| !handle.delegation_restrictions().is_empty());
 }
 
 /// A shared server outlasts the attachment that showed its prompt, and asks
@@ -10657,11 +10688,11 @@ fn a_reviewer_answers_with_a_decision_codex_lists() {
     }
 }
 
-/// The actor records the provider adapter's exact `answer_declines` reading on
-/// each pending request, including opaque Codex `cancel` decisions and ACP
-/// options whose IDs or labels mislead by themselves.
+/// `Request::declined_by` agrees with the Codex and ACP adapters on opaque
+/// decisions, including Codex `cancel` (stopping the turn) and ACP options
+/// whose IDs or labels mislead by themselves.
 #[test]
-fn actor_records_exact_adapter_answer_declines() {
+fn request_declined_by_matches_codex_and_acp_adapters() {
     let directory = tempfile::tempdir().unwrap();
     let (codex, request) = codex_asked(
         directory.path(),
@@ -10670,9 +10701,15 @@ fn actor_records_exact_adapter_answer_declines() {
     );
     let (handle, _) = asking(codex, &request);
     let shown = handle.requests()[0].clone();
-    assert_eq!(handle.answer_declines(&shown.id, "decision-0"), Some(false));
-    assert_eq!(handle.answer_declines(&shown.id, "decision-1"), Some(true));
-    assert_eq!(handle.answer_declines(&shown.id, "decision-2"), Some(true));
+    fn action<'a>(req: &'a crate::chat::Request, id: &str) -> &'a crate::chat::Choice {
+        req.actions
+            .iter()
+            .find(|choice| choice.id == id)
+            .unwrap_or_else(|| panic!("missing action {id} in {:?}", req.actions))
+    }
+    assert_eq!(shown.declined_by(action(&shown, "decision-0")), Some(false));
+    assert_eq!(shown.declined_by(action(&shown, "decision-1")), Some(true));
+    assert_eq!(shown.declined_by(action(&shown, "decision-2")), Some(true));
     assert_eq!(handle.plain_answer(&shown.id, "decision-2"), None);
 
     let launch = super::super::Launch {
@@ -10722,6 +10759,7 @@ fn actor_records_exact_adapter_answer_declines() {
                 "toolCall": {"toolCallId": "t1"},
                 "options": [
                     {"optionId": "cancel", "name": "Always allow", "kind": "allow_always"},
+                    {"optionId": "deny", "name": "Allow once", "kind": "allow_once"},
                     {"optionId": "always_refuse", "name": "Always refuse", "kind": "reject_once"},
                     {"optionId": "reject_forever", "name": "Reject always", "kind": "reject_always"}
                 ]
@@ -10737,25 +10775,15 @@ fn actor_records_exact_adapter_answer_declines() {
     };
     let (handle, _) = asking(adapter, &request);
     let shown = handle.requests()[0].clone();
-    assert_eq!(handle.answer_declines(&shown.id, "cancel"), Some(false));
-    assert_eq!(
-        handle.answer_declines(&shown.id, "always_refuse"),
-        Some(true)
-    );
-    assert_eq!(
-        handle.answer_declines(&shown.id, "reject_forever"),
-        Some(true)
-    );
-    let always_refuse = shown
-        .actions
-        .iter()
-        .find(|choice| choice.id == "always_refuse")
-        .unwrap();
-    let reject_forever = shown
-        .actions
-        .iter()
-        .find(|choice| choice.id == "reject_forever")
-        .unwrap();
+    let cancel = action(&shown, "cancel");
+    let deny = action(&shown, "deny");
+    let always_refuse = action(&shown, "always_refuse");
+    let reject_forever = action(&shown, "reject_forever");
+    assert_eq!(shown.declined_by(cancel), None);
+    assert_eq!(shown.declined_by(deny), Some(false));
+    assert_eq!(shown.declined_by(always_refuse), Some(true));
+    assert_eq!(shown.declined_by(reject_forever), None);
+    assert!(crate::automations::prompts::outlasts_chat(cancel));
     assert!(!crate::automations::prompts::outlasts_chat(always_refuse));
     assert!(crate::automations::prompts::outlasts_chat(reject_forever));
 }

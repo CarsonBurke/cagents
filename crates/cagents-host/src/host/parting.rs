@@ -220,7 +220,7 @@ pub(super) fn let_go(host: &SharedHost) -> LetGo {
 
     // Before they hear the last word, after which they leave.
     let connected = host.client_standing().connected_pids();
-    let (deliveries, terminals, mut sessions, ending) = {
+    let (deliveries, terminals, chats, mut sessions, ending) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         let deliveries: Vec<_> = state.clients.values().cloned().collect();
         let terminals: Vec<TerminalHandle> = state
@@ -229,12 +229,18 @@ pub(super) fn let_go(host: &SharedHost) -> LetGo {
             .map(|record| record.handle.clone())
             .filter(|handle| !handle.is_completed())
             .collect();
+        let chats: Vec<_> = state.chats.values().map(|chat| chat.handle()).collect();
         let sessions = held_sessions(&state);
-        (deliveries, terminals, sessions, ending_chats(&state))
+        (deliveries, terminals, chats, sessions, ending_chats(&state))
     };
     let modes = (!ending.is_empty()).then(|| save_modes(host, ending));
     for delivery in &deliveries {
         delivery.part(host.proof());
+    }
+    // Requests still waiting to admit an input to a retained helper must fail
+    // cleanly within `ARRIVING` so their client hears that nothing was sent.
+    for chat in &chats {
+        chat.stop_waiting_for_input();
     }
     stop_reading_output();
     if host.lifecycle().taking_up().awaiting().is_some() {

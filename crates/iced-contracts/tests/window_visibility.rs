@@ -81,6 +81,32 @@ fn a_withheld_window_draws_nothing_until_shown_and_appears_with_its_first_frame(
 }
 
 #[test]
+fn x11_withheld_window_notifies_presented_when_hidden_or_occluded() {
+    // Hidden before the withheld first frame presents: no post-map frame will
+    // run, so frame::presented must fire immediately.
+    let mut hidden_before_map = Visibility::default();
+    hidden_before_map.withhold();
+    let _ = hidden_before_map.set_hidden(true);
+    assert!(!hidden_before_map.notifies_when_obscured());
+    assert!(hidden_before_map.show());
+    let appears = hidden_before_map.presented();
+    assert!(appears);
+    assert!(hidden_before_map.notifies_presented(appears, true));
+
+    // Mapped normally on X11, then reported hidden (minimized or on another
+    // workspace) before the post-map frame draws: notifies_when_obscured must
+    // release after_next waiters.
+    let mut hidden_after_map = Visibility::default();
+    hidden_after_map.withhold();
+    assert!(hidden_after_map.show());
+    let appears = hidden_after_map.presented();
+    assert!(appears);
+    assert!(!hidden_after_map.notifies_presented(appears, true));
+    assert!(!hidden_after_map.set_hidden(true));
+    assert!(hidden_after_map.notifies_when_obscured());
+}
+
+#[test]
 fn a_window_hidden_before_its_first_frame_does_not_appear_with_it() {
     let mut visibility = Visibility::default();
     visibility.withhold();

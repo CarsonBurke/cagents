@@ -635,6 +635,7 @@ mod tests {
             execution_environment: None,
             execution_recipe: None,
             archived_history: None,
+            launched_ceiling: None,
         };
         crate::terminal::holder::cleanup::publish_in(&holders, &record, &recovery).unwrap();
 

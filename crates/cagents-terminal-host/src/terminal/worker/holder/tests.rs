@@ -1186,6 +1186,12 @@ fn a_holder_whose_daemon_vanishes_releases_itself() {
     wait_gone(root);
 }
 
+/// What a Claude terminal in `mode` was allowed when it started.
+fn launched_in(mode: &str) -> Option<crate::agent_execution::permission::LaunchedCeiling> {
+    use crate::agent_execution::permission::Ceiling;
+    Some((&Ceiling::confirmed(crate::agent::Provider::Claude, Some(mode))).into())
+}
+
 #[test]
 fn registered_holder_survives_sigkill_and_repeated_adoption_without_restarting_root() {
     const CHILD: &str = "CAGENTS_HOLDER_CRASH_FIXTURE";
@@ -1239,6 +1245,7 @@ fn registered_holder_survives_sigkill_and_repeated_adoption_without_restarting_r
             execution_environment: None,
             execution_recipe: None,
             archived_history: None,
+            launched_ceiling: launched_in("plan"),
         };
         let (exits, _exited) = crossbeam_channel::bounded(1);
         assert!(
@@ -1361,6 +1368,9 @@ fn registered_holder_survives_sigkill_and_repeated_adoption_without_restarting_r
     let (mut recovery, screen_lost) = inspect(&socket, &record, &replacement).unwrap();
     assert_eq!(screen_lost, cfg!(not(target_os = "linux")));
     assert_eq!((recovery.options.columns, recovery.options.rows), (120, 40));
+    assert_eq!(recovery.launched_ceiling, launched_in("plan"));
+    // A daemon of a version without it takes the terminal over.
+    recovery.launched_ceiling = None;
     let original = recovery.source.clone();
     recovery.previous_sources.push(original.clone());
     recovery.source.continuity = crate::model::TerminalContinuity::DetachedSameBoot {
@@ -1428,8 +1438,12 @@ fn registered_holder_survives_sigkill_and_repeated_adoption_without_restarting_r
     let lease = crate::daemon::HostLease::acquire(&paths, &third).unwrap();
     let (mut next, _) = inspect(&socket, &record, &third).unwrap();
     assert_eq!(next.previous_sources, vec![original.clone()]);
+    assert_eq!(next.launched_ceiling, launched_in("plan"));
     let (current_only, _) = inspect_current(&socket, &record, &third).unwrap();
     assert_eq!(current_only.source, next.source);
+    assert_eq!(current_only.launched_ceiling, next.launched_ceiling);
+    // One that makes more of it doesn't change what the terminal started with.
+    next.launched_ceiling = launched_in("bypassPermissions");
     assert!(current_only.previous_sources.is_empty());
     assert!(current_only.relaunches.is_empty());
     next.previous_sources.push(next.source.clone());
@@ -1627,6 +1641,7 @@ fn registered_holder_survives_sigkill_and_repeated_adoption_without_restarting_r
     };
     let _lease = crate::daemon::HostLease::acquire(&paths, &final_proof).unwrap();
     let (mut completed, _) = inspect(&socket, &record, &final_proof).unwrap();
+    assert_eq!(completed.launched_ceiling, launched_in("plan"));
     completed.previous_sources.push(completed.source.clone());
     completed.source.continuity = crate::model::TerminalContinuity::DetachedSameBoot {
         host_session_id: final_proof.host_session_id.clone(),
@@ -1701,6 +1716,7 @@ fn registered_holder_survives_sigkill_and_repeated_adoption_without_restarting_r
         execution_environment: None,
         execution_recipe: None,
         archived_history: None,
+        launched_ceiling: None,
     };
     let (exits, _exited) = crossbeam_channel::bounded(1);
     let mut held = spawn_recoverable(
@@ -2152,6 +2168,7 @@ fn cached_inspection_is_one_shot_and_invalidates_on_mismatch_or_terminal() {
         execution_environment: None,
         execution_recipe: None,
         archived_history: None,
+        launched_ceiling: None,
     };
 
     // Exact match returns once and consumes the cached entry.
@@ -2218,6 +2235,7 @@ fn a_lineage_told_with_less_is_still_the_same() {
         execution_environment: None,
         execution_recipe: None,
         archived_history: None,
+        launched_ceiling: None,
     };
     let second = crate::model::TerminalSession {
         continuity: owned("second"),

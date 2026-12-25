@@ -51,7 +51,7 @@ mod terms;
 pub use confirmed::ThreadPolicy;
 #[cfg(test)]
 pub(crate) use resume_settings::answer_until_resume;
-pub use resume_settings::{RecordedMode, recorded_mode, unrecorded_since};
+pub(super) use resume_settings::{recorded_mode, unrecorded_since};
 
 /// The Codex configuration key for a thread's reasoning effort. A launch
 /// recipe names it as `--config model_reasoning_effort=<effort>`, the way the
@@ -560,8 +560,10 @@ fn require_owned_listener_path(socket: &std::path::Path) -> Result<(), super::Se
 
 /// Only authenticated holder recovery supplies this identity. The runtime
 /// additionally verifies the exact retained app-server peer before initialize.
+/// `project` is what the conversation's project holds it to, if to anything.
 pub fn create_restored_for_start(
     recovery: &crate::chat::native_holder::Recovery,
+    project: Option<crate::project_trust::CodexTrust>,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
     let confirmed = recovery
         .server_identity
@@ -570,7 +572,11 @@ pub fn create_restored_for_start(
     if recovery.server_process.is_none() {
         return Err("Missing retained app-server process identity".into());
     }
-    create_inner(&recovery.source.launch, None, Some(confirmed), None)
+    let (spec, mut adapter) = create_inner(&recovery.source.launch, None, Some(confirmed), None)?;
+    if let Some(project) = project {
+        adapter.trust_project(project);
+    }
+    Ok((spec, adapter))
 }
 
 fn create_inner(
