@@ -50,6 +50,9 @@ pub(super) struct DeviceNotices {
     /// identity, and when to take off what no window has claimed of it.
     left: BTreeSet<Uuid>,
     left_due: Option<Instant>,
+    /// What of it was taken off. Its window may still be open, its device out
+    /// of reach, and name it as shown once the device is back.
+    taken_off: BTreeSet<Uuid>,
     /// Windows waiting to hear whether their claim is on the desktop.
     waiting: Vec<(ClientId, Sender<Outcome>)>,
 }
@@ -96,7 +99,7 @@ fn desktop_id(device: &str, target: &Target) -> Uuid {
 
 impl DeviceNotices {
     /// Replaces what `client` shows. `posted` names the notices an earlier
-    /// daemon already put on this desktop.
+    /// daemon already put on this desktop; those taken off since show again.
     pub(super) fn claim(
         &mut self,
         client: ClientId,
@@ -104,14 +107,13 @@ impl DeviceNotices {
         posted: &[Uuid],
     ) -> Receiver<Outcome> {
         for (notice, event) in &claim.notices {
-            if posted.contains(notice) {
-                self.posted
-                    .entry(desktop_id(&claim.device, &event.target))
-                    .or_insert_with(|| Posted {
-                        notice: *notice,
-                        window: claim.window.clone(),
-                        quotes: None,
-                    });
+            let id = desktop_id(&claim.device, &event.target);
+            if posted.contains(notice) && !self.taken_off.contains(&id) {
+                self.posted.entry(id).or_insert_with(|| Posted {
+                    notice: *notice,
+                    window: claim.window.clone(),
+                    quotes: None,
+                });
             }
         }
         self.claims.insert(client, claim);
@@ -267,11 +269,16 @@ pub(super) async fn carry_out(
 
 impl DeviceNotices {
     pub(super) fn note(&mut self, id: Uuid, posted: Option<Posted>) {
-        self.left.remove(&id);
-        match posted {
-            Some(posted) => self.posted.insert(id, posted),
-            None => self.posted.remove(&id),
-        };
+        let left = self.left.remove(&id);
+        if let Some(posted) = posted {
+            self.taken_off.remove(&id);
+            self.posted.insert(id, posted);
+        } else {
+            self.posted.remove(&id);
+            if left {
+                self.taken_off.insert(id);
+            }
+        }
     }
 }
 
@@ -459,6 +466,33 @@ mod tests {
         assert!(notices.forget(WINDOW));
         assert_eq!(settle(&mut notices, &policy, &own).remove, [shown]);
         assert!(!notices.has_stale());
+    }
+
+    /// A window can't claim for a device it doesn't reach, and names what the
+    /// last daemon showed once it does.
+    #[test]
+    fn a_notice_taken_off_while_its_device_was_away_shows_again() {
+        let policy = Preferences::default();
+        let own = Snapshot::default();
+        let kept = (
+            Uuid::new_v4(),
+            event(Target::Session(TerminalId::new()), Kind::Waiting),
+        );
+        let shown = desktop_id("build-host", &kept.1.target);
+        let mut notices = DeviceNotices::default();
+        notices.left_behind([shown].into(), Instant::now());
+        assert_eq!(settle(&mut notices, &policy, &own).remove, [shown]);
+
+        let mut back = || {
+            drop(notices.claim(
+                WINDOW,
+                claim("build-host", std::slice::from_ref(&kept)),
+                &[kept.0],
+            ));
+            settle(&mut notices, &policy, &own).post.len()
+        };
+        assert_eq!(back(), 1);
+        assert_eq!(back(), 0, "it shows already");
     }
 
     #[test]
