@@ -1295,6 +1295,16 @@ impl RemoteActor {
             thread::sleep(Duration::from_millis(10));
         }
     }
+    pub(in crate::chat::runtime) fn awaits_close(&self) -> bool {
+        self.state().completed
+            && self
+                .0
+                .final_snapshot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_none()
+            && self.0.identity.record.holder.is_current()
+    }
     pub(crate) fn decide_detached_work(&self, detached: DetachedWork) {
         self.0
             .spare_detached

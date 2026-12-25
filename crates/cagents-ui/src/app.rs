@@ -35,8 +35,8 @@ use crate::model::TerminalExit;
 #[cfg(test)]
 use cagents_terminal_client::HostedTerminalHandle;
 use cagents_terminal_client::TerminalSurface;
+use cagents_ui_kit::command_text;
 use cagents_ui_terminal::TerminalWidget;
-use cagents_ui_transcript::command_text;
 mod computer_wake;
 mod context_sections;
 mod daemon_health_ui;
@@ -209,6 +209,7 @@ mod update_ui;
 mod work_ui;
 mod workspace_model_sync;
 mod worktrees_pane;
+use workspace_model_sync::LeavingBy;
 #[cfg(test)]
 use workspace_model_sync::{TestModelRequests, test_model_channel};
 mod slots;
@@ -759,8 +760,13 @@ impl Cagents {
     fn focus_strip_card(&mut self, id: CardId) -> Task<Message> {
         match self.workspace.focus(id) {
             Ok(update) => {
-                let claim =
-                    self.open_automation_pane_for_input(id, || automation_pane::Interaction::Read);
+                // Nobody means to read or type in a pane they didn't ask for.
+                let claim = if self.shows_unasked().is_some() {
+                    None
+                } else {
+                    self.input_focus.arriving = None;
+                    self.open_automation_pane_for_input(id, || automation_pane::Interaction::Read)
+                };
                 // The toolbar holds the keyboard while an offscreen pane
                 // travels into view. Its eventual handoff can only take the
                 // keyboard from there, even if a model reply mounts the pane.
@@ -866,7 +872,7 @@ impl Cagents {
         self.acknowledge_active_pane()
     }
 
-    fn bootstrap(strict: bool) -> Result<Bootstrap, String> {
+    fn bootstrap(strict: bool, repair: bool) -> Result<Bootstrap, String> {
         // Publish the stopped-pane display index before shared views arrive.
         if let Err(error) = crate::upgrade::floor::load() {
             tracing::warn!(%error, "Stopped update panes could not be indexed at startup");
@@ -917,6 +923,11 @@ impl Cagents {
             crate::device::offer_local_identity();
         }
         let default_database_path = SessionRuntime::default_database_path().ok();
+        let opened = if repair {
+            SessionRuntime::open_or_repair_default()
+        } else {
+            SessionRuntime::open_default()
+        };
         let (
             session,
             restored,
@@ -925,7 +936,8 @@ impl Cagents {
             save_health,
             restore_warnings,
             unread_device_layouts,
-        ) = match SessionRuntime::open_default() {
+            damaged_copy,
+        ) = match opened {
             Ok((mut session, restored)) => {
                 let (projects, worktrees) = session.take_catalog();
                 let save_health = SaveHealthState::new(session.database_path().to_owned());
@@ -954,6 +966,7 @@ impl Cagents {
                 }
                 let warnings = session.restore_warnings().to_vec();
                 let unread_device_layouts = session.unread_device_layouts();
+                let damaged_copy = session.damaged_copy().map(Path::to_owned);
                 (
                     Some(session),
                     restored,
@@ -962,12 +975,14 @@ impl Cagents {
                     Some(save_health),
                     warnings,
                     unread_device_layouts,
+                    damaged_copy,
                 )
             }
             Err(error) => {
                 if strict {
                     return Err(format!("could not restore this window: {error}"));
                 }
+                tracing::error!(%error, "this window's saved state could not be opened");
                 let save_health = SaveHealthState::writer_unavailable(default_database_path);
                 (
                     None,
@@ -977,6 +992,7 @@ impl Cagents {
                     Some(save_health),
                     Vec::new(),
                     0,
+                    None,
                 )
             }
         };
@@ -995,11 +1011,14 @@ impl Cagents {
             save_health,
             restore_warnings,
             unread_device_layouts,
+            damaged_copy,
             settings_problem,
         })
     }
 
-    pub fn load_startup(first_frame_probe: bool) -> Result<Startup, String> {
+    /// `repair` is whether to replace a damaged database of the window, rather
+    /// than fail to open it.
+    pub fn load_startup(first_frame_probe: bool, repair: bool) -> Result<Startup, String> {
         #[cfg(feature = "latency-harness")]
         if crate::latency_fixture::Fixture::from_env().is_some() {
             return Ok(Startup {
@@ -1010,7 +1029,7 @@ impl Cagents {
             });
         }
         let strict = first_frame_probe || instance::ui_launch_handshake_requested();
-        let mut bootstrap = Self::bootstrap(strict)?;
+        let mut bootstrap = Self::bootstrap(strict, repair)?;
         let view = bootstrap
             .session
             .as_ref()
@@ -1525,6 +1544,7 @@ impl Application for Cagents {
             save_health,
             restore_warnings,
             unread_device_layouts,
+            damaged_copy,
             settings_problem,
         } = startup.bootstrap;
         reconcile_restored_projects(&mut projects, &mut worktrees, &durable.project_order);
@@ -1854,6 +1874,9 @@ impl Application for Cagents {
             input_focus: keyboard_focus::State::default(),
             reported_title_save: ReportedTitleSave::default(),
         };
+        if let Some(kept) = damaged_copy {
+            app.notices.record(damaged_window_notice(&kept));
+        }
         // One notice per lost card, not a single joined line, so distinct
         // failures stay distinct. The alternative this replaces was losing
         // cards with no diagnostic anywhere in the UI.
@@ -2184,6 +2207,17 @@ impl Application for Cagents {
                 .then_some(Message::NotificationUi(notification_ui::Action::Used))
             }));
         }
+        if self.has_landing() {
+            // Wherever it lands: what is typed next isn't for the lost pane.
+            subscriptions.push(event::listen_with(|event, _, _| {
+                matches!(
+                    event,
+                    iced::Event::Mouse(iced::mouse::Event::ButtonPressed(_))
+                        | iced::Event::Touch(iced::touch::Event::FingerPressed { .. })
+                )
+                .then_some(Message::Landing(keyboard_focus::LandingEvent::Pressed))
+            }));
+        }
         subscriptions.extend(self.device_health_subscription());
         subscriptions.extend(part!("device mirrors", self.device_mirror_subscription()));
         if let Some(session) = &self.session {
@@ -2500,8 +2534,12 @@ impl Application for Cagents {
         // Every press in the window, so that a popover dismissed by a press
         // its own surface never saw, such as on its toggle, still knows
         // whether the reader is on the keyboard: see `return_focus`.
+        let quick_chat_keys = self.quick_chat_keys();
+        let keys_without_a_pane = self.keys_without_a_pane();
         let surface = crate::interaction::window_input_reporting_steps(
-            crate::interaction::window_key(crate::ui_trace::root(surface), self.quick_chat_keys()),
+            crate::interaction::window_key(crate::ui_trace::root(surface), move |event| {
+                quick_chat_keys(event).or_else(|| keys_without_a_pane(event))
+            }),
             self.core.keyboard_nav() && !self.modal_is_open(),
             Message::FocusStepped,
         );
@@ -2642,6 +2680,7 @@ impl Application for Cagents {
             task
         };
         self.cancel_stale_terminal_transfers();
+        self.cancel_stale_device_opens();
         // An agent can come to wait, or be answered, without owing the
         // projection that names the window.
         let task = match self.sync_waiting_in_title() {
@@ -2662,6 +2701,7 @@ impl Application for Cagents {
         };
         self.sync_refresh_reconciliation_deadline();
         self.attention_scope_changed = enclosing_scope_changed;
+        self.note_shell();
         key_filter::publish(self.key_interest());
         if key_arrived {
             // After the publish, so the filter reads this key's effect.

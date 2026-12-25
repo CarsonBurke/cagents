@@ -982,7 +982,7 @@ fn command_line(input: &Value) -> Option<(String, &'static [&'static str])> {
     const NONE: &[&str] = &[];
     fn words(argv: &[Value]) -> Option<String> {
         argv.iter()
-            .map(|word| word.as_str().map(crate::pull_request_signals::shell_quote))
+            .map(|word| word.as_str().map(crate::process::shell_quote))
             .collect::<Option<Vec<_>>>()
             .map(|words| words.join(" "))
     }

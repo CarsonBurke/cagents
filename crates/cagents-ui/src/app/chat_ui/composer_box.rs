@@ -338,7 +338,7 @@ impl Cagents {
         self.dismiss_chat_picker();
         // Nobody sees any more that it listens.
         if let Some(session) = self.dictation_listening(target) {
-            self.dictation_stop(target, session, None);
+            self.dictation_stop(session, None);
         }
         self.quick_chat.shown = false;
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
@@ -403,7 +403,7 @@ impl Cagents {
             }
         }
         if let Some(target) = self.quick_chat_target()
-            && self.quick_chat_holds_something(target)
+            && !self.chat_draft_is_empty(target.card)
         {
             return Ok((target, Task::none()));
         }
@@ -430,13 +430,6 @@ impl Cagents {
         let opened = self.open_quick_chat_draft(CardId::new(), session);
         let target = self.quick_chat_target().ok_or_else(Task::none)?;
         Ok((target, opened))
-    }
-
-    fn quick_chat_holds_something(&self, target: Target) -> bool {
-        !self.chat_draft_is_empty(target.card)
-            || self
-                .chat_runtime(target)
-                .is_some_and(|runtime| runtime.attachment_inserts.count() != 0)
     }
 
     fn open_quick_chat_draft(&mut self, card: CardId, session: chat::Session) -> Task<Message> {
@@ -491,6 +484,7 @@ impl Cagents {
             return None;
         };
         let target = runtime.target;
+        let mode = runtime.picked_mode();
         let directory = runtime.session.launch.recipe.working_directory.clone();
         let session = self.redraft_in(target, directory).ok()?;
         // The sidebar loses its row.
@@ -501,10 +495,14 @@ impl Cagents {
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&source) {
             runtime.replace_draft(text_editor::Content::new());
             runtime.replace_attachments(Vec::new());
+            runtime.attachment_inserts.unsent = None;
         }
         let card = CardId::new();
         self.move_chat_draft(source, card);
         let opened = self.open_quick_chat_draft(card, session);
+        if let Some(CardRuntime::Chat(moved)) = self.cards.get_mut(&card) {
+            moved.carry_picked_mode(mode);
+        }
         let closed = self.let_moved_chat_go(source);
         self.persist();
         self.say_in_chat(card, reason);
@@ -519,8 +517,7 @@ impl Cagents {
         };
         if !runtime.is_draft()
             || !runtime.composer_has_draft()
-            || self.chat_ui.routing_sends.contains_key(&runtime.target)
-            || self.chat_ui.capacity_routes.contains_key(&runtime.target)
+            || runtime.send_under_way()
             || self.chat_start_pending(card)
         {
             return None;
@@ -528,13 +525,25 @@ impl Cagents {
         runtime
             .error
             .as_deref()
-            .or_else(|| {
-                runtime
-                    .send_was_declined()
-                    .then(|| runtime.composer_note())
-                    .flatten()
-            })
+            .or_else(|| runtime.declined_send_note())
             .map(str::to_owned)
+    }
+
+    /// Why the message last sent from `card` is still in its composer, and
+    /// whether that kept its chat from starting.
+    pub(in crate::app) fn refused_send_reason(&self, card: CardId) -> Option<(bool, String)> {
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
+            return None;
+        };
+        let starts = runtime.is_draft();
+        let reason = if let Some(caption) = runtime.attachment_inserts.kept_send_caption() {
+            caption
+        } else if starts {
+            return Some((starts, self.refused_start_reason(card)?));
+        } else {
+            runtime.declined_send_note()?.to_owned()
+        };
+        (!runtime.send_under_way() && !self.chat_start_pending(card)).then_some((starts, reason))
     }
 
     /// The folder a chat about where the person is starts in: the main
