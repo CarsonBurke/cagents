@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// Why a command sent to a chat whose provider ended is refused.
+const PROCESS_ENDED: &str = "Provider process exited; explicitly recover the exact session";
+
 impl LocalHandle {
     #[cfg(test)]
     pub(super) fn idle_frame_buffer_capacity(&self) -> usize {
@@ -593,6 +596,13 @@ impl LocalHandle {
                     worked
                 };
                 draining.store(true, Ordering::Release);
+                // Those it never took up certainly did nothing, so they are
+                // refused too: their senders may give them again.
+                actor.refuse_queued(if cancelled {
+                    "Chat is closing"
+                } else {
+                    PROCESS_ENDED
+                });
                 let held = actor.native_holder.as_ref().filter(|_| !cancelled);
                 let memory = held.is_some_and(Holder::memory_exit);
                 let exit = held.and_then(Holder::provider_exit);
@@ -1225,9 +1235,7 @@ impl LocalHandle {
         command: ActorCommand,
     ) -> Result<delivery::Reply, Rejection> {
         if self.is_completed() || self.0.draining.load(Ordering::Acquire) {
-            return Err(Rejection::Refused(
-                "Provider process exited; explicitly recover the exact session".into(),
-            ));
+            return Err(Rejection::Refused(PROCESS_ENDED.into()));
         }
         if self.0.stop.load(Ordering::Acquire) {
             return Err(Rejection::Refused("Chat is closing".into()));
@@ -1521,6 +1529,15 @@ impl LocalHandle {
         let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
         self.0.observe_next.store(true, Ordering::Release);
         state.generation
+    }
+    /// See [`super::Handle::continue_from`]. What was presented so far is no
+    /// base for changes: a reader of the actor before this one can hold a
+    /// generation of the same number.
+    pub(super) fn continue_from(&self, generation: u64) {
+        let mut store = self.0.store.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.generation = state.generation.max(generation).saturating_add(1);
+        store.presented_generation = None;
     }
     pub(crate) fn file_query(
         &self,

@@ -71,7 +71,9 @@ pub(in crate::host) mod network;
 mod waits;
 pub(in crate::host) use automation::{Routed, route};
 use waits::{After, Begin, Followed};
-pub(in crate::host) use waits::{choosing_mode, plan, settings_chosen, waits_for_usage_until};
+pub(in crate::host) use waits::{
+    choosing_mode, plan, saved_limit, settings_chosen, waits_for_usage_until,
+};
 
 /// How old a stop may be and still be carried on where nobody was told that
 /// it will be. After longer, starting work again by itself would surprise the
@@ -1946,7 +1948,8 @@ impl<'a> Attempt<'a> {
                 .control_gate,
         );
         let Some(shared) = gate.shared_or_exit() else {
-            return Err(Outcome::after(After::Stays).into());
+            // The next daemon goes on with it.
+            return Err(Outcome::after(After::Look).into());
         };
         if crate::host::client::ensure_control_open(self.host).is_err()
             || mailbox::defers_for_update(self.host)
@@ -2061,6 +2064,10 @@ impl<'a> Attempt<'a> {
         tracing::warn!(%chat, error = %failure, "a limited conversation stopped on its way to another account; reopening it where it was");
         if self.during(|moving| moving.closed) {
             return Err(Outcome::after(After::Over).into());
+        }
+        if self.wait.automation.is_some() {
+            // Nobody else would have it go on.
+            return Err(Outcome::after(After::Closed).into());
         }
         if self.wait.run.is_some() {
             // The queue behind it, or its owner's next prompt, reopens it.

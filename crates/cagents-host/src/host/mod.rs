@@ -1131,6 +1131,22 @@ fn open_chat_deliveries(
 #[cfg(target_os = "linux")]
 mod workspace_reopen;
 
+/// Reads all of the registry once, when the start's own work is done: a fault
+/// of the disk can lie for long where nothing reads.
+fn look_for_registry_damage() {
+    let looked = std::thread::Builder::new()
+        .name("cagents-registry-check".into())
+        .spawn(|| {
+            std::thread::sleep(Duration::from_secs(60));
+            if let Err(error) = model::Registry::look_for_damage() {
+                tracing::warn!(%error, "the workspace registry could not be checked for damage");
+            }
+        });
+    if let Err(error) = looked {
+        tracing::warn!(%error, "the workspace registry is not checked for damage");
+    }
+}
+
 fn workspace_reopening(_host: &SharedHost) -> bool {
     #[cfg(target_os = "linux")]
     {
@@ -1150,7 +1166,13 @@ fn open_workspace(
     require_durable_workspace: bool,
     managed_candidate: bool,
 ) -> io::Result<(state::WorkspaceConnections, bool)> {
-    let mut registry = model::Registry::open().map_err(|error| {
+    // An update or its way back needs the registry as it was left.
+    let opened = if require_durable_workspace || managed_candidate {
+        model::Registry::open()
+    } else {
+        model::Registry::open_or_repair()
+    };
+    let mut registry = opened.map_err(|error| {
         io::Error::other(format!("Cannot reopen the shared workspace model: {error}"))
     })?;
     match crate::agent_execution::concurrency::Setting::configured() {
@@ -1367,6 +1389,7 @@ fn initialize_serving_host(
         }
     };
     collect_transcript_caches(&paths.directory);
+    look_for_registry_damage();
     // There can be thousands, and nothing waits for them.
     let swept = std::thread::Builder::new()
         .name("cagents-codex-temp".into())
