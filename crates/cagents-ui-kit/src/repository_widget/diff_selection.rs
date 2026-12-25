@@ -802,6 +802,12 @@ impl RepositoryRuntime {
             && self.source_surface == SourceSurface::Diff
             && self.basis_resolution.is_none()
             && self.current_disk_comparison().is_none()
+            && self.working_diff_failure().is_none()
+            // An error has its Retry in the pane.
+            && !matches!(
+                self.displayed_diff_state(),
+                Some(DiffState::Ready(RenderedDiff::Error(_), _))
+            )
             && self
                 .diff_model()
                 .is_none_or(|model| model.hidden_whitespace() == 0);
