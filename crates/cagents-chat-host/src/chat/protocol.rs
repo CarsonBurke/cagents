@@ -20,12 +20,14 @@ mod file_references;
 mod image_references;
 pub mod omp;
 mod protobuf;
+mod recorded_mode;
 mod saved;
 mod saved_plan;
 mod spill;
 mod terminal_output;
 
 pub use acp::AntigravityTranscriptHome;
+pub use recorded_mode::{RecordedMode, recorded_mode};
 
 #[derive(Default)]
 pub struct HostedTranscriptSessions {
@@ -1100,9 +1102,14 @@ pub trait Adapter: Send {
         false
     }
 
-    /// Enforced launch restrictions the provider's mode does not report
-    /// (for example Antigravity's sandbox, strict review, or permission rules).
-    fn delegation_restrictions(&self) -> Vec<crate::agent_execution::permission::Restriction> {
+    /// What restricts `process`, about to start, that the provider's mode does
+    /// not report, such as Antigravity's sandbox, strict review or permission
+    /// rules, or Claude Code's sandbox. Asked once for each process: the
+    /// settings this may read can be its agent's to edit once it runs.
+    fn delegation_restrictions(
+        &self,
+        _process: &ProcessSpec,
+    ) -> Vec<crate::agent_execution::permission::Restriction> {
         Vec::new()
     }
 
@@ -1160,6 +1167,15 @@ pub trait Adapter: Send {
     /// that take it with the conversation rather than as a launch option.
     /// Called before [`Self::initialize`].
     fn trust_project(&mut self, _trust: crate::project_trust::CodexTrust) {}
+    /// Says that the person's settings were read and turn off neither the
+    /// conversation's project nor one around it. Called before
+    /// [`Self::initialize`].
+    fn project_is_on(&mut self) {}
+    /// What [`Self::trust_project`] left the conversation, for the adapter that
+    /// takes it up from a server that outlives this one.
+    fn project_limits(&self) -> super::native_holder::ProjectLimits {
+        super::native_holder::ProjectLimits::Unrecorded
+    }
     /// Keeps the conversation to `limits`, those of its launch's settings that
     /// come from a project that is off, for a provider whose settings are
     /// replaced once it runs. Called before [`Self::initialize`].
@@ -1186,6 +1202,16 @@ pub trait Adapter: Send {
     /// the turn it is for.
     fn held_stop(&self) -> HeldStop {
         HeldStop::None
+    }
+    /// Whether the turn the last [`Command::Interrupt`] was for has ended. A
+    /// provider that begins turns by itself may be in another by then.
+    fn interrupted_turn_ended(&self) -> bool {
+        false
+    }
+    /// Whether the provider, idle now, is about to begin another turn by itself.
+    /// True only for a moment, so one that never does holds nothing up.
+    fn next_turn_due(&self) -> bool {
+        false
     }
     /// Whether a turn is under way that no interrupt was sent for. A provider
     /// that starts turns by itself can start one as the turn that closing
@@ -1423,6 +1449,12 @@ pub trait Adapter: Send {
     fn busy_only_for_courier(&self) -> bool {
         false
     }
+    /// The conversation is closing. Ends the wait for a prompt that was
+    /// stopped before its turn started, in case it starts after all: closing
+    /// ends the provider, so it no longer can.
+    fn leave_stopped_prompt(&mut self) -> Option<Step> {
+        None
+    }
 
     /// An earlier provider operation can still start work before this
     /// compaction. Recheck at dispatch, since the resident can look idle.
@@ -1654,6 +1686,14 @@ pub fn create_unread_claude(
     settings: Option<claude::ResumeSettings>,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
     claude::create_unread(launch, settings).map(|created| pinned(launch, created))
+}
+
+/// See [`claude::create_anew`].
+pub fn create_claude_anew(
+    launch: &Launch,
+    settings: Option<claude::ResumeSettings>,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
+    claude::create_anew(launch, settings).map(|created| pinned(launch, created))
 }
 
 /// Starts `launch`, where an Antigravity conversation `follows_choice` of a

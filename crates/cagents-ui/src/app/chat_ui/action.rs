@@ -148,6 +148,9 @@ pub enum Action {
     /// and sends the first message that came back for it.
     RetryRefusedView(Target),
     Switch(CardId),
+    /// The daemon ended the Codex a person ran in this terminal, and what
+    /// resumes its conversation; or why it didn't.
+    CodexEnded(CardId, TerminalId, Result<String, chat::StartFailure>),
     Ready(Target, Ready),
     ReopeningReady(Target, Ready),
     ReadyAfterExitedQueue(Target, TerminalId, Arc<Vec<chat::QueuedMessage>>, Ready),
@@ -436,6 +439,9 @@ pub enum Action {
     /// Captured by the rendered surface, independently of later focus changes.
     OpenDocumentFrom(Target, Option<PathBuf>, String),
     OpenChangedFile(Target, PathBuf),
+    /// Opens the edited file that waited for its worktree's changes; see
+    /// [`Cagents::held_edit_due`].
+    OpenHeldEdit,
     ChangedFileResolved(Target, u64, PathBuf, Result<PathBuf, String>),
     OpenImage(Target, RowTarget),
     LoadImage(Target, RowTarget),
@@ -501,6 +507,9 @@ pub enum Action {
     ImageWritten(text_copy::Intent, WriteResult),
     /// The clipboard took text copied from the named control, or didn't.
     TextWritten(text_copy::Intent, Target, text_copy::CopyKey, WriteResult),
+    /// The clipboard took text copied with [`text_copy::copy_saying`], which
+    /// the notice then says in these words, or didn't.
+    CopySaid(text_copy::Intent, String, WriteResult),
     CopyLiteral(String),
     CopySharedCode(Target, Arc<str>),
     CopyQueued(Target, QueueCopy),
@@ -1072,6 +1081,7 @@ impl Action {
             Self::CancelQueued(..) => "CancelQueued",
             Self::RetryRefusedView(..) => "RetryRefusedView",
             Self::Switch(..) => "Switch",
+            Self::CodexEnded(..) => "CodexEnded",
             Self::Ready(..) => "Ready",
             Self::SavedViewOpened(..) => "SavedViewOpened",
             Self::PageWaited(..) => "PageWaited",
@@ -1200,6 +1210,7 @@ impl Action {
             Self::OpenSharedUrl(..) => "OpenSharedUrl",
             Self::OpenDocumentFrom(..) => "OpenDocumentFrom",
             Self::OpenChangedFile(..) => "OpenChangedFile",
+            Self::OpenHeldEdit => "OpenHeldEdit",
             Self::ChangedFileResolved(..) => "ChangedFileResolved",
             Self::OpenImage(..) => "OpenImage",
             Self::LoadImage(..) => "LoadImage",
@@ -1232,6 +1243,7 @@ impl Action {
             Self::ImageCopied(..) => "ImageCopied",
             Self::ImageWritten(..) => "ImageWritten",
             Self::TextWritten(..) => "TextWritten",
+            Self::CopySaid(..) => "CopySaid",
             Self::CopyLiteral(..) => "CopyLiteral",
             Self::CopySharedCode(..) => "CopySharedCode",
             Self::CopyQueued(..) => "CopyQueued",
@@ -1734,6 +1746,7 @@ impl Action {
             | Self::ImageCopied(..)
             | Self::ImageWritten(..)
             | Self::TextWritten(..)
+            | Self::CopySaid(..)
             | Self::LimitWaitRead(..)
             | Self::LimitAnswerLate(..)
             | Self::WaitingWorkRead(..)
@@ -1779,6 +1792,8 @@ impl Action {
             | Self::RequestKeyboard(..)
             | Self::ComposerRests
             | Self::HandoffFinished(..)
+            // Codex has ended by then, or says why it hasn't.
+            | Self::CodexEnded(..)
             | Self::CloseFinished(..)
             | Self::HeldCloseFinished(..)
             | Self::FreshCloseFinished(..)
@@ -1791,6 +1806,8 @@ impl Action {
             | Self::RetryParkedStop(..)
             | Self::HistoryViewportChanged(..)
             | Self::ReadingMoved(..)
+            // The person pressed the edit earlier; this is its wait ending.
+            | Self::OpenHeldEdit
             // Closing what is open is never refused.
             | Self::DismissPicker(..) => false,
         }

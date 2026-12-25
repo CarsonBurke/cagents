@@ -288,6 +288,13 @@ class Environment(unittest.TestCase):
             with patch.object(proof.torture.TortureRun, "env", return_value={"CAGENTS_DAEMON_SUPERVISOR": "off"}):
                 self.assertEqual(run.env(), expected)
 
+    def test_proof_disables_torture_extra_providers_under_full_profile(self):
+        self.assertFalse(proof.Proof.include_extra_providers)
+        run = object.__new__(proof.Proof)
+        run.options = proof.build_parser().parse_args(["--version", "a=/tmp", "--route", "a,a"])
+        self.assertEqual(run.options.profile, "full")
+        self.assertEqual((run.codex_chat_count(), run.acp_chat_count()), (0, 0))
+
 
 class Past(unittest.TestCase):
     def test_the_past_is_copies_of_what_finished_under_ids_of_their_own(self):
@@ -447,6 +454,31 @@ class Others(unittest.TestCase):
         others.seed()
         self.assertEqual(list(others.chats), ["agy-1"])
         self.assertEqual(run.failures, [("chat_did_not_start", "agy-2: no")])
+
+
+class Talked(unittest.TestCase):
+    def run_with(self, talked, silent=()):
+        asked, failures = [], []
+        run = SimpleNamespace(
+            options=SimpleNamespace(talked=talked), chats={"chat-1": {}},
+            others=SimpleNamespace(
+                chats={"agy-1": "agy", "omp-1": "omp"},
+                tell_all=lambda names, *_: {"agy-1": ("a", None), "omp-1": ("o", "no")},
+                wait_for=lambda tokens, event, seconds: asked.append((tokens, event)) or set(silent),
+                fail=lambda kind, detail, kill_index: failures.append((kind, detail, kill_index))),
+            send_all=lambda kind, work, kill_index: {name: "c" for name in work},
+            record_failure=lambda kind, area, detail, kill_index: failures.append((kind, detail, kill_index)))
+        proof.Proof.talk(run)
+        return asked, failures
+
+    def test_every_chat_answers_each_prompt_before_the_next(self):
+        self.assertEqual(self.run_with(0), ([], []))
+        self.assertEqual(self.run_with(2), ([(["a", "c"], "prompt_done")] * 2, [("prompt_refused", "omp-1: no", 0)] * 2))
+
+    def test_a_chat_that_never_answers_ends_it(self):
+        asked, failures = self.run_with(3, silent=["c"])
+        self.assertEqual(len(asked), 1)
+        self.assertEqual(failures[-1], ("prompt_stuck", "no answer within 60 s before the first switch: c", 0))
 
 
 class Modes(unittest.TestCase):
@@ -865,6 +897,16 @@ class Installed(unittest.TestCase):
         self.assertEqual((windows.longest_without_ms(), windows.longest_without_ms("a")), (2000, 4000))
         self.assertEqual(windows.longest_without_ms("never there"), 4100)
 
+    def test_a_version_may_shorten_a_title_its_own_way(self):
+        long = "chat-6 · Initial check for chat-6 [torture-prompt: init steps=2… — cagents"
+        self.assertTrue(proof.same_title(long, "chat-6 · Initial check for chat-6… — cagents"))
+        self.assertTrue(proof.same_title("a", "a"))
+        for other in ("chat-6 — cagents", "chat-5 · Initial check for chat-5… — cagents", "… — cagents", "cagents"):
+            self.assertFalse(proof.same_title(long, other))
+        windows = self.windows()
+        windows.seen = [(0.0, [long]), (1.0, []), (2.0, ["chat-6 · Initial check for chat-6… — cagents"])]
+        self.assertEqual(windows.longest_without_ms(long), 2000)
+
     def test_the_titles_are_the_compositors(self):
         windows = self.windows()
         with socket.socket(socket.AF_UNIX) as server:
@@ -905,6 +947,67 @@ class Trial(unittest.TestCase):
                 run.verify_version()
             self.assertEqual(slept, waited)
         self.assertEqual(found, ["another_version_serves"] * 3)
+
+
+class DarwinProof(unittest.TestCase):
+    def test_darwin_target_installer_prefix_and_allow_runs(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
+            root = Path(folder)
+            (root / ".cagents-fixture-root").touch()
+            source, feed = root / "old", root / "feed"
+            source.mkdir()
+            (feed / "latest/download").mkdir(parents=True)
+            (feed / "latest/download/release-metadata-2.json").write_text('{"version": "0.2.20"}')
+            (source / "cagents-0.2.19-aarch64-apple-darwin.tar.gz").touch()
+            with patch.object(proof.torture.sys, "platform", "darwin"):
+                self.assertEqual(proof.platform_target(), "aarch64-apple-darwin")
+                self.assertEqual(proof.platform_installer(), "install-macos.sh")
+                self.assertEqual(
+                    proof.platform_install_prefix(root),
+                    root / "home/Library/Application Support/cagents-install",
+                )
+                self.assertEqual(proof.installed_versions(source, feed), ("0.2.19", "0.2.20"))
+                run = object.__new__(proof.Proof)
+                run.home = root / "home"
+                run.runtime_subdir = root / "rt/cagents"
+                run.options = SimpleNamespace(chats=4)
+                run.others = SimpleNamespace(chats={})
+                run.allow_runs()
+                limits = run.home / "Library/Application Support/dev.cagents.cagents/agent-concurrency.toml"
+                self.assertTrue(limits.is_file())
+                self.assertIn("total = 24", limits.read_text(encoding="utf-8"))
+        with patch.object(proof.flushes.sys, "platform", "darwin"):
+            reason = proof.flushes.cant_trace()
+            self.assertIsNotNone(reason)
+            self.assertIn("Linux-only", reason)
+
+    def test_point_feed_atomically_switches_feeds_and_parser_validates_flags(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
+            root = Path(folder)
+            for name, ver in (("f1", "0.2.20"), ("f2", "0.2.21")):
+                (root / name / "latest/download").mkdir(parents=True)
+                (root / name / f"download/v{ver}").mkdir(parents=True)
+                (root / name / "latest/download/release-metadata-2.json").write_text(
+                    json.dumps({"version": ver})
+                )
+            active = root / "active-feed"
+            proof.point_feed(active, root / "f1")
+            self.assertEqual(proof.feed_version(active), "0.2.20")
+            proof.point_feed(active, root / "f2")
+            self.assertEqual(proof.feed_version(active), "0.2.21")
+        import contextlib, io
+        with patch.object(proof.torture, "check_caller_authority"), \
+                patch.object(proof.torture.sys, "platform", "darwin"):
+            buf = io.StringIO()
+            with contextlib.redirect_stderr(buf), self.assertRaises(SystemExit) as cm:
+                proof.main(["--install", "/tmp/a", "--feed", "/tmp/b", "--windows"])
+            self.assertEqual(cm.exception.code, 2)
+            self.assertIn("unsupported on macOS", buf.getvalue())
+            buf = io.StringIO()
+            with contextlib.redirect_stderr(buf), self.assertRaises(SystemExit) as cm:
+                proof.main(["--version", "a=/tmp", "--route", "a,a", "--then-feed", "/tmp/c"])
+            self.assertEqual(cm.exception.code, 2)
+            self.assertIn("--then-feed", buf.getvalue())
 
 
 if __name__ == "__main__":

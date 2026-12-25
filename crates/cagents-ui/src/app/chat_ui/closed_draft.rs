@@ -1,6 +1,8 @@
 //! A remote close is proved by canonical view retirement, not by losing a socket.
 use super::*;
 
+const CLOSED_WITH_NOTHING_UNSENT: &str = "Closed in another window. Your chat is kept here.";
+
 pub(in crate::app) fn closed_draft_source_matches(
     source: &chat::Session,
     current: &chat::Session,
@@ -163,18 +165,19 @@ impl Runtime {
     }
 
     pub(super) fn closed_draft_controls(&self, transitioning: bool) -> Element<'_, Message> {
-        let target = self.target;
-        let revision = self.revision;
         let has_text = self.has_unsent_text();
         // A choice or a secret can be all that kept the pane, and neither
         // outlives its question.
-        let kept = if has_text || self.has_unsent_words_or_attachments() {
-            "Closed in another window. Your chat and unsent draft are kept here. Copy the draft into another chat, or discard its text. Attachments remain until you remove them."
-        } else {
-            "Closed in another window. Your chat is kept here."
-        };
+        if !(has_text || self.has_unsent_words_or_attachments()) {
+            return design::body(CLOSED_WITH_NOTHING_UNSENT).into();
+        }
+        let target = self.target;
+        let revision = self.revision;
         widget::column::with_children(vec![
-            design::body(kept).into(),
+            design::body(
+                "Closed in another window. Your chat and unsent draft are kept here. Copy the draft into another chat, or discard its text. Attachments remain until you remove them.",
+            )
+            .into(),
             widget::flex_row(vec![
                 widget::button::custom(design::caption("Copy draft"))
                     .class(crate::ui_controls::control_style(false, None))
@@ -343,6 +346,27 @@ mod tests {
                 && !text.contains("explicit recovery is required"),
             "{text}"
         );
+    }
+
+    /// Once its draft is discarded, there is none to speak of, copy or discard.
+    /// The pane stays for the chat to be read until this window closes it.
+    #[test]
+    fn a_chat_closed_elsewhere_speaks_of_a_draft_only_when_it_has_one() {
+        let (mut app, target, channel, _) = fixture("not sent yet");
+        retire(&mut app, channel, target.card);
+        let text = visible_text(&app, target.card).join("\n");
+        assert!(text.contains("unsent draft"), "{text}");
+        assert!(!text.contains(CLOSED_WITH_NOTHING_UNSENT), "{text}");
+
+        let revision = runtime(&app, target).revision;
+        drop(app.handle_chat_ui(Action::DiscardClosedDraft(target, revision)));
+        drop(app.reconcile_shared_views());
+        assert!(runtime(&app, target).closed_elsewhere);
+        let text = visible_text(&app, target.card).join("\n");
+        assert!(text.contains(CLOSED_WITH_NOTHING_UNSENT), "{text}");
+        for absent in ["unsent draft", "Copy draft", "Discard draft text"] {
+            assert!(!text.contains(absent), "{absent}: {text}");
+        }
     }
 
     /// A close from another window can land while this window's first message

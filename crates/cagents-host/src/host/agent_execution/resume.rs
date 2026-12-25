@@ -545,12 +545,18 @@ pub(super) fn resume(
     )?;
     let registry = registry(host)?;
     let retry_initial = |mut resumed: Resumed| {
-        if retry_refused_initial_prompt(host, &registry, authority, &caller_origin, resumed.session)
-            .is_err()
-        {
+        if let Err(reason) = retry_refused_initial_prompt(
+            host,
+            &registry,
+            authority,
+            &caller_origin,
+            resumed.session,
+        ) {
             add_note(
                 &mut resumed.note,
-                "The conversation reopened, but its original prompt could not be submitted.".into(),
+                format!(
+                    "The conversation reopened, but its original prompt could not be submitted: {reason}"
+                ),
             );
         }
         resumed
@@ -1796,6 +1802,42 @@ pub(in crate::host) fn reopen_ended(host: &SharedHost, agent: &Agent) -> Result<
     };
     open_for_work(host)?;
     super::resume(host, &registry, &agent, &source).map(drop)
+}
+
+/// Reopens the conversation that `source` names, whose provider ended with the
+/// daemon that ran it, for a window that shows it. Nothing is sent to it. False
+/// when no open agent has it. Its caller holds the daemon control gate.
+pub(in crate::host) fn reopen_for_window(
+    host: &SharedHost,
+    source: &Session,
+) -> Result<bool, String> {
+    let registry = registry(host)?;
+    let agent = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agent_for_session(source.id)?;
+    let Some(agent) = agent else {
+        return Ok(false);
+    };
+    let gate = start_gate(host, agent.id);
+    let _start = gate.lock().unwrap_or_else(|p| p.into_inner());
+    // Another window or a prompt may have opened it in the meantime.
+    if host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .chats
+        .contains_key(&source.id)
+    {
+        return Ok(true);
+    }
+    let agent = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agent(agent.id)?;
+    if agent.closed {
+        return Ok(false);
+    }
+    super::resume(host, &registry, &agent, source).map(|_| true)
 }
 
 /// Refuses new work while the daemon is closing or an update holds it back,

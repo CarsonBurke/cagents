@@ -11,6 +11,8 @@ mod discard_recovery;
 mod files;
 mod history_mutations;
 mod index;
+#[cfg(feature = "ui")]
+mod pull_request;
 mod replaced_folders;
 mod stash;
 pub mod upstream;
@@ -32,6 +34,10 @@ pub use device_review::{
 };
 pub use history_mutations::HistoryMutations;
 pub use index::{DiscardedFile, Index};
+#[cfg(feature = "ui")]
+pub use pull_request::{
+    BranchPush, NotPublished, PullRequestBranch, Sends, publish_branch, read_pull_request_branch,
+};
 
 use cagents::github::{
     BranchHead, BranchPullRequest, GitHubAvailability, GitHubRepoKey, GitHubService, PullRequest,
@@ -255,11 +261,24 @@ fn run<E: ProcessExecutor>(
         } => {
             RepositoryReply::WorkRange(service.work_range(&worktree, &base, &head, cancellation)?)
         }
+        RepositoryRequest::InHistory { worktree, commit } => {
+            RepositoryReply::InHistory(service.in_history(&worktree, &commit, cancellation)?)
+        }
         RepositoryRequest::PushRemote { worktree, branch } => {
             RepositoryReply::PushRemote(service.push_remote(&worktree, &branch, cancellation)?)
         }
-        RepositoryRequest::PushPreview { request, commit } => {
-            RepositoryReply::PushPreview(service.push_preview(&request, &commit, cancellation)?)
+        RepositoryRequest::PushPreview {
+            request,
+            commit,
+            default_branch,
+        } => {
+            let mut preview = service.push_preview(&request, &commit, cancellation)?;
+            if default_branch {
+                preview.default_branch = preview.address.as_deref().and_then(|address| {
+                    service.default_branch_at(&request.worktree, address, cancellation)
+                });
+            }
+            RepositoryReply::PushPreview(preview)
         }
     })
 }

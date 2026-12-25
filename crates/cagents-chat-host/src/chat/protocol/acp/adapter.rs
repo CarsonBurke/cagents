@@ -250,14 +250,25 @@ impl Acp {
                 Ok(step)
             }
             Command::SetPermissionMode { mode } => {
+                // Refused below, it goes on in a mode the person chose to
+                // leave.
+                let may_edit = self.subagents_may_edit;
+                if self.bypass && mode != BYPASS {
+                    self.subagents_may_edit = false;
+                }
                 if self.stage != Stage::Ready {
                     return Err(format!("{label} is still starting its conversation."));
                 }
                 let mut step = Step::default();
                 // Antigravity takes bypass only as a switch of its process:
                 // crossing it starts the conversation again in a new one,
-                // once the running one is idle.
-                if (mode == BYPASS) != self.bypass {
+                // once the running one is idle. Muse has it as a mode.
+                let own_bypass = self
+                    .profile
+                    .modes
+                    .iter()
+                    .any(|(_, meaning)| *meaning == BYPASS);
+                if !own_bypass && (mode == BYPASS) != self.bypass {
                     if !self.restarts() {
                         return Err(if self.bypass {
                             format!(
@@ -279,6 +290,7 @@ impl Acp {
                     if mode != BYPASS {
                         self.save_awaited_mode(&mode)?;
                     }
+                    self.subagents_may_edit = may_edit;
                     // The new process records Always proceed once it runs so.
                     self.restart_to = Some(mode);
                     if self.restart_waits() {
@@ -508,6 +520,10 @@ impl Acp {
 }
 
 impl Adapter for Acp {
+    fn project_is_on(&mut self) {
+        self.subagents_may_edit = true;
+    }
+
     fn expendable_write(&self, frame: &Value) -> bool {
         frame["method"] == "session/list"
             && frame["id"]
@@ -543,7 +559,10 @@ impl Adapter for Acp {
         self.was_ready && !self.mode_pending()
     }
 
-    fn delegation_restrictions(&self) -> Vec<crate::agent_execution::permission::Restriction> {
+    fn delegation_restrictions(
+        &self,
+        _process: &ProcessSpec,
+    ) -> Vec<crate::agent_execution::permission::Restriction> {
         self.permission_settings
             .as_ref()
             .map(|settings| settings.delegation_restrictions.clone())
@@ -1015,6 +1034,10 @@ impl Adapter for Acp {
                 permission::mode_not_changed(&why)
             }
         });
+        if restarted.is_err() {
+            // It goes on in a mode the person chose to leave.
+            self.subagents_may_edit = false;
+        }
         if restarted.is_err() && !self.queued.is_empty() && !self.queue_held {
             // The turn this change waited on held the queue back for it.
             self.activity.set_reserved(true);

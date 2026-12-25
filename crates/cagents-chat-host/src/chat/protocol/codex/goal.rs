@@ -4,14 +4,17 @@
 use super::confirmed::{Restore, resume_refused};
 use super::paused_goal::PausedGoals;
 use super::*;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const COMMAND: &str = "goal";
 /// Codex refuses a longer objective.
 const MAX_OBJECTIVE: usize = 4_000;
+/// How long an idle Codex is given to begin its goal's next turn, which takes it
+/// a moment. One that can't leaves the goal active and says nothing.
+const NEXT_TURN_WAIT: Duration = Duration::from_secs(5);
 /// How long a stop's pause may go unanswered, and what is asked of a goal before
 /// its thread is resumed. Codex takes milliseconds.
-const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+const STOP_WAIT: Duration = Duration::from_secs(10);
 const STOP_UNANSWERED: &str = "Codex hasn't confirmed that the goal is paused, so it may start working again. Press Stop again if it does.";
 const GOAL_WAITS: &str = "The goal goes on once this chat has its permission mode.";
 const NOT_RESTED: &str =
@@ -154,12 +157,14 @@ pub(super) struct Goals {
     /// When Codex last said that the goal goes on no longer.
     rested_at: Option<Instant>,
     latest_turn: Began,
+    /// Since when the goal's next turn may begin.
+    next_turn_from: Option<Instant>,
     /// The turn to end once its first item shows that it is the goal's, as a
     /// stop asked before it was known.
     unwanted: Option<String>,
     /// When Codex answered a stop while none of the goal's turns ran. It can
     /// have begun one just before, and announce it only after.
-    stopped_at: Option<std::time::Instant>,
+    stopped_at: Option<Instant>,
     /// Rows that arrived before the answer to the `/goal` that caused them.
     held: Vec<Event>,
 }
@@ -271,7 +276,6 @@ impl Goals {
     pub(super) fn may_have_begun(&self) -> bool {
         self.stopped_at.is_some_and(|at| at.elapsed() < STOP_WAIT)
     }
-
     /// Whether Codex would start another turn for the goal by itself.
     fn goes_on(&self) -> bool {
         self.is("active") && !self.rests() || self.starting
@@ -309,6 +313,18 @@ impl Goals {
         }
     }
 
+    /// A turn ended, or the goal was set to go on.
+    pub(super) fn expect_turn(&mut self) {
+        self.next_turn_from = Some(Instant::now());
+    }
+
+    pub(super) fn next_turn_due(&self) -> bool {
+        self.goes_on()
+            && self
+                .next_turn_from
+                .is_some_and(|from| from.elapsed() < NEXT_TURN_WAIT)
+    }
+
     /// Whether Codex is known to have no goal it would work on by itself.
     pub(super) fn at_rest(&self) -> bool {
         self.heard && self.asked.is_none() && !self.goes_on()
@@ -329,6 +345,7 @@ impl Goals {
         }
         let asked = self.asked.take();
         let starting = std::mem::take(&mut self.starting);
+        self.expect_turn();
         let Some(goal) = &self.current else {
             return Some("Goal cleared.".into());
         };
@@ -385,7 +402,7 @@ fn changed(status: &str) -> &'static str {
             "Goal blocked: Codex can't get further by itself. Send /goal resume to try again."
         }
         "usageLimited" => {
-            "Goal stopped by a usage limit. Send /goal resume once this account has usage again, or the whole goal after moving to another."
+            "Goal stopped by a usage limit. Once this account has usage again, send /goal resume if the goal hasn't gone on. After moving to another account, send the whole goal again."
         }
         "budgetLimited" => "Goal stopped: it used up its token budget.",
         "complete" => "Goal done.",
@@ -848,6 +865,9 @@ impl Codex {
         self.call(step, method, params, Pending::Goal(request))?;
         self.goals.asked = asked;
         self.goals.starting |= starts;
+        if starts {
+            self.goals.expect_turn();
+        }
         sent_request(step, method)
     }
 
@@ -1367,7 +1387,7 @@ impl Codex {
                 } else {
                     NextTurn::End
                 },
-                until: Some(std::time::Instant::now() + STOP_WAIT),
+                until: Some(Instant::now() + STOP_WAIT),
             },
         )?;
         self.goals.resting = None;
@@ -1398,7 +1418,7 @@ impl Codex {
                 if next_turn == NextTurn::End
                     && self.turn().is_none_or(|turn| Some(turn) == interrupted)
                 {
-                    self.goals.stopped_at = Some(std::time::Instant::now());
+                    self.goals.stopped_at = Some(Instant::now());
                 }
                 self.end_next_turn(interrupted, next_turn, step)?;
             }
@@ -1468,7 +1488,8 @@ impl Codex {
         {
             // Closing the chat may have interrupted it already.
             if self.interrupted_turn.as_ref() != Some(&turn) {
-                self.send_interrupt(turn, step)?;
+                self.send_interrupt(turn.clone(), step)?;
+                self.interrupted = InterruptedTurn::Named(turn);
             }
         } else if !self.stop_unconfirmed() {
             // A message began it, and Codex goes on to its queue after it,
@@ -1480,7 +1501,7 @@ impl Codex {
 
     /// When the first stop still without an answer is given up. One whose own
     /// turn runs isn't: what is sent waits for that turn anyway.
-    pub(super) fn goal_stop_deadline(&self) -> Option<std::time::Instant> {
+    pub(super) fn goal_stop_deadline(&self) -> Option<Instant> {
         self.pending
             .values()
             .filter_map(|pending| match pending {
@@ -1496,7 +1517,7 @@ impl Codex {
 
     /// Gives up a stop whose pause Codex left unanswered, or nothing could be
     /// sent again.
-    pub(super) fn give_up_goal_stop(&mut self, now: std::time::Instant) -> Option<Step> {
+    pub(super) fn give_up_goal_stop(&mut self, now: Instant) -> Option<Step> {
         let due = self.goal_stop_deadline().filter(|until| *until <= now)?;
         let (interrupted, next_turn) =
             self.pending

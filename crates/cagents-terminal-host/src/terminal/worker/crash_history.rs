@@ -23,7 +23,7 @@ use std::{
 use ghostty_vt::Terminal;
 use portable_pty::PtySize;
 
-use super::{PtyMessage, TerminalSize, carry};
+use super::{PtyMessage, TerminalSize, carry, transcript::Printed};
 
 /// PTY output since the current baseline.
 const RING: usize = 1 << 20;
@@ -564,6 +564,19 @@ impl Recorder {
 
     pub(super) fn history(&self) -> &Arc<History> {
         &self.history
+    }
+
+    /// What the terminal printed before this, as far back as the ring goes.
+    /// Called only before the reader starts.
+    pub(super) fn printed(&self) -> Printed {
+        let from = self.history.written().saturating_sub(RING);
+        Printed {
+            bytes: self
+                .history
+                .ring_slices(from.min(self.offset), self.offset)
+                .concat(),
+            cut: from > 0,
+        }
     }
 
     /// Note that the parser has consumed `bytes`.

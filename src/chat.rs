@@ -1118,7 +1118,7 @@ impl Session {
     /// Without a remote, a begun thread joins the account's shared daemon just
     /// as a bare `unix://` does. A Codex that a person ran by hand in a
     /// terminal is saved that way.
-    fn codex_arguments_naming_remote(&self) -> Vec<String> {
+    pub(crate) fn codex_arguments_naming_remote(&self) -> Vec<String> {
         let mut arguments = self.launch.recipe.arguments.clone();
         if self.launch.provider == Provider::Codex
             && self.launch.session_id.is_some()
@@ -1393,6 +1393,10 @@ pub struct Snapshot {
     #[serde(skip)]
     #[doc(hidden)]
     pub request_readings: std::collections::BTreeMap<String, RequestReading>,
+    /// Unix milliseconds when each pending request was first observed, by request ID.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub request_asked_at: std::collections::BTreeMap<String, u64>,
     pub capabilities: Capabilities,
     pub models: Vec<Model>,
     pub selected_model: Option<String>,
@@ -3396,6 +3400,11 @@ pub const STOPPED_BY_UPDATE_NOTICE: &str = "cagents stopped this turn to update"
 /// cagents or the computer stopped.
 pub const CUT_OFF_NOTICE: &str = "This turn was cut off";
 
+/// The summary of that notice where the reply made way for messages the
+/// person asked to send now. An older client that doesn't know these words
+/// shows them as any other notice.
+pub const CUT_SHORT_NOTICE: &str = "This reply was cut short for your next message";
+
 /// The status detail of a conversation whose last turn was stopped before it
 /// finished, whichever provider ran it.
 pub const TURN_INTERRUPTED: &str = "Turn interrupted";
@@ -3825,7 +3834,7 @@ pub fn is_stopped_notice(content: &ItemContent) -> bool {
         ItemContent::Delivery { kind: DeliveryKind::Notice, from, sender, summary, body }
             if matches!(
                 summary.as_str(),
-                STOPPED_NOTICE | STOPPED_BY_UPDATE_NOTICE | CUT_OFF_NOTICE
+                STOPPED_NOTICE | STOPPED_BY_UPDATE_NOTICE | CUT_OFF_NOTICE | CUT_SHORT_NOTICE
             ) && body.is_empty() && from.is_empty() && sender.is_empty()
     )
 }

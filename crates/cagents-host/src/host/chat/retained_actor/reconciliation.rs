@@ -2,6 +2,22 @@
 
 use super::*;
 
+/// Name passed to `InputPayload::Once` for a retained-helper run submission.
+pub(in crate::host) fn run_claim_name(run: crate::model::RunId, claim_id: uuid::Uuid) -> String {
+    format!("run:{run}:{claim_id}")
+}
+
+fn is_healthy_adopted_chat(handle: &Handle) -> bool {
+    !handle.is_close_only()
+        && !handle.is_read_only_history()
+        && handle.owns_work()
+        && !handle.is_completed()
+        && !handle.lost_helper()
+        && !handle.is_out_of_reach()
+        && handle.failure().is_none()
+        && handle.continuity_loss().is_none()
+}
+
 /// These IDs came from the authenticated actor's journal at attachment, not
 /// from a user pane, busy bit, or a prior daemon's accepted dispatch record.
 /// Each run is paired with the attachment's resident source, its confirmed
@@ -109,7 +125,129 @@ pub(in crate::host) fn retained_runs(host: &SharedHost) -> crate::host::model::R
         occupied_sessions,
         holder_scan_ok,
         abandoned_pending_actors,
+        sending_verdicts: BTreeMap::new(),
     };
+    let pending_sends = if allow_claim_recovery
+        && let Some(proof) = retained.current_proof.as_ref()
+        && let Some(registry) = registry.as_ref()
+    {
+        registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pending_retained_sends(proof)
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "cannot read pending retained send claims");
+                Vec::new()
+            })
+    } else {
+        Vec::new()
+    };
+    let mut protected_runs: BTreeMap<TerminalId, BTreeSet<crate::model::RunId>> = BTreeMap::new();
+    if !pending_sends.is_empty() {
+        let mut by_actor: BTreeMap<
+            (TerminalId, uuid::Uuid),
+            Vec<crate::host::model::PendingRetainedSend>,
+        > = BTreeMap::new();
+        for send in pending_sends {
+            if retained.returning.contains(&send.session) {
+                continue;
+            }
+            by_actor
+                .entry((send.session, send.actor_instance))
+                .or_default()
+                .push(send);
+        }
+        for ((session_id, actor_instance), group) in by_actor {
+            let Some((handle, _)) = adopted_candidates.iter().find(|(handle, session)| {
+                session.id == session_id
+                    && is_healthy_adopted_chat(handle)
+                    && handle.surviving_once_actor() == Some(actor_instance)
+            }) else {
+                continue;
+            };
+            let names: Vec<String> = group.iter().map(|send| send.once_name.clone()).collect();
+            let (taken_list, pending_list) = match handle.taken_and_pending(&names) {
+                Ok(answer) => answer,
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        session = %session_id,
+                        actor = %actor_instance,
+                        "cannot query surviving helper for sending_retained claims"
+                    );
+                    continue;
+                }
+            };
+            let mut taken_set: BTreeSet<String> = taken_list.into_iter().collect();
+            let mut pending_set: BTreeSet<String> = pending_list.into_iter().collect();
+            let mut rpc_failed = false;
+            if !pending_set.is_empty() {
+                let deadline = Instant::now() + Duration::from_millis(200);
+                while !pending_set.is_empty() && Instant::now() < deadline {
+                    std::thread::sleep(
+                        Duration::from_millis(25)
+                            .min(deadline.saturating_duration_since(Instant::now())),
+                    );
+                    let query: Vec<String> = pending_set.iter().cloned().collect();
+                    match handle.taken_and_pending(&query) {
+                        Ok((now_taken, still_pending)) => {
+                            taken_set.extend(now_taken);
+                            pending_set = still_pending.into_iter().collect();
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                %error,
+                                session = %session_id,
+                                actor = %actor_instance,
+                                "cannot re-check pending sending_retained claims with surviving helper"
+                            );
+                            rpc_failed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Err(error) = handle.refresh_retained_state() {
+                tracing::warn!(
+                    %error,
+                    session = %session_id,
+                    actor = %actor_instance,
+                    "cannot refresh retained helper state after querying sending_retained claims"
+                );
+                rpc_failed = true;
+            }
+            let current_retained_runs = handle.retained_runs();
+            let still_healthy = is_healthy_adopted_chat(handle);
+            for send in group {
+                if taken_set.contains(&send.once_name) {
+                    retained.sending_verdicts.insert(
+                        (send.run, send.claim.claim_id),
+                        crate::host::model::RetainedSendVerdict::Taken,
+                    );
+                    protected_runs
+                        .entry(session_id)
+                        .or_default()
+                        .insert(send.run);
+                } else if pending_set.contains(&send.once_name)
+                    || current_retained_runs.contains(&send.run)
+                {
+                    retained.sending_verdicts.insert(
+                        (send.run, send.claim.claim_id),
+                        crate::host::model::RetainedSendVerdict::Pending,
+                    );
+                    protected_runs
+                        .entry(session_id)
+                        .or_default()
+                        .insert(send.run);
+                } else if !rpc_failed && still_healthy {
+                    retained.sending_verdicts.insert(
+                        (send.run, send.claim.claim_id),
+                        crate::host::model::RetainedSendVerdict::Untaken,
+                    );
+                }
+            }
+        }
+    }
     for (handle, source) in actors {
         let bound = registry.as_ref().and_then(|registry| {
             match registry
@@ -140,7 +278,11 @@ pub(in crate::host) fn retained_runs(host: &SharedHost) -> crate::host::model::R
             .into_iter()
             .map(crate::agent_execution::HostedSession::Chat)
             .collect::<Vec<_>>();
-        for run in handle.retained_runs() {
+        let mut runs: BTreeSet<crate::model::RunId> = handle.retained_runs().into_iter().collect();
+        if let Some(protected) = protected_runs.get(&source.id) {
+            runs.extend(protected.iter().copied());
+        }
+        for run in runs {
             retained
                 .runs
                 .extend(aliases.iter().map(|alias| (run, alias.clone())));
@@ -148,15 +290,7 @@ pub(in crate::host) fn retained_runs(host: &SharedHost) -> crate::host::model::R
         retained.actors.extend(aliases);
     }
     for (handle, mut session) in adopted_candidates {
-        if !handle.is_close_only()
-            && !handle.is_read_only_history()
-            && handle.owns_work()
-            && !handle.is_completed()
-            && !handle.lost_helper()
-            && !handle.is_out_of_reach()
-            && handle.failure().is_none()
-            && handle.continuity_loss().is_none()
-        {
+        if is_healthy_adopted_chat(&handle) {
             session.launch.session_id = handle.session_id();
             session.native_continuity = handle.native_continuity();
             retained
@@ -474,14 +608,50 @@ pub(in crate::host) fn reconcile_startup_losses(host: &SharedHost) -> Result<(),
     let Ok(registry) = crate::host::agent_execution::registry(host) else {
         return Ok(());
     };
-    for target in actors {
-        if let Err(error) = reconcile_startup_loss(host, &registry, &target) {
-            tracing::warn!(id = %target.source.id, %error,
-                "retained continuity loss is not committed yet; the helper retains it for the outcome broker");
-            wake(host, target.source.id);
-        }
-    }
+    crate::host::state::side_by_side::each(&actors, |target| {
+        finish_startup_loss(host, &registry, target);
+    });
     Ok(())
+}
+
+/// Reconcile any startup continuity loss for the single hosted retained actor
+/// `session_id`, without polling unrelated actors.
+pub(in crate::host) fn reconcile_startup_loss_for(
+    host: &SharedHost,
+    session_id: TerminalId,
+) -> Result<(), String> {
+    let target = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(record) = state.chats.get(&session_id) else {
+            return Ok(());
+        };
+        let Some(identity) = record.handle().actor_identity() else {
+            return Ok(());
+        };
+        SemanticTarget {
+            handle: record.handle(),
+            source: record.session(),
+            identity,
+            notifications: state.services.notifications(),
+        }
+    };
+    let Ok(registry) = crate::host::agent_execution::registry(host) else {
+        return Ok(());
+    };
+    finish_startup_loss(host, &registry, &target);
+    Ok(())
+}
+
+fn finish_startup_loss(
+    host: &SharedHost,
+    registry: &crate::host::agent_execution::SharedRegistry,
+    target: &SemanticTarget,
+) {
+    if let Err(error) = reconcile_startup_loss(host, registry, target) {
+        tracing::warn!(id = %target.source.id, %error,
+            "retained continuity loss is not committed yet; the helper retains it for the outcome broker");
+        wake(host, target.source.id);
+    }
 }
 
 pub(super) fn reconcile_startup_loss(

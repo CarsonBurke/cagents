@@ -187,6 +187,7 @@ use super::{
 };
 use crate::account::handoff::{codex_histories, codex_history};
 use crate::agent::Provider;
+use crate::chat::protocol::RecordedMode;
 use crate::project_trust::CodexTrust;
 
 /// Why the mode of a chat isn't confirmed. [`Codex::ask_for_mode`] adds what
@@ -252,16 +253,6 @@ struct Recorded {
     alone: bool,
 }
 
-/// The settings Codex recorded last of a thread, to compare with a mode chosen
-/// in cagents.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RecordedMode {
-    /// `None` where no mode stands for them, as where a path is denied.
-    pub mode: Option<String>,
-    /// When, in Unix milliseconds, rounded up, where the record says so.
-    pub at: Option<u64>,
-}
-
 /// What thread `id` of the account at `home` was last given. `None` where
 /// nothing is recorded, or the last can't be read. What a branch begins with
 /// wasn't chosen for it, so only what follows counts.
@@ -277,6 +268,15 @@ pub fn recorded_mode(home: &Path, id: &str) -> Option<RecordedMode> {
             .and_then(|at| u64::try_from(at.as_microsecond()).ok())
             .map(|at| at.div_ceil(1000)),
     })
+}
+
+/// Whether thread `id` of the account at `home` was last in full access under a
+/// permission profile. Resumed where another is selected, it goes on without
+/// asking, and without what that profile denies.
+pub fn may_lose_denied_paths(home: &Path, id: &str) -> bool {
+    ResumeSettings::recorded(home, id, false)
+        .settings
+        .is_some_and(|settings| settings.full() && settings.denies)
 }
 
 /// Whether none of what is recorded of thread `id` of the account at `home` was
@@ -1247,9 +1247,12 @@ impl Codex {
         // profile after a change of mode.
         let loaded = self.terminals.joined_server || self.retained_identity.is_some();
         let under = settings.under_profile(answer);
+        // What it has beyond its project's limits is set next, and asks nothing.
+        let held = loaded.then(|| self.once_held(answer));
+        let has = held.as_ref().unwrap_or(answer);
         // In a running server a narrower mode is a choice made there.
-        if (under || loaded) && settings.same_as(answer)
-            || loaded && (!settings.known || settings.allows(answer))
+        if (under || loaded) && settings.same_as(has)
+            || loaded && (!settings.known || settings.allows(has))
         {
             return None;
         }
@@ -1270,6 +1273,27 @@ impl Codex {
         settings
             .mode()
             .filter(|_| self.direct_input && (named || settings.full()))
+    }
+
+    /// The permissions in Codex's `answer` as they are once the thread is held to
+    /// its project's limits.
+    fn once_held(&self, answer: &Value) -> Value {
+        let mut held = json!({
+            "approvalPolicy": answer["approvalPolicy"],
+            "approvalsReviewer": answer["approvalsReviewer"],
+            "sandbox": answer["sandbox"],
+            "activePermissionProfile": answer["activePermissionProfile"],
+        });
+        if !self.chose_permissions {
+            let mut limits = self.looser_than_limits(answer, true);
+            if let Some(approval) = limits.remove("approvalPolicy") {
+                held["approvalPolicy"] = approval;
+            }
+            if let Some(sandbox) = limits.remove("sandboxPolicy") {
+                held["sandbox"] = sandbox;
+            }
+        }
+        held
     }
 
     /// Lets nothing start until the thread's mode is confirmed, because of
@@ -1576,10 +1600,13 @@ pub(crate) fn answer_until_resume(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{PromptAcknowledgement, create, create_with_listener_for_start};
+    use super::super::{
+        PromptAcknowledgement, create, create_restored_for_start, create_with_listener_for_start,
+    };
     use super::*;
     use crate::chat::protocol::Adapter;
     use crate::chat::{Command, Item, ItemContent, Launch, PromptMode, SideQuestion};
+    use crate::project_trust::{CodexTrust, SavedSandbox};
     use std::os::unix::net::UnixListener;
 
     const THREAD: &str = "019c0000-0000-7000-8000-000000000001";
@@ -1622,6 +1649,46 @@ mod tests {
 
         /// The same, where `stores` what Codex saved before.
         fn after(stores: impl FnOnce(&Path), arguments: &[&str], shared: bool) -> Self {
+            Self::made(stores, arguments, shared, |launch, home| {
+                if shared {
+                    create(launch).unwrap().1
+                } else {
+                    let own = home.join("own.sock");
+                    create_with_listener_for_start(launch, own).unwrap().1
+                }
+            })
+        }
+
+        /// The chat as the next daemon takes it up from a server that went on, with
+        /// what `project` held it to and the mode somebody `picked` for it.
+        fn kept(records: &[String], project: &CodexTrust, picked: Option<&str>) -> Self {
+            use crate::chat::native_holder::{ProjectLimits, fixture_recovery};
+            let ProjectLimits::Kept(limits) = ProjectLimits::of(Some(project)) else {
+                panic!("the project holds the chat to nothing");
+            };
+            let stores = |home: &Path| record(home, THREAD, records);
+            Self::made(stores, &[], true, |launch, home| {
+                let mut recovery = fixture_recovery();
+                recovery.source.launch = launch.clone();
+                recovery.server_identity = Some(crate::chat::protocol::ServerIdentity {
+                    user_agent: "codex".into(),
+                    canonical_home: home.into(),
+                    reported_home: home.to_str().unwrap().into(),
+                });
+                let process = crate::daemon::holder_registry::Process { pid: 42, start: 1 };
+                recovery.server_process = Some(process);
+                let project = Some(limits.restored(picked));
+                create_restored_for_start(&recovery, project).unwrap().1
+            })
+        }
+
+        /// One that `opens` its launch, in a home of its own.
+        fn made(
+            stores: impl FnOnce(&Path),
+            arguments: &[&str],
+            shared: bool,
+            opens: impl FnOnce(&Launch, &Path) -> Box<dyn Adapter>,
+        ) -> Self {
             let directory = tempfile::tempdir().unwrap();
             let home = directory.path().canonicalize().unwrap();
             stores(&home);
@@ -1644,14 +1711,8 @@ mod tests {
                 draft_model: None,
             };
             let server = shared.then(|| crate::descriptor::bind(&socket).unwrap());
-            let codex = if shared {
-                create(&launch).unwrap().1
-            } else {
-                let own = home.join("own.sock");
-                create_with_listener_for_start(&launch, own).unwrap().1
-            };
             Self {
-                codex,
+                codex: opens(&launch, &home),
                 home,
                 asked: Vec::new(),
                 shown: None,
@@ -2913,6 +2974,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_full_access_under_a_profile_may_lose_what_that_denies() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path().canonicalize().unwrap();
+        assert!(!may_lose_denied_paths(&home, THREAD));
+        let under_profile = changed(THREAD, "never", &denying(&writes_all()), WORK);
+        for (records, loses) in [
+            (vec![under_profile.clone()], true),
+            // Full access chosen since ended what the profile denied.
+            (
+                vec![
+                    under_profile,
+                    later(&changed(THREAD, "never", FULL, "null")),
+                ],
+                false,
+            ),
+            // These ask where their profile isn't the one selected.
+            (vec![under(WORKSPACE, WORK)], false),
+            (vec![under(READ_ONLY, WORK)], false),
+        ] {
+            store(&home, THREAD, "02", &records, false);
+            assert_eq!(may_lose_denied_paths(&home, THREAD), loses, "{records:?}");
+        }
+    }
+
     /// The rollout of a reverted chat that ends with the settings it once had.
     #[test]
     fn a_reverted_chat_keeps_the_narrower_settings_with_their_own_time() {
@@ -3142,7 +3228,7 @@ mod tests {
     /// Whether or not a mode is still to be set.
     #[test]
     fn a_goal_goes_on_only_within_the_limits_of_a_project_that_is_off() {
-        use crate::project_trust::{CodexTrust, SavedSandbox, reads_until_chosen};
+        use crate::project_trust::reads_until_chosen;
         let trust = CodexTrust {
             projects: json!({}),
             limits: [("sandbox", "workspace-write")].into(),
@@ -3192,6 +3278,99 @@ mod tests {
         }
     }
 
+    /// A server goes on without the daemon that started it, and its thread with what
+    /// that let it do. The next daemon knows what the project held it to then.
+    #[test]
+    fn a_chat_on_a_server_that_went_on_is_held_to_its_projects_limits() {
+        let projects = json!({"/work":{"trust_level":"untrusted"}});
+        let trust = CodexTrust {
+            projects: projects.clone(),
+            limits: [
+                ("approvalPolicy", "on-request"),
+                ("sandbox", "workspace-write"),
+            ]
+            .into(),
+            saved: Some(SavedSandbox {
+                workspace: [("networkAccess", false)].into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let about = |step: &Step| {
+            step.events.iter().any(|event| {
+                matches!(event, Event::Item(item) if item.id.starts_with("cagents-project-"))
+            })
+        };
+        let full_access = changed(THREAD, "never", FULL, "null");
+        let writes = changed(THREAD, "on-request", WORKSPACE, "null");
+        let writing = |online: bool| {
+            let roots = ["/data"];
+            json!({"type":"workspaceWrite","writableRoots":roots,"networkAccess":online})
+        };
+        for (had, answer, held) in [
+            (
+                &full_access,
+                full(),
+                json!({"approvalPolicy":"on-request","sandboxPolicy":{"type":"workspaceWrite"}}),
+            ),
+            (
+                &writes,
+                told("on-request", writing(true)),
+                json!({"sandboxPolicy":writing(false)}),
+            ),
+        ] {
+            let mut chat = Chat::kept(std::slice::from_ref(had), &trust, None);
+            let subagent = had.replace(THREAD, CHILD);
+            record(&chat.home, CHILD, &[subagent]);
+            chat.resumes(&no_profile());
+            assert!(chat.sent("thread/goal/get").is_empty(), "it runs already");
+            chat.reply("skills/list", json!({"data":[]}));
+            let mut opened = answer;
+            opened["thread"] =
+                json!({"id":THREAD,"status":{"type":"idle"},"canAcceptDirectInput":true});
+            opened["initialTurnsPage"] = json!({"data":[],"nextCursor":null});
+            // It said so as its server started.
+            opened["runtimeWorkspaceRoots"] = json!(["/theirs"]);
+            let step = chat.reply("thread/resume", opened);
+            assert!(!about(&step), "{:?}", step.events);
+            assert!(!says(&step, DIFFERS), "{:?}", step.events);
+            assert!(!step.events.contains(&Event::Ready(true)));
+            let mut update = held;
+            update["threadId"] = THREAD.into();
+            assert_eq!(chat.updates(), [&update]);
+            let step = chat.reply("thread/settings/update", json!({}));
+            assert!(step.events.contains(&Event::Ready(true)));
+
+            // What branches off it and what it started are held to them too.
+            chat.command(Command::Branch { id: None }).unwrap();
+            let fork = chat.last("thread/fork");
+            assert_eq!(fork["params"]["config"]["projects"], projects);
+            let children = json!([listed(CHILD, THREAD, "notLoaded")]);
+            chat.reply("thread/list", json!({"data":children,"nextCursor":null}));
+            let child = &chat.last("thread/resume")["params"];
+            assert_eq!(child["threadId"], CHILD);
+            assert_eq!(child["approvalPolicy"], "on-request");
+            assert_eq!(child["sandbox"], "workspace-write");
+            assert_eq!(child["config"]["projects"], projects);
+            let written = &child["config"]["sandbox_workspace_write"];
+            assert_eq!(written["network_access"], false);
+        }
+
+        // One that has no more goes on as it is, as does one in the mode that
+        // somebody picked for it.
+        let reads = changed(THREAD, "on-request", READ_ONLY, "null");
+        for (had, picked, answer) in [
+            (reads, None, read_only()),
+            (full_access, Some("yolo"), full()),
+        ] {
+            let mut chat = Chat::kept(&[had], &trust, picked);
+            chat.resumes(&no_profile());
+            let step = chat.opened("idle", answer);
+            assert!(!about(&step) && !says(&step, DIFFERS));
+            chat.takes_input();
+        }
+    }
+
     #[test]
     fn a_chat_never_used_is_resumed_in_the_mode_its_launch_names() {
         let read_only = json!(["on-request", "read-only", null]);
@@ -3216,7 +3395,7 @@ mod tests {
             for level in ["trusted", "untrusted"] {
                 let projects = json!({"/work":{"trust_level":level}});
                 let mut chat = Chat::with(&[], &arguments, false);
-                chat.codex.trust_project(crate::project_trust::CodexTrust {
+                chat.codex.trust_project(CodexTrust {
                     projects: projects.clone(),
                     modes: [("sandbox", "workspace-write")].into(),
                     ..Default::default()
@@ -4072,7 +4251,7 @@ mod tests {
         ]}});
         for (level, named) in [("trusted", "project"), ("untrusted", "account")] {
             let mut chat = Chat::of(&[changed(THREAD, "on-request", WORKSPACE, "null")]);
-            chat.codex.trust_project(crate::project_trust::CodexTrust {
+            chat.codex.trust_project(CodexTrust {
                 projects: json!({"/work":{"trust_level":level}}),
                 ..Default::default()
             });

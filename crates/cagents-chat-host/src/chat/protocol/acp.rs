@@ -775,6 +775,9 @@ struct Acp {
     /// Whether the agent approves every tool request itself, which it shows
     /// no sign of: its mode stays the one it started in.
     bypass: bool,
+    /// Whether a subagent's edits may be approved where the conversation's own
+    /// are: nobody turned its project off, and no change of its mode failed.
+    subagents_may_edit: bool,
     /// The conversation's launch, kept to start Antigravity again with or
     /// without its bypass switch, which lasts as long as the process.
     antigravity_launch: Option<Launch>,
@@ -887,6 +890,7 @@ impl Acp {
             antigravity_startup_policy: None,
             antigravity_authorized_mode: None,
             bypass: false,
+            subagents_may_edit: false,
             antigravity_launch: None,
             startup: None,
             permission_arguments: Vec::new(),
@@ -1248,6 +1252,7 @@ impl Acp {
                 .map(|settings| settings.document.clone()),
         });
         fresh.resumed_in_place = true;
+        fresh.subagents_may_edit = self.subagents_may_edit;
         fresh.chosen_mode = Some(target.to_owned());
         fresh.title = self.title.clone();
         fresh.usage = self.usage.clone();
@@ -1292,6 +1297,24 @@ impl Acp {
         })
     }
 
+    /// Whether the conversation approves file edits by itself: it was started
+    /// with the bypass switch, is still in the mode that goes with it, and
+    /// nothing else restricts it. Antigravity 1.6.4 holds neither that mode nor
+    /// what it covers for the subagents it starts, which then ask for each
+    /// edit. Whatever else one asks for goes to the reader: Antigravity asks
+    /// despite the switch for what an organisation forbids.
+    fn approves_edits_unasked(&self) -> bool {
+        self.bypass
+            && self.subagents_may_edit
+            && !self.mode_pending()
+            && self.config.current_mode() == Some(crate::agent::antigravity::BYPASS_SESSION_MODE)
+            && self.bypass_restrictions.is_empty()
+            // The account's settings bind the process as they are now.
+            && self.antigravity_launch.as_ref().is_some_and(|launch| {
+                antigravity::bypass_restrictions(launch, &launch.recipe.arguments).is_empty()
+            })
+    }
+
     /// What the reader is told the agent's mode `own` means: that nothing
     /// asks, where the agent was started to approve everything.
     fn shown_mode(&self, own: &str) -> String {
@@ -1312,13 +1335,30 @@ impl Acp {
         })
     }
 
+    /// Before the agent is asked for `requested`, has the conversation reopen
+    /// asking until that is confirmed, so that a crash or a failed write after
+    /// the setter cannot revive a broader mode. One that opens in the mode it is
+    /// saved in keeps that, however its process ends.
     fn guard_antigravity_mode_change(&mut self, requested: &str) -> std::io::Result<()> {
+        if self.stage != Stage::Ready
+            && let Some((records, session)) =
+                self.antigravity_records.as_ref().zip(self.session.as_ref())
+            && records.permission_mode(session).as_deref()
+                == Some(self.profile.mode_meaning(requested))
+        {
+            return Ok(());
+        }
+        self.save_asking_mode(requested)
+    }
+
+    /// Has the conversation reopen in a mode that asks, as the agent doesn't
+    /// have `requested`.
+    fn save_asking_mode(&mut self, requested: &str) -> std::io::Result<()> {
         let Some((records, session)) = self.antigravity_records.as_ref().zip(self.session.as_ref())
         else {
             return Ok(());
         };
-        // A crash or failed write after the setter cannot revive a broader
-        // mode. Keep Plan if the request or either known prior choice needs it.
+        // Keep Plan if the request or either known prior choice needs it.
         let fallback = if requested == "plan"
             || self.config.current_mode() == Some("plan")
             || self.last_saved_antigravity_mode.as_deref() == Some("plan")
@@ -1589,12 +1629,12 @@ impl Acp {
     }
 
     fn setting_failed(&mut self, setting: &Setting, mut message: String, step: &mut Step) {
+        let by_account = message.starts_with(chat::ACP_SIGN_IN_PREFIX)
+            || message.starts_with(chat::ACP_NO_ALLOWANCE_PREFIX);
         let required = match setting {
             // The switch still approves what it can on its own.
             Setting::Mode(_) if self.bypass => {
-                if !message.starts_with(chat::ACP_SIGN_IN_PREFIX)
-                    && !message.starts_with(chat::ACP_NO_ALLOWANCE_PREFIX)
-                {
+                if !by_account {
                     let end = message.trim_end().trim_end_matches('.').len();
                     message.truncate(end);
                     message.push_str(". It may still ask before it edits files.");
@@ -1605,6 +1645,15 @@ impl Acp {
             _ => self.choosing_first_model(),
         };
         if required {
+            // A saved mode the agent no longer takes would fail every process
+            // the conversation is opened in.
+            if let Setting::Mode(mode) = setting
+                && self.resume.is_some()
+                && !by_account
+                && let Err(error) = self.save_asking_mode(mode)
+            {
+                tracing::warn!(%error, "Cannot save that a conversation asks when it reopens");
+            }
             self.fail_settings(message, step);
         } else {
             step.events.push(Event::Error {

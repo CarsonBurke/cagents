@@ -40,6 +40,10 @@ struct WakeState {
     history_retry: Option<Instant>,
 }
 
+/// Why an automation that goes on in the same chat stops after its provider
+/// exited in the middle of two runs of it in a row, and what to do.
+const EXITED_AGAIN: &str = "Its provider ended in the middle of two runs in a row, so its chat may be what stops it. End the chat, then enable the automation again. Its next run starts a new chat.";
+
 #[derive(Default)]
 struct Wake {
     state: Mutex<WakeState>,
@@ -77,8 +81,8 @@ struct Inner {
     wake: Wake,
     workers: Mutex<BTreeMap<Uuid, Worker>>,
     // A claim made off the scheduler thread becomes durable before its
-    // precheck owner can be published. Only this daemon's exact in-flight
-    // launches defer recovery.
+    // launch (precheck worker or accepted run dispatch) completes. Only this
+    // daemon's exact in-flight launches defer recovery and unsent retry.
     launching: Mutex<BTreeSet<Uuid>>,
     // One lazy startup census catches receipts left after a committed result
     // followed by daemon loss. Each wake visits at most 32 entries.
@@ -1395,6 +1399,18 @@ impl Handle {
                 .unwrap_or_else(|p| p.into_inner())
                 .unsent_automation_run(&firing);
             match unsent.and_then(|unsent| match unsent {
+                Some(unsent) if unsent.answers_prompts => self
+                    .0
+                    .registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .fail_automation_start(
+                        firing.id,
+                        "The daemon ended before this prompt review started".into(),
+                        now,
+                        None,
+                    )
+                    .map(|()| None),
                 Some(unsent) => self.retry_run(host, &firing, unsent, seen, now),
                 // On its way: it is remembered in case it comes back.
                 None => Ok(seen.filter(|seen| seen.starting)),
@@ -1756,6 +1772,11 @@ impl Handle {
                     "You took over this chat. End it, then enable the automation again.".into(),
                     now,
                 )?;
+                return Ok(false);
+            }
+            // The next run would go on in the same chat, perhaps to end alike.
+            Ok(agent_execution::Reconciliation::ExitedAgain) => {
+                registry.block_automation_release(firing.id, EXITED_AGAIN.into(), now)?;
                 return Ok(false);
             }
             Err(error) => Err(error),

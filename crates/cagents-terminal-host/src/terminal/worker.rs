@@ -2757,6 +2757,7 @@ fn scrub_inherited_markers(command: &mut CommandBuilder) {
     command.env_remove("CAGENTS_TERMINAL_ID");
     command.env_remove("CAGENTS_RECOVERY_ORIGIN");
     command.env_remove(holder::CUSTODY_MARKER_ENV);
+    command.env_remove(crate::install::REPLACED_CURRENT_ENV);
     for name in INHERITED_TERMINAL_MARKERS {
         command.env_remove(name);
     }
@@ -2780,7 +2781,10 @@ fn command_from_recipe(recipe: &LaunchRecipe) -> CommandBuilder {
     // Last, so an explicit per-session entry still wins over our defaults. A
     // recipe saved before parent sessions were withheld may still name one.
     for (name, value) in &recipe.environment {
-        if !crate::agent::is_session_variable(name) && name != holder::CUSTODY_MARKER_ENV {
+        if !crate::agent::is_session_variable(name)
+            && name != holder::CUSTODY_MARKER_ENV
+            && name != crate::install::REPLACED_CURRENT_ENV
+        {
             command.env(name, value);
         }
     }

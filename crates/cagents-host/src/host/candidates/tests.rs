@@ -331,6 +331,57 @@ fn create(host: &SharedHost, id: CandidateId, worktree: &Path) -> Candidate {
     )
 }
 
+/// Files a candidate titled `title` from `worktree`, giving `host` a store in
+/// `directory` if it has none.
+pub(in crate::host) fn file(
+    host: &SharedHost,
+    directory: &Path,
+    worktree: &Path,
+    title: &str,
+) -> CandidateId {
+    if host.services().candidates().is_none() {
+        let store = Handle::at(&directory.join("candidates.sqlite3")).unwrap();
+        host.services().set_candidates(Some(store));
+    }
+    let id = Uuid::new_v4();
+    let request = Request::Create {
+        id,
+        title: title.into(),
+        description: String::new(),
+        directory: Some(worktree.to_owned()),
+        base_branch: Some("main".into()),
+    };
+    let candidates = host.services().candidates().unwrap();
+    candidates
+        .process(host, Authority::default(), request)
+        .unwrap();
+    id
+}
+
+#[test]
+fn no_candidate_is_filed_from_a_worktree_being_removed() {
+    use crate::host::worktree_removal::Reservation;
+    let (temp, host, _repo, worktree) = fixture();
+    let creation = |id| Request::Create {
+        id,
+        title: "Late".into(),
+        description: String::new(),
+        directory: Some(worktree.clone()),
+        base_branch: Some("main".into()),
+    };
+    let handle = host.services().candidates().unwrap();
+    let reservation = Reservation::install(&host, &worktree).unwrap();
+    let error = handle
+        .process(&host, Authority::default(), creation(Uuid::new_v4()))
+        .unwrap_err();
+    assert!(error.message.contains("being removed"), "{error:?}");
+    assert!(handle.store().active().unwrap().is_empty());
+
+    drop(reservation);
+    file(&host, temp.path(), &worktree, "Later");
+    assert_eq!(handle.store().active().unwrap().len(), 1);
+}
+
 fn board_item() -> ItemRef {
     ItemRef {
         project: "/repo/.git".into(),
@@ -1526,6 +1577,137 @@ fn a_newer_store_is_left_intact_for_reupgrade() {
             .unwrap(),
         19
     );
+}
+
+/// The store knows the repository by its Git directory, clients by the folder
+/// it was opened as.
+#[test]
+fn a_candidate_belongs_to_the_folder_its_repository_was_set_up_in() {
+    let (temp, host, repo, worktree) = fixture();
+    let folder = repo.canonicalize().unwrap();
+    let mut registry =
+        crate::host::model::Registry::at(&temp.path().join("workspace.sqlite3")).unwrap();
+    registry
+        .apply(&ModelEdit::OpenProject {
+            repository: folder.clone(),
+            name: "Notes".into(),
+            kind: ProjectKind::Folder,
+        })
+        .unwrap();
+    host.lock().unwrap().install_model(registry);
+    let id = Uuid::new_v4();
+    assert_eq!(create(&host, id, &worktree).project, folder.join(".git"));
+
+    // No window has seen the repository yet; the candidate needs its project.
+    let channel = show(&host, Request::EnsureChannel { id }).channel.unwrap();
+    let registry = agent_execution::registry(&host).unwrap();
+    let registry = registry.lock().unwrap();
+    let projects = registry.projects().unwrap();
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0].repository, folder);
+    assert_eq!(projects[0].name, "Notes");
+    assert_eq!(projects[0].kind, ProjectKind::Git);
+    let held = registry.channel(channel).unwrap().unwrap();
+    assert_eq!(held.repository, folder);
+    assert_eq!(held.checkout, Some(worktree.canonicalize().unwrap()));
+    drop(registry);
+    assert_eq!(show(&host, Request::Show { id }).project, folder);
+}
+
+#[test]
+fn newer_release_candidate_variants_are_skipped_and_unknown_fields_are_kept() {
+    let temp = tempfile::Builder::new()
+        .prefix("cagents-candidate-compat-")
+        .tempdir_in("/var/tmp")
+        .unwrap();
+    let file = temp.path().join("candidates.sqlite3");
+    let handle = Handle::at(&file).unwrap();
+    let id = Uuid::new_v4();
+    let candidate = Candidate {
+        id,
+        title: "Known".into(),
+        description: String::new(),
+        project: PathBuf::from("/repo"),
+        worktree: PathBuf::from("/repo"),
+        branch: "feature".into(),
+        base_branch: "main".into(),
+        author: None,
+        created_ms: 1,
+        updated_ms: 1,
+        state: State::Open,
+        channel: None,
+        last_viewed_ms: None,
+        worktree_gone: false,
+        session_ended: false,
+    };
+    handle.store().create(candidate, "known-key").unwrap();
+
+    // Simulate a newer release writing an unknown field on the known candidate,
+    // a future-state candidate row, and a future-kind timeline event.
+    let db = rusqlite::Connection::open(&file).unwrap();
+    db.execute(
+        "UPDATE candidates SET record = json_set(record, '$.future_field', 'from-0.2.21') WHERE id = ?1",
+        [id.to_string()],
+    )
+    .unwrap();
+    let future_id = Uuid::new_v4();
+    let future_record = serde_json::json!({
+        "id": future_id,
+        "title": "Future",
+        "description": "",
+        "project": "/repo",
+        "worktree": "/repo",
+        "branch": "future",
+        "base_branch": "main",
+        "created_ms": 2,
+        "updated_ms": 2,
+        "state": { "FutureState": { "reason": "vnext" } }
+    })
+    .to_string();
+    db.execute(
+        "INSERT INTO candidates(id, project, record, create_key) VALUES (?1, '/repo', ?2, 'future-key')",
+        rusqlite::params![future_id.to_string(), future_record],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO events(candidate, at_ms, kind) VALUES (?1, 3, '{\"FutureEvent\":{\"v\":1}}')",
+        [id.to_string()],
+    )
+    .unwrap();
+
+    // Listings and timeline skip unknown variants rather than failing.
+    let listed = handle.store().list(None, None, 10).unwrap();
+    assert_eq!(listed.candidates.len(), 1);
+    assert_eq!(listed.candidates[0].id, id);
+    let active = handle.store().active().unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].id, id);
+    let page = handle.store().timeline(id, None, 10).unwrap();
+    assert_eq!(page.events.len(), 1);
+    assert!(matches!(page.events[0].kind, EventKind::Created));
+
+    // Editing and reserving a channel preserve unknown fields from the newer release.
+    handle
+        .store()
+        .edit(id, |candidate| {
+            candidate.title = "Edited on 0.2.20".into();
+            Ok(vec![EventKind::Edited])
+        })
+        .unwrap();
+    handle
+        .store()
+        .reserve_channel(id, ChannelId::new())
+        .unwrap();
+    let raw: String = db
+        .query_row(
+            "SELECT record FROM candidates WHERE id = ?1",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(json["title"], "Edited on 0.2.20");
+    assert_eq!(json["future_field"], "from-0.2.21");
 }
 
 #[test]

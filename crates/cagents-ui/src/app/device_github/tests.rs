@@ -94,6 +94,23 @@ impl Device {
             .map(|pr| pr.number)
     }
 
+    /// The device is too old to say what a new pull request's branch would
+    /// send, so it creates one from what GitHub has.
+    fn cannot_read_branch(&mut self) {
+        let unread = Message::PullRequestBranchRead {
+            read_id: self.app.dialogs.pull_request_reads,
+            result: Err(format!(
+                "{}: unknown variant",
+                cagents_source_control::UNREADABLE_REQUEST
+            )),
+        };
+        drop(self.app.update(unread));
+        let dialog = self.app.dialogs.pull_request.as_ref().expect("dialog");
+        assert_eq!(dialog.reading, None);
+        assert_eq!(dialog.create_label(), "Create");
+        assert_eq!(dialog.branch_line(), None);
+    }
+
     fn reading(&self) -> bool {
         self.app.device_github.projects[&self.project_id].reading
     }
@@ -669,6 +686,7 @@ fn a_device_window_creates_its_pull_request_on_the_device() {
                 worktree_id: Some(device.worktree_id(&linked)),
             }),
     );
+    device.cannot_read_branch();
     drop(
         device
             .app
@@ -710,6 +728,7 @@ fn a_device_window_creates_its_pull_request_on_the_device() {
         dialog: Box::new(submitted),
         submission: uuid::Uuid::new_v4(),
         generation,
+        published: false,
         result: device_creation(Err("the connection closed".into()), Some("lab")),
     }));
     let restored = device.app.dialogs.pull_request.as_ref().expect("restored");
@@ -764,6 +783,7 @@ fn a_device_pull_request_of_a_closed_project_keeps_the_dialog() {
                 worktree_id: Some(device.worktree_id(&device.main.clone())),
             }),
     );
+    device.cannot_read_branch();
     let dialog = device.app.dialogs.pull_request.as_mut().expect("dialog");
     dialog.worktree = None;
     dialog.title = "Add reporting".into();
@@ -1278,9 +1298,9 @@ fn device_transport_loss_does_not_blame_gh_auth_preserves_badges_and_self_heals_
     // 3. A non-connection GitHub CLI or remote error (even if its text happens
     // to contain phrasing like "lost the connection to ") surfaces as an error
     // and is not retried when the remote daemon reconnects.
-    for message in [
-        "gh: Bad credentials (HTTP 401)",
-        "lost the connection to upstream",
+    for (message, access) in [
+        ("gh: Bad credentials (HTTP 401)", true),
+        ("lost the connection to upstream", false),
     ] {
         let mut failed = Device::new();
         drop(failed.app.update(Message::DeviceGitHubRead {
@@ -1292,9 +1312,20 @@ fn device_transport_loss_does_not_blame_gh_auth_preserves_badges_and_self_heals_
             })),
         }));
         assert!(!failed.reading(), "{message}");
+        let status = &failed.project().github_status;
         assert!(
-            failed.project().github_status.contains("gh auth status"),
-            "{message}"
+            !status.contains("Check your connection"),
+            "{message} -> {status}"
+        );
+        assert_eq!(
+            status.contains("gh auth status"),
+            access,
+            "{message} -> {status}"
+        );
+        assert_eq!(
+            status.contains("cagents will try again"),
+            !access,
+            "{message} -> {status}"
         );
         drop(failed.app.device_daemon_returned_pull_requests());
         assert!(

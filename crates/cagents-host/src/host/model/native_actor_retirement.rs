@@ -564,7 +564,9 @@ impl Registry {
         source: &chat::Session,
         scope: Result<&LaunchAccountScope, &str>,
     ) -> Result<(), String> {
-        self.register_native_actor_phase(actor, owner, source, scope, NativeActorPhase::Installed)
+        let prepared =
+            PreparedNativeActorOwnership::prepare_installed(actor, owner, source, scope)?;
+        self.register_prepared_native_actor_ownership(&prepared)
     }
 
     /// Publish an already-prepared ownership row after authenticating
@@ -592,18 +594,39 @@ impl Registry {
         source: &chat::Session,
         scope: Result<&LaunchAccountScope, &str>,
     ) -> Result<(), String> {
-        self.register_native_actor_phase(actor, owner, source, scope, NativeActorPhase::Pending)
-    }
-
-    fn register_native_actor_phase(
-        &mut self,
-        actor: Uuid,
-        owner: &Record,
-        source: &chat::Session,
-        scope: Result<&LaunchAccountScope, &str>,
-        phase: NativeActorPhase,
-    ) -> Result<(), String> {
-        let prepared = PreparedNativeActorOwnership::prepare(actor, owner, source, scope, phase)?;
+        let prepared = PreparedNativeActorOwnership::prepare(
+            actor,
+            owner,
+            source,
+            scope,
+            NativeActorPhase::Pending,
+        )?;
+        let ownership = &prepared.ownership;
+        // An already-installed, unretired row matching (owner, source, scope)
+        // identically is a no-op under Pending registration; satisfy it in one
+        // read snapshot without opening a BEGIN IMMEDIATE write transaction.
+        let existing: Option<(String, bool)> = self
+            .db
+            .query_row(
+                "SELECT o.ownership, EXISTS(SELECT 1 FROM native_actor_retirements r WHERE r.actor = o.actor) \
+                 FROM native_actor_ownerships o WHERE o.actor = ?1",
+                [actor.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if let Some((encoded, retired)) = existing
+            && !retired
+            && encoded.len() <= MAX_RECEIPT_BYTES
+            && let Ok(existing) = serde_json::from_str::<NativeActorOwnership>(&encoded)
+            && !existing.is_pending()
+            && existing.actor == actor
+            && existing.owner == ownership.owner
+            && existing.source == ownership.source
+            && existing.scope == ownership.scope
+        {
+            return Ok(());
+        }
         self.register_prepared_native_actor_ownership(&prepared)
     }
 
@@ -2335,5 +2358,129 @@ pub(super) mod tests {
                 .register_native_actor_ownership(actor, &owner, &source, Ok(&scope))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn pending_registration_takes_read_only_fast_path_for_installed_actor_and_rejects_retired() {
+        let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+        let path = directory.path().join("registry");
+        let mut registry = Registry::at(&path).unwrap();
+        let (actor, owner, source, scope) = fixture(directory.path());
+        registry
+            .register_native_actor_ownership(actor, &owner, &source, Ok(&scope))
+            .unwrap();
+        let (pending_actor, pending_owner, pending_source, pending_scope) =
+            fixture(directory.path());
+        registry
+            .register_pending_native_actor_ownership(
+                pending_actor,
+                &pending_owner,
+                &pending_source,
+                Ok(&pending_scope),
+            )
+            .unwrap();
+        let (missing_actor, missing_owner, missing_source, missing_scope) =
+            fixture(directory.path());
+
+        // Hold SQLite's WAL write lock from another connection with zero busy
+        // timeout on `registry`: any BEGIN IMMEDIATE fails immediately, while a
+        // read-only snapshot SELECT succeeds.
+        registry.db.execute_batch("PRAGMA busy_timeout=0;").unwrap();
+        let writer = rusqlite::Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let changes_before = registry.db.total_changes();
+        let version_before: i64 = registry
+            .db
+            .pragma_query_value(None, "data_version", |row| row.get(0))
+            .unwrap();
+        registry
+            .register_pending_native_actor_ownership(actor, &owner, &source, Ok(&scope))
+            .expect("already-installed actor must take the read-only fast path");
+        assert_eq!(registry.db.total_changes(), changes_before);
+        let version_after: i64 = registry
+            .db
+            .pragma_query_value(None, "data_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version_after, version_before);
+
+        // Pending, missing, and mismatched rows still fall through to BEGIN IMMEDIATE.
+        assert!(
+            registry
+                .register_pending_native_actor_ownership(
+                    pending_actor,
+                    &pending_owner,
+                    &pending_source,
+                    Ok(&pending_scope),
+                )
+                .unwrap_err()
+                .contains("locked"),
+            "pending row must not bypass BEGIN IMMEDIATE"
+        );
+        assert!(
+            registry
+                .register_pending_native_actor_ownership(
+                    missing_actor,
+                    &missing_owner,
+                    &missing_source,
+                    Ok(&missing_scope),
+                )
+                .unwrap_err()
+                .contains("locked"),
+            "missing row must not bypass BEGIN IMMEDIATE"
+        );
+        let mut wrong_owner = owner.clone();
+        wrong_owner.root.start += 1;
+        assert!(
+            registry
+                .register_pending_native_actor_ownership(actor, &wrong_owner, &source, Ok(&scope))
+                .unwrap_err()
+                .contains("locked"),
+            "mismatched owner must not bypass BEGIN IMMEDIATE"
+        );
+        let mut wrong_source = source.clone();
+        wrong_source
+            .launch
+            .recipe
+            .arguments
+            .push("--changed".into());
+        assert!(
+            registry
+                .register_pending_native_actor_ownership(actor, &owner, &wrong_source, Ok(&scope))
+                .unwrap_err()
+                .contains("locked"),
+            "mismatched source must not bypass BEGIN IMMEDIATE"
+        );
+
+        // Release the write lock, retire the installed actor, and confirm that
+        // Pending registration still rejects it (never bypassing retirement).
+        writer.execute_batch("ROLLBACK;").unwrap();
+        let mut wrong_scope = scope.clone();
+        wrong_scope.inode += 1;
+        assert!(
+            registry
+                .register_pending_native_actor_ownership(actor, &owner, &source, Ok(&wrong_scope))
+                .unwrap_err()
+                .contains("captured physical account")
+        );
+        registry
+            .commit_native_actor_retirement(actor, &owner, &source, Ok(&scope), None)
+            .unwrap();
+        let refusal = registry
+            .register_pending_native_actor_ownership(actor, &owner, &source, Ok(&scope))
+            .unwrap_err();
+        assert!(
+            refusal.contains("finally retired"),
+            "unexpected refusal: {refusal}"
+        );
+        writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        assert!(
+            registry
+                .register_pending_native_actor_ownership(actor, &owner, &source, Ok(&scope))
+                .unwrap_err()
+                .contains("locked"),
+            "retired installed actor must fall through to BEGIN IMMEDIATE"
+        );
+        writer.execute_batch("ROLLBACK;").unwrap();
     }
 }

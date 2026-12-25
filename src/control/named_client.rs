@@ -29,6 +29,7 @@ const RESUME_CHAT_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// How long a conversation may take to go on under another account.
 const CONTINUE_TIMEOUT: Duration = Duration::from_secs(3 * 60);
+const END_CODEX_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy)]
 struct RequestBudget {
@@ -362,6 +363,22 @@ impl ControlClient {
         self.request_named_until(request, Instant::now() + CONTINUE_TIMEOUT)
     }
 
+    /// Ends the Codex a person runs by hand in a terminal, for its
+    /// conversation to go on in chat; see
+    /// [`crate::terminal_ipc::named::EndCodexForChat`]. `Ok(None)` from a
+    /// daemon that predates it.
+    pub fn end_codex_for_chat(
+        &mut self,
+        terminal: crate::model::TerminalId,
+        end_turn: bool,
+    ) -> Result<Option<crate::terminal_ipc::named::EndCodexForChatReply>, ControlError> {
+        // Its processes are inspected, frozen and stopped, each in bounds.
+        self.request_named_until(
+            crate::terminal_ipc::named::EndCodexForChat { terminal, end_turn },
+            Instant::now() + END_CODEX_TIMEOUT,
+        )
+    }
+
     /// Finds a conversation the daemon hosts, also one whose provider it let
     /// go while idle, and resumes that one first where `resume` says so; see
     /// [`crate::terminal_ipc::named::HostedChat`]. `Ok(None)` from a daemon
@@ -498,6 +515,29 @@ impl ControlClient {
             .0
             .into_iter()
             .filter_map(|agent| Some((agent.session, Standing::named(&agent.standing)?)))
+            .collect())
+    }
+
+    /// Unix milliseconds when each currently pending request was first
+    /// observed, keyed by `(chat_id, request_id)`; see
+    /// [`crate::terminal_ipc::named::ChatRequestTimes`]. Empty from a daemon
+    /// that predates it.
+    pub fn chat_request_times(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+    ) -> Result<std::collections::BTreeMap<(crate::model::TerminalId, String), u64>, ControlError>
+    {
+        use crate::terminal_ipc::named::ChatRequestTimes;
+        if !self.supports(ChatRequestTimes::CAPABILITY) {
+            return Ok(Default::default());
+        }
+        let authority = self.device_authority(authority)?;
+        let reply = self.request_named(ChatRequestTimes { authority })?;
+        Ok(reply
+            .unwrap_or_default()
+            .0
+            .into_iter()
+            .map(|entry| ((entry.chat_id, entry.request_id), entry.asked_at_ms))
             .collect())
     }
 
