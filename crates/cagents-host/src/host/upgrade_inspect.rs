@@ -1769,7 +1769,7 @@ impl CodexProcessJudge<'_> {
     ) -> Result<Judgement, String> {
         // The effective user, not the owner of `/proc/<pid>`, which becomes
         // root for a process that made itself non-dumpable.
-        let status = match std::fs::read_to_string(path.join("status")) {
+        let status = match process_file(&path.join("status")) {
             Ok(status) => status,
             Err(error) if inaccessible_process(&error) => return Ok(Judgement::Unrelated),
             Err(error) => return Err(format!("Cannot inspect process status: {error}")),
@@ -1945,7 +1945,7 @@ fn processes_serving_listener(
             continue;
         };
         let path = entry.path();
-        let status = match std::fs::read_to_string(path.join("status")) {
+        let status = match process_file(&path.join("status")) {
             Ok(status) => status,
             Err(error) if inaccessible_process(&error) => continue,
             Err(error) => return Err(format!("Cannot inspect process status: {error}")),
@@ -2114,6 +2114,12 @@ fn process_arguments_after_settle(path: &Path) -> Result<Threads, String> {
     }
 }
 
+/// A file of `/proc` that holds a process's name. Linux cuts that to 15 bytes,
+/// which can leave part of a character.
+fn process_file(path: &Path) -> io::Result<String> {
+    Ok(String::from_utf8_lossy(&std::fs::read(path)?).into_owned())
+}
+
 fn inaccessible_process(error: &io::Error) -> bool {
     gone(error) || matches!(error.raw_os_error(), Some(libc::EACCES | libc::EPERM))
 }
@@ -2229,7 +2235,7 @@ fn threads(process: &Path) -> Result<Threads, String> {
 /// whole says it can.
 fn thread_ended(thread: &Path) -> Result<bool, String> {
     let unreadable = |error: io::Error| format!("Cannot inspect process exit state: {error}");
-    let stat = match std::fs::read_to_string(thread.join("stat")) {
+    let stat = match process_file(&thread.join("stat")) {
         Ok(stat) => stat,
         Err(error) if inaccessible_process(&error) => return Ok(true),
         Err(error) => return Err(unreadable(error)),
@@ -2245,7 +2251,7 @@ fn thread_ended(thread: &Path) -> Result<bool, String> {
     if matches!(fields[0], "Z" | "X") || flags & PF_EXITING != 0 {
         return Ok(true);
     }
-    let status = match std::fs::read_to_string(thread.join("status")) {
+    let status = match process_file(&thread.join("status")) {
         Ok(status) => status,
         Err(error) if inaccessible_process(&error) => return Ok(true),
         Err(error) => return Err(unreadable(error)),
