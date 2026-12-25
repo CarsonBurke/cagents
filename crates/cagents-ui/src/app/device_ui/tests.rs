@@ -6543,10 +6543,6 @@ fn a_folder_opened_during_a_device_operation_says_to_wait() {
             path: Some(folder.clone()),
             panel: Panel::Files,
         },
-        Action::OpenFile {
-            path: folder.join("notes.md"),
-            fragment: None,
-        },
         Action::ChooseProject,
     ] {
         let mut app = super::super::tests::context_inspector_test_app(false);

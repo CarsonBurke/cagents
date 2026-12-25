@@ -2415,7 +2415,6 @@ impl Cagents {
                     | Action::Open
                     | Action::OpenAt(_)
                     | Action::OpenIn { .. }
-                    | Action::OpenFile { .. }
                     | Action::ChooseProject
             )
         {
