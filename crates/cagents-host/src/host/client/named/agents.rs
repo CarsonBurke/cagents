@@ -439,7 +439,14 @@ pub(super) fn hook_activity(
     client_id: ClientId,
     frame: &NamedEnvelope,
     proof: &HostSessionProof,
-) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+) -> Result<
+    (
+        NamedEnvelope,
+        Vec<ServerMessage>,
+        Option<crate::host::model::ConversationClaim>,
+    ),
+    ProtocolError,
+> {
     use crate::agent_execution::{Operation, mailbox::Hook};
     let request = payload::<TerminalHookActivity>(frame)?;
     let hook = Hook {
@@ -458,7 +465,7 @@ pub(super) fn hook_activity(
     crate::host::account_lifecycle::admit(host, &baseline)?;
     crate::host::worktree_removal::admit(host, &baseline)?;
     let peer = host.client_standing().peer_pid(client_id);
-    let text = crate::host::agent_execution::mailbox::take_for_hook(
+    let delivery = crate::host::agent_execution::mailbox::take_for_hook(
         host,
         &request.authority,
         hook,
@@ -468,7 +475,19 @@ pub(super) fn hook_activity(
     .map_err(|error| {
         ProtocolError::new(ProtocolErrorCode::NotAdmitted, error.to_string(), false)
     })?;
-    reply::<TerminalHookActivity>(frame, proof, text, Vec::new())
+    match reply::<TerminalHookActivity>(frame, proof, delivery.text, Vec::new()) {
+        Ok((envelope, extras)) => Ok((envelope, extras, delivery.claim)),
+        Err(error) => {
+            if let Some(claim) = delivery.claim {
+                crate::host::agent_execution::mailbox::settle_hook_claim(
+                    host,
+                    claim,
+                    crate::host::model::ClaimOutcome::ReturnPending,
+                );
+            }
+            Err(error)
+        }
+    }
 }
 
 pub(super) fn mobile_sessions(

@@ -8,13 +8,15 @@
 use super::{
     LOCK_OPEN_FLAGS, PinnedProcess, PlatformError, RuntimePaths, StoredLockMetadata, current_uid,
     holder_registry::{self, Process, Registered},
-    open_validated_pidfd, peer_scope, read_lock_metadata, validate_lock_file,
+    open_validated_pidfd, peer_scope, read_lock_metadata_while_held, read_owner_publish_guard,
+    validate_lock_file,
 };
 use std::{
     collections::BTreeMap,
     fs::{File, Metadata, OpenOptions},
     io,
     os::unix::fs::OpenOptionsExt,
+    path::Path,
 };
 
 #[derive(Debug, Default)]
@@ -241,7 +243,7 @@ pub(super) struct Row {
 }
 
 fn daemon(paths: &RuntimePaths) -> Daemon {
-    let lock = match OpenOptions::new()
+    let mut lock = match OpenOptions::new()
         .read(true)
         .custom_flags(LOCK_OPEN_FLAGS)
         .open(&paths.lock)
@@ -256,7 +258,7 @@ fn daemon(paths: &RuntimePaths) -> Daemon {
     if validate_lock_file(&paths.lock, &metadata, current_uid()).is_err() {
         return Daemon::Unnamed(None);
     }
-    match recorded_owner(&lock) {
+    match recorded_owner(&mut lock, &paths.lock) {
         Ok(Some(process)) => Daemon::Named(process),
         Ok(None) => Daemon::Absent,
         Err(_) => Daemon::Unnamed(Some(metadata)),
@@ -265,11 +267,27 @@ fn daemon(paths: &RuntimePaths) -> Daemon {
 
 /// The live process `lock` records as its owner, or `None` when no one holds
 /// the lease.
-fn recorded_owner(lock: &File) -> Result<Option<Process>, PlatformError> {
+fn recorded_owner(lock: &mut File, lock_path: &Path) -> Result<Option<Process>, PlatformError> {
     if !crate::user_runtime::exclusive_lock_is_held(lock)? {
         return Ok(None);
     }
-    let stored: StoredLockMetadata = read_lock_metadata(lock)?;
+    let stored: StoredLockMetadata = {
+        let publish = read_owner_publish_guard(lock_path)?;
+        if !crate::user_runtime::exclusive_lock_is_held(lock)? {
+            return Ok(None);
+        }
+        let result = read_lock_metadata_while_held(lock);
+        drop(publish);
+        match result {
+            Ok(stored) => stored,
+            Err(error) => {
+                if !crate::user_runtime::exclusive_lock_is_held(lock)? {
+                    return Ok(None);
+                }
+                return Err(error);
+            }
+        }
+    };
     // Read before the check, which then vouches for this very process.
     let process = Process::read(i32::try_from(stored.pid).map_err(io::Error::other)?)?;
     open_validated_pidfd(lock, stored.pid)?;
@@ -344,7 +362,6 @@ pub mod test_support {
     use super::*;
     use std::{
         os::unix::process::CommandExt,
-        path::Path,
         process::{Child, Command, Stdio},
     };
 

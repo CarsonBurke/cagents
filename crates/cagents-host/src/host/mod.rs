@@ -1662,6 +1662,7 @@ fn initialize_serving_host(
         .unwrap_or_else(|p| p.into_inner())
         .proof_handle();
     crate::lineage_birth::open_instance_epoch(&proof.boot_id, first_this_boot);
+    daemon::settle_boot_epoch(&paths.directory);
     // Before anything is launched or adopted: sessions launched through this
     // entry by an earlier daemon now run the CLI that speaks this protocol.
     if let Err(error) = crate::agent_execution::bundled::publish_serving_cli(&paths.directory) {
@@ -1828,7 +1829,6 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     };
     #[cfg(not(target_os = "macos"))]
     let proof = daemon::new_host_session_proof()?;
-    let first_this_boot = paths.is_unserved();
     let acquire_runtime = |inherited| {
         #[cfg(target_os = "macos")]
         if let Some(ready) = &ready_admission {
@@ -1851,6 +1851,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         Some(place) => place.acquire(&paths, &proof)?,
         None => acquire_runtime(admission.lease.take())?,
     };
+    let first_this_boot = lease.first_this_boot();
     steps::done("lease");
     // The lease excludes daemons only in this runtime directory. Before this
     // daemon restores, publishes or saves anything, it also claims the saved

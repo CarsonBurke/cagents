@@ -370,6 +370,7 @@ impl LocalHandle {
             prompt_cache: prompt_cache.clone(),
             compaction_pending: compaction_pending.clone(),
             courier_steering: courier_steering.clone(),
+            courier_names: Arc::default(),
             compaction_receipts: compaction_receipts.clone(),
             visible: visible.clone(),
             observe_next: observe_next.clone(),
@@ -1029,7 +1030,7 @@ impl LocalHandle {
         let (reply, response) = crossbeam_channel::bounded(1);
         self.0
             .commands
-            .try_send(CommandRequest::Actor(command, reply))
+            .try_send(CommandRequest::Actor(command, CommandReply::plain(reply)))
             .map_err(|error| match error {
                 crossbeam_channel::TrySendError::Full(_) => QueueRefusal::Full,
                 crossbeam_channel::TrySendError::Disconnected(_) => QueueRefusal::Closed,
@@ -1070,12 +1071,25 @@ impl LocalHandle {
         entry: CourierEntry,
         wait: Duration,
     ) -> Result<CourierAnswer, Rejection> {
+        self.begin_courier_prompt_named(text, entry, Vec::new(), wait)
+    }
+
+    pub(crate) fn begin_courier_prompt_named(
+        &self,
+        text: String,
+        entry: CourierEntry,
+        names: Vec<String>,
+        wait: Duration,
+    ) -> Result<CourierAnswer, Rejection> {
         let (written, deferred) = crossbeam_channel::bounded(1);
-        let reply = self.enqueue_actor_command(ActorCommand::CourierPrompt {
-            text,
-            entry,
-            written: Some(written),
-        })?;
+        let reply = self.enqueue_actor_command_named(
+            ActorCommand::CourierPrompt {
+                text,
+                entry,
+                written: Some(written),
+            },
+            names,
+        )?;
         // An answer is sent before the command, and with it `written`, is
         // dropped, so either way the answer is in hand if there is one.
         // If a deferred steer fails before flushing, `written` is dropped
@@ -1099,6 +1113,23 @@ impl LocalHandle {
             // A prompt the actor has yet to reach still gets its answer.
             default(wait) => Ok(CourierAnswer::pending(reply, false)),
         }
+    }
+
+    pub(crate) fn already_taken(&self, names: &[String]) -> Vec<String> {
+        self.0
+            .courier_names
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .taken(names)
+    }
+
+    pub(crate) fn taken_and_pending(&self, names: &[String]) -> (Vec<String>, Vec<String>) {
+        let locked = self
+            .0
+            .courier_names
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        (locked.taken(names), locked.pending(names))
     }
 
     pub(crate) fn try_idle_compact(&self, request: Option<uuid::Uuid>) -> Result<(), Rejection> {
@@ -1282,6 +1313,14 @@ impl LocalHandle {
         &self,
         command: ActorCommand,
     ) -> Result<delivery::Reply, Rejection> {
+        self.enqueue_actor_command_named(command, Vec::new())
+    }
+
+    fn enqueue_actor_command_named(
+        &self,
+        command: ActorCommand,
+        names: Vec<String>,
+    ) -> Result<delivery::Reply, Rejection> {
         let chooses_mode = command.chooses_mode();
         let refused = |reason: Rejection| {
             if chooses_mode {
@@ -1295,17 +1334,38 @@ impl LocalHandle {
         if self.0.stop.load(Ordering::Acquire) {
             return Err(refused(Rejection::Refused("Chat is closing".into())));
         }
-        let (reply, response) = crossbeam_channel::bounded(1);
-        self.0
+        let sequence = if names.is_empty() {
+            None
+        } else {
+            Some(
+                self.0
+                    .courier_names
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .reserve(names)
+                    .map_err(refused)?,
+            )
+        };
+        let (tx, response) = crossbeam_channel::bounded(1);
+        let reply = match sequence {
+            Some(sequence) => CommandReply::named(tx, self.0.courier_names.clone(), sequence),
+            None => CommandReply::plain(tx),
+        };
+        if let Err(error) = self
+            .0
             .commands
             .try_send(CommandRequest::Actor(command, reply))
-            .map_err(|error| {
-                if error.is_full() {
-                    Rejection::Refused(QueueRefusal::Full.into())
-                } else {
-                    refused(Rejection::Refused(QueueRefusal::Closed.into()))
-                }
-            })?;
+        {
+            let full = error.is_full();
+            if let CommandRequest::Actor(_, reply) = error.into_inner() {
+                reply.cancel();
+            }
+            return Err(if full {
+                Rejection::Refused(QueueRefusal::Full.into())
+            } else {
+                refused(Rejection::Refused(QueueRefusal::Closed.into()))
+            });
+        }
         // The worker may have emptied its queue just before this one came.
         if chooses_mode && self.0.draining.load(Ordering::Acquire) {
             self.0.mode_refused.store(true, Ordering::Release);
@@ -1333,7 +1393,7 @@ impl LocalHandle {
 
     pub(super) fn ownership_command(&self, command: ActorCommand) -> Result<(), Rejection> {
         let (reply, response) = crossbeam_channel::bounded(1);
-        self.enqueue_ownership_request(CommandRequest::Actor(command, reply))
+        self.enqueue_ownership_request(CommandRequest::Actor(command, CommandReply::plain(reply)))
             .map_err(Rejection::Refused)?;
         response
             .recv_timeout(OWNERSHIP_ACKNOWLEDGEMENT)
@@ -1516,7 +1576,7 @@ impl LocalHandle {
             .commands
             .try_send(CommandRequest::Actor(
                 ActorCommand::VerifyUpdateRelease,
-                reply,
+                CommandReply::plain(reply),
             ))
             .ok()?;
         self.wake();
@@ -1575,7 +1635,7 @@ impl LocalHandle {
                     execution_console,
                     paired_holder,
                 })),
-                reply,
+                CommandReply::plain(reply),
             ))
             .map_err(|error| format!("Native ownership queue unavailable: {error}"))?;
         self.wake();

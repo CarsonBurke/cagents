@@ -1583,6 +1583,12 @@ impl RemoteActor {
             .clone()
     }
 
+    /// Whether this retained helper remembers inputs by name and deduplicates
+    /// replays (`InputPayload::Once`).
+    pub fn takes_once(&self) -> bool {
+        self.state().takes_once
+    }
+
     pub(in crate::chat::runtime) fn retirement_unconfirmed(&self) -> bool {
         self.0.retirement_unconfirmed.load(Ordering::Acquire)
     }

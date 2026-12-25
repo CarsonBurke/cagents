@@ -1911,7 +1911,7 @@ fn an_accepted_delivery_survives_a_busy_confirmation_write() {
         .registry
         .lock()
         .unwrap()
-        .recover_conversation_claims(uuid::Uuid::new_v4())
+        .recover_conversation_claims(uuid::Uuid::new_v4(), &BTreeMap::new(), &BTreeSet::new())
         .unwrap();
     assert_eq!(fixture.states(), fixture.all(State::Delivered));
 }
@@ -2015,7 +2015,7 @@ fn an_accepted_handover_does_not_wait_for_the_registry_lock() {
         .registry
         .lock()
         .unwrap()
-        .recover_conversation_claims(uuid::Uuid::new_v4())
+        .recover_conversation_claims(uuid::Uuid::new_v4(), &BTreeMap::new(), &BTreeSet::new())
         .unwrap();
     assert_eq!(fixture.states(), fixture.all(State::Delivered));
 }
@@ -2067,14 +2067,20 @@ fn assert_settled_at_the_end(end: impl FnOnce(&mut Delivering)) {
         .registry
         .lock()
         .unwrap()
-        .recover_conversation_claims(uuid::Uuid::new_v4())
+        .recover_conversation_claims(uuid::Uuid::new_v4(), &BTreeMap::new(), &BTreeSet::new())
         .unwrap();
     assert_eq!(fixture.states(), fixture.all(State::Delivered));
 }
 
 #[test]
 fn a_restarted_courier_replays_failed_releases_and_preserves_settled_mail() {
-    let mut fixture = Delivering::new(&["Confirmed", "Refused", "Read", "Legacy"]);
+    let mut fixture = Delivering::new(&[
+        "Confirmed",
+        "PreDispatch",
+        "DispatchedLocal",
+        "Read",
+        "Legacy",
+    ]);
     let hand_over = |messages: &[Message]| {
         fixture
             .courier
@@ -2091,10 +2097,27 @@ fn a_restarted_courier_replays_failed_releases_and_preserves_settled_mail() {
             .0
     };
     assert!(matches!(hand_over(&fixture.messages[..1]), HandOver::Given));
-    let fault = fixture.block_claim_release(fixture.messages[1].id);
+    // A 32-byte PreDispatch claim (crashed before mark_claim_dispatched / prompt)
+    // must be replayed on restart.
+    let pre_dispatch = fixture
+        .registry
+        .lock()
+        .unwrap()
+        .deliver_messages(
+            &[fixture.messages[1].id],
+            fixture.session,
+            super::super::now(),
+            fixture.courier.0.claim_epoch,
+        )
+        .unwrap();
+    assert_eq!(pre_dispatch.ids, [fixture.messages[1].id]);
+    // A 33-byte DispatchedLocal claim (local actor without surviving Once
+    // journal, whose release failed before restart) stays delivered rather
+    // than risking a double-send.
+    let fault = fixture.block_claim_release(fixture.messages[2].id);
     fixture.actor.set_persons_queue(true);
     assert!(matches!(
-        hand_over(&fixture.messages[1..3]),
+        hand_over(&fixture.messages[2..4]),
         HandOver::Waits
     ));
     assert_eq!(fixture.actor.prompt_count(), 1);
@@ -2106,14 +2129,14 @@ fn a_restarted_courier_replays_failed_releases_and_preserves_settled_mail() {
                 Some(Lineage(fixture.session)),
                 Some(fixture.session),
                 &Receipt {
-                    ids: vec![fixture.messages[2].id],
+                    ids: vec![fixture.messages[3].id],
                 },
                 now,
             )
             .unwrap();
         assert!(
             registry
-                .deliver_message(fixture.messages[3].id, fixture.session, now)
+                .deliver_message(fixture.messages[4].id, fixture.session, now)
                 .unwrap()
         );
         registry.path().to_owned()
@@ -2121,7 +2144,7 @@ fn a_restarted_courier_replays_failed_releases_and_preserves_settled_mail() {
     fault
         .execute(
             "UPDATE messages SET delivery_claim = randomblob(16) WHERE id = ?1",
-            [fixture.messages[3].id.to_string()],
+            [fixture.messages[4].id.to_string()],
         )
         .unwrap();
     fault
@@ -2157,6 +2180,7 @@ fn a_restarted_courier_replays_failed_releases_and_preserves_settled_mail() {
     assert_eq!(
         fixture.states(),
         [
+            (State::Delivered, Some(fixture.session)),
             (State::Delivered, Some(fixture.session)),
             (State::Delivered, Some(fixture.session)),
             (State::Read, Some(fixture.session)),
@@ -3405,4 +3429,188 @@ fn a_relayed_reply_without_a_peer_label_names_another_computer() {
     authenticate_and_reply("   ", false);
     authenticate_and_reply("; []", false);
     authenticate_and_reply("laptop", true);
+}
+
+#[test]
+fn surviving_retained_claims_settle_taken_directly_reset_untaken_and_defer_on_query_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("model.sqlite3");
+    let registry: SharedRegistry =
+        Arc::new(Mutex::new(crate::host::model::Registry::at(&path).unwrap()));
+    let old_epoch = uuid::Uuid::new_v4();
+    let new_epoch = uuid::Uuid::new_v4();
+
+    let live_session = TerminalId::new();
+    let live_instance = uuid::Uuid::new_v4();
+    let flaky_session = TerminalId::new();
+    let flaky_instance = uuid::Uuid::new_v4();
+
+    let mk = |to: TerminalId, created_ms: u64, body: &str| Message {
+        id: MessageId::new(),
+        from: Party::user(),
+        to: Party {
+            lineage: Some(Lineage(to)),
+            session: None,
+            title: None,
+            device: None,
+        },
+        reply_to: None,
+        body: body.into(),
+        wait_until_ms: None,
+        state: State::Pending,
+        created_ms,
+    };
+    let taken_msg = mk(live_session, 1, "already executed by helper");
+    let in_flight_msg = mk(live_session, 2, "still deciding inside helper");
+    let untaken_msg = mk(live_session, 3, "never reached helper");
+    let flaky_msg = mk(flaky_session, 4, "helper transiently unreachable");
+
+    {
+        let mut reg = registry.lock().unwrap();
+        reg.post_message(&taken_msg).unwrap();
+        reg.post_message(&in_flight_msg).unwrap();
+        reg.post_exact_user_message(&untaken_msg, live_session)
+            .unwrap();
+        reg.post_message(&flaky_msg).unwrap();
+        let mut live_claim = reg
+            .deliver_messages(
+                &[taken_msg.id, in_flight_msg.id, untaken_msg.id],
+                live_session,
+                10,
+                old_epoch,
+            )
+            .unwrap();
+        reg.mark_claim_dispatched(&mut live_claim, DispatchTarget::Retained(live_instance))
+            .unwrap();
+        let mut flaky_claim = reg
+            .deliver_messages(&[flaky_msg.id], flaky_session, 11, old_epoch)
+            .unwrap();
+        reg.mark_claim_dispatched(&mut flaky_claim, DispatchTarget::Retained(flaky_instance))
+            .unwrap();
+    }
+
+    // Guard against double-send: forbid `taken_msg` and `in_flight_msg` from
+    // ever transitioning to `pending`.
+    let guard_db = rusqlite::Connection::open(&path).unwrap();
+    let stored_claim = |id: MessageId| -> Option<Vec<u8>> {
+        guard_db
+            .query_row(
+                "SELECT delivery_claim FROM messages WHERE id = ?1",
+                [id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    let in_flight_claim_bytes = stored_claim(in_flight_msg.id).unwrap();
+    assert_eq!(in_flight_claim_bytes.len(), 49);
+    let flaky_claim_bytes = stored_claim(flaky_msg.id).unwrap();
+    assert_eq!(flaky_claim_bytes.len(), 49);
+    guard_db
+        .execute_batch(&format!(
+            "CREATE TRIGGER forbid_taken_pending BEFORE UPDATE OF state ON messages
+             WHEN OLD.id IN ('{}', '{}') AND NEW.state = 'pending'
+             BEGIN SELECT RAISE(ABORT, 'taken or in-flight surviving retained message bounced to pending'); END;",
+            taken_msg.id, in_flight_msg.id
+        ))
+        .unwrap();
+
+    let live_actors = BTreeMap::from([
+        (live_session, live_instance),
+        (flaky_session, flaky_instance),
+    ]);
+    let first_pass = registry
+        .lock()
+        .unwrap()
+        .recover_conversation_claims(new_epoch, &live_actors, &BTreeSet::new())
+        .unwrap();
+    assert!(!first_pass.deferred);
+    assert_eq!(first_pass.live_retained.len(), 4);
+
+    // Phase 2 runs outside `registry.lock()`: verify lock is free during callback.
+    let mut queried = Vec::new();
+    let (deferred, returned_pending) = resolve_live_retained_claims(
+        &registry,
+        first_pass.live_retained,
+        |session, inst, names| {
+            assert!(
+                registry.try_lock().is_ok(),
+                "taken_and_pending must be queried outside registry.lock()"
+            );
+            queried.push((session, inst, names.to_vec()));
+            if session == live_session {
+                Ok((vec![name(&taken_msg.id)], vec![name(&in_flight_msg.id)]))
+            } else {
+                Err("transient helper socket timeout".into())
+            }
+        },
+    )
+    .unwrap();
+    assert!(
+        deferred,
+        "in-flight names and transient query errors must defer"
+    );
+    assert!(returned_pending, "untaken row returned to pending");
+    assert_eq!(queried.len(), 2, "batched once per (session, instance)");
+
+    {
+        let reg = registry.lock().unwrap();
+        assert_eq!(
+            reg.message(taken_msg.id).unwrap().unwrap().state,
+            State::Delivered
+        );
+        assert_eq!(stored_claim(taken_msg.id), None);
+        assert_eq!(
+            reg.message(in_flight_msg.id).unwrap().unwrap().state,
+            State::Delivered
+        );
+        assert_eq!(stored_claim(in_flight_msg.id), Some(in_flight_claim_bytes));
+        assert_eq!(
+            reg.message(untaken_msg.id).unwrap().unwrap().state,
+            State::Pending
+        );
+        assert_eq!(stored_claim(untaken_msg.id), None);
+        assert!(
+            reg.exact_feedback_waits(Lineage(live_session), live_session)
+                .unwrap()
+        );
+        assert_eq!(
+            reg.message(flaky_msg.id).unwrap().unwrap().state,
+            State::Delivered
+        );
+        assert_eq!(stored_claim(flaky_msg.id), Some(flaky_claim_bytes));
+    }
+
+    // Retry once `in_flight_msg` settles as taken and the flaky helper responds
+    // that it did NOT take `flaky_msg`.
+    let second_pass = registry
+        .lock()
+        .unwrap()
+        .recover_conversation_claims(new_epoch, &live_actors, &BTreeSet::new())
+        .unwrap();
+    assert!(!second_pass.deferred);
+    assert_eq!(second_pass.live_retained.len(), 2);
+    let (deferred, returned_pending) =
+        resolve_live_retained_claims(&registry, second_pass.live_retained, |session, _, _| {
+            if session == live_session {
+                Ok((vec![name(&in_flight_msg.id)], Vec::new()))
+            } else {
+                Ok((Vec::new(), Vec::new()))
+            }
+        })
+        .unwrap();
+    assert!(!deferred);
+    assert!(returned_pending);
+    {
+        let reg = registry.lock().unwrap();
+        assert_eq!(
+            reg.message(in_flight_msg.id).unwrap().unwrap().state,
+            State::Delivered
+        );
+        assert_eq!(stored_claim(in_flight_msg.id), None);
+        assert_eq!(
+            reg.message(flaky_msg.id).unwrap().unwrap().state,
+            State::Pending
+        );
+        assert_eq!(stored_claim(flaky_msg.id), None);
+    }
 }

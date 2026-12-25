@@ -10492,3 +10492,323 @@ fn adopt_and_register_native_actor_commits_atomically_and_rolls_back_on_ownershi
         .unwrap();
     assert_eq!(seq_after_commit, seq_before + 1);
 }
+
+#[test]
+fn drop_waiting_run_atomically_records_local_and_cross_device_removal_replies() {
+    use super::super::mailbox::{MailPosted, removal_reply_id};
+    use crate::{
+        agent_execution::{
+            Lineage,
+            mailbox::{Inbox, MAX_PENDING, Message, Party, State as Delivery},
+        },
+        model::MessageId,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let (mut registry, _directory, spawn) = fixture();
+    let posted = std::sync::Arc::new(MailPosted::default());
+    registry.share_mail_posted(posted.clone());
+    let (head, hosted) = agent_in_a_turn(&mut registry, &spawn);
+    let agent = head.agent.id;
+    let recipient = Lineage(hosted.id());
+
+    let party = |lineage| Party {
+        lineage: Some(lineage),
+        session: None,
+        title: None,
+        device: None,
+    };
+    let queue_message = |registry: &mut Registry, msg: &Message, device: Option<&str>, now: u64| {
+        match device {
+            Some(device) => {
+                registry.keep_carried_message(msg, device).unwrap();
+            }
+            None => {
+                registry.post_message(msg).unwrap();
+            }
+        }
+        match hand_message(registry, &head.agent, &hosted, msg, now) {
+            MessageHandoff::Accepted(accepted) => accepted.run.id,
+            other => panic!("expected queued message run, got {other:?}"),
+        }
+    };
+
+    // 1. Local sender whose inbox is ALREADY full at `MAX_PENDING`:
+    // `drop_waiting_run` atomically cancels the run, marks the original read,
+    // bypasses `MAX_PENDING` to post the deterministic `Party::cagents()` reply,
+    // updates `mailbox_attention_heads`, and bumps `mail_posted`.
+    let sender = Lineage(TerminalId::new());
+    for i in 0..MAX_PENDING as u64 {
+        registry
+            .post_message(&Message {
+                id: MessageId::new(),
+                from: Party::user(),
+                to: party(sender),
+                reply_to: None,
+                body: format!("fill {i}"),
+                wait_until_ms: None,
+                state: Delivery::Pending,
+                created_ms: 10 + i,
+            })
+            .unwrap();
+    }
+    let local_orig = Message {
+        id: MessageId::new(),
+        from: party(sender),
+        to: party(recipient),
+        reply_to: None,
+        body: "please check auth".into(),
+        wait_until_ms: None,
+        state: Delivery::Pending,
+        created_ms: 100,
+    };
+    let local_run = queue_message(&mut registry, &local_orig, None, 101);
+    let gen_before = posted.generations().mail;
+    let outcome = registry
+        .drop_waiting_run(
+            agent,
+            local_run,
+            false,
+            "Removed",
+            "Worker",
+            Some("Worker"),
+            Some(hosted.id()),
+            102,
+        )
+        .unwrap()
+        .expect("waiting run removed");
+    assert_eq!(outcome.cross_device_reply, None);
+    assert_eq!(posted.generations().mail, gen_before + 1);
+    assert_eq!(
+        registry.message(local_orig.id).unwrap().unwrap().state,
+        Delivery::Read
+    );
+    let reply_id = removal_reply_id(local_orig.id);
+    let reply = registry
+        .message(reply_id)
+        .unwrap()
+        .expect("deterministic removal reply committed atomically");
+    assert!(reply.from.is_cagents());
+    assert_eq!(reply.to.lineage, Some(sender));
+    assert_eq!(reply.reply_to, Some(local_orig.id));
+    assert_eq!(reply.state, Delivery::Pending);
+    assert!(reply.body.contains("Worker's chat"), "{}", reply.body);
+    let head_id: String = registry
+        .db
+        .query_row(
+            "SELECT message FROM mailbox_attention_heads WHERE lineage = ?1",
+            [sender.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(head_id, reply_id.to_string());
+
+    // 2. Non-awaited user message and `Party::cagents()` message emit no reply.
+    let unawaited_user = Message {
+        id: MessageId::new(),
+        from: Party::user(),
+        to: party(recipient),
+        reply_to: None,
+        body: "no wait".into(),
+        wait_until_ms: None,
+        state: Delivery::Pending,
+        created_ms: 110,
+    };
+    let user_run = queue_message(&mut registry, &unawaited_user, None, 111);
+    let gen_before = posted.generations().mail;
+    let outcome = registry
+        .drop_waiting_run(
+            agent,
+            user_run,
+            false,
+            "Removed",
+            "Worker",
+            Some("Worker"),
+            Some(hosted.id()),
+            112,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome.cross_device_reply, None);
+    assert_eq!(posted.generations().mail, gen_before);
+    assert!(
+        registry
+            .message(removal_reply_id(unawaited_user.id))
+            .unwrap()
+            .is_none()
+    );
+    let cagents_msg = Message {
+        id: MessageId::new(),
+        from: Party::cagents(),
+        to: party(recipient),
+        reply_to: None,
+        body: "system note".into(),
+        wait_until_ms: Some(500),
+        state: Delivery::Pending,
+        created_ms: 115,
+    };
+    let cagents_run = queue_message(&mut registry, &cagents_msg, None, 116);
+    let outcome = registry
+        .drop_waiting_run(
+            agent,
+            cagents_run,
+            false,
+            "Removed",
+            "Worker",
+            Some("Worker"),
+            Some(hosted.id()),
+            117,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome.cross_device_reply, None);
+    assert_eq!(posted.generations().mail, gen_before);
+    assert!(
+        registry
+            .message(removal_reply_id(cagents_msg.id))
+            .unwrap()
+            .is_none()
+    );
+
+    // 3. Awaited user message DOES emit a reply to `recipient_lineage = NULL`.
+    let awaited_user = Message {
+        id: MessageId::new(),
+        from: Party::user(),
+        to: party(recipient),
+        reply_to: None,
+        body: "waiting for reply".into(),
+        wait_until_ms: Some(500),
+        state: Delivery::Pending,
+        created_ms: 120,
+    };
+    let awaited_run = queue_message(&mut registry, &awaited_user, None, 121);
+    let gen_before = posted.generations().mail;
+    registry
+        .drop_waiting_run(
+            agent,
+            awaited_run,
+            false,
+            "Removed",
+            "Worker",
+            Some("Worker"),
+            Some(hosted.id()),
+            122,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(posted.generations().mail, gen_before + 1);
+    let user_replies = registry
+        .peek_messages(
+            None,
+            &Inbox {
+                all: false,
+                replies_to: Some(awaited_user.id),
+            },
+        )
+        .unwrap();
+    assert_eq!(user_replies.len(), 1);
+    assert_eq!(user_replies[0].id, removal_reply_id(awaited_user.id));
+
+    // 4. Cross-device carried message persists a durable `removed-device-reply:v1:`
+    // blob on the `state = 'read'` original row, survives claim recovery, and
+    // returns `cross_device_reply = Some("desktop")`.
+    let remote_sender = Party {
+        lineage: Some(Lineage(TerminalId::new())),
+        session: None,
+        title: Some("Remote".into()),
+        device: Some("desktop".into()),
+    };
+    let carried = Message {
+        id: MessageId::new(),
+        from: remote_sender,
+        to: party(recipient),
+        reply_to: None,
+        body: "from desktop".into(),
+        wait_until_ms: None,
+        state: Delivery::Pending,
+        created_ms: 130,
+    };
+    let carried_run = queue_message(&mut registry, &carried, Some("desktop"), 131);
+    let outcome = registry
+        .drop_waiting_run(
+            agent,
+            carried_run,
+            false,
+            "Removed",
+            "Worker",
+            Some("Worker"),
+            Some(hosted.id()),
+            132,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome.cross_device_reply.as_deref(), Some("desktop"));
+    assert_eq!(
+        registry.message(carried.id).unwrap().unwrap().state,
+        Delivery::Read
+    );
+    // Unnamed agent preserves `title: None` while formatting `body` with `agent_label`.
+    let carried_unnamed = Message {
+        id: MessageId::new(),
+        from: carried.from.clone(),
+        to: party(recipient),
+        reply_to: None,
+        body: "from desktop unnamed".into(),
+        wait_until_ms: None,
+        state: Delivery::Pending,
+        created_ms: 135,
+    };
+    let carried_unnamed_run = queue_message(&mut registry, &carried_unnamed, Some("desktop"), 136);
+    let outcome = registry
+        .drop_waiting_run(
+            agent,
+            carried_unnamed_run,
+            false,
+            "Removed",
+            "abcd1234",
+            None,
+            Some(hosted.id()),
+            137,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome.cross_device_reply.as_deref(), Some("desktop"));
+    // Restart claim recovery must not touch durable `state = 'read'` removal replies.
+    registry
+        .recover_conversation_claims(uuid::Uuid::new_v4(), &BTreeMap::new(), &BTreeSet::new())
+        .unwrap();
+    let pending = registry.pending_device_removal_replies("desktop").unwrap();
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[0].reply_id, removal_reply_id(carried.id));
+    assert_eq!(pending[0].original_id, carried.id);
+    assert_eq!(pending[0].lineage, recipient);
+    assert_eq!(pending[0].session, Some(hosted.id()));
+    assert_eq!(pending[0].title.as_deref(), Some("Worker"));
+    assert!(pending[0].body.contains("Worker's chat"));
+    assert_eq!(pending[1].original_id, carried_unnamed.id);
+    assert_eq!(pending[1].title, None);
+    assert!(pending[1].body.contains("abcd1234's chat"));
+    // Exact-blob compare-and-clear ignores a mismatched blob and clears on match.
+    registry
+        .clear_device_removal_reply(carried.id, b"wrong-blob")
+        .unwrap();
+    assert_eq!(
+        registry
+            .pending_device_removal_replies("desktop")
+            .unwrap()
+            .len(),
+        2
+    );
+    registry
+        .clear_device_removal_reply(carried.id, &pending[0].claim_blob)
+        .unwrap();
+    registry
+        .clear_device_removal_reply(carried_unnamed.id, &pending[1].claim_blob)
+        .unwrap();
+    assert!(
+        registry
+            .pending_device_removal_replies("desktop")
+            .unwrap()
+            .is_empty()
+    );
+}

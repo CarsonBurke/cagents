@@ -987,6 +987,18 @@ impl RemoteActor {
     ) -> Result<Vec<String>, String> {
         self.call("taken", json!([names]))
     }
+    /// See [`super::super::super::Handle::taken_and_pending`]. Falls back to
+    /// `already_taken` for older helpers that predate `"taken_or_pending"`.
+    pub(in crate::chat::runtime) fn taken_and_pending(
+        &self,
+        names: &[String],
+    ) -> Result<(Vec<String>, Vec<String>), String> {
+        match self.call("taken_or_pending", json!([names])) {
+            Ok(answer) => Ok(answer),
+            Err(error) if error == UNKNOWN_METHOD => Ok((self.already_taken(names)?, Vec::new())),
+            Err(error) => Err(error),
+        }
+    }
     /// `input` under `names`, for a helper that takes nothing twice under
     /// one name.
     pub(super) fn once(&self, names: Vec<String>, input: InputPayload) -> InputPayload {

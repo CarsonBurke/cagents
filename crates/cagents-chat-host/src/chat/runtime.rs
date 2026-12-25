@@ -409,8 +409,148 @@ struct IdleCloseRequest {
     acknowledgement: Arc<Mutex<()>>,
 }
 
+const MAX_LOCAL_NAMES: usize = 4096;
+
+struct LocalNamed {
+    sequence: u64,
+    taken: bool,
+}
+
+#[derive(Default)]
+struct LocalNames {
+    next_sequence: u64,
+    entries: std::collections::HashMap<String, LocalNamed>,
+}
+
+impl LocalNames {
+    fn reserve(&mut self, names: Vec<String>) -> Result<u64, Rejection> {
+        if names.iter().any(|name| self.entries.contains_key(name)) {
+            return Err(Rejection::Refused(ALREADY_TAKEN.into()));
+        }
+        self.next_sequence = self.next_sequence.wrapping_add(1);
+        let sequence = self.next_sequence;
+        for name in names {
+            self.entries.insert(
+                name,
+                LocalNamed {
+                    sequence,
+                    taken: false,
+                },
+            );
+        }
+        while self.entries.len() > MAX_LOCAL_NAMES {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, named)| named.sequence)
+                .map(|(name, _)| name.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        Ok(sequence)
+    }
+
+    fn rollback(&mut self, sequence: u64) {
+        self.entries.retain(|_, named| named.sequence != sequence);
+    }
+
+    fn finish(&mut self, sequence: u64, outcome: &Result<(), Rejection>) {
+        if matches!(outcome, Err(Rejection::Refused(_))) {
+            self.rollback(sequence);
+        } else {
+            self.finish_unknown(sequence);
+        }
+    }
+
+    fn finish_unknown(&mut self, sequence: u64) {
+        for named in self.entries.values_mut() {
+            named.taken |= named.sequence == sequence;
+        }
+    }
+
+    fn taken(&self, names: &[String]) -> Vec<String> {
+        names
+            .iter()
+            .filter(|name| self.entries.get(*name).is_some_and(|named| named.taken))
+            .cloned()
+            .collect()
+    }
+
+    fn pending(&self, names: &[String]) -> Vec<String> {
+        names
+            .iter()
+            .filter(|name| self.entries.get(*name).is_some_and(|named| !named.taken))
+            .cloned()
+            .collect()
+    }
+}
+
 /// Where the actor answers a command: taken, or why not.
-type CommandReply = crossbeam_channel::Sender<Result<(), Rejection>>;
+struct CommandReply {
+    sender: crossbeam_channel::Sender<Result<(), Rejection>>,
+    names: Option<(Arc<Mutex<LocalNames>>, u64, AtomicBool)>,
+}
+
+impl CommandReply {
+    fn plain(sender: crossbeam_channel::Sender<Result<(), Rejection>>) -> Self {
+        Self {
+            sender,
+            names: None,
+        }
+    }
+
+    fn named(
+        sender: crossbeam_channel::Sender<Result<(), Rejection>>,
+        names: Arc<Mutex<LocalNames>>,
+        sequence: u64,
+    ) -> Self {
+        Self {
+            sender,
+            names: Some((names, sequence, AtomicBool::new(false))),
+        }
+    }
+
+    fn cancel(&self) {
+        if let Some((names, sequence, settled)) = &self.names
+            && !settled.swap(true, Ordering::AcqRel)
+        {
+            names
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .rollback(*sequence);
+        }
+    }
+
+    fn send(
+        &self,
+        outcome: Result<(), Rejection>,
+    ) -> Result<(), crossbeam_channel::SendError<Result<(), Rejection>>> {
+        if let Some((names, sequence, settled)) = &self.names
+            && !settled.swap(true, Ordering::AcqRel)
+        {
+            names
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .finish(*sequence, &outcome);
+        }
+        self.sender.send(outcome)
+    }
+}
+
+impl Drop for CommandReply {
+    fn drop(&mut self) {
+        if let Some((names, sequence, settled)) = &self.names
+            && !settled.swap(true, Ordering::AcqRel)
+        {
+            names
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .finish_unknown(*sequence);
+        }
+    }
+}
 
 /// How the courier gives a conversation messages from other sessions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -463,6 +603,7 @@ impl Rejection {
 /// A conversation's answer to the courier's prompt. A steer's provider can
 /// give it after the courier has stopped waiting, so the courier may take it
 /// later instead.
+#[derive(Debug)]
 pub struct CourierAnswer {
     reply: delivery::Reply,
     admitted: bool,
@@ -830,6 +971,7 @@ struct Inner {
     /// Also set while a stop is unconfirmed: either way no turn may start yet.
     compaction_pending: Arc<AtomicBool>,
     courier_steering: Arc<CourierSteering>,
+    courier_names: Arc<Mutex<LocalNames>>,
     compaction_receipts: Arc<Mutex<CompactionReceipts>>,
     visible: Arc<AtomicBool>,
     observe_next: Arc<AtomicBool>,

@@ -1648,7 +1648,7 @@ fn update_readiness_fences_a_prompt_whose_caller_stopped_waiting() {
                     mode: super::super::PromptMode::Send,
                 },
             },
-            reply,
+            CommandReply::plain(reply),
         ))
         .unwrap();
     handle.wake();
@@ -1661,7 +1661,7 @@ fn update_readiness_fences_a_prompt_whose_caller_stopped_waiting() {
         .commands
         .send(CommandRequest::Actor(
             ActorCommand::CheckUpdateReadiness(result),
-            reply,
+            CommandReply::plain(reply),
         ))
         .unwrap();
     handle.wake();
@@ -2642,7 +2642,7 @@ fn queued_interrupt_rechecks_background_tasks_at_provider_dispatch() {
                 by_agent: false,
                 command: Command::Compact,
             },
-            reply,
+            CommandReply::plain(reply),
         ))
         .unwrap();
     handle.wake();
@@ -2661,7 +2661,7 @@ fn queued_interrupt_rechecks_background_tasks_at_provider_dispatch() {
                 including_subagents: false,
                 by_owner: true,
             },
-            reply,
+            CommandReply::plain(reply),
         ))
         .unwrap();
     handle.wake();

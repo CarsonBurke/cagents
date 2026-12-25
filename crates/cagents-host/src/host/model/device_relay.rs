@@ -275,17 +275,29 @@ impl Registry {
             .map_err(|error| error.to_string())
     }
 
-    /// Forgets which sessions used each device not in `kept`.
+    /// Forgets which sessions used each device not in `kept`, and clears any
+    /// durable cross-device removal replies queued for those devices.
     pub(crate) fn forget_devices_but(&mut self, kept: &[String]) -> Result<(), String> {
         let kept = serde_json::to_string(kept).map_err(|error| error.to_string())?;
-        self.db
-            .execute(
-                "DELETE FROM device_lineages
-                 WHERE device NOT IN (SELECT value FROM json_each(?1))",
-                [kept],
-            )
-            .map(drop)
-            .map_err(|error| error.to_string())
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        tx.execute(
+            "DELETE FROM device_lineages
+             WHERE device NOT IN (SELECT value FROM json_each(?1))",
+            [&kept],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.execute(
+            "UPDATE messages SET delivery_claim = NULL
+             WHERE state = 'read' AND carried_from IS NOT NULL
+               AND delivery_claim IS NOT NULL
+               AND carried_from NOT IN (SELECT value FROM json_each(?1))",
+            [&kept],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())
     }
 
     /// Whether `id` names a message here other than one `asker` sent
@@ -474,5 +486,105 @@ mod tests {
             .unwrap();
         registry.prune_messages(700).unwrap();
         assert_eq!(registry.peer_of(old_with_live_agent).unwrap(), None);
+    }
+
+    #[test]
+    fn forget_devices_but_clears_orphaned_device_removal_replies() {
+        use super::super::mailbox::{
+            PendingDeviceRemovalReply, REMOVED_DEVICE_REPLY_PREFIX, removal_reply_id,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = Registry::at(&dir.path().join("registry.sqlite3")).unwrap();
+        let recipient = Lineage(TerminalId::new());
+        let kept_msg = test_message(Lineage(TerminalId::new()), recipient, 10);
+        let forgotten_msg = test_message(Lineage(TerminalId::new()), recipient, 20);
+        let forgotten_delivered = test_message(Lineage(TerminalId::new()), recipient, 30);
+
+        registry.note_device_lineage("kept", recipient).unwrap();
+        registry
+            .note_device_lineage("forgotten", recipient)
+            .unwrap();
+        registry.keep_carried_message(&kept_msg, "kept").unwrap();
+        registry
+            .keep_carried_message(&forgotten_msg, "forgotten")
+            .unwrap();
+        registry
+            .keep_carried_message(&forgotten_delivered, "forgotten")
+            .unwrap();
+
+        let make_blob = |orig: &Message| {
+            let reply = PendingDeviceRemovalReply {
+                reply_id: removal_reply_id(orig.id),
+                original_id: orig.id,
+                lineage: recipient,
+                session: None,
+                title: Some("Worker".into()),
+                body: "removed".into(),
+                claim_blob: Vec::new(),
+            };
+            let mut blob = Vec::from(REMOVED_DEVICE_REPLY_PREFIX);
+            serde_json::to_writer(&mut blob, &reply).unwrap();
+            blob
+        };
+        for msg in [&kept_msg, &forgotten_msg] {
+            registry
+                .db
+                .execute(
+                    "UPDATE messages SET state = 'read', delivery_claim = ?2 WHERE id = ?1",
+                    params![msg.id.to_string(), make_blob(msg)],
+                )
+                .unwrap();
+        }
+        let delivered_claim = registry
+            .deliver_messages(
+                &[forgotten_delivered.id],
+                recipient.0,
+                40,
+                uuid::Uuid::new_v4(),
+            )
+            .unwrap();
+        assert_eq!(delivered_claim.ids, [forgotten_delivered.id]);
+        assert_eq!(
+            registry
+                .pending_device_removal_replies("kept")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            registry
+                .pending_device_removal_replies("forgotten")
+                .unwrap()
+                .len(),
+            1
+        );
+
+        registry.forget_devices_but(&["kept".into()]).unwrap();
+        assert!(registry.uses_device("kept", recipient).unwrap());
+        assert!(!registry.uses_device("forgotten", recipient).unwrap());
+        assert_eq!(
+            registry
+                .pending_device_removal_replies("kept")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            registry
+                .pending_device_removal_replies("forgotten")
+                .unwrap()
+                .is_empty()
+        );
+        // Active `state = 'delivered'` claims must not be touched by `forget_devices_but`.
+        let still_claimed: Option<Vec<u8>> = registry
+            .db
+            .query_row(
+                "SELECT delivery_claim FROM messages WHERE id = ?1",
+                [forgotten_delivered.id.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(still_claimed.is_some());
     }
 }
