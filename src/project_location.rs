@@ -198,7 +198,16 @@ fn discover_with_context(
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return without_git(directory, inherit_git_context);
         }
-        Err(error) => return Err(DiscoverError::RunGit { error }),
+        Err(error) => {
+            // Git starts in the folder, so one that may not be entered fails here.
+            if let Err(error) = fs::symlink_metadata(directory.join(".")) {
+                return Err(DiscoverError::ReadFolder {
+                    path: directory,
+                    error,
+                });
+            }
+            return Err(DiscoverError::RunGit { error });
+        }
     };
     if output.status.success() {
         if let Some(version) = git_requirement::outdated(Path::new("git")) {
@@ -1196,6 +1205,30 @@ mod tests {
                 kind: ProjectKind::Folder,
             }
         );
+    }
+
+    /// Without the permission to enter the folder, Git doesn't even start.
+    #[test]
+    fn a_folder_that_may_not_be_entered_is_the_one_named() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid has no pointer arguments or preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            // Root enters any folder.
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let locked = root.path().canonicalize().unwrap().join("locked");
+        fs::create_dir(&locked).unwrap();
+        for mode in [0o000, 0o444] {
+            fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).unwrap();
+            let found = discover_checkout(&locked);
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+            let Err(DiscoverError::ReadFolder { path, error }) = found else {
+                panic!("{mode:o}: {found:?}");
+            };
+            assert_eq!(path, locked);
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        }
     }
 
     #[test]
