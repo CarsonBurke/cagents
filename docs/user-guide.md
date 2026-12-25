@@ -680,9 +680,24 @@ isn't met, or a repository your account can't merge in holds it back, and the
 question says what to do. Rules an administrator could pass over are left to
 GitHub.
 
-Only you can merge this way: cagents refuses agents, whatever their permissions,
-on this computer and on linked ones. That covers merging from cagents only. An
-agent that may run `gh` can still merge with it, as one can for work you marked
+`cagents work merge` does the same from a shell:
+
+```sh
+cagents work merge 123 --dry-run        # what merging it would do; merges nothing
+cagents work merge 123 --yes            # merge when nothing stands against it
+cagents work merge 123 --anyway --yes   # merge despite a failed check or a request for changes
+```
+
+It takes a pull request's number, its URL, or a card's branch or worktree. What
+holds a merge back here holds it back there too. `--head COMMIT` merges only if
+the pull request is still at that commit, and `--title` and `--body` change what
+the merge's commit says.
+
+An agent with **Full approvals** on this computer can merge with that command,
+by the same rules, and the background service's log says which agent merged
+what, and what came of it. cagents refuses other agents, and every agent on a
+linked computer. That covers merging from cagents only. An agent that may run
+`gh` can still merge with it, as one can for work you marked
 [**Steward and merge**](#automations-that-work-through-the-steward-queue).
 
 From your phone, open the pull request under **Work** and press **Merge…**. It
@@ -695,9 +710,12 @@ menu.
 **Check out pull request** in the PR header opens the pull request's own branch in
 a worktree. Commits that you or an agent push from there go to that pull request.
 If you can't push to it, or its branch was deleted, you get a local `pr/N` branch
-instead. If a worktree already has the branch, you can update it or keep your
-local work. The checkout you had stays as it is. In ceditor, **Worktrees** at the
-bottom says how recent checkouts went, with **Open worktree**.
+instead, as you do if your own branch of that name has commits the pull request
+doesn't, or doesn't track the pull request, as `main` doesn't when a fork's pull
+request comes from its `main`. If a worktree already has the branch, you can
+update it or keep your local work. The checkout you had stays as it is. In
+ceditor, **Worktrees** at the bottom says how recent checkouts went, with **Open
+worktree**.
 
 ## Worktrees
 
@@ -751,6 +769,12 @@ files couldn't all be written, or you cancelled, Git removes the folder and keep
 the branch it made; the message says so, and creating the worktree again uses
 that branch.
 
+For a pull request, check it out again, also after a restart. Cagents finishes
+what Git had begun and opens the worktree, with your own files in it kept, or
+names the folder or files in the way and what to do. A file that you deleted
+there comes back if the pull request changes it and Cagents has to finish the
+update.
+
 ## Linear tickets from the CLI
 
 `cagents linear` reads and updates tickets directly through Linear's GraphQL
@@ -764,6 +788,10 @@ starts without your shell's environment. It needs `secret-tool`
 (libsecret-tools); on a Mac, set `LINEAR_API_KEY` instead. `cagents linear key remove` removes it. A key in
 `LINEAR_API_KEY` is used before a saved one. Cagents keeps the key nowhere else
 and never puts it in command arguments.
+
+An agent with **Full approvals** on this computer can run both commands, for
+example to save a key from a file it pipes in. Other agents are refused. Don't
+paste the key in a conversation, where it would be kept with the transcript.
 
 For multiple workspaces, save each key under a name, with
 `cagents linear --workspace WORK key set` or in `CAGENTS_LINEAR_API_KEY_WORK`,
@@ -1177,13 +1205,14 @@ approve, and apply it from the CLI:
 
 ```sh
 cagents work setup show                           # show copy patterns, commands, fingerprint, and trust
-cagents work setup trust --fingerprint SHA256     # explicitly trust setup commands (user CLI only)
+cagents work setup trust --fingerprint SHA256     # approve the setup commands
 cagents work setup prepare .worktrees/fix-login   # copy approved files and print the prepared command
 ```
 
-Copy-only configurations need no trust; setup commands require explicit user
+Copy-only configurations need no trust; setup commands require explicit
 approval tied to the file's SHA-256 fingerprint and are never executed
-implicitly. See [Worktree setup](worktree-setup.md) for the full configuration
+implicitly. An agent with **Full approvals** on this computer can approve them
+too. See [Worktree setup](worktree-setup.md) for the full configuration
 format and safety guarantees.
 
 ## Removing a worktree
@@ -1315,7 +1344,8 @@ has moved on or is checked out elsewhere, the worktree is on the commit it was o
 and on no branch. Nothing happens if something is at the path now. Ignored files,
 such as `.env`, aren't in a snapshot, and the snapshot stays. The repository's
 `post-checkout` hook doesn't run, since it could get in the way of your files.
-Only you can restore a worktree, not an agent.
+An agent with **Full approvals** on this computer can restore one too; other
+agents can't.
 
 A snapshot is a stash-shaped commit under `refs/cagents/snapshots/`. To get the
 work into another worktree of the project, run `git stash apply --index REF` there,
@@ -1327,7 +1357,9 @@ there, or any process of yours has its working directory, an open file or a
 mapped file inside it, the shell running `cagents work rm` included. Processes in
 containers are not seen; stop them first. Sessions in other worktrees keep
 running, and the daemon refuses to upgrade or shut down until the removal
-finishes. Agents may read plans, but only you can remove a worktree.
+finishes. Agents may read plans. One with **Full approvals** on this computer may
+also remove a worktree, under the same checks, and the background service's log
+says which agent did, and what came of it.
 
 ## Windows
 
@@ -1411,7 +1443,9 @@ that its own first command turned down sends none.
 **Run a command first** runs a shell command, the precheck, in the chosen
 directory. If it exits with zero, the prompt is sent; any other exit skips the
 run. If it runs out of time, the run fails. If cagents stops while the command runs,
-the run is recorded as interrupted and isn't sent again. At most four such
+the run is recorded as interrupted and isn't sent again; where it can't tell whether
+the command has ended, the automation is paused until the computer restarts. On
+macOS such a command can't run yet, so the run fails. At most four such
 commands run at once; a scheduled run that is due meanwhile waits up to 15 minutes.
 
 A run that finds too many agents at work isn't failed. It reads

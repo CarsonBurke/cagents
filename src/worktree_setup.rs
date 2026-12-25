@@ -393,6 +393,39 @@ impl SetupPlan {
     }
 }
 
+/// A change to a project's recorded approval that an agent's command asks the
+/// daemon for. It is the part of `worktree_creation::Request` that the command
+/// line, which builds without that module, can send, in the same encoding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TrustRequest {
+    Trust { primary: PathBuf, plan: SetupPlan },
+    Untrust { primary: PathBuf },
+}
+
+/// What `worktree_creation::Reply` says to a [`TrustRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TrustReply {
+    Trusted,
+    Untrusted {
+        /// Whether any approval was recorded.
+        revoked: bool,
+    },
+}
+
+impl TrustRequest {
+    pub fn encode(&self) -> Result<String, String> {
+        serde_json::to_string(self).map_err(|error| {
+            format!("The project's path can't be sent to the background service: {error}")
+        })
+    }
+}
+
+impl TrustReply {
+    pub fn decode(reply: &str) -> Result<Self, String> {
+        serde_json::from_str(reply).map_err(|error| error.to_string())
+    }
+}
+
 /// Resolves the primary (non-bare) checkout of the Git repository containing `path`.
 pub fn primary_checkout(path: &Path, cancel: &CancellationToken) -> Result<PathBuf, SetupError> {
     check_cancel(cancel)?;
@@ -513,8 +546,9 @@ pub fn is_trusted(
     }
 }
 
-/// Call only after explicit user approval of this exact plan for this project.
-/// A repository file cannot grant trust to itself, and changing config revokes it.
+/// Call only after the person, or an agent with Full approvals, approved this
+/// exact plan for this project. A repository file cannot grant trust to itself,
+/// and changing config revokes it.
 pub fn trust(
     primary: &Path,
     plan: &SetupPlan,
