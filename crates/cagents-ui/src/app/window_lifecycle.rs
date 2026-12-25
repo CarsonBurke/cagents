@@ -597,6 +597,16 @@ impl Cagents {
         self.file_on_screen(card)?.find_is_shown().then_some(card)
     }
 
+    /// The focused card when Find is closed in its file and there is a search
+    /// for Next and Previous to go on with.
+    pub(super) fn focused_repository_card_with_last_find(&self) -> Option<CardId> {
+        let card = self.workspace.focused()?;
+        if self.pane_content_inputs_blocked(card) {
+            return None;
+        }
+        self.file_on_screen(card)?.can_resume_find().then_some(card)
+    }
+
     pub(super) fn projects_sidebar_mode(&self) -> SidebarMode {
         if self.chrome_ui.projects_collapsed {
             SidebarMode::Compact

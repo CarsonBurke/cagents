@@ -14288,6 +14288,86 @@ fn replace_with_the_same_text_still_advances() {
     assert_eq!(editor_cursor(&runtime), selected(caret(0, 4), caret(0, 7)));
 }
 
+/// Next and Previous go on with a closed search from the caret, with the
+/// keyboard left in the text; without an earlier search they do nothing.
+#[test]
+fn stepping_goes_on_with_a_search_that_was_closed() {
+    let card = CardId::new();
+    for large in [false, true] {
+        // A file too large to search at once finishes the step later.
+        let text = format!(
+            "foo foo foo\n{}",
+            "bar\n".repeat(if large { 3000 } else { 1 })
+        );
+        let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.txt", &text);
+        assert!(!runtime.can_resume_find());
+        update_find_settled(&mut runtime, RepositoryAction::FindNext { card });
+        assert!(!runtime.find_is_open());
+
+        update_find_settled(&mut runtime, RepositoryAction::OpenFind { card });
+        update_find_settled(
+            &mut runtime,
+            RepositoryAction::FindQueryChanged {
+                card,
+                query: "foo".into(),
+            },
+        );
+        update_find_settled(&mut runtime, RepositoryAction::CloseFind { card });
+        assert!(runtime.can_resume_find());
+        update_find_settled(&mut runtime, RepositoryAction::FindNext { card });
+        assert_eq!(runtime.find_query(), Some("foo"), "large: {large}");
+        assert_eq!(runtime.find_match_position(), Some((1, 3)));
+        assert_eq!(editor_cursor(&runtime), selected(caret(0, 4), caret(0, 7)));
+        assert_eq!(runtime.last_editor_input, EditorInput::Source);
+
+        update_find_settled(&mut runtime, RepositoryAction::CloseFind { card });
+        update_find_settled(&mut runtime, RepositoryAction::FindPrevious { card });
+        assert_eq!(runtime.find_match_position(), Some((0, 3)));
+    }
+}
+
+/// Find, asked for again from the text, takes what has been selected there
+/// since. A match a step selected, several lines or a selection made before
+/// the keyboard went to the query leave the search as it is.
+#[test]
+fn find_asked_for_again_takes_a_term_selected_in_the_text() {
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.txt", "foo bar\nfob bar\n");
+    update_find_settled(&mut runtime, RepositoryAction::OpenFind { card });
+    update_find_settled(
+        &mut runtime,
+        RepositoryAction::FindOptionsChanged {
+            card,
+            option: crate::ui_controls::FindOption::Regex,
+            enabled: true,
+        },
+    );
+    update_find_settled(
+        &mut runtime,
+        RepositoryAction::FindQueryChanged {
+            card,
+            query: "fo.".into(),
+        },
+    );
+    let again = |runtime: &mut RepositoryRuntime, cursor, from| {
+        place_caret(runtime, cursor);
+        runtime.last_editor_input = from;
+        update_find_settled(runtime, RepositoryAction::OpenFind { card });
+        assert_eq!(runtime.last_editor_input, EditorInput::Find);
+        runtime.find_query.clone()
+    };
+    let word = selected(caret(1, 4), caret(1, 7));
+    let source = EditorInput::Source;
+    let matched = selected(caret(1, 0), caret(1, 3));
+    assert_eq!(again(&mut runtime, matched, source), "fo.");
+    let lines = selected(caret(0, 4), caret(1, 3));
+    assert_eq!(again(&mut runtime, lines, source), "fo.");
+    assert_eq!(again(&mut runtime, word, EditorInput::Find), "fo.");
+
+    assert_eq!(again(&mut runtime, word, source), "bar");
+    assert_eq!(runtime.find_match_position(), Some((1, 2)));
+}
+
 /// After the reader moves the caret, Replace first selects the next match
 /// from there rather than editing one that is no longer on screen; Next
 /// and Previous likewise step from the caret. A match the reader selected

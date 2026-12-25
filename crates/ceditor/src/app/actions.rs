@@ -2325,10 +2325,21 @@ impl Editor {
         captured: bool,
     ) -> Option<Task<Message>> {
         let tab = self.current()?;
-        if !tab.runtime.find_is_open() {
-            return None;
-        }
-        let action = editor_assistance::find_key_action(tab.id, event, captured)?;
+        let action = if tab.runtime.find_is_open() {
+            editor_assistance::find_key_action(tab.id, event, captured)?
+        } else {
+            // Next and Previous go on with the last search, unless the reader
+            // bound their keys to something else.
+            let action = editor_assistance::find_next_key_action(tab.id, event)?;
+            if captured
+                || self.modal_open()
+                || !tab.runtime.can_resume_find()
+                || self.pressed_shortcut(event).is_some()
+            {
+                return None;
+            }
+            action
+        };
         Some(self.update(Message::Repository(action)))
     }
 

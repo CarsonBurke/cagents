@@ -1888,7 +1888,9 @@ the moment an alert is sent can lose or repeat it.
 - **Ctrl+F** opens Find and focuses its query. Click the buffer to keep editing,
   undoing and redoing with Find open; the match count updates without moving
   your caret. **Enter** / **Shift+Enter** in the query and **F3** / **Shift+F3**
-  in the buffer move between matches. **Escape** closes Find and focuses the buffer.
+  in the buffer move between matches. **Escape** closes Find and focuses the buffer;
+  **F3** / **Shift+F3** there go on with the same search. With Find open, select
+  other text on one line and press **Ctrl+F** again to search for that.
 - Find offers **Aa** (match case), **Word** (whole words), and `.*` (regular
   expressions). Invalid expressions show an inline error. **Selection** searches
   only the selection captured when enabled. Matching preferences persist for

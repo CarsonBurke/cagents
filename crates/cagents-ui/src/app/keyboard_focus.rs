@@ -1772,7 +1772,13 @@ impl Cagents {
         }
         // The focused Find field also captures F3. Consult the binding so
         // the workspace keeps both the initial press and repeats of its chord.
-        if let Some(card) = self.focused_repository_card_with_find()
+        // While Find is closed it is the text's alone, not a field's.
+        let resumes = || {
+            (!captured && !self.input_focus.input_trace.keyboard(&event).in_field())
+                .then(|| self.focused_repository_card_with_last_find())
+                .flatten()
+        };
+        if let Some(card) = self.focused_repository_card_with_find().or_else(resumes)
             && let Some(action) = editor_assistance::find_next_key_action(card, &event)
             && !workspace_widget::is_global_shortcut_press(
                 &event,

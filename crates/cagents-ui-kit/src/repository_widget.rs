@@ -3552,6 +3552,11 @@ pub struct RepositoryRuntime {
     find_open: bool,
     /// The find bar's query exactly as the user typed it.
     find_query: String,
+    /// The query of the last search that was closed, which Next and Previous
+    /// go on with while the bar is closed.
+    last_find: Option<String>,
+    /// The step, forward or back, that such a search takes once it finishes.
+    find_resume: Option<bool>,
     find_options: crate::editor_search::FindOptions,
     find_selection: Option<FindScope>,
     /// Captured scope coordinates belong only to this native buffer revision.

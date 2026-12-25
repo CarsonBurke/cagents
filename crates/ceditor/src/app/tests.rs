@@ -2437,6 +2437,36 @@ fn standalone_find_tracks_real_edits_undo_redo_and_preserves_selection_on_close(
 }
 
 #[test]
+fn standalone_f3_goes_on_with_a_closed_search_unless_it_is_bound() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    std::fs::write(root.join("a.rs"), "hit hit\n").unwrap();
+    let mut app = editor();
+    let id = add(&mut app, root.to_str().unwrap(), Some("a.rs"));
+    file_loaded(&mut app, id, root, "a.rs");
+    drop(app.update(Message::FindInFile));
+    drop(
+        app.update(Message::Repository(RepositoryAction::FindQueryChanged {
+            card: id,
+            query: "hit".into(),
+        })),
+    );
+    drop(app.update(Message::Repository(RepositoryAction::CloseFind {
+        card: id,
+    })));
+    let bound = std::mem::replace(&mut app.shortcuts.toggle_sidebar, "F3".into());
+    navigate_find_key(&mut app, false);
+    assert!(!app.find_is_open());
+    app.shortcuts.toggle_sidebar = bound;
+    navigate_find_key(&mut app, false);
+    assert!(app.find_is_open());
+    assert_eq!(
+        app.tab(id).unwrap().runtime.find_match_position(),
+        Some((1, 2))
+    );
+}
+
+#[test]
 fn standalone_find_leaves_captured_buffer_keys_to_their_owner() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();

@@ -14030,6 +14030,44 @@ fn editor_find_respects_configured_f3_shortcuts() {
     }
 }
 
+/// F3 in the text goes on with a search Escape closed, but not one bound to
+/// another command, nor typed in a field.
+#[test]
+fn f3_goes_on_with_a_closed_search_from_the_text_only() {
+    let mut app = context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    let (runtime, _) = RepositoryRuntime::open_fixture(card, "notes.txt", "tail tail tail\n");
+    app.cards
+        .insert(card, CardRuntime::Repository(Box::new(runtime)));
+    let open = |app: &Cagents| repository_runtime(app, card).find_is_open();
+    drop(app.update(editor_find_key(false).message(false)));
+    assert!(!open(&app), "nothing was searched for yet");
+
+    drop(app.update(Message::Repository(RepositoryAction::OpenFind { card })));
+    drop(
+        app.update(Message::Repository(RepositoryAction::FindQueryChanged {
+            card,
+            query: "tail".into(),
+        })),
+    );
+    drop(app.update(Message::Repository(RepositoryAction::CloseFind { card })));
+
+    drop(app.update(editor_find_key(false).message(true)));
+    assert!(!open(&app), "a field took the key");
+    let bound = app.settings.keyboard_shortcuts.command_palette.clone();
+    app.settings.keyboard_shortcuts.command_palette = settings::parse_chords("F3");
+    drop(app.update(editor_find_key(false).message(false)));
+    assert!(!open(&app), "F3 opens the palette");
+    drop(app.update(Message::Palette(palette_ui::Action::Close)));
+    app.settings.keyboard_shortcuts.command_palette = bound;
+
+    drop(app.update(editor_find_key(false).message(false)));
+    let position = |app: &Cagents| repository_runtime(app, card).find_match_position();
+    assert_eq!(position(&app), Some((1, 3)));
+    drop(app.update(editor_find_key(true).message(false)));
+    assert_eq!(position(&app), Some((0, 3)));
+}
+
 /// The editor's menu names the chords in use: Find's as the reader bound it,
 /// and Ctrl+H for Replace unless they gave that to another command.
 #[cfg(not(target_os = "macos"))]
