@@ -683,6 +683,9 @@ impl Cagents {
         {
             return Task::none();
         }
+        if self.pull_request_waits_for_dictation() {
+            return Task::none();
+        }
         let Some(dialog) = self.dialogs.pull_request.take() else {
             return Task::none();
         };
@@ -748,6 +751,12 @@ impl Cagents {
             None
         };
         self.pull_request_sending(&dialog);
+        let submission = uuid::Uuid::new_v4();
+        self.status = Some(TransientNotice::progress(
+            Raised::Asked,
+            NoticeKey::PullRequestCreation(submission),
+            "Creating the pull request…",
+        ));
         let creation = cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || match device_request {
                 Some(device_request) => device_github::create_on_device(device_request),
@@ -760,6 +769,7 @@ impl Cagents {
             let result = joined_creation(result);
             Message::PullRequestCreated {
                 dialog: Box::new(dialog),
+                submission,
                 generation,
                 result,
             }

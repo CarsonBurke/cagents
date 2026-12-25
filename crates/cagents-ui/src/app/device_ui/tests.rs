@@ -718,7 +718,7 @@ fn saved_device_reload_failure_keeps_selection_and_allows_retry() {
     app.device_ui.busy = true;
 
     std::fs::write(path, b"incomplete JSON").unwrap();
-    drop(app.update(Message::Device(Action::ConfigSaved(Ok(())))));
+    drop(app.update(Message::Device(Action::ConnectionSaved(Ok(None)))));
 
     assert!(!app.device_ui.busy);
     assert!(app.device_ui.open && app.device_ui.configure);
@@ -3581,6 +3581,7 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
     })));
     assert!(app.project_ui.modal_open());
     app.status = None;
+    app.project_ui.let_deletion_question_be_read();
     drop(app.update(Message::ProjectUi(project_ui::Action::ConfirmDelete)));
     assert!(app.status.is_none(), "{:?}", app.status);
     assert!(
@@ -3657,6 +3658,12 @@ fn linked_coordinates_preserve_unicode_boundaries_and_clamp_to_the_file() {
         state.content.cursor().position,
         text_editor::Position { line: 1, column: 3 }
     );
+    state.jump_to_fragment("L1-L2");
+    assert_eq!(
+        state.content.cursor().position,
+        text_editor::Position { line: 0, column: 0 }
+    );
+    assert_eq!(state.notice, None);
 }
 
 fn editor_revision(inode: u64) -> FileRevision {
@@ -4133,6 +4140,7 @@ fn unsaved_file_blocks_navigation_and_close_until_explicit_save_or_discard() {
             panel: Panel::Changes,
         },
         Action::Configure,
+        Action::EditDevice(1),
         Action::Browse,
         Action::Visit("/elsewhere".into()),
         Action::Read("second".into()),
@@ -5745,6 +5753,75 @@ fn a_created_device_worktree_waits_for_its_own_listing() {
     assert_eq!(app.active_workspace.as_deref(), Some(linked.as_path()));
 }
 
+/// Device tools delete a worktree the sidebar doesn't list yet in the same
+/// dialog as its row would, once the device has listed it. No name reaches
+/// Git unasked.
+#[test]
+fn a_device_worktree_named_before_its_listing_is_asked_about() {
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let project = ListedProject::install(&mut app);
+    let linked = project.main.join(".worktrees/topic");
+    let remove = |app: &mut Cagents, directory: &Path, name: &str| {
+        app.device_ui.open = true;
+        app.device_ui.busy = false;
+        app.device_ui.directory = directory.to_path_buf();
+        drop(app.update_device(Action::Git(GitOperation::RemoveWorktree {
+            name: name.into(),
+        })));
+        assert!(app.device_ui.pending.is_none(), "{name}");
+    };
+    let row = |path: &Path, branch: &str| crate::device_service::NavigationWorktree {
+        path: path.to_path_buf(),
+        branch: Some(format!("refs/heads/{branch}")),
+        ..Default::default()
+    };
+    let list = |app: &mut Cagents, worktrees| {
+        let generation = app.repository_load.generations[&project.id];
+        drop(app.device_project_loaded(
+            project.id,
+            generation,
+            Ok(crate::device_service::Navigation {
+                repository: project.key.clone(),
+                worktrees,
+            }),
+        ));
+        assert!(app.device_ui.entering.is_none());
+    };
+
+    // Neither a name that can't be one nor a folder that is no open project
+    // reads anything; the tools stay and say why.
+    for (directory, name) in [
+        (project.main.as_path(), "../topic"),
+        (Path::new("/srv/device-only/elsewhere"), "topic"),
+    ] {
+        remove(&mut app, directory, name);
+        assert!(app.device_ui.open, "{name}");
+        assert!(app.device_ui.notice.take().is_some(), "{name}");
+        assert!(app.device_ui.entering.is_none(), "{name}");
+    }
+
+    // A name the device doesn't list either is only said to be missing.
+    let workspace_before = app.active_workspace.clone();
+    remove(&mut app, &project.main, "topic");
+    assert!(!app.device_ui.open);
+    assert!(app.sidebar_model.project(project.id).unwrap().reloading);
+    list(&mut app, vec![row(&project.main, "main")]);
+    assert!(!app.project_ui.modal_open());
+    assert!(noticed(
+        &app,
+        "The device lists no worktree with this name in the project."
+    ));
+
+    remove(&mut app, &project.main, " topic ");
+    assert!(!app.project_ui.modal_open());
+    list(
+        &mut app,
+        vec![row(&project.main, "main"), row(&linked, "topic")],
+    );
+    assert!(app.project_ui.modal_open());
+    assert_eq!(app.active_workspace, workspace_before);
+}
+
 #[test]
 fn choosing_a_project_on_a_device_closes_once_the_project_opens() {
     const CHILD: &str = "CAGENTS_TEST_REMOTE_CHOOSE_PROJECT";
@@ -6640,6 +6717,51 @@ fn a_lost_project_waits_on_the_outage_and_recovers_by_itself() {
     );
 }
 
+/// What was said about a lost project before the window noticed the outage
+/// is taken back from the notices, where an earlier update filed it: the
+/// banner and the row say it now. Any other notice stands.
+#[test]
+fn the_outage_banner_withdraws_lost_projects_filed_notices() {
+    let (mut app, ids) = device_projects(&["website", "notes", "broken"]);
+    let [website, notes, broken] = ids[..] else {
+        unreachable!()
+    };
+    app.sidebar_model.device = Some("studio".into());
+    let failures = [
+        (
+            broken,
+            ReadFailure::Failed("Project directory is unavailable".into()),
+        ),
+        (website, disconnected("reset")),
+        (notes, disconnected("reset")),
+    ];
+    for (project_id, failure) in failures {
+        app.repository_load.generations.insert(project_id, 1);
+        drop(app.update(Message::DeviceProjectLoaded {
+            project_id,
+            generation: 1,
+            result: Err(failure),
+        }));
+    }
+    let filed = |app: &Cagents| {
+        (
+            [website, notes].map(|project| app.notices.has(NoticeKey::ProjectLost(project))),
+            app.notices
+                .recent()
+                .any(|entry| entry.notice.message == "Project directory is unavailable"),
+        )
+    };
+    assert_eq!(filed(&app), ([true, true], true));
+
+    drop(app.update(Message::DaemonHealth(
+        crate::daemon_health::State::Unreachable {
+            since: std::time::SystemTime::now(),
+        },
+    )));
+    assert_eq!(filed(&app), ([false, false], true));
+    assert!(app.status.is_none(), "{:?}", app.status);
+}
+
 /// Another project answering means the device is back, so a lost one is
 /// read then; a project removed or closing while lost is no longer probed.
 #[test]
@@ -6817,6 +6939,304 @@ fn connecting_waits_for_an_address_and_a_name_the_device_list_takes() {
     enter("me@studio", "local");
     drop(app.update(Message::Device(Action::ConfigSave)));
     assert!(!app.device_ui.busy);
+}
+
+/// A computer that couldn't be reached leaves the Connect dialog as it was
+/// typed, with the reason, and the next try corrects what the first one saved.
+// ProjectDirs uses the isolated XDG config directory on Linux.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_failed_connection_keeps_what_was_typed_and_the_next_one_corrects_it() {
+    const CHILD: &str = "CAGENTS_TEST_CORRECT_CONNECTION";
+    const TEST: &str = "app::device_ui::tests::a_failed_connection_keeps_what_was_typed_and_the_next_one_corrects_it";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_STATE_HOME", root.path().join("state"))
+            .env("XDG_CACHE_HOME", root.path().join("cache"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+    let device = |name: &str, host: &str| crate::device::Device {
+        name: name.into(),
+        host: host.into(),
+        executable: DEFAULT_EXECUTABLE.into(),
+    };
+    let shown = |app: &Cagents| {
+        super::super::chat_ui::tests::texts(app.device_dialog(), iced::Size::new(1200.0, 800.0))
+    };
+    let answer = |device: &str, result| {
+        Message::Device(Action::DeviceOpened {
+            device: device.into(),
+            result,
+            replace: true,
+            source_token: None,
+        })
+    };
+    // Whether each field takes what is typed.
+    let editable = |app: &Cagents| {
+        super::super::tests::accessible_nodes(
+            &mut app.device_dialog(),
+            &super::super::tests::headless_renderer(),
+            iced::Size::new(1200.0, 800.0),
+        )
+        .iter()
+        .map(|node| node.node())
+        .filter(|node| node.role() == iced_accessibility::accesskit::Role::TextInput)
+        .map(|node| !node.is_disabled())
+        .collect::<Vec<_>>()
+    };
+    let unreachable = || Err(OpenFailure::Other("SSH found no computer there.".into()));
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    app.device_ui.set_devices(Vec::new());
+
+    drop(app.update(Message::Device(Action::Configure)));
+    drop(app.update(Message::Device(Action::ConfigHost("me@studoi".into()))));
+    drop(app.update(Message::Device(Action::ConfigName("studio".into()))));
+    assert_eq!(editable(&app), [true; 3]);
+    let tried = save_connection(None, device("studio", "me@studoi")).unwrap();
+    assert!(tried.is_some());
+    drop(app.update(Message::Device(Action::ConnectionSaved(Ok(tried)))));
+    assert!(app.device_ui.open && app.device_ui.busy);
+    // It shows that it is connecting, and takes nothing it would lose.
+    let texts = shown(&app);
+    assert!(texts.iter().any(|text| text == "Connecting…"), "{texts:?}");
+    assert!(!texts.iter().any(|text| text == "Connect"), "{texts:?}");
+    assert_eq!(editable(&app), [false; 3]);
+    assert_eq!(app.device_ui.switching.as_deref(), Some("studio"));
+
+    drop(app.update(answer("studio", unreachable())));
+    assert!(app.device_ui.open && !app.device_ui.busy);
+    assert_eq!(app.device_ui.config_host, "me@studoi");
+    assert_eq!(editable(&app), [true; 3]);
+    let texts = shown(&app);
+    assert!(texts.iter().any(|text| text == "Connect"), "{texts:?}");
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == "SSH found no computer there."),
+        "{texts:?}"
+    );
+
+    // Under the same name, the address is corrected in place.
+    drop(app.update(Message::Device(Action::ConfigHost("me@studio".into()))));
+    drop(app.update(Message::Device(Action::ConfigSave)));
+    assert!(app.device_ui.busy && app.device_ui.notice.is_none());
+    let tried =
+        save_connection(app.device_ui.tried.clone(), device("studio", "me@studio")).unwrap();
+    assert!(tried.is_some());
+    assert_eq!(
+        crate::device::list().unwrap(),
+        [device("studio", "me@studio")]
+    );
+    drop(app.update(Message::Device(Action::ConnectionSaved(Ok(tried)))));
+
+    // Cancel ends the attempt, and then closes the dialog.
+    assert!(app.device_ui.can_close());
+    drop(app.update(Message::Device(Action::Close)));
+    assert!(app.device_ui.connecting.is_none());
+    assert!(app.device_ui.open && !app.device_ui.busy);
+    assert!(app.device_ui.switching.is_none());
+    // An answer already on its way then changes nothing.
+    let (_, opened) = OpenedSwitch::target(
+        "studio",
+        WindowOrigin::of_device_window("device-w0123456789abcde", None, || None),
+    );
+    let said = app.notices.recent().count();
+    for late in [Ok(Some(opened)), unreachable()] {
+        drop(app.update(answer("studio", late)));
+        assert!(app.window_exit.exit.is_none());
+        assert!(app.device_ui.ready_switch.is_none());
+        assert!(app.device_ui.open && app.device_ui.notice.is_none());
+        assert_eq!(app.notices.recent().count(), said);
+    }
+    drop(app.update(Message::Device(Action::Close)));
+    assert!(!app.device_ui.open);
+    drop(app.update(Message::Device(Action::Configure)));
+    assert_eq!(app.device_ui.config_host, "me@studio");
+
+    // Under another name, the one that never connected goes.
+    let renamed = device("atelier", "me@studio");
+    let tried = save_connection(app.device_ui.tried.clone(), renamed.clone()).unwrap();
+    assert!(tried.is_some());
+    assert_eq!(
+        crate::device::list().unwrap(),
+        std::slice::from_ref(&renamed)
+    );
+    // One saved before, or changed elsewhere since, isn't the dialog's.
+    assert!(save_connection(None, renamed.clone()).unwrap().is_none());
+    let stale = Tried {
+        device: device("atelier", "me@studoi"),
+        computer: None,
+    };
+    assert!(save_connection(Some(stale), device("atelier", "me@other")).is_err());
+    assert_eq!(
+        crate::device::list().unwrap(),
+        std::slice::from_ref(&renamed)
+    );
+
+    // One that connects closes the dialog, and the next starts empty.
+    drop(app.update(Message::Device(Action::ConfigName("atelier".into()))));
+    drop(app.update(Message::Device(Action::ConnectionSaved(Ok(tried.clone())))));
+    assert!(app.device_ui.open && app.device_ui.connecting.is_some());
+    drop(app.update(answer("atelier", Ok(None))));
+    assert!(!app.device_ui.open && !app.device_ui.busy);
+    drop(app.update(Message::Device(Action::Configure)));
+    assert!(app.device_ui.config_host.is_empty() && app.device_ui.config_name.is_empty());
+    assert!(app.device_ui.tried.is_none());
+
+    // One that something else connected to since is never corrected, under
+    // its own name or another.
+    let connected = format!(
+        r#"{{"devices":[{{"name":"atelier","host":"me@studio","executable":"{DEFAULT_EXECUTABLE}","device_id":"5d0c2a9e-2f4b-4b8e-9a43-0f6f1f3e8b17"}}]}}"#
+    );
+    std::fs::write(crate::device::configuration_path().unwrap(), connected).unwrap();
+    assert!(save_connection(tried.clone(), device("atelier", "me@other")).is_err());
+    let other = device("den", "me@other");
+    assert!(save_connection(tried, other.clone()).unwrap().is_some());
+    assert_eq!(crate::device::list().unwrap(), [renamed.clone(), other]);
+
+    // A removed name keeps its computer, and can still be corrected.
+    crate::device::remove(&renamed).unwrap();
+    let tried = save_connection(None, device("atelier", "me@studoi")).unwrap();
+    assert!(tried.as_ref().unwrap().computer.is_some());
+    assert!(save_connection(tried, renamed).unwrap().is_some());
+}
+
+/// Cancelling a connection ends the command that makes it.
+#[tokio::test]
+async fn a_command_nobody_waits_for_ends() {
+    use std::io::{BufRead, BufReader, Read};
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    ours.set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let mut command = std::process::Command::new("/bin/sh");
+    command
+        .args(["-c", "echo started >&0; read -r line"])
+        .stdin(std::os::fd::OwnedFd::from(theirs));
+    let running = tokio::spawn(output_while_wanted(command));
+    let mut ours = BufReader::new(ours);
+    let mut ours = tokio::task::spawn_blocking(move || {
+        let mut line = String::new();
+        ours.read_line(&mut line).unwrap();
+        assert_eq!(line, "started\n");
+        ours
+    })
+    .await
+    .unwrap();
+    running.abort();
+    let left = tokio::task::spawn_blocking(move || ours.read(&mut [0]).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+/// A saved device's address can be corrected and the device removed, except
+/// the one the window is on.
+// ProjectDirs uses the isolated XDG config directory on Linux.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_saved_device_can_be_edited_and_removed() {
+    const CHILD: &str = "CAGENTS_TEST_EDIT_DEVICE";
+    const TEST: &str = "app::device_ui::tests::a_saved_device_can_be_edited_and_removed";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_STATE_HOME", root.path().join("state"))
+            .env("XDG_CACHE_HOME", root.path().join("cache"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+    let device = |name: &str, host: &str| crate::device::Device {
+        name: name.into(),
+        host: host.into(),
+        executable: "cagents".into(),
+    };
+    crate::device::save(device("here", "here-host")).unwrap();
+    crate::device::save(device("studio", "me@10.0.0.4")).unwrap();
+    crate::device::select(Some("here")).unwrap();
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    app.device_ui.set_devices(crate::device::list().unwrap());
+    let shown = |app: &Cagents| {
+        super::super::chat_ui::tests::texts(app.device_dialog(), iced::Size::new(1200.0, 800.0))
+    };
+    let at = |app: &Cagents, name: &str| {
+        let devices = &app.device_ui.devices;
+        devices.iter().position(|device| device == name).unwrap()
+    };
+
+    let studio = at(&app, "studio");
+    drop(app.update(Message::Device(Action::EditDevice(studio))));
+    assert_eq!(app.device_ui.config_host, "me@10.0.0.4");
+    let texts = shown(&app);
+    assert!(texts.iter().any(|text| text == "Edit studio"), "{texts:?}");
+    assert!(!texts.iter().any(|text| text == "Name"), "{texts:?}");
+    drop(app.update(Message::Device(Action::ConfigHost("me@10.0.0.9".into()))));
+    drop(app.update(Message::Device(Action::ConfigSave)));
+    assert!(app.device_ui.busy);
+    let texts = shown(&app);
+    assert!(texts.iter().any(|text| text == "Saving…"), "{texts:?}");
+    crate::device::change(
+        &device("studio", "me@10.0.0.4"),
+        device("studio", "me@10.0.0.9"),
+    )
+    .unwrap();
+    drop(app.update(Message::Device(Action::ConfigSaved(Ok(())))));
+    assert!(!app.device_ui.open && !app.device_ui.busy);
+    assert_eq!(app.device_ui.host("studio"), Some("me@10.0.0.9"));
+
+    drop(app.update(Message::Device(Action::EditDevice(studio))));
+    drop(app.update(Message::Device(Action::RemoveDevice)));
+    assert!(!app.device_ui.busy, "nobody was asked yet");
+    drop(app.update(Message::Device(Action::AskRemoveDevice(true))));
+    let texts = shown(&app);
+    assert!(
+        texts.iter().any(|text| text == "Remove studio?"),
+        "{texts:?}"
+    );
+    drop(app.update(Message::Device(Action::RemoveDevice)));
+    assert!(app.device_ui.busy);
+    let texts = shown(&app);
+    assert!(texts.iter().any(|text| text == "Removing…"), "{texts:?}");
+    // What can't be unlinked stays, and says why.
+    drop(app.update(Message::Device(Action::DeviceRemoved(Err(
+        "no answer".into(),
+    )))));
+    assert!(app.device_ui.open && !app.device_ui.busy);
+    assert_eq!(app.device_ui.notice.as_deref(), Some("no answer"));
+    crate::device::remove(&device("studio", "me@10.0.0.9")).unwrap();
+    drop(app.update(Message::Device(Action::DeviceRemoved(Ok(())))));
+    assert!(!app.device_ui.open);
+    assert_eq!(app.device_ui.devices, ["local", "here"]);
+
+    let here = at(&app, "here");
+    drop(app.update(Message::Device(Action::EditDevice(here))));
+    drop(app.update(Message::Device(Action::AskRemoveDevice(true))));
+    assert!(!app.device_ui.removing);
 }
 
 /// While a save is on its way the open file says so, in place of the

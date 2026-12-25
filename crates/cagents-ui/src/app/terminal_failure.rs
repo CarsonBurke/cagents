@@ -207,13 +207,14 @@ pub(super) fn creation_title(pane: Option<&str>) -> Cow<'static, str> {
     }
 }
 
-/// Why a new terminal didn't open and what the user can do next.
-pub(super) fn creation_failure(reason: &str, login_busy: bool) -> Failure {
-    if login_busy {
+/// Why a new terminal didn't open and what the user can do next. `login_busy`
+/// is what a browser sign-in that another one keeps from starting says.
+pub(super) fn creation_failure(reason: &str, login_busy: Option<&'static str>) -> Failure {
+    if let Some(message) = login_busy {
         return Failure::Creation {
             incident: uuid::Uuid::new_v4(),
-            code: "login_callback_busy",
-            message: account::login::PORT_BUSY.into(),
+            code: LOGIN_BUSY,
+            message: message.into(),
             guidance: None,
         };
     }
@@ -390,6 +391,8 @@ fn missing_terminal_consequence(code: &str, session: &TerminalSession) -> Cow<'s
         _ => replacement_consequence(session),
     }
 }
+/// The code of a Codex browser sign-in that another one keeps from starting.
+const LOGIN_BUSY: &str = "login_callback_busy";
 fn known_failure(code: &str) -> (&'static str, &'static str) {
     match code {
         "terminal_not_hosted" => ("terminal_not_hosted", "This terminal is no longer running."),
@@ -412,7 +415,7 @@ fn known_failure(code: &str) -> (&'static str, &'static str) {
             "terminal_directory_missing",
             "The terminal's launch directory is missing.",
         ),
-        "login_callback_busy" => ("login_callback_busy", account::login::PORT_BUSY),
+        LOGIN_BUSY => (LOGIN_BUSY, account::login::PORT_BUSY),
         "runtime_hydration_failed" => (
             "runtime_hydration_failed",
             "The terminal could not be restored.",
@@ -593,6 +596,10 @@ const PROBE_RETRY_MAX: Duration = Duration::from_secs(5 * 60);
 /// Consecutive failures that arm a timer of their own. Later retries wait for
 /// another full update, so an idle app with a lost transcript goes quiet.
 const PROBE_RETRY_TIMERS: u32 = 5;
+/// How long a device has to say whether it has a transcript, from connecting
+/// to its answer. The pane reads "Checking transcript…" meanwhile, and a link
+/// that hangs would keep it there for as long as any other request may take.
+const DEVICE_CHECK_LIMIT: Duration = Duration::from_secs(10);
 impl Probe {
     /// Records that the transcript is unavailable and schedules the next
     /// probe. Answers when to wake for it, if it warrants its own timer.
@@ -792,7 +799,8 @@ fn fresh_location(
         if endpoint != crate::device::registry().primary() {
             return Err(transcript_location::Unavailable::OnAnotherComputer);
         }
-        device_transcript_folder(endpoint, session, saved_socket)
+        let deadline = Instant::now() + DEVICE_CHECK_LIMIT;
+        device_transcript_folder(endpoint, session, saved_socket, deadline)
             .map(|(folder, name)| Located::Device { folder, name })
     } else {
         fresh_transcript(endpoint, session, saved_socket).map(Located::Here)
@@ -804,10 +812,12 @@ fn fresh_location(
 /// what Device files shows, and the transcript must be a plain file there.
 /// This computer can't check the device's file modes as it checks its own,
 /// and needn't: Device files shows the device user only what they can read.
+/// A device that hasn't answered by `deadline` can't be reached.
 fn device_transcript_folder(
     endpoint: crate::device::DeviceEndpoint,
     session: &TerminalSession,
     saved_socket: Option<&Path>,
+    deadline: Instant,
 ) -> Result<(PathBuf, String), transcript_location::Unavailable> {
     use crate::control::ControlError;
     use transcript_location::Unavailable;
@@ -825,9 +835,9 @@ fn device_transcript_folder(
             }
         })?,
     };
-    let listed = ControlClient::connect(&socket).and_then(|mut client| {
+    let listed = ControlClient::connect_before(&socket, deadline).and_then(|mut client| {
         let paged = client.protocol() >= crate::terminal_ipc::DIRECTORY_PAGE_PROTOCOL;
-        client.device_operation(transcript_listing(folder.clone(), &name, paged))
+        client.device_operation_until(transcript_listing(folder.clone(), &name, paged), deadline)
     });
     match &listed {
         Ok(_)
@@ -1002,6 +1012,9 @@ impl Cagents {
         {
             let mut details = self.capture_terminal_details(card, true)?;
             (details.code, details.message) = known_failure(code);
+            if details.code == LOGIN_BUSY {
+                details.message = self.browser_sign_in_busy(card);
+            }
             details.incident = Some(*incident);
             if let Some(guidance) = guidance {
                 details.consequence = Cow::Borrowed(guidance);
@@ -1062,8 +1075,8 @@ impl Cagents {
             // This fixed explanation is also the existing sign-in recovery
             // classifier's contract. Keep that behavior without keeping the
             // backend string that happened to report the known port failure.
-            details.code = "login_callback_busy";
-            details.message = account::login::PORT_BUSY;
+            details.code = LOGIN_BUSY;
+            details.message = self.browser_sign_in_busy(card);
         }
         // Recovery's own sentence is written for the reader and can name the
         // process in the way, whether they pressed Retry or the window started

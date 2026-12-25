@@ -26,7 +26,10 @@ use std::{
 };
 #[cfg(feature = "ui")]
 use std::{
-    os::unix::{fs::FileTypeExt, net::UnixListener},
+    os::{
+        fd::{AsFd, BorrowedFd},
+        unix::{fs::FileTypeExt, net::UnixListener},
+    },
     thread::{self, JoinHandle},
 };
 
@@ -110,15 +113,17 @@ pub const STARTUP_ERROR_MODE: &str = "--startup-error";
 pub const STARTUP_UPDATE_MODE: &str = "--startup-update";
 pub const STARTUP_WAIT_MODE: &str = "--startup-wait";
 pub const RENDER_PAGE_MODE: &str = "--internal-render-page";
+pub const RENDER_DIAGRAM_MODE: &str = "--internal-render-diagram";
 /// A device window that could not reopen explains why and tries again.
 pub const DEVICE_RECONNECT_MODE: &str = "--device-reconnect";
 #[cfg(target_os = "linux")]
-const HELPER_MODES: [&str; 6] = [
+const HELPER_MODES: [&str; 7] = [
     CONFIRM_DAEMON_STOP_MODE,
     STARTUP_ERROR_MODE,
     STARTUP_UPDATE_MODE,
     STARTUP_WAIT_MODE,
     RENDER_PAGE_MODE,
+    RENDER_DIAGRAM_MODE,
     DEVICE_RECONNECT_MODE,
 ];
 const LEASE_MARKER_FILE: &str = ".cagents-ui-lease-v1";
@@ -471,22 +476,25 @@ pub fn daemon_had_no_disk_space(error: &(dyn std::error::Error + 'static)) -> bo
     use std::os::unix::ffi::OsStrExt;
     /// What a new daemon writes takes more than this.
     const NEEDED_BYTES: u64 = 1024 * 1024;
-    let mut current = Some(error);
-    let ended = loop {
-        let Some(error) = current else { break false };
-        if matches!(
-            error.downcast_ref(),
-            Some(crate::terminal::HostedTerminalStartError::HostExited { .. })
-        ) {
-            break true;
-        }
-        current = error.source();
-    };
-    ended
+    daemon_ended_while_starting(error)
         && project_dirs()
             .and_then(|dirs| std::ffi::CString::new(dirs.data_dir().as_os_str().as_bytes()).ok())
             .and_then(|path| crate::device_stats::block_counts(&path))
             .is_some_and(|(unit, _, _, available)| available.saturating_mul(unit) < NEEDED_BYTES)
+}
+
+/// Whether `error` is a daemon that ended while it started, including one
+/// taken to have ended over an interrupted update: a full disk may be why
+/// instead, and has to be dealt with first either way.
+#[cfg(feature = "ui")]
+fn daemon_ended_while_starting(error: &(dyn std::error::Error + 'static)) -> bool {
+    use crate::terminal::HostedTerminalStartError::{HostExited, UpdateInterrupted};
+    std::iter::successors(Some(error), |&error| error.source()).any(|error| {
+        matches!(
+            error.downcast_ref(),
+            Some(HostExited { .. } | UpdateInterrupted)
+        )
+    })
 }
 
 fn caused_by<T: std::error::Error + 'static>(error: &(dyn std::error::Error + 'static)) -> bool {
@@ -848,6 +856,34 @@ fn close_startup_wait_notice(mut notice: process::Child) {
 
 pub fn ui_launch_handshake_requested() -> bool {
     env::var_os(UI_LAUNCH_HANDSHAKE_ENV).as_deref() == Some("1".as_ref())
+}
+
+/// Whether the launcher that asked this window how its start went has gone
+/// away without waiting for the answer.
+#[cfg(feature = "ui")]
+pub fn ui_launcher_left() -> bool {
+    if !ui_launch_handshake_requested() {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(left) = ui_startup::reader_left() {
+        return left;
+    }
+    reader_left(io::stdout().as_fd())
+}
+
+/// Whether nothing can read any more what is written to `writer`, a pipe or a
+/// socket.
+#[cfg(feature = "ui")]
+fn reader_left(writer: BorrowedFd<'_>) -> bool {
+    let mut watched = libc::pollfd {
+        fd: writer.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: the descriptor is borrowed, and poll sees one live pollfd.
+    let ready = unsafe { libc::poll(&mut watched, 1, 0) };
+    ready > 0 && watched.revents & (libc::POLLHUP | libc::POLLERR) != 0
 }
 
 /// Advertise the saved-pane inventory before the final readiness acknowledgement.
@@ -1601,6 +1637,13 @@ impl VerifiedWindow {
             && owns_lease(Path::new("/proc"), &self.process, &marker, &metadata)?)
     }
 
+    /// The name of the device this window shows; `None` for a window that
+    /// shows this computer.
+    #[cfg(feature = "host")]
+    pub(crate) fn device(&self) -> Option<String> {
+        device_shown_by(&self.lease_path)
+    }
+
     #[cfg(any(feature = "host", test))]
     pub fn pid(&self) -> u32 {
         self.pid
@@ -1632,6 +1675,28 @@ impl VerifiedWindow {
     fn wait_exit(&self, timeout: Duration) -> io::Result<bool> {
         self.process.wait_for_exit(timeout)
     }
+}
+
+/// The device shown by the window that holds the lease at `lease`, from the
+/// identity file it wrote beside it.
+#[cfg(any(feature = "host", test))]
+fn device_shown_by(lease: &Path) -> Option<String> {
+    let slot = lease
+        .file_name()?
+        .to_str()?
+        .strip_prefix(APPLICATION_LOCK_FILE)?
+        .strip_prefix('.')?;
+    if !slot.starts_with("device-") {
+        return None;
+    }
+    let identity = lease.with_file_name(device_identity_file_name(slot));
+    let mut name = String::new();
+    let read = crate::secure_file::open_existing_private_file_readonly(&identity)
+        .and_then(|file| file.take(64).read_to_string(&mut name));
+    Some(match read {
+        Ok(_) if !name.is_empty() => name,
+        _ => "another computer".into(),
+    })
 }
 
 /// Whether `process` holds the exclusive flock on the lease `lease` opened,
@@ -1918,14 +1983,13 @@ fn lease_released(lock: &File, expected: &fs::Metadata) -> io::Result<bool> {
     exclusive_lock_is_held(&probe).map(|held| !held)
 }
 
-/// Starts another independent process using the same installed UI executable.
-pub fn launch_window(new_window: bool, slot: Option<&str>, source: Option<&str>) -> io::Result<()> {
+/// Opens saved window `slot` in its own process, using the same installed UI
+/// executable.
+pub fn launch_window(slot: &str) -> io::Result<()> {
     let executable = crate::companion::Product::Ui.beside_current()?;
     launch_window_at(
         &executable,
-        new_window,
         slot,
-        source,
         WindowRestorePolicy::Ordinary,
         #[cfg(target_os = "linux")]
         None,
@@ -2043,21 +2107,14 @@ fn window_device_identity(
 
 fn launch_window_at(
     executable: &Path,
-    new_window: bool,
-    slot: Option<&str>,
-    source: Option<&str>,
+    slot: &str,
     restore_policy: WindowRestorePolicy,
     #[cfg(target_os = "linux")] display: Option<&WindowDisplay>,
 ) -> io::Result<Option<String>> {
-    let device_name = match slot {
-        Some(slot) => window_device_identity(&runtime_directory()?, slot, &crate::device::list()?)?,
-        None => crate::device::selected().map(|device| device.name.clone()),
-    };
+    let device_name = window_device_identity(&runtime_directory()?, slot, &crate::device::list()?)?;
     launch_window_at_with_device(
         executable,
-        new_window,
         slot,
-        source,
         restore_policy,
         device_name.as_deref(),
         #[cfg(target_os = "linux")]
@@ -2067,19 +2124,12 @@ fn launch_window_at(
 
 fn launch_window_at_with_device(
     executable: &Path,
-    new_window: bool,
-    slot: Option<&str>,
-    source: Option<&str>,
+    slot: &str,
     restore_policy: WindowRestorePolicy,
     device_name: Option<&str>,
     #[cfg(target_os = "linux")] display: Option<&WindowDisplay>,
 ) -> io::Result<Option<String>> {
-    if let Some(slot) = slot {
-        validate_window_slot(slot)?;
-    }
-    if let Some(source) = source {
-        validate_window_slot(source)?;
-    }
+    validate_window_slot(slot)?;
     let mut command = process::Command::new(executable);
     #[cfg(target_os = "linux")]
     if let Some(display) = display {
@@ -2091,15 +2141,7 @@ fn launch_window_at_with_device(
     if let Some(name) = device_name {
         command.args(["--device", name, "--device-window-scoped"]);
     }
-    if new_window {
-        command.arg("--new-window");
-    }
-    if let Some(slot) = slot {
-        command.args(["--window", slot]);
-    }
-    if let Some(source) = source {
-        command.args(["--from-window", source]);
-    }
+    command.args(["--window", slot]);
     crate::control::spawn_ui_process(&mut command)
 }
 
@@ -3309,6 +3351,26 @@ mod tests;
 #[cfg(all(test, feature = "ui"))]
 mod startup_update_tests {
     use super::*;
+
+    /// A daemon that ends on a full disk with an interrupted update's
+    /// checkpoint in place is named for the update, and still counts as one
+    /// the disk may have stopped.
+    #[test]
+    fn an_interrupted_update_does_not_rule_out_a_full_disk() {
+        use crate::terminal::HostedTerminalStartError;
+
+        let exited = HostedTerminalStartError::HostExited {
+            path: "daemon.sock".into(),
+            status: std::os::unix::process::ExitStatusExt::from_raw(1 << 8),
+        };
+        assert!(daemon_ended_while_starting(&exited));
+        assert!(daemon_ended_while_starting(
+            &HostedTerminalStartError::UpdateInterrupted
+        ));
+        assert!(!daemon_ended_while_starting(
+            &HostedTerminalStartError::HostStartup("not found".into())
+        ));
+    }
 
     /// Only the first window, here or on a device, opens again by itself: a
     /// second one and a device's fresh ones don't.

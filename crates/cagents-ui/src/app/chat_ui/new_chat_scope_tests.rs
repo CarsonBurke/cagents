@@ -242,6 +242,71 @@ fn a_key_that_chooses_a_project_twice_starts_no_chat() {
     }
 }
 
+/// The project list opened with a click leaves the keyboard in the message,
+/// where the next Enter used to send it from under the list.
+#[test]
+fn keys_after_a_click_on_the_project_are_the_lists() {
+    use crate::app::tests::Keyboard;
+    use keyboard::key::Named;
+    let Fixture { mut app, card, .. } = new_chat();
+    app.settings.chat_enter_sends = true;
+    drop(app.workspace.resize_viewport(1600.0));
+    write(&mut app, card, "Fix the checkout");
+    let composer = card_control_id(card, "chat-composer");
+    let project = card_control_id(card, PROJECT_CONTROL);
+    let mut window = Keyboard::new(&mut app);
+    window.focus(&composer);
+    window.click(&project);
+    let runtime = chat_runtime(window.app, card);
+    assert!(runtime.scope_picker.is_some());
+    let ring = window.app.scope_ring(runtime);
+    let [first, second, .., last] = ring.as_slice() else {
+        panic!("two projects and the row that adds one: {ring:?}");
+    };
+    let unsent = |window: &Keyboard| {
+        let runtime = chat_runtime(window.app, card);
+        assert!(runtime.is_draft() && runtime.queued.is_none());
+        assert!(!window.app.chat_start_pending(card));
+    };
+
+    // Nothing is ringed for the pointer, and a letter is still the draft's.
+    assert_eq!(window.focused(), Some(composer.clone()));
+    let (messages, heard) = window.deliver_letter("x");
+    for message in messages.into_iter().chain([heard]) {
+        window.update(message);
+    }
+    let written = chat_runtime(window.app, card).composer.text();
+    assert_eq!(written.trim_end().len(), "Fix the checkout".len() + 1);
+    assert!(chat_runtime(window.app, card).scope_picker.is_some());
+
+    // Enter goes to the project in use, and Down on from it.
+    window.press(Named::Enter);
+    unsent(&window);
+    assert!(chat_runtime(window.app, card).scope_picker.is_some());
+    assert_eq!(window.focused().as_ref(), Some(first));
+    window.press(Named::End);
+    assert_eq!(window.focused().as_ref(), Some(last));
+    window.press(Named::Home);
+    assert_eq!(window.focused().as_ref(), Some(first));
+
+    // Escape closes the list and goes back to the message.
+    window.press(Named::Escape);
+    assert!(chat_runtime(window.app, card).scope_picker.is_none());
+    assert_eq!(window.focused(), Some(composer));
+    unsent(&window);
+
+    // Down first, then Enter, chooses the next project.
+    chat_runtime(window.app, card).composer_rests.set(None);
+    window.click(&project);
+    window.press(Named::ArrowDown);
+    assert_eq!(window.focused().as_ref(), Some(second));
+    unsent(&window);
+    window.press(Named::Enter);
+    let moved = drafts(window.app)[0];
+    assert_ne!(moved.target.card, card, "it moved to the project chosen");
+    assert!(moved.queued.is_none());
+}
+
 /// A device's window can fail to open, or the chat be kept here after all.
 #[test]
 fn a_key_that_chooses_a_device_or_keeps_the_chat_here_starts_no_chat() {
@@ -449,6 +514,62 @@ fn an_unreadable_project_is_listed_but_takes_no_chat() {
         "Keep me"
     );
     assert!(note(&app, card).contains("can't be read"));
+}
+
+/// A folder named as its project says nothing new. It is written where it
+/// tells two projects apart, where it has another name, where the search found
+/// the project by it, and in place of a project that can't be read.
+#[test]
+fn a_projects_folder_is_shown_where_its_name_does_not_say_it() {
+    let Fixture {
+        mut app,
+        shop,
+        card,
+        ..
+    } = new_chat();
+    add_project(&mut app, "docs", "/workspace/handbook");
+    let shown = |app: &Cagents, query: &str| {
+        let rows = app.scope_rows(chat_runtime(app, card), ScopeKind::Project);
+        rows.iter()
+            .map(|row| row.shown_detail(&rows, query).map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    let docs = Some("/workspace/handbook".to_owned());
+    assert_eq!(shown(&app, ""), [None, None, docs.clone()]);
+    assert_eq!(
+        shown(&app, "Web shop"),
+        [Some(API.into()), None, docs.clone()]
+    );
+    assert_eq!(
+        shown(&app, "workspace"),
+        [Some(API.into()), Some(SHOP.into()), docs.clone()]
+    );
+    let other = "/elsewhere/acme-api";
+    let namesake = add_project(&mut app, "acme-api", other);
+    assert_eq!(
+        shown(&app, ""),
+        [Some(API.into()), None, docs.clone(), Some(other.into())]
+    );
+    // Names that differ only in case are as hard to tell apart.
+    let cased = "/elsewhere/Acme-API";
+    app.sidebar_model
+        .projects
+        .retain(|project| project.id != namesake);
+    add_project(&mut app, "Acme-API", cased);
+    assert_eq!(
+        shown(&app, ""),
+        [Some(API.into()), None, docs.clone(), Some(cased.into())]
+    );
+    app.sidebar_model
+        .projects
+        .iter_mut()
+        .find(|project| project.id == shop)
+        .unwrap()
+        .unreachable = Some("gone".into());
+    assert_eq!(
+        shown(&app, "")[1].as_deref(),
+        Some("Can't be read right now")
+    );
 }
 
 #[test]
@@ -741,6 +862,101 @@ fn a_chat_on_its_way_to_a_device_can_be_kept_here() {
     assert!(note(&app, card).contains("already opened on build"));
     assert_eq!(chat_runtime(&app, card).composer.text().trim_end(), "Stay");
     assert!(app.workspace.pending_close().is_none());
+}
+
+/// A new chat that a device was added for stays in the Connect dialog's care
+/// until the device answers, and goes along with the next try.
+// ProjectDirs uses the isolated XDG config directory on Linux.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_chat_waits_in_the_connect_dialog_until_its_device_is_reached() {
+    const CHILD: &str = "CAGENTS_TEST_CONNECT_FOR_CHAT";
+    const TEST: &str = "app::chat_ui::new_chat_scope_tests::a_chat_waits_in_the_connect_dialog_until_its_device_is_reached";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_STATE_HOME", root.path().join("state"))
+            .env("XDG_CACHE_HOME", root.path().join("cache"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+    let Fixture {
+        mut app,
+        card,
+        target,
+        ..
+    } = new_chat();
+    write(&mut app, card, "Run the build");
+    crate::device::save(crate::device::Device {
+        name: "build".into(),
+        host: "me@build".into(),
+        executable: "cagents".into(),
+    })
+    .unwrap();
+    let dialog =
+        |app: &Cagents| super::tests::texts(app.device_dialog(), iced::Size::new(1200.0, 800.0));
+    let saved = || Message::Device(device_ui::Action::ConnectionSaved(Ok(None)));
+    let placing = |app: &Cagents| chat_runtime(app, card).placing.is_some();
+    drop(app.handle_chat_ui(Action::ConnectDevice(target)));
+    drop(app.update(Message::Device(device_ui::Action::ConfigHost(
+        "me@build".into(),
+    ))));
+    drop(app.update(Message::Device(device_ui::Action::ConfigName(
+        "build".into(),
+    ))));
+
+    drop(app.update(saved()));
+    assert!(placing(&app));
+    drop(app.handle_chat_ui(Action::DeviceWindowOpened(
+        target,
+        "build".into(),
+        DeviceWindow(Err(device_ui::OpenFailure::Other(
+            "No answer from build.".into(),
+        ))),
+    )));
+    assert!(!placing(&app));
+    let texts = dialog(&app);
+    assert!(
+        texts.iter().any(|text| text == "No answer from build."),
+        "{texts:?}"
+    );
+    // Said once, where it can be corrected.
+    assert_eq!(note(&app, card), "");
+
+    // The next try takes the chat along, and Cancel keeps it.
+    drop(app.update(saved()));
+    assert!(placing(&app));
+    drop(app.update(Message::Device(device_ui::Action::Close)));
+    assert!(!placing(&app));
+    assert_eq!(
+        chat_runtime(&app, card).composer.text().trim_end(),
+        "Run the build"
+    );
+
+    drop(app.update(saved()));
+    drop(app.handle_chat_ui(Action::DeviceWindowOpened(
+        target,
+        "build".into(),
+        DeviceWindow(Ok("build".into())),
+    )));
+    assert!(
+        chat_runtime(&app, card)
+            .placing
+            .as_ref()
+            .is_some_and(|placing| placing.offered.is_some())
+    );
 }
 
 #[test]

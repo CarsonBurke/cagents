@@ -810,6 +810,8 @@ fn create_inner(
             direct_input: false,
             courier_steer: None,
             courier_refused_turn: None,
+            interrupted_turn: None,
+            closing: false,
             cursor: None,
             history_initialized: false,
             received_live_plan: false,
@@ -818,6 +820,7 @@ fn create_inner(
             queue_available: true,
             queue_delete_unsupported: false,
             queue_stale: false,
+            queue_empty: false,
             queue_listing: Vec::new(),
             queue_cursors: std::collections::BTreeSet::new(),
             skills_stale: false,
@@ -1023,9 +1026,6 @@ enum Pending {
         /// Only the reply's turn ID may promote one of these bounded frames.
         early: BTreeMap<String, EarlyNotification>,
         terminal_ids_overflowed: bool,
-        /// It carries a message steered into a turn that had ended, whose
-        /// sender waits for Codex's answer as for any steer's.
-        steered: bool,
     },
     /// Acknowledges the asynchronous start and triggers the existing
     /// history/context refresh. The provider reports the turn separately.
@@ -1043,6 +1043,8 @@ enum Pending {
         model: String,
         reasoning: Option<String>,
     },
+    /// The interrupt of this turn.
+    Interrupt(String),
     /// The person's steer of the turn, whose answer says whether Codex took
     /// the message.
     Steer,
@@ -1399,12 +1401,16 @@ struct Codex {
     ready: bool,
     attached: bool,
     direct_input: bool,
-    /// Codex's answer to the courier's last steer, until the actor takes it.
-    courier_steer: Option<Result<(), String>>,
+    /// What became of the courier's last steer, until the actor takes it.
+    courier_steer: Option<Result<(), crate::chat::runtime::Rejection>>,
     /// The turn that last refused a courier's steer, which is not asked
     /// again: Codex refuses a review or compaction turn for as long as it
     /// runs.
     courier_refused_turn: Option<String>,
+    /// The turn last sent a `turn/interrupt`, answered or not.
+    interrupted_turn: Option<String>,
+    /// The chat is closing, which interrupts every turn that still starts.
+    closing: bool,
     cursor: Option<String>,
     history_initialized: bool,
     received_live_plan: bool,
@@ -1414,6 +1420,8 @@ struct Codex {
     /// The app-server has a queue but no way to take a message out of it.
     queue_delete_unsupported: bool,
     queue_stale: bool,
+    /// Whether the queue was last listed to its end and held nothing.
+    queue_empty: bool,
     queue_listing: Vec<chat::QueuedMessage>,
     queue_cursors: std::collections::BTreeSet<String>,
     /// Whether the catalog was invalidated again while a request for it was
@@ -1637,7 +1645,32 @@ fn provider_error_notice(text: String) -> Event {
     notice
 }
 
+/// What failed `turn`, where the conversation shows it: after the message it
+/// was answering and the work it had done.
+fn turn_failure(turn: &str, text: String) -> Event {
+    let mut notice = provider_error_notice(text);
+    if let Event::Item(item) = &mut notice {
+        item.id = format!("codex-error:{turn}");
+    }
+    notice
+}
+
 impl Codex {
+    /// The item for a failure this child reported in `turn`. Codex gives a
+    /// repeated error no ID of its own, so only the turn's first can be known
+    /// again in its history.
+    fn child_failed(&mut self, turn: &str, message: String) -> Event {
+        let first = self
+            .child_failure
+            .as_ref()
+            .is_none_or(|(failed, _)| failed != turn);
+        self.child_failure = Some((turn.to_owned(), message.clone()));
+        if first {
+            Event::Item(failed_marker(turn, message))
+        } else {
+            provider_error_notice(message)
+        }
+    }
     fn observe_thread_status(&mut self, status: &Value, step: &mut Step) -> bool {
         let kind = status["type"].as_str();
         if self.subagent_detail == chat::UNLOADED_CHILD_RUNNING
@@ -1669,6 +1702,10 @@ impl Codex {
             // Work observed after idle can belong to a different turn.
             self.turn_boundary.retire();
         }
+        if matches!(kind, Some("active" | "notLoaded")) && self.turn_boundary.errored().is_some() {
+            // Other work has begun, or nothing is left to complete the turn.
+            self.turn_boundary.retire();
+        }
         if lost_parent {
             self.notification_revision = self.notification_revision.wrapping_add(1);
             if let Some(turn) = self.turn_boundary.current() {
@@ -1676,7 +1713,12 @@ impl Codex {
                     self.model_turn_settled = true;
                 }
                 self.turn_diffs.remove(turn);
-                self.turn_boundary.retire();
+                if kind == Some("systemError") {
+                    // Codex says this before it completes the turn as failed.
+                    self.turn_boundary.end_on_error();
+                } else {
+                    self.turn_boundary.retire();
+                }
                 if !adopted || self.activity.turn_is_busy() {
                     TurnBoundary::Settled.publish(&mut step.events);
                 }
@@ -1845,6 +1887,24 @@ fn status_detail(status: &Value) -> String {
 /// seen ending or read back from history.
 fn stopped_marker(turn: &str) -> Item {
     crate::chat::stopped_notice(format!("codex-stopped:{turn}"))
+}
+
+/// What turn `turn` failed on: one item, whether the turn is seen failing or
+/// read back from history.
+fn failed_marker(turn: &str, text: String) -> Item {
+    let mut failure = Item {
+        id: format!("codex-notice:failed:{turn}"),
+        role: Role::System,
+        content: ItemContent::Text {
+            text,
+            thinking: false,
+            phase: Phase::Commentary,
+        },
+        started_at: None,
+        at: None,
+    };
+    chat::failure::mark_provider_error(crate::agent::Provider::Codex, &mut failure);
+    failure
 }
 
 /// A turn status as a line a reader can act on.

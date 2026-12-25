@@ -110,6 +110,16 @@ pub(super) struct State {
     config_name: String,
     config_host: String,
     config_executable: String,
+    /// The saved device whose address is being changed, rather than a new
+    /// one connected.
+    editing: Option<crate::device::Device>,
+    /// The page asks whether to remove it.
+    removing: bool,
+    /// The computer the page is connecting to.
+    connecting: Option<Connecting>,
+    /// What the page saved for a computer that hasn't been connected to yet.
+    /// Another try corrects it rather than saving a second one.
+    tried: Option<Tried>,
     pub path: String,
     directory: PathBuf,
     entries: Vec<crate::device_service::Entry>,
@@ -241,6 +251,14 @@ impl State {
         }
     }
 
+    /// Empties the Connect dialog, once what was typed has served.
+    fn forget_connection(&mut self) {
+        self.tried = None;
+        self.config_name.clear();
+        self.config_host.clear();
+        self.config_executable = DEFAULT_EXECUTABLE.into();
+    }
+
     /// What the Connect dialog still needs before it can connect.
     fn connection_missing(&self) -> Option<&'static str> {
         let host = self.config_host.trim();
@@ -255,6 +273,15 @@ impl State {
         } else {
             self.connection_name_problem()
         }
+    }
+
+    /// Why the device being edited can't be removed now.
+    fn removal_refusal(&self) -> Option<&'static str> {
+        let selected = crate::device::selected()?;
+        self.editing
+            .as_ref()
+            .is_some_and(|device| device.name == selected.name)
+            .then_some("This window is on this device. Switch it to This computer first.")
     }
 
     /// Why the typed name can't be used.
@@ -277,11 +304,6 @@ impl State {
         self.probe.retain(&self.disconnected);
         self.statuses.forget(project);
     }
-}
-
-/// The notice a project's read raises when it loses the connection.
-fn lost_read_notice(project: &str, reason: &str) -> String {
-    format!("Couldn’t read project {project}: {reason}")
 }
 
 /// The first wait before a project that lost the connection is read again;
@@ -459,6 +481,15 @@ enum ProjectEntryKind {
     Choose,
     Browse,
     CreatedWorktree,
+    /// Asked to be deleted by a name the window did not list yet.
+    DeletedWorktree,
+}
+
+impl ProjectEntryKind {
+    /// Whether it is one worktree's own path rather than a folder in one.
+    const fn is_worktree(self) -> bool {
+        matches!(self, Self::CreatedWorktree | Self::DeletedWorktree)
+    }
 }
 
 struct ProjectEntry {
@@ -604,6 +635,10 @@ impl Default for State {
             config_name: String::new(),
             config_host: String::new(),
             config_executable: DEFAULT_EXECUTABLE.into(),
+            editing: None,
+            removing: false,
+            connecting: None,
+            tried: None,
             path: String::new(),
             directory: PathBuf::new(),
             entries: Vec::new(),
@@ -932,9 +967,7 @@ impl Cagents {
             .device_ui
             .entering
             .as_ref()
-            .filter(|entry| {
-                entry.repository == repository && entry.kind != ProjectEntryKind::CreatedWorktree
-            })
+            .filter(|entry| entry.repository == repository && !entry.kind.is_worktree())
             .map(|entry| &entry.path)
             .or_else(|| project.and_then(|project| project.primary.as_ref()))
             .filter(|path| kind == ProjectKind::Git && **path != repository)
@@ -1042,19 +1075,17 @@ impl Cagents {
         if !self.sidebar_model.projects.iter().any(newly) {
             return;
         }
+        let mut waiting = Vec::new();
         for project in self.sidebar_model.projects.iter_mut() {
             if newly(project) {
-                // A notice the read raised before the banner came says what
-                // the banner and the row now say.
-                if let Some(reason) = &project.unreachable
-                    && self.status.as_ref().is_some_and(|notice| {
-                        notice.message == lost_read_notice(&project.name, reason)
-                    })
-                {
-                    self.status = None;
-                }
                 project.awaiting = Some(device.clone());
+                waiting.push(project.id);
             }
+        }
+        // A notice the read raised before the banner came says what the
+        // banner and the row now say.
+        for project in waiting {
+            self.resolve_notice(NoticeKey::ProjectLost(project));
         }
     }
 
@@ -1134,9 +1165,10 @@ impl Cagents {
                         ((newly && !out_of_reach) || project.reloading).then(|| {
                             TransientNotice::warning(
                                 Raised::Background,
-                                lost_read_notice(&project.name, &reason),
+                                format!("Couldn’t read project {}: {reason}", project.name),
                             )
                             .with_details(detail.clone())
+                            .with_key(NoticeKey::ProjectLost(project_id))
                         })
                     }
                     ReadFailure::Failed(_) => {
@@ -1309,27 +1341,37 @@ impl Cagents {
             .held_registry
             .is_some_and(|registry| registry != self.workspace_model.identity)
         {
+            let deleting = entry.kind == ProjectEntryKind::DeletedWorktree;
             self.device_ui.entering = None;
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
-                "Your projects changed meanwhile. Open the project again.",
+                if deleting {
+                    "Your projects changed meanwhile. Delete the worktree again."
+                } else {
+                    "Your projects changed meanwhile. Open the project again."
+                },
             ));
             return Task::none();
         }
         let Some(project) = self.sidebar_model.projects.iter().find(|project| {
             project.repository == entry.repository
                 && !project.reloading
-                && (entry.kind == ProjectEntryKind::CreatedWorktree || project.primary.is_some())
+                && (entry.kind.is_worktree() || project.primary.is_some())
         }) else {
             return Task::none();
         };
-        let checkout_available = project.worktrees.iter().any(|worktree| {
-            if entry.kind == ProjectEntryKind::CreatedWorktree {
-                worktree.path == entry.path
-            } else {
-                entry.path.starts_with(&worktree.path)
-            }
-        });
+        let project_id = project.id;
+        let checkout = project
+            .worktrees
+            .iter()
+            .find(|worktree| {
+                if entry.kind.is_worktree() {
+                    worktree.path == entry.path
+                } else {
+                    entry.path.starts_with(&worktree.path)
+                }
+            })
+            .map(|worktree| worktree.id);
         if entry.kind != ProjectEntryKind::Browse && self.navigation_completion_blocked() {
             // The checkouts are listed already. Only the entry waits, so a
             // dialog opened since the choice keeps the window, and the
@@ -1354,19 +1396,32 @@ impl Cagents {
         if entry.kind == ProjectEntryKind::Browse {
             return Task::none();
         }
-        if !checkout_available {
+        let Some(checkout) = checkout else {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
-                if entry.kind == ProjectEntryKind::CreatedWorktree {
-                    "The device no longer lists this worktree."
-                } else {
-                    "The device could not find a checkout for the selected folder."
+                match entry.kind {
+                    ProjectEntryKind::CreatedWorktree => {
+                        "The device no longer lists this worktree."
+                    }
+                    ProjectEntryKind::DeletedWorktree => {
+                        "The device lists no worktree with this name in the project."
+                    }
+                    ProjectEntryKind::Choose | ProjectEntryKind::Browse => {
+                        "The device could not find a checkout for the selected folder."
+                    }
                 },
             ));
             return Task::none();
-        }
+        };
         if self.refuse_in_deleting_worktree(&entry.path) {
             return Task::none();
+        }
+        if entry.kind == ProjectEntryKind::DeletedWorktree {
+            return self.handle_project_action(project_ui::Action::Command {
+                project_id,
+                worktree_id: Some(checkout),
+                command: sidebar::ProjectCommand::Delete,
+            });
         }
         if entry.kind == ProjectEntryKind::CreatedWorktree {
             return self
@@ -1386,7 +1441,7 @@ impl Cagents {
         self.status = Some(worktree_operations::created_worktree_notice(
             &path, warnings,
         ));
-        self.enter_device_worktree(project_id, path)
+        self.enter_device_worktree(project_id, path, ProjectEntryKind::CreatedWorktree)
     }
 
     /// Opens a pull request's existing checkout on the device, reading the
@@ -1403,13 +1458,18 @@ impl Cagents {
         if listed {
             self.open_checkout(path, false, DurableChange::Navigation).1
         } else {
-            self.enter_device_worktree(project_id, path)
+            self.enter_device_worktree(project_id, path, ProjectEntryKind::CreatedWorktree)
         }
     }
 
-    /// Reads the project again and opens its new worktree at `path` once the
-    /// device lists it.
-    fn enter_device_worktree(&mut self, project_id: ProjectId, path: PathBuf) -> Task<Message> {
+    /// Reads the project again and, once the device lists its worktree at
+    /// `path`, opens it or asks about deleting it.
+    fn enter_device_worktree(
+        &mut self,
+        project_id: ProjectId,
+        path: PathBuf,
+        kind: ProjectEntryKind,
+    ) -> Task<Message> {
         let held_registry = self
             .workspace_write_held()
             .then_some(self.workspace_model.identity);
@@ -1421,14 +1481,14 @@ impl Cagents {
         else {
             return Task::none();
         };
-        // Its listing predates the new worktree: the entry waits for the read
+        // Its listing predates the worktree: the entry waits for the read
         // below, not for one already on its way.
         project.reloading = true;
         let repository = project.repository.clone();
         self.device_ui.entering = Some(ProjectEntry {
             repository: repository.clone(),
             path,
-            kind: ProjectEntryKind::CreatedWorktree,
+            kind,
             held_registry,
         });
         self.repository_load_task(repository, Some(project_id), false)
@@ -1496,22 +1556,52 @@ impl Cagents {
         self.enter_chosen_device_project()
     }
 
-    /// The sidebar checkout Device worktrees names `name` in the project
-    /// whose main checkout it is browsing, if the window shows one.
-    fn device_checkout_named(&self, name: &str) -> Option<(ProjectId, crate::model::WorktreeId)> {
-        let directory = &self.device_ui.directory;
-        self.sidebar_model.projects.iter().find_map(|project| {
-            if project.kind == ProjectKind::Folder
-                || worktree_ui::project_main_checkout(project) != *directory
-            {
-                return None;
-            }
-            project.worktrees.iter().find_map(|worktree| {
-                (project_ui::device_worktree_name(directory, &worktree.path).as_deref()
-                    == Some(name.trim()))
-                .then_some((project.id, worktree.id))
-            })
-        })
+    /// Asks about deleting the worktree Device worktrees names `name`, in the
+    /// dialog its row's Delete opens, which says what would be lost and closes
+    /// its panes and sessions with it. One the window doesn't list yet is read
+    /// from the device first.
+    fn delete_named_device_worktree(&mut self, name: &str) -> Task<Message> {
+        if self.refuse_workspace_write() {
+            return Task::none();
+        }
+        if self.device_ui.dirty() {
+            self.device_ui.notice =
+                Some("Save or discard the open file before deleting a worktree.".into());
+            return Task::none();
+        }
+        let name = name.trim();
+        if let Err(error) = crate::device_service::worktree_name(name) {
+            self.device_ui.notice = Some(error);
+            return Task::none();
+        }
+        let main = &self.device_ui.directory;
+        let Some(project) = self.sidebar_model.projects.iter().find(|project| {
+            project.kind != ProjectKind::Folder
+                && worktree_ui::project_main_checkout(project) == *main
+        }) else {
+            self.device_ui.notice = Some(
+                "To delete a worktree, first open its repository's main folder as a project. \
+                 cagents can then show what deleting it would lose."
+                    .into(),
+            );
+            return Task::none();
+        };
+        let project_id = project.id;
+        let path = main.join(".worktrees").join(name);
+        let listed = project
+            .worktrees
+            .iter()
+            .find(|worktree| worktree.path == path)
+            .map(|worktree| worktree.id);
+        drop(self.update_device(Action::Close));
+        match listed {
+            Some(worktree_id) => self.handle_project_action(project_ui::Action::Command {
+                project_id,
+                worktree_id: Some(worktree_id),
+                command: sidebar::ProjectCommand::Delete,
+            }),
+            None => self.enter_device_worktree(project_id, path, ProjectEntryKind::DeletedWorktree),
+        }
     }
 
     /// Opens the device's dialog for a worktree on a new branch from `source`.
@@ -1918,6 +2008,16 @@ impl Cagents {
         })
     }
 
+    /// What [`Action::SwitchAnyway`] lets go of.
+    fn changes_lost_by_switch(&self) -> Option<String> {
+        self.unsent_changes_lost_by(LeavingBy::SwitchDevice)
+    }
+
+    /// Whether the opened window has to wait beside this one.
+    fn device_switch_waits(&self) -> bool {
+        self.device_switch_blocker().is_some() || self.changes_lost_by_switch().is_some()
+    }
+
     pub(super) fn switch_activation_token(
         window: Option<window::Id>,
     ) -> iced::Task<Option<String>> {
@@ -1959,7 +2059,7 @@ impl Cagents {
 
     /// Says why this window can't leave for another device yet, where the
     /// person who just asked it to sees it.
-    fn refuse_device_switch(&mut self, reason: &'static str) -> Task<Message> {
+    fn refuse_device_switch(&mut self, reason: impl Into<String>) -> Task<Message> {
         self.status = Some(
             TransientNotice::warning(Raised::Asked, "This window can't switch devices yet")
                 .with_details(reason),
@@ -1974,6 +2074,9 @@ impl Cagents {
         };
         if let Some(reason) = self.device_switch_blocker() {
             return self.refuse_device_switch(reason);
+        }
+        if let Some(lost) = self.changes_lost_by_switch() {
+            return self.refuse_device_switch(lost);
         }
         let slot = opened.slot.clone();
         let window = self.core.main_window_id();
@@ -2054,7 +2157,10 @@ impl Cagents {
         if self.device_ui.busy
             && matches!(
                 action,
-                Action::Device(_) | Action::OpenDeviceWindow(_) | Action::FinishSwitch
+                Action::Device(_)
+                    | Action::OpenDeviceWindow(_)
+                    | Action::FinishSwitch
+                    | Action::SwitchAnyway
             )
         {
             let reason = "Wait for the current device operation to finish, then try again.";
@@ -2081,6 +2187,8 @@ impl Cagents {
                     | Action::DeviceOpened { .. }
                     | Action::SwitchDestinationChecked { .. }
                     | Action::ConfigSaved(_)
+                    | Action::ConnectionSaved(_)
+                    | Action::DeviceRemoved(_)
             )
             && !matches!(
                 (&action, &self.device_ui.pending),
@@ -2102,6 +2210,7 @@ impl Cagents {
                 | Action::OpenIn { .. }
                 | Action::OpenFile { .. }
                 | Action::Configure
+                | Action::EditDevice(_)
                 | Action::Browse
                 | Action::Visit(_)
                 | Action::Read(_)
@@ -2124,6 +2233,7 @@ impl Cagents {
                 | Action::OpenIn { .. }
                 | Action::OpenFile { .. }
                 | Action::Configure
+                | Action::EditDevice(_)
                 | Action::ChooseProject
         ) {
             self.device_ui.comparison = None;
@@ -2136,6 +2246,12 @@ impl Cagents {
             }
             Action::FilesScrolled { .. } => unreachable!("file viewport handled above"),
             Action::FinishSwitch => return self.finish_device_switch(),
+            Action::SwitchAnyway => {
+                if self.device_ui.ready_switch.is_some() && self.device_switch_blocker().is_none() {
+                    self.give_up_unsent_changes(LeavingBy::SwitchDevice);
+                }
+                return self.finish_device_switch();
+            }
             Action::KeepBothWindows => {
                 self.device_ui.ready_switch = None;
                 return Task::none();
@@ -2155,7 +2271,7 @@ impl Cagents {
                 self.device_ui.busy = false;
                 match result {
                     Ok(true) => {
-                        if self.device_switch_blocker().is_some() {
+                        if self.device_switch_waits() {
                             // The banner says what it waits for.
                             self.device_ui.ready_switch = Some(opened);
                             return self.return_to_switch_source(source_token);
@@ -2189,12 +2305,85 @@ impl Cagents {
                 self.device_ui.connecting_for = None;
                 self.device_ui.open = true;
                 self.device_ui.configure = true;
+                self.device_ui.removing = false;
                 self.device_ui.notice = None;
-                self.device_ui.config_name.clear();
-                self.device_ui.config_host.clear();
-                self.device_ui.config_executable = DEFAULT_EXECUTABLE.into();
+                // What was typed for a computer not connected yet is still
+                // there; another device's address is not.
+                if self.device_ui.editing.take().is_some() {
+                    self.device_ui.forget_connection();
+                }
                 return iced::widget::operation::focus(self.device_dialog_focus())
                     .map(cosmic::Action::App);
+            }
+            Action::EditDevice(index) => {
+                let Some(name) = self.device_ui.devices.get(index).cloned() else {
+                    return Task::none();
+                };
+                let device = match crate::device::list() {
+                    Ok(devices) => devices.into_iter().find(|device| device.name == name),
+                    Err(error) => {
+                        self.status = Some(
+                            TransientNotice::warning(
+                                Raised::Asked,
+                                "Couldn't read your saved devices.",
+                            )
+                            .with_cause(error),
+                        );
+                        return Task::none();
+                    }
+                };
+                let Some(device) = device else {
+                    self.status = Some(TransientNotice::warning(
+                        Raised::Asked,
+                        format!("{name} is no longer saved here."),
+                    ));
+                    return Task::none();
+                };
+                self.device_ui.connecting_for = None;
+                self.device_ui.open = true;
+                self.device_ui.configure = true;
+                self.device_ui.removing = false;
+                self.device_ui.notice = None;
+                self.device_ui.config_name.clone_from(&device.name);
+                self.device_ui.config_host.clone_from(&device.host);
+                self.device_ui
+                    .config_executable
+                    .clone_from(&device.executable);
+                self.device_ui.editing = Some(device);
+                return iced::widget::operation::focus(self.device_dialog_focus())
+                    .map(cosmic::Action::App);
+            }
+            Action::AskRemoveDevice(ask) => {
+                self.device_ui.removing = ask && self.device_ui.removal_refusal().is_none();
+                self.device_ui.notice = None;
+                return iced::widget::operation::focus(self.device_dialog_focus())
+                    .map(cosmic::Action::App);
+            }
+            Action::RemoveDevice => {
+                let Some(device) = self
+                    .device_ui
+                    .editing
+                    .clone()
+                    .filter(|_| self.device_ui.removing)
+                else {
+                    return Task::none();
+                };
+                self.device_ui.busy = true;
+                self.device_ui.notice = None;
+                return cosmic::task::future(async move {
+                    let result = tokio::task::spawn_blocking(move || remove_saved_device(&device))
+                        .await
+                        .unwrap_or_else(|error| Err(error.to_string()));
+                    Message::Device(Action::DeviceRemoved(result))
+                });
+            }
+            Action::DeviceRemoved(result) => {
+                self.device_ui.busy = self.device_ui.pending.is_some();
+                if let Err(error) = result {
+                    self.device_ui.notice = Some(error);
+                    return Task::none();
+                }
+                return self.saved_devices_changed();
             }
             Action::ConfigName(value) => {
                 self.device_ui.config_name = value;
@@ -2220,7 +2409,9 @@ impl Cagents {
                 ] {
                     *value = value.trim().to_owned();
                 }
+                let editing = self.device_ui.editing.clone();
                 if let Some(current) = crate::device::selected()
+                    && editing.is_none()
                     && current.name == self.device_ui.config_name
                     && (current.host != self.device_ui.config_host
                         || current.executable != self.device_ui.config_executable)
@@ -2233,49 +2424,60 @@ impl Cagents {
                     host: self.device_ui.config_host.clone(),
                     executable: self.device_ui.config_executable.clone(),
                 };
+                let tried = self.device_ui.tried.clone();
                 self.device_ui.busy = true;
+                self.device_ui.notice = None;
                 return cosmic::task::future(async move {
-                    let result = tokio::task::spawn_blocking(move || {
-                        crate::device::save(device).map_err(|error| error.to_string())
+                    let saved = tokio::task::spawn_blocking(move || match editing {
+                        Some(from) => Action::ConfigSaved(
+                            crate::device::change(&from, device).map_err(|error| error.to_string()),
+                        ),
+                        None => Action::ConnectionSaved(
+                            save_connection(tried, device).map_err(|error| error.to_string()),
+                        ),
                     })
                     .await
-                    .unwrap_or_else(|error| Err(error.to_string()));
-                    Message::Device(Action::ConfigSaved(result))
+                    .unwrap_or_else(|error| Action::ConfigSaved(Err(error.to_string())));
+                    Message::Device(saved)
                 });
             }
             Action::ConfigSaved(result) => {
                 self.device_ui.busy = self.device_ui.pending.is_some();
                 match result {
                     Ok(()) => {
+                        if let Some(current) = crate::device::selected()
+                            && current.name == self.device_ui.config_name
+                            && (current.host != self.device_ui.config_host
+                                || current.executable != self.device_ui.config_executable)
+                        {
+                            self.status = Some(TransientNotice::success(
+                                Raised::Asked,
+                                "Saved. This window keeps its connection until you close it and open it again.",
+                            ));
+                        }
+                        return self.saved_devices_changed();
+                    }
+                    Err(error) => return self.explain_unsaved(error),
+                }
+            }
+            Action::ConnectionSaved(result) => {
+                self.device_ui.busy = self.device_ui.pending.is_some();
+                match result {
+                    Ok(tried) => {
+                        self.device_ui.tried = tried;
                         self.device_mirrors.relist();
                         match crate::device::list() {
                             Ok(devices) => self.device_ui.set_devices(devices),
                             Err(error) => {
-                                self.device_ui.notice = Some(format!(
+                                return self.explain_unsaved(format!(
                                     "Saved, but the device list could not be read: {error}"
                                 ));
-                                return Task::none();
                             }
                         }
-                        self.device_ui.open = false;
-                        if let Some(chat) = self.device_ui.connecting_for.take() {
-                            let device = self.device_ui.config_name.clone();
-                            return self.place_new_chat_on_device(chat, device);
-                        }
-                        let focus = self.focus_after_dialog();
-                        if let Some(index) = self
-                            .device_ui
-                            .devices
-                            .iter()
-                            .position(|name| name == &self.device_ui.config_name)
-                        {
-                            return Task::batch([focus, self.update_device(Action::Device(index))]);
-                        }
-                        return focus;
+                        return self.connect_from_dialog();
                     }
-                    Err(error) => self.device_ui.notice = Some(error),
+                    Err(error) => return self.explain_unsaved(error),
                 }
-                return Task::none();
             }
             Action::DeviceOpened {
                 device,
@@ -2283,28 +2485,39 @@ impl Cagents {
                 replace,
                 source_token,
             } => {
+                // Cancel may have been pressed while the answer was on its way.
+                if replace && self.device_ui.switching.as_ref() != Some(&device) {
+                    return Task::none();
+                }
                 self.device_ui.busy = self.device_ui.pending.is_some();
                 self.device_ui.switching = None;
                 if result.is_ok() {
                     self.device_window_opened(&device);
                 }
+                let closed = match self.connection_answered(None, result.as_ref().err()) {
+                    ControlFlow::Break(shown) => return shown,
+                    ControlFlow::Continue(closed) => closed,
+                };
                 match result {
                     Ok(Some(opened)) => {
-                        if self.device_switch_blocker().is_some() {
+                        let next = if self.device_switch_waits() {
                             // The banner says what it waits for.
                             self.device_ui.ready_switch = Some(opened);
-                            return self.return_to_switch_source(source_token);
-                        }
-                        return self.commit_application_exit(opened.placement());
+                            self.return_to_switch_source(source_token)
+                        } else {
+                            self.commit_application_exit(opened.placement())
+                        };
+                        return Task::batch([closed, next]);
                     }
                     Ok(None) => {}
                     Err(OpenFailure::Needs { need, blocked }) => {
-                        return self.update_device_update(device_update_ui::Action::Offer {
+                        let offer = self.update_device_update(device_update_ui::Action::Offer {
                             device,
                             need,
                             blocked,
                             replace,
                         });
+                        return Task::batch([closed, offer]);
                     }
                     Err(OpenFailure::Other(error)) => {
                         self.status = Some(TransientNotice::warning(Raised::Asked, error))
@@ -2358,16 +2571,11 @@ impl Cagents {
                     let name = name.clone();
                     let source = source.clone();
                     cosmic::task::future(async move {
-                        let result = tokio::task::spawn_blocking(move || {
-                            let target = if replace {
-                                Target::Switch(window_origin())
-                            } else {
-                                Target::NewWindow { source }
-                            };
-                            open_device_window(&name, target)
-                        })
-                        .await
-                        .unwrap_or_else(|error| Err(OpenFailure::Other(error.to_string())));
+                        let result = if replace {
+                            open_switch(name).await
+                        } else {
+                            open_device_window(name, Target::NewWindow { source }).await
+                        };
                         Message::Device(Action::DeviceOpened {
                             device,
                             result,
@@ -2546,6 +2754,14 @@ impl Cagents {
                 return self.copy_device_file_to_system(path, dialog);
             }
             Action::Close => {
+                if let Some(connecting) = self.device_ui.connecting.take() {
+                    // Ends the attempt, and leaves what was typed to correct
+                    // or to close.
+                    self.device_ui.busy = self.device_ui.pending.is_some();
+                    self.device_ui.switching = None;
+                    self.device_ui.notice = None;
+                    return self.keep_connect_dialog(connecting.chat);
+                }
                 let was_open = self.device_ui.open;
                 self.device_ui.choosing = false;
                 self.chat_ui.awaiting_folder = None;
@@ -2729,27 +2945,8 @@ impl Cagents {
                     },
                 })
             }
-            Action::Git(GitOperation::RemoveWorktree { ref name })
-                if self.device_checkout_named(name).is_some() =>
-            {
-                if self.refuse_workspace_write() {
-                    return Task::none();
-                }
-                let (project_id, worktree_id) =
-                    self.device_checkout_named(name).expect("checked above");
-                // A checkout this window shows is deleted as its row's Delete
-                // does it, so its panes and sessions close with it.
-                if self.device_ui.dirty() {
-                    self.device_ui.notice =
-                        Some("Save or discard the open file before deleting a worktree.".into());
-                    return Task::none();
-                }
-                drop(self.update_device(Action::Close));
-                return self.handle_project_action(project_ui::Action::Command {
-                    project_id,
-                    worktree_id: Some(worktree_id),
-                    command: sidebar::ProjectCommand::Delete,
-                });
+            Action::Git(GitOperation::RemoveWorktree { name }) => {
+                return self.delete_named_device_worktree(&name);
             }
             Action::Git(operation) => Some(Operation::Git {
                 root: self.device_ui.directory.clone(),
@@ -3046,7 +3243,11 @@ impl Cagents {
                             Raised::Asked,
                             "Worktree created on the device.",
                         ));
-                        let enter = self.enter_device_worktree(source.project_id, path);
+                        let enter = self.enter_device_worktree(
+                            source.project_id,
+                            path,
+                            ProjectEntryKind::CreatedWorktree,
+                        );
                         return Task::batch([focus, enter]);
                     }
                     Ok(Reply::Text(text)) => {
@@ -3064,8 +3265,7 @@ impl Cagents {
                             pending,
                             Some(Operation::Git {
                                 operation: GitOperation::Worktrees
-                                    | GitOperation::CreateWorktree { .. }
-                                    | GitOperation::RemoveWorktree { .. },
+                                    | GitOperation::CreateWorktree { .. },
                                 ..
                             })
                         ) {
@@ -3357,9 +3557,7 @@ impl Cagents {
                 self.device_ui.commit_message_edited = false;
             }
             self.device_ui.panel = match operation {
-                GitOperation::Worktrees
-                | GitOperation::CreateWorktree { .. }
-                | GitOperation::RemoveWorktree { .. } => Panel::Worktrees,
+                GitOperation::Worktrees | GitOperation::CreateWorktree { .. } => Panel::Worktrees,
                 GitOperation::CreateWorktreeFromBranch { .. }
                 | GitOperation::RecreateWorktree { .. } => self.device_ui.panel,
                 _ => Panel::Changes,
@@ -3747,15 +3945,23 @@ impl Cagents {
         } else {
             self.device_switch_blocker()
         };
+        let lost = blocker
+            .is_none()
+            .then(|| self.changes_lost_by_switch())
+            .flatten();
         let description = widget::column::with_children(vec![
             design::heading(format!(
                 "{} is open in another window",
                 device_label(&opened.device)
             ))
             .into(),
-            design::body(blocker.unwrap_or("Finish switching to close this window."))
-                .wrapping(iced::widget::text::Wrapping::Word)
-                .into(),
+            design::body(match (blocker, &lost) {
+                (Some(blocker), _) => Cow::Borrowed(blocker),
+                (None, Some(lost)) => Cow::Owned(lost.clone()),
+                (None, None) => Cow::Borrowed("Finish switching to close this window."),
+            })
+            .wrapping(iced::widget::text::Wrapping::Word)
+            .into(),
         ])
         .spacing(space::XXS)
         .width(Length::Fill);
@@ -3763,11 +3969,18 @@ impl Cagents {
             crate::ui_controls::button::secondary("Keep both windows")
                 .on_press_maybe(enabled.then_some(Message::Device(Action::KeepBothWindows)))
                 .into(),
-            crate::ui_controls::button::primary("Finish switching")
-                .on_press_maybe(
-                    (enabled && blocker.is_none()).then_some(Message::Device(Action::FinishSwitch)),
-                )
-                .into(),
+            if lost.is_some() {
+                crate::ui_controls::button::destructive("Switch anyway")
+                    .on_press_maybe(enabled.then_some(Message::Device(Action::SwitchAnyway)))
+                    .into()
+            } else {
+                crate::ui_controls::button::primary("Finish switching")
+                    .on_press_maybe(
+                        (enabled && blocker.is_none())
+                            .then_some(Message::Device(Action::FinishSwitch)),
+                    )
+                    .into()
+            },
         ])
         .spacing(space::S)
         .align_y(Alignment::Center);
@@ -3780,6 +3993,115 @@ impl Cagents {
         .width(Length::Fill)
         .class(cosmic::theme::Container::Dialog(false))
         .into()
+    }
+
+    /// Closes the page a saved device was changed or removed on, with the
+    /// device list as it is now.
+    fn saved_devices_changed(&mut self) -> Task<Message> {
+        self.device_mirrors.relist();
+        match crate::device::list() {
+            Ok(devices) => self.device_ui.set_devices(devices),
+            Err(error) => {
+                self.device_ui.notice = Some(format!(
+                    "That worked, but the device list could not be read: {error}"
+                ));
+                return Task::none();
+            }
+        }
+        self.device_ui.open = false;
+        self.device_ui.editing = None;
+        self.device_ui.removing = false;
+        self.device_ui.forget_connection();
+        self.focus_after_dialog()
+    }
+
+    /// Goes to the device the Connect dialog saved, with the new chat it was
+    /// added for if there is one. The dialog stays open until that worked.
+    fn connect_from_dialog(&mut self) -> Task<Message> {
+        // What refuses to leave this window looks at any other open dialog.
+        self.device_ui.open = false;
+        let device = self.device_ui.config_name.clone();
+        let chat = self.device_ui.connecting_for.take();
+        let (started, task) = match chat {
+            Some(chat) => match self.open_device_for_chat(chat, device) {
+                (_, Some(open)) => (true, open),
+                (focus, None) => (false, focus),
+            },
+            None => {
+                let index = self
+                    .device_ui
+                    .devices
+                    .iter()
+                    .position(|name| *name == device);
+                let task = index.map_or_else(Task::none, |index| {
+                    self.update_device(Action::Device(index))
+                });
+                (self.device_ui.switching.is_some(), task)
+            }
+        };
+        if !started {
+            // Nothing to wait for: it is this window's device, or the window
+            // said why it can't leave.
+            self.device_ui.forget_connection();
+            return if chat.is_some() {
+                task
+            } else {
+                Task::batch([self.focus_after_dialog(), task])
+            };
+        }
+        let (task, handle) = task.abortable();
+        self.device_ui.open = true;
+        self.device_ui.busy = true;
+        self.device_ui.connecting = Some(Connecting {
+            chat,
+            _attempt: handle.abort_on_drop(),
+        });
+        task
+    }
+
+    /// Settles the Connect dialog once a device opened, or didn't because of
+    /// `failure`, for `chat` or for the window itself. A computer that
+    /// couldn't be reached leaves it open with the reason, and that is all
+    /// there is to do; otherwise it closes. Nothing changes when the attempt
+    /// wasn't the dialog's.
+    pub(super) fn connection_answered(
+        &mut self,
+        chat: Option<chat_ui::Target>,
+        failure: Option<&OpenFailure>,
+    ) -> ControlFlow<Task<Message>, Task<Message>> {
+        if self
+            .device_ui
+            .connecting
+            .take_if(|connecting| connecting.chat == chat)
+            .is_none()
+        {
+            return ControlFlow::Continue(Task::none());
+        }
+        self.device_ui.busy = self.device_ui.pending.is_some();
+        if let Some(OpenFailure::Other(reason)) = failure {
+            self.device_ui.notice = Some(reason.clone());
+            return ControlFlow::Break(self.keep_connect_dialog(chat));
+        }
+        self.device_ui.open = false;
+        self.device_ui.forget_connection();
+        ControlFlow::Continue(self.focus_after_dialog())
+    }
+
+    /// Says in the open dialog why what was typed wasn't saved, and gives the
+    /// keyboard back to the fields, which let go of it while they waited.
+    fn explain_unsaved(&mut self, reason: String) -> Task<Message> {
+        self.device_ui.notice = Some(reason);
+        iced::widget::operation::focus(self.device_dialog_focus()).map(cosmic::Action::App)
+    }
+
+    /// Goes back to the Connect dialog's fields after an attempt that ended.
+    /// Its chat stays here, and goes along with the next one.
+    fn keep_connect_dialog(&mut self, chat: Option<chat_ui::Target>) -> Task<Message> {
+        if let Some(chat) = chat {
+            self.stop_placing_chat(chat);
+        }
+        self.device_ui.connecting_for = chat;
+        iced::widget::operation::focus(self.device_dialog_focus()).map(cosmic::Action::App)
     }
 
     /// The device chooser: every saved device as a row that switches this
@@ -3860,7 +4182,13 @@ impl Cagents {
                     format!("Open {label} in a new window"),
                 )
                 .on_press_maybe(enabled.then(|| Message::Device(Action::OpenDeviceWindow(index))));
-                widget::row::with_children(vec![row_element, pop_out.into()])
+                let edit = (name != "local").then(|| {
+                    crate::ui_controls::icon_button(Icon::Edit, format!("Edit or remove {label}…"))
+                        .on_press_maybe(enabled.then(|| Message::Device(Action::EditDevice(index))))
+                        .into()
+                });
+                let controls = [Some(row_element), edit, Some(pop_out.into())];
+                widget::row::with_children(controls.into_iter().flatten().collect::<Vec<_>>())
                     .align_y(Alignment::Center)
                     .spacing(space::XXS)
                     .into()
@@ -3940,6 +4268,8 @@ impl Cagents {
             super::device_copy::comparison_focus()
         } else if state.image.is_some() {
             widget::Id::new(IMAGE_CANCEL_ID)
+        } else if state.configure && state.removing {
+            widget::Id::new(KEEP_DEVICE_ID)
         } else if state.configure {
             widget::Id::new(CONNECT_ADDRESS_ID)
         } else if state.choosing {
@@ -3991,24 +4321,63 @@ impl Cagents {
         }
         let narrow = size.width < 900.0;
         let action = |action| Message::Device(action);
-        let button = |label: &str, value: Action| {
-            let mut button = crate::ui_controls::button::secondary(label.to_owned());
-            if !state.busy {
-                button = button.on_press(action(value));
+        if state.configure
+            && state.removing
+            && let Some(crate::device::Device { name, .. }) = &state.editing
+        {
+            let mut rows = vec![
+                design::title(format!("Remove {name}?")).into(),
+                design::body(format!(
+                    "{name} leaves your devices, and agents on this computer can no longer use it. Nothing on {name} changes: its projects and chats stay there, and you can connect to it again.",
+                ))
+                .into(),
+            ];
+            if let Some(notice) = &state.notice {
+                rows.push(error_note(notice));
             }
-            Element::from(button)
-        };
+            return dialog_ui::scrolling_surface_with_actions(
+                widget::column::with_children(rows).spacing(space::M),
+                dialog_ui::confirmation_actions(
+                    crate::ui_controls::button::secondary("Cancel")
+                        .id(widget::Id::new(KEEP_DEVICE_ID))
+                        .on_press_maybe(
+                            (!state.busy)
+                                .then_some(Message::Device(Action::AskRemoveDevice(false))),
+                        ),
+                    crate::ui_controls::button::destructive("Remove device")
+                        .instead("Removing…", state.busy)
+                        .on_press_maybe(
+                            (!state.busy).then_some(Message::Device(Action::RemoveDevice)),
+                        ),
+                ),
+                560.0,
+                dialog_ui::MAX_HEIGHT,
+            );
+        }
         if state.configure {
+            let editing = state.editing.as_ref().map(|device| device.name.as_str());
             let missing = state.connection_missing();
             let submit = || {
                 (!state.busy && missing.is_none()).then_some(Message::Device(Action::ConfigSave))
+            };
+            // What is typed while it saves or connects would be lost.
+            let typed = |field: fn(String) -> Action| {
+                (!state.busy).then_some(move |value| Message::Device(field(value)))
             };
             let note = |text: &'static str| -> Element<'_, Message> {
                 design::caption(text)
                     .class(cosmic::theme::Text::Custom(design::muted_text))
                     .into()
             };
-            let mut rows = vec![
+            let mut rows = match editing {
+                Some(name) => vec![
+                    design::title(format!("Edit {name}")).into(),
+                    design::body(format!(
+                        "Change where cagents finds {name}, for example after it got another address. To use another computer instead, connect to that one under another name.",
+                    ))
+                    .into(),
+                ],
+                None => vec![
                 design::title("Connect to a device").into(),
                 design::body(
                     "Work on another computer from this window. Agents run there, with its files and its sign-ins.",
@@ -4019,52 +4388,77 @@ impl Cagents {
                 )
                 .class(cosmic::theme::Text::Custom(design::muted_text))
                 .into(),
+                ],
+            };
+            rows.push(
                 field(
                     "SSH address",
                     crate::ui_controls::field::text("you@192.168.1.20", &state.config_host)
                         .id(widget::Id::new(CONNECT_ADDRESS_ID))
                         .name("SSH address")
-                        .on_input(|value| Message::Device(Action::ConfigHost(value)))
+                        .on_input_maybe(typed(Action::ConfigHost))
                         .on_submit_maybe(submit().map(|submit| move |_| submit.clone())),
                     Some(note(
                         "What you'd type after ssh in a terminal: user@host, or a name from ~/.ssh/config.",
                     )),
                 ),
-                field(
+            );
+            // What is linked and saved for a device goes by its name.
+            if editing.is_none() {
+                rows.push(field(
                     "Name",
                     crate::ui_controls::field::text("build-box", &state.config_name)
                         .name("Name")
-                        .on_input(|value| Message::Device(Action::ConfigName(value)))
+                        .on_input_maybe(typed(Action::ConfigName))
                         .on_submit_maybe(submit().map(|submit| move |_| submit.clone())),
                     Some(match state.connection_name_problem() {
                         Some(problem) => error_note(problem),
-                        None => note(
-                            "How cagents lists it. Up to 16 letters, digits, - or _.",
-                        ),
+                        None => note("How cagents lists it. Up to 16 letters, digits, - or _."),
                     }),
-                ),
-                field(
-                    "Location of cagents on that device",
-                    crate::ui_controls::field::text(DEFAULT_EXECUTABLE, &state.config_executable)
-                        .name("Location of cagents on that device")
-                        .on_input(|value| Message::Device(Action::ConfigExecutable(value)))
-                        .on_submit_maybe(submit().map(|submit| move |_| submit.clone())),
-                    Some(note(
-                        "Leave this as it is unless you installed it somewhere else.",
-                    )),
-                ),
-            ];
+                ));
+            }
+            rows.push(field(
+                "Location of cagents on that device",
+                crate::ui_controls::field::text(DEFAULT_EXECUTABLE, &state.config_executable)
+                    .name("Location of cagents on that device")
+                    .on_input_maybe(typed(Action::ConfigExecutable))
+                    .on_submit_maybe(submit().map(|submit| move |_| submit.clone())),
+                Some(note(
+                    "Leave this as it is unless you installed it somewhere else.",
+                )),
+            ));
             // What went wrong with saving it sits above the actions it is
             // about; a long one scrolls with the fields.
             if let Some(notice) = &state.notice {
                 rows.push(error_note(notice));
             }
-            let connect = crate::ui_controls::button::primary("Connect")
-                .disabled_reason(missing.unwrap_or("Connecting…"))
+            let (action, working) = match editing {
+                Some(_) => ("Save", "Saving…"),
+                None => ("Connect", "Connecting…"),
+            };
+            let submit_button = crate::ui_controls::button::primary(action)
+                .instead(working, state.busy)
+                .disabled_reason(missing.unwrap_or(working))
                 .on_press_maybe(submit());
+            let remove = editing.map(|_| {
+                let refusal = state.removal_refusal();
+                crate::ui_controls::button::destructive("Remove…")
+                    .disabled_reason(refusal.unwrap_or(working))
+                    .on_press_maybe(
+                        (!state.busy && refusal.is_none())
+                            .then_some(Message::Device(Action::AskRemoveDevice(true))),
+                    )
+                    .into()
+            });
             return dialog_ui::scrolling_surface_with_actions(
                 widget::column::with_children(rows).spacing(space::M),
-                dialog_ui::confirmation_actions(button("Cancel", Action::Close), connect),
+                dialog_ui::confirmation_actions_beside(
+                    remove,
+                    crate::ui_controls::button::secondary("Cancel").on_press_maybe(
+                        state.can_close().then_some(Message::Device(Action::Close)),
+                    ),
+                    submit_button,
+                ),
                 560.0,
                 dialog_ui::MAX_HEIGHT,
             );
@@ -4311,7 +4705,7 @@ impl Cagents {
                     ),
                     icon(
                         Icon::Minus,
-                        "Remove clean worktree",
+                        "Delete worktree",
                         Action::Git(GitOperation::RemoveWorktree {
                             name: state.worktree_name.clone(),
                         }),
@@ -4755,6 +5149,7 @@ impl Cagents {
 
 /// The first field of the Connect dialog, focused when it opens.
 const CONNECT_ADDRESS_ID: &str = "device.connect.address";
+const KEEP_DEVICE_ID: &str = "device.connect.keep";
 const WORKTREE_BRANCH_ID: &str = "device.worktree.branch";
 /// The focus identity of the field naming the directory the dialog lists.
 pub(super) const DIRECTORY_ID: &str = "device.directory";
@@ -4780,6 +5175,82 @@ fn relay_state_detail(state: &crate::device_trust::RelayState) -> Option<String>
         RelayState::NeedsUpdate => Some("Update cagents on this device to relay agent mail".into()),
         _ => None,
     }
+}
+
+/// Saves `device` for the Connect dialog. The answer is what another try may
+/// correct: nothing, if it was saved before. `tried` is what the dialog saved
+/// for an attempt that failed: it is corrected, or replaced under another
+/// name, unless it was changed or connected to from elsewhere since.
+fn save_connection(
+    tried: Option<Tried>,
+    device: crate::device::Device,
+) -> std::io::Result<Option<Tried>> {
+    let saved = crate::device::list()?;
+    let tried = match tried {
+        Some(tried)
+            if saved.contains(&tried.device) && computer_of(&tried.device)? == tried.computer =>
+        {
+            Some(tried)
+        }
+        _ => None,
+    };
+    if let Some(tried) = &tried
+        && tried.device.name == device.name
+    {
+        crate::device::change(&tried.device, device.clone())?;
+        return Ok(Some(Tried {
+            device,
+            computer: tried.computer,
+        }));
+    }
+    let new = !saved.iter().any(|saved| saved.name == device.name);
+    crate::device::save(device.clone())?;
+    if let Some(tried) = tried
+        && let Err(error) = crate::device::remove(&tried.device)
+    {
+        tracing::warn!(%error, "could not take a device that never connected off the list");
+    }
+    if !new {
+        return Ok(None);
+    }
+    let computer = computer_of(&device)?;
+    Ok(Some(Tried { device, computer }))
+}
+
+/// The computer that the saved `device` is known to be.
+fn computer_of(device: &crate::device::Device) -> std::io::Result<Option<crate::device::DeviceId>> {
+    let known = crate::device::known()?;
+    Ok(known
+        .into_iter()
+        .find_map(|(id, known)| (known == *device).then_some(id)))
+}
+
+/// Ends the link to the saved `device` and takes it off the list. In this
+/// order: a link goes by the device's name, and one left behind would open the
+/// device to agents again as soon as it is saved again.
+fn remove_saved_device(device: &crate::device::Device) -> Result<(), String> {
+    use crate::device_trust::Request;
+    let name = &device.name;
+    crate::terminal::connect_ready_daemon_for_explicit_action_at(
+        crate::device::DeviceEndpoint::LOCAL,
+    )
+    .map_err(|error| error.to_string())
+    .and_then(|mut daemon| {
+        daemon
+            .client
+            .device_trust(Request::RemoveLink {
+                device: name.clone(),
+            })
+            .map_err(|error| error.to_string())
+    })
+    .map_err(|error| {
+        format!("{name} was not removed, because this computer's background service couldn't end agents' access to it: {error}")
+    })?;
+    crate::device::remove(device).map_err(|error| {
+        format!(
+            "Agents here can no longer use {name}, but it couldn't be taken off the list: {error}"
+        )
+    })
 }
 
 /// Reads current mail-relay link states from this computer's local daemon

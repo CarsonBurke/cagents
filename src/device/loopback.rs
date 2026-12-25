@@ -20,7 +20,7 @@ use std::{
     net::{Ipv4Addr, Ipv6Addr, TcpListener},
     sync::{
         LazyLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 use tokio::{
@@ -38,7 +38,7 @@ const SAID_LIMIT: usize = 4096;
 /// How long SSH's reason and the request may still take to be read once its
 /// side has ended.
 const LAST_WORDS: Duration = Duration::from_secs(1);
-/// How long the device may go on answering a client that says no more. One
+/// How long the device may send nothing to a client that says no more. One
 /// that closed looks the same until something is written to it, and a server
 /// with nothing to say would keep its connection for good.
 const CLIENT_LEFT: Duration = Duration::from_secs(5 * 60);
@@ -266,6 +266,7 @@ async fn relay(
     let _ = client.set_nodelay(true);
     let (mut client_from, mut client_to) = client.split();
     let (asked, request) = (AtomicBool::new(false), Notify::new());
+    let given = AtomicU64::new(0);
     let mut said = Vec::new();
     let answered = {
         let up = async {
@@ -284,7 +285,12 @@ async fn relay(
             // for that before it answers.
             let _ = to.shutdown().await;
             drop(to);
-            tokio::time::sleep(CLIENT_LEFT).await;
+            // A client may ask, close its side and read a long answer.
+            let mut seen = None;
+            while seen != Some(given.load(Ordering::Relaxed)) {
+                seen = Some(given.load(Ordering::Relaxed));
+                tokio::time::sleep(CLIENT_LEFT).await;
+            }
         };
         let heard = async {
             let mut buffer = [0; 1024];
@@ -296,12 +302,26 @@ async fn relay(
                 }
             }
         };
-        let down = tokio::io::copy(&mut from, &mut client_to);
+        // Whether the device answered with anything.
+        let down = async {
+            let mut buffer = vec![0; 16 * 1024];
+            let mut any = false;
+            loop {
+                match from.read(&mut buffer).await {
+                    Ok(0) => return any,
+                    Ok(read) if client_to.write_all(&buffer[..read]).await.is_ok() => {
+                        any = true;
+                        given.fetch_add(read as u64, Ordering::Relaxed);
+                    }
+                    _ => return true,
+                }
+            }
+        };
         tokio::pin!(up, heard, down);
         let mut heard_all = false;
         let answered = loop {
             tokio::select! {
-                answered = &mut down => break !matches!(answered, Ok(0)),
+                answered = &mut down => break answered,
                 () = &mut up => return,
                 () = &mut heard, if !heard_all => heard_all = true,
             }
@@ -581,5 +601,37 @@ mod tests {
             .await
             .expect("the child ended with the client");
         assert_eq!(client.await.unwrap(), "hello");
+    }
+    /// A client may close its side once it has asked, as `nc -N` does, and
+    /// read an answer that takes longer than one with nothing to say may.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_is_done_still_gets_a_long_answer() {
+        const PARTS: usize = 4;
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = tokio::spawn(async move {
+            let mut client = TcpStream::connect(address).await.unwrap();
+            client.write_all(b"hello").await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut answer = String::new();
+            client.read_to_string(&mut answer).await.unwrap();
+            answer
+        });
+        let (accepted, _) = listener.accept().await.unwrap();
+        let (to, mut asked) = tokio::io::duplex(1024);
+        let (mut answers, from) = tokio::io::duplex(1024);
+        let server = tokio::spawn(async move {
+            let mut question = String::new();
+            asked.read_to_string(&mut question).await.unwrap();
+            for _ in 0..PARTS {
+                tokio::time::sleep(CLIENT_LEFT * 2 / 3).await;
+                answers.write_all(question.as_bytes()).await.unwrap();
+            }
+        });
+        relay(accepted, to, from, tokio::io::empty(), &ends()).await;
+        server.await.unwrap();
+        assert_eq!(client.await.unwrap(), "hello".repeat(PARTS));
     }
 }

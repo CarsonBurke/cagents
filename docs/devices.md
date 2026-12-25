@@ -26,9 +26,21 @@ window works on. Choose **Connect to a device…** below the list to
 enter its SSH address, which is `user@host` or a host alias from your SSH
 configuration, and a name to list it by. **Location of cagents on that device**
 stays `~/.local/bin/cagents`, where the installer links it, unless it was
-installed somewhere else. Then choose **Connect**. When SSH would have asked
-for a password or about a host key, the error names which and the command to
-run in a terminal.
+installed somewhere else. Then choose **Connect**. The dialog stays open until
+the device answers. If it can't be reached, the dialog says why and keeps what
+you typed, so you can correct it and connect again; **Cancel** ends an attempt
+that takes too long. When SSH would have asked for a password or about a host
+key, the error names which and the command to run in a terminal.
+
+The pencil beside a device changes its address, for example after it got another
+one, or the location of cagents on it. It stays the same device: cagents refuses
+to connect if another computer answers there. A window that is on the device uses
+the new address once you close it and open it again. **Remove…** on the same page
+takes the device off the list and ends its link, so agents here can no longer use
+it. Nothing on the device changes. Its name stays with that computer, so you can
+connect to it again and find its windows as they were; give another computer
+another name. A device can't be removed from a window that is on it.
+
 The profiles are stored in `devices.json` beside `settings.toml` in the desktop's cagents configuration
 directory (`~/.config/cagents/devices.json` on Linux; the development instance uses
 its own configuration directory):
@@ -49,8 +61,8 @@ its own configuration directory):
 body. It is quoted as one executable name; a leading `~/` is the device user's
 home, read by the device's shell. Device names contain 1–16 letters,
 digits, hyphens, or underscores. `local` is reserved for this computer. A saved
-name keeps its connection: saving the same name with another host or executable
-is refused. The file holds at most 64 devices and 64 KiB, and a save that would
+name keeps its connection: connecting to a new device under a name already saved
+with another host or executable is refused. The file holds at most 64 devices and 64 KiB, and a save that would
 exceed either is refused. Windows saving at the same time each keep their device.
 
 From a system terminal, `cagents device add NAME HOST` saves a device as
@@ -59,6 +71,23 @@ Quote a path in the device user's home, as in `--executable '~/bin/cagents'`:
 unquoted, your shell puts this computer's home in place of `~`. The command
 refuses a name you already use and doesn't connect; `cagents --device NAME ui`
 does.
+
+Once a device has connected, its ID is saved with its profile as `device_id`, and
+also in `device-bindings.json` in the same directory, so that another computer
+answering at the same address is refused. When the two files give a device
+different IDs, as after editing or syncing only one of them, that device is
+refused until they agree. It stays in the list, your other devices work as
+before, and cagents changes neither ID. Give the device the same ID in both
+files, or remove its name from both and connect to it again as a new device.
+
+A mistake in one device's entry costs only that device: a missing or unusable
+`host`, `executable` or `device_id`, or an ID in `device-bindings.json` that
+isn't one or is there twice. The device stays in the list and is refused with
+what is wrong and which file to correct, and `cagents device list` shows the
+same. Saving other devices keeps what you typed. When the mistake can't be put
+down to one device, none can be used until it is corrected: a file that can't be
+read, a name in either file that can't be used, a device without a name, or two
+devices with the same name in `devices.json`. The message says where it is.
 
 A profile can also have a `carrier`, whose `kind` says what the connection runs
 over. Without one, or with `{"kind": "ssh"}`, it is SSH to `host`. SSH is the only
@@ -100,6 +129,11 @@ changes.
 Named windows are scoped to their device; the internal `device-` namespace is reserved.
 
 Settings such as Appearance, Editor, and Keyboard are saved on this computer.
+What the device's own daemon reads is set in cagents on the device, or in its
+[`settings.toml`](configuration.md), and shows **Chosen on DEVICE** here: where
+new worktrees go, trust, when work is stale, deleting finished worktrees,
+crediting cagents, sending problems back, reopening chats and agents, and the
+notice about a merged worktree that still has your files.
 Under **Settings → Accounts**, provider switches and usage display are also
 local preferences. Provider availability, default accounts, and sign-ins
 belong to the device named in the window. **Open Accounts** shows that device's
@@ -264,7 +298,10 @@ When the connection is
 lost, as when this computer sleeps or changes network, a banner says so, and
 open terminals and chats reconnect by themselves once the device answers. Chats
 and terminals rejoin only what still runs there; otherwise a chat keeps
-**Reconnect** and a terminal **Retry**. Startup failures identify the selected device and include
+**Reconnect** and a terminal **Retry**. When this computer wakes, a window asks
+the device at once whether their connection still works, and tries another
+after three seconds without an answer. One that does answer is kept, with
+everything under way on it. Startup failures identify the selected device and include
 SSH diagnostics. When SSH itself cannot reach the device (no answer within its
 15-second connect timeout, a name that does not resolve, a refused login), the
 window or command says so after that one attempt, with SSH's reason. A device
@@ -289,6 +326,11 @@ connection banner; a switch or new window that failed shows it in the window you
 started from, one device at a time. When this computer cannot update the
 device, such as one whose cagents was not installed with `install.sh`, the
 banner says why instead of offering to.
+
+A device that hears nothing from a window for two and a half minutes, as when
+the window's computer went to sleep, ends that window's connections itself. The
+person then no longer counts as reading there, and other windows can size its
+terminals.
 
 ## Links to a device's localhost
 
@@ -484,7 +526,8 @@ agents and sessions, and the `send parent` messages its agents there send it,
 arrive in the session here as soon as they are sent, as messages from this
 computer's own sessions do: in a chat as its next prompt, or in a
 terminal through its hook or `cagents inbox`. A chat sees each marked
-`sent from build-host`. The session answers with `cagents reply`, as it would
+`sent from build-host`, and `cagents inbox` names the device before the
+sender's title. The session answers with `cagents reply`, as it would
 anything else, and its reply goes to the device at once. `cagents reply
 --wait` waits for the answer as it does between sessions here, and an agent on
 the device can wait for this session's answer while this computer is

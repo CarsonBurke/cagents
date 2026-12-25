@@ -144,6 +144,32 @@ pub(super) struct ScopeRow {
     pub(super) available: bool,
 }
 
+impl ScopeRow {
+    /// What is written under the row's name among `rows`, searched for
+    /// `query`. A project's folder is left out where it would only repeat the
+    /// name: it tells projects of one name apart, says where one named
+    /// otherwise is, and shows why a search found it.
+    pub(super) fn shown_detail(&self, rows: &[ScopeRow], query: &str) -> Option<&str> {
+        let detail = self.detail.as_deref()?;
+        let name = self.label.to_lowercase();
+        let repeats = matches!(self.choice, ScopeChoice::Project(_))
+            && self.available
+            && Path::new(detail)
+                .file_name()
+                .is_some_and(|folder| folder == self.label.as_str())
+            && rows
+                .iter()
+                .filter(|row| row.label.to_lowercase() == name)
+                .count()
+                == 1
+            && query
+                .to_lowercase()
+                .split_whitespace()
+                .all(|word| name.contains(word));
+        (!repeats).then_some(detail)
+    }
+}
+
 /// What the row above a new chat's composer shows.
 #[derive(Debug, Clone)]
 pub(super) struct NewChatScope {
@@ -648,7 +674,7 @@ impl Cagents {
             moved.carry_picked_mode(mode);
         }
         // The key that chose the project, pressed twice, doesn't start it.
-        self.rest_composer_of(card);
+        self.rest_pane_keys(card);
         let closed = self.let_moved_chat_go(source);
         self.persist();
         Task::batch([closed, opened])
@@ -721,21 +747,32 @@ impl Cagents {
     /// Puts the new chat in `target` on `device`: in that device's window,
     /// opened when it isn't already. The draft stays here, still editable,
     /// until that window has it.
-    pub(in crate::app) fn place_new_chat_on_device(
+    pub(super) fn place_new_chat_on_device(
         &mut self,
         target: Target,
         device: String,
     ) -> Task<Message> {
+        let (focus, open) = self.open_device_for_chat(target, device);
+        Task::batch([focus, open.unwrap_or_else(Task::none)])
+    }
+
+    /// Gives the keyboard back to the new chat in `target`, and opens
+    /// `device`'s window for it, unless the chat stays here.
+    pub(in crate::app) fn open_device_for_chat(
+        &mut self,
+        target: Target,
+        device: String,
+    ) -> (Task<Message>, Option<Task<Message>>) {
         let focus = self.finish_scope_choice(target);
         if device == current_device() {
-            return focus;
+            return (focus, None);
         }
         if let Some(note) = self.device_change_refusal(target) {
             self.say_in_chat(target.card, note);
-            return focus;
+            return (focus, None);
         }
         let Some(runtime) = self.chat_runtime_mut(target) else {
-            return Task::none();
+            return (Task::none(), None);
         };
         runtime.drop_attempt_note();
         runtime.placing = Some(Placing {
@@ -743,17 +780,22 @@ impl Cagents {
             offered: None,
         });
         let open = cosmic::task::future(async move {
-            let name = device.clone();
-            let opened = tokio::task::spawn_blocking(move || device_ui::open_counterpart(&name))
-                .await
-                .unwrap_or_else(|error| Err(OpenFailure::Other(error.to_string())));
+            let opened = device_ui::open_counterpart(device.clone()).await;
             Message::ChatUi(Action::DeviceWindowOpened(
                 target,
                 device,
                 DeviceWindow(opened),
             ))
         });
-        Task::batch([focus, open])
+        (focus, Some(open))
+    }
+
+    /// Keeps the new chat in `target` here after the attempt to open its
+    /// device's window ended.
+    pub(in crate::app) fn stop_placing_chat(&mut self, target: Target) {
+        if let Some(runtime) = self.chat_runtime_mut(target) {
+            runtime.placing = None;
+        }
     }
 
     /// Keeps the new chat in `target` here instead of on the device whose
@@ -773,8 +815,24 @@ impl Cagents {
             .map(cosmic::Action::App)
     }
 
+    /// The device's window opened, or didn't. The Connect dialog the chat was
+    /// waiting on closes, or says why it couldn't connect.
+    pub(super) fn device_window_answered(
+        &mut self,
+        target: Target,
+        device: String,
+        window: DeviceWindow,
+    ) -> Task<Message> {
+        match self.connection_answered(Some(target), window.0.as_ref().err()) {
+            ControlFlow::Break(shown) => shown,
+            ControlFlow::Continue(closed) => {
+                Task::batch([closed, self.hand_chat_to_window(target, device, window)])
+            }
+        }
+    }
+
     /// The device's window is up, so it gets the draft as it now reads.
-    pub(super) fn hand_chat_to_window(
+    fn hand_chat_to_window(
         &mut self,
         target: Target,
         device: String,

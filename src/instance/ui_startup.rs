@@ -68,6 +68,17 @@ pub fn connect_ui_launcher() -> io::Result<()> {
     Ok(())
 }
 
+/// Whether the launcher that admitted this window has gone away. `None` when
+/// none did.
+#[cfg(feature = "ui")]
+pub(super) fn reader_left() -> Option<bool> {
+    use std::os::fd::AsFd;
+    let reply = REPLY.lock().unwrap_or_else(|error| error.into_inner());
+    reply
+        .as_ref()
+        .map(|stream| super::reader_left(stream.as_fd()))
+}
+
 #[cfg(feature = "ui")]
 pub(super) fn write_reply(message: &str, final_response: bool) -> Option<io::Result<()>> {
     use std::io::Write;

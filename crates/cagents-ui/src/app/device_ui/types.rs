@@ -249,11 +249,21 @@ pub enum Action {
         fragment: Option<String>,
     },
     Configure,
+    /// Opens the page a saved device's address is changed on, by its place
+    /// in the device list.
+    EditDevice(usize),
+    /// Asks whether to remove the device being edited, or stops asking.
+    AskRemoveDevice(bool),
+    RemoveDevice,
+    DeviceRemoved(Result<(), String>),
     ConfigName(String),
     ConfigHost(String),
     ConfigExecutable(String),
     ConfigSave,
+    /// The edited device was saved.
     ConfigSaved(Result<(), String>),
+    /// The device to connect to was saved, and what another try may correct.
+    ConnectionSaved(Result<Option<Tried>, String>),
     Close,
     BackToFile,
     Panel(Panel),
@@ -321,12 +331,31 @@ pub enum Action {
         source_token: Option<String>,
     },
     FinishSwitch,
+    /// Finishes the switch although changes the background service hasn't
+    /// taken are lost.
+    SwitchAnyway,
     KeepBothWindows,
     SwitchDestinationChecked {
         slot: String,
         result: Result<bool, String>,
         source_token: Option<String>,
     },
+}
+
+/// A connection the Connect dialog waits for. Dropping it ends the attempt.
+pub(super) struct Connecting {
+    /// The new chat that goes to the device.
+    pub(super) chat: Option<chat_ui::Target>,
+    pub(super) _attempt: iced::task::Handle,
+}
+
+/// What the Connect dialog saved for a computer it hasn't reached.
+#[derive(Debug, Clone)]
+pub struct Tried {
+    pub(super) device: crate::device::Device,
+    /// The computer the name was for already as it was saved, which a removed
+    /// name keeps. Any other shows that something connected to it since.
+    pub(super) computer: Option<crate::device::DeviceId>,
 }
 
 /// The exact window the opener found ready. `origin` is the slot whose device
@@ -336,6 +365,22 @@ pub struct OpenedSwitch {
     pub(super) device: String,
     pub(super) slot: String,
     pub(super) origin: Option<String>,
+}
+
+#[cfg(test)]
+impl OpenedSwitch {
+    /// A window found ready on `device`, and its slot.
+    pub(in crate::app) fn fixture(device: &str) -> (Self, String) {
+        let (_, opened) = Self::target(
+            device,
+            WindowOrigin {
+                name: "primary".into(),
+                takes_place: true,
+            },
+        );
+        let slot = opened.slot.clone();
+        (opened, slot)
+    }
 }
 
 /// The name this window shares with its counterparts on other devices, which

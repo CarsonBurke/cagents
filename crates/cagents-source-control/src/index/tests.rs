@@ -1152,7 +1152,7 @@ fn mixed_changes(worktree: &Path) -> DiscardRequest {
     }
 }
 
-fn undoable(outcome: Discarded) -> String {
+pub(super) fn undoable(outcome: Discarded) -> String {
     assert!(
         matches!(outcome.outcome, MutationOutcome::Applied { .. }),
         "{outcome:?}"
@@ -1336,7 +1336,7 @@ fn a_discard_git_refuses_offers_nothing_to_undo() {
 }
 
 /// Runs Git for real, then `then` with the arguments it just finished.
-struct AfterGit<F>(F);
+pub(super) struct AfterGit<F>(F);
 
 impl<F: Fn(&[std::ffi::OsString]) + Send + Sync> ProcessExecutor for AfterGit<F> {
     fn execute(
@@ -1352,7 +1352,7 @@ impl<F: Fn(&[std::ffi::OsString]) + Send + Sync> ProcessExecutor for AfterGit<F>
 
 /// A service that runs Git for real, and `then` after each command whose
 /// arguments include `argument`.
-fn after_git(
+pub(super) fn after_git(
     argument: &'static str,
     then: impl Fn() + Send + Sync + 'static,
 ) -> RepositoryService<AfterGit<impl Fn(&[std::ffi::OsString]) + Send + Sync>> {
@@ -1935,7 +1935,8 @@ fn undoing_a_discard_never_takes_a_write_that_followed_it_for_gits() {
         index.saved_discards(&worktree).unwrap(),
         [SavedDiscard {
             recovery,
-            paths: vec![path("modified")]
+            paths: vec![path("modified")],
+            conflict: false,
         }]
     );
 }
