@@ -64,7 +64,7 @@ pub use focus_fallback::{
     Watch, focus_fallbacks, region_focus_fallback, region_focus_fallback_beside,
 };
 mod attended;
-pub use attended::{Announcement, attended, said};
+pub use attended::{Announcement, attended, said, said_on_change};
 mod focus_report;
 pub use focus_report::{FocusedControl, focus_reported};
 mod reveal_start;
@@ -430,8 +430,8 @@ fn out_of_view<Message>(
     look.found
 }
 
-/// Takes the keyboard off a control the pointer isn't on. Text without an ID
-/// keeps it, for its selection to be copied.
+/// Takes the keyboard off a control the pointer isn't on. Text keeps it, for
+/// its selection to be copied.
 struct LeaveStops {
     cursor: mouse::Cursor,
     left: bool,
@@ -1309,11 +1309,11 @@ impl<'a> DisabledReason<'a> {
     }
 }
 
-/// `content` in the tooltip wrapper a [`disabled_tooltip`] puts it in, with
-/// no tip. A control that wraps itself in one only while disabled takes this
-/// while it can be pressed, so its widget tree keeps one shape and the
-/// keyboard stays on it when it greys out.
-pub(crate) fn tipless_tooltip<'a, Message: 'a>(
+/// `content` in the tooltip wrapper a [`tooltip`] or [`disabled_tooltip`] puts
+/// it in, with no tip. A control that carries a tooltip only in some states
+/// takes this otherwise, so its widget tree keeps one shape and hover/keyboard
+/// focus stays on it across transitions.
+pub fn tipless_tooltip<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     Effect {
@@ -2227,12 +2227,12 @@ pub fn presses_once<'a, Message: 'a>(
     .into()
 }
 
-/// Whether Tab within a scope stops on a control. Selectable text registers
-/// as focusable without an id; it is for the pointer to copy from, not a stop
+/// Whether Tab within a scope stops on a control. Selectable text is none,
+/// though a click focuses it: it is for the pointer to copy from, not a stop
 /// on the way between a dialog's choices. A disabled button is no stop either,
 /// unless it holds focus, so Tab moves on from it.
 fn is_scope_stop(id: Option<&Id>, state: &dyn operation::Focusable) -> bool {
-    id.is_some() && (state.is_focus_stop() || state.is_focused())
+    id.is_some() && state.is_control() && (state.is_focus_stop() || state.is_focused())
 }
 
 /// Counts the stops in a subtree and finds the focused one.
@@ -6042,7 +6042,7 @@ fn draw_tip<Message>(
             renderer::Quad {
                 bounds: layout.bounds(),
                 border: cosmic::iced::Border {
-                    color: fade(crate::design::component_rule(theme)),
+                    color: fade(crate::design::elevated_border(theme)),
                     width: crate::design::BORDER_WIDTH,
                     radius: crate::design::RADIUS_S.into(),
                 },

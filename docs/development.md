@@ -2851,6 +2851,13 @@ started again: the command names the run and how it ended, with the
 are cancelled if none of their lanes had started and the new request names them
 all. Read the result from the run; `scripts/land-pr` doesn't look at it.
 
+The jobs branches ask for take turns on 12 of the account's 20 runners. GitHub
+gives a free one to any job that waits, not to the one that has waited longest, so
+`main`'s lanes would otherwise wait among all of them. The command puts each lane
+where the fewest such jobs run or wait, in a concurrency group, and says how many go
+first. A branch cut before this has its lanes tested without a place, until you merge
+`main` into it.
+
 Some tests pass without checking anything when a tool they need is missing. The
 workflow installs those the lanes are known to need, including fish as the login
 shell. Nothing else tests `main` in these lanes, so a run of `main` fails when a
@@ -2861,8 +2868,8 @@ print `skipped: ` and the reason, and add its tool to the workflow.
 A failed job's summary names the compiler errors and failed tests. Its
 `rust-LANE-ATTEMPT` artifact, kept for three days, holds the whole logs and
 `verdict.json`, whose fields `scripts/rust-ci --help` describes. The jobs have a
-read-only token and no secrets. They wait only for a runner, which they share with
-releases, Pages and the script contracts.
+read-only token and no secrets. Those of `main` wait only for a runner, which they
+share with releases, Pages and the script contracts.
 
 A lane starts from what `main`'s last run of it built, so Cargo compiles only what
 changed since. Each run of `main` keeps its target directory as an artifact for

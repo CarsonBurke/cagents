@@ -109,11 +109,13 @@ pub enum Capability {
     AgentStandings,
     WatchFiles,
     SearchFiles,
+    ChatWaitingWork,
     SendOnce,
     ProjectTrust,
     ChatReopens,
     LinkedPrompts,
     DeviceSessions,
+    ChatOwnWindow,
 }
 
 impl Capability {
@@ -200,11 +202,13 @@ impl Capability {
         Self::AgentStandings,
         Self::WatchFiles,
         Self::SearchFiles,
+        Self::ChatWaitingWork,
         Self::SendOnce,
         Self::ProjectTrust,
         Self::ChatReopens,
         Self::LinkedPrompts,
         Self::DeviceSessions,
+        Self::ChatOwnWindow,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -293,6 +297,7 @@ impl Capability {
             Self::AgentStandings => "agent.standing.v1",
             Self::WatchFiles => "device.files.watch.v1",
             Self::SearchFiles => "device.files.search.v1",
+            Self::ChatWaitingWork => "chat.waiting_work.v1",
             Self::SendOnce => "agent.send_once.v1",
             Self::ProjectTrust => "project.trust.v1",
             Self::ChatReopens => "chat.reopens.v1",
@@ -300,6 +305,7 @@ impl Capability {
             // session gives an agent as that session's, or refuses it.
             Self::LinkedPrompts => "agent.linked_prompts.v1",
             Self::DeviceSessions => "device.sessions.v1",
+            Self::ChatOwnWindow => "chat.own_window.v1",
         }
     }
 

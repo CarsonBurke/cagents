@@ -203,6 +203,11 @@ impl Cagents {
             self.persist();
             return self.start_chat(target.card, named, attempt.intent, None, false);
         }
+        let missing_cli = result
+            .as_ref()
+            .err()
+            .and_then(|failure| chat::failure::not_installed_provider(&failure.message))
+            .filter(|provider| self.account_ui.cli_installed(*provider) != Some(true));
         let result = result.map_err(|failure| self.explain_missing_provider(target.card, failure));
         match result {
             Ok(handle) => {
@@ -450,6 +455,7 @@ impl Cagents {
                     if runtime.session.id != session.id {
                         runtime.restored_queue = None;
                         runtime.forget_limit_wait();
+                        runtime.waiting_work = Default::default();
                     }
                     runtime.complete_exit_queue = false;
                     let previous_session = std::mem::replace(&mut runtime.session, session.clone());
@@ -479,7 +485,7 @@ impl Cagents {
                     // restarted daemon can begin again at generation 1.
                     runtime.page_request = None;
                     runtime.deferred_page = None;
-                    runtime.earlier_page_failed = false;
+                    runtime.earlier_page_failed = None;
                     // A seek the old handle took may never have
                     // reached the daemon, so the same one is sent
                     // again rather than awaited.
@@ -488,6 +494,7 @@ impl Cagents {
                     runtime.later_asked = None;
                     runtime.error = None;
                     runtime.capacity_refusal = None;
+                    runtime.missing_cli_failure = None;
                     runtime.resume_failed = false;
                     if attempt.intent == chat::Intent::Resume || !snapshot.exited {
                         runtime.terminal_handoff_stopped = false;
@@ -813,6 +820,7 @@ impl Cagents {
                     } else {
                         self.ask_limit_wait(target)
                     },
+                    self.read_waiting_work_of(target),
                 ])
             }
             Err(failure)
@@ -853,6 +861,8 @@ impl Cagents {
                     runtime.unqueue();
                     runtime.capacity_refusal = (failure.recovery == chat::Recovery::Capacity)
                         .then(|| failure.message.clone());
+                    runtime.missing_cli_failure =
+                        missing_cli.map(|provider| (provider, failure.message.clone()));
                     runtime.start_blocked = blocked_recovery::Reopen::of(failure.recovery);
                     // The relink controls explain this refusal and
                     // disappear when the home becomes available again.
@@ -1081,6 +1091,8 @@ impl Cagents {
                 {
                     runtime.capacity_refusal = (failure.recovery == chat::Recovery::Capacity)
                         .then(|| failure.message.clone());
+                    runtime.missing_cli_failure =
+                        missing_cli.map(|provider| (provider, failure.message.clone()));
                     runtime.error = Some(failure.message);
                     runtime.start_blocked = blocked;
                     // A resume that failed leaves its card where it

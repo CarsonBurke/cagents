@@ -406,11 +406,23 @@ impl Cagents {
     /// one that merges it.
     pub(super) fn ask_merge(&mut self, asked: Asked) -> Task<Message> {
         let state = &mut self.merge_pull_request;
-        if let Some(at) =
-            (state.under_way.iter()).position(|dialog| dialog.key == asked.pull_request)
-        {
-            state.dialog = Some(state.under_way.swap_remove(at));
+        if state.dialog.as_ref().is_some_and(|dialog| {
+            dialog.outlives_closing() && unsent::is_same(&dialog.key, &asked.pull_request)
+        }) {
             return self.focus_merge_question();
+        }
+        let under_way = (state.under_way.iter())
+            .position(|dialog| unsent::is_same(&dialog.key, &asked.pull_request));
+        if let Some(at) = under_way {
+            let resumed = state.under_way.swap_remove(at);
+            if let Some(open) = state.dialog.take().filter(Dialog::outlives_closing) {
+                state.under_way.push(open);
+            }
+            state.dialog = Some(resumed);
+            return self.focus_merge_question();
+        }
+        if let Some(open) = state.dialog.take().filter(Dialog::outlives_closing) {
+            state.under_way.push(open);
         }
         let focus = self.open_merge_question(asked);
         Task::batch([self.ask_about_merge(), focus])
@@ -457,7 +469,7 @@ impl Cagents {
                 ticket,
                 answer,
             } => self.merge_answered(&key, ticket, answer),
-            Action::Looked { key, answer } => self.unclear_merge_looked_at(&key, answer),
+            Action::Looked { key, answer } => self.looked_answered(&key, answer),
             Action::Dismiss => {
                 let state = &mut self.merge_pull_request;
                 let Some(dialog) = state.dialog.take() else {
@@ -527,14 +539,35 @@ impl Cagents {
             let dialog = state.under_way.swap_remove(at);
             return self.closed_merge_looked_at(dialog, answer);
         }
-        let Some(dialog) = (state.dialog.as_mut()).filter(|dialog| dialog.ticket == ticket) else {
+        if !state
+            .dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.ticket == ticket)
+        {
+            return Task::none();
+        }
+        self.apply_merge_question_answer(answer, false)
+    }
+
+    fn apply_merge_question_answer(
+        &mut self,
+        answer: Result<Reply, String>,
+        from_closed_look: bool,
+    ) -> Task<Message> {
+        let state = &mut self.merge_pull_request;
+        let Some(dialog) = state.dialog.as_mut() else {
             return Task::none();
         };
         dialog.doing = Doing::Unanswered;
         let question = match answer {
             Ok(Reply::Question(question)) => *question,
             Ok(Reply::Merged { pull_request, read }) => {
-                return self.show_merged(&pull_request, read);
+                dialog.unclear = false;
+                return if from_closed_look {
+                    self.say_merged(&pull_request, read)
+                } else {
+                    self.show_merged(&pull_request, read)
+                };
             }
             Ok(Reply::Failed(reason) | Reply::Unknown(reason)) | Err(reason) => {
                 // Why a merge failed says more than why asking after it did.
@@ -555,8 +588,22 @@ impl Cagents {
         } else {
             Task::none()
         };
-        if dialog.held() == Some(&Held::Merged) {
-            return self.show_merged(&found, read);
+        let merged = dialog.held() == Some(&Held::Merged);
+        let number = dialog.key.number;
+        if merged {
+            return if from_closed_look {
+                self.say_merged(&found, read)
+            } else {
+                self.show_merged(&found, read)
+            };
+        }
+        if from_closed_look
+            && self
+                .status
+                .as_ref()
+                .is_some_and(|notice| notice.message == format!("#{number} may have merged"))
+        {
+            self.status = None;
         }
         self.observe_pull_requests(|seen| seen.take_listed([(&found, read)]));
         focus
@@ -602,14 +649,21 @@ impl Cagents {
         ticket: u64,
         answer: Result<Reply, String>,
     ) -> Task<Message> {
-        (self.merge_pull_request.under_way).retain(|dialog| dialog.ticket != ticket);
+        let closed =
+            (self.merge_pull_request.under_way.iter()).position(|dialog| dialog.ticket == ticket);
+        let closed = closed.map(|at| self.merge_pull_request.under_way.swap_remove(at));
         let (reason, unclear) = match answer {
             Ok(Reply::Merged { pull_request, read }) => {
+                (self.merge_pull_request.under_way)
+                    .retain(|dialog| !unsent::is_same(&dialog.key, key));
                 self.merge_pull_request.forget_message(key);
                 let shown = self.say_merged(&pull_request, read);
                 let asked = &mut self.merge_pull_request.dialog;
                 // Asked again meanwhile, it has nothing left to ask.
-                if asked.take_if(|dialog| dialog.key == *key).is_none() {
+                if asked
+                    .take_if(|dialog| unsent::is_same(&dialog.key, key))
+                    .is_none()
+                {
                     return shown;
                 }
                 return Task::batch([shown, self.focus_after_dialog()]);
@@ -634,14 +688,31 @@ impl Cagents {
                 );
                 return Task::none();
             }
-            self.say_may_have_merged(key, reason);
-            let (asked, key) = (
-                Asked {
-                    pull_request: key.clone(),
-                    shown: None,
-                },
-                key.clone(),
-            );
+            self.say_may_have_merged(key, reason.clone());
+            let state = &mut self.merge_pull_request;
+            state.ticket += 1;
+            let look_ticket = state.ticket;
+            let mut dialog = closed.unwrap_or_else(|| {
+                Dialog::new(
+                    Asked {
+                        pull_request: key.clone(),
+                        shown: None,
+                    },
+                    look_ticket,
+                )
+            });
+            dialog.ticket = look_ticket;
+            dialog.doing = Doing::Asking;
+            dialog.failure = Some(reason);
+            dialog.unclear = true;
+            dialog.second_look = true;
+            dialog.anyway = false;
+            let asked = Asked {
+                pull_request: dialog.key.clone(),
+                shown: dialog.shown.clone(),
+            };
+            let key = dialog.key.clone();
+            state.under_way.push(dialog);
             return request(Request::Ask(asked), move |answer| Action::Looked {
                 key,
                 answer,
@@ -655,6 +726,29 @@ impl Cagents {
         Task::batch([self.ask_about_merge(), self.focus_merge_question()])
     }
 
+    /// Settles a follow-up look after an unclear merge whose question was
+    /// closed, whether it stayed closed or was opened again meanwhile.
+    fn looked_answered(
+        &mut self,
+        key: &PullRequestKey,
+        answer: Result<Reply, String>,
+    ) -> Task<Message> {
+        let state = &mut self.merge_pull_request;
+        let closed = (state.under_way.iter()).position(|dialog| {
+            dialog.doing == Doing::Asking && dialog.unclear && unsent::is_same(&dialog.key, key)
+        });
+        if let Some(at) = closed {
+            state.under_way.swap_remove(at);
+            return self.unclear_merge_looked_at(key, answer);
+        }
+        if state.dialog.as_ref().is_some_and(|dialog| {
+            dialog.doing == Doing::Asking && dialog.unclear && unsent::is_same(&dialog.key, key)
+        }) {
+            return self.apply_merge_question_answer(answer, true);
+        }
+        self.unclear_merge_looked_at(key, answer)
+    }
+
     /// The question about an unclear merge was closed while it looked at what
     /// became of it.
     fn closed_merge_looked_at(
@@ -662,7 +756,7 @@ impl Cagents {
         dialog: Dialog,
         answer: Result<Reply, String>,
     ) -> Task<Message> {
-        if !matches!(answer, Ok(Reply::Question(_))) {
+        if !matches!(answer, Ok(Reply::Question(_) | Reply::Merged { .. })) {
             let reason = dialog.failure.unwrap_or_default();
             self.say_may_have_merged(&dialog.key, reason);
         }
@@ -684,8 +778,12 @@ impl Cagents {
         answer: Result<Reply, String>,
     ) -> Task<Message> {
         // What was said before the look still holds.
-        let Ok(Reply::Question(question)) = answer else {
-            return Task::none();
+        let question = match answer {
+            Ok(Reply::Question(question)) => *question,
+            Ok(Reply::Merged { pull_request, read }) => {
+                return self.say_merged(&pull_request, read);
+            }
+            _ => return Task::none(),
         };
         if question.standing.held == Some(Held::Merged) {
             return self.say_merged(&question.pull_request, question.read);

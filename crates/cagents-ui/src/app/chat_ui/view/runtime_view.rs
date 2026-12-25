@@ -125,13 +125,22 @@ impl Runtime {
     }
 
     pub(in crate::app::chat_ui) fn failed_history_seek(&self) -> Option<Sought> {
-        if !self.earlier_page_failed
+        if self.earlier_page_failed.is_none()
             || self.selected_subagent.is_some()
             || !self.snapshot.has_earlier
         {
             return None;
         }
         self.parent_scroll().unfetched_target(self.snapshot.history)
+    }
+
+    /// Why history that did not come can't be asked for again: the chat ended
+    /// or was paused without it. Once a message resumes the chat, it can.
+    pub(in crate::app::chat_ui) fn history_kept_back(&self) -> Option<&str> {
+        self.earlier_page_failed.as_deref().filter(|reason| {
+            chat::failure::history_not_kept(reason)
+                && (self.snapshot.exited || self.snapshot.provider_parked)
+        })
     }
 
     pub(in crate::app::chat_ui) fn can_retry_history_seek(&self) -> bool {
@@ -715,7 +724,7 @@ impl Runtime {
                 .class(crate::ui_controls::floating_control_style())
                 .on_press_maybe(
                     self.reaches_history()
-                        .then(|| action(Action::Latest(target))),
+                        .then(|| action(Action::JumpToLatest(target))),
                 ),
             )
             .width(Length::Fill)
@@ -725,6 +734,29 @@ impl Runtime {
             .align_y(iced::alignment::Vertical::Bottom)
             .into(),
         )
+    }
+
+    /// What a screen reader is told of the transcript as it changes. It has a
+    /// place of its own: a row of the transcript would say it again each time
+    /// it came back in view.
+    fn said_of_transcript<'a>(
+        &self,
+        sign_in: Option<(auth_recovery::SignIn, String)>,
+    ) -> Element<'a, Message> {
+        let card = self.target.card;
+        let (endings, ending) = self.said_ending(sign_in);
+        let (arrivals, message) = &self.own_message_said;
+        let said = [
+            ("chat-find-said".to_owned(), self.find_said()),
+            // One of its own for each, as two can have the same words.
+            (format!("chat-ending-said-{endings}"), ending),
+            (format!("chat-own-message-said-{arrivals}"), message.clone()),
+        ];
+        widget::column::with_children(
+            said.into_iter()
+                .map(|(id, words)| crate::interaction::said(card_control_id(card, &id), words)),
+        )
+        .into()
     }
 
     /// The row that closes the transcript above the composer: what
@@ -1477,6 +1509,16 @@ impl Runtime {
 
     /// Whether the newest turn has ended with nothing sent since.
     pub(in crate::app::chat_ui) fn settled(&self) -> bool {
+        self.rested()
+            && self.snapshot.queued_messages.is_empty()
+            && self.queued.is_none()
+            && self.followups.is_empty()
+            && !self.sending()
+    }
+
+    /// Whether the newest turn has ended, also where a message that waited for
+    /// that is about to begin the next.
+    pub(in crate::app::chat_ui) fn rested(&self) -> bool {
         let snapshot = &self.snapshot;
         // What a finished agent left running is said beside this.
         let idle = snapshot.has_finished()
@@ -1485,12 +1527,7 @@ impl Runtime {
                 && !snapshot.waiting
                 && snapshot.requests.is_empty()
                 && !snapshot.is_working());
-        !snapshot.has_later
-            && idle
-            && snapshot.queued_messages.is_empty()
-            && self.queued.is_none()
-            && self.followups.is_empty()
-            && !self.sending()
+        !snapshot.has_later && idle
     }
 
     /// The answer the transcript ends on, when it is the agent's own text
@@ -1598,7 +1635,11 @@ impl Runtime {
         self.unknown_outcome_text_with_again(when, again.as_deref())
     }
 
-    fn unknown_outcome_text_with_again(&self, when: &str, again: Option<&str>) -> String {
+    pub(in crate::app::chat_ui) fn unknown_outcome_text_with_again(
+        &self,
+        when: &str,
+        again: Option<&str>,
+    ) -> String {
         let mut text = if self.snapshot.unknown_turn_stopped_by_reader {
             format!(
                 "Stopped {when}. Some of its work may have finished first, so check what it did before relying on it."
@@ -2389,6 +2430,7 @@ impl Runtime {
             None,
             fresh_available,
             None,
+            MissingCliAction::for_current_device(),
             false,
             false,
             self.send_refusal(fresh_available).map(|(_, note)| note),
@@ -2419,6 +2461,7 @@ impl Runtime {
         reset_controls: Option<crate::app::account_ui::resets::Controls>,
         fresh_available: bool,
         provider_note: Option<String>,
+        missing_cli_action: MissingCliAction,
         waiting_for_account_home: bool,
         waiting_for_workspace: bool,
         send_refusal: Option<String>,
@@ -2878,8 +2921,10 @@ impl Runtime {
                     });
                     let history_landing = self.landing_item().map(str::to_owned);
                     let history_answer = self.newest_answer().map(str::to_owned);
-                    let history_earlier_failure =
-                        self.earlier_page_failed.then_some(snapshot.history);
+                    let history_earlier_failure = self
+                        .earlier_page_failed
+                        .is_some()
+                        .then_some(snapshot.history);
                     let history_window_layout = Some(self.history_layout());
                     let history_awaiting_navigation = self.awaits_history_viewport();
                     let find_intent_epoch = self.find_navigation.intent_epoch();
@@ -3135,7 +3180,10 @@ impl Runtime {
         if self.closed_elsewhere {
             content.push(self.closed_draft_controls(transitioning));
         } else if waiting_for_workspace
-            && (self.view_refused.is_some() || self.capacity_refused() || self.identity_refused())
+            && (self.view_refused.is_some()
+                || self.capacity_refused()
+                || self.identity_refused()
+                || self.missing_cli_failed())
         {
             content.push(design::caption(WAITING_FOR_WORKSPACE).into());
         } else if self.view_refused.is_some() {
@@ -3174,6 +3222,11 @@ impl Runtime {
                     .on_press_maybe(enabled.then(|| action(Action::MoveDraftToNewChat(target))))
                     .into(),
             );
+        } else if let Some(provider) = self
+            .missing_cli_provider()
+            .filter(|_| !waiting_for_account_home)
+        {
+            content.push(self.missing_cli_controls(provider, transitioning, missing_cli_action));
         } else if !waiting_for_account_home
             && (self.start_blocked.is_some()
                 || ((self.disconnected || (self.provider_stopped() && !self.silently_parked()))
@@ -3189,7 +3242,7 @@ impl Runtime {
         if let Some((url, instructions)) = &snapshot.open_url {
             content.push(
                 widget::column::with_children(vec![
-                    body(crate::chat::subject::spelled_out(instructions)),
+                    copied_body(crate::chat::subject::spelled_out(instructions)),
                     widget::button::custom(design::body("Open authorization page"))
                         .class(crate::ui_controls::control_style(false, None))
                         .on_press(action(Action::OpenUrl(url.clone())))
@@ -3199,7 +3252,12 @@ impl Runtime {
                 .into(),
             );
         }
+        let mut sign_in = None;
         if !self.closed_elsewhere && !waiting_for_account_home && self.auth_error().is_some() {
+            sign_in = Some((
+                auth_recovery::sign_in(self, recovery.as_ref()),
+                auth_recovery::heading(self, recovery.as_ref()),
+            ));
             content.push(auth_recovery::view(
                 self,
                 recovery,
@@ -3455,7 +3513,8 @@ impl Runtime {
             widget::column![
                 above_slot,
                 widget::container(transcript_slot).id(transcript_slot_id.clone()),
-                below_slot
+                below_slot,
+                self.said_of_transcript(sign_in)
             ]
             .align_x(Alignment::Center)
             .height(body_height)
@@ -3571,6 +3630,21 @@ impl Runtime {
                 composer_editor_style,
             )))
             .inline_chips(self.inline_chips(target, transitioning));
+        // Held here, an Enter or Escape does no more than its press did: an
+        // Enter that was ignored or chose from a list sends nothing after it,
+        // and an Escape that closed something stops no turn and cancels no
+        // send. A held key still breaks lines.
+        let held_press = move |press: &text_editor::KeyPress| {
+            press.repeat
+                && (matches!(completion_key(press), Some(CompletionKey::Dismiss))
+                    || submit_chord(
+                        press,
+                        Some(PromptMode::Send),
+                        Some(PromptMode::Send),
+                        enter_sends,
+                    )
+                    .is_some())
+        };
         // A composer that takes no typing doesn't move the highlight either.
         let editor = match suggestions.filter(|_| !read_only) {
             Some(active) => editor.suggestions(completion_listbox_id(target.card), Some(active)),
@@ -3618,7 +3692,7 @@ impl Runtime {
                 .read_only()
                 .on_action(move |event| action(Action::ReadComposer(target, event)))
                 .key_binding(move |press| {
-                    if second_press(&press) {
+                    if second_press(&press) || held_press(&press) {
                         return Some(text_editor::Binding::Custom(action(
                             Action::RequestKeyIgnored,
                         )));
@@ -3656,6 +3730,8 @@ impl Runtime {
                         return None;
                     }
                     text_editor::Binding::from_key_press(press)
+                        // As in a box that takes typing.
+                        .filter(|binding| !matches!(binding, text_editor::Binding::Unfocus))
                         .map(|binding| noting_copy(target, binding))
                 })
                 .into()
@@ -3673,7 +3749,7 @@ impl Runtime {
             let take_back_all = self.take_back_all_answers();
             let viewing = self.image_viewer.is_some();
             let side_question = self.side_question.is_some();
-            let answers_requests = available && self.waiting_for_keys().is_some();
+            let answers_requests = available && self.control_for_keys().is_some();
             let subagent_shown = self.selected_subagent.is_some();
             // Finishing counts too: an Escape pressed again while the last
             // words arrive must not fall through and interrupt the turn.
@@ -3730,6 +3806,11 @@ impl Runtime {
                         ))));
                     }
                     if second_press(&press) {
+                        return Some(text_editor::Binding::Custom(action(
+                            Action::RequestKeyIgnored,
+                        )));
+                    }
+                    if held_press(&press) {
                         return Some(text_editor::Binding::Custom(action(
                             Action::RequestKeyIgnored,
                         )));
@@ -3912,6 +3993,9 @@ impl Runtime {
                         Some(text_editor::Binding::Paste) => {
                             Some(text_editor::Binding::Custom(action(Action::Paste(target))))
                         }
+                        // An Escape with nothing to close or stop leaves the
+                        // keyboard here. Nothing else would have it.
+                        Some(text_editor::Binding::Unfocus) => None,
                         binding => binding.map(|binding| noting_copy(target, binding)),
                     }
                 })
@@ -4034,7 +4118,13 @@ impl Runtime {
                                 submission_waits
                                     .then(|| design::caption(WAITING_FOR_WORKSPACE).into()),
                             )
-                            .chain(self.composer_note_view(provider_note, can_copy_draft))
+                            .chain(self.composer_note_view(
+                                provider_note.map(|text| ProviderNote {
+                                    text,
+                                    action: missing_cli_action,
+                                }),
+                                can_copy_draft,
+                            ))
                             // Above the draft, so the row with Stop keeps
                             // its place for the second press.
                             .chain(self.stop_confirmation())
@@ -4281,6 +4371,53 @@ impl Runtime {
                     .align_y(Alignment::Center),
             )
         });
+        // Anchor the permissions popover directly to its trigger chip (or to
+        // the blocked-permissions notice when no mode chip is shown) so it
+        // aligns above the control that opened it, matching the model picker.
+        // When both toggles (or neither) are present, fall back to the footer
+        // row so either toggle closes cleanly while presses elsewhere dismiss.
+        let mut permissions_popup = self.permission_picker.then(|| {
+            self.permissions_view(
+                available,
+                content_width - 32.0,
+                prompt_answering.clone(),
+                permission_footer,
+            )
+        });
+        let permissions_close = |toggles: &[&str]| {
+            self.picker_close(
+                super::super::PERMISSION_PICKER_CONTROL,
+                Action::PermissionPicker(target, false),
+            )
+            .placed_by_anchor(
+                toggles
+                    .iter()
+                    .map(|control| card_control_id(target.card, control)),
+            )
+        };
+        let (permissions_control, notice, anchor_on_footer) = match (controls.permissions, notice) {
+            (Some(trigger), None) => (
+                Some(crate::ui_controls::scrolling_popover(
+                    trigger,
+                    permissions_popup.take(),
+                    widget::popover::Position::Top,
+                    permissions_close(&[super::super::PERMISSION_PICKER_CONTROL]),
+                )),
+                None,
+                false,
+            ),
+            (None, Some(resolve)) => (
+                None,
+                Some(crate::ui_controls::scrolling_popover(
+                    resolve,
+                    permissions_popup.take(),
+                    widget::popover::Position::Top,
+                    permissions_close(&[super::super::PERMISSION_RESOLVE_CONTROL]),
+                )),
+                false,
+            ),
+            (permissions_control, notice) => (permissions_control, notice, true),
+        };
         // What the reader acts on: a blocked permission and the schedule.
         let mut actions: Vec<Element<'_, Message>> =
             controls.account.into_iter().chain(notice).collect();
@@ -4304,13 +4441,13 @@ impl Runtime {
                     (lead, trail) => lead.or(trail),
                 }
             };
-            let mode = beside(controls.permissions, spend, TIGHT_PERMISSIONS_LEAST);
+            let mode = beside(permissions_control, spend, TIGHT_PERMISSIONS_LEAST);
             beside(controls.model, mode, TIGHT_MODEL_LEAST).unwrap_or_else(|| {
                 widget::row::with_children(Vec::<Element<'a, Message>>::new()).into()
             })
         } else {
             widget::row::with_children(
-                [controls.model, controls.permissions, spend]
+                [controls.model, permissions_control, spend]
                     .into_iter()
                     .flatten(),
             )
@@ -4383,32 +4520,23 @@ impl Runtime {
                 .into()
             }
         };
-        let footer = crate::ui_controls::scrolling_popover(
-            footer_row,
-            self.permission_picker.then(|| {
-                self.permissions_view(
-                    available,
-                    content_width - 32.0,
-                    prompt_answering.clone(),
-                    permission_footer,
-                )
-            }),
-            widget::popover::Position::Top,
-            // The footer only places the picker above itself: a press on it,
-            // such as on its spend or status, is outside the picker, but for
-            // one on the chip or the blocked notice, which toggle it.
-            self.picker_close(
-                super::super::PERMISSION_PICKER_CONTROL,
-                Action::PermissionPicker(target, false),
-            )
-            .placed_by_anchor(
-                [
+        let footer = if anchor_on_footer {
+            crate::ui_controls::scrolling_popover(
+                footer_row,
+                permissions_popup.take(),
+                widget::popover::Position::Top,
+                // The footer only places the picker above itself: a press on
+                // it, such as on its spend or status, is outside the picker,
+                // but for one on the chip or the blocked notice, which toggle
+                // it.
+                permissions_close(&[
                     super::super::PERMISSION_PICKER_CONTROL,
                     super::super::PERMISSION_RESOLVE_CONTROL,
-                ]
-                .map(|control| card_control_id(target.card, control)),
-            ),
-        );
+                ]),
+            )
+        } else {
+            footer_row
+        };
         let arrange = if fitted {
             super::super::layout::fitted_pane
         } else if composer_alone {

@@ -12,21 +12,28 @@ use crate::{
     close_proof::named_process,
     daemon::holder_registry::{self, Kind},
 };
-use std::{collections::HashMap, io, path::Path};
+use std::{
+    collections::HashMap,
+    io,
+    path::{Path, PathBuf},
+};
 
 /// An agent program of this user.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Agent {
-    pid: u32,
-    name: Option<String>,
+pub(super) struct Agent {
+    pub(super) pid: u32,
+    pub(super) name: Option<String>,
     /// Whether it runs a chat of this installation's service. `None` when its
     /// environment can't be read, which rules nothing out.
-    chat: Option<bool>,
+    pub(super) chat: Option<bool>,
 }
 
-struct Running {
-    parents: HashMap<u32, u32>,
-    agents: Vec<Agent>,
+pub(super) struct Running {
+    pub(super) parents: HashMap<u32, u32>,
+    pub(super) agents: Vec<Agent>,
+    /// Why the first of the processes that couldn't be read couldn't be. Any
+    /// of them can be an agent too.
+    pub(super) unread: Option<String>,
 }
 
 /// Where the person asked to go on without the interrupted update, as a refusal
@@ -36,6 +43,20 @@ pub(super) enum Asked {
     #[cfg_attr(not(any(feature = "host", feature = "ui")), allow(dead_code))]
     Window,
     Command,
+    Installer(InstallerAsks),
+}
+
+/// What an installer asks of a person about agent programs from before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InstallerAsks {
+    /// A restart of the computer ends every program without any judgement.
+    Restart,
+    /// The computer was restarted since the update stopped, so a program is
+    /// there again after each restart, or began since.
+    Close,
+    /// The person said to go on past what can't be told after a restart.
+    /// An agent known to run a chat still refuses.
+    CloseKnown,
 }
 
 impl Asked {
@@ -43,6 +64,22 @@ impl Asked {
         match self {
             Self::Window => "press Open cagents again",
             Self::Command => "run this command again",
+            Self::Installer(_) => "run the installer again",
+        }
+    }
+
+    fn going_on(self) -> &'static str {
+        match self {
+            Self::Window | Self::Command => "Opening cagents",
+            Self::Installer(_) => "Installing cagents",
+        }
+    }
+
+    /// What to do about the agent programs that are named.
+    fn way_on(self, stop: &str) -> String {
+        match self {
+            Self::Installer(InstallerAsks::Restart) => super::RESTART_AND_INSTALL.into(),
+            _ => format!("{stop}, then {}.", self.again()),
         }
     }
 
@@ -56,6 +93,12 @@ impl Asked {
                 super::IGNORE_RUNNING_AGENTS
             ),
             Self::Command => format!("add {}", super::IGNORE_RUNNING_AGENTS),
+            Self::Installer(InstallerAsks::Restart) => return String::new(),
+            Self::Installer(_) => format!(
+                "run the installer again the same way and add {} {}",
+                super::SET_ASIDE_INTERRUPTED_UPDATE,
+                super::IGNORE_RUNNING_AGENTS
+            ),
         };
         format!(" If you are sure that no agent is still working in any of your chats, {go_on}.")
     }
@@ -63,7 +106,7 @@ impl Asked {
     /// A window offers no way past an agent known to run a chat.
     fn anyway(self) -> String {
         match self {
-            Self::Window => String::new(),
+            Self::Window | Self::Installer(_) => String::new(),
             Self::Command => format!(
                 " To go on anyway, add {}: an agent still at work in a chat then shares it with the one that opens the chat next.",
                 super::IGNORE_RUNNING_AGENTS
@@ -75,25 +118,54 @@ impl Asked {
 /// Refuse while an agent program from before could still work in a chat. The
 /// caller holds the service's lease, so no service is running to own one.
 pub(super) fn refuse(asked: Asked) -> Result<(), String> {
-    #[cfg(any(test, feature = "test-support"))]
-    if let Some(processes) = std::env::var_os(crate::test_fixture::PROCESS_LIST) {
-        return refuse_among(Path::new(&processes), asked);
-    }
-    refuse_among(Path::new("/proc"), asked)
+    let kept = kept().map_err(|error| error.to_string());
+    refuse_among(&process_list(), kept, asked)
 }
 
-fn refuse_among(proc_root: &Path, asked: Asked) -> Result<(), String> {
-    let left = kept()
-        .map_err(|error| error.to_string())
-        .and_then(|kept| Ok(left_running(running(proc_root)?, &kept)))
-        .map_err(|error| {
-            format!(
-                "cagents couldn't check whether an agent from before is still running, so nothing was changed. Restart this computer, or {}.{} ({error})",
-                asked.again(),
+/// Where Linux lists the processes.
+pub(super) fn process_list() -> PathBuf {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(processes) = std::env::var_os(crate::test_fixture::PROCESS_LIST) {
+        return processes.into();
+    }
+    "/proc".into()
+}
+
+fn refuse_among(
+    proc_root: &Path,
+    kept: Result<Vec<u32>, String>,
+    asked: Asked,
+) -> Result<(), String> {
+    // While it can't be told whom a holder keeps, every agent counts as left.
+    let (kept, mut unchecked) = match kept {
+        Ok(kept) => (kept, None),
+        Err(error) => (Vec::new(), Some(error)),
+    };
+    let left = match running(proc_root) {
+        Ok(mut running) => {
+            unchecked = unchecked.or(running.unread.take());
+            left_running(running, &kept)
+        }
+        Err(error) => {
+            unchecked = unchecked.or(Some(error));
+            Vec::new()
+        }
+    };
+    match unchecked {
+        // The person answered for what can't be told, not for a known agent.
+        Some(error) if !matches!(asked, Asked::Installer(InstallerAsks::CloseKnown)) => {
+            Err(format!(
+                "cagents couldn't check whether an agent from before is still running, so nothing was changed. {}{} ({error})",
+                match asked {
+                    Asked::Window | Asked::Command =>
+                        format!("Restart this computer, or {}.", asked.again()),
+                    Asked::Installer(_) => asked.way_on("Close every program that runs an agent"),
+                },
                 asked.if_sure()
-            )
-        })?;
-    refusal(&left, asked).map_or(Ok(()), Err)
+            ))
+        }
+        _ => refusal(&left, asked).map_or(Ok(()), Err),
+    }
 }
 
 /// How many programs a refusal names, so that a window's buttons stay in view.
@@ -101,7 +173,7 @@ const NAMED: usize = 6;
 
 /// Agents known to run a chat come first. Those that might are named once there
 /// are no others, as a restart needn't end them and stopping them may not help.
-fn refusal(left: &[Agent], asked: Asked) -> Option<String> {
+pub(super) fn refusal(left: &[Agent], asked: Asked) -> Option<String> {
     let (known, unknown): (Vec<_>, Vec<_>) =
         left.iter().partition(|agent| agent.chat == Some(true));
     if let Some(it) = pronoun(&known) {
@@ -111,17 +183,27 @@ fn refusal(left: &[Agent], asked: Asked) -> Option<String> {
             "Agents from before are"
         };
         return Some(format!(
-            "{what} still running: {}. Opening cagents now could put two agents in one chat, so nothing was changed. Stop {it} or restart this computer, then {}.{}",
+            "{what} still running: {}. {} now could put two agents in one chat, so nothing was changed. {}{}",
             names(&known),
-            asked.again(),
+            asked.going_on(),
+            asked.way_on(&match asked {
+                Asked::Window | Asked::Command => format!("Stop {it} or restart this computer"),
+                Asked::Installer(_) => close(it, &known),
+            }),
             asked.anyway()
         ));
     }
     let it = pronoun(&unknown)?;
+    if matches!(asked, Asked::Installer(InstallerAsks::CloseKnown)) {
+        return None;
+    }
     Some(format!(
-        "cagents can't tell whether any of your chats is still open in {}, so nothing was changed. Stop {it}, then {}.{}",
+        "cagents can't tell whether any of your chats is still open in {}, so nothing was changed. {}{}",
         names(&unknown),
-        asked.again(),
+        asked.way_on(&match asked {
+            Asked::Window | Asked::Command => format!("Stop {it}"),
+            Asked::Installer(_) => close(it, &unknown),
+        }),
         asked.if_sure()
     ))
 }
@@ -132,6 +214,15 @@ fn pronoun(agents: &[&Agent]) -> Option<&'static str> {
         [_] => Some("it"),
         _ => Some("them"),
     }
+}
+
+/// Most agents from before have no window left to close.
+fn close(it: &str, agents: &[&Agent]) -> String {
+    let pids: String = agents
+        .iter()
+        .map(|agent| format!(" {}", agent.pid))
+        .collect();
+    format!("Close {it}, or run `kill{pids}` in a terminal to end {it}")
 }
 
 fn names(agents: &[&Agent]) -> String {
@@ -164,10 +255,11 @@ fn kept() -> io::Result<Vec<u32>> {
         .collect())
 }
 
-fn left_running(running: Running, kept: &[u32]) -> Vec<Agent> {
+pub(super) fn left_running(running: Running, kept: &[u32]) -> Vec<Agent> {
     let Running {
         parents,
         mut agents,
+        unread: _,
     } = running;
     agents.retain(|agent| {
         agent.chat != Some(false)
@@ -220,24 +312,64 @@ fn titled_agent<'a>(executable: &Path, title: Option<&'a [u8]>) -> Option<&'a st
     .then_some(title)
 }
 
+/// What `read` found. An error is kept in `unread`, so that the processes after
+/// it are still looked at.
+fn note<T>(unread: &mut Option<String>, read: Result<Option<T>, String>) -> Option<T> {
+    read.unwrap_or_else(|error| {
+        if unread.is_none() {
+            *unread = Some(error);
+        }
+        None
+    })
+}
+
+/// This user's processes without their parents, for when those can't be read.
 #[cfg(target_os = "linux")]
-fn running(proc_root: &Path) -> Result<Running, String> {
-    let parents = settle(|| super::ProcessTable::read(proc_root))?.parents;
+fn orphaned(proc_root: &Path) -> Result<HashMap<u32, u32>, String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let uid = crate::daemon::current_uid();
+    Ok(std::fs::read_dir(proc_root)
+        .map_err(super::process_error)?
+        .flatten()
+        .filter(|entry| entry.metadata().is_ok_and(|metadata| metadata.uid() == uid))
+        .filter_map(|entry| Some((entry.file_name().to_str()?.parse::<u32>().ok()?, 0)))
+        .collect())
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn running(proc_root: &Path) -> Result<Running, String> {
+    let mut unread = None;
+    let parents = match settle(|| super::ProcessTable::read(proc_root)) {
+        Ok(table) => table.parents,
+        // One unreadable process is enough for this.
+        Err(error) => {
+            unread = Some(error);
+            orphaned(proc_root)?
+        }
+    };
     let mut agents = Vec::new();
     for &pid in parents.keys() {
         if pid != std::process::id()
-            && let Some(agent) = settle(|| read_agent(proc_root, pid, false))
-                .or_else(|error| match error.kind() {
-                    // It stays like this, so it isn't just starting.
-                    io::ErrorKind::WouldBlock => read_agent(proc_root, pid, true),
-                    _ => Err(error),
-                })
-                .map_err(|error| error.to_string())?
+            && let Some(agent) = note(
+                &mut unread,
+                settle(|| read_agent(proc_root, pid, false))
+                    .or_else(|error| match error.kind() {
+                        // It stays like this, so it isn't just starting.
+                        io::ErrorKind::WouldBlock => read_agent(proc_root, pid, true),
+                        _ => Err(error),
+                    })
+                    .map_err(|error| error.to_string()),
+            )
         {
             agents.push(agent);
         }
     }
-    Ok(Running { parents, agents })
+    Ok(Running {
+        parents,
+        agents,
+        unread,
+    })
 }
 
 /// While a process execs, the kernel shows its new program with neither a
@@ -306,7 +438,7 @@ pub(super) fn live_record(
 
 /// Darwin has no `/proc`; its process table is the kernel's own.
 #[cfg(target_os = "macos")]
-fn running(_proc_root: &Path) -> Result<Running, String> {
+pub(super) fn running(_proc_root: &Path) -> Result<Running, String> {
     use crate::{
         pinned_process::PinnedProcess,
         process::{inspect, table},
@@ -316,11 +448,12 @@ fn running(_proc_root: &Path) -> Result<Running, String> {
     let uid = crate::daemon::current_uid();
     let mut parents = HashMap::new();
     let mut agents = Vec::new();
+    let mut unread = None;
     for pid in table::list(uid).map_err(|error| error.to_string())? {
         if pid == std::process::id() {
             continue;
         }
-        let Some(record) = settle(|| live_record(pid, uid))? else {
+        let Some(record) = note(&mut unread, settle(|| live_record(pid, uid))) else {
             continue;
         };
         parents.insert(pid, record.bsd.pbsi_ppid);
@@ -350,7 +483,7 @@ fn running(_proc_root: &Path) -> Result<Running, String> {
                     .and_then(|process| process.executable())
                     .ok()
                     .or_else(|| name.as_deref().map(PathBuf::from));
-                if live_record(pid, uid)?.is_none()
+                if note(&mut unread, live_record(pid, uid)).is_none()
                     || executable
                         .and_then(|path| provider_running(&path, &mut std::iter::empty()))
                         .is_none()
@@ -362,7 +495,11 @@ fn running(_proc_root: &Path) -> Result<Running, String> {
         };
         agents.push(Agent { pid, name, chat });
     }
-    Ok(Running { parents, agents })
+    Ok(Running {
+        parents,
+        agents,
+        unread,
+    })
 }
 
 #[cfg(test)]
@@ -378,13 +515,27 @@ pub(super) mod tests {
         command: &str,
         environment: &str,
     ) {
+        start_under(1, root, pid, executable, command, environment);
+    }
+
+    /// [`start`] with the process that started it.
+    #[cfg(target_os = "linux")]
+    pub(in crate::upgrade) fn start_under(
+        parent: u32,
+        root: &Path,
+        pid: u32,
+        executable: &str,
+        command: &str,
+        environment: &str,
+    ) {
         use std::{fs, os::unix::fs::symlink};
 
         let process = root.join(pid.to_string());
         fs::create_dir(&process).unwrap();
         let name = command.split('\0').next().unwrap();
+        let parent = parent.to_string();
         let mut stat = vec!["0"; 50];
-        stat[..2].copy_from_slice(&["S", "1"]);
+        stat[..2].copy_from_slice(&["S", &parent]);
         fs::write(
             process.join("stat"),
             format!("{pid} ({name}) {}", stat.join(" ")),
@@ -441,6 +592,7 @@ pub(super) mod tests {
                     agent(22, Some(true)),
                     agent(21, Some(true)),
                 ],
+                unread: None,
             },
             &[20],
         );
@@ -493,6 +645,38 @@ pub(super) mod tests {
                 "{unsure}run this command again. If you are sure that no agent is still working in any of your chats, add --ignore-running-agents."
             )
         );
+        // An installer names no way past either in the boot of the update.
+        for left in [&known, &unknown] {
+            let refused = said(left, Asked::Installer(InstallerAsks::Restart));
+            assert!(
+                refused.contains("claude (PID 1)")
+                    && refused.ends_with(
+                        "so nothing was changed. Restart this computer, then run the installer again."
+                    ),
+                "{refused}"
+            );
+        }
+        // Another restart may not help. Only what can't be told has a way past.
+        let closed = "An agent from before is still running: claude (PID 1). Installing cagents now could put two agents in one chat, so nothing was changed. Close it, or run `kill 1` in a terminal to end it, then run the installer again.";
+        for asks in [InstallerAsks::Close, InstallerAsks::CloseKnown] {
+            assert_eq!(said(&known, Asked::Installer(asks)), closed);
+        }
+        let many = said(
+            &agents(NAMED + 1, Some(true)),
+            Asked::Installer(InstallerAsks::Close),
+        );
+        assert!(
+            many.contains("Close them, or run `kill 1 2 3 4 5 6 7` in a terminal to end them, "),
+            "{many}"
+        );
+        assert_eq!(
+            said(&unknown, Asked::Installer(InstallerAsks::Close)),
+            "cagents can't tell whether any of your chats is still open in claude (PID 1), so nothing was changed. Close it, or run `kill 1` in a terminal to end it, then run the installer again. If you are sure that no agent is still working in any of your chats, run the installer again the same way and add --set-aside-interrupted-update --ignore-running-agents."
+        );
+        assert_eq!(
+            refusal(&unknown, Asked::Installer(InstallerAsks::CloseKnown)),
+            None
+        );
         let both = [unknown, known].concat();
         assert_eq!(
             said(&both, Asked::Window),
@@ -526,6 +710,72 @@ pub(super) mod tests {
         std::fs::write(process.join("environ"), chat_environment()).unwrap();
         let left = left_running(running(root.path()).unwrap(), &[]);
         assert_eq!((left[0].pid, left[0].chat), (first, Some(true)));
+    }
+
+    /// Being sure answers for what can't be told. It doesn't for an agent that
+    /// is known to run a chat, whatever else of the check failed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_check_never_hides_a_known_agent() {
+        let first = u32::MAX - 8;
+        let broken = first + 1;
+        let look =
+            |agent: Option<(&str, &str)>, unreadable: Option<&str>, kept: Result<(), &str>| {
+                let root = tempfile::tempdir().unwrap();
+                if let Some((command, environment)) = agent {
+                    start(root.path(), first, "/opt/claude", command, environment);
+                }
+                if let Some(file) = unreadable {
+                    start(root.path(), broken, "/usr/bin/tail", "tail\0", "");
+                    let file = root.path().join(broken.to_string()).join(file);
+                    std::fs::remove_file(&file).unwrap();
+                    std::fs::create_dir(file).unwrap();
+                }
+                let kept = || kept.map(|()| Vec::new()).map_err(str::to_owned);
+                for asked in [
+                    Asked::Window,
+                    Asked::Command,
+                    Asked::Installer(InstallerAsks::Restart),
+                    Asked::Installer(InstallerAsks::Close),
+                ] {
+                    let refusal = refuse_among(root.path(), kept(), asked).unwrap_err();
+                    assert!(refusal.starts_with("cagents couldn't check"), "{refusal}");
+                }
+                refuse_among(
+                    root.path(),
+                    kept(),
+                    Asked::Installer(InstallerAsks::CloseKnown),
+                )
+            };
+        let chat = chat_environment();
+        for (unreadable, kept) in [
+            (None, Err("holders")),
+            // Its command, and what the whole list of parents is read from.
+            (Some("cmdline"), Ok(())),
+            (Some("stat"), Ok(())),
+            (Some("stat"), Err("holders")),
+        ] {
+            let refusal = look(Some(("claude\0", chat.as_str())), unreadable, kept).unwrap_err();
+            assert!(
+                refusal.contains(&format!("still running: claude (PID {first})"))
+                    && refusal.contains(&format!("`kill {first}`")),
+                "{refusal}"
+            );
+            // An agent that shows neither its command nor its environment.
+            assert_eq!(look(Some(("", "")), unreadable, kept), Ok(()));
+            assert_eq!(look(None, unreadable, kept), Ok(()));
+        }
+
+        // Without a list of processes there is no agent to know of.
+        let missing = tempfile::tempdir().unwrap().path().join("missing");
+        for (asks, passes) in [
+            (InstallerAsks::Restart, false),
+            (InstallerAsks::Close, false),
+            (InstallerAsks::CloseKnown, true),
+        ] {
+            let looked = refuse_among(&missing, Ok(Vec::new()), Asked::Installer(asks));
+            assert_eq!(looked.is_ok(), passes, "{looked:?}");
+        }
     }
 
     /// Muse's and Antigravity's servers never name their conversation in their

@@ -437,6 +437,15 @@ mod tests {
         assert!(app.window_exit.exit.is_none());
         drop(app.update(Message::Device(Action::FinishSwitch)));
         assert!(!app.device_ui.busy(), "the banner asks first");
+        let (_, said) = app.device_switch_said();
+        assert_eq!(
+            said.as_deref(),
+            Some(
+                "This change hasn't reached the background service and will be lost if you \
+                 switch now: naming a channel “Lexer”."
+            ),
+            "a screen reader hears what the banner shows"
+        );
 
         drop(app.update(Message::Device(Action::SwitchAnyway)));
         assert!(app.device_ui.busy());

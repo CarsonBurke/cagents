@@ -299,6 +299,7 @@ impl Cagents {
                         "Restore {}, then open Resume again to continue it.",
                         transcript.display()
                     ))
+                    .focus_stop(true)
                     .size(design::TEXT_CAPTION)
                     .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                     .width(Length::Fill)
@@ -801,7 +802,11 @@ impl Cagents {
         .into()
     }
 
-    fn resume_preview_heading<'a>(&'a self, row: &'a Row, now: i64) -> Element<'a, Message> {
+    pub(super) fn resume_preview_heading<'a>(
+        &'a self,
+        row: &'a Row,
+        now: i64,
+    ) -> Element<'a, Message> {
         let muted = cosmic::theme::Text::Custom(design::muted_text);
         // A chat never started is listed by what the preview shows in full
         // just below.
@@ -825,7 +830,7 @@ impl Cagents {
                 .into(),
             // The path, where two checkouts of a project are told apart, by
             // its end.
-            FadeText::caption(row.directory.display().to_string())
+            FadeText::caption(display_path(&row.directory))
                 .edge(FadeEdge::Start)
                 .width(Length::Fill)
                 .class(muted)

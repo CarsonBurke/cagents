@@ -105,12 +105,17 @@ impl RepositoryRuntime {
 
     /// Keeps a copy of edits no save is writing yet, on this computer. A
     /// save waits for typing to pause, so its being due is no reason to go
-    /// without. A device's text never touches this one's disk.
+    /// without. A saved text the disk didn't confirm is kept as well. A
+    /// device's text never touches this one's disk.
     fn unsaved_copy_task(&self) -> Option<Task<RepositoryAction>> {
         let DocumentState::Editable(document) = &self.document else {
             return None;
         };
-        if !document.dirty || document.active_save.is_some() || !self.host.is_local() {
+        let unconfirmed = document.durability_warning().is_some();
+        if !(document.dirty || unconfirmed)
+            || document.active_save.is_some()
+            || !self.host.is_local()
+        {
             return None;
         }
         document
