@@ -722,10 +722,11 @@ impl Cagents {
             .map(|entry| &mut entry.model)
     }
 
-    /// The worktrees whose files the panes in view compare.
+    /// The worktrees whose files the panes in view compare. A pane the camera
+    /// only passes on its way to another is not worth a read.
     fn visible_diff_worktrees(&self) -> impl Iterator<Item = ActiveWorktreeKey> + '_ {
         (self.workspace.mounted_visibility())
-            .filter(|(_, visibility)| *visibility == VisibilityClass::Visible)
+            .filter(|(card, _)| self.workspace.stays_visible(*card))
             .filter_map(|(card, _)| match self.cards.get(&card) {
                 Some(CardRuntime::Repository(runtime)) if runtime.shows_diff() => {
                     self.sidebar_model.worktree_at(&runtime.descriptor.worktree)

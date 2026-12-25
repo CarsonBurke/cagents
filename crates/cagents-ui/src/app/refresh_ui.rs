@@ -738,7 +738,7 @@ impl Cagents {
                     .is_some_and(|key| changed(&key))
             {
                 self.refresh_ui.changed_panes.insert(card);
-                visible |= self.workspace.visibility(card) == Some(VisibilityClass::Visible);
+                visible |= self.workspace.stays_visible(card);
             }
         }
         visible
@@ -754,9 +754,7 @@ impl Cagents {
                 return false;
             };
             // A read under way may have missed the change.
-            if workspace.visibility(card) != Some(VisibilityClass::Visible)
-                || runtime.file_list_read_outstanding()
-            {
+            if !workspace.stays_visible(card) || runtime.file_list_read_outstanding() {
                 return true;
             }
             tasks.push(repository_task(runtime.refresh_changed(card)));
@@ -1268,7 +1266,7 @@ impl Cagents {
     /// the workspace projects nothing, so a diff that this brings into view
     /// has its worktree's changes read here.
     pub(super) fn catch_up_shown_changes(&mut self) -> Option<Task<Message>> {
-        let visible = |card| self.workspace.visibility(card) == Some(VisibilityClass::Visible);
+        let visible = |card| self.workspace.stays_visible(card);
         let pane = self.refresh_ui.changed_panes.iter().any(|&card| {
             visible(card)
                 && matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime))
