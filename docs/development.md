@@ -749,8 +749,8 @@ the agent's provider process for a hosted caller, otherwise the shell that ran
 the runner. The grace period is meant to leave an instance alone while its
 agent moves on to its next step. A restarted provider is a new process,
 though, so the instance doesn't pass to it: it still stops 10 minutes after the
-first one ended. Outside a cagents session the starter is the runner's parent
-process. A tool that runs each command in a shell of its own, as an agent in a
+first one ended. Outside a cagents session the starter is the process that ran
+the runner, or the one that ran mise if a mise task did. A tool that runs each command in a shell of its own, as an agent in a
 plain terminal does, ends that shell as soon as the command returns, so its
 instance stops 10 minutes later; start it with `--keep` or `--ttl` instead. `CAGENTS_INSTANCE_GRACE_SECONDS` changes the 10 minutes for
 the instances a launch starts.
@@ -3784,6 +3784,11 @@ harness, it provides:
   steps script run under `set -e`; that happens only where shots were edited,
   never on the host. `raw/` holds the unedited originals, so never publish
   from it.
+- **Earlier shots are named.** A `--remote` task keeps its shots from one
+  `pair` to the next, so several steps files can fill one comparison. `pair`
+  ends by naming the pictures it took and those from before it, which may show
+  a revision that has changed since. `pair --together` first moves the earlier
+  ones to the task's `earlier/`, except those you edited.
 - **Identities at shot time.** The native app replaces deliverable account
   addresses with aliases in evidence sessions. The same task uses the same
   aliases across launches and sides that support redaction. Fixture addresses
