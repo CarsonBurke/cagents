@@ -3208,6 +3208,158 @@ fn a_person_is_told_that_problems_go_back_to_the_agent_they_handed_work() {
 }
 
 #[test]
+fn has_pull_request_remote_filters_local_and_other_forge_remotes() {
+    let remote =
+        |name: &str, fetch: Option<&str>, push: Option<&str>| cagents::repository::RemoteRecord {
+            name: name.into(),
+            fetch_url: fetch.map(str::to_owned),
+            push_url: push.map(str::to_owned),
+            gh_resolved: None,
+        };
+    assert!(!has_pull_request_remote(&[]));
+    for rejected in [
+        remote("origin", Some("/tmp/bare.git"), None),
+        remote("origin", Some("file:///tmp/bare.git"), None),
+        remote("origin", Some("https://gitlab.com/org/repo.git"), None),
+        remote("origin", Some("git@gitlab.com:org/repo.git"), None),
+        remote(
+            "origin",
+            Some("ssh://git@altssh.gitlab.com:443/org/repo.git"),
+            None,
+        ),
+        remote("origin", Some("https://bitbucket.org/org/repo.git"), None),
+        remote("origin", Some("https://codeberg.org/org/repo.git"), None),
+    ] {
+        assert!(
+            !has_pull_request_remote(std::slice::from_ref(&rejected)),
+            "{rejected:?}"
+        );
+    }
+    for accepted in [
+        remote("origin", Some("https://github.com/org/repo.git"), None),
+        remote("origin", Some("git@github.com:org/repo.git"), None),
+        remote("origin", Some("https://github.acme.com/org/repo.git"), None),
+        remote(
+            "origin",
+            Some("/tmp/local-mirror"),
+            Some("git@github.com:org/repo.git"),
+        ),
+    ] {
+        assert!(
+            has_pull_request_remote(std::slice::from_ref(&accepted)),
+            "{accepted:?}"
+        );
+    }
+    assert!(has_pull_request_remote(&[
+        remote("local", Some("/tmp/bare.git"), None),
+        remote("upstream", Some("https://github.com/org/repo.git"), None),
+    ]));
+}
+
+#[test]
+fn pull_request_send_back_notice_requires_a_git_repository_with_a_pr_remote() {
+    use cagents::agent_execution::Origin;
+    use std::process::{Command, Stdio};
+
+    let plain = "Accepted agent 1a2b3c4d run 5e6f7a8b\nNext: wait";
+    let told = "Accepted agent 1a2b3c4d run 5e6f7a8b\nIf its pull request conflicts or a check fails, the agent is told and carries on.\nNext: wait";
+    let spawn_human = |repository: &Path, origin: Origin, surface: Surface, setting_on: bool| {
+        let output = CommandOutput {
+            command: "agent.spawn",
+            data: json!({
+                "agent": {
+                    "origin": origin,
+                    "spec": {
+                        "surface": surface,
+                        "target": {
+                            "repository": repository,
+                            "directory": repository,
+                        }
+                    }
+                }
+            }),
+            human: plain.into(),
+        };
+        with_problems_sent_back_for_workspace(output, setting_on).human
+    };
+
+    // A plain folder has no Git repository and must not print PR boilerplate.
+    let plain_folder = tempfile::tempdir().unwrap();
+    assert_eq!(
+        spawn_human(plain_folder.path(), Origin::User, Surface::Chat, true),
+        plain
+    );
+
+    let repo = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let mut command = Command::new("git");
+        for (name, _) in std::env::vars_os() {
+            if name.as_encoded_bytes().starts_with(b"GIT_") {
+                command.env_remove(name);
+            }
+        }
+        command
+            .args(args)
+            .current_dir(repo.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+    };
+    if !git(&["init", "--quiet"]).is_ok_and(|status| status.success()) {
+        return;
+    }
+    let git_dir = repo.path().join(".git");
+
+    // A local-only Git repository has no remote and must not print PR boilerplate.
+    for target in [repo.path(), git_dir.as_path()] {
+        assert_eq!(
+            spawn_human(target, Origin::User, Surface::Chat, true),
+            plain
+        );
+    }
+
+    // Local filesystem and non-GitHub remotes do not host GitHub pull requests.
+    assert!(
+        git(&["remote", "add", "local", "/tmp/bare.git"])
+            .unwrap()
+            .success()
+    );
+    assert!(
+        git(&["remote", "add", "gitlab", "https://gitlab.com/org/repo.git"])
+            .unwrap()
+            .success()
+    );
+    assert_eq!(
+        spawn_human(&git_dir, Origin::User, Surface::Chat, true),
+        plain
+    );
+
+    // Once a GitHub remote exists, the notice is printed for the person's chat agent.
+    assert!(
+        git(&["remote", "add", "origin", "https://github.com/org/repo.git"])
+            .unwrap()
+            .success()
+    );
+    for target in [repo.path(), git_dir.as_path()] {
+        assert_eq!(spawn_human(target, Origin::User, Surface::Chat, true), told);
+    }
+    assert_eq!(
+        spawn_human(&git_dir, Origin::User, Surface::Chat, false),
+        plain
+    );
+    let parent = cagents::agent_execution::Lineage(cagents::model::TerminalId::new());
+    for (origin, surface) in [
+        (Origin::User, Surface::Terminal),
+        (Origin::Child { parent }, Surface::Chat),
+    ] {
+        assert_eq!(spawn_human(&git_dir, origin, surface, true), plain);
+    }
+}
+
+#[test]
 fn an_agent_placed_elsewhere_names_its_channel_after_the_receipt() {
     let channel = ChannelId::new();
     let accepted = |human: &str| CommandOutput {
