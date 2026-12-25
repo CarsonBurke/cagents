@@ -1,0 +1,138 @@
+#!/usr/bin/python3
+"""Contracts for .github/workflows/qualify-main.yml."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW = ROOT / ".github/workflows/qualify-main.yml"
+COMMIT = "a" * 40
+OTHER_COMMIT = "b" * 40
+
+
+def extract_run_block(workflow_path: Path) -> str:
+    text = workflow_path.read_text(encoding="utf-8")
+    match = re.search(r"(?m)^        run: \|\n((?:          .*\n|\n)+)", text)
+    assert match, f"no run block found in {workflow_path}"
+    lines = match.group(1).splitlines()
+    return "\n".join(line[10:] if line.startswith("          ") else "" for line in lines) + "\n"
+
+
+FAKE_GH = r"""#!/usr/bin/python3
+import json, os, sys
+from pathlib import Path
+state = Path(os.environ["FAKE_GH_DIR"])
+args = sys.argv[1:]
+with (state / "calls.jsonl").open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\n")
+cfg = json.loads((state / "config.json").read_text(encoding="utf-8"))
+if args[0] == "api":
+    endpoint = args[1]
+    if "/compare/" in endpoint:
+        if "--jq" in args:
+            print(cfg.get("compare_status", "ahead"))
+        else:
+            print(json.dumps({"status": cfg.get("compare_status", "ahead")}))
+        sys.exit(0)
+    if "/actions/workflows/release.yml/runs" in endpoint:
+        print(json.dumps({"workflow_runs": cfg.get("runs", [])}))
+        sys.exit(0)
+if args[:2] == ["workflow", "run"]:
+    sys.exit(0)
+print(f"unexpected gh args: {args}", file=sys.stderr)
+sys.exit(1)
+"""
+
+
+class QualifyMainWorkflowTests(unittest.TestCase):
+    def _run_step(self, display_title: str, *, compare_status="ahead", runs=None):
+        script = extract_run_block(WORKFLOW)
+        with tempfile.TemporaryDirectory(prefix="qualify-main-") as tmp:
+            tmp_path = Path(tmp)
+            gh = tmp_path / "gh"
+            gh.write_text(FAKE_GH, encoding="utf-8")
+            gh.chmod(0o755)
+            (tmp_path / "config.json").write_text(
+                json.dumps({"compare_status": compare_status, "runs": runs or []}),
+                encoding="utf-8",
+            )
+            env = {
+                **os.environ,
+                "PATH": f"{tmp_path}:{os.environ['PATH']}",
+                "FAKE_GH_DIR": str(tmp_path),
+                "GH_TOKEN": "fixture-token",
+                "DISPLAY_TITLE": display_title,
+                "REPOSITORY": "CarsonBurke/cagents",
+            }
+            res = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+            calls_file = tmp_path / "calls.jsonl"
+            calls = (
+                [json.loads(line) for line in calls_file.read_text(encoding="utf-8").splitlines()]
+                if calls_file.exists()
+                else []
+            )
+            return res, calls
+
+    def test_security_and_trigger_invariants(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("workflows:\n      - Rust", text)
+        self.assertIn("branches:\n      - main", text)
+        self.assertIn("github.event.workflow_run.conclusion == 'success'", text)
+        self.assertIn("github.event.workflow_run.head_branch == 'main'", text)
+        self.assertIn("github.event.workflow_run.head_repository.id == github.repository_id", text)
+        self.assertIn("github.event.workflow_run.display_title", text)
+        non_comment = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+        self.assertNotIn("head_sha", non_comment)
+        self.assertNotIn("actions/checkout", non_comment)
+        self.assertNotIn("secrets.", non_comment)
+        self.assertNotIn("contents: write", non_comment)
+
+    def test_dispatches_release_for_plain_and_warning_passing_rust_titles(self):
+        for title in (f"Rust at {COMMIT}", f"Rust at {COMMIT}, where it compiles"):
+            with self.subTest(title=title):
+                res, calls = self._run_step(title)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                dispatches = [c for c in calls if c[:2] == ["workflow", "run"]]
+                self.assertEqual(
+                    dispatches,
+                    [["workflow", "run", "release.yml", "-R", "CarsonBurke/cagents",
+                      "--ref", "main", "-f", f"commit={COMMIT}", "-f", "verify_macos=true"]],
+                )
+
+    def test_ignores_branch_dispatch_titles(self):
+        res, calls = self._run_step('Rust in {"cli": "place-1"}')
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(calls, [])
+
+    def test_skips_commit_not_on_main(self):
+        res, calls = self._run_step(f"Rust at {COMMIT}", compare_status="diverged")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse(any(c[:2] == ["workflow", "run"] for c in calls))
+
+    def test_skips_when_qualification_already_running_or_succeeded(self):
+        for existing in (
+            {"id": 10, "display_title": f"Qualify {COMMIT}", "status": "in_progress", "conclusion": None},
+            {"id": 11, "display_title": f"Qualify {COMMIT}", "status": "queued", "conclusion": None},
+            {"id": 12, "display_title": f"Qualify {COMMIT}", "status": "completed", "conclusion": "success"},
+        ):
+            with self.subTest(existing=existing):
+                res, calls = self._run_step(f"Rust at {COMMIT}", runs=[existing])
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertFalse(any(c[:2] == ["workflow", "run"] for c in calls))
+
+    def test_dispatches_even_if_older_run_for_other_commit_succeeded(self):
+        runs = [{"id": 9, "display_title": f"Qualify {OTHER_COMMIT}", "status": "completed", "conclusion": "success"}]
+        res, calls = self._run_step(f"Rust at {COMMIT}", runs=runs)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue(any(c[:2] == ["workflow", "run"] for c in calls))
+
+
+if __name__ == "__main__":
+    unittest.main()

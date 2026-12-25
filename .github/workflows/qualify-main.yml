@@ -1,0 +1,62 @@
+name: Qualify tested main
+
+# Starts a Linux + Apple Silicon qualification run in release.yml whenever
+# main's Rust test suite passes. Reads the tested commit from Rust's run title
+# (`Rust at <sha>`), never from head_sha (which GitHub sets to main's tip when
+# a workflow_run starts). Runs no checked-out code and holds no secrets.
+on:
+  workflow_run:
+    workflows:
+      - Rust
+    types:
+      - completed
+    branches:
+      - main
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  dispatch:
+    name: Dispatch release qualification
+    if: >-
+      github.event.workflow_run.conclusion == 'success'
+      && github.event.workflow_run.head_branch == 'main'
+      && github.event.workflow_run.head_repository.id == github.repository_id
+      && github.event.workflow_run.event == 'workflow_run'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Dispatch release.yml for the tested main commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DISPLAY_TITLE: ${{ github.event.workflow_run.display_title }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [[ ! $DISPLAY_TITLE =~ ^Rust\ at\ ([0-9a-f]{40})(,\ where\ it\ compiles)?$ ]]; then
+            echo "Ignoring Rust run title without a tested commit SHA: $DISPLAY_TITLE"
+            exit 0
+          fi
+          commit=${BASH_REMATCH[1]}
+
+          status=$(gh api "repos/$REPOSITORY/compare/$commit...main" --jq '.status')
+          if [[ $status != identical && $status != ahead ]]; then
+            echo "Commit $commit is not an ancestor of main (compare status: $status); skipping."
+            exit 0
+          fi
+
+          existing=$(gh api "repos/$REPOSITORY/actions/workflows/release.yml/runs?branch=main&event=workflow_dispatch&per_page=30" \
+            | jq -r --arg title "Qualify $commit" '
+                [.workflow_runs[]
+                  | select(.display_title == $title and (.status == "queued" or .status == "in_progress" or .conclusion == "success"))]
+                | .[0] | if . then "\(.id)\t\(.status)\t\(.conclusion // "-")" else empty end
+              ')
+          if [[ -n $existing ]]; then
+            echo "Qualification for $commit already exists ($existing); skipping dispatch."
+            exit 0
+          fi
+
+          echo "Dispatching release.yml for tested main commit $commit (verify_macos=true)."
+          gh workflow run release.yml -R "$REPOSITORY" --ref main -f "commit=$commit" -f verify_macos=true
