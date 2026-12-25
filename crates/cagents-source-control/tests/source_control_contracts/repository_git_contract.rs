@@ -938,9 +938,9 @@ fn discarding_a_copy_keeps_the_sources_working_edits() {
 }
 
 /// A `pre-commit` hook can leave a process outside Git's process group holding
-/// the stdout and stderr the executor reads. The process group signalled at the
-/// deadline cannot reach it, so nothing will ever close those pipes — and the
-/// caller is holding this repository's mutation lock while it waits.
+/// the stdout and stderr the executor reads. Nothing will ever close those pipes,
+/// and the caller is holding this repository's mutation lock while it waits.
+/// The commit itself is over by then, so it isn't reported as late either.
 ///
 /// The failure mode being ruled out is a permanent hang, so this test's own
 /// patience is what fails: it never asserts that the command was fast, only
@@ -982,9 +982,9 @@ fn a_hook_that_backgrounds_a_pipe_holder_still_releases_the_mutation_lock() {
             message: "hooked".into(),
         })
         .expect("commit command")
-        // Long enough that the hook certainly ran and detached, short enough
-        // that the test does not sit through the production timeout.
-        .timeout(Duration::from_secs(2));
+        // Short enough that the test does not sit through the production
+        // timeout should Git itself hang.
+        .timeout(Duration::from_secs(20));
 
     let locks = Arc::new(MutationLocks::new());
     let common = fixture.work().join(".git");
@@ -1003,7 +1003,7 @@ fn a_hook_that_backgrounds_a_pipe_holder_still_releases_the_mutation_lock() {
     let kind = results
         .recv_timeout(Duration::from_secs(60))
         .expect("the commit never returned while a hook's child held its pipes");
-    assert_eq!(kind, Some(ProcessFailureKind::TimedOut));
+    assert_eq!(kind, None, "the commit was made");
     assert!(
         holder.is_file(),
         "the hook never launched its detached child, so the hazard was not exercised"
