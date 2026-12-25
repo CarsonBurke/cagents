@@ -3752,7 +3752,10 @@ fn a_wait_marked_for_a_newer_version_is_left_to_it() {
         chats: vec![waiting.session.id],
         change,
     };
-    assert!(plan(&chat.host, &request(None)).unwrap().waits.is_empty());
+    // Nothing here has it go on, which a window would otherwise see to itself.
+    let shown = plan(&chat.host, &request(None)).unwrap().waits;
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].state, LimitWaitState::Ended);
     let refused = plan(&chat.host, &request(Some(LimitWaitChange::Start))).unwrap_err();
     assert!(refused.message.contains("newer version"), "{refused:?}");
     // One of no run goes by the agent too.

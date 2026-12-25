@@ -2738,6 +2738,11 @@ fn attempt_picked(
         .availability_and_handle(chat)
         .ok_or(NOT_OPEN)?;
     let turn = Turn::of(host, chat).ok_or(NOT_OPEN)?;
+    if with_registry(host, |registry| waits::chat_waits_for_newer(registry, chat))
+        .map_err(|error| could_not_move(chat, &error))?
+    {
+        return Err(waits::NEEDS_NEWER.into());
+    }
     let live = (availability != Availability::Exited).then(|| (chat, turn, handle.clone()));
     let done = Arc::new(Done::default());
     if !continuations.reserve(press, chat, live.as_ref().map(|_| turn), &done)? {
@@ -2755,10 +2760,14 @@ fn attempt_picked(
             continuations.state().moving = None;
             done.end(None);
             courier.wake();
-            tracing::warn!(%chat, %error, "cannot tell how the person's move of a conversation is to go");
-            Err(COULD_NOT_MOVE.into())
+            Err(could_not_move(chat, &error))
         }
     }
+}
+
+fn could_not_move(chat: TerminalId, error: &str) -> String {
+    tracing::warn!(%chat, %error, "cannot tell how the person's move of a conversation is to go");
+    COULD_NOT_MOVE.into()
 }
 
 /// What [`attempt_picked`] begins, once its move is reserved. Until that ends
@@ -2875,8 +2884,11 @@ pub(super) fn give_up_undecided(host: &SharedHost) {
     }
     match held_runs(host) {
         Ok(held) => {
-            for held in held.values().filter(|held| !held.waits_for_newer) {
-                give_up(host, held.run);
+            for (chat, held) in &held {
+                // A later version goes on with the others.
+                if !held.waits_for_newer && !wait_is_unreadable(host, *chat) {
+                    give_up(host, held.run);
+                }
             }
         }
         Err(error) => {

@@ -2350,6 +2350,26 @@ fn what_cannot_be_read_keeps_its_queue_and_hides_no_other_agent() {
     }
 }
 
+/// Work in a state only a later release has a word for counts as under way until
+/// it is over, so that nobody closes its chat without being asked.
+#[test]
+fn a_run_in_an_unknown_state_is_under_way_until_it_is_over() {
+    let (mut registry, _directory, request) = fixture();
+    let accepted = registry.submit_agent(&Origin::User, &request, 1).unwrap();
+    let (agent, run) = (accepted.agent.id, accepted.run.id);
+    for (finished, told) in [("null", Some((run, State::Running))), ("5", None)] {
+        let change = format!(
+            "UPDATE agent_runs SET state = 'later',
+                 record = json_set(record, '$.state', 'Later', '$.finished_ms', {finished})
+             WHERE id = ?1"
+        );
+        let changed = registry.db.execute(&change, [run.to_string()]).unwrap();
+        assert_eq!(changed, 1);
+        assert_eq!(registry.latest_agent_run_state(agent).unwrap(), told);
+        assert_eq!(registry.standing_agent_run_state(agent).unwrap(), told);
+    }
+}
+
 /// What an agent was sent and this version can't read doesn't keep its process
 /// from being told of as gone. The run is left for the release that reads it.
 #[test]
