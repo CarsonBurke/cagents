@@ -12,6 +12,8 @@ pub(super) const REPLACED_CONVERSATION: &str =
     "This tab now shows a different chat. Look in History for the earlier one.";
 pub(super) const DRAFT_GUIDANCE: &str = "Your message is kept. Copy it into a new chat, or see Details for why this one couldn't start.";
 pub(super) const FRESH_EXPLANATION: &str = "Starts a new chat in this tab, keeping any unsent message; closing the tab discards it. The old chat isn't deleted, but this tab stops pointing at it.";
+/// The same choice where trying the old chat again comes first.
+pub(super) const RETRY_OR_FRESH: &str = "Try again, or start a new chat in this tab. Either way, any unsent message is kept. A new chat takes the old one's place here, but the old one isn't deleted.";
 pub(super) const RESTART_GUIDANCE: &str = "Leave this tab open and restart this computer when convenient. The next time cagents starts, it reopens the chat here, with any unsent message.";
 pub(super) const RESTART_FRESH_TRADEOFF: &str = "Starting a new chat keeps the message; closing the tab discards it. Either way, the old chat won't reopen here, though it isn't deleted.";
 pub(super) const RESTART_CLOSE_TRADEOFF: &str =

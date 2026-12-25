@@ -266,7 +266,7 @@ impl Runtime {
                 } else if unresumable {
                     format!(
                         "{provider} stopped before the saved chat loaded. {}",
-                        blocked_recovery::FRESH_EXPLANATION
+                        blocked_recovery::RETRY_OR_FRESH
                     )
                 } else if snapshot.provider_parked {
                     format!("{provider} paused while idle. Send a message to resume.")
@@ -298,7 +298,7 @@ impl Runtime {
             return Stopped {
                 guidance: format!(
                     "The saved chat did not load. {}",
-                    blocked_recovery::FRESH_EXPLANATION
+                    blocked_recovery::RETRY_OR_FRESH
                 ),
                 primary: Some(("Try again", Press::Reconnect, enabled)),
                 secondary: Some(("Start a new chat", Press::StartFresh, enabled)),
