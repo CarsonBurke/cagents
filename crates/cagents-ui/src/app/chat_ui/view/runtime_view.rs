@@ -3502,6 +3502,21 @@ impl Runtime {
                 composer_editor_style,
             )))
             .inline_chips(self.inline_chips(target, transitioning));
+        // Held here, an Enter or Escape does no more than its press did: an
+        // Enter that was ignored or chose from a list sends nothing after it,
+        // and an Escape that closed something stops no turn and cancels no
+        // send. A held key still breaks lines.
+        let held_press = move |press: &text_editor::KeyPress| {
+            press.repeat
+                && (matches!(completion_key(press), Some(CompletionKey::Dismiss))
+                    || submit_chord(
+                        press,
+                        Some(PromptMode::Send),
+                        Some(PromptMode::Send),
+                        enter_sends,
+                    )
+                    .is_some())
+        };
         // A composer that takes no typing doesn't move the highlight either.
         let editor = match suggestions.filter(|_| !read_only) {
             Some(active) => editor.suggestions(completion_listbox_id(target.card), Some(active)),
@@ -3534,6 +3549,11 @@ impl Runtime {
                 .read_only()
                 .on_action(move |event| action(Action::ReadComposer(target, event)))
                 .key_binding(move |press| {
+                    if held_press(&press) {
+                        return Some(text_editor::Binding::Custom(action(
+                            Action::RequestKeyIgnored,
+                        )));
+                    }
                     if cancels_send
                         && matches!(completion_key(&press), Some(CompletionKey::Dismiss))
                     {
@@ -3653,20 +3673,7 @@ impl Runtime {
                             Action::RequestKeyIgnored,
                         )));
                     }
-                    // Held here, neither does more than its press did: an
-                    // Enter that was ignored or chose from a list sends
-                    // nothing after it, and an Escape that closed something
-                    // stops no turn. A held key still breaks lines.
-                    if press.repeat
-                        && (matches!(completion_key(&press), Some(CompletionKey::Dismiss))
-                            || submit_chord(
-                                &press,
-                                Some(PromptMode::Send),
-                                Some(PromptMode::Send),
-                                enter_sends,
-                            )
-                            .is_some())
-                    {
+                    if held_press(&press) {
                         return Some(text_editor::Binding::Custom(action(
                             Action::RequestKeyIgnored,
                         )));

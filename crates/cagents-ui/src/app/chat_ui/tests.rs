@@ -10936,6 +10936,48 @@ fn escape_in_the_waiting_message_input_cancels_the_send() {
     assert!(!text.iter().any(|text| text == "Cancel"), "{text:?}");
 }
 
+/// Held on, that Escape asks for no more than its press did.
+#[test]
+fn an_escape_held_in_the_waiting_message_input_asks_once() {
+    use iced::advanced::{clipboard, widget::operation::focusable};
+    use iced::runtime::user_interface::{Cache, UserInterface};
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target) = limited_automatic_chat(&mut app, "Keep this message");
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+    assert!(app.chat_account_move_pending(card));
+    let pressed =
+        super::test_support::coded_key(keyboard::key::Named::Escape, keyboard::key::Code::Escape);
+    let mut held = pressed.clone();
+    if let keyboard::Event::KeyPressed { repeat, .. } = &mut held {
+        *repeat = true;
+    }
+    let mut renderer = crate::app::tests::headless_renderer();
+    let mut ui = UserInterface::build(
+        app.chat_view(card),
+        iced::Size::new(900.0, 980.0),
+        Cache::default(),
+        &mut renderer,
+    );
+    let mut messages = Vec::new();
+    ui.operate(
+        &renderer,
+        &mut focusable::focus::<()>(card_control_id(card, "chat-composer")),
+    );
+    ui.update(
+        &[pressed, held.clone(), held].map(iced::Event::Keyboard),
+        iced::mouse::Cursor::Unavailable,
+        &mut renderer,
+        &mut clipboard::Null,
+        &mut messages,
+    );
+    drop(ui);
+    let cancels = messages
+        .iter()
+        .filter(|message| matches!(message, Message::ChatUi(Action::CancelAutomaticSend(_))))
+        .count();
+    assert_eq!(cancels, 1, "{messages:?}");
+}
+
 /// A new conversation, which runs nothing until its first message is
 /// sent. Tasks are dropped throughout: nothing here starts a provider or
 /// reaches a daemon.
