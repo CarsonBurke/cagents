@@ -151,7 +151,9 @@ pub struct ReadyDaemon {
     pub client: crate::control::ControlClient,
 }
 
-/// Returns the per-user daemon socket, starting the sibling `cagentsd` if necessary.
+/// Returns the per-user daemon socket, starting the installation's selected
+/// `cagentsd` if necessary, or outside an installation the one beside this
+/// program.
 ///
 /// Startup has a bounded base allowance, extended per session for upgrade
 /// restoration. The same allowance bounds authentication to a daemon started
@@ -451,7 +453,7 @@ fn startable_daemons(current_exe: &Path) -> Result<Vec<PathBuf>, HostedTerminalS
         }
         Vec::new()
     });
-    daemons.retain(|daemon| daemon.is_file());
+    daemons.retain(|daemon| has_content(daemon));
     if daemons.is_empty() {
         daemons.push(daemon_beside(current_exe)?);
     }
@@ -459,34 +461,45 @@ fn startable_daemons(current_exe: &Path) -> Result<Vec<PathBuf>, HostedTerminalS
 }
 
 fn installed_daemons(current_exe: &Path) -> crate::install::Result<Vec<PathBuf>> {
-    let (installation, _) = crate::install::Install::of(current_exe)?;
-    let daemon = |version: crate::install::Tree| version.program("cagentsd");
-    let selected = installation.current().map(daemon);
-    // A selected version can still wait for the windows of the one before it to
-    // close. Until then those windows start their own daemon.
-    if let Ok(selected) = &selected
-        && !matches!(
-            crate::install_guard::staged_owner_bin(
-                selected,
-                false,
-                #[cfg(target_os = "macos")]
-                None,
-            ),
-            Ok(None)
-        )
+    let (installation, asking) = crate::install::Install::of(current_exe)?;
+    // The program that asks goes on to talk to the daemon it starts, so a
+    // version that speaks another protocol is no use to it. An old window that
+    // is still open after such an update keeps to its own version. One from
+    // before versions said what they speak counts as another.
+    let speaks_ours = |version: &crate::install::Tree| {
+        version.name() == asking.name()
+            || version.protocol() == Some(u32::from(crate::terminal_ipc::PROTOCOL_VERSION))
+    };
+    let selected = installation.current();
+    if selected
+        .as_ref()
+        .is_ok_and(|selected| !speaks_ours(selected))
     {
         return Ok(Vec::new());
     }
-    let before = installation.previous().unwrap_or_else(|error| {
-        tracing::warn!(target: "cagents::terminal::hosted",%error, "could not read which version was here before");
-        None
-    });
-    match (selected, before.map(daemon)) {
-        (Ok(selected), before) => Ok(std::iter::once(selected).chain(before).collect()),
+    let before = installation
+        .previous()
+        .unwrap_or_else(|error| {
+            tracing::warn!(target: "cagents::terminal::hosted",%error, "could not read which version was here before");
+            None
+        })
+        .filter(speaks_ours);
+    let daemon = |version: crate::install::Tree| version.program("cagentsd");
+    match (selected, before) {
+        (Ok(selected), before) => Ok(std::iter::once(selected)
+            .chain(before)
+            .map(daemon)
+            .collect()),
         // Its folder is gone or can't be read.
-        (Err(_), Some(before)) => Ok(vec![before]),
+        (Err(_), Some(before)) => Ok(vec![daemon(before)]),
         (Err(error), None) => Err(error),
     }
+}
+
+/// Whether there is a program at `path`. A computer that lost power while it
+/// was written can leave an empty file.
+fn has_content(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|file| file.is_file() && file.len() > 0)
 }
 
 fn daemon_beside(current_exe: &Path) -> Result<PathBuf, HostedTerminalStartError> {

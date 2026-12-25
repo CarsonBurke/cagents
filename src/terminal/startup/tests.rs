@@ -1156,8 +1156,9 @@ fn a_daemon_that_leaves_what_a_newer_version_saved_is_named_for_it() {
     ));
 }
 
-/// An installation with one folder per version, each with its programs.
-fn installation(versions: &[&str]) -> (tempfile::TempDir, PathBuf) {
+/// An installation with one folder per version, each with its programs and,
+/// since versions say so, the protocol they speak.
+fn installation(versions: &[(&str, Option<u16>)]) -> (tempfile::TempDir, PathBuf) {
     use std::{fs, os::unix::fs::PermissionsExt};
 
     let folder = tempfile::tempdir().unwrap();
@@ -1167,11 +1168,25 @@ fn installation(versions: &[&str]) -> (tempfile::TempDir, PathBuf) {
     for folder in [root.clone(), root.join("versions")] {
         fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
     }
-    for version in versions {
-        let bin = root.join("versions").join(version).join("bin");
-        fs::create_dir_all(&bin).unwrap();
+    for (version, protocol) in versions {
+        let tree = root.join("versions").join(version);
+        fs::create_dir_all(tree.join("bin")).unwrap();
         for program in ["cagents", "cagentsd"] {
-            fs::write(bin.join(program), "").unwrap();
+            fs::write(tree.join("bin").join(program), program).unwrap();
+        }
+        if let Some(protocol) = protocol {
+            let hash = "0".repeat(64);
+            let piece = serde_json::json!({"offset": 0, "size": 1, "sha256": hash});
+            let files = ["bin/cagents", "bin/cagentsd"].map(|path| {
+                serde_json::json!({"path": path, "mode": 0o755, "size": 8, "sha256": hash,
+                    "part": "base", "piece": piece})
+            });
+            let list = serde_json::json!({"schema": 1, "product": "cagents", "version": version,
+                "target": "x86_64-unknown-linux-gnu", "source_commit": "0123abc",
+                "protocol": protocol, "files": files,
+                "pieces": {"name": "cagents.pieces", "size": 1, "sha256": hash}});
+            let path = tree.join(crate::install::LIST_NAME);
+            fs::write(path, serde_json::to_vec(&list).unwrap()).unwrap();
         }
     }
     (folder, root)
@@ -1181,7 +1196,8 @@ fn installation(versions: &[&str]) -> (tempfile::TempDir, PathBuf) {
 fn an_installation_starts_its_selected_version_whichever_one_asks() {
     use std::{fs, os::unix::fs::symlink};
 
-    let (_folder, root) = installation(&["0.2.20", "0.2.21", "0.2.22"]);
+    let ours = Some(crate::terminal_ipc::PROTOCOL_VERSION);
+    let (_folder, root) = installation(&[("0.2.20", ours), ("0.2.21", ours), ("0.2.22", ours)]);
     let daemon = |version: &str| root.join("versions").join(version).join("bin/cagentsd");
     let window = root.join("versions/0.2.20/bin/cagents");
     // Nothing is selected, so all that is left is the program that asks.
@@ -1194,9 +1210,58 @@ fn an_installation_starts_its_selected_version_whichever_one_asks() {
         startable_daemons(&window).unwrap(),
         [daemon("0.2.22"), daemon("0.2.21")]
     );
+    // A power cut left the selected one's file empty.
+    fs::write(daemon("0.2.22"), "").unwrap();
+    assert_eq!(startable_daemons(&window).unwrap(), [daemon("0.2.21")]);
     // A selected version that has gone leaves the one before it.
     fs::remove_dir_all(root.join("versions/0.2.22")).unwrap();
     assert_eq!(startable_daemons(&window).unwrap(), [daemon("0.2.21")]);
+}
+
+#[test]
+fn a_window_does_not_start_a_version_it_cannot_talk_to() {
+    use std::{fs, os::unix::fs::symlink};
+
+    let ours = crate::terminal_ipc::PROTOCOL_VERSION;
+    let (_folder, root) = installation(&[
+        ("0.2.19", None),
+        ("0.2.20", Some(ours)),
+        ("0.2.21", Some(ours + 1)),
+        ("0.2.22", Some(ours)),
+    ]);
+    let program =
+        |version: &str, name: &str| root.join("versions").join(version).join("bin").join(name);
+    let select = |link: &str, version: &str| {
+        let link = root.join(link);
+        let _ = fs::remove_file(&link);
+        symlink(format!("versions/{version}"), link).unwrap();
+    };
+    let window = program("0.2.20", "cagents");
+
+    // The update that was installed beside this window speaks another protocol,
+    // or is from before versions said which.
+    for selected in ["0.2.21", "0.2.19"] {
+        select("current", selected);
+        select("previous", "0.2.22");
+        assert_eq!(
+            startable_daemons(&window).unwrap(),
+            [program("0.2.20", "cagentsd")]
+        );
+    }
+    // Nor does it fall back on one.
+    select("current", "0.2.22");
+    select("previous", "0.2.21");
+    assert_eq!(
+        startable_daemons(&window).unwrap(),
+        [program("0.2.22", "cagentsd")]
+    );
+    // A version always understands itself, even one that doesn't say.
+    select("current", "0.2.19");
+    select("previous", "0.2.22");
+    assert_eq!(
+        startable_daemons(&program("0.2.19", "cagents")).unwrap(),
+        [program("0.2.19", "cagentsd"), program("0.2.22", "cagentsd")]
+    );
 }
 
 #[test]

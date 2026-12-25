@@ -336,10 +336,10 @@ A window that receives an explicitly incompatible daemon protocol shows a
 persistent explanation with the required and observed versions. **Restart
 daemon** opens the same ownership-verified confirmation used for an unresponsive
 daemon; it never restarts automatically. Confirmation stops only the pinned
-daemon and starts this window's matched sibling executable. Active hosted work
-can stop, as the confirmation explains. Connection loss does not erase the
-mismatch; a compatible reply clears it. An undecodable frame does not establish
-a protocol version. Public staged-install routing remains the preferred recovery
+daemon and starts the selected version, or this window's own when the selected
+one speaks another protocol. Active hosted work can stop, as the confirmation
+explains. Connection loss does not erase the mismatch; a compatible reply clears
+it. An undecodable frame does not establish a protocol version. Public staged-install routing remains the preferred recovery
 path; direct daemon startup admission across surviving versions remains tracked
 in [#956](https://github.com/CarsonBurke/cagents/issues/956).
 
