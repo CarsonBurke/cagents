@@ -69,7 +69,7 @@ mod automation;
 mod waits;
 pub(in crate::host) use automation::{Routed, route};
 use waits::{After, Begin, Followed};
-pub(in crate::host) use waits::{choosing_mode, plan, settings_chosen};
+pub(in crate::host) use waits::{choosing_mode, plan, settings_chosen, waits_for_usage_until};
 
 /// How old a stop may be and still be carried on where nobody was told that
 /// it will be. After longer, starting work again by itself would surprise the

@@ -6638,7 +6638,7 @@ fn unix_websocket_rejects_oversized_frame_before_receiving_its_payload() {
         socket.get_mut().write_all(&[0x81, 127]).unwrap();
         socket
             .get_mut()
-            .write_all(&((FRAME_LIMIT + 1) as u64).to_be_bytes())
+            .write_all(&((READ_LIMIT + 1) as u64).to_be_bytes())
             .unwrap();
         // Keep the connection open: rejection cannot rely on EOF or timeout.
         released.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -11877,6 +11877,33 @@ fn a_message_given_to_a_running_turn_keeps_what_the_provider_said_it_is_doing() 
         assert_eq!(running.detail, crate::chat::WAITING_ON_BACKGROUND_WORK);
     }
     handle.close().unwrap();
+}
+
+/// A message written while the conversation looked idle can arrive after a
+/// turn began by itself. It waits for the next turn rather than being refused.
+#[test]
+fn a_message_that_meets_a_turn_just_begun_waits_for_the_next_one() {
+    use super::super::PromptMode;
+    let command = |text: &str, mode| Command::Prompt {
+        text: text.into(),
+        attachments: Vec::new(),
+        mode,
+    };
+    let mut state = Snapshot::default();
+    state.capabilities.queue = true;
+    let goes = |state: &Snapshot, text: &str, mode| match meets_turn(state, command(text, mode)) {
+        Command::Prompt { mode, .. } => mode,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(goes(&state, "next", PromptMode::Send), PromptMode::Send);
+    state.busy = true;
+    assert_eq!(goes(&state, "next", PromptMode::Send), PromptMode::Queue);
+    assert_eq!(goes(&state, "next", PromptMode::Steer), PromptMode::Steer);
+    // Only between turns does a command mean what it was sent for.
+    assert_eq!(goes(&state, " /clear", PromptMode::Send), PromptMode::Send);
+    // Nothing would hold it, so the provider says why it can't go.
+    state.capabilities.queue = false;
+    assert_eq!(goes(&state, "next", PromptMode::Send), PromptMode::Send);
 }
 
 #[test]

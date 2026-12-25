@@ -749,8 +749,8 @@ the agent's provider process for a hosted caller, otherwise the shell that ran
 the runner. The grace period is meant to leave an instance alone while its
 agent moves on to its next step. A restarted provider is a new process,
 though, so the instance doesn't pass to it: it still stops 10 minutes after the
-first one ended. Outside a cagents session the starter is the runner's parent
-process. A tool that runs each command in a shell of its own, as an agent in a
+first one ended. Outside a cagents session the starter is the process that ran
+the runner, or the one that ran mise if a mise task did. A tool that runs each command in a shell of its own, as an agent in a
 plain terminal does, ends that shell as soon as the command returns, so its
 instance stops 10 minutes later; start it with `--keep` or `--ttl` instead. `CAGENTS_INSTANCE_GRACE_SECONDS` changes the 10 minutes for
 the instances a launch starts.
@@ -2755,16 +2755,21 @@ frontend and its retry on one thread after a crash. The log then has a
 `cargo-gate:` note naming the crate. The tests' temporary files are on an ext4
 image in memory, where a sync costs nothing.
 
-Nothing runs on a pull request. A push to `main` runs all four lanes, unless it
-changes only guides, the website or the mobile clients, which no lane builds or
-reads; `tests/lane_reads.py` holds the workflow to that. Two runs go at a
-time, even and odd by number, so one compiles what landed while the other tests,
-and each always finishes. Pushes made meanwhile wait: GitHub keeps only the
-newest queued run of each kind, so it tests everything that landed before it. A
-failure therefore belongs to one of the commits after the last run that passed.
+Nothing runs on a pull request. `main` is tested only at commits that compile:
+`.github/workflows/rust-compile.yml`, `Rust compile`, runs for every push to it,
+unless the push changes only guides, the website or the mobile clients, which no
+lane builds or reads; `tests/lane_reads.py` holds the workflow to that. When it
+passes, `Rust` runs all four lanes at the commit it checked. GitHub lists that run
+at `main`'s newest commit, so its title, `Rust at COMMIT`, names the one tested. Two
+runs go at a time, even and odd by number, so one compiles what landed while the
+other tests, and each always finishes. Commits that compile meanwhile wait: GitHub
+keeps only the newest queued run of each kind, so it tests everything that landed
+before it. A failure therefore belongs to one of the commits after the last run
+that passed. After a commit that doesn't compile, `Rust` has a run whose jobs were
+all skipped. Running `Rust compile` again for a commit starts the tests only while
+that commit is `main`'s newest, so that no older one is judged after a newer one.
 
-`.github/workflows/rust-compile.yml`, `Rust compile`, answers first whether `main`
-compiles. For each lane it checks and lints every target, then the executable as a
+For each lane `Rust compile` checks and lints every target, then the executable as a
 release selects it, which its verdict calls `shipped`. It links no executable and
 runs no test, and has its own queue, so it doesn't wait for tests. When it fails,
 the issue "Main GitHub sentinel: Rust compile failed" names the errors and
@@ -3419,6 +3424,21 @@ Pass the head the reviewer approved.
 The helper refuses a different head and skips automatic branch updates so a
 conflict must be resolved and the resulting head reviewed before landing.
 
+To hold landings, for example while `main` doesn't compile, give the reason in a
+setting that all of this repository's worktrees share:
+
+```sh
+git config --local cagents.landingHold "ui-build: main's UI doesn't compile; only its repair lands"
+git config --local --unset-all cagents.landingHold   # let landings go on
+```
+
+Until it is cleared, the helper refuses every PR, in dry runs too, and prints the
+reason. It looks again before it updates the branch and before it merges. For a
+PR the reason lets through, pass the hold's name, which is what stands before the
+first colon: `--during-hold ui-build`. A later hold needs its own name. A copy of
+the helper from before this setting doesn't know it, so land from a worktree that
+is up to date with `origin/main`.
+
 It squash-merges the PR pinned to the head it checked (a REST merge with
 `sha=`), so a push made meanwhile can't land unseen. The squash message is the PR
 title with `(#1234)` and a `*` bullet per commit message, with AI attribution
@@ -3449,6 +3469,14 @@ changes what that covers: two PRs can take the same protocol number, and
 section of the user guide that no page in `website/lib/docs.js` shows, stops the
 website deploying. Run that script after renaming a heading; it needs none of the
 website's packages.
+
+It must not define a Rust item twice either. Two PRs that each add the same
+method, function, type, field or enum variant merge without a conflict, are each
+right alone, and stop `main` compiling. `scripts/rust_items.py` tells such names
+from the text of the changed files, in a second or two; the refusal says where
+both stand. It leaves out what a `cfg` other than `cfg(test)` may drop, methods
+of generic types, and those whose type it can't tell from others of the same
+name. If it is wrong, pass `--allow-same-name`.
 
 Three more checks run on the whole merged tree, unpacked below `/var/tmp` for a
 few seconds, since a change to one file can make another's list wrong:
@@ -3756,6 +3784,11 @@ harness, it provides:
   steps script run under `set -e`; that happens only where shots were edited,
   never on the host. `raw/` holds the unedited originals, so never publish
   from it.
+- **Earlier shots are named.** A `--remote` task keeps its shots from one
+  `pair` to the next, so several steps files can fill one comparison. `pair`
+  ends by naming the pictures it took and those from before it, which may show
+  a revision that has changed since. `pair --together` first moves the earlier
+  ones to the task's `earlier/`, except those you edited.
 - **Identities at shot time.** The native app replaces deliverable account
   addresses with aliases in evidence sessions. The same task uses the same
   aliases across launches and sides that support redaction. Fixture addresses

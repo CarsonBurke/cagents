@@ -425,6 +425,23 @@ fn the_slow_parts_of_a_move_hold_nobody_up() {
     chat.assert_moved(response);
 }
 
+/// Its client has already waited for the original, so the new process gets the
+/// rest of that time, and any other conversation all of it.
+#[test]
+fn a_moved_conversation_opens_within_what_its_client_has_left() {
+    let chat = AccountMove::new(false);
+    let host = Arc::clone(&chat.host);
+    let (original, successor) = (chat.source.id, chat.replacement.id);
+    let (response, steps) = chat.run(move |step| {
+        if step == Reached::Confirming {
+            assert_eq!(opening_patience(&host, successor), OPENING_MOVED);
+            assert_eq!(opening_patience(&host, original), OPENING_SAVED);
+        }
+    });
+    assert_eq!(steps, STEPS);
+    chat.assert_moved(response);
+}
+
 /// Only the conversation that moves waits, also between its two processes.
 #[test]
 fn other_panes_take_input_at_every_step_of_a_move() {

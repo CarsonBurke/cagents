@@ -283,6 +283,43 @@ class Reading(GitHub):
             self.run_at(3, "success")
             self.assertEqual(stood(), {3: "success"})
 
+    def test_a_run_another_one_started_counts_for_the_commit_its_title_has(self):
+        def follows(number, conclusion, **more):
+            self.run_at(number, conclusion, event="workflow_run", head_sha=self.commits[4],
+                        display_title=f"Rust at {self.commits[number]}", **more)
+
+        follows(1, "success")
+        # Its commit didn't compile, so nothing was tested.
+        follows(2, "skipped")
+        follows(3, "failure")
+        self.job(3)
+        known = self.read()[0][RUST]
+        self.assertEqual((known["passed"], known["sha"]), (self.commits[1], self.commits[3]))
+        self.assertIn(f"failed at `{self.commits[3]}`", known["opening"])
+        self.assertEqual({sha: run["result"] for sha, run in github_runs.rust(self.state).items()},
+                         {self.commits[1]: "success", self.commits[3]: "failure"})
+        # One that has left the list by the time it ends.
+        follows(4, None, status="in_progress")
+        self.read()
+        follows(4, "success")
+        [run] = [run for run in self.runs if run["run_number"] == 4]
+        self.runs.remove(run)
+        self.answers = [[f"runs/{run['id']}", 200, {}, json.dumps(run)]]
+        self.assertEqual(self.read()[0][RUST]["passed"], self.commits[4])
+
+    def test_a_commits_newest_run_says_how_it_stands(self):
+        # `Rust compile` failed for want of a runner, ran again and passed.
+        here = {"event": "workflow_run", "head_sha": self.commits[1], "display_title": f"Rust at {self.commits[1]}"}
+        for older in ("skipped", "cancelled", "failure"):
+            for newest_first in (True, False):
+                with self.subTest(older=older, newest_first=newest_first):
+                    self.runs = []
+                    self.run_at(1, older, **here)
+                    self.run_at(2, "success", **here)
+                    self.runs.sort(key=lambda run: run["run_number"], reverse=newest_first)
+                    self.read()
+                    self.assertEqual(github_runs.rust(self.state), {self.commits[1]: {"number": 2, "result": "success"}})
+
     def test_a_cancelled_replaced_or_foreign_run_says_nothing(self):
         self.run_at(1, "failure")
         self.job(1)
@@ -527,7 +564,7 @@ Post job cleanup."""))
         self.assertIn("could not all be read", quiet())
 
     def test_the_files_no_rust_run_is_for_are_the_workflows_own(self):
-        listed = (ROOT / RUST).read_text().partition("paths-ignore:\n")[2]
+        listed = (ROOT / COMPILES).read_text().partition("paths-ignore:\n")[2]
         self.assertEqual(tuple(re.findall(r'^ +- "(.+)"\n', listed.partition("  # ")[0], re.MULTILINE)), github_runs.RUST_IGNORES)
 
     def test_a_log_without_a_verdict_blames_no_lane(self):
@@ -938,7 +975,8 @@ not ok 4 - a title
         for path, name in github_runs.WORKFLOWS.items():
             text = (ROOT / path).read_text()
             self.assertRegex(text, rf"(?m)^name: {re.escape(name)}$")
-            self.assertRegex(text, r"(?m)^  push:\n    branches:\n      - main$")
+            trigger = "workflow_run:\n    workflows:\n      - Rust compile\n    types:\n      - completed" if path == RUST else "push:"
+            self.assertRegex(text, rf"(?m)^  {trigger}\n    branches:\n      - main$")
 
 
 if __name__ == "__main__":
