@@ -3580,7 +3580,7 @@ impl Cagents {
         {
             self.save_snapshot();
         }
-        run_chat_command(target, dispatch, handle, saved)
+        run_chat_command(target, dispatch, handle, saved, self.carried.barrier())
     }
 
     /// Saves follow-ups on their way from `target` as such, where storage has

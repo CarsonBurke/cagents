@@ -275,6 +275,11 @@ impl Runtime {
 impl Cagents {
     /// Asks the draft's `/btw` question, beside whatever the conversation is
     /// doing. Nothing is queued: the answer does not wait for a turn.
+    ///
+    /// Unlike a message, it goes before its leaving the composer is on disk,
+    /// and nothing records it as on its way: no window after this one shows
+    /// its answer, so one opened after a kill does better to have it to ask
+    /// again.
     pub(super) fn ask_side_question(&mut self, target: Target) -> Task<Message> {
         let fresh_available = self.chat_offers_fresh_conversation(target.card);
         let starting = self.chat_start_refuses_sending(target.card);

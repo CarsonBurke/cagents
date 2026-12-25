@@ -3514,7 +3514,12 @@ impl Runtime {
     /// still shows; any later error or switching the draft to another
     /// provider replaces it.
     pub(in crate::app) fn missing_cli_provider(&self) -> Option<Provider> {
-        if self.start_blocked.is_some() {
+        if self.start_blocked.is_some()
+            || self.closed_elsewhere
+            || self.view_refused.is_some()
+            || self.capacity_refused()
+            || self.identity_refused()
+        {
             return None;
         }
         let (provider, message) = self.missing_cli_failure.as_ref()?;

@@ -4310,6 +4310,9 @@ impl Cagents {
                 if let Some(source) = self.sidebar_model.source_control.as_mut() {
                     source.relabel_history(&calendar);
                 }
+                for entry in self.inspector_sources.entries.values_mut() {
+                    entry.model.relabel_history(&calendar);
+                }
                 for card in self.cards.values_mut() {
                     if let CardRuntime::Chat(runtime) = card
                         && runtime.visible.load(Ordering::Relaxed)

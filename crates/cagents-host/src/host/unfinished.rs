@@ -57,6 +57,7 @@ use crate::{
             still_running,
         },
     },
+    daemon::holder_registry::Kind,
     model::TerminalId,
 };
 
@@ -1640,6 +1641,7 @@ pub(super) fn restored(host: &SharedHost) {
     let Some(unfinished) = host.services().unfinished() else {
         return;
     };
+    let returning = host.lifecycle().taking_up().still_returning(host);
     let state = host.lock().unwrap_or_else(PoisonError::into_inner);
     // A provider that ended while no daemon ran says itself what it lost,
     // and may have finished its work first.
@@ -1649,8 +1651,10 @@ pub(super) fn restored(host: &SharedHost) {
         }
     }
     unfinished.restored(|id| {
-        // A held agent only lacks its console: its provider still works.
+        // A held agent only lacks its console: its provider still works. So
+        // may one whose helper hasn't answered yet.
         state.held_agent(id).is_some()
+            || returning.contains(&(Kind::Native, id))
             || state.chats.get(&id).is_some_and(|record| {
                 let handle = record.handle();
                 !handle.is_ending() && !handle.is_read_only_history() && !handle.lost_helper()
