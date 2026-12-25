@@ -15,7 +15,7 @@ pub(super) use capacity::open_saved_history;
 mod codex_owners;
 mod commands;
 mod publish;
-mod trust;
+pub(super) mod trust;
 use publish::*;
 pub(in crate::host) use trust::mode_within_limits;
 mod account_recovery;

@@ -310,6 +310,8 @@ pub(super) struct SettingsSave {
     pub(super) reset_generation: Option<u64>,
     /// The copy the settings a pending reset replaces are kept in.
     pub(super) kept_copy: Option<PathBuf>,
+    /// Whether a reset leaves which projects chats trust as the file has it.
+    pub(super) keeps_trust: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -356,8 +358,13 @@ impl SettingsSave {
             .reset_generation
             .filter(|generation| *generation > already_saved)
         {
-            settings::reset(&self.path, &self.desired, self.kept_copy.as_deref())
-                .map(|kept| Some(SettingsReset { generation, kept }))
+            settings::reset(
+                &self.path,
+                &self.desired,
+                self.kept_copy.as_deref(),
+                self.keeps_trust,
+            )
+            .map(|kept| Some(SettingsReset { generation, kept }))
         } else {
             let base = lane.as_ref().map_or(&self.base, |saved| &saved.settings);
             let explicit =

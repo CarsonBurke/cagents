@@ -275,11 +275,13 @@ impl Cagents {
     }
 
     /// Reads the settings' list of projects where it no longer says what the
-    /// person chose, while the settings are open.
+    /// person chose, while the settings are open. In a device's window they
+    /// list the device's.
     pub(in crate::app) fn refresh_project_trust_answers(&mut self) -> Task<Message> {
-        if self
-            .utility_card(&crate::model::CardKind::Settings)
-            .is_none()
+        if self.settings_ui.device_trust.is_some()
+            || self
+                .utility_card(&crate::model::CardKind::Settings)
+                .is_none()
         {
             return Task::none();
         }
@@ -330,6 +332,11 @@ impl Cagents {
         Some(question.view(runtime.target, self.project_trust_name(&question.project)))
     }
 
+    /// What the settings call the project recorded under `project`.
+    pub(in crate::app) fn trust_row_name(&self, project: &Path) -> String {
+        row_name(&self.workspace_model.projects, project)
+    }
+
     /// What the sidebar calls the project recorded under `project`.
     fn project_trust_name(&self, project: &Path) -> String {
         listed_name(&self.workspace_model.projects, project)
@@ -350,6 +357,21 @@ fn listed_name(projects: &[crate::workspace_model::ModelProject], project: &Path
         )
 }
 
+fn row_name(projects: &[crate::workspace_model::ModelProject], project: &Path) -> String {
+    let name = listed_name(projects, project);
+    // Its main folder, where it has one, isn't trusted along with it:
+    // Git's own files don't lead there from the repository.
+    let apart = crate::workspace_model::primary_checkout(project) == project
+        && projects.iter().any(|listed| {
+            listed.repository == project && listed.kind == crate::model::ProjectKind::Git
+        });
+    if apart {
+        format!("{name} (worktrees only)")
+    } else {
+        name
+    }
+}
+
 /// `projects`, those the person added, with whether their chats trust each,
 /// and the folders they answered for that belong to none of these.
 fn listed_projects(
@@ -357,39 +379,27 @@ fn listed_projects(
     settings: &AppSettings,
 ) -> Vec<cagents_ui_settings::ProjectAnswer> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let answer = |folder: &Path, name: String| {
+    let answer = |folder: &Path| {
         let (trusted, off_with) =
             project_trust::listed(folder, projects, home.as_deref(), settings);
         cagents_ui_settings::ProjectAnswer {
             project: folder.to_string_lossy().into_owned(),
-            name,
+            name: row_name(projects, folder),
             trusted,
             off_with: off_with.map(|folder| project_trust::shown(&folder)),
         }
     };
-    let mut answers: Vec<_> = projects
-        .iter()
-        .map(|project| {
-            // Its main folder, where it has one, isn't trusted along with it:
-            // Git's own files don't lead there from the repository.
-            let apart = project.kind == crate::model::ProjectKind::Git
-                && crate::workspace_model::primary_checkout(&project.repository)
-                    == project.repository;
-            let name = if apart {
-                format!("{} (worktrees only)", project.name)
-            } else {
-                project.name.clone()
-            };
-            answer(&project.repository, name)
-        })
-        .collect();
     let folders = settings
         .project_trust
         .keys()
         .map(Path::new)
-        .filter(|folder| !projects.iter().any(|project| project.repository == *folder))
-        .map(|folder| answer(folder, listed_name(projects, folder)));
-    answers.extend(folders);
+        .filter(|folder| !projects.iter().any(|project| project.repository == *folder));
+    let mut answers: Vec<_> = projects
+        .iter()
+        .map(|project| project.repository.as_path())
+        .chain(folders)
+        .map(answer)
+        .collect();
     answers.sort_by(|a, b| {
         (a.name.to_lowercase(), &a.project).cmp(&(b.name.to_lowercase(), &b.project))
     });
