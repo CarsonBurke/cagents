@@ -15,7 +15,6 @@ import dev.cagents.mobile.protocol.Activity
 import dev.cagents.mobile.protocol.AgentStanding
 import dev.cagents.mobile.protocol.ConversationState
 import dev.cagents.mobile.protocol.DeliveryKind
-import dev.cagents.mobile.protocol.DeliveryKind
 import dev.cagents.mobile.protocol.FileChange
 import dev.cagents.mobile.protocol.Item
 import dev.cagents.mobile.protocol.ItemBody
