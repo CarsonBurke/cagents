@@ -2103,9 +2103,9 @@ impl Cagents {
             // Pressing the Previous or Next button blurs the search field;
             // the keyboard goes back to it, so Enter keeps stepping through
             // matches instead of reaching the composer and sending the draft.
-            Action::FindNext(target, forward) => {
+            Action::FindNext(target, back) => {
                 return Task::batch([
-                    self.find_step(target, forward),
+                    self.find_step(target, back),
                     iced::widget::operation::focus(card_control_id(target.card, "chat-find"))
                         .map(cosmic::Action::App),
                 ]);
