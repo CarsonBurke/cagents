@@ -156,16 +156,20 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 }
             }
             let branch = journal.request.branch.full_ref();
-            if journal.state == WorktreeOperationState::OutcomeUnknown
-                && fs::symlink_metadata(&path).is_ok()
+            // Settling says what is there only once it had the lease, so
+            // nothing is making that folder any more.
+            if let Some(WorktreeCreationOutcome::OutcomeUnknown { residual, .. }) = &journal.outcome
+                && journal.base_oid.is_some()
+                && residual.registered_worktree.is_none()
+                && residual.destination != DestinationResidualState::Absent
                 && !records.iter().any(|record| {
                     record.path == path || record.branch.as_deref() == Some(branch.as_str())
                 })
             {
                 return Ok(Some(format!(
-                    "An interrupted checkout left the folder {}, which Git doesn't know as a \
-                     worktree, so it was kept. Move it elsewhere, or delete it if you need nothing \
-                     in it, then check the pull request out again.",
+                    "The folder {} is where an interrupted checkout was making its worktree, but Git \
+                     doesn't know it as one, so it was kept. Move it elsewhere, or delete it if you \
+                     need nothing in it, then check the pull request out again.",
                     path.display()
                 )));
             }
@@ -220,9 +224,28 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                  --force\" with that folder in a terminal and check the pull request out again."
             )
         };
+        let gone = matches!(
+            fs::symlink_metadata(path),
+            Err(error) if error.kind() == io::ErrorKind::NotFound
+        );
         let mut lock = match self.abandoned_worktree_lock(store, repository, path, cancellation)? {
             Ok(lock) => lock,
-            Err(_) => return Ok(Some(unfinished())),
+            Err(_) if gone => {
+                return Ok(Some(format!(
+                    "The worktree that an interrupted checkout made at {place} is gone, but Git \
+                     still keeps it locked. If you moved that folder, move it back. If you deleted \
+                     it, run \"git worktree remove --force --force\" with that folder in a \
+                     terminal. Then check the pull request out again."
+                )));
+            }
+            Err(_) => {
+                return Ok(Some(format!(
+                    "An interrupted checkout left the worktree at {place} locked, and it isn't \
+                     certain that nothing works on it any more, so it was kept as it is. If \
+                     nothing does, run \"git worktree unlock\" with that folder in a terminal and \
+                     check the pull request out again."
+                )));
+            }
         };
         // Git writes the files first and then moves the index into place.
         let state = |name: &str| fs::symlink_metadata(lock.admin.path().join(name));

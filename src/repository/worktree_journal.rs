@@ -1405,7 +1405,9 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 format!("Created with warning: {}", journal.detail)
             };
         } else if residual.registered_worktree.is_none()
-            && residual.destination == DestinationResidualState::Absent
+            // Without a base this creation never came to make a folder either.
+            && (residual.destination == DestinationResidualState::Absent
+                || journal.base_oid.is_none())
             && (!residual.branch_exists || self.branch_holds_nothing_new(journal))
         {
             // Without a base this creation never came to touch the branch.
