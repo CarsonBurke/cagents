@@ -1,4 +1,4 @@
-use super::super::tests::{card, hosted_agent_context};
+use super::super::tests::card;
 use super::*;
 use cagents::{
     work::Worktree,
@@ -176,8 +176,15 @@ fn what_would_fail_alike_ends_the_run() {
     let broken = || std::io::Error::from(std::io::ErrorKind::BrokenPipe);
     let lost = ControlError::Frame(cagents::terminal_ipc::FrameError::Io(broken()));
     assert!(ends(&lost));
-    assert_eq!(unanswered(lost).kind, "work_removal_unanswered");
+    assert_eq!(unanswered(lost, None).kind, "work_removal_unanswered");
     assert!(ends(&ControlError::Connect(broken())));
+}
+
+fn ran(project: Option<&str>) -> Ran<'_> {
+    Ran {
+        program: "cagents",
+        project,
+    }
 }
 
 fn removed(plan: &RemovalPlan) -> Removed {
@@ -212,13 +219,98 @@ fn one_refused_removal_leaves_the_others_to_go() {
     let (tried, cleared) = run("b", false);
     assert_eq!(tried, ["a", "b", "c"]);
     assert_eq!(cleared.removed.len(), 2);
-    let human = cleared_human(&Sorted::default(), &cleared, "cagents", true);
+    let human = cleared_human(&Sorted::default(), &cleared, ran(None), true);
     assert_eq!(
         human,
         "Removed 2 worktrees.\n\n\
          1 worktree couldn't be removed:\n  b: The worktree changed\n\
          Run `cagents work rm --landed --dry-run` to see what is left."
     );
+}
+
+#[test]
+fn commits_that_were_moved_away_from_are_said_to_be_kept() {
+    let (_, mut cleared) = run("none", false);
+    cleared.removed[1].snapshot = Some(cagents::worktree_content::Snapshot {
+        refname: "refs/cagents/snapshots/1-abc".into(),
+        oid: "abc".into(),
+    });
+    assert_eq!(
+        cleared_human(&Sorted::default(), &cleared, ran(None), true),
+        "Removed 3 worktrees.\n\n\
+         Commits that 1 worktree had moved away from are kept. \
+         `cagents work snapshots` lists where."
+    );
+}
+
+#[test]
+fn follow_up_commands_carry_the_named_project() {
+    let (_, mut cleared) = run("b", false);
+    cleared.removed[0].snapshot = Some(cagents::worktree_content::Snapshot {
+        refname: "refs/cagents/snapshots/1-abc".into(),
+        oid: "abc".into(),
+    });
+
+    for (project, expected_flag) in [
+        (None, ""),
+        (Some("repo"), " --project repo"),
+        (Some("my repo"), " --project 'my repo'"),
+        (Some("-repo"), " --project=-repo"),
+        (Some("-my repo"), " --project='-my repo'"),
+    ] {
+        let rendered = output(&Sorted::default(), &cleared, Some(ran(project)), true);
+        assert_eq!(
+            rendered.human,
+            format!(
+                "Removed 2 worktrees.\n\n\
+                 Commits that 1 worktree had moved away from are kept. \
+                 `cagents work snapshots{expected_flag}` lists where.\n\n\
+                 1 worktree couldn't be removed:\n  b: The worktree changed\n\
+                 Run `cagents work rm --landed{expected_flag} --dry-run` to see what is left."
+            )
+        );
+    }
+
+    let remote = cleared_human(
+        &Sorted::default(),
+        &cleared,
+        Ran {
+            program: "cagents --device fw16",
+            project: Some("-my repo"),
+        },
+        true,
+    );
+    assert!(
+        remote.contains("`cagents --device fw16 work snapshots --project='-my repo'` lists where."),
+        "{remote}"
+    );
+    assert!(
+        remote.ends_with(
+            "Run `cagents --device fw16 work rm --landed --project='-my repo' --dry-run` to see what is left."
+        ),
+        "{remote}"
+    );
+
+    let program = super::super::super::format::program();
+    for (project, expected_flag) in [
+        (None, ""),
+        (Some("my repo"), " --project 'my repo'"),
+        (Some("-repo"), " --project=-repo"),
+        (Some("-my repo"), " --project='-my repo'"),
+    ] {
+        let broken = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+        let lost = ControlError::Frame(cagents::terminal_ipc::FrameError::Io(broken));
+        let error = unanswered(lost, project);
+        assert_eq!(error.kind, "work_removal_unanswered");
+        assert!(
+            error.message.ends_with(&format!(
+                "Check `{program} work list{expected_flag}` and look for saved changes in \
+                 `{program} work snapshots{expected_flag}`."
+            )),
+            "{}",
+            error.message
+        );
+    }
 }
 
 /// The reasons are only pointed to where they weren't shown.
@@ -232,7 +324,7 @@ fn what_stays_is_explained_once() {
             reason: "it holds ignored files: .env".into(),
         }],
     };
-    let human = |explained| cleared_human(&sorted, &Cleared::default(), "cagents", explained);
+    let human = |explained| cleared_human(&sorted, &Cleared::default(), ran(None), explained);
     assert!(human(true).ends_with("1 more landed but stays."));
     assert!(human(false).ends_with("1 more landed but stays; --dry-run says why."));
 }
@@ -250,7 +342,7 @@ fn a_removal_that_ends_the_run_leaves_the_rest_untried() {
             .collect::<Vec<_>>(),
         [("b", "The worktree changed")]
     );
-    let output = output(&Sorted::default(), &cleared, Some("cagents"), true);
+    let output = output(&Sorted::default(), &cleared, Some(ran(None)), true);
     assert_eq!(output.data["untried"][0]["item"], "c");
     assert_eq!(
         output.human,
@@ -293,6 +385,10 @@ fn landed_takes_no_card_and_no_way_to_lose_work() {
             .is_ok()
     };
     assert!(parse(&["--landed", "--dry-run"]));
+    assert!(parse(&["--landed", "--project", "repo", "--dry-run"]));
+    assert!(parse(&["--landed", "--project=-repo", "--dry-run"]));
+    assert!(parse(&["--landed", "--project=-my repo", "--dry-run"]));
+    assert!(!parse(&["--landed", "--project", "-repo", "--dry-run"]));
     assert!(parse(&["--landed", "--yes", "--delete-branch"]));
     assert!(parse(&["fix/login", "--yes"]));
     assert!(!parse(&[]));
@@ -305,32 +401,4 @@ fn landed_takes_no_card_and_no_way_to_lose_work() {
     ] {
         assert!(!parse(&["--landed", refused]), "{refused}");
     }
-}
-
-/// An agent is told before the project is even looked up, not after its
-/// worktrees were checked for minutes.
-#[test]
-fn an_agent_is_refused_before_any_check() {
-    use clap::Parser;
-    let cli = super::super::super::Cli::try_parse_from([
-        "cagents",
-        "work",
-        "rm",
-        "--landed",
-        "--yes",
-        "--project",
-        "/nonexistent/project",
-    ])
-    .unwrap();
-    let super::super::super::TopCommand::Work {
-        command: Some(command),
-        ..
-    } = cli.command
-    else {
-        panic!("a work command");
-    };
-    let refused = super::super::execute_with_context(command, &hosted_agent_context())
-        .err()
-        .unwrap();
-    assert_eq!(refused.kind, "work_removal_user_only");
 }

@@ -1012,6 +1012,37 @@ pub(super) fn press_named<'a>(
     Some(messages)
 }
 
+/// A file that isn't opened over another says what that one still needs, for
+/// as long as it does.
+#[test]
+fn a_file_kept_open_says_what_it_waits_for() {
+    use crate::repository_widget::RepositoryRuntime;
+
+    let card = crate::model::CardId::new();
+    let (mut state, _) = state();
+    open_with(
+        &mut state,
+        loaded(vec![entry("a.rs", ChangeKind::Modified)], vec![]),
+    );
+    drop(state.take_effects());
+    let (mut runtime, saved) = RepositoryRuntime::post_persist_failure_fixture(card);
+    let _ = state.apply_action(card, Action::SelectFile(path("a.rs")), &mut runtime);
+    assert_eq!(state.notice.as_deref(), Some(EDITS_SAVING));
+    drop(runtime.update(saved));
+    drop(state.changes_read(card, &runtime));
+    assert_eq!(state.notice.as_deref(), Some(SAVE_UNCONFIRMED));
+
+    drop(state.changes_read(card, &RepositoryRuntime::dirty_fixture(card)));
+    assert_eq!(state.notice.as_deref(), Some(UNSAVED_EDITS));
+    let (saved, _) = RepositoryRuntime::open_fixture(card, "notes.txt", "saved\n");
+    drop(state.changes_read(card, &saved));
+    assert_eq!(state.notice, None);
+
+    state.notice = Some("Comment posted to GitHub.".into());
+    drop(state.changes_read(card, &saved));
+    assert!(state.notice.is_some(), "it is about something else");
+}
+
 /// Every read that fails says why and offers Try again that repeats
 /// that read, except while GitHub's pacing holds reads, which resume on
 /// their own; a review read again successfully drops the failure.
@@ -1714,7 +1745,7 @@ fn request_only_rows_count_toward_the_matching_caption() {
     assert!(
         texts
             .iter()
-            .any(|text| text.contains("#3 · writer-3 · Review re-requested")),
+            .any(|text| text.contains("#3 · writer-3 · Draft · Review re-requested")),
         "{texts:?}"
     );
     let rows = state.request_only_rows();
@@ -1837,6 +1868,28 @@ fn repository_search_adds_to_local_matches_and_clearing_keeps_loaded_depth() {
     state.browser_viewport.scroll_to(300.0);
     drop(state.update(Action::BrowserQuery("  ".into())));
     assert_eq!(state.browser_viewport.offset(), 300.0);
+}
+
+#[test]
+fn a_pull_request_search_with_text_can_be_cleared_in_its_field() {
+    use crate::ui_controls::accessibility_probe::press_field_end;
+    let (mut state, _) = state();
+    drop(state.set_source(Some(ReviewSource {
+        repository: target(1).repository,
+        worktree: "/repo".into(),
+    })));
+    let press = |state: &State, modal_open: bool| {
+        press_field_end(|| state.browser(modal_open), "Search title, #123, @author")
+    };
+    assert!(press(&state, false).is_empty(), "there is nothing to clear");
+
+    drop(state.update(Action::BrowserQuery("login".into())));
+    assert!(press(&state, true).is_empty());
+    let pressed = press(&state, false);
+    assert!(
+        matches!(pressed.as_slice(), [Action::BrowserQuery(query)] if query.is_empty()),
+        "{pressed:?}"
+    );
 }
 
 #[test]
@@ -2246,6 +2299,115 @@ fn browser_credential_scoped_observation_extends_state_without_extending_checks(
     assert_eq!(state.browser_matches()[0].read_at, browser_read.at_unix_ms);
 }
 
+#[test]
+fn review_load_publishes_observed_read_when_reader_is_known() {
+    use crate::work::Read;
+
+    let (mut state, _) = state();
+    drop(state.update(Action::Open(target(7))));
+
+    // Without a known local credential digest (e.g., remote device or
+    // credential switch), Action::Loaded does not publish an observation.
+    let mut remote = loaded(Vec::new(), Vec::new());
+    remote.pull_request = pull_request(7);
+    remote.reader = None;
+    state.load_asked_ms = 1_000;
+    finish_load(&mut state, remote);
+    assert!(state.take_observed_reads().is_empty());
+
+    // A local credential-scoped load publishes the fresh PR metadata (such as
+    // a new head or MERGED state) so the shell can propagate it across panes.
+    let expected = Read::new("me", 2_500);
+    drop(state.update(Action::Refresh));
+    state.load_asked_ms = expected.at_unix_ms;
+    let mut fresh = loaded(Vec::new(), Vec::new());
+    fresh.pull_request = pull_request(7);
+    fresh.pull_request.state = RemoteValue("MERGED".into());
+    fresh.pull_request.head_ref_oid = "d".repeat(40);
+    fresh.pull_request.updated_at = "2026-01-01T00:05:00Z".into();
+    fresh.reader = Some(expected.reader);
+    finish_load(&mut state, fresh);
+
+    let observed = state.take_observed_reads();
+    assert_eq!(observed.len(), 1);
+    let (pr, read) = &observed[0];
+    assert_eq!(pr.number, 7);
+    assert_eq!(pr.state.0, "MERGED");
+    assert_eq!(pr.head_ref_oid, "d".repeat(40));
+    assert_eq!(
+        *read,
+        Some(Read {
+            at_unix_ms: expected.at_unix_ms,
+            reader: expected.reader,
+            checks_at_unix_ms: 0,
+        })
+    );
+    assert!(state.take_observed_reads().is_empty());
+}
+
+#[test]
+fn show_pull_requests_updates_open_target_lifecycle_without_moving_head_or_unmerging() {
+    use crate::pull_request_observations::Observations;
+    use crate::work::Read;
+
+    let mut state = state().0.with_merging();
+    drop(state.update(Action::Open(target(7))));
+    let mine = Read::new("me", 1_000);
+    let other = Read::new("other", 5_000);
+    state.load_asked_ms = mine.at_unix_ms;
+    let mut initial = loaded(Vec::new(), Vec::new());
+    initial.pull_request = pull_request(7);
+    initial.reader = Some(mine.reader);
+    finish_load(&mut state, initial);
+    drop(state.take_observed_reads());
+    state.cache_dirty = false;
+    assert_eq!(state.target().unwrap().pull_request.state.0, "OPEN");
+    assert!(state.merge_control(false).is_some());
+
+    // Different credentials cannot update the open review target.
+    let mut other_pr = pull_request(7);
+    other_pr.state = RemoteValue("CLOSED".into());
+    other_pr.updated_at = "2026-01-01T00:10:00Z".into();
+    let mut other_seen = Observations::default();
+    assert!(other_seen.take_listed([(&other_pr, Some(other))]));
+    state.show_pull_requests(&Arc::new(other_seen));
+    assert_eq!(state.target().unwrap().pull_request.state.0, "OPEN");
+    assert!(state.merge_control(false).is_some());
+    assert!(!state.cache_dirty);
+
+    // Same credentials with newer lifecycle metadata update title, draft, and
+    // state, while keeping head_ref_oid anchored to the loaded diff.
+    let mut newer_pr = pull_request(7);
+    newer_pr.title = "Renamed elsewhere".into();
+    newer_pr.state = RemoteValue("MERGED".into());
+    newer_pr.is_draft = true;
+    newer_pr.head_ref_oid = "e".repeat(40);
+    newer_pr.updated_at = "2026-01-01T00:05:00Z".into();
+    let mut seen = Observations::default();
+    assert!(seen.take_listed([(&newer_pr, Some(Read::new("me", 3_000)))]));
+    state.show_pull_requests(&Arc::new(seen));
+    let shown = &state.target().unwrap().pull_request;
+    assert_eq!(shown.title, "Renamed elsewhere");
+    assert_eq!(shown.state.0, "MERGED");
+    assert!(shown.is_draft);
+    assert_eq!(
+        shown.head_ref_oid,
+        "a".repeat(40),
+        "head_ref_oid stays tied to the loaded diff until refreshed"
+    );
+    assert!(state.merge_control(false).is_none());
+    assert!(state.cache_dirty);
+
+    // A stale same-second OPEN observation must never un-merge a MERGED target.
+    let mut stale_open = pull_request(7);
+    stale_open.state = RemoteValue("OPEN".into());
+    stale_open.updated_at = "2026-01-01T00:05:00Z".into();
+    let mut stale_seen = Observations::default();
+    assert!(stale_seen.take_listed([(&stale_open, Some(Read::new("me", 9_000)))]));
+    state.show_pull_requests(&Arc::new(stale_seen));
+    assert_eq!(state.target().unwrap().pull_request.state.0, "MERGED");
+}
+
 /// A pull request opened by its number has the pane from the moment it is
 /// asked for: its number shows while it is looked up, not the list it may
 /// not be on. Asked for again it keeps its place, and is read again if it
@@ -2576,7 +2738,12 @@ fn folded_review_folder_hides_only_its_descendants_and_keeps_marks() {
         .iter()
         .position(|row| row.path == RepoPath::parse("src").unwrap())
         .unwrap();
-    assert_eq!(tallies[src], (1, 2, 0));
+    let tally = Tally {
+        viewed: 1,
+        total: 2,
+        ..Tally::default()
+    };
+    assert_eq!(tallies[src], tally);
 }
 
 #[test]
@@ -2599,7 +2766,12 @@ fn directory_marks_tally_their_files() {
         .iter()
         .position(|row| row.file.is_none() && row.path == path("src"))
         .unwrap();
-    assert_eq!(tallies[src], (1, 2, 0));
+    let tally = Tally {
+        viewed: 1,
+        total: 2,
+        ..Tally::default()
+    };
+    assert_eq!(tallies[src], tally);
     assert_eq!(CheckState::of(1, 2), CheckState::Mixed);
     assert_eq!(state.files_under(&path("src")).len(), 2);
     assert_eq!(state.progress(), (1, 3));
@@ -2737,6 +2909,93 @@ fn a_viewed_mark_says_what_it_is_of_and_how_much_of_it_was_viewed() {
             ),
         ]
     );
+}
+
+/// Up and Down go from row to row, past the marks inside them, and Enter
+/// answers for the row reached.
+#[test]
+fn arrows_move_between_the_files_of_a_pull_request() {
+    use cosmic::iced::{
+        Event, Rectangle, Size,
+        advanced::{
+            Layout, Shell, clipboard, layout, mouse,
+            widget::{Tree, operation::Outcome},
+        },
+        futures::{FutureExt, StreamExt},
+        keyboard::{self, key::Named},
+        runtime,
+    };
+
+    let (mut state, _) = state();
+    let names = ["src/a.rs", "src/b.rs", "top.rs"];
+    open_with(
+        &mut state,
+        loaded(
+            names.map(|name| entry(name, ChangeKind::Modified)).into(),
+            Vec::new(),
+        ),
+    );
+    drop(state.update(Action::SelectFile(path("src/a.rs"))));
+    let focus = state.focus_file_row::<()>().expect("its row is listed");
+
+    let mut list = state.file_scrollable(false, 600.0, None);
+    let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut tree = Tree::new(list.as_widget());
+    let bounds = Rectangle::with_size(Size::new(320.0, 600.0));
+    let node = list.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, bounds.size()),
+    );
+    let asked = runtime::task::into_stream(focus)
+        .and_then(|mut actions| actions.next().now_or_never().flatten());
+    let Some(runtime::Action::Widget(mut operation)) = asked else {
+        panic!("the row takes the keyboard at once");
+    };
+    loop {
+        list.as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut *operation);
+        match operation.finish() {
+            Outcome::Chain(next) => operation = next,
+            _ => break,
+        }
+    }
+
+    let mut press = |named: Named| {
+        let key = keyboard::Key::Named(named);
+        let event = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        });
+        let mut published = Vec::new();
+        list.as_widget_mut().update(
+            &mut tree,
+            &event,
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut published),
+            &bounds,
+        );
+        published.into_iter().find_map(|action| match action {
+            Action::SelectFile(path) => Some(format!("open {}", path.display())),
+            Action::ToggleDirectory(path) => Some(format!("fold {}", path.display())),
+            _ => None,
+        })
+    };
+    assert_eq!(press(Named::Enter).as_deref(), Some("open src/a.rs"));
+    assert_eq!(press(Named::ArrowDown), None);
+    assert_eq!(press(Named::Enter).as_deref(), Some("open src/b.rs"));
+    assert_eq!(press(Named::Home), None);
+    assert_eq!(press(Named::Enter).as_deref(), Some("fold src"));
 }
 
 #[test]
@@ -3122,6 +3381,229 @@ async fn the_last_viewed_press_is_sent_after_leaving() {
     }
 }
 
+/// A review of its own host, whose pacing no other test changes, with a read
+/// under way.
+fn reading(host: &str, files: &[&str]) -> (State, Loaded) {
+    let (mut state, _) = state();
+    let mut target = target(1);
+    target.repository = GitHubRepoKey::new(host, None, "o", "r").unwrap();
+    let answer = loaded(
+        files
+            .iter()
+            .map(|name| entry(name, ChangeKind::Modified))
+            .collect(),
+        files.iter().map(|name| remote_file(name, false)).collect(),
+    );
+    drop(state.update(Action::Open(target)));
+    (state, answer)
+}
+
+/// Reads the review again as the timer does, and has GitHub answer `answer`.
+fn read_when_due(state: &mut State, answer: Loaded) {
+    let due = state.last_refresh.unwrap() + REVIEW_REFRESH_INTERVAL;
+    let load = state.load_generation;
+    drop(state.update(Action::RefreshIfDue(due)));
+    assert_eq!(state.load_generation, load + 1, "the timed read starts");
+    finish_load(state, answer);
+}
+
+/// Fetching a large repository takes longer than GitHub's own answers may.
+#[test]
+fn a_review_that_takes_a_while_to_load_is_waited_for() {
+    let (mut state, answer) = reading("slow-review-load.invalid", &["a.rs"]);
+    let started = state.load_started.unwrap();
+    let load = state.load_generation;
+    let first = state.cancellation.clone();
+    let late = started + crate::live_read::ABANDON_AFTER + Duration::from_secs(1);
+    drop(state.update(Action::RefreshIfDue(late)));
+    assert_eq!(state.load, LoadState::Loading);
+    assert_eq!(state.load_generation, load);
+    assert!(!first.is_cancelled());
+    assert!(element_texts(state.notice(false)).is_empty());
+    assert_eq!(state.progress_label(), "Loading files");
+    finish_load(&mut state, answer);
+    assert_eq!(state.load, LoadState::Ready);
+    assert_eq!(state.files.len(), 1);
+
+    // A read from before the computer slept is replaced, and leaving ends it.
+    drop(state.update(Action::Refresh));
+    let load = state.load_generation;
+    let asleep = state.cancellation.clone();
+    state.load_started = Some(Instant::now() - crate::live_read::ABANDON_AFTER);
+    drop(state.update(Action::CatchUp));
+    assert!(asleep.is_cancelled());
+    assert!(state.refreshing);
+    assert!(state.load_generation > load);
+    let left = state.cancellation.clone();
+    drop(state.update(Action::Close));
+    assert!(left.is_cancelled());
+}
+
+/// The next read waits its turn from the end of a slow one.
+#[test]
+fn a_slow_read_is_not_followed_by_another_at_once() {
+    let (mut state, answer) = reading("slow-read-turn.invalid", &["a.rs"]);
+    let asked = Instant::now() - 2 * REVIEW_REFRESH_INTERVAL;
+    state.last_refresh = Some(asked);
+    state.load_started = Some(asked);
+    assert!(state.is_reading());
+    finish_load(&mut state, answer);
+    assert!(!state.is_reading());
+    assert!(!state.review_refresh_due(Instant::now()));
+    assert!(state.review_refresh_due(Instant::now() + REVIEW_REFRESH_INTERVAL));
+}
+
+/// Why a press failed goes once what it asked for is so all the same, and a
+/// read that fails in the background doesn't take its place.
+#[test]
+fn why_a_mark_failed_goes_once_github_has_it() {
+    let (mut state, answer) = reading("kept-mark-answered.invalid", &["a.rs"]);
+    finish_load(&mut state, answer.clone());
+    drop(state.update(Action::ToggleViewed(path("a.rs"))));
+    let refused = ViewedOutcome::NotApplied("GitHub refused.".into());
+    let refused = viewed_answer(&state, vec![(path("a.rs"), true, refused)]);
+    drop(state.update(refused));
+    let failed = state.notice.clone();
+    assert!(failed.is_some());
+    read_when_due(&mut state, answer.clone());
+    drop(
+        state.update(Action::Discussion(discussion_ui::Action::Loaded {
+            generation: state.generation,
+            load: state.load_generation,
+            result: Err("The connection was lost.".into()),
+        })),
+    );
+    assert_eq!(state.notice, failed);
+
+    let mut marked = answer;
+    marked.files.files = vec![remote_file("a.rs", true)];
+    read_when_due(&mut state, marked);
+    assert_eq!(state.notice, None);
+}
+
+/// Reads in the background don't take away why something pressed failed.
+#[test]
+fn why_a_press_failed_stays_until_it_is_dismissed_or_pressed_again() {
+    let (mut state, answer) = reading("kept-press-notice.invalid", &["a.rs", "b.rs"]);
+    finish_load(&mut state, answer.clone());
+
+    state.report_checkout_error("No space left.".into());
+    let failed = "Could not prepare PR checkout. No space left.";
+    for _ in 0..2 {
+        read_when_due(&mut state, answer.clone());
+        assert_eq!(state.notice.as_deref(), Some(failed));
+    }
+    drop(state.update(Action::ToggleViewed(path("b.rs"))));
+    let applied = viewed_answer(&state, vec![(path("b.rs"), true, ViewedOutcome::Applied)]);
+    drop(state.update(applied));
+    assert_eq!(
+        state.notice.as_deref(),
+        Some(failed),
+        "a mark is another matter"
+    );
+    drop(state.update(Action::DismissNotice));
+    assert!(state.notice.is_none());
+    state.report_checkout_error("No space left.".into());
+    drop(state.update(Action::Checkout));
+    assert!(state.notice.is_none(), "it is tried again");
+
+    drop(state.update(Action::ToggleViewed(path("a.rs"))));
+    let refused = ViewedOutcome::NotApplied("GitHub refused.".into());
+    let refused = viewed_answer(&state, vec![(path("a.rs"), true, refused)]);
+    drop(state.update(refused));
+    read_when_due(&mut state, answer.clone());
+    assert_eq!(
+        state.notice.as_deref(),
+        Some("Could not mark a.rs as viewed. GitHub refused.")
+    );
+    drop(state.update(Action::ToggleViewed(path("b.rs"))));
+    assert!(state.notice.is_some(), "another file's mark");
+    drop(state.update(Action::ToggleViewed(path("a.rs"))));
+    assert!(state.notice.is_none(), "marked again");
+
+    // What a read does answer goes with it.
+    let unconfirmed = ViewedOutcome::Unknown("Connection lost.".into());
+    let lost = viewed_answer(&state, vec![(path("a.rs"), true, unconfirmed)]);
+    drop(state.update(lost));
+    assert!(state.notice.is_some());
+    read_when_due(&mut state, answer);
+    assert!(state.notice.is_none());
+}
+
+/// The base branch moving on by itself leaves what was compared as it was.
+/// Another base for the pull request can compare something else.
+#[tokio::test]
+async fn marks_are_sent_unless_the_changes_start_from_another_commit() {
+    use cosmic::iced::futures::StreamExt;
+    for (merge_base, sent) in [("c", true), ("e", false)] {
+        let (_dir, mut state, api) = viewed_folder_fixture(true);
+        api.context.lock().unwrap().as_mut().unwrap().base_oid = "d".repeat(40);
+        *api.merge_base.lock().unwrap() = Some(merge_base.repeat(40));
+        let name = "folder/file-000.rs";
+        let task = state.update(Action::ToggleViewed(path(name)));
+        let mut stream = iced::runtime::task::into_stream(task).unwrap();
+        while let Some(action) = stream.next().await {
+            if let iced::runtime::Action::Output(action) = action {
+                drop(state.update(action));
+            }
+        }
+        assert_eq!(api.viewed.lock().unwrap().len(), usize::from(sent));
+        assert_eq!(state.files[0].viewed, sent);
+        assert_eq!(state.files[0].sync, ViewedSync::Settled);
+        assert_eq!(state.notice.is_none(), sent, "{:?}", state.notice);
+    }
+}
+
+#[test]
+fn marks_on_their_way_outlast_the_base_branch_moving_on_but_not_another_revision() {
+    let (mut state, mut answer) = reading("moved-base-marks.invalid", &["a.rs", "b.rs"]);
+    finish_load(&mut state, answer.clone());
+    drop(state.update(Action::ToggleViewed(path("a.rs"))));
+    drop(state.take_effects());
+    let sending = state.viewed.clone();
+
+    answer.context.base_oid = "d".repeat(40);
+    answer.range.base_tip = Oid::parse("d".repeat(40)).unwrap();
+    finish_load(&mut state, answer.clone());
+    assert_eq!(state.viewed.id(), sending.id());
+    assert!(!sending.is_cancelled());
+    assert!(state.files[0].viewed);
+    assert_eq!(state.files[0].sync, ViewedSync::Pending);
+
+    answer.range.merge_base = Oid::parse("e".repeat(40)).unwrap();
+    finish_load(&mut state, answer);
+    assert!(sending.is_cancelled());
+    assert!(!state.files[0].viewed);
+    drop(state.update(Action::ViewedApplied {
+        sending: sending.id(),
+        number: 1,
+        results: vec![(
+            path("a.rs"),
+            true,
+            ViewedOutcome::NotApplied("It changed.".into()),
+        )],
+    }));
+    assert_eq!(
+        state.notice.as_deref(),
+        Some("Could not mark a.rs as viewed. It changed."),
+        "the pull request is still open, so its pane says it"
+    );
+    assert!(state.take_effects().is_empty());
+
+    let mut shortfall = ViewedShortfall::default();
+    shortfall.record(&ViewedOutcome::NotApplied("It changed.".into()));
+    drop(state.update(Action::ViewedBatchSummary {
+        sending: sending.id(),
+        number: 1,
+        shortfall,
+        total: 2,
+    }));
+    assert_eq!(
+        state.notice.as_deref(),
+        Some("1 of 2 files could not be marked. It changed.")
+    );
+}
+
 /// Nothing shows a mark of a review that was left, so the shell says that it
 /// was refused, once for a whole folder.
 #[test]
@@ -3151,7 +3633,7 @@ fn marks_refused_after_leaving_are_said() {
     assert!(state.take_effects().is_empty());
     drop(state.update(answered("b.rs", refused.clone())));
     let said = "Pull request #1: Could not mark b.rs as viewed. GitHub refused.";
-    assert_eq!(state.take_effects(), [Effect::MarksRefused(said.into())]);
+    assert_eq!(state.take_effects(), [Effect::Refused(said.into())]);
     assert!(state.notice.is_none(), "it isn't about the one now open");
 
     let mut shortfall = ViewedShortfall::default();
@@ -3165,7 +3647,7 @@ fn marks_refused_after_leaving_are_said() {
         total,
     }));
     let said = "Pull request #1: 1 of 2 files could not be marked. GitHub refused.";
-    assert_eq!(state.take_effects(), [Effect::MarksRefused(said.into())]);
+    assert_eq!(state.take_effects(), [Effect::Refused(said.into())]);
 }
 
 /// A read that started before GitHub answered doesn't undo a mark made before
@@ -3432,6 +3914,11 @@ fn apply_repository_effects_routes_runtime_and_shell_effects() {
         Effect::PreviousChange,
         Effect::CloseFile,
         Effect::RevealFileDiscussion,
+        Effect::RevealLine {
+            side: crate::github::ReviewDiffSide::Right,
+            line: 7,
+        },
+        Effect::ReturnKeyboard(Some(widget::Id::unique())),
         Effect::OpenUrl(url.clone()),
         Effect::Checkout(checkout.clone()),
         Effect::OpenCheckout(dir.path().to_path_buf()),
@@ -3440,7 +3927,7 @@ fn apply_repository_effects_routes_runtime_and_shell_effects() {
 
     let applied = state.apply_repository_effects(crate::model::CardId::new(), &mut runtime);
     assert!(state.take_effects().is_empty());
-    assert_eq!(applied.repository_tasks.len(), 4);
+    assert_eq!(applied.repository_tasks.len(), 6);
     assert_eq!(applied.open_urls, vec![url]);
     assert_eq!(applied.checkout, Some(checkout));
     assert_eq!(applied.open_checkout, Some(dir.path().to_path_buf()));
@@ -3480,6 +3967,284 @@ fn resolve_action_and_apply_action_drain_review_effects_together() {
     assert_eq!(applied.open_urls, vec![url]);
 }
 
+/// A step between changes in the review `state` shows in `runtime`, and what
+/// was refused of it. A file it opens is read at once: `a.rs` has two changes,
+/// `b.rs` none to step to, and any other one.
+fn step_change(
+    state: &mut State,
+    runtime: &mut crate::repository_widget::RepositoryRuntime,
+    forward: bool,
+) -> Option<String> {
+    let action = if forward {
+        Action::NextChange
+    } else {
+        Action::PreviousChange
+    };
+    let before = runtime.selected_path().map(Path::to_owned);
+    let (_task, applied) = state.apply_action(crate::model::CardId::new(), action, runtime);
+    if runtime.selected_path() != before.as_deref() {
+        assert!(
+            !state.goes_past_changes(runtime, forward),
+            "one still loading may have more changes"
+        );
+        read_changes(runtime);
+    }
+    applied.refused
+}
+
+fn read_changes(runtime: &mut crate::repository_widget::RepositoryRuntime) {
+    let now: String = (1..=200).map(|line| format!("line {line}\n")).collect();
+    let one = now.replace("line 10\n", "was 10\n");
+    let two = one.replace("line 90\n", "was 90\n");
+    let was = match runtime.selected_path().and_then(Path::to_str) {
+        Some("a.rs") => &two,
+        Some("b.rs") => &now,
+        _ => &one,
+    };
+    crate::repository_widget::test_support::finish_comparison(runtime, was, &now);
+}
+
+/// Past the last change of a file is the first of the next, and before its
+/// first the last of the one before. A file without changes to step to is
+/// stopped at, one that is hidden isn't, and nothing moves at the list's ends.
+#[test]
+fn a_step_past_a_files_changes_goes_to_the_next_file() {
+    use crate::repository_widget::test_support::current_change;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut runtime =
+        crate::repository_widget::RepositoryRuntime::new(crate::model::RepositoryView {
+            project: crate::model::ProjectId::new(),
+            repository: dir.path().to_path_buf(),
+            worktree: dir.path().to_path_buf(),
+            selected_file: None,
+            reveal: None,
+        });
+    let (mut state, _) = state();
+    let names = ["a.rs", "b.rs", "c.rs"];
+    open_with(
+        &mut state,
+        loaded(
+            names.map(|name| entry(name, ChangeKind::Modified)).into(),
+            names.map(|name| remote_file(name, false)).into(),
+        ),
+    );
+    drop(state.take_effects());
+    let card = crate::model::CardId::new();
+    let _ = state.apply_action(card, Action::SelectFile(path("a.rs")), &mut runtime);
+    read_changes(&mut runtime);
+    for (forward, shows, change) in [
+        (false, "a.rs", 0),
+        (true, "a.rs", 1),
+        (true, "b.rs", 0),
+        (true, "c.rs", 0),
+        (true, "c.rs", 0),
+        (false, "b.rs", 0),
+        (false, "a.rs", 1),
+        (false, "a.rs", 0),
+    ] {
+        assert_eq!(step_change(&mut state, &mut runtime, forward), None);
+        assert_eq!(state.selected, Some(path(shows)));
+        assert_eq!(runtime.selected_path(), Some(Path::new(shows)));
+        assert_eq!(current_change(&runtime), change, "{shows} {forward}");
+    }
+
+    state.files[1].viewed = true;
+    state.hide_viewed = true;
+    for shows in ["a.rs", "c.rs"] {
+        step_change(&mut state, &mut runtime, true);
+        assert_eq!(state.selected, Some(path(shows)));
+    }
+}
+
+/// Every key goes on from a comment that has words in it. They stay with their
+/// file, and the page leads back to them.
+#[test]
+fn going_on_from_a_half_written_comment_leads_back_to_it() {
+    use cosmic::iced::widget::text_editor;
+    use discussion_ui::Action as Discussion;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut runtime =
+        crate::repository_widget::RepositoryRuntime::new(crate::model::RepositoryView {
+            project: crate::model::ProjectId::new(),
+            repository: dir.path().to_path_buf(),
+            worktree: dir.path().to_path_buf(),
+            selected_file: None,
+            reveal: None,
+        });
+    let (mut state, _) = state();
+    let names = ["c.rs", "d.rs", "e.rs"];
+    open_with(
+        &mut state,
+        loaded(
+            names.map(|name| entry(name, ChangeKind::Modified)).into(),
+            names.map(|name| remote_file(name, false)).into(),
+        ),
+    );
+    drop(state.take_effects());
+    let card = crate::model::CardId::new();
+    let _ = state.apply_action(card, Action::SelectFile(path("c.rs")), &mut runtime);
+    read_changes(&mut runtime);
+    let mut discuss = |state: &mut State, action| {
+        let action = state.review_action(action);
+        let _ = state.apply_action(card, action, &mut runtime);
+    };
+    discuss(
+        &mut state,
+        Discussion::Begin(discussion::Anchor {
+            path: "c.rs".into(),
+            side: crate::github::ReviewDiffSide::Right,
+            start_line: 10,
+            line: 10,
+        }),
+    );
+    let write = text_editor::Action::Edit(text_editor::Edit::Insert('?'));
+    discuss(&mut state, Discussion::Composer(write));
+    let leads_back = |state: &State, runtime: &_| {
+        state
+            .left_draft_notice(false, state.draft_room(runtime))
+            .map(element_texts)
+            .is_some_and(|texts| texts[0] == "Your comment on c.rs isn’t sent yet.")
+    };
+    assert!(!leads_back(&state, &runtime), "it is on screen");
+    assert_eq!(step_change(&mut state, &mut runtime, true), None);
+    for key in [
+        None,
+        Some(Action::NextFile),
+        Some(Action::MarkViewedAndAdvance),
+    ] {
+        if let Some(key) = key {
+            let _ = state.apply_action(card, key, &mut runtime);
+        }
+        assert_eq!(state.selected, Some(path("d.rs")));
+        assert_eq!(state.draft_path(), Some("c.rs"));
+        assert!(leads_back(&state, &runtime));
+
+        let back = state.review_action(Discussion::ShowComposer);
+        let _ = state.apply_action(card, back, &mut runtime);
+        assert_eq!(state.selected, Some(path("c.rs")));
+        assert_eq!(runtime.selected_path(), Some(Path::new("c.rs")));
+        assert!(!leads_back(&state, &runtime));
+        // The keyboard follows once there is a box to have it.
+        assert!(state.discussion.focus_waits);
+        drop(state.changes_read(card, &runtime));
+        assert!(state.discussion.focus_waits);
+        // Until then the keyboard isn't returned to a control that would
+        // keep it from the comment.
+        let returned =
+            |state: &mut State, runtime: &mut crate::repository_widget::RepositoryRuntime| {
+                state.effects.push(Effect::ReturnKeyboard(None));
+                let applied = state.apply_repository_effects(card, runtime);
+                applied.repository_tasks.len()
+            };
+        assert_eq!(returned(&mut state, &mut runtime), 0);
+        read_changes(&mut runtime);
+        drop(state.changes_read(card, &runtime));
+        assert!(!state.discussion.focus_waits);
+        assert_eq!(returned(&mut state, &mut runtime), 1);
+    }
+
+    // The pane can go from the file without the review knowing, as to one of
+    // the worktree or to none, or not be able to show the comment.
+    let back = |state: &State| state.review_action(Discussion::ShowComposer);
+    let leave = crate::repository_widget::RepositoryAction::BackToFiles { card };
+    drop(runtime.update(leave.clone()));
+    assert_eq!(runtime.selected_path(), None);
+    assert_eq!(state.selected, Some(path("c.rs")));
+    assert!(leads_back(&state, &runtime));
+    let action = back(&state);
+    let _ = state.apply_action(card, action, &mut runtime);
+    assert_eq!(runtime.selected_path(), Some(Path::new("c.rs")));
+    assert!(!leads_back(&state, &runtime));
+
+    // So it does in a review shown from the cache.
+    drop(runtime.update(leave.clone()));
+    let context = state.context.take();
+    assert!(leads_back(&state, &runtime));
+    let action = back(&state);
+    let _ = state.apply_action(card, action, &mut runtime);
+    assert_eq!(runtime.selected_path(), Some(Path::new("c.rs")));
+    state.context = context;
+
+    // The answer to "Find its line again" doesn't open the file over what the
+    // person went on to.
+    let answer = |state: &State| {
+        Action::Discussion(Discussion::Reanchored {
+            generation: state.generation,
+            composer_revision: state.discussion.composer_revision(),
+            context: Box::new(state.context.clone().unwrap()),
+            result: Ok(discussion::Anchor {
+                path: "c.rs".into(),
+                side: crate::github::ReviewDiffSide::Right,
+                start_line: 10,
+                line: 10,
+            }),
+            away: false,
+        })
+    };
+    drop(runtime.update(leave));
+    let action = answer(&state);
+    let _ = state.apply_action(card, action, &mut runtime);
+    assert_eq!(runtime.selected_path(), None);
+    assert!(leads_back(&state, &runtime));
+    let action = back(&state);
+    let _ = state.apply_action(card, action, &mut runtime);
+    drop(state.update(Action::SelectFile(path("d.rs"))));
+    let _ = state.apply_repository_effects(card, &mut runtime);
+    let action = answer(&state);
+    let _ = state.apply_action(card, action, &mut runtime);
+    assert_eq!(runtime.selected_path(), Some(Path::new("c.rs")));
+
+    let current = state.range.as_ref().unwrap().basis();
+    let mut earlier = current.clone();
+    if let DiffBasis::PullRequest { head, .. } = &mut earlier {
+        *head = Oid::parse("2".repeat(40)).unwrap();
+    }
+    assert_ne!(earlier, current);
+    for (name, basis) in [("d.rs", current), ("c.rs", earlier)] {
+        drop(runtime.update(
+            crate::repository_widget::RepositoryAction::OpenCommittedFile {
+                card,
+                path: path(name),
+                old_path: None,
+                basis,
+            },
+        ));
+        assert_eq!(leads_back(&state, &runtime), name == "d.rs");
+        let action = back(&state);
+        let _ = state.apply_action(card, action, &mut runtime);
+        assert_eq!(runtime.selected_path(), Some(Path::new("c.rs")));
+        assert!(state.is_current(runtime.selected_diff_basis()), "{name}");
+    }
+
+    // Without words there is nothing to lose, or to stand in the way of a
+    // comment on the next file.
+    let erase = text_editor::Action::Edit(text_editor::Edit::Backspace);
+    let action = state.review_action(Discussion::Composer(erase));
+    let _ = state.apply_action(card, action, &mut runtime);
+    let _ = state.apply_action(card, Action::NextFile, &mut runtime);
+    assert_eq!(state.selected, Some(path("d.rs")));
+    assert_eq!(state.draft_path(), None);
+    let action = state.review_action(Discussion::Begin(discussion::Anchor {
+        path: "d.rs".into(),
+        side: crate::github::ReviewDiffSide::Right,
+        start_line: 10,
+        line: 10,
+    }));
+    let _ = state.apply_action(card, action, &mut runtime);
+    assert_eq!(state.draft_path(), Some("d.rs"));
+    read_changes(&mut runtime);
+    // Its own change can come first.
+    for _ in 0..2 {
+        if state.selected == Some(path("d.rs")) {
+            step_change(&mut state, &mut runtime, true);
+        }
+    }
+    assert_eq!(state.selected, Some(path("e.rs")));
+    assert_eq!(state.draft_path(), None);
+}
+
 /// Going back can show another file, or this one as it was: neither is what
 /// the shortcut would mark.
 #[test]
@@ -3514,9 +4279,14 @@ fn the_shortcut_marks_only_the_file_on_screen() {
     let _ = state.apply_action(card, Action::MarkViewedAndAdvance, &mut runtime);
     assert!(state.files.iter().all(|file| !file.viewed));
     assert_eq!(state.selected, Some(path("b.rs")));
-    assert!(state.notice.is_some());
+    assert_eq!(state.notice.as_deref(), Some(NOT_UNDER_REVIEW));
+    drop(runtime.update(crate::repository_widget::RepositoryAction::BackToFiles { card }));
+    let _ = state.apply_action(card, Action::MarkViewedAndAdvance, &mut runtime);
+    assert!(state.files.iter().all(|file| !file.viewed));
+    assert_eq!(state.notice.as_deref(), Some(NO_FILE_OPEN));
 
     let _ = state.apply_action(card, Action::SelectFile(path("b.rs")), &mut runtime);
+    assert!(state.notice.is_none(), "it is on screen again");
     let _ = state.apply_action(card, Action::MarkViewedAndAdvance, &mut runtime);
     assert!(state.files[1].viewed);
 }
@@ -4014,7 +4784,7 @@ fn next_refresh_at_schedules_exact_cadence_cooldown_and_abandons_stuck_reads() {
         "CatchUp does not leave a spurious TIMED_OUT banner while replacing a pre-sleep read"
     );
 
-    // 6. Stuck review refresh is abandoned after ABANDON_AFTER, preserves last
+    // 6. Stuck review refresh is abandoned after REVIEW_LOAD_LIMIT, preserves last
     // loaded data with stale-age wording, and shows "Trying again…" while
     // refreshing vs "Try again" once abandoned.
     let (mut review, _) = self::state();
@@ -4030,11 +4800,9 @@ fn next_refresh_at_schedules_exact_cadence_cooldown_and_abandons_stuck_reads() {
     let old_load_gen = review.load_generation;
     assert_eq!(
         review.next_refresh_at(load_started, wall_now),
-        Some(load_started + crate::live_read::ABANDON_AFTER)
+        Some(load_started + REVIEW_LOAD_LIMIT)
     );
-    drop(review.update(Action::RefreshIfDue(
-        load_started + crate::live_read::ABANDON_AFTER,
-    )));
+    drop(review.update(Action::RefreshIfDue(load_started + REVIEW_LOAD_LIMIT)));
     assert!(!review.refreshing);
     assert_eq!(review.load, LoadState::Ready);
     assert_ne!(review.load_generation, old_load_gen);

@@ -140,6 +140,8 @@ impl RepositoryRuntime {
                 | RepositoryAction::DiscardEdits { .. }
                 | RepositoryAction::StageSelected { .. }
                 | RepositoryAction::StageHunk { .. }
+                | RepositoryAction::StageLines { .. }
+                | RepositoryAction::RevertLines { .. }
                 | RepositoryAction::RevertHunk { .. }
                 | RepositoryAction::ApplySourceSurface { .. }
                 | RepositoryAction::ApplyMarkdownMode { .. }
@@ -204,6 +206,7 @@ impl RepositoryRuntime {
             }
             RepositoryAction::NewTerminal { .. }
             | RepositoryAction::AskAboutLines { .. }
+            | RepositoryAction::OpenInDeviceFiles { .. }
             | RepositoryAction::CopyImage { .. }
             | RepositoryAction::DirectorySearchLoaded { .. } => Task::none(),
             RepositoryAction::Clipboard { card, op } => {
@@ -219,9 +222,19 @@ impl RepositoryRuntime {
                     action: text_editor::Action::Edit(text_editor::Edit::Paste(text)),
                 })
             }
-            RepositoryAction::StageSelected { .. } | RepositoryAction::StageHunk { .. } => {
-                Task::none()
-            }
+            RepositoryAction::StageSelected { .. }
+            | RepositoryAction::StageHunk { .. }
+            | RepositoryAction::ResolveConflict { .. }
+            | RepositoryAction::StageLines { .. }
+            | RepositoryAction::LinesRefused { .. } => Task::none(),
+            RepositoryAction::KeepLines {
+                card,
+                revision,
+                conflict,
+                keep,
+            } => self.keep_lines(card, revision, conflict, keep),
+            RepositoryAction::EditConflicts { card } => self.edit_conflicts(card),
+            RepositoryAction::RevertLines { card, lines } => self.revert_lines(card, &lines),
             RepositoryAction::RevertHunk { card, hunk } => self.revert_hunk(card, &hunk),
             RepositoryAction::FileListUnchanged { identity } => {
                 if !self.accepts_file_list(&identity) || identity.path != Path::new(".") {
@@ -387,14 +400,20 @@ impl RepositoryRuntime {
                     && !matches!(self.document, DocumentState::Loading { .. });
                 // The link went down under the read, which says nothing of
                 // the file. The watch reads it once the device answers again.
+                let mut line = None;
+                let mut conflict_open = None;
                 if let Some(watch) = &self.document_watch {
                     match &result {
                         Ok(_) => watch.arrived(),
-                        Err(FileIoError::DeviceLost(_))
-                            if background && watch.error().is_none() =>
-                        {
+                        Err(FileIoError::DeviceLost(_)) if watch.error().is_none() => {
                             watch.missed();
-                            return Task::none();
+                            if background {
+                                return Task::none();
+                            }
+                            // An open has nothing to show meanwhile and says
+                            // so. Its line waits for the read that follows.
+                            line = self.pending_line.clone();
+                            conflict_open = self.pending_conflict_open.clone();
                         }
                         Err(_) => {}
                     }
@@ -643,6 +662,10 @@ impl RepositoryRuntime {
                     if matches!(&result, Ok(LoadedFile { source, content: FileContent::Editable { .. } })
                         if *source == document.source));
                 let task = self.update_inner(RepositoryAction::FileLoaded { identity, result });
+                if matches!(self.document, DocumentState::Failed { .. }) {
+                    self.pending_line = line;
+                    self.pending_conflict_open = conflict_open;
+                }
                 self.original_read_attested = attested;
                 if attested && let DocumentState::Editable(document) = &mut self.document {
                     document.device_revision = device_revision;
@@ -684,6 +707,10 @@ impl RepositoryRuntime {
                 if !self.accepts_selected(&identity) {
                     return Task::none();
                 }
+                match &result {
+                    Ok(_) => crate::ui_trace::arrived("file shown"),
+                    Err(_) => crate::ui_trace::forget("file shown"),
+                }
                 if let Some(input) = self.reload_input.take() {
                     self.last_editor_input = input;
                 }
@@ -706,6 +733,7 @@ impl RepositoryRuntime {
                     // move the retained buffer's original caret or selection.
                     self.pending_editor_navigation = None;
                     self.pending_line = None;
+                    self.pending_conflict_open = None;
                     self.pending_match = None;
                     // The accepted read can finish while another surface or
                     // dialog owns the keyboard. Let the shell restore focus
@@ -766,6 +794,10 @@ impl RepositoryRuntime {
                             .content
                             .restore_scroll_position(self.viewports.editor);
                     }
+                    let pending_conflict = self
+                        .pending_conflict_open
+                        .take()
+                        .filter(|path| *path == identity.path);
                     let line = match self.pending_line.take() {
                         Some((path, line, column)) if path == identity.path => {
                             self.set_surface_mode(SourceSurface::Editor, MarkdownMode::Edit);
@@ -773,7 +805,13 @@ impl RepositoryRuntime {
                         }
                         _ => None,
                     };
-                    let line = line.or_else(|| self.land_pending_match(identity.card));
+                    let line = line
+                        .or_else(|| self.land_pending_match(identity.card))
+                        .or_else(|| {
+                            (pending_conflict.is_some() && self.pending_fragment.is_none())
+                                .then(|| self.land_pending_conflict(identity.card))
+                                .flatten()
+                        });
                     let fragment = self
                         .pending_fragment
                         .take()
@@ -800,6 +838,7 @@ impl RepositoryRuntime {
                     }
                 ) {
                     self.pending_diff_source = None;
+                    self.pending_reviewed_line = None;
                     self.clear_find();
                     // Nor is the comparison it kept on screen this file's.
                     self.stale_diff = None;
@@ -942,7 +981,13 @@ impl RepositoryRuntime {
                             .restore_scroll_position(self.viewports.editor);
                     }
                 }
+                let pending_conflict = self.pending_conflict_open.take().filter(|path| {
+                    self.selected
+                        .as_ref()
+                        .is_some_and(|file| file.path == *path)
+                });
                 let mut line_task = Task::none();
+                let mut landed_explicit = false;
                 if let Some((path, line, column)) = self.pending_line.take()
                     && self.selected.as_ref().is_some_and(|file| file.path == path)
                     && matches!(self.document, DocumentState::Editable(_))
@@ -956,8 +1001,17 @@ impl RepositoryRuntime {
                     line_task = self
                         .place_on_line(identity.card, line, column)
                         .unwrap_or_else(Task::none);
+                    landed_explicit = true;
                 }
                 if let Some(task) = self.land_pending_match(identity.card) {
+                    line_task = task;
+                    landed_explicit = true;
+                }
+                if !landed_explicit
+                    && pending_conflict.is_some()
+                    && self.pending_fragment.is_none()
+                    && let Some(task) = self.land_pending_conflict(identity.card)
+                {
                     line_task = task;
                 }
                 self.refresh_find_matches();
@@ -1224,7 +1278,15 @@ impl RepositoryRuntime {
                         // its buffer and scroll stay where the reader has them.
                         if self.source_surface == SourceSurface::Diff {
                             self.restore_native_viewport();
-                            return self.restore_visible_scroll();
+                            let scroll = self.restore_visible_scroll();
+                            if self.followed().is_some() {
+                                // Gone back to, a commit may have been
+                                // rewritten since. Its rows tell what to look
+                                // for.
+                                let recheck = self.refresh_head_basis(identity.card);
+                                return Task::batch([scroll, recheck]);
+                            }
+                            return scroll;
                         }
                     }
                 }
@@ -1456,6 +1518,7 @@ impl RepositoryRuntime {
                 device_revision,
                 earlier,
             } => {
+                let mut write_protected = false;
                 if let DocumentState::Editable(document) = &mut self.document
                     && document.active_save.as_ref().is_some_and(|active| {
                         active.id == ticket
@@ -1464,6 +1527,7 @@ impl RepositoryRuntime {
                             && active.snapshot == saved_text
                     })
                 {
+                    write_protected = matches!(result, Err(FileIoError::WriteProtected));
                     match earlier {
                         EarlierSaves::Pending => {}
                         EarlierSaves::Settled { current } => document.settle_unconfirmed(current),
@@ -1481,13 +1545,17 @@ impl RepositoryRuntime {
                         document.device_revision = device_revision;
                     }
                 }
-                self.update_inner(RepositoryAction::SaveFinished {
+                let task = self.update_inner(RepositoryAction::SaveFinished {
                     identity,
                     ticket,
                     revision,
                     saved_text,
                     result,
-                })
+                });
+                if write_protected && let DocumentState::Editable(document) = &mut self.document {
+                    document.write_protection = WriteProtection::Refused;
+                }
+                task
             }
             RepositoryAction::SaveFinished {
                 identity,
@@ -1545,6 +1613,10 @@ impl RepositoryRuntime {
                             if let Some(basis) = ticket.basis {
                                 basis.choose_over(&document.file_basis);
                             }
+                            document.durability_warning = match durability {
+                                SaveDurability::Durable => None,
+                                SaveDurability::Unconfirmed { error } => Some(error),
+                            };
                             document.refresh_dirty();
                             // With the text safe where it came from, the
                             // reader's link is followed to where it leads.
@@ -1561,10 +1633,6 @@ impl RepositoryRuntime {
                             // written: the buffer is older text again, and
                             // must not be saved over the file unasked.
                             document.ask_if_older();
-                            document.durability_warning = match durability {
-                                SaveDurability::Durable => None,
-                                SaveDurability::Unconfirmed { error } => Some(error),
-                            };
                             saved = true;
                         }
                         Ok(SaveOutcome::Conflict { .. }) => {
@@ -1634,6 +1702,7 @@ impl RepositoryRuntime {
                     selected.unstaged = true;
                     if !selected.has_basis(&self.diff_basis) && self.basis_resolution.is_none() {
                         self.diff_basis = DiffBasis::IndexToWorktree;
+                        self.viewports.retain_diff_for_basis(&self.diff_basis);
                     }
                     // A save changes the worktree, not its index baseline.
                     // Keep a live comparison and recompute from the buffer;
@@ -1817,8 +1886,8 @@ impl RepositoryRuntime {
                 ) {
                     return Task::none();
                 }
-                document.discard_edits();
                 document.durability_warning = None;
+                document.discard_edits();
                 document.resolve_disk_state();
                 self.update_inner(RepositoryAction::Reload { card })
             }
@@ -1836,12 +1905,14 @@ impl RepositoryRuntime {
                 self.retain_current_file_history();
                 self.push_lsp_close();
                 self.selected = None;
+                self.leave_diff_text();
                 self.committed_selection = None;
                 self.document = DocumentState::None;
                 self.document_watch = None;
                 self.document_reading = false;
                 self.document_reload_pending = false;
                 self.diffs.clear();
+                self.review_line_anchor = None;
                 self.basis_resolution = None;
                 self.source_surface = SourceSurface::Editor;
                 self.initial_load(card)
@@ -1859,6 +1930,7 @@ impl RepositoryRuntime {
                 {
                     return Task::none();
                 }
+                self.pending_conflict_open = None;
                 self.capture_native_viewport();
                 if surface == SourceSurface::Editor {
                     self.align_editor_to_diff();
@@ -1882,6 +1954,7 @@ impl RepositoryRuntime {
                     && self.markdown_mode == MarkdownMode::Edit;
                 let was_preview = self.source_surface == SourceSurface::Editor
                     && self.markdown_mode == MarkdownMode::Preview;
+                self.pending_conflict_open = None;
                 self.capture_native_viewport();
                 // Returning to Edit follows whichever surface was on screen:
                 // Diff aligns to the diff line, and a scrolled Preview aligns
@@ -2082,15 +2155,16 @@ impl RepositoryRuntime {
                 {
                     return Task::none();
                 }
-                let task = self.open_file_entry(card, file);
-                self.set_source_surface(SourceSurface::Diff);
-                self.diff_basis = basis;
-                self.start_opened_comparison();
-                Task::batch([
-                    task,
-                    self.ensure_current_diff(card),
-                    self.trigger_diff_surface_working_diff(card),
-                ])
+                let open_conflict = !self.trail.travelling
+                    && file.conflicted
+                    && basis == DiffBasis::IndexToWorktree
+                    && conflicts::is_text_conflict_status(file.status.as_deref());
+                let path = file.path.clone();
+                let task = self.open_comparison(card, file, basis, None);
+                if open_conflict && matches!(self.document, DocumentState::Loading { .. }) {
+                    self.pending_conflict_open = Some(path);
+                }
+                task
             }
             RepositoryAction::OpenCommittedFile {
                 card,
@@ -2180,7 +2254,9 @@ impl RepositoryRuntime {
                 previous,
                 result,
             } => {
-                if !previous.is_immutable() {
+                if !previous.is_immutable()
+                    || (self.departed.as_ref()).is_some_and(|departed| departed.basis == previous)
+                {
                     return self.settle_departed_change(&identity, &previous, result);
                 }
                 // A comparison that cannot be named for this `HEAD` is
@@ -2228,9 +2304,13 @@ impl RepositoryRuntime {
                 // The comparison it replaces names commits that no longer
                 // describe the branch. Its rows stay until the new ones are
                 // read, and the reader on their line.
-                self.hand_over_rows(&basis);
+                let follows = self.hand_over_rows(&basis);
                 self.diffs.retain(|(candidate, _)| *candidate != previous);
                 self.diff_basis = basis;
+                self.review_line_anchor = None;
+                if !follows {
+                    self.reset_diff_viewports();
+                }
                 let load = self.ensure_current_diff(identity.card);
                 self.restore_native_viewport();
                 load
@@ -2239,12 +2319,14 @@ impl RepositoryRuntime {
                 if !self.can_select_diff_basis(&basis) {
                     return Task::none();
                 }
+                self.pending_conflict_open = None;
                 self.capture_native_viewport();
                 self.basis_resolution = None;
                 self.followed = None;
                 self.departed = None;
                 self.set_source_surface(SourceSurface::Diff);
                 self.diff_basis = basis;
+                self.review_line_anchor = None;
                 self.reset_diff_viewports();
                 self.start_opened_comparison();
                 let load = self.ensure_current_diff(card);
@@ -2294,18 +2376,31 @@ impl RepositoryRuntime {
                 }
                 if let Some(anchor) = review_begin_anchor(&mut action) {
                     if extend
-                        && let Some((previous_identity, previous_basis, previous)) =
-                            &self.review_line_anchor
-                        && previous_identity == &identity
-                        && previous_basis == &basis
-                        && previous.path == anchor.path
-                        && previous.side == anchor.side
+                        && anchor.start_line == anchor.line
+                        && let Some(previous) = &mut self.review_line_anchor
+                        && previous.identity == identity
+                        && previous.basis == basis
+                        && previous.origin.path == anchor.path
+                        && previous.origin.side == anchor.side
                     {
-                        let origin = previous.start_line;
-                        anchor.start_line = origin.min(anchor.line);
-                        anchor.line = origin.max(anchor.line);
+                        let target = anchor.line;
+                        let origin_start = previous.origin.start_line.min(previous.origin.line);
+                        let origin_end = previous.origin.start_line.max(previous.origin.line);
+                        if target < origin_start {
+                            anchor.start_line = target;
+                            anchor.line = origin_end;
+                        } else {
+                            anchor.start_line = origin_start;
+                            anchor.line = target;
+                        }
+                        previous.active = anchor.clone();
                     } else {
-                        self.review_line_anchor = Some((identity.clone(), basis, anchor.clone()));
+                        self.review_line_anchor = Some(ReviewLineAnchor {
+                            identity: identity.clone(),
+                            basis,
+                            origin: anchor.clone(),
+                            active: anchor.clone(),
+                        });
                     }
                 }
                 Task::done(RepositoryAction::Review {
@@ -2341,6 +2436,7 @@ impl RepositoryRuntime {
                 if user_initiated {
                     self.pending_diff_anchor = None;
                     self.pending_diff_source = None;
+                    self.pending_reviewed_line = None;
                 }
                 self.diff_viewport = ListViewport { offset, height };
                 self.diff_horizontal = horizontal;
@@ -2358,8 +2454,12 @@ impl RepositoryRuntime {
                 }
                 Task::none()
             }
-            RepositoryAction::PreviousChange { .. } => {
+            RepositoryAction::PreviousChange { card } => {
+                if let Some(stepped) = self.step_conflict(card, false) {
+                    return stepped;
+                }
                 self.pending_diff_source = None;
+                self.pending_reviewed_line = None;
                 if !self.can_navigate_diff() {
                     return Task::none();
                 }
@@ -2369,8 +2469,12 @@ impl RepositoryRuntime {
                 self.realize_current_change();
                 self.scroll_to_change()
             }
-            RepositoryAction::NextChange { .. } => {
+            RepositoryAction::NextChange { card } => {
+                if let Some(stepped) = self.step_conflict(card, true) {
+                    return stepped;
+                }
                 self.pending_diff_source = None;
+                self.pending_reviewed_line = None;
                 if !self.can_navigate_diff() {
                     return Task::none();
                 }
@@ -2380,19 +2484,25 @@ impl RepositoryRuntime {
                 self.realize_current_change();
                 self.scroll_to_change()
             }
-            RepositoryAction::RevealDiffLine { card, line } => {
+            RepositoryAction::RevealDiffLine { card, side, line } => {
                 if self.selected.is_none()
                     || (self.source_surface != SourceSurface::Diff && !self.can_show_diff())
                 {
                     return Task::none();
                 }
                 let surface = self.show_diff_surface(card);
+                self.pending_reviewed_line = None;
                 self.pending_diff_source = Some(SourceLineAnchor {
+                    side,
                     line,
                     fraction: 0.0,
                     horizontal: self.live_diff_horizontal(),
+                    exact: true,
                 });
-                self.settle_pending_diff_source();
+                // The number may name another line in the rows on screen.
+                if !self.shows_earlier_rows() {
+                    self.settle_pending_diff_source();
+                }
                 Task::batch([surface, self.restore_visible_scroll()])
             }
             RepositoryAction::RevealDiffTop { card } => {
@@ -2400,6 +2510,8 @@ impl RepositoryRuntime {
                     return Task::none();
                 }
                 let surface = self.show_diff_surface(card);
+                self.pending_diff_source = None;
+                self.pending_reviewed_line = None;
                 // The block being revealed is usually not measured yet. An
                 // anchor at the top of the leading block holds the viewport
                 // there when its height arrives, rather than preserving the

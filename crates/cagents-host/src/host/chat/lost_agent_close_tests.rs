@@ -173,6 +173,128 @@ fn open_project(host: &SharedHost, directory: &std::path::Path) {
         .unwrap();
 }
 
+/// A window that reconnects hears that a chat of an earlier boot stopped only
+/// while nothing but the person would start it again.
+#[test]
+fn an_earlier_boot_chat_has_stopped_unless_cagents_would_start_it() {
+    use super::retained_resume::ended_saved_chat;
+    use crate::agent_execution::Update;
+
+    let host = host();
+    let fixture = retained_source(&host, "earlier-boot");
+    let source = &fixture.source;
+    assert!(ended_saved_chat(&host, source));
+    // This boot proves nothing by itself.
+    let mut this_boot = current(&host, source);
+    this_boot.proof.as_mut().unwrap().host_incarnation = HostIncarnation::new("previous");
+    assert!(!ended_saved_chat(&host, &this_boot));
+
+    open_project(&host, fixture.directory.path());
+    let registry = registry(&host);
+    let bound = HostedSession::Chat(source.clone());
+    let accepted = registry
+        .lock()
+        .unwrap()
+        .submit_agent(
+            &Origin::User,
+            &submit(fixture.directory.path(), "goes-on"),
+            1,
+        )
+        .unwrap();
+    let agent = accepted.agent.id;
+    // Its launch may yet be confirmed.
+    registry
+        .lock()
+        .unwrap()
+        .reserve_agent_launch(agent, &bound)
+        .unwrap();
+    assert!(!ended_saved_chat(&host, source));
+
+    // Its turn was cut off, so cagents goes on with it.
+    {
+        let mut registry = registry.lock().unwrap();
+        registry
+            .clear_quiescent_agent_launch(agent, &bound)
+            .unwrap();
+        registry.bind_agent(agent, None, bound).unwrap();
+        registry
+            .update_agent_run(
+                accepted.run.id,
+                accepted.run.revision,
+                Update::Started {
+                    provider_key: "turn".into(),
+                },
+                2,
+            )
+            .unwrap();
+        registry.interrupt_unproven_agent_runs(3).unwrap();
+    }
+    assert!(!ended_saved_chat(&host, source));
+
+    // Once the person has taken the agent over, nothing else does.
+    registry
+        .lock()
+        .unwrap()
+        .claim_agent_interaction(agent, None)
+        .unwrap();
+    assert!(ended_saved_chat(&host, source));
+    assert_idle(&host);
+}
+
+/// Work a chat was cut off in goes on in another chat, which the agent is
+/// bound to from then on. A window that still shows the first one isn't told
+/// that it stopped.
+#[test]
+fn a_chat_whose_work_goes_on_in_another_has_not_stopped() {
+    use super::retained_resume::ended_saved_chat;
+    use crate::agent_execution::Update;
+
+    let host = host();
+    let fixture = retained_source(&host, "earlier-boot");
+    let source = &fixture.source;
+    open_project(&host, fixture.directory.path());
+    let registry = registry(&host);
+    {
+        let mut registry = registry.lock().unwrap();
+        let accepted = registry
+            .submit_agent(
+                &Origin::User,
+                &submit(fixture.directory.path(), "goes-on-elsewhere"),
+                1,
+            )
+            .unwrap();
+        let (agent, run) = (accepted.agent.id, accepted.run.id);
+        let bound = HostedSession::Chat(source.clone());
+        registry.bind_agent(agent, None, bound.clone()).unwrap();
+        let started = |key: &str| Update::Started {
+            provider_key: key.into(),
+        };
+        registry
+            .update_agent_run(run, accepted.run.revision, started("turn"), 2)
+            .unwrap();
+        registry.interrupt_unproven_agent_runs(3).unwrap();
+
+        let mut successor = source.clone();
+        successor.id = TerminalId::new();
+        let agent = registry
+            .bind_agent(agent, Some(&bound), HostedSession::Chat(successor))
+            .unwrap();
+        let again = Accepted {
+            agent,
+            run: registry.agent_run(run).unwrap(),
+            created: true,
+        };
+        assert!(registry.claim_agent_dispatch(&again, 4).unwrap());
+        let revision = registry.agent_run(run).unwrap().revision;
+        registry
+            .update_agent_run(run, revision, started("next turn"), 5)
+            .unwrap();
+        assert!(registry.agent_for_session(source.id).unwrap().is_none());
+    }
+    assert!(!ended_saved_chat(&host, source));
+    assert_idle(&host);
+}
+
 /// An open agent bound to `source`, with the run daemon startup could not
 /// prove finished, and no daemon stop recorded: what a crash leaves.
 pub(super) fn lost_agent(
@@ -1289,11 +1411,13 @@ fn a_lost_scheduled_agent_keeps_the_ordinary_refusal() {
         accepted
     };
     let authority = fixture.authority_rows(source.id);
-    // No caller authority resolves to an automation's origin (only to a user
-    // or a session lineage), so a Close request stops at ownership. A pane's
-    // Close does reach it, and the boot change does not end it there.
+    // Neither the person's Close request nor their pane's ends it, and the
+    // boot change does not either.
     let refused = close_agent(&host, accepted.agent.id).unwrap_err();
-    assert!(refused.contains("does not own"), "{refused}");
+    assert!(
+        refused.contains("only its automation can end it"),
+        "{refused}"
+    );
     let refused = super::close_retained_from_pane(&host, source).unwrap_err();
     assert!(
         refused.contains("only its automation can end it"),

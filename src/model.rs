@@ -11,8 +11,8 @@ use url::Url;
 use uuid::Uuid;
 
 pub use cagents_ids::{
-    AgentId, BootId, BrowserId, CardId, ChannelId, HostIncarnation, HostSessionId, MessageId,
-    OperationId, ProjectId, RunId, TerminalId, WorkspaceId, WorktreeId,
+    AgentId, BootId, BrowserId, CardId, ChannelId, HostIncarnation, HostSessionId, MIN_ID_PREFIX,
+    MessageId, OperationId, ProjectId, RunId, TerminalId, WorkspaceId, WorktreeId, id_prefix,
 };
 
 /// The kernel's identifier for the current boot, which changes on every boot.
@@ -78,12 +78,6 @@ pub enum Residency {
         typed_error: RuntimeError,
         retryable: bool,
     },
-}
-
-impl Residency {
-    pub fn is_renderable(&self) -> bool {
-        matches!(self, Self::Hot)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -166,6 +160,18 @@ pub struct LaunchRecipe {
     /// selected accounts must survive daemon restarts without saving credentials.
     #[serde(default)]
     pub unset_environment: BTreeSet<String>,
+}
+
+impl LaunchRecipe {
+    /// Whether both start one program the same way: everything that decides
+    /// what runs, and as whom, as every version writes it.
+    pub fn starts_the_same(&self, other: &Self) -> bool {
+        self.program == other.program
+            && self.arguments == other.arguments
+            && self.working_directory == other.working_directory
+            && self.environment == other.environment
+            && self.unset_environment == other.unset_environment
+    }
 }
 
 /// Environment values can carry credentials, so diagnostics name each variable
@@ -379,7 +385,7 @@ fn passwd_shell() -> Option<String> {
     }
 }
 
-fn is_valid_shell(candidate: &str) -> bool {
+pub(crate) fn is_valid_shell(candidate: &str) -> bool {
     let path = Path::new(candidate);
     if candidate.is_empty() || !path.is_absolute() {
         return false;
@@ -478,7 +484,8 @@ pub struct StoppingChat {
     #[serde(default)]
     pub title: String,
     /// Receipt to read when the daemon accepted or may have accepted the stop.
-    /// Legacy saves have no receipt and submit the outstanding close once.
+    /// Without one the stop was never sent; a later window offers it again
+    /// rather than send it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub close_receipt: Option<uuid::Uuid>,
     /// Why the daemon refused to stop it. `None` while its answer is still
@@ -676,6 +683,11 @@ pub struct KeptChatDraft {
     /// Messages the conversation may already have: see [`UnconfirmedMessage`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unconfirmed: Vec<UnconfirmedMessage>,
+    /// Whether the window that closed the chat still holds attachments its
+    /// device never received. They last no longer than that window, so
+    /// storage never says so.
+    #[serde(skip)]
+    pub unsent_attachments: bool,
     pub closed_at_unix_ms: i64,
 }
 
@@ -690,6 +702,10 @@ pub struct UnconfirmedMessage {
     pub mode: crate::chat::PromptMode,
     #[serde(flatten)]
     pub sending: MessageSending,
+    /// Whether none of the person's messages at hand when it was sent read the
+    /// same, so that one the conversation shows later is this one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub distinct: bool,
     /// The earlier times it was sent, oldest first. Each may have arrived.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub earlier: Vec<MessageSending>,
@@ -701,7 +717,11 @@ pub struct UnconfirmedMessage {
 pub struct MessageSending {
     pub key: crate::chat::DeliveryKey,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub service: Option<HostSessionProof>,
+    pub service: Option<DaemonRun>,
+    /// Whether what it was sent to went down before the conversation showed
+    /// it, so that nothing has it unless the conversation does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lost: bool,
 }
 
 pub type ExitedQueueKey = (TerminalId, [u8; 32]);
@@ -744,8 +764,9 @@ pub enum SentAfter {
 }
 
 impl KeptChatDraft {
-    /// Closed chats a window keeps drafts for; the oldest give way.
-    pub const LIMIT: usize = 32;
+    /// Entries kept that only remember a returned queue; the oldest give way.
+    /// What the reader wrote is let go only by age.
+    pub const RECEIPT_LIMIT: usize = 32;
     /// How long a draft waits for its chat to reopen. Pasted images it
     /// names are kept as long.
     pub const RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
@@ -755,6 +776,7 @@ impl KeptChatDraft {
             && self.attachments.is_empty()
             && self.waiting.is_empty()
             && self.unconfirmed.is_empty()
+            && !self.unsent_attachments
     }
 
     pub fn has_saved_data(&self) -> bool {
@@ -767,23 +789,21 @@ impl KeptChatDraft {
         self.confirmed_waiting.is_some() || (self.is_empty() && self.restored_queue.is_some())
     }
 
-    /// Keeps the newest [`Self::LIMIT`] entries closed within
-    /// [`Self::RETENTION_MS`] of `now_unix_ms`. Drafts take priority over
-    /// entries that only remember a returned queue.
+    /// Keeps every draft closed within [`Self::RETENTION_MS`] of
+    /// `now_unix_ms`, and the newest [`Self::RECEIPT_LIMIT`] entries that only
+    /// remember a returned queue.
     pub fn retain_recent(drafts: &mut HashMap<CardId, Self>, now_unix_ms: i64) {
         drafts.retain(|_, draft| {
             draft.has_saved_data()
                 && now_unix_ms.saturating_sub(draft.closed_at_unix_ms) <= Self::RETENTION_MS
         });
-        if drafts.len() <= Self::LIMIT {
-            return;
-        }
-        let mut order = drafts
+        let mut receipts = drafts
             .iter()
-            .map(|(card, draft)| (!draft.is_empty(), draft.closed_at_unix_ms, *card))
+            .filter(|(_, draft)| draft.is_empty())
+            .map(|(card, draft)| (draft.closed_at_unix_ms, *card))
             .collect::<Vec<_>>();
-        order.sort_unstable_by(|a, b| b.cmp(a));
-        for (_, _, card) in order.into_iter().skip(Self::LIMIT) {
+        receipts.sort_unstable_by(|a, b| b.cmp(a));
+        for (_, card) in receipts.into_iter().skip(Self::RECEIPT_LIMIT) {
             drafts.remove(&card);
         }
     }
@@ -884,6 +904,11 @@ pub struct SavedQueue {
     /// reopened card connects through.
     #[serde(default)]
     pub stopped: bool,
+    /// Which of `messages`, by ID, the reader had asked back when the answer
+    /// was lost. A queue that ends without one of them doesn't settle it: the
+    /// provider may have let go of it, and its text is nowhere else then.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub returning: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored: Option<RestoredQueue>,
 }
@@ -891,6 +916,14 @@ pub struct SavedQueue {
 impl SavedQueue {
     pub fn is_empty(&self) -> bool {
         self.messages.is_empty() && self.restored.is_none()
+    }
+
+    /// Settles the messages against the queue their conversation ended with,
+    /// which names, by ID, all it still held. What is left was asked back and
+    /// isn't in it, so its text is nowhere else.
+    pub fn settle(&mut self, named: impl Fn(&str) -> bool) {
+        self.messages
+            .retain(|message| self.returning.contains(&message.id) && !named(&message.id));
     }
 }
 
@@ -932,6 +965,58 @@ impl HostSessionProof {
         !self.host_session_id.as_str().is_empty()
             && !self.boot_id.as_str().is_empty()
             && !self.host_incarnation.as_str().is_empty()
+    }
+}
+
+/// How many daemons, this one included, have taken over from each other since
+/// this boot's first. Read from and written with the daemon's lease.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct DaemonTurn(std::num::NonZeroU64);
+
+impl DaemonTurn {
+    pub const FIRST: Self = Self(std::num::NonZeroU64::MIN);
+
+    /// The turn of the daemon that takes over from this one.
+    #[must_use]
+    pub fn next(self) -> Self {
+        Self(self.0.saturating_add(1))
+    }
+}
+
+impl std::fmt::Display for DaemonTurn {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl std::str::FromStr for DaemonTurn {
+    type Err = std::num::ParseIntError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        value.parse().map(Self)
+    }
+}
+
+/// One run of a daemon. Two runs that share a proof host the same sessions
+/// under the same names. Only the same run still has what a daemon keeps in
+/// memory alone: its counters, and what it would know had it arrived.
+///
+/// Never store or send this where a helper or a receipt compares a whole
+/// [`HostSessionProof`]; the turn goes beside it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonRun {
+    #[serde(flatten)]
+    pub proof: HostSessionProof,
+    /// `None` for a daemon that names no turn. Those take a new proof at every
+    /// start, so the pair still tells their runs apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<DaemonTurn>,
+}
+
+impl From<HostSessionProof> for DaemonRun {
+    fn from(proof: HostSessionProof) -> Self {
+        Self { proof, turn: None }
     }
 }
 
@@ -1341,10 +1426,6 @@ impl ChannelTitleSource {
     /// the channel's conversation.
     pub fn is_given(self) -> bool {
         matches!(self, Self::Manual | Self::Agent)
-    }
-
-    pub fn accepts(self, title: &str, suggested: Self) -> bool {
-        !suggested.is_given() && (title.is_empty() || suggested > self)
     }
 
     /// Refreshes from the same conversation only after its shared ownership has
@@ -2146,6 +2227,21 @@ impl SavedHistoryChat {
     }
 }
 
+/// What a window store saves of its chats, by navigation field, that can hold
+/// something typed there and not sent. Each is a map or a list, empty when
+/// nothing is.
+pub const UNSENT_CHAT_FIELDS: [&str; 9] = [
+    "chat_drafts",
+    "chat_draft_attachments",
+    "chat_waiting_messages",
+    "chat_update_held",
+    "chat_reader_held",
+    "chat_unconfirmed",
+    "recovered_chat_prompts",
+    "kept_chat_drafts",
+    "kept_chat_unconfirmed",
+];
+
 /// What a person typed in this window outside its chats and has not sent, so
 /// that it comes back however the window went.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2165,9 +2261,17 @@ pub struct UnsentText {
     /// Pull requests, one for each checkout and branch.
     #[serde(default)]
     pub pull_requests: Vec<UnsentPullRequest>,
+    /// Edited messages of merges, one for each pull request.
+    #[serde(default)]
+    pub merges: Vec<UnsentMerge>,
     /// Answers begun to the questions agents ask in chats.
     #[serde(default)]
     pub answers: Vec<UnsentAnswer>,
+    /// Automations and saved commands written in their forms.
+    #[serde(default)]
+    pub automations: Vec<crate::automations::UnsentAutomation>,
+    #[serde(default)]
+    pub commands: Vec<crate::commands::UnsentCommand>,
     /// The chat being written over the window, in no channel yet.
     #[serde(default)]
     pub chat: Option<UnsentChat>,
@@ -2185,7 +2289,10 @@ impl UnsentText {
             && self.commits.is_empty()
             && self.device_commits.is_empty()
             && self.pull_requests.is_empty()
+            && self.merges.is_empty()
             && self.answers.is_empty()
+            && self.automations.is_empty()
+            && self.commands.is_empty()
             && self.chat.is_none()
     }
 }
@@ -2237,6 +2344,33 @@ pub struct UnsentAnswer {
     /// A digest of what was asked, the only question it is put back to.
     pub asked: String,
     pub values: Vec<String>,
+    /// Which of `values` is the person's own words rather than a choice:
+    /// those outlive a question that is never asked again.
+    #[serde(default)]
+    pub typed: Option<usize>,
+    /// Whether it was sent and nothing said that it didn't arrive.
+    #[serde(default)]
+    pub sent: bool,
+}
+
+/// How a person edited the message of a merge that has not been made.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnsentMerge {
+    pub pull_request: crate::github_identity::PullRequestKey,
+    /// What GitHub would have had the commit say when it was edited. A part
+    /// GitHub has changed since is shown as GitHub has it.
+    pub suggested: cagents_repository::github::merging::MergeMessage,
+    pub message: cagents_repository::github::merging::MergeMessage,
+    /// Other edits of it, still offered, the next one last.
+    #[serde(default)]
+    pub earlier: Vec<MergeEdit>,
+}
+
+/// A merge's message as a person edited it from one GitHub suggested.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeEdit {
+    pub suggested: cagents_repository::github::merging::MergeMessage,
+    pub message: cagents_repository::github::merging::MergeMessage,
 }
 
 /// A pull request a person wrote and has not created.

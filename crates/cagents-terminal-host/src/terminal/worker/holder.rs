@@ -862,7 +862,9 @@ fn attach_with_replay_protection(
     };
     let failed =
         |error: io::Error| format!("adopt terminal holder at {}: {error}", socket.display());
-    let control = crate::daemon::holder_registry::connect(socket).map_err(failed)?;
+    let deadline = Instant::now() + HANDOVER_TIMEOUT;
+    let control =
+        crate::daemon::holder_registry::connect_until(socket, deadline).map_err(failed)?;
     let peer = peer_credentials(&control).map_err(failed)?;
     if evidence.as_ref().is_some_and(|record| {
         i64::from(peer.pid) != i64::from(record.holder.pid)
@@ -890,7 +892,6 @@ fn attach_with_replay_protection(
     // A refused or malformed handshake grants no authority to release it.
     holder.detached = true;
     holder.pin = Some(HolderPin::Adopted(pin));
-    let deadline = Instant::now() + HANDOVER_TIMEOUT;
     let request = Request::Attach {
         protocol: PROTOCOL,
         recovery,
@@ -1499,6 +1500,9 @@ impl Holder {
             Instant::now() + HANDOVER_TIMEOUT,
         )
     }
+    pub(super) fn adoption_pending(&self) -> bool {
+        self.adoption_pending
+    }
     pub(super) fn commit_adoption(&mut self) -> Result<(), String> {
         if !self.adoption_pending {
             return Ok(());
@@ -2011,14 +2015,9 @@ impl Residence {
             }
             // A daemon can exit after writing the record and before the
             // holder receives it. Retry may retire that exact dead owner.
-            let Some(previous) = registry::evidence(&socket)?.filter(|previous| {
-                [&previous.holder, &previous.root]
-                    .into_iter()
-                    .all(|process| match registry::Process::read(process.pid) {
-                        Ok(current) => current != *process,
-                        Err(error) => error.kind() == io::ErrorKind::NotFound,
-                    })
-            }) else {
+            let Some(previous) = registry::evidence(&socket)?
+                .filter(|previous| previous.holder_gone() && previous.root.is_gone())
+            else {
                 return Err("A terminal holder already owns this endpoint".into());
             };
             previous.remove(&directory);
@@ -3339,7 +3338,8 @@ fn inspect_replay(
     omit_history: bool,
 ) -> Result<(Recovery, bool, bool, bool), String> {
     let control =
-        crate::daemon::holder_registry::connect(socket).map_err(|error| error.to_string())?;
+        crate::daemon::holder_registry::connect_until(socket, Instant::now() + HANDOVER_TIMEOUT)
+            .map_err(|error| error.to_string())?;
     let peer = peer_credentials(&control).map_err(|error| error.to_string())?;
     if peer.uid != crate::daemon::current_uid()
         || i64::from(peer.pid) != i64::from(expected.holder.pid)

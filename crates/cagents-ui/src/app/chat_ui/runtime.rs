@@ -6,6 +6,16 @@ thread_local! {
 
 mod lifecycle;
 mod snapshot_install;
+pub(super) use snapshot_install::GoingBack;
+
+/// Whether taking in a publication passed over the transcript's prepared
+/// messages ([`Runtime::prepare_transcript_cache`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app) enum TranscriptPass {
+    Made,
+    /// It showed nothing new, or the chat is hidden and prepares nothing.
+    Skipped,
+}
 
 impl Runtime {
     pub(in crate::app) fn completion_token(&self) -> Option<completion::Token> {
@@ -532,6 +542,7 @@ impl Runtime {
             return false;
         }
         let changed = draft.changed;
+        self.withdraw_dictated_send();
         if !edited {
             self.mutate_attachment_draft(draft_input::Mutation::Attachments);
         }
@@ -748,7 +759,7 @@ impl Runtime {
         if self
             .opening_attachment
             .as_ref()
-            .is_some_and(|(_, attachment)| !self.attachments.contains(attachment))
+            .is_some_and(|opening| !self.attachments.contains(&opening.attachment))
         {
             self.opening_attachment = None;
         }
@@ -797,7 +808,8 @@ impl Runtime {
         if self.has_unsent_words_or_attachments() || self.history.is_browsing() {
             self.history.remember_recoverable(text, attachments);
             self.note(
-                "At the start of the composer, press Up to recall the refused prompt.".into(),
+                "At the start of the composer, press Up to recall the message that wasn't sent."
+                    .into(),
             );
         } else {
             self.show_refused_prompt(text, attachments);
@@ -911,6 +923,7 @@ impl Runtime {
                 .chain(self.commands.unsent())
                 .all(|outgoing| outgoing.in_transcript())
             && self.followups.is_empty()
+            && self.waiting_work.rows().is_empty()
     }
 
     pub(in crate::app) fn queue_taken_back(&self, id: &str) -> bool {
@@ -1141,6 +1154,30 @@ impl Runtime {
             .filter(|followup| followup.restored != Some(update_held::Restored::Doubtful))
     }
 
+    /// Those of [`Self::going_followups`] that go next, as one prompt: a
+    /// command by itself, or else all before the next command.
+    pub(super) fn next_followups(&self, snapshot: &Snapshot) -> Vec<&Followup> {
+        let mut going = self.going_followups();
+        let Some(first) = going.next() else {
+            return Vec::new();
+        };
+        let mut next = vec![first];
+        if !is_command(&first.text, snapshot) {
+            next.extend(going.take_while(|followup| !is_command(&followup.text, snapshot)));
+        }
+        next
+    }
+
+    /// Whether a command is among several messages held here, which the
+    /// composer would make one message of.
+    pub(super) fn holds_command_among_others(&self) -> bool {
+        self.followups.len() > 1
+            && self
+                .followups
+                .iter()
+                .any(|followup| is_command(&followup.text, &self.snapshot))
+    }
+
     /// Whether what this window holds waits for its account to have usage
     /// again, or for the conversation to move to one that has. The turn these
     /// messages follow would only fail them there.
@@ -1259,28 +1296,126 @@ impl Runtime {
             && !self.is_recalling(&message.id)
     }
 
+    /// The messages asked back or removed whose answer is still to come.
+    pub(super) fn awaited_recalls(&self) -> impl Iterator<Item = &Recall> {
+        self.recalling.iter().filter(|recall| !recall.doubtful)
+    }
+
+    pub(super) fn awaits_recall(&self) -> bool {
+        self.awaited_recalls().next().is_some()
+    }
+
+    /// Whether the text of a message asked back may still be about to return,
+    /// which only this window can take.
+    pub(super) fn text_returning(&self) -> bool {
+        self.recalling
+            .iter()
+            .any(|recall| recall.returns && recall.asked.elapsed() < RECALL_WAIT)
+    }
+
     pub(in crate::app) fn is_recalling(&self, id: &str) -> bool {
-        self.recalling.iter().any(|recall| recall.message.id == id)
+        self.awaited_recalls().any(|recall| recall.message.id == id)
+    }
+
+    /// Answers a request to let go of the queued message `id` that failed
+    /// with `error`. What the provider has said of the message by now goes
+    /// first, as this answer can overtake it. A refusal leaves the message
+    /// waiting. A lost answer or connection says nothing of it, nor does a
+    /// refusal after one: the provider may have let go of it all the same,
+    /// and its text exists nowhere else then.
+    pub(super) fn recall_failed(&mut self, id: &str, error: &str) {
+        self.settle_recalls(&self.latest_snapshot());
+        let Some(index) = self
+            .recalling
+            .iter()
+            .position(|recall| recall.message.id == id)
+        else {
+            return;
+        };
+        let label = self.session.launch.provider.label();
+        let connected = self.handle().is_some_and(|handle| handle.is_connected());
+        let recall = &mut self.recalling[index];
+        let note = if !connected || recall.again || chat::failure::unacknowledged(error) {
+            recall.doubtful = true;
+            recall.unanswered(label)
+        } else {
+            // One no longer listed was settled above.
+            self.recalling
+                .remove(index)
+                .refused(label, true, Some(error))
+        };
+        self.note_waiting_message(note);
+        self.end_answered_batch();
+        let _ = self.present();
+    }
+
+    /// The connection that was to answer for these is gone. One to the same
+    /// daemon can still say what became of them.
+    pub(super) fn doubt_recalls(&mut self) {
+        for recall in &mut self.recalling {
+            recall.doubtful = true;
+        }
+    }
+
+    /// The messages asked back whose text has not returned, in the order they
+    /// waited. What the provider last said comes first: an answer, or that it
+    /// ended with its queue, returns the text to the draft here.
+    pub(super) fn unanswered_take_backs(&mut self) -> Vec<chat::QueuedMessage> {
+        let last = self.latest_snapshot();
+        self.settle_recalls(&last);
+        self.restore_exited_queue();
+        let mut unanswered: Vec<_> = self
+            .recalling
+            .iter()
+            .filter(|recall| recall.returns && !self.queue_taken_back(&recall.message.id))
+            .map(|recall| recall.message.clone())
+            .collect();
+        unanswered.sort_by_key(|message| {
+            last.queued_messages
+                .iter()
+                .position(|queued| queued.id == message.id)
+        });
+        unanswered
+    }
+
+    /// Nothing more will be said of these: the queue they wait in ended, and
+    /// `last` is all its provider said of them.
+    pub(super) fn end_recalls(&mut self, last: &Snapshot) {
+        self.settle_recalls(last);
+        if !self.recalling.is_empty() {
+            self.recalling.clear();
+            self.recall_batch = None;
+            self.drop_waiting_message_note();
+        }
     }
 
     /// Settles each message asked back or removed against what the provider
     /// now says. One the provider keeps is said at the composer, where it
     /// was asked for: the conversation itself did nothing wrong.
     pub(in crate::app) fn settle_recalls(&mut self, snapshot: &Snapshot) {
+        if self.recalling.is_empty() {
+            return;
+        }
         let label = self.session.launch.provider.label();
         let mut kept = None;
         for recall in std::mem::take(&mut self.recalling) {
             let id = &recall.message.id;
+            // Asked for again after a lost answer, a message can be answered
+            // twice: let go of, and then no longer there to let go of.
             let answer = snapshot
                 .queue_removals
                 .iter()
                 .filter(|removal| &removal.id == id)
                 .skip(recall.answered)
-                .last();
+                .max_by_key(|removal| removal.removed);
             let listed = snapshot
                 .queued_messages
                 .iter()
                 .any(|queued| &queued.id == id);
+            // What was said of not knowing gives way to knowing.
+            if recall.doubtful && (answer.is_some() || !listed) {
+                self.drop_waiting_message_note();
+            }
             match answer {
                 Some(removal) if removal.removed && !recall.returns => {}
                 Some(removal) if removal.removed => {
@@ -1318,8 +1453,16 @@ impl Runtime {
         if let Some(kept) = kept {
             self.note_waiting_message(kept);
         }
-        // Once every message of a batch has been answered, where the rest
-        // would go no longer matters.
+        self.end_answered_batch();
+        // Out of sight, the chat was followed for these.
+        if !self.awaits_recall() {
+            let _ = self.present();
+        }
+    }
+
+    /// Once every message of a batch has been answered, where the rest would
+    /// go no longer matters.
+    fn end_answered_batch(&mut self) {
         if let Some(batch) = &self.recall_batch
             && !self
                 .recalling
@@ -1343,7 +1486,7 @@ impl Runtime {
     /// Whether Ctrl+Up is the queue's: anything waits or is coming back, so
     /// a press either takes them back or says why it can't.
     pub(in crate::app) fn take_back_all_answers(&self) -> bool {
-        !self.recalling.is_empty()
+        self.awaits_recall()
             || !self.followups.is_empty()
             || self
                 .snapshot
@@ -1361,9 +1504,9 @@ impl Runtime {
             .iter()
             .filter(|message| !self.queue_taken_back(&message.id))
             .collect();
-        if self.recalling.iter().any(|recall| recall.returns) {
+        if self.awaited_recalls().any(|recall| recall.returns) {
             "Those messages are already on their way back to the composer.".into()
-        } else if !self.recalling.is_empty() {
+        } else if self.awaits_recall() {
             "Those messages are being removed from the queue, so they can't be taken back.".into()
         } else if !waiting.is_empty() && self.provider_stopped() {
             format!("{label} isn't running, so the queued messages can't be taken back now.")
@@ -1835,6 +1978,15 @@ impl Runtime {
                 }
             }
         }
+        // A side question given back is saved as the draft where there is no
+        // other. OMP's refused prompts are saved apart.
+        if text.trim().is_empty()
+            && attachments.is_empty()
+            && self.session.launch.provider != Provider::Omp
+            && let Some(question) = self.history.last_recoverable()
+        {
+            text.clone_from(&question.text);
+        }
         (text, attachments)
     }
 
@@ -1878,7 +2030,13 @@ impl Runtime {
             return false;
         }
         self.dismiss_suggestion();
-        self.replace_edited_draft(text_editor::Content::with_text(&expected.text));
+        // What is still loading into the empty draft follows it.
+        self.insert_in_draft(
+            text_editor::Content::with_text(&expected.text),
+            0,
+            attachment_draft::Side::After,
+        );
+        self.end_history_walk();
         true
     }
 
@@ -1890,6 +2048,8 @@ impl Runtime {
             self.reopening_queue_source = None;
             self.deferred_hold = false;
             self.own_message = None;
+            // The steps toward it are addressed to the old target.
+            self.drop_kept_place();
             // A look back scheduled for restored prompts is addressed to
             // the old target, and would not find this runtime.
             self.restored_wait = None;
@@ -1897,8 +2057,10 @@ impl Runtime {
             self.end_colour_waits();
             self.selection_document.get_mut().retarget();
             self.file_suggestions.clear();
-            self.attachment_inserts.keep_reopened();
-            self.mutate_attachment_draft(draft_input::Mutation::Replace(target.into()));
+            self.keep_reopened_attachments();
+            // The draft stays as it is, and so does a Send waiting for the
+            // last dictated words, unless something it was to carry goes.
+            self.follow_draft_change(draft_input::Mutation::Replace(target.into()));
             if self.draft_permission.pending.is_some() {
                 // A failed first send can restore this recipe under the new
                 // target. The old target's worker cannot answer it.
@@ -1906,6 +2068,7 @@ impl Runtime {
             }
             // The same goes for the model its settings name.
             self.configured_model.retarget();
+            self.limit_wait.retarget();
             self.target = target;
         }
     }
@@ -1941,6 +2104,21 @@ impl Runtime {
             None => draft_input::Mutation::Attachments,
         });
         self.set_draft(composer);
+    }
+
+    /// Adds `text` after what the composer shows, with `apart` between them.
+    /// What is still loading keeps its place.
+    pub(super) fn append_to_draft(&mut self, text: &str, apart: &str) {
+        // A recalled message is the draft from here on, so what loads into
+        // it stays too.
+        self.adopt_recalled_prompt();
+        let written = self.composer.text();
+        let apart = if written.trim().is_empty() { "" } else { apart };
+        self.insert_in_draft(
+            text_editor::Content::with_text(&format!("{written}{apart}{text}")),
+            written.len(),
+            attachment_draft::Side::Before,
+        );
     }
 
     fn set_draft(&mut self, composer: quotes::Composer) {
@@ -2002,9 +2180,14 @@ impl Runtime {
             files_elsewhere: None,
             usage_limit: None,
             limit_wait: Default::default(),
+            waiting_work: Default::default(),
             limit_ways: Default::default(),
             continuing: Default::default(),
+            has_keyboard: Default::default(),
             cut_off: Default::default(),
+            ending: Default::default(),
+            unalerted: Default::default(),
+            called: Default::default(),
             limit_refresh_pending: false,
             visible_limit_episode: None,
             sign_in_check: None,
@@ -2042,6 +2225,7 @@ impl Runtime {
             parked_queue: Vec::new(),
             composer_actions: false,
             composer_actions_query: String::new(),
+            composer_marked: None,
             composer_search_focused: false,
             mode_before_plan: None,
             mode_to_remember: None,
@@ -2054,6 +2238,8 @@ impl Runtime {
             prose_layout: Arc::default(),
             fork_requested: false,
             fork_seen: None,
+            going_back: None,
+            revealed_draft: None,
             file_suggestions: Default::default(),
             find: None,
             find_matches: Revised::default(),
@@ -2110,6 +2296,7 @@ impl Runtime {
             opened: Revised::default(),
             settled_folds: HashSet::new(),
             settled_generation: 0,
+            turn_began: None,
             kept_previews: Revised::default(),
             edits_unfolded: Revised::default(),
             tool_groups_expanded: false,
@@ -2141,10 +2328,13 @@ impl Runtime {
             unfolded: Revised::default(),
             answers: HashMap::new(),
             saved_answers: Vec::new(),
+            doubtful_answers: HashSet::new(),
             denial_notes: HashSet::new(),
             request_cards: request_card::Cards::default(),
             keyboard_card: None,
             composer_rests: std::cell::Cell::new(None),
+            queue_key_rests: std::cell::Cell::new(None),
+            send_now_unanswered: false,
             commands: commands::Commands::default(),
             next_command: 0,
             disconnected: false,
@@ -2156,11 +2346,13 @@ impl Runtime {
             warm: None,
             error: None,
             composer_notes: composer_note::Notes::default(),
+            placed_offer: None,
             declined_started: false,
             side_question: None,
             dictation: None,
             dictation_progress: None,
             capacity_refusal: None,
+            missing_cli_failure: None,
             identity_refusal: None,
             view_refused: None,
             close_refusal: None,
@@ -2184,19 +2376,22 @@ impl Runtime {
             picker_opener: None,
             history: Default::default(),
             selection_bookmarks: Default::default(),
+            selection_menu_link: Default::default(),
             selection_document: Default::default(),
             denial_inputs: Default::default(),
             scroll: view::Scroll::default(),
             history_estimate: Default::default(),
             sought: None,
+            kept_place: None,
             own_message: None,
+            own_message_said: Default::default(),
             window_held: false,
             deferred_hold: false,
             awaits_answer: None,
             subagent_scroll: HashMap::new(),
             page_request: None,
             deferred_page: None,
-            earlier_page_failed: false,
+            earlier_page_failed: None,
             unseen_activity: false,
             earlier_asked: None,
             later_asked: None,
@@ -2236,10 +2431,11 @@ impl Runtime {
         self.subagent_scroll.clear();
         self.page_request = None;
         self.deferred_page = None;
-        self.earlier_page_failed = false;
+        self.earlier_page_failed = None;
         self.scroll = view::Scroll::default();
         self.history_estimate.take();
         self.sought = None;
+        self.kept_place = None;
         self.own_message = None;
         self.window_held = false;
         self.deferred_hold = false;
@@ -2608,7 +2804,7 @@ impl Runtime {
                         field.id != chat::DENIAL_NOTE
                             || (action == chat::DENY && self.denial_notes.contains(&request.id))
                     })
-                    .cloned()
+                    .map(|value| value.sent(field))
                     .unwrap_or_default(),
             })
             .collect()
@@ -2692,7 +2888,6 @@ impl Runtime {
             self.session.native_continuity,
             chat::NativeContinuity::ReconnectOnly
         ) && self.session.terminal.is_none()
-            && self.session.owned_codex_listener.is_none()
             && self
                 .session
                 .proof
@@ -2749,6 +2944,7 @@ impl Runtime {
             && !self.closed_elsewhere
             && self.start_blocked.is_none()
             && !self.capacity_refused()
+            && !self.missing_cli_failed()
             && self.auth_error().is_none()
             && !self.terminal_handoff_stopped
             && !self.has_connected_saved_history(&self.snapshot)
@@ -2822,12 +3018,18 @@ impl Runtime {
 
     /// Whether this conversation can be forked now: it is settled, between
     /// turns, with nothing of its own on the way that a fork would leave
-    /// behind. Fork and its fork points are offered on these terms, so a
-    /// press is never dropped for a reason they don't show.
-    pub(in crate::app) fn can_fork(&self, transitioning: bool) -> bool {
+    /// behind, and the projects a new chat goes in are loaded. Fork and its
+    /// fork points are offered on these terms, so a press is never dropped for
+    /// a reason they don't show.
+    pub(in crate::app) fn can_fork(
+        &self,
+        transitioning: bool,
+        waiting_for_workspace: bool,
+    ) -> bool {
         let snapshot = &self.snapshot;
         let parked = self.can_send_after_idle_resume();
-        self.composer_available(transitioning)
+        !waiting_for_workspace
+            && self.composer_available(transitioning)
             && (snapshot.ready || parked)
             && (!snapshot.exited || parked)
             && snapshot.read_only_reason.is_none()
@@ -2842,6 +3044,7 @@ impl Runtime {
     pub(in crate::app) fn composer_action_rows(
         &self,
         transitioning: bool,
+        waiting_for_workspace: bool,
     ) -> Vec<(ComposerRow, bool)> {
         let snapshot = &self.snapshot;
         let parked = self.can_send_after_idle_resume();
@@ -2876,7 +3079,7 @@ impl Runtime {
             (
                 snapshot.capabilities.branch,
                 ComposerRow::Fork,
-                self.can_fork(transitioning),
+                self.can_fork(transitioning, waiting_for_workspace),
             ),
             (
                 snapshot.capabilities.compact,
@@ -2991,7 +3194,11 @@ impl Runtime {
 
     /// The `+` menu in the order it lists its entries, narrowed by its
     /// search, each with whether it can be pressed now.
-    pub(super) fn composer_menu(&self, transitioning: bool) -> Vec<(MenuEntry<'_>, bool)> {
+    pub(super) fn composer_menu(
+        &self,
+        transitioning: bool,
+        waiting_for_workspace: bool,
+    ) -> Vec<(MenuEntry<'_>, bool)> {
         let query = self.composer_actions_search();
         // Every word searched for starts a word of what the row does.
         let found = |row: ComposerRow| {
@@ -3004,7 +3211,7 @@ impl Runtime {
         // Naming something changes only the draft, which stays editable
         // while a turn runs and while a message waits to go.
         let names = !transitioning && !self.closed_elsewhere && !self.disconnected;
-        self.composer_action_rows(transitioning)
+        self.composer_action_rows(transitioning, waiting_for_workspace)
             .into_iter()
             .filter(|(row, _)| found(*row))
             .map(|(row, enabled)| (MenuEntry::Row(row), enabled))
@@ -3014,6 +3221,83 @@ impl Runtime {
                     .map(|name| (MenuEntry::Named(name), names)),
             )
             .collect()
+    }
+
+    /// The controls of the `+` menu's `entries`, each the same node in every
+    /// snapshot: its search names the marked one as its active descendant. A
+    /// provider that lists a name twice gets a node for each row.
+    pub(super) fn composer_menu_controls(
+        &self,
+        entries: &[(MenuEntry<'_>, bool)],
+    ) -> Vec<widget::Id> {
+        let mut seen = HashMap::<&str, usize>::new();
+        entries
+            .iter()
+            .map(|(entry, _)| {
+                let control = match entry {
+                    MenuEntry::Row(row) => Cow::Borrowed(row.id()),
+                    MenuEntry::Named(name) => {
+                        let nth = seen.entry(&*name.insertion).or_insert(0);
+                        *nth += 1;
+                        Cow::Owned(format!("chat-actions-name-{nth}-{}", name.insertion))
+                    }
+                };
+                card_option_id(self.target.card, &control)
+            })
+            .collect()
+    }
+
+    /// Which of the `+` menu's `entries` its search marks, for Enter to take:
+    /// the one the arrows left it on, or else the first that can be pressed.
+    pub(super) fn composer_menu_choice(
+        &self,
+        entries: &[(MenuEntry<'_>, bool)],
+        controls: &[widget::Id],
+    ) -> Option<usize> {
+        self.composer_marked
+            .as_ref()
+            .and_then(|marked| controls.iter().position(|control| control == marked))
+            .filter(|index| entries[*index].1)
+            .or_else(|| entries.iter().position(|(_, enabled)| *enabled))
+    }
+
+    /// The row of the `+` menu its search marks, as it is listed now.
+    pub(super) fn composer_menu_marked(
+        &self,
+        transitioning: bool,
+        waiting_for_workspace: bool,
+    ) -> Option<usize> {
+        let entries = self.composer_menu(transitioning, waiting_for_workspace);
+        let controls = self.composer_menu_controls(&entries);
+        self.composer_menu_choice(&entries, &controls)
+    }
+
+    /// Marks the next of the `+` menu's rows that can be pressed, or the
+    /// previous one, wrapping around, and says which row it is.
+    pub(super) fn step_composer_menu(
+        &mut self,
+        transitioning: bool,
+        waiting_for_workspace: bool,
+        backwards: bool,
+    ) -> Option<usize> {
+        let (row, control) = {
+            let entries = self.composer_menu(transitioning, waiting_for_workspace);
+            let controls = self.composer_menu_controls(&entries);
+            let marked = self.composer_menu_choice(&entries, &controls)?;
+            let count = entries.len();
+            let row = (1..=count)
+                .map(|step| {
+                    if backwards {
+                        (marked + count - step) % count
+                    } else {
+                        (marked + step) % count
+                    }
+                })
+                .find(|row| entries[*row].1)?;
+            (row, controls[row].clone())
+        };
+        self.composer_marked = Some(control);
+        Some(row)
     }
 
     /// Names `insertion` in the draft as a word of its own, through the same
@@ -3155,6 +3439,24 @@ impl Runtime {
         self.capacity_refusal.is_some() && self.capacity_refusal == self.error
     }
 
+    /// The provider whose CLI wasn't found on the failed start this pane
+    /// still shows; any later error or switching the draft to another
+    /// provider replaces it.
+    pub(in crate::app) fn missing_cli_provider(&self) -> Option<Provider> {
+        if self.start_blocked.is_some() {
+            return None;
+        }
+        let (provider, message) = self.missing_cli_failure.as_ref()?;
+        (self.error.as_deref() == Some(message.as_str())
+            && *provider == self.session.launch.provider)
+            .then_some(*provider)
+    }
+
+    /// Whether this pane currently reports a missing-CLI start failure.
+    pub(in crate::app) fn missing_cli_failed(&self) -> bool {
+        self.missing_cli_provider().is_some()
+    }
+
     /// Whether storage's refusal of this pane's identity is still what it
     /// shows, so its draft can only be sent from another chat.
     pub(super) fn identity_refused(&self) -> bool {
@@ -3192,6 +3494,17 @@ impl Runtime {
         self.account_picker = false;
         self.account_query = None;
     }
+
+    /// Closes the lists of where and how a chat starts, which are not drawn
+    /// once it has: one left open would go on taking the composer's keys.
+    pub(in crate::app) fn close_start_pickers(&mut self) {
+        self.model_picker = None;
+        self.close_account_picker();
+        self.close_scope_picker();
+        // The permissions stay open, with the keyboard if they have it.
+        self.picker_keyboard &= self.permission_picker;
+    }
+
     /// Whether this draft's provider, model and account can still change: it
     /// has not started, and its first message is not on its way.
     pub(in crate::app) fn choosing(&self) -> bool {
@@ -3346,11 +3659,8 @@ impl Runtime {
                 changed = true;
             }
         }
-        if changed && self.visible.load(Ordering::Relaxed) {
-            let snapshot = self.snapshot.clone();
-            self.prepare_transcript_cache(&snapshot);
-        }
         if changed {
+            self.prepare_again();
             // A search reads links as their labels, which have just changed.
             self.refresh_find_work();
         }
@@ -3400,10 +3710,7 @@ impl Runtime {
                 cached.rehighlight(theme);
             }
         }
-        if self.visible.load(Ordering::Relaxed) {
-            let snapshot = self.snapshot.clone();
-            self.prepare_transcript_cache(&snapshot);
-        }
+        self.prepare_again();
     }
 
     /// Whether a turn runs, as the provider last said.
@@ -3474,6 +3781,7 @@ impl Runtime {
 
     pub(in crate::app) fn awaits_history_viewport(&self) -> bool {
         self.deferred_hold
+            || self.awaits_own_place()
             || self
                 .deferred_page
                 .is_some_and(|page| page.needs_viewport(self.scroll_memory.edge(None)))
@@ -3989,7 +4297,12 @@ impl Runtime {
             self.find_matches.edit().clear();
             self.find_index = 0;
             self.switch_child_cache(selected.as_deref());
+            // A window held where they read is theirs to find unchanged.
+            if self.selected_subagent.is_none() && !self.window_held {
+                self.look_away();
+            }
             self.selected_subagent = selected;
+            self.look_back();
             self.row_owners.clear();
             self.dirty_transcript_items.borrow_mut().mark_all();
         }
@@ -4132,8 +4445,47 @@ impl Runtime {
         &mut self,
         snapshot: &Snapshot,
     ) -> preparation::MetadataRetirement {
+        #[cfg(test)]
+        TRANSCRIPT_PASSES.with(|passes| passes.set(passes.get() + 1));
         self.preparation.take_deferred();
         self.prepare_transcript_cache_from(snapshot, None)
+    }
+
+    /// Prepares the shown transcript again after a change to what it was
+    /// prepared with. A warm hidden chat puts that off until it is shown.
+    pub(super) fn prepare_again(&mut self) {
+        if self.visible.load(Ordering::Relaxed) {
+            let snapshot = self.snapshot.clone();
+            self.prepare_transcript_cache(&snapshot);
+        } else if self.warm.is_some() {
+            self.preparation.defer(0);
+        }
+    }
+
+    /// Whether a warm chat shown again with nothing new still has messages to
+    /// prepare: work put off or unfinished when it hid, or a row waiting for
+    /// the text before it.
+    pub(super) fn owes_return_pass(&self) -> bool {
+        self.preparation.owes_pass(self.target)
+            || self
+                .prose_layout
+                .missing_prefix
+                .values()
+                .any(|status| *status == logical_prose::MissingPrefix::Reading)
+    }
+
+    /// Whether an open launch shows a report that was never prepared open.
+    /// Grouping finds what folds where only after an install's pass, and does
+    /// not prepare it while the chat is hidden.
+    pub(super) fn folded_report_unprepared(&self) -> bool {
+        self.selected_subagent.is_none()
+            && self.reports.values().any(|&(launch, _)| {
+                self.snapshot.items.get(launch).is_some_and(|launch| {
+                    self.folded_report(launch).is_some_and(|(_, cached)| {
+                        !cached.diagnostic && cached.report_expanded != Some(true)
+                    }) && self.row_expanded(launch)
+                })
+            })
     }
 
     pub(in crate::app) fn prepare_local_prompt(&mut self) {
@@ -4197,10 +4549,14 @@ impl Runtime {
         let mut dirty_parent_all =
             is_parent && self.cache_synced_stamp.get() != Some(self.cache.stamp());
         let mut dirty_parent_items: Vec<usize> = Vec::new();
+        // Whether an entry changed that no dirty row accounts for. A pass that
+        // changes nothing keeps the cache's stamp, and with it whatever was
+        // derived from the cache.
+        let mut entries_changed = false;
         let cache = if context.is_some() {
             &mut self.child_cache
         } else {
-            self.cache.edit()
+            self.cache.edit_unstamped()
         };
         // Each transcript has its own streaming lifecycle: a child can keep
         // running after the parent finishes. Only its newest item can grow;
@@ -4327,6 +4683,7 @@ impl Runtime {
             if is_parent {
                 dirty_parent_all = true;
             }
+            entries_changed = true;
             // Reused rows must belong to the exact source in this context, at
             // their current key. A duplicate ID's alias may have disappeared.
             let current: HashSet<_> = items.iter().map(Arc::as_ptr).collect();
@@ -4379,7 +4736,7 @@ impl Runtime {
                     self.preparation.forget(key);
                     let mut cached = CachedItem::preparing(item, theme);
                     cached.reader_memory = self.scroll_memory.clone();
-                    cached.figures = self.figures.shared(false).finished(item.at);
+                    cached.figures = self.figures.shared(false).finished(key, item.at);
                     cache.insert(key.to_owned(), cached);
                     presentation_changed = true;
                     if is_parent {
@@ -4425,7 +4782,10 @@ impl Runtime {
                     cached.diagnostic = true;
                     cached.item = Some(item.clone());
                     cached.reader_memory = self.scroll_memory.clone();
-                    cached.figures = self.figures.shared(context.is_some()).finished(item.at);
+                    cached.figures = self
+                        .figures
+                        .shared(context.is_some())
+                        .finished(key, item.at);
                     cached.reader_context.clone_from(&context);
                     cache.insert(key.to_owned(), cached);
                     presentation_changed = true;
@@ -4449,7 +4809,10 @@ impl Runtime {
                         CachedItem::updated(&item.content, theme, previous, false, false, None);
                     cached.item = Some(item.clone());
                     cached.reader_memory = self.scroll_memory.clone();
-                    cached.figures = self.figures.shared(context.is_some()).finished(item.at);
+                    cached.figures = self
+                        .figures
+                        .shared(context.is_some())
+                        .finished(key, item.at);
                     cached.reader_context.clone_from(&context);
                     cache.insert(key.to_owned(), cached);
                     presentation_changed = true;
@@ -4533,6 +4896,7 @@ impl Runtime {
                         .replace(item.clone())
                         .unwrap();
                     retired_metadata.push(old);
+                    entries_changed = true;
                 }
                 let current = cache.get(key);
                 let exact = current
@@ -4615,6 +4979,7 @@ impl Runtime {
                     let cached = cache
                         .entry(key.to_owned())
                         .or_insert_with(|| CachedItem::preparing(item, theme));
+                    entries_changed |= !cached.preparing || report_reveal;
                     cached.preparing = true;
                     if report {
                         cached.report_expanded = Some(true);
@@ -4623,7 +4988,10 @@ impl Runtime {
                         cached.placeholder |= report_reveal;
                     }
                     cached.reader_memory = self.scroll_memory.clone();
-                    cached.figures = self.figures.shared(context.is_some()).finished(item.at);
+                    cached.figures = self
+                        .figures
+                        .shared(context.is_some())
+                        .finished(key, item.at);
                     cached.reader_context.clone_from(&context);
                     if self.preparation.was_deferred() {
                         // A saved row that waits is met again at the head of
@@ -4653,7 +5021,10 @@ impl Runtime {
                 });
             if let Some(cached) = cache.get_mut(key) {
                 cached.reader_memory = self.scroll_memory.clone();
-                cached.figures = self.figures.shared(context.is_some()).finished(item.at);
+                cached.figures = self
+                    .figures
+                    .shared(context.is_some())
+                    .finished(key, item.at);
                 cached.reader_context.clone_from(&context);
                 if is_picture(&item.content) {
                     // Snapshot items are immutable. A retained Arc makes the
@@ -4663,15 +5034,28 @@ impl Runtime {
                     image_changed = cached.image_item.as_ref().is_none_or(|previous| {
                         !Arc::ptr_eq(previous, item) && previous.content != item.content
                     });
-                    if !image_changed {
+                    if !image_changed
+                        && cached
+                            .image_item
+                            .as_ref()
+                            .is_none_or(|previous| !Arc::ptr_eq(previous, item))
+                    {
                         cached.image_item = Some(item.clone());
+                        entries_changed = true;
                     }
                 }
                 let unchanged = cached.item.as_ref().is_some_and(|previous| {
                     Arc::ptr_eq(previous, item) || previous.content == item.content
                 });
                 if unchanged {
-                    cached.item = Some(item.clone());
+                    if cached
+                        .item
+                        .as_ref()
+                        .is_none_or(|previous| !Arc::ptr_eq(previous, item))
+                    {
+                        cached.item = Some(item.clone());
+                        entries_changed = true;
+                    }
                     if !growing {
                         // Prose whose source is provisional went to the worker above;
                         // other items never have a provisional source.
@@ -4712,7 +5096,10 @@ impl Runtime {
             }
             cached.item = Some(item.clone());
             cached.reader_memory = self.scroll_memory.clone();
-            cached.figures = self.figures.shared(context.is_some()).finished(item.at);
+            cached.figures = self
+                .figures
+                .shared(context.is_some())
+                .finished(key, item.at);
             cached.reader_context.clone_from(&context);
             cache.insert(key.to_owned(), cached);
             presentation_changed = true;
@@ -4744,6 +5131,10 @@ impl Runtime {
         }
         self.child_cache_context.clone_from(&context);
         if is_parent {
+            // Rows are marked dirty only for the state their stamp names.
+            if entries_changed || !dirty_parent_items.is_empty() {
+                self.cache.restamp();
+            }
             let mut dirty = self.dirty_transcript_items.borrow_mut();
             if dirty_parent_all {
                 dirty.mark_all();
@@ -4908,13 +5299,10 @@ impl Runtime {
                 .any(|key| !parsed_with.reads_alike(&labels, key));
         if stale && cached.relabel() {
             self.preparation.forget(id);
-            if self.visible.load(Ordering::Relaxed) {
-                if self.selected_subagent.is_none() {
-                    self.mark_cache_synced();
-                }
-                let snapshot = self.snapshot.clone();
-                self.prepare_transcript_cache(&snapshot);
+            if self.visible.load(Ordering::Relaxed) && self.selected_subagent.is_none() {
+                self.mark_cache_synced();
             }
+            self.prepare_again();
         }
         if self.selected_subagent.is_none() {
             let mut dirty = self.dirty_transcript_items.borrow_mut();
@@ -4938,5 +5326,6 @@ impl Runtime {
         self.presentation_revision = self.presentation_revision.wrapping_add(1);
         self.find_navigation.changed_document();
         self.refresh_find();
+        images::sync_answer_viewer(self);
     }
 }

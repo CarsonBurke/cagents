@@ -156,7 +156,18 @@ fn perishable_allowance_wins_among_safe_accounts_across_providers() {
     assert_eq!(score.time_left_basis_points(NOW), basis_points(1.0 / 7.0));
     assert_eq!(
         decision.to_string(),
-        "Routed to Codex · work — 62% of the weekly allowance left, resets in 1d"
+        "Routed to Codex · work — 62% of the weekly usage limit left, resets in 1d"
+    );
+    assert_eq!(
+        RoutingAlternative::LessToSpare.to_string(),
+        "Less of its usage limit is at risk of going unused"
+    );
+    assert_eq!(
+        RoutingRefusal::UsageUnconfirmed {
+            gap: UsageGap::Missing,
+        }
+        .to_string(),
+        "Model usage limit could not be verified because usage is unavailable"
     );
     for (candidate, reason) in decision.alternatives() {
         let expected = if candidate.account == claude {
@@ -228,7 +239,7 @@ fn work_in_progress_claims_spare_allowance_and_moves_new_work_elsewhere() {
     assert!(score.spare_basis_points() < 7_500);
     let alone = route(&variants, &accounts[..1], None, NOW).to_string();
     assert!(
-        alone.contains("75% of the weekly allowance left, about "),
+        alone.contains("75% of the weekly usage limit left, about "),
         "{alone}"
     );
     assert!(
@@ -266,7 +277,7 @@ fn every_window_counts_toward_risk_in_either_order() {
         assert!(
             decision
                 .to_string()
-                .contains("likely to run out before the session allowance resets")
+                .contains("likely to run out before the session usage limit resets")
         );
         scores.push(score);
     }
@@ -441,7 +452,21 @@ fn a_model_is_bound_by_matching_windows_only() {
             Provider::Claude,
             &claude_usage,
             Some("claude-fable-5-2"),
-            Some(7_600),
+            None,
+        ),
+        (
+            &claude,
+            Provider::Claude,
+            &claude_usage,
+            Some("claude-fable-5-1[1m]"),
+            None,
+        ),
+        (
+            &claude,
+            Provider::Claude,
+            &claude_usage,
+            Some("fable"),
+            None,
         ),
         (
             &claude,

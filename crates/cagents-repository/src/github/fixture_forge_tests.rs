@@ -205,9 +205,32 @@ fn the_fixture_forge_answers_with_a_seeded_pull_request() {
         {"__typename":"StatusContext","context":"ci","state":"FAILURE"}
     ]);
     std::fs::write(&forge.seed, seeded_checks.to_string()).unwrap();
-    let (failing, history) = service.sidebar_pages(&key, 50, &cancellation).unwrap();
+    let (mut failing, history) = service.sidebar_pages(&key, 50, &cancellation).unwrap();
+    service.list_failing_checks(&key, &mut failing, REFRESH_CHECKS_WAIT, &cancellation);
     assert_eq!(failing[0].check_summaries()[0].state.0, "FAILURE");
     assert!(history[0].check_summaries().is_empty());
+    // A failing row lists its checks, less one a later run of it replaced.
+    assert_eq!(failing[0].check_summaries()[0].name, "ci");
+    let mut replaced = seed.clone();
+    let run = |conclusion: &str, minute: u8| {
+        let at = format!("2026-11-02T00:{minute:02}:00Z");
+        serde_json::json!({"__typename": "CheckRun", "name": "test", "status": "COMPLETED",
+            "conclusion": conclusion, "startedAt": at, "completedAt": at,
+            "workflowName": "CI", "event": "pull_request"})
+    };
+    replaced[0]["statusCheckRollup"] = serde_json::json!([run("CANCELLED", 1), run("SUCCESS", 5)]);
+    std::fs::write(&forge.seed, replaced.to_string()).unwrap();
+    let (mut passing, _) = service.sidebar_pages(&key, 50, &cancellation).unwrap();
+    service.list_failing_checks(&key, &mut passing, REFRESH_CHECKS_WAIT, &cancellation);
+    assert_eq!(
+        passing[0].check_outcome(),
+        Some(crate::work::CheckOutcome::Passing)
+    );
+    assert!(matches!(
+        &passing[0].status_check_rollup.as_deref().unwrap()[0],
+        PullRequestCheckRollup::CheckRun { event, .. } if event == "pull_request"
+    ));
+    std::fs::write(&forge.seed, seeded_checks.to_string()).unwrap();
     let authored = service
         .authored_pull_requests(&key, 50, 100, &cancellation)
         .unwrap();
@@ -372,4 +395,143 @@ fn the_fixture_forge_answers_with_a_seeded_pull_request() {
         ),
         (7, "FAILURE")
     );
+}
+
+#[test]
+fn the_fixture_forge_answers_pr_status_reads() {
+    if Command::new("jq").arg("--version").output().is_err() {
+        eprintln!("skipped: jq is not installed");
+        return;
+    }
+    let forge = forge();
+    let status_root = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(
+        status_root.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
+    let head = "c".repeat(40);
+    let seed = serde_json::json!([{
+        "id": "PR_kwDOFixture7",
+        "number": 7,
+        "title": "Check PR status offline",
+        "body": "",
+        "state": "OPEN",
+        "isDraft": false,
+        "headRefName": "feature",
+        "headRefOid": head,
+        "headRepository": {"name": "fixture-app"},
+        "headRepositoryOwner": {"login": "Fixture-Owner"},
+        "baseRefName": "main",
+        "author": {"login": "fixture"},
+        "createdAt": "2026-11-01T00:00:00Z",
+        "updatedAt": "2026-11-02T00:00:00Z",
+        "url": "https://github.com/Fixture-Owner/fixture-app/pull/7",
+        "labels": [],
+    }]);
+    let service = GitHubService::system(&forge.gh);
+    let cancellation = CancellationToken::new();
+    let key = service
+        .resolve_repository(&forge.project, &[], &cancellation)
+        .unwrap();
+    let pr_key = PullRequestKey::new(key.clone(), 7).unwrap();
+
+    // A seeded PR without checks reports a complete empty rollup.
+    std::fs::write(&forge.seed, seed.to_string()).unwrap();
+    let no_checks = pr_status::read_with_gh(
+        status_root.path(),
+        "fixture-no-checks",
+        &pr_key,
+        &forge.gh,
+        &cancellation,
+    )
+    .unwrap();
+    assert_eq!(no_checks.outcome, "succeeded");
+    assert_eq!(no_checks.source, "network");
+    let no_checks_snapshot = no_checks.snapshot.as_ref().unwrap();
+    assert_eq!(no_checks_snapshot.pull_request.number, 7);
+    assert_eq!(no_checks_snapshot.pull_request.head_ref_oid, head);
+    assert_eq!(no_checks_snapshot.pull_request.mergeable, "MERGEABLE");
+    assert_eq!(
+        no_checks_snapshot
+            .pull_request
+            .merge_state_status
+            .as_deref(),
+        Some("CLEAN")
+    );
+    assert_eq!(no_checks_snapshot.checks_state, None);
+    assert!(no_checks_snapshot.checks_complete);
+    assert!(no_checks_snapshot.checks.is_empty());
+    assert_eq!(no_checks_snapshot.primary_cost, Some(1));
+    assert_eq!(no_checks_snapshot.transport, pr_status::Transport::Graphql);
+
+    // A failing check context surfaces with its state and UNSTABLE merge state.
+    let mut failing = seed.clone();
+    failing[0]["statusCheckRollup"] = serde_json::json!([
+        {"__typename": "StatusContext", "context": "ci", "state": "FAILURE"}
+    ]);
+    std::fs::write(&forge.seed, failing.to_string()).unwrap();
+    let report = pr_status::read_with_gh(
+        status_root.path(),
+        "fixture-failing",
+        &pr_key,
+        &forge.gh,
+        &cancellation,
+    )
+    .unwrap();
+    assert_eq!(report.outcome, "succeeded");
+    let snapshot = report.snapshot.as_ref().unwrap();
+    assert_eq!(snapshot.checks_state.as_deref(), Some("FAILURE"));
+    assert_eq!(snapshot.checks_passed, 0);
+    assert_eq!(snapshot.checks.len(), 1);
+    assert_eq!(snapshot.checks[0]["context"], "ci");
+    assert_eq!(
+        snapshot.pull_request.merge_state_status.as_deref(),
+        Some("UNSTABLE")
+    );
+
+    // A cancelled check replaced by a later passing run resolves to SUCCESS.
+    let mut replaced = seed;
+    let run = |conclusion: &str, minute: u8| {
+        let at = format!("2026-11-02T00:{minute:02}:00Z");
+        serde_json::json!({"__typename": "CheckRun", "name": "test", "status": "COMPLETED",
+            "conclusion": conclusion, "startedAt": at, "completedAt": at,
+            "workflowName": "CI", "event": "pull_request"})
+    };
+    replaced[0]["statusCheckRollup"] = serde_json::json!([run("CANCELLED", 1), run("SUCCESS", 5)]);
+    std::fs::write(&forge.seed, replaced.to_string()).unwrap();
+    let passing = pr_status::read_with_gh(
+        status_root.path(),
+        "fixture-replaced",
+        &pr_key,
+        &forge.gh,
+        &cancellation,
+    )
+    .unwrap();
+    assert_eq!(passing.outcome, "succeeded");
+    let passing_snapshot = passing.snapshot.as_ref().unwrap();
+    assert_eq!(passing_snapshot.checks_state.as_deref(), Some("SUCCESS"));
+    assert_eq!(passing_snapshot.checks_passed, 1);
+    assert!(passing_snapshot.checks.is_empty());
+
+    // A missing PR fails with GitHub's NOT_FOUND message and a retry deadline.
+    let missing_key = PullRequestKey::new(key, 8).unwrap();
+    let missing = pr_status::read_with_gh(
+        status_root.path(),
+        "fixture-missing",
+        &missing_key,
+        &forge.gh,
+        &cancellation,
+    )
+    .unwrap();
+    assert_eq!(missing.outcome, "failed");
+    assert!(missing.snapshot.is_none());
+    assert!(
+        missing.error.as_deref().is_some_and(
+            |error| error.contains("Could not resolve to a PullRequest with the number of 8.")
+        ),
+        "{:?}",
+        missing.error
+    );
+    assert!(missing.retry_at.is_some());
 }

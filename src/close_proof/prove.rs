@@ -1,6 +1,6 @@
 use std::{path::Path, time::Duration};
 
-use super::{CloseProofReply, CloseProofRequest, KeptPane};
+use super::{CloseProofReply, CloseProofRequest, KeptPane, named_process};
 use crate::{
     control::ControlClient,
     model::{HostSessionProof, TerminalSession},
@@ -263,14 +263,6 @@ pub fn prove_not_hosted_with<T>(
 pub const NOTHING_STARTED: &str = "so nothing was started";
 pub const PANE_KEPT: &str = "so the pane was kept";
 
-/// "ssh-agent (PID 4242)", or "A process (PID 4242)" once it has gone.
-pub fn named_process(name: Option<&str>, pid: u32) -> String {
-    match name {
-        Some(name) => format!("{name} (PID {pid})"),
-        None => format!("A process (PID {pid})"),
-    }
-}
-
 /// Retry cannot determine whether the unreadable processes belong to the
 /// terminal. Keep their identities in diagnostics and give the user a way
 /// to review closing the pane without authorizing a second launch.
@@ -351,10 +343,12 @@ pub fn unreadable_list(processes: &[UnreadableProcess]) -> String {
 
 pub fn unfinished_check_refusal() -> String {
     format!(
-        "Cagents couldn't check every running process, {NOTHING_STARTED}: this terminal may still be running. Try Retry again in a moment. If this keeps happening, leave the pane in place."
+        "Cagents couldn't check every running process, {NOTHING_STARTED}: this terminal may still be running. Try Retry in a moment. If this keeps happening, leave the pane in place."
     )
 }
 
+/// Says what a finished check found. A pane goes on showing it, so it doesn't
+/// claim that the process still runs.
 pub fn survivor_refusal(
     survivor: &crate::upgrade::SurvivingProcess,
     outcome: &str,
@@ -364,13 +358,13 @@ pub fn survivor_refusal(
     let process = named_process(survivor.name.as_deref(), survivor.pid);
     match &survivor.link {
         SurvivorLink::Lineage => format!(
-            "{process}, started by this terminal, is still running, {outcome}. Stop it, then {next}."
+            "{process}, started by this terminal, was still running when Cagents checked, {outcome}. Stop it if it hasn't exited, then {next}."
         ),
         SurvivorLink::Conversation => format!(
-            "{process} is still running this terminal's conversation, {outcome}. Stop it, then {next}."
+            "{process} was still running this terminal's conversation when Cagents checked, {outcome}. Stop it if it hasn't exited, then {next}."
         ),
         SurvivorLink::Unit(unit) => format!(
-            "{process} is running in {unit}, the systemd unit this terminal was launched in, {outcome}. If it came from this terminal, stop it, then {next}. Otherwise the pane stays until that process exits."
+            "{process} was running in {unit}, the systemd unit this terminal was launched in, when Cagents checked, {outcome}. If it came from this terminal, stop it if it hasn't exited, then {next}. Otherwise the pane stays until that process exits."
         ),
     }
 }

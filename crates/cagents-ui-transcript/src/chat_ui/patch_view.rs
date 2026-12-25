@@ -19,6 +19,7 @@ use crate::repository_widget::diff_menu::{copy_entries, text_menu, text_without_
 use crate::repository_widget::diff_quote::{self, Edit};
 use crate::text_selection::document::{self, Column, Document, Selection, Side};
 use cosmic::Element;
+use cosmic::iced::keyboard::{Key, key::Named};
 use cosmic::iced::{self, Alignment, Length};
 use cosmic::widget;
 use std::cell::Cell;
@@ -583,6 +584,8 @@ pub enum Event {
     ShowMore,
     /// Do this with the selected lines, as chosen in the menu.
     Text(DiffTextCommand),
+    /// Clear the selection, as Escape does.
+    Unselect,
 }
 
 impl ViewState {
@@ -596,6 +599,10 @@ impl ViewState {
             Event::ShowMore => self.more += 1,
             // The lines are the patch's: see [`PatchModel::update`].
             Event::Text(_) => {}
+            Event::Unselect => {
+                let caret = |held: Selection| Selection::caret(held.side, held.head);
+                self.selection.set(self.selection.get().map(caret));
+            }
         }
     }
 
@@ -729,6 +736,8 @@ const NO_WORKTREE: &str = "This file isn’t in a worktree Cagents knows";
 /// Why a file the chat changed elsewhere has none.
 const OUTSIDE: &str = "This file is outside the chat’s worktree";
 const CUT: &str = "The change is cut off at the selected lines";
+/// Why a change reported without the lines around it has no patch.
+const LOOSE: &str = "The agent didn’t say which lines are around this change";
 /// Why the whole text of a file that existed has no patch: Git refuses one
 /// that adds lines to nothing where there is a file.
 const REWRITTEN: &str = "The agent didn’t say what the file held before";
@@ -774,22 +783,27 @@ impl PatchModel {
             DiffTextCommand::CopyWithoutRemoved => self.document(state).text_without_removed(),
             DiffTextCommand::CopyPatch => self.patch(state, place),
             DiffTextCommand::CopyReference => self.reference(state, &place.folder),
-            DiffTextCommand::OpenInEditor
+            DiffTextCommand::StageLines
+            | DiffTextCommand::RevertLines
+            | DiffTextCommand::OpenInEditor
             | DiffTextCommand::AskAgent
+            | DiffTextCommand::Comment
+            | DiffTextCommand::StageChange
+            | DiffTextCommand::RevertChange
             | DiffTextCommand::SelectAll
             | DiffTextCommand::Find => None,
         }
     }
 
     /// The selected lines as the beginning of a message about them, which
-    /// come from [`super::quotes::REPORTED`]. Lines of an excerpt are only
+    /// come from [`chat::quotation::REPORTED`]. Lines of an excerpt are only
     /// said to be in the file.
     pub fn quote(&self, state: &ViewState, folder: &Path) -> Option<String> {
         self.selected(state).next()?;
         let reference = self
             .reference(state, folder)
             .unwrap_or_else(|| self.names(folder)[1].display().to_string());
-        let comparison = super::quotes::REPORTED;
+        let comparison = chat::quotation::REPORTED;
         // A line stands for those the patch leaves out, but at either end.
         let rows = self.selected_rows(state);
         let is_gap = |row: &Row| matches!(row, Row::Gap { .. });
@@ -905,6 +919,37 @@ impl PatchModel {
             .is_some_and(|(selected, kind)| selected && kind != DiffRowKind::Context)
     }
 
+    /// Whether some hunk was reported without the lines around it, and has no
+    /// line kept after the last of the `selected` changes. Git makes such a
+    /// change at the end of the file, wherever the hunk's numbers put it. A
+    /// hunk that begins with kept lines ends with some too, unless the file
+    /// ends there.
+    fn loose(&self, selected: &Range<usize>) -> bool {
+        let mut index = 0;
+        self.rows()
+            .split(|row| matches!(row, Row::Gap { .. }))
+            .any(|run| {
+                let start = index;
+                index += run.len() + 1;
+                let Some(Row::Line(first)) = run.first() else {
+                    return false;
+                };
+                first.kind != DiffRowKind::Context
+                    && first.old_line.or(first.new_line) > Some(1)
+                    && run
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .filter_map(|(at, row)| match row {
+                            Row::Line(line) => Some((selected.contains(&(start + at)), line.kind)),
+                            Row::Gap { .. } => None,
+                        })
+                        // An added line that isn't selected isn't in the patch.
+                        .find(|(selected, kind)| *selected || *kind != DiffRowKind::Addition)
+                        .is_some_and(|(selected, kind)| selected && kind != DiffRowKind::Context)
+            })
+    }
+
     /// Whether it adds a file's lines to nothing, though the file was there.
     fn rewrites(&self) -> bool {
         self.kind != chat::ChangeKind::Added
@@ -930,6 +975,9 @@ impl PatchModel {
         }
         if self.cut_row().is_some_and(|cut| self.meets(&selected, cut)) {
             return Some(CUT);
+        }
+        if self.kind != chat::ChangeKind::Added && self.loose(&selected) {
+            return Some(LOOSE);
         }
         self.selected(state)
             .all(|line| line.kind == DiffRowKind::Context)
@@ -1048,13 +1096,18 @@ impl PatchModel {
         )];
         if options.asks {
             groups.push(vec![(
-                "Ask about these lines",
+                "Ask about these lines".into(),
                 DiffTextCommand::AskAgent,
                 nothing,
             )]);
         }
-        groups.push(vec![("Select all", DiffTextCommand::SelectAll, None)]);
-        text_menu(groups, &|command| on_event(Event::Text(command)))
+        groups.push(vec![(
+            "Select all".into(),
+            DiffTextCommand::SelectAll,
+            None,
+        )]);
+        // Nothing here is staged or reverted.
+        text_menu(groups, false, &|command| on_event(Event::Text(command)))
     }
 }
 
@@ -1478,7 +1531,9 @@ impl PatchModel {
                 .width(Length::Fill)
                 .into()
         };
-        let body = document::document(
+        let unselect = on_event(Event::Unselect);
+        let selected = Rc::clone(&patch);
+        let body = document::document_with_keys(
             body,
             Rc::clone(&patch),
             name,
@@ -1488,6 +1543,13 @@ impl PatchModel {
                 left: gutter_width,
                 right: f32::INFINITY,
             }],
+            // Told rather than done unseen: the same key pressed again may be
+            // an answer around the patch.
+            move |key| {
+                let escape = matches!(key, Key::Named(Named::Escape));
+                let selected = selected.selection().is_some_and(|held| !held.is_empty());
+                (escape && selected).then(|| unselect.clone())
+            },
         );
         let more = capped.then(|| {
             Element::from(
@@ -1868,14 +1930,27 @@ mod tests {
         assert_eq!(of(0..1), None, "nothing changed is selected");
     }
 
+    /// Git would make a change that no kept line follows at the end of the
+    /// file, whatever line its hunk names.
     #[test]
-    fn a_copied_patch_places_lines_added_without_context() {
-        let patch = file("@@ -2,0 +3,2 @@\n+a\n+b\n@@ -9,0 +12 @@\n+c\n");
-        let copied = copied(&patch, 3..4, DiffTextCommand::CopyPatch).unwrap();
-        assert!(
-            copied.ends_with("+++ b/src/lib.rs\n@@ -9,0 +10,1 @@\n+c\n"),
-            "{copied}"
-        );
+    fn a_change_reported_without_the_lines_around_it_has_no_patch() {
+        let refusal = |text: &str, rows| {
+            let patch = file(text);
+            let state = selecting(&patch, rows);
+            let refusal = patch.patch_refusal(&state, &place(""));
+            assert_eq!(patch.patch(&state, &place("")).is_none(), refusal.is_some());
+            refusal
+        };
+        let added = "@@ -2,0 +3,2 @@\n+a\n+b\n@@ -9,0 +12 @@\n+c\n";
+        assert_eq!(refusal(added, 3..4), Some(LOOSE));
+        assert_eq!(refusal(added, 0..1), Some(LOOSE));
+        assert_eq!(refusal("@@ -7 +7 @@\n-old\n+new\n", 0..2), Some(LOOSE));
+        // A removal that isn't selected is a line kept after the change.
+        assert_eq!(refusal("@@ -7,2 +6,0 @@\n-a\n-b\n", 0..1), None);
+        assert_eq!(refusal("@@ -7,2 +7,2 @@\n-old\n+new\n tail\n", 0..2), None);
+        // The file ends here: the lines before the change are given.
+        assert_eq!(refusal("@@ -6,2 +6,2 @@\n keep\n-old\n+new\n", 1..3), None);
+        assert_eq!(refusal("@@ -1 +1 @@\n-old\n+new\n", 0..2), None);
     }
 
     #[test]

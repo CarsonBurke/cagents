@@ -8,17 +8,7 @@ pub(super) fn restore(
     project: Option<PathBuf>,
     context: &ServiceRequestContext,
 ) -> Result<CommandOutput, AppError> {
-    if context.hosted_agent() {
-        return Err(AppError::new(
-            "work_restore_user_only",
-            format!(
-                "Only the person can bring back a removed worktree. Ask them to run `{} work restore {}`",
-                super::super::format::program(),
-                super::super::format::shell_word(name),
-            ),
-        ));
-    }
-    let mut daemon = Daemon::connect(context, false)?;
+    let mut daemon = Daemon::connect_to_change(context)?;
     // The name says which project it is in, wherever this runs.
     let scope = match project {
         Some(project) => daemon.scope(Some(project))?,
@@ -63,7 +53,7 @@ pub(super) fn restore(
         Ok(None) => {
             return Err(AppError::new(
                 "unsupported",
-                "The running background service is older than this command. Restart cagents to update it",
+                older_service("The running background service is older than this command."),
             ));
         }
         Err(error) => return Err(unanswered(error)),
@@ -77,7 +67,7 @@ pub(super) fn restore(
 
 /// A restore's failed request. Without an answer it may still be running.
 fn unanswered(error: ControlError) -> AppError {
-    if matches!(error, ControlError::ReplyTimeout { .. }) || error.is_connection_closed() {
+    if error.may_have_been_carried_out() {
         AppError::new(
             "work_restore_unanswered",
             format!(
@@ -111,7 +101,7 @@ fn human(restored: &Restored) -> String {
     if let Some(branch) = &restored.branch {
         text.push_str(&format!(" on {}", super::super::format::plain(branch)));
     }
-    text.push_str(" with its unsaved work. Ignored files such as .env were not kept.");
+    text.push_str(" with what its snapshot kept. Ignored files such as .env were not kept.");
     if let Some(note) = &restored.note {
         text.push_str(&format!("\n{}.", super::super::format::plain(note)));
     }
@@ -156,13 +146,13 @@ mod tests {
         };
         assert_eq!(
             human(&restored),
-            "Restored /project/wt on feature with its unsaved work. Ignored files such as .env were not kept."
+            "Restored /project/wt on feature with what its snapshot kept. Ignored files such as .env were not kept."
         );
         restored.branch = None;
         restored.note = Some("feature has moved on".into());
         assert_eq!(
             human(&restored),
-            "Restored /project/wt with its unsaved work. Ignored files such as .env were not kept.\nfeature has moved on."
+            "Restored /project/wt with what its snapshot kept. Ignored files such as .env were not kept.\nfeature has moved on."
         );
     }
 }

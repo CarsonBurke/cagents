@@ -30,7 +30,7 @@ pub const MAX_AGE: u64 = 120;
 const MAX_CACHE_BYTES: u64 = 4 * 1024 * 1024;
 /// GitHub's largest page; a longer list is reported incomplete, never passing.
 const REST_PAGE: usize = 100;
-const QUERY: &str = "query CagentsPrStatus($owner:String!,$name:String!,$number:Int!){rateLimit{cost} repository(owner:$owner,name:$name){pullRequest(number:$number){number title url state isDraft headRefName headRefOid baseRefName mergeable mergeStateStatus reviewDecision updatedAt commits(last:1){nodes{commit{oid statusCheckRollup{state contexts(first:100){nodes{__typename ... on CheckRun{name status conclusion detailsUrl} ... on StatusContext{context state targetUrl description}} pageInfo{hasNextPage endCursor}}}}}}}}}";
+const QUERY: &str = "query CagentsPrStatus($owner:String!,$name:String!,$number:Int!){rateLimit{cost} repository(owner:$owner,name:$name){pullRequest(number:$number){number title url state isDraft headRefName headRefOid baseRefName mergeable mergeStateStatus reviewDecision updatedAt commits(last:1){nodes{commit{oid statusCheckRollup{state contexts(first:100){nodes{__typename ... on CheckRun{name status conclusion detailsUrl startedAt completedAt checkSuite{workflowRun{event workflow{name}}}} ... on StatusContext{context state targetUrl description}} pageInfo{hasNextPage endCursor}}}}}}}}}";
 
 struct StatusService<E = SystemProcessExecutor> {
     gh: PathBuf,
@@ -146,6 +146,8 @@ impl<E: ProcessExecutor> StatusService<E> {
         lease: &Arc<fs::File>,
         cancellation: &CancellationToken,
     ) -> Result<(Snapshot, Option<RateLimit>), StatusError> {
+        key.validate_plain()
+            .map_err(|error| StatusError::Message(error.to_string()))?;
         let repository = format!("repos/{}/{}", key.repository.owner, key.repository.name);
         let get = |endpoint: String| {
             if cancellation.is_cancelled() {
@@ -227,7 +229,8 @@ pub(crate) fn reported(detail: &str) -> String {
     }
 }
 
-fn classify_failure(stdout: &[u8], stderr: &[u8], resource: &str) -> Option<RateLimit> {
+/// The rate limit a request that failed met, by what speaks of one.
+pub(crate) fn classify_failure(stdout: &[u8], stderr: &[u8], resource: &str) -> Option<RateLimit> {
     let body = response_body(stdout);
     let headers = String::from_utf8_lossy(&stdout[..stdout.len() - body.len()]);
     // Partial GraphQL data may contain arbitrary titles and check names. Only
@@ -238,6 +241,8 @@ fn classify_failure(stdout: &[u8], stderr: &[u8], resource: &str) -> Option<Rate
             value.get("message").unwrap_or(&serde_json::Value::Null),
             value.get("errors").unwrap_or(&serde_json::Value::Null)
         ),
+        // JSON cut short, as when the read was cancelled, is still mostly data.
+        Err(_) if body.trim_ascii_start().starts_with(b"{") => String::new(),
         Err(_) => String::from_utf8_lossy(body).into_owned(),
     };
     RateLimit::classify_for(
@@ -347,7 +352,9 @@ pub enum Transport {
 pub struct Snapshot {
     pub pull_request: PullRequestStatus,
     /// Through GraphQL, GitHub's aggregate includes every context, even when
-    /// the list is paged. Through REST it is derived from the lists read, and
+    /// the list is paged. Its FAILURE over a cancelled check that a later run
+    /// replaced gives way to what the rest of a complete list comes to.
+    /// Through REST it is derived from the lists read, and
     /// is never SUCCESS when one of them is incomplete. None means no check
     /// was reported, not a passing check.
     pub checks_state: Option<String>,
@@ -381,13 +388,23 @@ fn check_failed(check: &serde_json::Value) -> bool {
     )
 }
 
-/// A check context that has not passed, as a report shows it, without the
-/// timestamps that snapshots saved before the query stopped asking for them
-/// still carry. Callers decide on its name and state, and follow its link.
+/// Whether a check context has yet to finish.
+fn check_running(check: &serde_json::Value) -> bool {
+    if check["__typename"] == "StatusContext" {
+        return matches!(check["state"].as_str(), Some("PENDING" | "EXPECTED"));
+    }
+    check["status"]
+        .as_str()
+        .is_some_and(|status| status != "COMPLETED")
+}
+
+/// A check context without the fields that only tell which run of it is the
+/// later. Callers decide on its name and state, and follow its link.
 fn reported_check(mut check: serde_json::Value) -> serde_json::Value {
     if let Some(fields) = check.as_object_mut() {
         fields.remove("startedAt");
         fields.remove("completedAt");
+        fields.remove("checkSuite");
     }
     check
 }
@@ -540,6 +557,24 @@ pub fn read(key: &PullRequestKey, cancellation: &CancellationToken) -> Result<Re
                 Err("GitHub credentials changed while reading status; retry later".into())
             }
         },
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn read_with_gh(
+    root: &Path,
+    credentials: &str,
+    key: &PullRequestKey,
+    gh: &Path,
+    cancellation: &CancellationToken,
+) -> Result<Report, String> {
+    read_with(
+        root,
+        credentials,
+        key,
+        &StatusService::system(gh),
+        cancellation,
+        || Ok(()),
     )
 }
 
@@ -834,7 +869,7 @@ fn read_with<E: ProcessExecutor>(
     cancellation: &CancellationToken,
     verify_credentials: impl FnOnce() -> Result<(), String>,
 ) -> Result<Report, String> {
-    key.validate().map_err(|error| error.to_string())?;
+    key.validate_plain().map_err(|error| error.to_string())?;
     i32::try_from(key.number).map_err(|_| "The pull request number exceeds GitHub's Int range")?;
     private_directory(root).map_err(|error| error.to_string())?;
     let name = target_name(credentials, key);
@@ -988,7 +1023,8 @@ fn parse(data: &serde_json::Value, key: &PullRequestKey) -> Result<Snapshot, Sta
             .ok_or_else(|| {
                 StatusError::Message("GitHub returned no check pagination state".into())
             })?;
-        (Some(state.into()), checks.clone(), !more)
+        let (state, checks) = without_replaced(state, checks, !more, &pull_request);
+        (Some(state), checks, !more)
     };
     Ok(Snapshot {
         pull_request,
@@ -1000,6 +1036,40 @@ fn parse(data: &serde_json::Value, key: &PullRequestKey) -> Result<Snapshot, Sta
             .and_then(serde_json::Value::as_u64),
         transport: Transport::Graphql,
     })
+}
+
+/// The aggregate and contexts of a check rollup, less each cancelled check a
+/// later run replaced. GitHub's aggregate stays FAILURE over those, so once
+/// they are gone a `complete` list says what the rest come to. It also hides
+/// a required check that has yet to report, which leaves them pending unless
+/// GitHub's merge state rules that out.
+fn without_replaced(
+    state: &str,
+    checks: &[serde_json::Value],
+    complete: bool,
+    pull_request: &PullRequestStatus,
+) -> (String, Vec<serde_json::Value>) {
+    let kept = checks
+        .iter()
+        .zip(crate::github::replaced_contexts(checks, &pull_request.url))
+        .filter(|(_, replaced)| !replaced)
+        .map(|(check, _)| reported_check(check.clone()))
+        .collect::<Vec<_>>();
+    let state = if state != "FAILURE" || !complete || kept.len() == checks.len() {
+        state
+    } else if kept.iter().all(check_passed)
+        && crate::github::required_checks_reported(pull_request.merge_state_status.as_deref())
+    {
+        "SUCCESS"
+    } else if kept
+        .iter()
+        .all(|check| check_passed(check) || check_running(check))
+    {
+        "PENDING"
+    } else {
+        state
+    };
+    (state.into(), kept)
 }
 
 fn same_pull_request(
@@ -1622,6 +1692,57 @@ mod tests {
         let other = read_fixture(root.path(), "other", &key(), &service, &cancellation);
         assert_eq!(other.snapshot.unwrap().transport, Transport::Graphql);
         assert_eq!(fixture.endpoints().last().unwrap(), "graphql");
+    }
+
+    #[test]
+    fn non_plain_repository_components_are_rejected_before_any_request() {
+        let root = private_tempdir();
+        exhaust_graphql(root.path(), "account");
+        let fixture = Fixture::new(Vec::new());
+        let service = StatusService::new("gh", fixture.clone());
+        let cancellation = CancellationToken::new();
+        let lease = Arc::new(
+            crate::user_runtime::owned_lock(
+                &root.path().join("lease.lock"),
+                libc::LOCK_EX | libc::LOCK_NB,
+            )
+            .unwrap()
+            .try_clone()
+            .unwrap(),
+        );
+        for (owner, name) in [
+            ("Owner", "Repo?foo=bar"),
+            ("Owner", "Repo#frag"),
+            ("Owner", "Repo%2f.."),
+            ("Owner", "Repo name"),
+            ("Owner?x=1", "Repo"),
+            ("Owner#x", "Repo"),
+            ("Owner%20x", "Repo"),
+            ("Owner x", "Repo"),
+        ] {
+            let key = PullRequestKey::new(
+                GitHubRepoKey::new("status-test.invalid", None, owner, name).unwrap(),
+                42,
+            )
+            .unwrap();
+            assert!(
+                read_with(
+                    root.path(),
+                    "account",
+                    &key,
+                    &service,
+                    &cancellation,
+                    || Ok(())
+                )
+                .is_err(),
+                "{owner}/{name}"
+            );
+            assert!(
+                service.fetch_rest(&key, &lease, &cancellation).is_err(),
+                "fetch_rest {owner}/{name}"
+            );
+        }
+        assert_eq!(fixture.calls.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -2267,7 +2388,127 @@ mod tests {
                 serde_json::json!({"__typename":"StatusContext","context":"lint","state":"ERROR","targetUrl":link,"description":"Lint crashed"}),
             ]
         );
-        assert!(!QUERY.contains("startedAt") && !QUERY.contains("completedAt"));
+    }
+
+    /// The report's aggregate and named checks for `contexts` GitHub sums up
+    /// as FAILURE.
+    fn failing_rollup(contexts: &[serde_json::Value], more: bool) -> (Option<String>, Vec<String>) {
+        failing_rollup_merging("UNSTABLE", contexts, more)
+    }
+
+    /// As [`failing_rollup`], for a pull request in `merge_state`.
+    fn failing_rollup_merging(
+        merge_state: &str,
+        contexts: &[serde_json::Value],
+        more: bool,
+    ) -> (Option<String>, Vec<String>) {
+        let mut value = data();
+        value["repository"]["pullRequest"]["mergeStateStatus"] = merge_state.into();
+        value["repository"]["pullRequest"]["commits"]["nodes"][0]["commit"]["statusCheckRollup"] = serde_json::json!({
+            "state":"FAILURE","contexts":{"nodes":contexts,"pageInfo":{"hasNextPage":more,"endCursor":null}}});
+        let snapshot = parse(&value, &key()).unwrap();
+        let names = snapshot
+            .checks
+            .iter()
+            .map(|check| {
+                // What tells the runs apart isn't kept.
+                for field in ["startedAt", "completedAt", "checkSuite"] {
+                    assert!(check.get(field).is_none(), "{field}");
+                }
+                format!(
+                    "{} {}",
+                    check["name"].as_str().unwrap(),
+                    check["conclusion"].as_str().unwrap_or("RUNNING")
+                )
+            })
+            .collect();
+        (snapshot.checks_state, names)
+    }
+
+    /// A check run of the CI workflow for `event`, finished at `minute`, or
+    /// still running with no conclusion.
+    fn ci_run(name: &str, conclusion: Option<&str>, event: &str, minute: u8) -> serde_json::Value {
+        let at = format!("2026-12-01T10:{minute:02}:00Z");
+        serde_json::json!({"__typename":"CheckRun","name":name,
+            "status":if conclusion.is_some() { "COMPLETED" } else { "IN_PROGRESS" },
+            "conclusion":conclusion,"detailsUrl":null,"startedAt":at,
+            "completedAt":conclusion.map(|_| at.as_str()),
+            "checkSuite":{"workflowRun":{"event":event,"workflow":{"name":"CI"}}}})
+    }
+
+    #[test]
+    fn a_replaced_cancelled_check_does_not_fail_the_report() {
+        let cancelled = ci_run("test", Some("CANCELLED"), "pull_request", 1);
+        for (later, state, name) in [
+            (Some("SUCCESS"), "SUCCESS", "test SUCCESS"),
+            (None, "PENDING", "test RUNNING"),
+            (Some("FAILURE"), "FAILURE", "test FAILURE"),
+        ] {
+            let later = ci_run("test", later, "pull_request", 5);
+            assert_eq!(
+                failing_rollup(&[cancelled.clone(), later], false),
+                (Some(state.into()), vec![name.into()])
+            );
+        }
+        // A required check that never reported may be behind these.
+        for merge_state in ["BLOCKED", "UNKNOWN"] {
+            let checks = [
+                cancelled.clone(),
+                ci_run("test", Some("SUCCESS"), "pull_request", 5),
+            ];
+            assert_eq!(
+                failing_rollup_merging(merge_state, &checks, false),
+                (Some("PENDING".into()), vec!["test SUCCESS".into()])
+            );
+        }
+        // One for another event stands for itself.
+        assert_eq!(
+            failing_rollup(
+                &[cancelled, ci_run("test", Some("SUCCESS"), "push", 5)],
+                false
+            ),
+            (
+                Some("FAILURE".into()),
+                vec!["test CANCELLED".into(), "test SUCCESS".into()]
+            )
+        );
+    }
+
+    #[test]
+    fn a_replaced_check_beside_a_failure_still_fails() {
+        let checks = [
+            ci_run("test", Some("CANCELLED"), "push", 1),
+            ci_run("test", Some("SUCCESS"), "push", 5),
+        ];
+        // A state this doesn't know is no pass either.
+        for state in ["FAILURE", "NEW_STATE"] {
+            let mut checks = checks.to_vec();
+            checks.push(ci_run("lint", Some(state), "push", 2));
+            assert_eq!(
+                failing_rollup(&checks, false),
+                (
+                    Some("FAILURE".into()),
+                    vec!["test SUCCESS".into(), format!("lint {state}")]
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn an_incomplete_list_keeps_githubs_state() {
+        let checks = [
+            ci_run("test", Some("CANCELLED"), "push", 1),
+            ci_run("test", Some("SUCCESS"), "push", 5),
+        ];
+        assert_eq!(
+            failing_rollup(&checks, true),
+            (Some("FAILURE".into()), vec!["test SUCCESS".into()])
+        );
+        // So does one with nothing replaced.
+        assert_eq!(
+            failing_rollup(&checks[1..], false).0.as_deref(),
+            Some("FAILURE")
+        );
     }
 
     #[test]
@@ -2287,6 +2528,16 @@ mod tests {
             b"GraphQL: Forbidden",
             "graphql",
         ).is_none());
+        // Nor does one cut short, though its headers and another page still do.
+        let cut = br#"{"data":{"repository":{"pullRequest":{"title":"Fix API rate limit exceeded"#;
+        assert!(classify_failure(cut, b"", "graphql").is_none());
+        let refused = [
+            b"HTTP/2.0 403 Forbidden\r\nRetry-After: 60\r\n\r\n".as_slice(),
+            cut.as_slice(),
+        ]
+        .concat();
+        assert!(classify_failure(&refused, b"", "graphql").is_some());
+        assert!(classify_failure(b"<p>secondary rate limit</p>", b"", "graphql").is_some());
     }
 
     #[test]

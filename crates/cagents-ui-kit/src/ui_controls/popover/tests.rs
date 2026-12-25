@@ -93,6 +93,111 @@ fn a_menu_row_fills_where_the_keyboard_is_and_never_rings_it() {
     }
 }
 
+/// An item that can't be pressed is still a stop for the arrows and Tab, says
+/// why, shows that it has the keyboard, and does nothing for Enter.
+#[test]
+fn an_unavailable_menu_item_takes_the_keyboard_and_says_why() {
+    use crate::interaction::{keyboard_list, keyboard_list_row};
+    use iced::{
+        Event, Rectangle, Size,
+        advanced::{Layout, Shell, clipboard, layout, widget::Tree},
+        keyboard, mouse,
+    };
+    let (first, waits, last) = (
+        widget::Id::from("menu.first"),
+        widget::Id::from("menu.waits"),
+        widget::Id::from("menu.last"),
+    );
+    let icon = || crate::ui_controls::Icon::Folder.handle();
+    let mut menu: Element<'_, u8> = keyboard_list(
+        widget::column::with_children(vec![
+            keyboard_list_row(popover_item(icon(), "First", "", 1).id(first.clone())),
+            keyboard_list_row(
+                popover_item_unavailable(icon(), "Waits", "Not yet").id(waits.clone()),
+            ),
+            keyboard_list_row(popover_item(icon(), "Last", "", 3).id(last.clone())),
+        ]),
+        true,
+    );
+    let renderer = headless_renderer();
+    let mut tree = Tree::new(menu.as_widget());
+    let bounds = Rectangle::with_size(Size::new(300.0, 300.0));
+    let node = menu.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, bounds.size()),
+    );
+    let nodes = menu
+        .as_widget()
+        .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let said = nodes
+        .root()
+        .iter()
+        .chain(nodes.children())
+        .map(|node| node.node())
+        .find(|node| node.label() == Some("Waits") && node.description().is_some())
+        .expect("the waiting item, with its reason");
+    assert_eq!(said.description(), Some("Not yet"));
+    assert!(said.is_disabled());
+
+    menu.as_widget_mut().operate(
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        &mut operation::focusable::focus::<()>(first.clone()),
+    );
+    let mut pressed = Vec::new();
+    use keyboard::key::Named;
+    for (key, on) in [
+        (Named::ArrowDown, &waits),
+        (Named::Enter, &waits),
+        (Named::ArrowDown, &last),
+        (Named::Home, &first),
+        (Named::End, &last),
+        (Named::ArrowUp, &waits),
+    ] {
+        let event = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(key),
+            modified_key: keyboard::Key::Named(key),
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        });
+        menu.as_widget_mut().update(
+            &mut tree,
+            &event,
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut pressed),
+            &bounds,
+        );
+        let mut find = operation::focusable::find_focused();
+        menu.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut operation::black_box(&mut find),
+        );
+        let operation::Outcome::Some(focused) = find.finish() else {
+            panic!("{key:?} dropped the keyboard");
+        };
+        assert_eq!(&focused, on, "{key:?}");
+    }
+    assert!(pressed.is_empty(), "{pressed:?}");
+
+    let cosmic::theme::Button::Custom { active, .. } = crate::sidebar::sidebar_button_style(false)
+    else {
+        panic!("a custom style");
+    };
+    assert!(active(true, &cosmic::Theme::dark()).outline_width > 0.0);
+}
+
 /// The menus COSMIC draws, a context menu's rows, a popover menu's and
 /// a dropdown's, take the accent over their own hover state for the row
 /// the pointer or keyboard is on, as the application's own menu rows
@@ -253,6 +358,94 @@ fn focus_within_walks_the_scope_alone() {
         focus_within(widget::Id::new("nowhere"), FocusStep::Next),
     );
     assert_eq!(focused(&mut run), [second], "no stops leave the focus");
+}
+
+/// A surface that opens over the window returns the keyboard to the control
+/// that had it. Text a click left the keyboard on is none: nothing typed there
+/// goes anywhere, so the surface answers as if nothing had the keyboard.
+#[test]
+fn text_with_the_keyboard_is_no_place_to_return_it_to() {
+    use cosmic::iced::advanced::widget::{Tree, operation, operation::Outcome};
+    use cosmic::iced::advanced::{Layout, layout, widget::Operation};
+    use cosmic::iced::futures::{FutureExt, StreamExt};
+    use cosmic::iced::runtime::{Action, task::into_stream};
+
+    /// The ID of the one text in the row.
+    #[derive(Default)]
+    struct Words(Option<widget::Id>);
+    impl Operation for Words {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+            visit(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            _bounds: iced::Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if !state.is_control() {
+                self.0 = id.cloned();
+            }
+        }
+    }
+
+    let renderer = headless_renderer();
+    let [answer, field] = ["answer", "field"].map(widget::Id::new);
+    let button = |id: &widget::Id| -> Element<'static, ()> {
+        widget::button::custom(design::caption("Action"))
+            .id(id.clone())
+            .on_press(())
+            .into()
+    };
+    let mut element: Element<'static, ()> = widget::row::with_children(vec![
+        widget::selectable_text("Which shape?").into(),
+        button(&answer),
+        button(&field),
+    ])
+    .into();
+    let mut tree = Tree::new(&element);
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(iced::Size::ZERO, iced::Size::new(600.0, 100.0)),
+    );
+    let mut words = Words::default();
+    element
+        .as_widget_mut()
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut words);
+    let words = words.0.expect("the text is told of, by its ID");
+    // Runs what `task` does to the row, and answers what it gives back.
+    let mut run = |task: iced::Task<Option<widget::Id>>| {
+        let mut given = None;
+        let mut steps = into_stream(task).expect("an operation");
+        while let Some(Some(step)) = steps.next().now_or_never() {
+            match step {
+                Action::Widget(mut walk) => loop {
+                    element.as_widget_mut().operate(
+                        &mut tree,
+                        Layout::new(&node),
+                        &renderer,
+                        walk.as_mut(),
+                    );
+                    match walk.finish() {
+                        Outcome::Chain(next) => walk = next,
+                        _ => break,
+                    }
+                },
+                Action::Output(output) => given = output,
+                _ => {}
+            }
+        }
+        given
+    };
+
+    for (held, control) in [(words, None), (answer.clone(), Some(answer))] {
+        run(iced::widget::operation::focus(held));
+        assert_eq!(run(focused_control()), control);
+        run(focus_from(field.clone()));
+        assert_eq!(take_left(), control);
+        assert_eq!(run(focused_control()), Some(field.clone()));
+    }
 }
 
 /// A line that has just listed more beneath it is brought near the top of
@@ -556,6 +749,32 @@ fn a_surface_popover_frame_is_whole_surface_pixels() {
     assert_eq!((size.width * 1.25, size.height * 1.25), (375.0, 155.0));
     let size = whole_pixels(iced::Size::new(100.0004, 20.0), 1.0);
     assert_eq!((size.width, size.height), (100.0, 20.0));
+}
+
+/// A field in a popover drawn as its own surface takes dropped text as one in
+/// the window does.
+#[test]
+fn a_field_in_a_popover_surface_takes_drops() {
+    use cosmic::iced::advanced::{
+        Layout, clipboard::DndDestinationRectangles, layout::Limits, widget::Tree,
+    };
+
+    let field = crate::ui_controls::editable::TextInput::new("Name", "")
+        .width(200)
+        .on_input(|_| ());
+    let close = Close::new((), widget::Id::new("opener"), |_| ());
+    let mut surface: Element<'_, ()> = framed_surface(field, close, 1.25, 8.0.into());
+    let mut tree = Tree::new(surface.as_widget());
+    let renderer = headless_renderer();
+    let limits = Limits::new(iced::Size::ZERO, iced::Size::new(300.0, 200.0));
+    let node = surface
+        .as_widget_mut()
+        .layout(&mut tree, &renderer, &limits);
+    let mut destinations = DndDestinationRectangles::new();
+    surface
+        .as_widget()
+        .drag_destinations(&tree, Layout::new(&node), &renderer, &mut destinations);
+    assert_eq!(destinations.into_rectangles().len(), 1);
 }
 
 /// A popover drawn as its own surface is told where its anchor is when
@@ -1026,6 +1245,180 @@ fn a_popover_open_by_itself_leaves_escape_outside_it_to_the_window() {
         vec![Closed::Dismissed(widget::Id::new("opener"))],
         "from inside, it dismisses"
     );
+}
+
+/// What the reader types while a menu is open over a terminal never reaches
+/// it, nor do the key's repeats and its release, even once the menu has closed.
+/// A chord goes on, and so does the release of a key held down since before it
+/// opened. Escape closes the menu, and goes no further either.
+#[test]
+fn typing_over_a_menu_stops_at_it() {
+    use cosmic::iced::advanced::{clipboard, input_method};
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{
+        Event, Point, Size,
+        event::Status,
+        keyboard::{self, Key, Modifiers, key},
+        mouse,
+    };
+
+    let press = |key: Key, code: key::Code, text: Option<&str>, modifiers, repeat| {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: key::Physical::Code(code),
+            location: keyboard::Location::Standard,
+            modifiers,
+            text: text.map(Into::into),
+            repeat,
+        })
+    };
+    let release = |text: &str, code: key::Code| {
+        Event::Keyboard(keyboard::Event::KeyReleased {
+            key: Key::Character(text.into()),
+            modified_key: Key::Character(text.into()),
+            physical_key: key::Physical::Code(code),
+            location: keyboard::Location::Standard,
+            modifiers: Modifiers::empty(),
+        })
+    };
+    let letter = |text: &str, code, repeat| {
+        press(
+            Key::Character(text.into()),
+            code,
+            Some(text),
+            Modifiers::empty(),
+            repeat,
+        )
+    };
+    let mut renderer = headless_renderer();
+    let mut cache = Some(Cache::new());
+    let mut drive = |open: bool, events: &[Event]| {
+        let element: Element<'_, Closed> = crate::interaction::notes_input(popover_menu(
+            iced::widget::Space::new().width(200).height(200),
+            open.then(|| vec![menu_item("Copy", None, Some(Closed::Typed))]),
+            widget::popover::Position::Point(Point::new(40.0, 40.0)),
+            Close::new(
+                Closed::Outside,
+                widget::Id::new("opener"),
+                Closed::Dismissed,
+            ),
+        ));
+        let mut ui = UserInterface::build(
+            element,
+            Size::new(400.0, 400.0),
+            cache.take().expect("the last pass kept its cache"),
+            &mut renderer,
+        );
+        let mut messages = Vec::new();
+        let (_, statuses) = ui.update(
+            events,
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        cache = Some(ui.into_cache());
+        (statuses, messages)
+    };
+    let mut statuses = |open: bool, events: &[Event]| {
+        let (statuses, messages) = drive(open, events);
+        assert_eq!(messages, Vec::new(), "typing neither picks nor closes");
+        statuses
+    };
+
+    assert_eq!(
+        statuses(true, &[letter("h", key::Code::KeyH, true)]),
+        [Status::Captured],
+        "a repeat of a key held since before"
+    );
+    assert_eq!(
+        statuses(true, &[release("h", key::Code::KeyH)]),
+        [Status::Ignored],
+        "whose release its press's owner still needs"
+    );
+    for (name, event) in [
+        ("a letter", letter("a", key::Code::KeyA, false)),
+        ("Space", letter(" ", key::Code::Space, false)),
+        (
+            "Enter",
+            press(
+                Key::Named(key::Named::Enter),
+                key::Code::Enter,
+                Some("\r"),
+                Modifiers::empty(),
+                false,
+            ),
+        ),
+        (
+            "Backspace",
+            press(
+                Key::Named(key::Named::Backspace),
+                key::Code::Backspace,
+                None,
+                Modifiers::empty(),
+                false,
+            ),
+        ),
+        (
+            "composed text",
+            Event::InputMethod(input_method::Event::Commit("å".into())),
+        ),
+    ] {
+        assert_eq!(statuses(true, &[event]), [Status::Captured], "{name}");
+    }
+    assert_eq!(
+        statuses(true, &[release("a", key::Code::KeyA)]),
+        [Status::Captured]
+    );
+    assert_eq!(
+        statuses(false, &[letter(" ", key::Code::Space, true)]),
+        [Status::Captured],
+        "held on once the menu has closed"
+    );
+    assert_eq!(
+        statuses(false, &[release(" ", key::Code::Space)]),
+        [Status::Captured],
+        "let go of once the menu has closed"
+    );
+    assert_eq!(
+        statuses(
+            true,
+            &[press(
+                Key::Character("k".into()),
+                key::Code::KeyK,
+                None,
+                Modifiers::CTRL,
+                false,
+            )]
+        ),
+        [Status::Ignored],
+        "a chord goes on"
+    );
+    assert_eq!(
+        statuses(false, &[letter("a", key::Code::KeyA, false)]),
+        [Status::Ignored],
+        "closed, it takes nothing"
+    );
+
+    let escape = |repeat| {
+        press(
+            Key::Named(key::Named::Escape),
+            key::Code::Escape,
+            None,
+            Modifiers::empty(),
+            repeat,
+        )
+    };
+    let (status, messages) = drive(true, &[escape(false)]);
+    assert_eq!(status, [Status::Captured]);
+    assert_eq!(messages, [Closed::Dismissed(widget::Id::new("opener"))]);
+    for (event, expected) in [
+        (escape(true), Status::Captured),
+        (escape(false), Status::Ignored),
+    ] {
+        assert_eq!(drive(false, &[event]), (vec![expected], Vec::new()));
+    }
 }
 
 /// A press outside closes the popover without naming anywhere to
@@ -1993,5 +2386,25 @@ fn a_press_on_what_covers_a_scrolled_anchor_closes_its_popover() {
             );
         }
         assert_eq!(messages, expected, "press at {at:?}, chip: {chip}");
+    }
+}
+
+#[test]
+fn popover_surface_style_matches_elevated_without_shadow() {
+    use cosmic::iced::widget::container::Catalog;
+    for theme in [
+        cosmic::Theme::dark(),
+        cosmic::Theme::light(),
+        cosmic::Theme::dark_hc(),
+        cosmic::Theme::light_hc(),
+    ] {
+        let surface = popover_surface_style(&theme);
+        let elevated = theme.style(&design::elevated());
+        assert_eq!(surface.background, elevated.background);
+        assert_eq!(surface.text_color, elevated.text_color);
+        assert_eq!(surface.icon_color, elevated.icon_color);
+        assert_eq!(surface.border, elevated.border);
+        assert_eq!(surface.border.color, design::elevated_border(&theme));
+        assert_eq!(surface.shadow, iced::Shadow::default());
     }
 }

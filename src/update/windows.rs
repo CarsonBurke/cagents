@@ -273,6 +273,27 @@ pub(super) fn has_restore_failure(state: &Path, id: &str) -> bool {
     }
 }
 
+/// The windows this installation's last update closed and may still open
+/// again, now or when somebody retries it.
+pub(crate) fn slots_to_reopen() -> Result<Vec<String>, UpdateError> {
+    match locate(&crate::process::current_executable()?) {
+        Ok(layout) => slots_to_reopen_in(&state_dir(&layout.prefix)?),
+        // Such a build has no updates.
+        Err(UpdateError::UnsupportedInstallation) => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) fn slots_to_reopen_in(state: &Path) -> Result<Vec<String>, UpdateError> {
+    let Some(job) = read_job(state)?.filter(|job| job.phase != UpdatePhase::Complete) else {
+        return Ok(Vec::new());
+    };
+    if !state.join(artifact(&job.id)).try_exists()? {
+        return Ok(Vec::new());
+    }
+    Ok(load(state, &job.id)?.slots)
+}
+
 fn load(state: &Path, id: &str) -> Result<SavedWindows, UpdateError> {
     if uuid::Uuid::parse_str(id)
         .ok()

@@ -499,12 +499,26 @@ pub fn document<'a, Message: 'a>(
     label: String,
     columns: Vec<Column>,
 ) -> Element<'a, Message> {
+    document_with_keys(content, document, id, label, columns, |_| None)
+}
+
+/// [`document`], where a key pressed alone may do something to the selection:
+/// `on_key` says what.
+pub fn document_with_keys<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    document: Rc<dyn Document + 'a>,
+    id: Id,
+    label: String,
+    columns: Vec<Column>,
+    on_key: impl Fn(&keyboard::Key) -> Option<Message> + 'a,
+) -> Element<'a, Message> {
     Element::new(Body {
         content: content.into(),
         document,
         id,
         label,
         columns,
+        on_key: Box::new(on_key),
     })
 }
 
@@ -514,6 +528,7 @@ struct Body<'a, Message> {
     id: Id,
     label: String,
     columns: Vec<Column>,
+    on_key: Box<dyn Fn(&keyboard::Key) -> Option<Message> + 'a>,
 }
 
 /// Why the caret is still to be brought into view. A row that isn't mounted
@@ -571,6 +586,13 @@ fn page_rows<D: Document + ?Sized>(
     }
     rows
 }
+
+/// What Escape does in a document while some of it is selected.
+pub const CLEARS_SELECTION: &str = "clear the selection";
+
+/// Handed to an operation by a document that has the keyboard, under its
+/// identity, while some of it is selected.
+pub(crate) struct FocusedSelection;
 
 struct BodyState {
     identity: u64,
@@ -1225,6 +1247,13 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Body<'a, Message> {
         state.tab_stop = self.document.has_caret();
         operation.focusable(Some(&self.id), layout.bounds(), state);
         if tree.state.downcast_ref::<BodyState>().focused {
+            if self
+                .document
+                .selection()
+                .is_some_and(|selection| !selection.is_empty())
+            {
+                operation.custom(Some(&self.id), layout.bounds(), &mut FocusedSelection);
+            }
             let mut menu = crate::interaction::MenuPlace::default();
             operation.custom(Some(&self.id), layout.bounds(), &mut menu);
             if menu.wanted {
@@ -1405,6 +1434,10 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Body<'a, Message> {
             .selection()
             .filter(|_| self.document.has_keyboard())
         {
+            // Whatever Escape does around the document waits for that.
+            if !selection.is_empty() {
+                node.set_description(format!("Escape: {CLEARS_SELECTION}"));
+            }
             // The line the caret is on, while it is drawn: naming one that
             // isn't in the tree would leave the reader nowhere.
             let line = A11yId::from(self.document.row_id(selection.side, selection.head.row));
@@ -1592,12 +1625,21 @@ impl<'a, Message: 'a> Body<'a, Message> {
                 key,
                 physical_key,
                 modifiers,
+                repeat,
                 ..
             }) if state.focused
                 && keyboard_owner::owns(state.identity)
                 && !shell.is_event_captured() =>
             {
-                if self.take_key(
+                if modifiers.is_empty()
+                    && let Some(message) = (self.on_key)(key)
+                {
+                    // Held down, it would go on to what comes after.
+                    if !repeat {
+                        shell.publish(message);
+                    }
+                    shell.capture_event();
+                } else if self.take_key(
                     tree,
                     layout,
                     renderer,

@@ -127,6 +127,9 @@ Before publishing Linux artifacts, follow [the Wayland capability qualification]
   `Cagents-arm64.dmg` alias. `SHA256SUMS-macos` covers all four.
 - with an [Android build](#android), `cagents-android-${VERSION}.apk`,
   `cagents-android.apk`, and `SHA256SUMS-android`, which covers both names
+- from 0.2.20 on, `cagents-${VERSION}-${TARGET}.files.json` and
+  `cagents-${VERSION}-${TARGET}.pieces` beside each platform's archive (see
+  [File lists and pieces](#file-lists-and-pieces))
 - `release-metadata-2.json`: the version, source commit, daemon protocol,
   release notes, and every other asset's size and SHA-256 (schema 2)
 - `release-metadata-2.json.sig`: its signature (see [Signing](#signing))
@@ -143,6 +146,37 @@ existed, and builds that predate them ignore the macOS entry and its assets.
 Windows needs its own native port, validation, packaging, and signing before
 its target can be enabled; the release tooling does not publish placeholder
 binaries.
+
+### File lists and pieces
+
+An installed cagents updates by fetching the files it lacks instead of a
+platform's whole archive. `scripts/release-files make` makes what it needs from
+each finished archive, before the metadata that covers it is written and
+signed; `SHA256SUMS` leaves both files out.
+
+- `cagents-V-TARGET.pieces` holds the archive's files compressed one by one,
+  end to end, so that each can be fetched with a byte range. A *piece* is one
+  zstd frame (`zstd -19 --long=27`) of a whole file; equal files share one.
+- `cagents-V-TARGET.files.json` names the release and lists every file, sorted
+  by path, with its mode, size and SHA-256. `piece` gives the offset, size and
+  SHA-256 of the compressed bytes. `part` says what an installation may leave
+  out: `base` is everywhere, `desktop` is the window, the editor and dictation,
+  and `browser` is Chromium with its credits. A file `release-files` doesn't know
+  is `base`.
+
+`release-files check` then unpacks every piece and requires exactly the archive's
+files, modes and layout. `publish-release` runs it again before it uploads
+anything. It compares with what its own checkout would write, so promote a draft
+from a checkout of the tag if main has changed `release-files` since. The same
+archives and zstd version give the same bytes.
+
+Releases carry no patches yet. With `--older DIR`, `make` also writes *patches*:
+zstd frames that give a file from an older release's file at the same path (`zstd
+--patch-from`, with a window of at most 2^30 bytes), kept only when smaller than
+three quarters of the piece. The list names them under `patches`, where `from` is
+the older file's SHA-256. `scripts/fetch-older-releases` fills that folder with the
+archives of the last two published releases, checked against each one's signed
+metadata.
 
 ## macOS
 
@@ -620,8 +654,8 @@ pushing a tag any other way skips these checks.
 3. `mise run release -- publish VERSION` asks you to type the version, then
    runs `scripts/publish-release --push-tag`. It checks the signature against
    the keys the tag lists, the metadata against every asset, the checksums,
-   the archive layouts and an offline smoke install. Only then does it push
-   the tag, so a refused bundle leaves nothing on origin. It uploads to a draft
+   the archive layouts, the file lists and pieces, and an offline smoke install.
+   Only then does it push the tag, so a refused bundle leaves nothing on origin. It uploads to a draft
    it owns, downloads and compares the served bytes, then publishes. It never
    moves tags or overwrites a published release. Authentication stays in the
    local `gh` configuration, outside the build environment. Publishing makes
@@ -880,8 +914,13 @@ The workflow's jobs:
   completed shards or prepared bundle) so the release still completes without
   manual reruns. The artifact contains the archive, installer, checksums, and
   both disk image names. The app bundle uses macOS ad hoc code signing.
-- **sign** takes both artifacts by ID and verifies them as one inventory before
-  signing its metadata. The `release` environment exposes `RELEASE_SIGNING_KEY`
+- **files** has no signing secrets. It takes both artifacts by ID, and makes and
+  checks the [file lists and pieces](#file-lists-and-pieces) of both platforms.
+  A manual Release run does the same with what it built, so a fault in them
+  shows before a tag is pushed. It keeps nothing, and makes them of the Linux
+  archive alone when the run has no Apple Silicon one.
+- **sign** takes the three artifacts by ID and verifies them as one inventory
+  before signing its metadata. The `release` environment exposes `RELEASE_SIGNING_KEY`
   to this job's signing step on `v*` tags. The step uses memory-backed storage
   and checks the result against `RELEASE_SIGNING_PUBLIC_KEY`. The job uploads
   the combined bundle with its signature in one artifact.
@@ -889,7 +928,8 @@ The workflow's jobs:
   to the signing job's output. It checks the files, trust history and bridges,
   then creates a draft and compares what GitHub serves against the verified
   bytes. Draft verification and promotion require that same desktop inventory
-  from 0.2.5 onward. Earlier drafts retain their original asset contract.
+  from 0.2.5 onward, with the file lists and pieces from 0.2.20. Earlier drafts
+  retain their original asset contract.
 
 Manual Release runs qualify unsigned packages. A run on `refs/heads/main`
 can supply its Linux bundle—and, when run with `verify_macos=true`, its Apple

@@ -18,6 +18,8 @@ mod browser_cache;
 pub mod gpu_wake;
 pub mod page_snapshot;
 pub mod termination;
+#[cfg(target_os = "linux")]
+pub mod window_scope;
 
 // The widgets and views live in cagents-ui-kit, so that editing the
 // application does not recompile them. They keep their paths here, as

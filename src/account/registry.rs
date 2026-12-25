@@ -20,7 +20,7 @@ pub use super::remote::Restored;
 use std::{
     collections::BTreeMap,
     fs,
-    io::{self, Read, Write},
+    io::{self, Read},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
@@ -439,6 +439,18 @@ impl Registry {
             .accounts
             .iter()
             .find(|account| account.key == key)
+    }
+
+    /// Whether new work may move to `account` by who its last reading `reported`
+    /// as signed in. A registered account needs a report, and one that doesn't
+    /// name another login than it was added with.
+    pub fn takes_work_as(&self, account: &Account, reported: Option<&Identity>) -> bool {
+        account
+            .registry_key()
+            .and_then(|key| self.find(key))
+            .is_none_or(|registered| {
+                reported.is_some_and(|identity| !registered.conflicts_with(identity))
+            })
     }
 
     /// Every account, system accounts first and then registered ones in the
@@ -1688,7 +1700,7 @@ impl Store {
             .ok_or_else(|| io::Error::other("accounts revision exhausted"))
             .and_then(|revision| {
                 registry.revision = revision;
-                write(&self.directory, &self.path(), &registry)
+                write(&self.path(), &registry)
             });
         if let Err(error) = result {
             return Err(io::Error::other(format!(
@@ -2035,7 +2047,7 @@ impl Store {
                 .revision
                 .checked_add(1)
                 .ok_or_else(|| io::Error::other("accounts revision exhausted"))?;
-            registry.written = write(&self.directory, &path, &registry)?;
+            registry.written = write(&path, &registry)?;
         }
         after_write(&registry);
         Ok((registry, result))
@@ -2071,7 +2083,8 @@ fn read(path: &Path) -> io::Result<Registry> {
 }
 
 /// Replaces the file at `path` with `registry`, and says when it was written.
-fn write(directory: &Path, path: &Path, registry: &Registry) -> io::Result<Written> {
+/// The caller holds the registry's lock.
+fn write(path: &Path, registry: &Registry) -> io::Result<Written> {
     #[cfg(all(any(test, feature = "test-support"), feature = "host"))]
     if FAIL_WRITE.with(|failure| {
         let mut failure = failure.borrow_mut();
@@ -2103,15 +2116,7 @@ fn write(directory: &Path, path: &Path, registry: &Registry) -> io::Result<Writt
             "the accounts update is too large; the existing registry was preserved",
         ));
     }
-    let mut temporary = tempfile::Builder::new()
-        .prefix(".accounts.toml.")
-        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))
-        .tempfile_in(directory)?;
-    temporary.write_all(document.as_bytes())?;
-    temporary.as_file().sync_all()?;
-    // The rename replaces whatever is at `path` - a link included - rather
-    // than writing through it.
-    let file = temporary.persist(path).map_err(|error| error.error)?;
+    let file = crate::secure_file::replace_private_file(path, document.as_bytes())?;
     Ok(Written::of(&file))
 }
 

@@ -58,10 +58,8 @@ impl PullRequest {
         }
     }
 
-    /// How many of its checks are in each state. `None` where a listing read
-    /// no rollup: its checks are unknown, not absent.
-    fn check_counts(&self) -> Option<Checks> {
-        self.status_check_rollup.as_ref()?;
+    /// How many of the checks listed for it are in each state.
+    fn listed_counts(&self) -> Checks {
         let mut checks = Checks::default();
         for check in self.check_summaries() {
             *match counted_state(&check) {
@@ -72,19 +70,60 @@ impl PullRequest {
                 CheckState::Skipped => &mut checks.skipped,
             } += 1;
         }
+        checks
+    }
+
+    /// GitHub's verdict over all its checks, where a listing asked.
+    fn check_verdict(&self) -> Option<&str> {
+        self.status_check_state
+            .as_ref()
+            .map(|state| state.0.as_str())
+    }
+
+    /// Whether a later run replaced one of the checks listed for it.
+    pub fn lists_replaced_checks(&self) -> bool {
+        self.check_summaries().len() < self.status_check_rollup.as_ref().map_or(0, Vec::len)
+    }
+
+    /// Whether the checks listed for it show why GitHub's verdict isn't that
+    /// they passed. Without a verdict there is nothing to show.
+    pub fn lists_its_verdict(&self) -> bool {
+        let listed = self.listed_counts();
+        match self.check_verdict() {
+            Some("FAILURE" | "ERROR") => listed.failed > 0 || listed.cancelled > 0,
+            Some("PENDING" | "EXPECTED") => listed.failed > 0 || listed.pending > 0,
+            _ => true,
+        }
+    }
+
+    /// How many of its checks are in each state. `None` where a listing read
+    /// no rollup: its checks are unknown, not absent.
+    fn check_counts(&self) -> Option<Checks> {
+        self.status_check_rollup.as_ref()?;
+        let mut checks = self.listed_counts();
         // Checks GitHub did not list still count toward its verdict: one
         // beyond them that fails or runs is at least one more of those.
         // GitHub's FAILURE also covers a cancelled or timed-out check, which
         // a full listing would count as cancelled; past the listed checks
         // there is no telling, so it counts as the failure GitHub reports.
         // Unless GitHub says they all passed, they have yet to.
-        if self.has_unlisted_checks() {
-            let state = self.status_check_state.as_ref();
-            match state.map(|state| state.0.as_str()) {
-                Some("SUCCESS") => {}
-                Some("FAILURE" | "ERROR") => checks.failed = checks.failed.max(1),
-                _ => checks.pending = checks.pending.max(1),
+        let unlisted = self.has_unlisted_checks();
+        match self.check_verdict() {
+            Some("SUCCESS") => {}
+            Some("FAILURE" | "ERROR") if unlisted => checks.failed = checks.failed.max(1),
+            _ if unlisted => checks.pending = checks.pending.max(1),
+            _ if self.lists_its_verdict() => {}
+            // GitHub's FAILURE stays over a replaced check, and hides whether
+            // a required one has yet to report.
+            Some("FAILURE") if self.lists_replaced_checks() => {
+                let merge_state = self.merge_state_status.as_ref();
+                if !required_checks_reported(merge_state.map(|state| state.0.as_str())) {
+                    checks.pending = checks.pending.max(1);
+                }
             }
+            Some("FAILURE" | "ERROR") => checks.failed = 1,
+            // A required check that never reported isn't listed or counted.
+            _ => checks.pending = 1,
         }
         Some(checks)
     }
@@ -110,9 +149,16 @@ impl PullRequest {
     /// Whether it merges into its base without conflicts: `None` while
     /// GitHub is still working that out, or where a listing did not ask.
     pub fn merges_cleanly(&self) -> Option<bool> {
-        match self.mergeable.as_ref()?.0.as_str() {
-            "MERGEABLE" => Some(true),
-            "CONFLICTING" => Some(false),
+        match self.mergeable.as_ref().map(|state| state.0.as_str()) {
+            Some("MERGEABLE") => Some(true),
+            Some("CONFLICTING") => Some(false),
+            _ if self
+                .merge_state_status
+                .as_ref()
+                .is_some_and(|state| state.0 == "DIRTY") =>
+            {
+                Some(false)
+            }
             _ => None,
         }
     }
@@ -162,6 +208,13 @@ impl PullRequest {
 /// not passed as far as anyone here can tell, so it is still to.
 fn counted_state(check: &PullRequestCheck) -> CheckState {
     check.work_state().unwrap_or(CheckState::Pending)
+}
+
+/// Whether GitHub's merge state rules out a required check that has yet to
+/// report. Only a pull request that can merge does: `BLOCKED` can be for that
+/// or a review, and the others don't say.
+pub(crate) fn required_checks_reported(merge_state: Option<&str>) -> bool {
+    matches!(merge_state, Some("CLEAN" | "HAS_HOOKS" | "UNSTABLE"))
 }
 
 #[cfg(test)]
@@ -227,5 +280,92 @@ mod tests {
         pull_request.status_check_count = Some(1);
         pull_request.status_check_state = None;
         assert_eq!(pull_request.check_outcome(), Some(CheckOutcome::Passing));
+    }
+
+    #[test]
+    fn a_verdict_the_listed_checks_dont_show_still_counts() {
+        for (states, verdict, outcome) in [
+            // A required check never reported.
+            (&["SUCCESS"][..], "EXPECTED", CheckOutcome::Pending),
+            (&["SUCCESS"], "PENDING", CheckOutcome::Pending),
+            (&[], "EXPECTED", CheckOutcome::Pending),
+            (&["FAILURE"], "PENDING", CheckOutcome::Failing),
+            (&["SUCCESS"], "SUCCESS", CheckOutcome::Passing),
+            (&["SUCCESS"], "FAILURE", CheckOutcome::Failing),
+            (&["SUCCESS", "PENDING"], "FAILURE", CheckOutcome::Failing),
+            // The board keeps a cancelled check apart from a failure.
+            (
+                &["SUCCESS", "CANCELLED"],
+                "FAILURE",
+                CheckOutcome::Cancelled,
+            ),
+        ] {
+            let mut pull_request = listing(states);
+            pull_request.status_check_count = Some(states.len() as u64);
+            pull_request.status_check_state = Some(RemoteValue(verdict.into()));
+            assert_eq!(
+                pull_request.check_outcome(),
+                Some(outcome),
+                "{verdict} over {states:?}"
+            );
+        }
+        // One already running is the one GitHub means.
+        let mut running = listing(&["PENDING"]);
+        running.status_check_state = Some(RemoteValue("PENDING".into()));
+        assert_eq!(running.check_counts().map(|checks| checks.pending), Some(1));
+    }
+
+    #[test]
+    fn a_replaced_check_reads_as_passing_only_when_no_required_one_can_be_missing() {
+        let run = |conclusion: &str, minute: u8| {
+            let at = format!("2026-12-01T10:{minute:02}:00Z");
+            serde_json::json!({
+                "__typename": "CheckRun", "name": "test", "status": "COMPLETED",
+                "conclusion": conclusion, "startedAt": at, "completedAt": at,
+                "workflowName": "CI", "event": "push",
+            })
+        };
+        let mut pull_request = listing(&[]);
+        pull_request.status_check_rollup = Some(
+            serde_json::from_value(serde_json::json!([run("CANCELLED", 1), run("SUCCESS", 5)]))
+                .unwrap(),
+        );
+        pull_request.status_check_state = Some(RemoteValue("FAILURE".into()));
+        for (merge_state, outcome) in [
+            (Some("UNSTABLE"), CheckOutcome::Passing),
+            (Some("CLEAN"), CheckOutcome::Passing),
+            (Some("BLOCKED"), CheckOutcome::Pending),
+            (Some("UNKNOWN"), CheckOutcome::Pending),
+            (None, CheckOutcome::Pending),
+        ] {
+            pull_request.merge_state_status = merge_state.map(|state| RemoteValue(state.into()));
+            assert_eq!(
+                pull_request.check_outcome(),
+                Some(outcome),
+                "{merge_state:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn merges_cleanly_reads_conflicting_and_dirty_merge_states() {
+        for (mergeable, merge_state, expected) in [
+            (Some("MERGEABLE"), None, Some(true)),
+            (Some("CONFLICTING"), None, Some(false)),
+            (Some("UNKNOWN"), Some("DIRTY"), Some(false)),
+            (None, Some("DIRTY"), Some(false)),
+            (Some("UNKNOWN"), Some("CLEAN"), None),
+            (None, Some("BLOCKED"), None),
+            (None, None, None),
+        ] {
+            let mut pull_request = fixture_pull_request(7);
+            pull_request.mergeable = mergeable.map(|state| RemoteValue(state.into()));
+            pull_request.merge_state_status = merge_state.map(|state| RemoteValue(state.into()));
+            assert_eq!(
+                pull_request.merges_cleanly(),
+                expected,
+                "mergeable={mergeable:?}, merge_state={merge_state:?}"
+            );
+        }
     }
 }

@@ -2,7 +2,7 @@
 //! from its provider's saved history, compact by default.
 use super::*;
 use cagents::agent_execution::{
-    Authority, Operation, Reply,
+    Operation, Reply,
     directory::Member,
     transcript::{Content, DEFAULT_LIMIT, Entry, Page, Query, Text, ToolRun, cursor},
 };
@@ -24,7 +24,11 @@ pub(super) fn read(arguments: TranscriptArgs) -> Result<CommandOutput, AppError>
         return markdown::export(query, arguments.limit, |query| page(&mut client, query));
     }
     if arguments.follow {
-        return follow::print(query, &arguments.fields, |query| page(&mut client, query));
+        return follow::print(query, &arguments.fields, |query| {
+            patience::patiently(&mut client, None, |client| request(client, query))
+                .map_err(|error| refused(&mut client, error))
+                .and_then(answered)
+        });
     }
     let selected = arguments.fields;
     let mut page = page(&mut client, &query)?;
@@ -43,34 +47,40 @@ pub(super) fn read(arguments: TranscriptArgs) -> Result<CommandOutput, AppError>
 }
 
 fn page(client: &mut ControlClient, query: &Query) -> Result<Page, AppError> {
-    let reply = match client.agent(
-        Authority::from_environment(),
-        Operation::Transcript(query.clone()),
-    ) {
-        Ok(reply) => reply,
-        Err(error) => {
-            let refused = matches!(
-                error,
-                ControlError::Remote {
-                    code: ProtocolErrorCode::InvalidRequest,
-                    ..
-                }
-            );
-            let mut error = protocol_error(error);
-            // A daemon still running an earlier build may lack what this
-            // command expects of it, such as finding a conversation it can't.
-            if refused
-                && let Ok(daemon) = client.daemon_version()
-                && let Some(note) = daemon_mismatch(&daemon, cagents::version())
-            {
-                let message = &mut error.message;
-                let ended = message.ends_with(['.', '!', '?']);
-                message.push_str(if ended { " " } else { ". " });
-                message.push_str(&note);
-            }
-            return Err(error);
+    request(client, query)
+        .map_err(|error| refused(client, error))
+        .and_then(answered)
+}
+
+fn request(client: &mut ControlClient, query: &Query) -> Result<Reply, ControlError> {
+    client.agent(effective_authority(), Operation::Transcript(query.clone()))
+}
+
+/// `error` as the command reports it. A daemon still running an earlier build
+/// may lack what this command expects of it, such as finding a conversation
+/// it can't.
+fn refused(client: &mut ControlClient, error: ControlError) -> AppError {
+    let invalid = matches!(
+        error,
+        ControlError::Remote {
+            code: ProtocolErrorCode::InvalidRequest,
+            ..
         }
-    };
+    );
+    let mut error = protocol_error(error);
+    if invalid
+        && let Ok(daemon) = client.daemon_version()
+        && let Some(note) = daemon_mismatch(&daemon, cagents::version())
+    {
+        let message = &mut error.message;
+        let ended = message.ends_with(['.', '!', '?']);
+        message.push_str(if ended { " " } else { ". " });
+        message.push_str(&note);
+    }
+    error
+}
+
+fn answered(reply: Reply) -> Result<Page, AppError> {
     match reply {
         Reply::Transcript(page) => Ok(page),
         _ => Err(AppError::new(
@@ -378,19 +388,21 @@ fn daemon_mismatch(daemon: &str, command: &str) -> Option<String> {
             .map(|part| part.parse().ok())
             .collect()
     };
-    let remedy = match release(daemon)
-        .zip(release(command))
-        .map(|(daemon, command)| daemon.cmp(&command))
-    {
-        _ if daemon == command => return None,
-        Some(std::cmp::Ordering::Greater) => {
-            "Run the cagents that came with the background service, or update this one"
-        }
-        _ => "Restart cagents so the background service updates, then retry",
-    };
-    Some(format!(
-        "The running cagents background service is version {daemon}, but this command is {command}. {remedy}."
-    ))
+    let state = format!(
+        "The running cagents background service is version {daemon}, but this command is {command}."
+    );
+    Some(
+        match release(daemon)
+            .zip(release(command))
+            .map(|(daemon, command)| daemon.cmp(&command))
+        {
+            _ if daemon == command => return None,
+            Some(std::cmp::Ordering::Greater) => format!(
+                "{state} Run the cagents that came with the background service, or update this one."
+            ),
+            _ => older_service(&state),
+        },
+    )
 }
 
 #[cfg(test)]
@@ -410,7 +422,7 @@ mod tests {
                 daemon_mismatch(daemon, command),
                 Some(format!(
                     "The running cagents background service is version {daemon}, but this command is \
-                    {command}. Restart cagents so the background service updates, then retry."
+                    {command}."
                 ))
             );
         }

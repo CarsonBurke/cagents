@@ -18,6 +18,9 @@ setup** leaves both out for that worktree.
 If the file can't be used, the worktree is created without it, and a notice says
 what is wrong with it.
 
+A worktree made from a phone, or created or recreated in a device's window by a
+form without that section, gets the files but not the commands. Run them there
+with `cagents work setup run`.
 The Worktrees pane shows how it went on the worktree's row while that terminal is
 open: **Setting up**, **Setup finished** or **Setup failed**. Choose it to go to
 the terminal.
@@ -46,11 +49,12 @@ cagents work setup prepare .worktrees/my-feature --skip
   main checkout (whether run from the main checkout or a worktree).
 - `cagents work setup trust` writes the approved SHA-256 fingerprint to local
   Git config (`cagents.worktreeSetupTrust`). Pass `--fingerprint` from `show` to
-  guard against edits between review and approval. Hosted agent sessions are
-  refused so an agent cannot grant trust on your behalf.
+  guard against edits between review and approval. An agent with **Full
+  approvals** on this computer can approve too, and the background service's log
+  says which agent did. Other agents are refused.
 - `cagents work setup untrust` removes `cagents.worktreeSetupTrust` from local
-  Git config so future setup runs require explicit re-approval. Hosted agent
-  sessions are refused.
+  Git config so future setup runs require explicit re-approval. The same agents
+  may do it.
 - `cagents work setup prepare <WORKTREE>` copies approved untracked files safely
   with permission and ACL preservation and outputs the prepared shell recipe
   without running repository commands implicitly. Without trust it copies the
@@ -82,10 +86,29 @@ trust to itself. Copying files does not require trust.
 Copies come from the main checkout, preserve ordinary permission bits, and
 never overwrite tracked files (even deleted tracked files), existing untracked
 files, or symbolic links. Sources missing from a pattern are reported and do not
-fail creation. Patterns must stay within the checkout and cannot select `.git`.
+fail creation. If setup fails or is cancelled, the worktree and the files already
+copied stay. Patterns must stay within the checkout and cannot select `.git`.
 Directory traversal and copies refuse symbolic links and do not cross into nested
 Git checkouts, including other managed worktrees or the destination itself. Glob patterns support
 `*`, `?`, character classes and recursive `**` directory components.
+
+## Managed directory
+
+Local and device creation default to `.worktrees/` beneath the checkout. An
+explicit `managed_worktree_directory` setting keeps its configured location.
+Before creating inside the main checkout, cagents adds an anchored rule to
+the clone's common `info/exclude`, using Git's lock-and-rename convention. It
+keeps existing rules and skips the write when Git already ignores the directory
+or the managed location is outside the main checkout. Tracked `.gitignore`
+is unchanged.
+
+A destination override excludes only that exact checkout, so other files in a
+shared parent remain visible. If a higher-priority `.gitignore` rule explicitly
+keeps the destination visible, creation stops and asks you to adjust that rule.
+
+Existing registered worktrees under the old `worktrees/` directory stay in
+place. The next worktree creation excludes that legacy directory too; changing
+the default does not move or delete existing worktrees.
 
 ## How copies and setup are carried out
 
@@ -134,21 +157,3 @@ If the source group cannot be preserved, setup stops and keeps the worktree.
 Glob traversal is bounded to 64 directory levels as well as the existing entry
 and copy limits. A deeper selection fails setup before copying files; the new
 checkout remains available.
-
-## Managed directory
-
-Local and device creation default to `.worktrees/` beneath the checkout. An
-explicit `managed_worktree_directory` setting keeps its configured location.
-Before creating inside the main checkout, cagents adds an anchored rule to
-the clone's common `info/exclude`, using Git's lock-and-rename convention. It
-keeps existing rules and skips the write when Git already ignores the directory
-or the managed location is outside the main checkout. Tracked `.gitignore`
-is unchanged.
-
-A destination override excludes only that exact checkout, so other files in a
-shared parent remain visible. If a higher-priority `.gitignore` rule explicitly
-keeps the destination visible, creation stops and asks you to adjust that rule.
-
-Existing registered worktrees under the old `worktrees/` directory stay in
-place. The next worktree creation excludes that legacy directory too; changing
-the default does not move or delete existing worktrees.

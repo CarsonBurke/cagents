@@ -6,7 +6,8 @@
 //! The daemon answers each read on request, so a mounted inspector's
 //! conversation is read again every [`INTERVAL`] from a thread of its own,
 //! and only a reading that differs from the last reaches the window. An
-//! inspector that is closed or scrolled away reads nothing.
+//! inspector that is closed or scrolled away, or whose window is hidden, reads
+//! nothing.
 use super::*;
 use crate::agent_execution::children::{Child, Children, MAX_LISTED};
 use crate::automations::{RelatedAutomation, RelatedAutomations};
@@ -83,8 +84,13 @@ pub struct Read {
 
 impl Cagents {
     /// The mounted inspectors' conversations, each read on its own thread.
-    /// Two panes showing one conversation share its reads.
+    /// Two panes showing one conversation share its reads. A hidden window
+    /// reads nothing: only the inspector shows this, and coming back into
+    /// view starts the reader, which reads at once.
     pub(super) fn chat_activity_subscription(&self) -> Subscription<Message> {
+        if self.refresh_ui.is_occluded() {
+            return Subscription::none();
+        }
         let mut conversations: Vec<TerminalId> = self.watched_conversations().collect();
         conversations.sort_unstable();
         conversations.dedup();
@@ -109,22 +115,26 @@ fn subscription(conversation: TerminalId) -> Subscription<Read> {
 
 fn stream(conversation: TerminalId) -> impl cosmic::iced::futures::Stream<Item = Read> {
     cosmic::iced::stream::channel(1, async move |mut output| {
+        // Dropped with this stream, which ends the reader's wait at once.
+        // Declared first so that it drops last: the reader it wakes then finds
+        // `receiver` already gone, and doesn't read once more for nobody.
+        let (_listening, stopped) = std::sync::mpsc::channel::<()>();
         let (sender, receiver) = async_channel::bounded(1);
         let spawned = std::thread::Builder::new()
             .name("cagents-chat-activity".into())
             .spawn(move || {
                 let mut last = None;
                 while !sender.is_closed() {
-                    let delay = match poll(conversation, &sender, &mut last) {
-                        Ok(delay) => delay,
+                    let delay = match poll(conversation, &sender, &stopped, &mut last) {
+                        Ok(delay) => Some(delay),
+                        Err(error) => super::pull_request_ui::refusal_delay(&error),
+                    };
+                    match delay {
+                        Some(delay) => pause(&stopped, delay),
                         // What was listed stays listed while the daemon is
                         // away; it is read again once it answers.
-                        Err(error) => super::pull_request_ui::watch_retry_delay(
-                            Some(&error),
-                            crate::daemon_health::retry_delay(),
-                        ),
-                    };
-                    pause(&sender, delay);
+                        None => crate::daemon_health::wait_to_retry(|| sender.is_closed()),
+                    }
                 }
             });
         if spawned.is_err() {
@@ -138,15 +148,10 @@ fn stream(conversation: TerminalId) -> impl cosmic::iced::futures::Stream<Item =
     })
 }
 
-/// Sleeps for `delay`, waking early once nobody listens.
-fn pause(sender: &async_channel::Sender<Read>, delay: Duration) {
-    const STEP: Duration = Duration::from_millis(250);
-    let mut left = delay;
-    while !left.is_zero() && !sender.is_closed() {
-        let step = left.min(STEP);
-        std::thread::sleep(step);
-        left -= step;
-    }
+/// Waits for `delay`, or until nobody listens.
+fn pause(stopped: &std::sync::mpsc::Receiver<()>, delay: Duration) {
+    // Nothing is ever sent: only the listener going away ends the wait.
+    let _ = stopped.recv_timeout(delay);
 }
 
 /// Reads `conversation` on one connection until it fails, sending each
@@ -155,6 +160,7 @@ fn pause(sender: &async_channel::Sender<Read>, delay: Duration) {
 fn poll(
     conversation: TerminalId,
     sender: &async_channel::Sender<Read>,
+    stopped: &std::sync::mpsc::Receiver<()>,
     last: &mut Option<Arc<Listing>>,
 ) -> Result<Duration, crate::control::ControlError> {
     // Never start a daemon merely to read it.
@@ -190,7 +196,7 @@ fn poll(
         if !supported {
             return Ok(UNSUPPORTED_INTERVAL);
         }
-        pause(sender, INTERVAL);
+        pause(stopped, INTERVAL);
     }
 }
 
@@ -203,6 +209,17 @@ mod tests {
     #[test]
     fn a_daemon_without_these_reads_lists_nothing() {
         assert_eq!(Listing::of(None, None), Listing::default());
+    }
+
+    /// Closing an inspector ends its reader's wait, however long it is.
+    #[test]
+    fn a_reader_stops_waiting_once_nobody_listens() {
+        let (listening, stopped) = std::sync::mpsc::channel();
+        let waiting = std::thread::spawn(move || pause(&stopped, UNSUPPORTED_INTERVAL));
+        let dropped = std::time::Instant::now();
+        drop(listening);
+        waiting.join().unwrap();
+        assert!(dropped.elapsed() < UNSUPPORTED_INTERVAL / 2);
     }
 
     /// What an agent said reaches the window cut to what its row's hover
@@ -232,6 +249,8 @@ mod tests {
     fn opening_an_automation_leaves_unsaved_work_to_the_pane() {
         use crate::automation_ui::{Action, Field};
         let mut app = crate::app::tests::context_inspector_test_app(false);
+        // The list a restored pane reads first is still on its way.
+        drop(app.automation_ui.update(Action::Refresh));
         drop(app.open_automation(uuid::Uuid::new_v4()));
         assert!(
             app.automation_ui.showing_for_test(),

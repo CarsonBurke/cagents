@@ -317,6 +317,7 @@ pub fn menu_anchor<'a, Message: Clone + 'a>(
         opener: None,
         closes: Outside::Menu,
         holds_keys: true,
+        holds_typing: false,
         in_window: false,
         placed: None,
     })
@@ -426,6 +427,7 @@ pub fn surface_popover<'a, Message: Clone + 'a>(
         opener: Some(close.opener),
         closes: close.closes,
         holds_keys: false,
+        holds_typing: false,
         in_window: false,
         placed,
     })
@@ -523,6 +525,7 @@ pub fn surface_overlay_anchor<'a, Message: Clone + 'a>(
         opener: None,
         closes: Outside::BeyondAnchor,
         holds_keys: false,
+        holds_typing: false,
         in_window: false,
         placed,
     })
@@ -591,7 +594,8 @@ thread_local! {
 /// Focuses `field`, of a surface that opens over the window, noting the
 /// control it takes the keyboard from for [`take_left`] to return it to. A
 /// menu that opened the surface has gone by now, and with it the item that had
-/// the keyboard, so then it is the menu's own opener.
+/// the keyboard, so then it is the menu's own opener. Text a click left the
+/// keyboard on is no place to return it to: nothing typed there goes anywhere.
 pub fn focus_from<T: Send + 'static>(field: widget::Id) -> iced::Task<T> {
     struct Leave {
         field: widget::Id,
@@ -607,6 +611,7 @@ pub fn focus_from<T: Send + 'static>(field: widget::Id) -> iced::Task<T> {
             state: &mut dyn operation::Focusable,
         ) {
             if state.is_focused()
+                && state.is_control()
                 && let Some(id) = id
                 && *id != self.field
             {
@@ -632,7 +637,7 @@ pub fn take_left() -> Option<widget::Id> {
 }
 
 /// Which control has the keyboard focus in any of the application's
-/// surfaces, if one with an identity does.
+/// surfaces, if one with an identity does. Selected text isn't a control.
 pub fn focused_control() -> iced::Task<Option<widget::Id>> {
     struct Focused(Option<widget::Id>);
     impl Operation<Option<widget::Id>> for Focused {
@@ -646,6 +651,7 @@ pub fn focused_control() -> iced::Task<Option<widget::Id>> {
             state: &mut dyn operation::Focusable,
         ) {
             if state.is_focused()
+                && state.is_control()
                 && let Some(id) = id
             {
                 self.0 = Some(id.clone());
@@ -668,6 +674,8 @@ pub enum FocusStep {
     Next,
     /// As Shift+Tab does: back from the focused stop, round to the last.
     Previous,
+    /// To the last stop.
+    Last,
 }
 
 /// Whether an operation's walk is inside `scope`: a container calls
@@ -791,7 +799,7 @@ pub fn focus_within<T: Send + 'static>(scope: widget::Id, step: FocusStep) -> ic
             };
             let target = match (self.step, self.focused) {
                 (FocusStep::First, _) | (FocusStep::Next, None) => 0,
-                (FocusStep::Previous, None) => last,
+                (FocusStep::Last, _) | (FocusStep::Previous, None) => last,
                 (FocusStep::Next, Some(focused)) => (focused + 1) % self.total,
                 (FocusStep::Previous, Some(focused)) => (focused + last) % self.total,
             };
@@ -1084,7 +1092,7 @@ fn popover_surface_style(theme: &cosmic::Theme) -> widget::container::Style {
         text_color: Some(component.on.into()),
         icon_color: Some(component.on.into()),
         border: iced::Border {
-            color: design::component_rule(theme),
+            color: design::elevated_border(theme),
             width: design::BORDER_WIDTH,
             radius: design::RADIUS_M.into(),
         },
@@ -1251,6 +1259,21 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
             .as_widget()
             .a11y_nodes(only_child(layout), &tree.children[0], cursor)
     }
+
+    fn drag_destinations(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        renderer: &cosmic::Renderer,
+        destinations: &mut iced::advanced::clipboard::DndDestinationRectangles,
+    ) {
+        self.content.as_widget().drag_destinations(
+            &tree.children[0],
+            only_child(layout),
+            renderer,
+            destinations,
+        );
+    }
 }
 
 /// The layout of a wrapper's one child.
@@ -1288,6 +1311,9 @@ struct Dismissal<'a, Message> {
     /// goes on, so a key held down when the menu opened, such as a modifier,
     /// is let go of in the content too.
     holds_keys: bool,
+    /// Whether what the reader types stops at the open menu when no row of it
+    /// takes it, rather than reaching the surface it was opened on.
+    holds_typing: bool,
     /// Whether the popover is drawn in this window, as the overlay of
     /// `content`, rather than as a surface of its own.
     in_window: bool,
@@ -1414,6 +1440,8 @@ struct OutsidePress<'a, Message> {
     /// The anchor in view in the window, whose presses are left to the [`Dismissal`].
     anchor: Option<iced::Rectangle>,
     answered: &'a mut usize,
+    /// Whether typing stops here, as over a menu.
+    holds_typing: bool,
 }
 
 impl<Message: Clone> iced::advanced::Overlay<Message, cosmic::Theme, cosmic::Renderer>
@@ -1452,6 +1480,18 @@ impl<Message: Clone> iced::advanced::Overlay<Message, cosmic::Theme, cosmic::Ren
         if crate::interaction::press_position(event, cursor).is_some_and(beyond) {
             shell.publish(self.outside.clone());
             *self.answered += 1;
+        }
+        // The menu's own rows have had the key by now. An arrow is theirs to
+        // repeat, so only a key that types or closes the menu is noted.
+        if self.holds_typing {
+            if crate::interaction::types(event) {
+                shell.capture_event();
+                crate::interaction::note_menu_key(event);
+            } else if shell.is_event_captured()
+                && matches!(event, iced::Event::Keyboard(key) if is_escape(key))
+            {
+                crate::interaction::note_menu_key(event);
+            }
         }
     }
 
@@ -1811,6 +1851,7 @@ impl<Message: Clone> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Rend
                 in_window: self.in_window,
                 anchor,
                 answered: &mut state.answered,
+                holds_typing: self.holds_typing,
             },
         )))
     }
@@ -2121,7 +2162,7 @@ pub fn popover_scroll<'a, Message: 'a>(
             design::scrollbar(),
         ))
         .height(Length::Shrink),
-        design::component_base,
+        design::floating_fill,
     ))
     .max_height(max_height)
     .into()
@@ -2183,8 +2224,9 @@ fn framed<'a, Message: Clone + 'static>(
         content: popup.into(),
         outside: open.then_some(outside),
         opener: Some(opener),
-        closes,
         holds_keys: false,
+        holds_typing: closes == Outside::Menu,
+        closes,
         in_window: true,
         placed: None,
     })
@@ -2206,6 +2248,25 @@ pub fn popover_item<'a, Message: Clone + 'a>(
         .padding([space::XS + space::XXS, space::S])
         .width(Length::Fill)
         .on_press(on_press)
+}
+
+/// A [`popover_item`] that can't be pressed now, with the `reason` in place of
+/// its description. The keyboard still stops on it, so a reader who steps
+/// through the menu hears what it holds and why this one waits. It takes the
+/// focus ring there: a menu's fill marks the row Enter takes.
+pub fn popover_item_unavailable<'a, Message: Clone + 'a>(
+    icon: impl Into<widget::icon::Handle>,
+    title: impl Into<Cow<'a, str>>,
+    reason: impl Into<Cow<'a, str>>,
+) -> widget::button::Button<'a, Message> {
+    let (title, reason) = (title.into(), reason.into());
+    widget::button::custom(item_body(icon.into(), title.clone(), reason.clone()))
+        .name(title)
+        .description(reason)
+        .class(crate::sidebar::sidebar_button_style(false))
+        .padding([space::XS + space::XXS, space::S])
+        .width(Length::Fill)
+        .focus_stop(true)
 }
 
 /// A [`popover_item`]'s icon, title and description.

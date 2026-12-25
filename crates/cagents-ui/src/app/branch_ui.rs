@@ -2,7 +2,7 @@ use super::shared_views::RetainedEditorBlocker;
 use super::*;
 use crate::{
     repository::{BranchComparison, HeadState, Oid, ValidatedRefName},
-    repository_widget::{DiffBasisRefusal, DiffStart},
+    repository_widget::{DiffBasisRefusal, DiffKeyboard, DiffStart},
     sidebar::{
         BranchChanges, BranchChangesModel, ReviewEntry, ReviewFile, ReviewPosition, ReviewScope,
     },
@@ -12,9 +12,9 @@ use std::sync::Arc;
 /// The fixed shortcut that stages or unstages, which a diff's header action
 /// answers to.
 const STAGE_SHORTCUT: &str = "Stage / unstage the open file";
-/// How soon after the last file a press is still part of the click that
-/// staged it.
-const DOUBLE_PRESS: Duration = Duration::from_millis(400);
+/// How soon after a press another is still part of the same double click, and
+/// not meant for what the first one brought up.
+pub(super) const DOUBLE_PRESS: Duration = Duration::from_millis(400);
 
 /// A "Save and stage" waiting on its save: what to stage when the save
 /// lands, and where to go next.
@@ -47,8 +47,14 @@ fn comparison_state(
     let shown = runtime.selected_diff_basis();
     if runtime.reviewed_basis() != shown {
         return Some(match shown {
-            DiffBasis::HeadToIndex => ("Staged", "This change is staged now"),
-            DiffBasis::IndexToWorktree => ("Unstaged", "This change isn’t staged any more"),
+            DiffBasis::HeadToIndex => ("Staged", "This shows the file’s staged changes now"),
+            DiffBasis::IndexToWorktree => {
+                ("Unstaged", "This shows the file’s unstaged changes now")
+            }
+            _ if runtime.followed_commit_is_gone() => (
+                "Not on this branch",
+                "The commit this change was in isn’t on the branch that’s checked out",
+            ),
             _ => ("Committed", "This change is committed now"),
         });
     }
@@ -129,6 +135,9 @@ pub enum Action {
         identity: Identity,
         result: Result<Box<BranchComparison>, String>,
     },
+    /// The comparison in this pane has nothing left to read and nothing has
+    /// the keyboard, or `None` where the person has put it somewhere.
+    DiffFinished(Option<CardId>),
 }
 
 /// Whether the checked-out branch is `base` itself, or the local branch of
@@ -354,11 +363,16 @@ impl Cagents {
     }
 
     pub(super) fn update_branch_ui(&mut self, action: Action) -> Task<Message> {
-        let Action::Loaded {
-            generation,
-            identity,
-            result,
-        } = action;
+        let (generation, identity, result) = match action {
+            Action::Loaded {
+                generation,
+                identity,
+                result,
+            } => (generation, identity, result),
+            Action::DiffFinished(card) => {
+                return card.map_or_else(Task::none, |card| self.leave_finished_diff(card));
+            }
+        };
         let current = self.branch_ui.pending.as_ref().is_some_and(|pending| {
             pending.generation == generation && pending.identity == identity
         });
@@ -548,6 +562,34 @@ impl Cagents {
             return (Task::none(), None);
         };
         let origin = path.as_path().to_owned();
+        if area == ChangeArea::Conflict
+            && let Some(card) = self.repository_editing(&key.canonical_path, path.as_path())
+            && let Some(action) = match self.cards.get(&card) {
+                Some(CardRuntime::Repository(runtime)) if runtime.has_conflicted_document() => {
+                    Some(if runtime.can_edit_conflicts() {
+                        RepositoryAction::EditConflicts { card }
+                    } else {
+                        RepositoryAction::ApplyMarkdownMode {
+                            card,
+                            preview: false,
+                        }
+                    })
+                }
+                _ => None,
+            }
+        {
+            self.pending_panel_open = None;
+            self.input_focus.reviewed = None;
+            let focus = self.reveal_repository_pane(card);
+            self.note_comparison_opener(card, path.as_path(), &basis, opener);
+            if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
+                runtime.review_origins.insert(origin, area);
+            }
+            return (
+                Task::batch([focus, cosmic::task::message(Message::Repository(action))]),
+                Some(card),
+            );
+        }
         let (task, card) =
             self.open_diff_card(key, path, basis.clone(), true, opener, move |card| {
                 RepositoryAction::OpenWorkingDiff { card, file, basis }
@@ -555,7 +597,7 @@ impl Cagents {
         if let Some(CardRuntime::Repository(runtime)) =
             card.and_then(|card| self.cards.get_mut(&card))
         {
-            runtime.review_origin = Some((origin, area));
+            runtime.review_origins.insert(origin, area);
         }
         (task, card)
     }
@@ -583,11 +625,7 @@ impl Cagents {
         runtime: &RepositoryRuntime,
         basis: &DiffBasis,
     ) -> Option<(ActiveWorktreeKey, ReviewScope, ReviewPosition<'_>)> {
-        let source = self
-            .sidebar_model
-            .source_control
-            .as_ref()
-            .filter(|source| source.key.canonical_path == runtime.descriptor.worktree)?;
+        let source = self.source_control_for_worktree(&runtime.descriptor.worktree)?;
         let selected = runtime.selected_path()?;
         let path = RepoPath::parse(selected).ok()?;
         let scope = match basis {
@@ -599,10 +637,10 @@ impl Cagents {
                         .is_some_and(|group| group.rows().iter().any(|row| row.entry.path == path))
                 };
                 let origin = runtime
-                    .review_origin
-                    .as_ref()
-                    .filter(|(origin, area)| origin == selected && *area != ChangeArea::Staged)
-                    .map(|(_, area)| *area);
+                    .review_origins
+                    .get(selected)
+                    .copied()
+                    .filter(|area| *area != ChangeArea::Staged);
                 let area = origin
                     .filter(|area| holds(*area))
                     .or_else(|| {
@@ -688,6 +726,68 @@ impl Cagents {
             .then_some(reviewed.opener)
     }
 
+    /// Moves the keyboard on once the diff's text that had it has left the
+    /// screen: back into the text where the pane shows some again, as after a
+    /// step to another file, or else to the pane. A file with nothing left to
+    /// read gives it to the row it was opened from.
+    pub(super) fn settle_diff_keyboard(&mut self) -> Task<Message> {
+        let focused = self.workspace.focused();
+        for (card, runtime) in &self.cards {
+            if focused != Some(*card)
+                && let CardRuntime::Repository(runtime) = runtime
+            {
+                runtime.release_diff_keyboard();
+            }
+        }
+        let Some(card) = focused.filter(|card| self.card_holds_keyboard(*card)) else {
+            return Task::none();
+        };
+        let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
+            return Task::none();
+        };
+        let text = repository_widget::diff_focus_id(card);
+        match runtime.settle_diff_keyboard() {
+            None => Task::none(),
+            Some(DiffKeyboard::Text) => {
+                workspace_widget::focus_after_loading(self.card_header_widget_id(card), text)
+                    .map(cosmic::Action::App)
+            }
+            // The person may have chosen a control while Git was answering.
+            Some(DiffKeyboard::Finished) if self.review_opener(card).is_some() => {
+                workspace_widget::offer_focus(
+                    [text.clone(), text],
+                    self.card_keyboard_focus(card),
+                    Message::BranchUi(Action::DiffFinished(Some(card))),
+                    Message::BranchUi(Action::DiffFinished(None)),
+                )
+                .map(cosmic::Action::App)
+            }
+            Some(DiffKeyboard::Finished | DiffKeyboard::Pane) => {
+                workspace_widget::focus_if_unheld(self.card_keyboard_focus(card))
+                    .map(cosmic::Action::App)
+            }
+        }
+    }
+
+    /// Goes back to the row the comparison in `card` was opened from, now
+    /// that it has nothing left to read and nothing has the keyboard.
+    fn leave_finished_diff(&mut self, card: CardId) -> Task<Message> {
+        if self.workspace.focused() != Some(card) || !self.card_holds_keyboard(card) {
+            return Task::none();
+        }
+        let shows_text = matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime))
+            if runtime.diff_focus_target(card).is_some());
+        let row = if shows_text {
+            None
+        } else {
+            self.return_to_review_row()
+        };
+        row.unwrap_or_else(|| {
+            workspace_widget::focus_if_unheld(self.card_keyboard_focus(card))
+                .map(cosmic::Action::App)
+        })
+    }
+
     /// Gives the keyboard back to the row the focused comparison was opened
     /// from: the row of the file it shows now, which stepping through the
     /// list may have changed, under **Staged** once it compares what was
@@ -739,7 +839,7 @@ impl Cagents {
         let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
             return None;
         };
-        let source = self.sidebar_model.source_control.as_ref()?;
+        let source = self.source_control_for_worktree(&runtime.descriptor.worktree)?;
         // The panel may have gone back from the commit since.
         let drawn = |scope: &ReviewScope| match scope {
             ReviewScope::Commit(oid) => {
@@ -782,8 +882,19 @@ impl Cagents {
             return None;
         }
         let (key, scope, position) = self.review_position(card)?;
-        let (scope, file) = self.review_neighbor(&scope, &position, forward)?;
+        let (scope, file) = self.review_neighbor(&key, &scope, &position, forward)?;
         Some((key, scope, file))
+    }
+
+    /// Whether the next change, or with `forward` false the one before, is in
+    /// another file than the one `card` shows.
+    pub(super) fn goes_past_changes(&self, card: CardId, forward: bool) -> bool {
+        match self.cards.get(&card) {
+            Some(CardRuntime::PullRequests(pane)) => {
+                pane.review.goes_past_changes(&pane.runtime, forward)
+            }
+            _ => self.file_past_changes(card, forward).is_some(),
+        }
     }
 
     /// Goes on from the last change of `card`'s file to the first of the next
@@ -794,6 +905,17 @@ impl Cagents {
         card: CardId,
         forward: bool,
     ) -> Option<Task<Message>> {
+        if matches!(self.cards.get(&card), Some(CardRuntime::PullRequests(_))) {
+            // The review knows its files, and what is being written on them.
+            let action = if forward {
+                pull_request_review::Action::NextChange
+            } else {
+                pull_request_review::Action::PreviousChange
+            };
+            return self
+                .goes_past_changes(card, forward)
+                .then(|| self.apply_pull_request_review(card, action));
+        }
         let (key, scope, file) = self.file_past_changes(card, forward)?;
         self.review_advanced = None;
         let path = file.path.clone();
@@ -816,12 +938,7 @@ impl Cagents {
         let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
             return Task::none();
         };
-        let Some(source) = self
-            .sidebar_model
-            .source_control
-            .as_ref()
-            .filter(|source| source.key.canonical_path == runtime.descriptor.worktree)
-        else {
+        let Some(source) = self.source_control_for_worktree(&runtime.descriptor.worktree) else {
             return Task::none();
         };
         let changed = [
@@ -853,7 +970,7 @@ impl Cagents {
         let Some((key, scope, position)) = self.review_position(card) else {
             return Task::none();
         };
-        let Some((scope, file)) = self.review_neighbor(&scope, &position, forward) else {
+        let Some((scope, file)) = self.review_neighbor(&key, &scope, &position, forward) else {
             return Task::none();
         };
         self.review_advanced = None;
@@ -864,6 +981,7 @@ impl Cagents {
     /// after the changed ones: they are the rest of what there is to stage.
     fn review_neighbor(
         &self,
+        key: &ActiveWorktreeKey,
         scope: &ReviewScope,
         position: &ReviewPosition<'_>,
         forward: bool,
@@ -876,9 +994,7 @@ impl Cagents {
             (ReviewScope::Changes(ChangeArea::Untracked), false) => ChangeArea::Unstaged,
             _ => return None,
         };
-        let mut listed = (self.sidebar_model.source_control.as_ref()?)
-            .group(area)?
-            .listed();
+        let mut listed = self.source_control_model(key)?.group(area)?.listed();
         let row = if forward {
             listed.next()
         } else {
@@ -923,10 +1039,8 @@ impl Cagents {
                     DiffBasis::IndexToWorktree | DiffBasis::HeadToIndex
                 )
                 && self
-                .sidebar_model
-                .source_control
-                .as_ref()
-                .is_some_and(|source| source.key.canonical_path == runtime.descriptor.worktree))
+                    .source_control_for_worktree(&runtime.descriptor.worktree)
+                    .is_some())
     }
 
     /// The header a pane's diff shows: where its file is among the changes
@@ -944,10 +1058,10 @@ impl Cagents {
         };
         let review = self.review_position(card);
         let modal_open = self.modal_is_open();
-        let mut stepper = review.as_ref().and_then(|(_, scope, position)| {
+        let mut stepper = review.as_ref().and_then(|(key, scope, position)| {
             let count = position.files.len();
             let [previous, next] =
-                [false, true].map(|forward| self.review_neighbor(scope, position, forward));
+                [false, true].map(|forward| self.review_neighbor(key, scope, position, forward));
             if count == 0 && previous.is_none() && next.is_none() {
                 return None;
             }
@@ -979,11 +1093,7 @@ impl Cagents {
                 next_chord: chords.next_file.clone(),
             })
         });
-        let source = self
-            .sidebar_model
-            .source_control
-            .as_ref()
-            .filter(|source| source.key.canonical_path == runtime.descriptor.worktree);
+        let source = self.source_control_for_worktree(&runtime.descriptor.worktree);
         if let Some((state, sentence)) = comparison_state(runtime, source) {
             let stepper = stepper.get_or_insert_with(|| repository_widget::FileStepper {
                 position: String::new(),
@@ -1005,7 +1115,6 @@ impl Cagents {
         // An agent that staged the file being read leaves the button as it
         // was, with nothing to do: a press meant to stage must not unstage.
         let shown = runtime.selected_diff_basis();
-        let moved = runtime.reviewed_basis() != shown;
         let offered = if shown.is_immutable() {
             shown
         } else {
@@ -1037,12 +1146,8 @@ impl Cagents {
         };
         let disabled_reason = if source.is_some_and(|source| !source.accepts_index_changes()) {
             Some("Waiting for Git to finish the last change")
-        } else if moved {
-            Some(if stage {
-                "This change is already staged"
-            } else {
-                "This change is already unstaged"
-            })
+        } else if let Some(reason) = runtime.followed_refusal() {
+            Some(reason)
         } else if runtime.is_saving() {
             Some("Waiting for the save to finish")
         } else if save_first {
@@ -1110,13 +1215,8 @@ impl Cagents {
             _ => return Task::none(),
         };
         let Some(key) = self
-            .sidebar_model
-            .source_control
-            .as_ref()
-            .filter(|source| {
-                source.key.canonical_path == runtime.descriptor.worktree
-                    && source.accepts_index_changes()
-            })
+            .source_control_for_worktree(&runtime.descriptor.worktree)
+            .filter(|source| source.accepts_index_changes())
             .map(|source| source.key.clone())
         else {
             return Task::none();
@@ -1126,7 +1226,7 @@ impl Cagents {
             if scope == ReviewScope::Changes(ChangeArea::Conflict) {
                 return None;
             }
-            let (scope, file) = self.review_neighbor(&scope, &position, true)?;
+            let (scope, file) = self.review_neighbor(&key, &scope, &position, true)?;
             Some((key, scope, file))
         });
         if stage && runtime.is_dirty() {
@@ -1175,10 +1275,8 @@ impl Cagents {
         // A commit or pull that has started since refuses it, and the file
         // stays where it was, on screen.
         let accepted = self
-            .sidebar_model
-            .source_control
-            .as_ref()
-            .is_some_and(|source| source.key == key && source.accepts_index_changes());
+            .source_control_model(&key)
+            .is_some_and(SourceControlModel::accepts_index_changes);
         if !accepted {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
@@ -1259,9 +1357,7 @@ impl Cagents {
             }
             ReviewScope::Commit(oid) => {
                 let Some(parent) = self
-                    .sidebar_model
-                    .source_control
-                    .as_ref()
+                    .source_control_model(&key)
                     .and_then(|source| source.commit_files(&oid))
                     .map(|changes| changes.commit.parent.clone())
                 else {
@@ -1282,9 +1378,7 @@ impl Cagents {
             }
             ReviewScope::Branch => {
                 let Some(branch) = self
-                    .sidebar_model
-                    .source_control
-                    .as_ref()
+                    .source_control_model(&key)
                     .and_then(|source| self.listed_branch(source))
                 else {
                     return (Task::none(), None);
@@ -1352,7 +1446,7 @@ impl Cagents {
                 _ => Some(DiffBasisRefusal::NoComparisons),
             };
             let Some(refusal) = refusal else {
-                self.note_comparison_opener(card, path.as_path(), opener);
+                self.note_comparison_opener(card, path.as_path(), &basis, opener);
                 let show = Message::Repository(RepositoryAction::ApplyDiffBasis { card, basis });
                 return (
                     Task::batch([focus, cosmic::task::message(show)]),
@@ -1379,7 +1473,7 @@ impl Cagents {
                     opener,
                 ),
             };
-        self.note_comparison_opener(card, path.as_path(), opener);
+        self.note_comparison_opener(card, path.as_path(), &basis, opener);
         let open = cosmic::task::message(Message::Repository(open(card)));
         (Task::batch([prepare, open]), Some(card))
     }
@@ -1387,25 +1481,51 @@ impl Cagents {
     /// Records in `card` which chat the comparison of `path` it is about to
     /// show was opened from, for questions about its lines. A file opened
     /// from `card` itself, as stepping through a review does, is still that
-    /// review, so the chat stays.
-    fn note_comparison_opener(&mut self, card: CardId, path: &Path, opener: Option<CardId>) {
+    /// review, so the chat stays, unless it is of another commit: that is the
+    /// person looking through the history.
+    fn note_comparison_opener(
+        &mut self,
+        card: CardId,
+        path: &Path,
+        basis: &DiffBasis,
+        opener: Option<CardId>,
+    ) {
         let from_chat =
             opener.filter(|opener| matches!(self.cards.get(opener), Some(CardRuntime::Chat(_))));
         let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) else {
             return;
         };
-        let chat = if opener == Some(card) {
+        runtime.opened_from = if opener == Some(card) {
+            let same_commit = commit_of(runtime.reviewed_basis()) == commit_of(basis);
             // The pane may not show yet what the press before opened.
             let shown = runtime.selected_path();
             runtime
                 .opened_from
                 .as_ref()
-                .filter(|(file, _)| file == path || shown == Some(file.as_path()))
-                .map(|(_, chat)| *chat)
+                .filter(|from| {
+                    same_commit && (from.file == path || shown == Some(from.file.as_path()))
+                })
+                .map(|from| repository_widget::OpenedFrom {
+                    file: path.to_owned(),
+                    // The chat reported that one file, not those beside it.
+                    reported: from.reported && from.file == path,
+                    ..from.clone()
+                })
         } else {
-            from_chat
+            from_chat.map(|chat| repository_widget::OpenedFrom {
+                file: path.to_owned(),
+                chat,
+                reported: false,
+            })
         };
-        runtime.opened_from = chat.map(|chat| (path.to_owned(), chat));
+    }
+}
+
+/// The commit whose own changes `basis` compares, if it is of one.
+fn commit_of(basis: &DiffBasis) -> Option<&Oid> {
+    match basis {
+        DiffBasis::CommitToParent { oid, .. } => Some(oid),
+        _ => None,
     }
 }
 
@@ -1487,6 +1607,7 @@ mod tests {
             remote_heads: Vec::new(),
             operation: None,
             upstream_replaced: 0,
+            upstream_others: None,
             created_base: None,
         }
     }
