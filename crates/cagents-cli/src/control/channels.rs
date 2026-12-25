@@ -458,8 +458,9 @@ pub(super) fn remove_agent_name(
     })
 }
 
-/// Opens `target`, read from `here`, in an editor pane beside the calling
-/// session's own, or in `channel`.
+/// Opens `target`, read from `here`, in an editor pane in `channel`, or else
+/// in the calling session's own, which the answer names: it needn't show a
+/// pane of the session.
 fn open_file(
     client: &mut ControlClient,
     here: &std::path::Path,
@@ -476,18 +477,15 @@ fn open_file(
         .map_err(versioned_refusal)?;
     let file = opened.path.display();
     let at = line.map_or_else(String::new, |line| format!(" at line {line}"));
+    let channel = channel_name(&opened.channel);
     let human = if opened.opened {
-        let place = match channel {
-            None => "right of your pane".to_owned(),
-            Some(_) => format!("in channel {}", channel_name(&opened.channel)),
-        };
-        format!("Opened {file}{at} in a pane {place}.")
+        format!("Opened {file}{at} in a pane in channel {channel}.")
     } else if let Some(line) = line {
         format!(
-            "{file} was already open there; it goes to line {line} unless the user is typing in it."
+            "{file} was already open in channel {channel}; it goes to line {line} unless the user is typing in it."
         )
     } else {
-        format!("{file} was already open there.")
+        format!("{file} was already open in channel {channel}.")
     };
     Ok(CommandOutput {
         command: "pane.open",
@@ -2086,7 +2084,7 @@ mod tests {
         assert_eq!(output.command, "pane.open");
         assert_eq!(
             output.human,
-            "Opened src/lib.rs at line 120 in a pane right of your pane."
+            format!("Opened src/lib.rs at line 120 in a pane in channel \"channel\" ({to}).")
         );
         assert_eq!(output.data["opened"], json!(true));
         assert_eq!(output.data["line"], json!(120));
@@ -2109,7 +2107,9 @@ mod tests {
         server.join().unwrap();
         assert_eq!(
             output.human,
-            "src/lib.rs was already open there; it goes to line 120 unless the user is typing in it."
+            format!(
+                "src/lib.rs was already open in channel \"channel\" ({to}); it goes to line 120 unless the user is typing in it."
+            )
         );
 
         let served = model.clone();
