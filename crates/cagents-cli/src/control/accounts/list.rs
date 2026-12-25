@@ -784,7 +784,7 @@ mod tests {
             ]
         );
         assert_eq!(cells(rows[3])[4..], ["unknown", "needs sign-in", "-"]);
-        assert_eq!(cells(rows[4])[4..], ["unknown", "allowance unknown", "-"]);
+        assert_eq!(cells(rows[4])[4..], ["unknown", "usage limit unknown", "-"]);
         assert_eq!(
             cells(rows[5]),
             [

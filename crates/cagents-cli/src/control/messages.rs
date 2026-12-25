@@ -443,7 +443,7 @@ fn recipient_notice(delivery: &Delivery) -> Option<String> {
     let account = member.account.as_ref()?;
     (account.standing() == Some(cagents::account::UsageStatus::Limited)).then(|| {
         format!(
-            "{id}'s account is out of allowance as last read ({}); it may not be able to act on the message until it resets.",
+            "{id}'s account is at its usage limit as last read ({}); it may not be able to act on the message until it resets.",
             super::sessions::account_phrase(account, now)
         )
     })
@@ -1092,7 +1092,7 @@ mod tests {
         let notice = recipient_notice(&handed.delivery).unwrap();
         assert!(
             notice.starts_with(&format!(
-                "session {}'s account is out of allowance as last read",
+                "session {}'s account is at its usage limit as last read",
                 short(id)
             )),
             "{notice}"
