@@ -6,7 +6,7 @@ const GIT_FINISHED: &str = "Git finished";
 
 /// How the warning ends that the base couldn't be fetched, which stops no
 /// creation. A journal has nothing else to tell it by.
-const FROM_CACHE: &str = ", so this starts from the copy fetched earlier";
+const FROM_CACHE: &str = "the copy fetched earlier";
 /// The same in the journals of earlier versions.
 const FROM_CACHE_BEFORE: &str = "; created from its last fetched commit";
 
@@ -882,7 +882,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                     } else {
                         format!("Couldn't fetch {name}")
                     };
-                    failure.message = format!("{reason}{FROM_CACHE}");
+                    failure.message = format!("{reason}, so this starts from {FROM_CACHE}");
                     // The app shows the first in its notice and the rest on
                     // demand, and this one says what the worktree holds.
                     journal.warnings.insert(0, failure);
@@ -946,9 +946,9 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                         // starts from either.
                         if let Some(warning) = journal.warnings.first_mut() {
                             warning.message = warning.message.replace(
-                                "the copy fetched earlier",
+                                FROM_CACHE,
                                 &format!(
-                                    "the local {}, which is ahead of the copy fetched earlier",
+                                    "the local {}, which is ahead of {FROM_CACHE}",
                                     journal.request.branch.as_str()
                                 ),
                             );

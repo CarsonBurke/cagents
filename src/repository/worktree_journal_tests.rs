@@ -1893,6 +1893,11 @@ fn an_unfetched_remote_branch_says_when_the_local_one_is_ahead_of_it() {
         ])),
         "{report:?}"
     );
+    // Had it stopped later, this would be no reason for that.
+    assert_eq!(
+        super::worktree_journal::failure_reason(&fixture.journal(fixture.request.operation_id)),
+        ""
+    );
 }
 
 #[test]
