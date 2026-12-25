@@ -179,10 +179,12 @@ impl Keeper {
     }
 
     fn search(&self, path: &Path, query: &Query, time: Duration) -> Result<Messages, Trouble> {
-        let _one = self
-            .searching
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        // One without a word looks through nothing, so it waits for no other.
+        let _one = (!query.words().is_empty()).then(|| {
+            self.searching
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        });
         // Taken before the search, so one that says reading had ended looked
         // through everything there was.
         let (messages, opened) = {

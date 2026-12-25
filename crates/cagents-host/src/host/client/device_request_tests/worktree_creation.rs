@@ -369,6 +369,74 @@ fn an_agent_cannot_create_a_worktree_for_a_window() {
     });
 }
 
+/// A phone's or a device window's worktree is made in its own request, which
+/// can take minutes. It holds off only what would end its Git partway.
+#[test]
+fn a_worktree_made_for_a_phone_holds_off_a_shutdown_and_nothing_else() {
+    isolated(|window| {
+        let root = window.root.clone();
+        let started = root.join(".git/started");
+        let go = root.join(".git/go");
+        let ended = root.join(".git/ended");
+        std::fs::write(root.join(".gitattributes"), "slow filter=slow\n").unwrap();
+        std::fs::write(root.join("slow"), "content\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-q", "-m", "slow"]);
+        // It ends on its own, so that what waits for it fails and doesn't hang.
+        let smudge = format!(
+            "cat; : > '{}'; tries=0; while [ ! -e '{}' ] && [ $tries -lt 400 ]; do sleep 0.05; \
+             tries=$((tries + 1)); done; : > '{}'",
+            started.display(),
+            go.display(),
+            ended.display()
+        );
+        git(&root, &["config", "filter.slow.smudge", &smudge]);
+        let (mut phone, server) = connect(&window.host, 4);
+        std::thread::scope(|scope| {
+            let making = scope.spawn(|| {
+                phone.device_operation(crate::device_service::Operation::Git {
+                    root: root.clone(),
+                    operation: GitOperation::CreateWorktree {
+                        name: "topic".into(),
+                        branch: "topic".into(),
+                    },
+                })
+            });
+            while !started.exists() {
+                assert!(!making.is_finished(), "{:?}", making.join().unwrap());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let refused = process_request(&window.host, USER, ClientRequest::Shutdown).unwrap_err();
+            assert!(
+                refused.message.contains("still being created"),
+                "{refused:?}"
+            );
+            // The project's own checkout, and a deletion elsewhere, which
+            // needs everybody else's requests done.
+            window
+                .client
+                .device_operation(crate::device_service::Operation::Git {
+                    root: root.clone(),
+                    operation: GitOperation::Status,
+                })
+                .unwrap();
+            let elsewhere = tempfile::tempdir().unwrap();
+            drop(
+                crate::host::worktree_removal::Reservation::install(&window.host, elsewhere.path())
+                    .unwrap(),
+            );
+            assert!(!ended.exists(), "something waited for the creation");
+
+            std::fs::write(&go, "").unwrap();
+            making.join().unwrap().unwrap();
+        });
+        drop(phone);
+        server.join().unwrap();
+        assert!(root.join(".worktrees/topic/slow").is_file());
+        crate::host::worktree_removal::admit(&window.host, &ClientRequest::Shutdown).unwrap();
+    });
+}
+
 #[test]
 fn a_running_creation_holds_off_a_shutdown() {
     isolated(|window| {

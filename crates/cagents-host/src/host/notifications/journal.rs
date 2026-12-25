@@ -673,12 +673,17 @@ impl Journal {
             .optional()
             .map_err(|error| error.to_string())?;
         let Some(ordinal) = ordinal else {
-            if matches!(event.target, Target::SessionInbox(_)) {
-                // Same arrival, potentially a successor terminal. Keep
+            if matches!(
+                event.target,
+                Target::SessionInbox(_) | Target::MergedWorktree(_)
+            ) {
+                // Same arrival, potentially a successor terminal, or a merged
+                // worktree back in a state it was in before. Keep
                 // notice identity/dismissal/delivery; refresh routing
-                // metadata without publishing the backlog again.
+                // metadata and words without publishing the backlog again.
                 tx.execute(
-                    "UPDATE attention_notices SET event = ?1 WHERE session = ?2",
+                    "UPDATE attention_notices SET event = ?1 \
+                     WHERE session = ?2 AND event <> ?1",
                     params![&serialized, &session],
                 )
                 .map_err(|error| error.to_string())?;
@@ -1238,17 +1243,27 @@ fn acknowledge_sessions(
     let mut acknowledged = Vec::new();
     for batch in keys.chunks(QUERY_BATCH) {
         let select_sql = format!(
-            "SELECT session, acknowledged FROM attention_notices WHERE session IN ({})",
+            "SELECT session, acknowledged, event FROM attention_notices WHERE session IN ({})",
             placeholders(batch.len())
         );
         let unread: Vec<String> = {
             let mut stmt = db.prepare(&select_sql)?;
             stmt.query_map(params_from_iter(batch.iter()), |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, bool>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?
             .into_iter()
-            .filter_map(|(session, acknowledged)| (!acknowledged).then_some(session))
+            .filter_map(|(session, acknowledged, event)| {
+                // A saved request waits to be decided, whatever turns start.
+                let settled = !acknowledged
+                    && !Event::from_journal(&event)
+                        .is_ok_and(|event| super::is_saved_request(&event));
+                settled.then_some(session)
+            })
             .collect()
         };
         if unread.is_empty() {

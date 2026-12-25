@@ -509,6 +509,88 @@ fn shutdown_settles_only_the_exact_predecessor_reads_already_accepted() {
 }
 
 #[test]
+fn shutdown_settles_every_notice_already_read() {
+    let root = tempfile::tempdir().unwrap();
+    let mut journal = Journal::open(&root.path().join("attention.sqlite")).unwrap();
+    let mut notice = |key| {
+        journal
+            .record(attention_event(TerminalId::new(), key), false)
+            .unwrap()
+            .unwrap()
+            .id
+    };
+    let (in_batch, queued, unread) = (notice("batch"), notice("queued"), notice("unread"));
+    let (shared, _receiver) = shared();
+    let handle = Handle(shared.clone());
+    handle.acknowledge(in_batch);
+    let mut batch = take_pending(&shared);
+    handle.acknowledge(queued);
+    shared.pending.lock().unwrap().stopped = true;
+    assert!(settle_attention_at_shutdown(
+        &Arc::downgrade(&shared),
+        &mut journal,
+        &mut batch,
+    ));
+    let read: BTreeSet<_> = journal
+        .list()
+        .unwrap()
+        .into_iter()
+        .filter(|notice| notice.acknowledged)
+        .map(|notice| notice.id)
+        .collect();
+    assert_eq!(read, BTreeSet::from([in_batch, queued]));
+    assert_eq!(journal.list().unwrap().len(), 3, "{unread} stays unread");
+}
+
+#[tokio::test]
+async fn a_read_the_journal_refused_is_written_on_the_next_pass() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("attention.sqlite3");
+    let id = Journal::open(&path)
+        .unwrap()
+        .record(attention_event(TerminalId::new(), "read"), false)
+        .unwrap()
+        .unwrap()
+        .id;
+    let (shared, receiver) = shared();
+    let handle = Handle(shared.clone());
+    let mut broker = std::pin::pin!(run(
+        Arc::downgrade(&shared),
+        Weak::new(),
+        receiver,
+        Default::default(),
+        Some(path.clone()),
+        || Ok(Preferences {
+            enabled: false,
+            ..Default::default()
+        }),
+        async |_, _, _| Err("Fixture desktop does not answer".into()),
+    ));
+    let acknowledged = || {
+        let snapshot = handle.snapshot();
+        let read = snapshot.notices.iter().find(|notice| notice.id == id);
+        read.expect("the notice stays listed").acknowledged
+    };
+    assert!(futures_util::poll!(broker.as_mut()).is_pending());
+
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER refuse_ack BEFORE UPDATE OF acknowledged ON notices
+             BEGIN SELECT raise(ABORT, 'temporarily cannot write'); END;",
+    )
+    .unwrap();
+    handle.acknowledge(id);
+    assert!(futures_util::poll!(broker.as_mut()).is_pending());
+    assert!(!acknowledged());
+
+    db.execute_batch("DROP TRIGGER refuse_ack").unwrap();
+    // Any wake retries it, so this does not wait for the broker's own timer.
+    handle.record(attention_event(TerminalId::new(), "later"));
+    assert!(futures_util::poll!(broker.as_mut()).is_pending());
+    assert!(acknowledged());
+}
+
+#[test]
 fn review_admission_counts_detached_and_deferred_updates() {
     use crate::notifications::review::{Census, MonitorUpdate};
     use review_monitor::tests::{point, repo};
@@ -2246,6 +2328,7 @@ fn a_saved_request_waits_until_it_is_decided() {
     let mut deliver = || {
         let mut pending = take_pending(&shared);
         commit_waiting_clears(&mut journal, &pending.cleared_waiting, |_, _| {}).unwrap();
+        pending.flush_started_turns(&mut journal).unwrap();
         while let Some((event, commit)) = pending.next_event() {
             record_attention_committed(&mut journal, event, false, commit).unwrap();
         }
@@ -2274,6 +2357,12 @@ fn a_saved_request_waits_until_it_is_decided() {
         assert_eq!(kept.id, told.id, "told of once");
         assert!(!kept.acknowledged);
     }
+    handle.session_started_turn(session, BTreeSet::new());
+    assert!(!session_settlement_admitted(
+        &Arc::downgrade(&shared),
+        &told.event
+    ));
+    assert!(!deliver().acknowledged, "another turn decides nothing");
 
     handle.settle_saved_request(vec![session], Uuid::new_v4());
     assert!(!deliver().acknowledged, "another was decided");
@@ -2287,7 +2376,10 @@ fn a_saved_request_waits_until_it_is_decided() {
     let another = Uuid::new_v4();
     handle.record(asks(another));
     handle.record(attention_event(session, "finished at once"));
-    assert_eq!(deliver().event.evidence.kind, Kind::Waiting);
+    handle.session_started_turn(session, BTreeSet::new());
+    let queued = deliver();
+    assert_eq!(queued.event.evidence.kind, Kind::Waiting);
+    assert!(!queued.acknowledged);
     handle.record(of("broke".into(), Kind::Failed));
     handle.settle_saved_request(vec![session], another);
     let failed = deliver();

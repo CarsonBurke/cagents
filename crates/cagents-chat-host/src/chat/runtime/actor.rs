@@ -941,6 +941,26 @@ impl Actor {
         Ok(())
     }
 
+    /// Refuses every command the ended actor never took up, then closes the
+    /// queue, so that one sent from now on is refused as it is sent.
+    pub(super) fn refuse_queued(&mut self, reason: &str) {
+        while let Ok(request) = self.incoming.try_recv() {
+            match request {
+                CommandRequest::Actor(command, reply) => {
+                    let _effects = InputEffects(match &command {
+                        ActorCommand::RetainedProvider { effects, .. } => Some(effects.clone()),
+                        _ => None,
+                    });
+                    let _ = reply.send(Err(Rejection::Refused(reason.into())));
+                }
+                CommandRequest::CloseIfIdle(request) => {
+                    let _ = request.reply.send(Err(Rejection::Refused(reason.into())));
+                }
+            }
+        }
+        self.incoming = crossbeam_channel::never();
+    }
+
     /// Returns whether this batch granted an idle close.
     pub(super) fn drain_commands(&mut self, closing: bool) -> Result<bool, String> {
         let mut idle_close_granted = false;
