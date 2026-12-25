@@ -111,6 +111,20 @@ impl Document {
     }
 }
 
+/// The names of `sections`, with which one of that name each is.
+fn names(sections: &[Section]) -> Vec<(&str, usize)> {
+    let mut so_far = HashMap::new();
+    sections
+        .iter()
+        .map(|section| {
+            let name = section.label.as_str();
+            let nth = so_far.entry(name).or_insert(0);
+            *nth += 1;
+            (name, *nth)
+        })
+        .collect()
+}
+
 /// A document being read or shown, and which of its parts are open.
 pub struct Article {
     theme: SyntaxTheme,
@@ -303,20 +317,16 @@ impl Article {
 
     fn adopt(&mut self, document: Document, pictures: Pictures) {
         // An edited description keeps the sections turned by hand as they are.
-        let turned: HashMap<&str, bool> = self
+        let shown = names(&self.outline.sections);
+        let turned: HashMap<(&str, usize), bool> = self
             .turned
             .iter()
-            .filter_map(|(&index, &open)| {
-                let section = self.outline.sections.get(index)?;
-                Some((section.label.as_str(), open))
-            })
+            .filter_map(|(&index, &open)| Some((*shown.get(index)?, open)))
             .collect();
-        self.turned = document
-            .outline
-            .sections
-            .iter()
+        self.turned = names(&document.outline.sections)
+            .into_iter()
             .enumerate()
-            .filter_map(|(index, section)| Some((index, *turned.get(section.label.as_str())?)))
+            .filter_map(|(index, name)| Some((index, *turned.get(&name)?)))
             .collect();
         self.lacks_pictures = self.read_picture.is_some()
             && pictures.len() < MOST_PICTURES
@@ -532,6 +542,18 @@ ship it
         assert_eq!(open_sections(&article), ["Rollout"]);
         article.show_now(&LONG.replace("## Testing", "## Tests"), None);
         assert_eq!(open_sections(&article), ["Rollout"], "wherever it moved to");
+    }
+
+    #[test]
+    fn sections_of_the_same_name_open_each_by_itself() {
+        let mut article = article(false);
+        let twice = format!("{LONG}\n## Testing\n\nAgain. And again.");
+        article.show_now(&twice, None);
+        let last = article.outline.sections.len() - 1;
+        assert_eq!(article.update(Action::Turn(last)), None);
+        article.show_now(&format!("{twice} Done."), None);
+        assert!(article.shows(last));
+        assert_eq!(open_sections(&article), ["Testing"], "the first is folded");
     }
 
     #[tokio::test]
