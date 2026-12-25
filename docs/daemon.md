@@ -108,7 +108,9 @@ it. `enable` and `disable` leave alone a unit of that name that cagents did not
 write. To manage another machine, run the command there, for example
 `ssh HOST cagents daemon boot enable`.
 
-After a restart, the daemon reopens stopped chats and agents by itself only
+After a restart, agents cut off in a task they were given go on by themselves
+([Results and retries](agent-execution.md#results-and-retries)). The daemon
+reopens other stopped chats and agents by itself only
 when the computer's **Reopen chats and agents** setting is on, as `cagents daemon boot enable --resume-sessions` turns it on; otherwise,
 resume them with `cagents resume`. A session that could not resume is reported
 in notifications, which a computer with no window never shows, so there run
