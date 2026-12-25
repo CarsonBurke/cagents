@@ -8,7 +8,7 @@
 
 use super::device_ui::{OpenFailure, cli_json, diagnose};
 use super::device_update_ui::{
-    Event, Failure, Need, RunStatus, Success, error_message, run_update, strip,
+    Cancel, CancelStage, Event, Failure, Need, RunStatus, Success, error_message, run_update, strip,
 };
 use super::*;
 use crate::device::Reachability;
@@ -66,6 +66,10 @@ pub enum ReconnectMessage {
     Connected(Result<(), (String, Option<Reachability>)>),
     StartUpdate,
     UpdateProgress(String),
+    CancelUpdate,
+    /// The update can't be cancelled any more.
+    UpdateCommitted,
+    UpdateCancelled(String),
     UpdateFinished(Result<Success, Failure>),
     OpenHere,
     OpenedHere(Result<(), String>),
@@ -127,6 +131,10 @@ struct Reconnect {
     phase: Phase,
     /// Held until the screen leaves.
     showing: Option<Showing>,
+    /// The update under way, as far as cancelling it goes.
+    cancel: Cancel,
+    /// Closing waits for the update to be cancelled.
+    closing: bool,
     opening_here: bool,
     /// The device couldn't be reached, or didn't answer. Anything else, a
     /// fault on this computer included, isn't told as a lost connection.
@@ -224,9 +232,9 @@ impl Reconnect {
         self.opening_here || matches!(self.phase, Phase::Connecting) || self.updating()
     }
 
-    /// Updating the device. Until its daemon is handed over, closing would
-    /// stop that partway. From then on the device goes on by itself, and this
-    /// screen stays to say how it ended and to reopen the window.
+    /// Updating the device. Until its daemon is handed over, closing cancels
+    /// that. From then on the device goes on by itself, and this screen stays
+    /// to say how it ended and to reopen the window.
     fn updating(&self) -> bool {
         matches!(
             self.phase,
@@ -282,8 +290,16 @@ impl Reconnect {
         self.committed() || matches!(self.phase, Phase::Checking)
     }
 
+    /// Closing cancels an update first, so it waits for one that can't be
+    /// cancelled. One that is only watched goes on without this screen, as
+    /// does a cancellation, which can take a while, when closed again.
     fn can_close(&self) -> bool {
-        !self.opening_here && !self.updating()
+        !self.opening_here
+            && (!self.updating()
+                || matches!(
+                    self.cancel.stage(),
+                    CancelStage::Watching | CancelStage::Offered | CancelStage::Asked
+                ))
     }
 }
 
@@ -333,6 +349,8 @@ impl cosmic::Application for Reconnect {
             request,
             phase: Phase::Checking,
             showing,
+            cancel: Cancel::default(),
+            closing: false,
             opening_here: false,
             unreached: false,
             away: false,
@@ -443,8 +461,12 @@ impl cosmic::Application for Reconnect {
                     .and_then(|status| status.unsettled().cloned());
                 *status = Some(RunStatus::Running(format!("Checking {device}…")));
                 self.notice = None;
-                Task::stream(run_update(device, follow).map(|event| {
+                self.cancel = Cancel::of(follow.as_ref());
+                let control = self.cancel.control();
+                Task::stream(run_update(device, follow, control).map(|event| {
                     cosmic::Action::App(match event {
+                        Event::Committed => ReconnectMessage::UpdateCommitted,
+                        Event::Cancelled(message) => ReconnectMessage::UpdateCancelled(message),
                         Event::Line(line) => ReconnectMessage::UpdateProgress(line),
                         Event::Finished(result) => ReconnectMessage::UpdateFinished(result),
                     })
@@ -460,7 +482,30 @@ impl cosmic::Application for Reconnect {
                 }
                 Task::none()
             }
+            ReconnectMessage::CancelUpdate => {
+                self.cancel.ask();
+                Task::none()
+            }
+            ReconnectMessage::UpdateCommitted => {
+                self.cancel.withdraw();
+                self.closing = false;
+                Task::none()
+            }
+            ReconnectMessage::UpdateCancelled(message) => {
+                if self.closing {
+                    return self.leave();
+                }
+                if let Phase::Needs { status, .. } = &mut self.phase {
+                    *status = None;
+                    self.notice = Some(message);
+                }
+                Task::none()
+            }
             ReconnectMessage::UpdateFinished(result) => {
+                // One that ended first leaves nothing to cancel.
+                if std::mem::take(&mut self.closing) && result.is_err() {
+                    return self.leave();
+                }
                 let Phase::Needs { status, .. } = &mut self.phase else {
                     return Task::none();
                 };
@@ -494,6 +539,15 @@ impl cosmic::Application for Reconnect {
             ReconnectMessage::Close if !self.can_close() => Task::none(),
             ReconnectMessage::CopyCommand(command) => {
                 iced::clipboard::write(command).map(cosmic::Action::App)
+            }
+            ReconnectMessage::Close
+                if self.updating()
+                    && !self.closing
+                    && self.cancel.stage() != CancelStage::Watching =>
+            {
+                self.cancel.ask();
+                self.closing = true;
+                Task::none()
             }
             ReconnectMessage::Close => self.leave(),
             ReconnectMessage::Raise(token) => {
@@ -610,6 +664,7 @@ impl cosmic::Application for Reconnect {
                     status.as_ref(),
                     (!self.opening_here).then_some(ReconnectMessage::StartUpdate),
                     None,
+                    (self.cancel.stage(), Some(ReconnectMessage::CancelUpdate)),
                 ));
             }
         }
@@ -733,6 +788,8 @@ mod tests {
             },
             phase,
             showing: None,
+            cancel: Cancel::default(),
+            closing: false,
             opening_here: false,
             unreached: false,
             away: false,
@@ -1040,9 +1097,6 @@ mod tests {
             }
         ));
         assert!(screen.busy());
-        // Closing would cut the update off partway.
-        assert!(screen.updating());
-        let _ = screen.update(ReconnectMessage::Close);
         assert!(screen.updating());
         let _ = screen.update(ReconnectMessage::UpdateProgress(
             "Sending cagents 40%".into(),
@@ -1069,6 +1123,66 @@ mod tests {
             note: None,
         })));
         assert!(matches!(screen.phase, Phase::Connecting));
+    }
+
+    fn updating(cancel: Cancel) -> Reconnect {
+        let mut screen = screen(Phase::Needs {
+            need: Need::Update(None),
+            blocked: None,
+            status: Some(RunStatus::Running("Sending cagents 40%".into())),
+        });
+        screen.cancel = cancel;
+        screen
+    }
+
+    #[test]
+    fn cancelling_the_update_leaves_the_offer_and_says_so() {
+        let mut screen = updating(Cancel::of(None));
+        let _ = screen.update(ReconnectMessage::CancelUpdate);
+        assert_eq!(screen.cancel.stage(), CancelStage::Asked);
+        assert!(screen.updating(), "nothing is over until the CLI says so");
+        let _ = screen.update(ReconnectMessage::UpdateCancelled(
+            "Update cancelled.".into(),
+        ));
+        assert!(matches!(
+            screen.phase,
+            Phase::Needs {
+                need: Need::Update(None),
+                status: None,
+                ..
+            }
+        ));
+        assert_eq!(screen.notice.as_deref(), Some("Update cancelled."));
+        assert!(screen.can_close());
+    }
+
+    /// Close works for as long as Cancel does, and cancels first.
+    #[test]
+    fn closing_cancels_the_update_until_the_device_takes_over() {
+        let mut screen = updating(Cancel::of(None));
+        assert!(screen.can_close());
+        let _ = screen.update(ReconnectMessage::Close);
+        assert!(screen.closing);
+        assert_eq!(screen.cancel.stage(), CancelStage::Asked);
+        // Pressed again, it leaves at once: the CLI cancels without it.
+        assert!(screen.can_close());
+        let _ = screen.update(ReconnectMessage::Close);
+        assert_eq!(screen.cancel.stage(), CancelStage::Asked);
+        // The device took over first: the screen stays to say how that ends.
+        let _ = screen.update(ReconnectMessage::UpdateCommitted);
+        assert_eq!(screen.cancel.stage(), CancelStage::TooLate);
+        assert!(!screen.closing);
+        assert!(!screen.can_close());
+        let _ = screen.update(ReconnectMessage::Close);
+        assert!(screen.updating());
+        let _ = screen.update(ReconnectMessage::UpdateFinished(Ok(Success {
+            unchanged: false,
+            note: None,
+        })));
+        assert!(matches!(screen.phase, Phase::Connecting));
+
+        // One this screen only watches goes on without it.
+        assert!(updating(Cancel::default()).can_close());
     }
 
     /// The device goes on by itself once the link is lost, so nothing here is

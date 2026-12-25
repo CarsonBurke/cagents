@@ -15,6 +15,7 @@ pub(super) fn execute(command: DeviceCommand) -> Result<CommandOutput, AppError>
         check,
         follow,
         before,
+        controlled,
     } = command
     {
         if check {
@@ -25,7 +26,7 @@ pub(super) fn execute(command: DeviceCommand) -> Result<CommandOutput, AppError>
         } else {
             Run::Update(cagents::device::provision::Options { yes, wait_for_idle })
         };
-        return update(&name, run);
+        return update(&name, run, controlled);
     }
     if let DeviceCommand::RetireWindow {
         slot,
@@ -241,12 +242,26 @@ enum Run {
 
 /// `cagents device update`: needs no daemon on this computer, only the
 /// device's SSH connection and this computer's installed build.
-fn update(name: &str, run: Run) -> Result<CommandOutput, AppError> {
+fn update(name: &str, run: Run, controlled: bool) -> Result<CommandOutput, AppError> {
     use cagents::device::provision::{self, Outcome, Step};
     let device = saved(name)?;
     cagents::device::select(Some(name)).map_err(|error| AppError::new("device", error))?;
     let mut version = cagents::version().to_owned();
     let terminal = io::stderr().is_terminal();
+    let control = std::sync::Arc::new(provision::Control::default());
+    if controlled {
+        let (control, name) = (control.clone(), name.to_owned());
+        std::thread::Builder::new()
+            .name("device-update-control".into())
+            .spawn(move || {
+                if cancel_when_asked(io::stdin().lock(), &control)
+                    == provision::Cancelling::OnceUnpacked
+                {
+                    say(format_args!("Cancelling once {name} finishes unpacking…\n"));
+                }
+            })
+            .map_err(|error| AppError::new("device", error))?;
+    }
     // Without a terminal, such as under the app, each tenth is a line of its own.
     let mut reported_tenth = None;
     let mut note = None;
@@ -271,6 +286,13 @@ fn update(name: &str, run: Run) -> Result<CommandOutput, AppError> {
             Step::Upgrading => {
                 format!("Handing {name}'s background service over to cagents {version}…")
             }
+            Step::Committed => {
+                if controlled {
+                    // The result follows on a line of its own.
+                    print_event(&json!({ "event": "cancel", "available": false }));
+                }
+                return;
+            }
             Step::LinkLost => {
                 format!("Lost the connection to {name}. It may still be updating; looking again…")
             }
@@ -284,8 +306,8 @@ fn update(name: &str, run: Run) -> Result<CommandOutput, AppError> {
         say(format_args!("{line}\n"));
     };
     let outcome = match run {
-        Run::Update(options) => provision::update(&device, options, &mut progress),
-        Run::Follow { before } => provision::follow(&device, before, &mut progress),
+        Run::Update(options) => provision::update(&device, options, &control, &mut progress),
+        Run::Follow { before } => provision::follow(&device, before, &control, &mut progress),
     }
     .map_err(update_error)?;
     let protocol = cagents::terminal_ipc::PROTOCOL_VERSION;
@@ -313,6 +335,7 @@ fn update(name: &str, run: Run) -> Result<CommandOutput, AppError> {
                 format!("Updated cagents to {version} on {name}."),
             )
         }
+        Outcome::Cancelled(cancelled) => ("cancelled", None, cancelled.describe(name)),
         Outcome::Installed { sent } => (
             "installed",
             Some(sent),
@@ -331,15 +354,34 @@ fn update(name: &str, run: Run) -> Result<CommandOutput, AppError> {
             "sent_bytes": sent,
             // Already printed with the progress, for the app to keep.
             "note": note,
+            // Only a cancellation is told in these words by the app.
+            "message": (state == "cancelled").then_some(&human),
         }),
         human,
     })
+}
+
+/// Waits for `cancel` or the end of `input`, whose writer has gone, and
+/// cancels the update.
+fn cancel_when_asked(
+    input: impl io::BufRead,
+    control: &cagents::device::provision::Control,
+) -> cagents::device::provision::Cancelling {
+    let _ = input
+        .lines()
+        .map_while(Result::ok)
+        .find(|line| line.trim() == "cancel");
+    control.cancel()
 }
 
 /// Writes progress, which an update outlives: whoever read it may have gone,
 /// and the device must still be left in order.
 fn say(progress: std::fmt::Arguments) {
     write_or_drop(io::stderr().lock(), progress);
+}
+
+fn print_event(event: &Value) {
+    write_or_drop(io::stdout().lock(), format_args!("{event}\n"));
 }
 
 fn write_or_drop(mut to: impl io::Write, text: std::fmt::Arguments) {
@@ -563,6 +605,18 @@ mod tests {
     }
 
     #[test]
+    fn a_window_cancels_by_asking_or_by_going() {
+        use cagents::device::provision::{Cancelling, Control};
+        for input in ["cancel\n", "wait\ncancel\nmore\n", ""] {
+            assert_eq!(
+                cancel_when_asked(input.as_bytes(), &Control::default()),
+                Cancelling::Stopping,
+                "{input:?}"
+            );
+        }
+    }
+
+    #[test]
     fn progress_nobody_reads_is_dropped() {
         let (reader, writer) = io::pipe().unwrap();
         write_or_drop(&writer, format_args!("Sending: 20%\n"));
@@ -570,6 +624,20 @@ mod tests {
         for percent in [30, 100] {
             write_or_drop(&writer, format_args!("Sending: {percent}%\n"));
         }
+    }
+
+    /// Its progress is lost with the window, and the update is cancelled.
+    #[test]
+    fn a_window_that_closes_midway_cancels_and_nothing_fails() {
+        use cagents::device::provision::{Cancelling, Control};
+        let (window, cli) = std::os::unix::net::UnixStream::pair().unwrap();
+        write_or_drop(&cli, format_args!("Sending: 20%\n"));
+        drop(window);
+        write_or_drop(&cli, format_args!("Sending: 30%\n"));
+        let control = Control::default();
+        let asked = cancel_when_asked(io::BufReader::new(&cli), &control);
+        assert_eq!(asked, Cancelling::Stopping);
+        write_or_drop(&cli, format_args!("Update cancelled.\n"));
     }
 
     #[test]

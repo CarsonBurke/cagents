@@ -434,6 +434,13 @@ interrupted and resumed after the update. Add `--wait-for-idle` to let them
 finish first. `--check` reports what would happen
 without changing the device.
 
+An update started from a window can be cancelled while it checks, sends and
+unpacks. The device keeps running its old version, and the temporary folder is
+removed, or named when it can't be. A new version that was already unpacked
+stays beside the old one, so the next update needn't send it. Closing the
+window cancels too. Once the device takes over, or a first install starts to
+unpack, the update can't be cancelled.
+
 From the handover on, the device installs the update by itself. If the
 connection is lost then, cagents looks for the device for up to two minutes and
 says how the update ended. When it can't be reached, or is already being updated,

@@ -20,6 +20,7 @@ fn running(app: &mut Cagents, device: &str, need: Need) {
         device: device.into(),
         need,
         status: RunStatus::Running(format!("Checking {device}…")),
+        cancel: Cancel::of(None),
     });
 }
 
@@ -339,6 +340,100 @@ fn a_running_update_cannot_be_dismissed_or_started_twice() {
 }
 
 #[test]
+fn a_cancelled_update_is_offered_again_once_the_cli_says_so() {
+    let mut app = app();
+    offer(&mut app, "rr", Need::Update(None));
+    running(&mut app, "rr", Need::Update(None));
+    let stage = |app: &Cagents| app.device_update_ui.run.as_ref().unwrap().cancel.stage();
+    assert_eq!(stage(&app), CancelStage::Offered);
+    let _ = app.update_device_update(Action::Cancel);
+    assert_eq!(stage(&app), CancelStage::Asked);
+    assert_eq!(app.device_update_running(), Some("rr"));
+    let message = "Update cancelled. Nothing changed on rr.";
+    let _ = app.update_device_update(Action::Cancelled(message.into()));
+    assert!(app.device_update_ui.run.is_none());
+    assert!(app.device_update_ui.offer.is_some());
+    assert_eq!(app.status.as_ref().unwrap().message, message);
+}
+
+/// Cancel goes at the handover. Pressed as that began, it is answered with
+/// what happens instead, and the update goes on.
+#[test]
+fn a_cancel_that_comes_too_late_says_so_and_the_update_goes_on() {
+    for (asked, stage) in [
+        (false, CancelStage::Withdrawn),
+        (true, CancelStage::TooLate),
+    ] {
+        let mut app = app();
+        offer(&mut app, "rr", Need::Update(None));
+        running(&mut app, "rr", Need::Update(None));
+        if asked {
+            let _ = app.update_device_update(Action::Cancel);
+        }
+        let _ = app.update_device_update(Action::Committed);
+        let _ = app.update_device_update(Action::Cancel);
+        let run = app.device_update_ui.run.as_ref().unwrap();
+        assert_eq!(run.cancel.stage(), stage);
+        assert!(app.device_update_banner().is_some());
+        let _ = app.update_device_update(Action::Finished(Ok(success())));
+        assert_eq!(app.device_update_ui.offer, None);
+    }
+}
+
+#[test]
+fn the_clis_events_are_told_from_its_result() {
+    let read = |lines: &[&str]| {
+        let mut committed = 0;
+        let result = read_result(lines.iter().map(|line| (*line).to_owned()), || {
+            committed += 1;
+        });
+        (result, committed)
+    };
+    let updated = r#"{"ok":true,"data":{"state":"updated"}}"#;
+    assert_eq!(
+        read(&[r#"{"event":"cancel","available":false}"#, updated]),
+        (updated.to_owned(), 1)
+    );
+    assert_eq!(cancelled(updated), None);
+    // One it doesn't know is no result either.
+    let output = r#"{"ok":true,"data":{"state":"cancelled","message":"Update cancelled. Nothing changed on rr."}}"#;
+    let (result, committed) = read(&[r#"{"event":"later"}"#, output]);
+    assert_eq!(committed, 0);
+    assert_eq!(
+        cancelled(&result).as_deref(),
+        Some("Update cancelled. Nothing changed on rr.")
+    );
+}
+
+/// Pressed before the CLI has started, Cancel still reaches it; and so does
+/// the window's going, as the end of its input.
+#[test]
+fn a_cancel_reaches_the_cli_whenever_it_is_pressed() {
+    let heard = |before: bool, after: bool| {
+        let mut child = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut cancel = Cancel::of(None);
+        let control = cancel.control();
+        if before {
+            cancel.ask();
+        }
+        control.attach(child.stdin.take().unwrap());
+        if after {
+            cancel.ask();
+        }
+        drop((cancel, control));
+        String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap()
+    };
+    assert_eq!(heard(true, false), "cancel\n");
+    assert_eq!(heard(false, true), "cancel\n");
+    assert_eq!(heard(true, true), "cancel\n");
+    assert_eq!(heard(false, false), "");
+}
+
+#[test]
 fn another_device_waits_for_the_running_update() {
     let mut app = app();
     offer(&mut app, "rr", Need::Update(Some(208)));
@@ -472,7 +567,14 @@ fn an_update_whose_end_is_unknown_is_looked_for_rather_than_sent_again() {
     assert_eq!(
         update_arguments("rr", Some(&lost)),
         [
-            "--json", "device", "update", "rr", "--follow", "--before", "earlier"
+            "--json",
+            "device",
+            "update",
+            "rr",
+            "--controlled",
+            "--follow",
+            "--before",
+            "earlier"
         ]
     );
     let another = output.replace(r#"true,"before":"earlier""#, r#"false,"before":null"#);
@@ -482,11 +584,18 @@ fn an_update_whose_end_is_unknown_is_looked_for_rather_than_sent_again() {
         .unwrap();
     assert_eq!(
         update_arguments("rr", Some(&another)),
-        ["--json", "device", "update", "rr", "--follow"]
+        [
+            "--json",
+            "device",
+            "update",
+            "rr",
+            "--controlled",
+            "--follow"
+        ]
     );
     assert_eq!(
         update_arguments("rr", None),
-        ["--json", "device", "update", "rr", "--yes"]
+        ["--json", "device", "update", "rr", "--controlled", "--yes"]
     );
     // An ordinary failure is one, and sends again.
     let refused = outcome(
