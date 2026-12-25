@@ -3,7 +3,8 @@
 //! What the person said comes first. Projects they linked are together
 //! whatever the evidence says, and a checkout they separated never joins
 //! anything by itself again. Only the rest is matched, by [`OriginIdentity`]
-//! and only where nothing speaks against it.
+//! and only where both histories are known and go back to a common commit.
+//! What can't be told is left for the person to link.
 //!
 //! A group says what to list together and nothing else. Each checkout in it
 //! still names its own device, and an action takes the path from the one it
@@ -18,8 +19,9 @@ use super::{
 use crate::device::DeviceId;
 
 /// The commits without a parent that a checkout's branches, and `origin`'s
-/// as last fetched, go back to. They can only speak against a match: forks,
-/// mirrors and copies of a template share theirs.
+/// as last fetched, go back to. A match needs one in common, as a name can
+/// pass to another repository, but it is never enough: forks, mirrors and
+/// copies of a template share theirs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum History {
     /// Not read yet, or reading it failed. Nothing is matched until it is, so
@@ -32,6 +34,14 @@ pub enum History {
 }
 
 impl History {
+    /// Whether these are known to go back to a common commit.
+    fn agrees(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Complete(one), Self::Complete(other)) => !one.is_disjoint(other),
+            _ => false,
+        }
+    }
+
     /// Whether these can't be the same repository, as when one was deleted
     /// and another made under its name.
     fn contradicts(&self, other: &Self) -> bool {
@@ -53,12 +63,6 @@ pub struct Checkout {
 }
 
 impl Checkout {
-    fn agrees(&self, other: &Self) -> bool {
-        self.history != History::Unread
-            && other.history != History::Unread
-            && !self.contradicts(other)
-    }
-
     fn contradicts(&self, other: &Self) -> bool {
         self.origin.is_ok()
             && self.origin == other.origin
@@ -66,20 +70,25 @@ impl Checkout {
     }
 }
 
-/// The checkouts of each repository that are the only one of it on their
-/// device. A device with a project that couldn't be read has none, as that
-/// project may be a second clone.
+/// The checkouts of each repository that are certainly the only one of it on
+/// their device: no other project there is, or may be, a second clone.
 fn sole_checkouts(observed: &[Checkout]) -> impl Iterator<Item = Vec<&Checkout>> {
-    let unread: HashSet<DeviceId> = observed
-        .iter()
-        .filter(|checkout| checkout.origin == Err(Unproven::Unread))
-        .map(|checkout| checkout.location.device)
-        .collect();
+    let mut unproven = HashMap::<DeviceId, Vec<&Unproven>>::new();
+    for checkout in observed {
+        if let Err(reason) = &checkout.origin {
+            unproven
+                .entry(checkout.location.device)
+                .or_default()
+                .push(reason);
+        }
+    }
     let mut clones = BTreeMap::<&OriginIdentity, BTreeMap<DeviceId, Vec<&Checkout>>>::new();
     for checkout in observed {
         let device = checkout.location.device;
         if let Ok(origin) = &checkout.origin
-            && !unread.contains(&device)
+            && !unproven
+                .get(&device)
+                .is_some_and(|reasons| reasons.iter().any(|reason| reason.may_be(origin)))
         {
             clones
                 .entry(origin)
@@ -151,7 +160,7 @@ impl Catalog {
             for (index, one) in clones.iter().enumerate() {
                 for other in &clones[index + 1..] {
                     let (to, from) = (unit_of[&one.location], unit_of[&other.location]);
-                    if matchable[to] && matchable[from] && one.agrees(other) {
+                    if matchable[to] && matchable[from] && one.history.agrees(&other.history) {
                         let (to, from) = (joined[to], joined[from]);
                         for unit in &mut joined {
                             if *unit == from {

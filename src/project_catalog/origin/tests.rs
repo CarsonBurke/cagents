@@ -160,7 +160,9 @@ fn an_ssh_alias_is_where_its_computer_says_it_leads() {
     for url in [alias, forge] {
         assert_eq!(
             FetchUrl::parse(url).unwrap().identity(None),
-            Err(Unproven::Unresolved)
+            Err(Unproven::Unresolved {
+                path: "acme/app".into()
+            })
         );
     }
     // The SSH configuration says nothing about HTTPS.
@@ -208,6 +210,24 @@ fn ssh_configuration_is_read_as_printed() {
     for incomplete in ["", "hostname github.com\nuser git\n", "hostname\nport 22\n"] {
         assert_eq!(SshHost::from_configuration(incomplete), None);
     }
+}
+
+#[test]
+fn a_proxy_or_another_hosts_key_leaves_open_who_answers() {
+    let printed = "user git\nhostname github.com\nport 22\nproxyusefdpass no\n";
+    let direct = Some(ssh("github.com", 22, "git"));
+    assert_eq!(SshHost::from_configuration(printed), direct);
+    for set in [
+        "proxycommand nc mirror.example.com 22",
+        "proxyjump bastion",
+        "hostkeyalias mirror.example.com",
+    ] {
+        let printed = format!("{printed}{set}\n");
+        assert_eq!(SshHost::from_configuration(&printed), None, "{set}");
+    }
+    // `none` turns a proxy off that another part of the configuration sets.
+    let off = format!("{printed}proxycommand none\nproxyjump none\n");
+    assert_eq!(SshHost::from_configuration(&off), direct);
 }
 
 #[test]

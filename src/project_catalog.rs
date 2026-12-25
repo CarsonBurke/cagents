@@ -170,8 +170,10 @@ pub enum CatalogError {
     InvalidName,
     #[error("The catalog holds at most {MAX_PROJECTS} projects.")]
     Full,
-    #[error("The catalog remembers at most {MAX_DECLINED} separated checkouts.")]
-    SeparationsFull,
+    /// Past the bound on separations or on the size of the file, whichever
+    /// comes first.
+    #[error("The catalog has no room for more joined or separated checkouts.")]
+    OutOfRoom,
 }
 
 const MAX_NAME_CHARACTERS: usize = 256;
@@ -308,7 +310,7 @@ impl Catalog {
     /// would put back together what the person took apart.
     fn check_room_for(&self, declined: &Declined) -> Result<(), CatalogError> {
         if self.declined.len() >= MAX_DECLINED && !self.declined.contains(declined) {
-            return Err(CatalogError::SeparationsFull);
+            return Err(CatalogError::OutOfRoom);
         }
         Ok(())
     }
@@ -476,19 +478,17 @@ pub fn update<T>(
         Err(error) => return Ok(Err(error)),
     };
     validate(&catalog)?;
-    write(path, directory, &catalog)?;
+    let mut bytes = serde_json::to_vec_pretty(&catalog).map_err(io::Error::other)?;
+    bytes.push(b'\n');
+    if bytes.len() > MAX_FILE_BYTES {
+        return Ok(Err(CatalogError::OutOfRoom));
+    }
+    write(path, directory, &bytes)?;
     Ok(Ok(result))
 }
 
-fn write(path: &Path, directory: &Path, catalog: &Catalog) -> io::Result<()> {
+fn write(path: &Path, directory: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::{io::Write, os::unix::fs::OpenOptionsExt};
-    let mut bytes = serde_json::to_vec_pretty(catalog).map_err(io::Error::other)?;
-    bytes.push(b'\n');
-    if bytes.len() > MAX_FILE_BYTES {
-        return Err(io::Error::other(format!(
-            "This change would make {FILE_NAME} larger than 256 KiB."
-        )));
-    }
     let temporary = directory.join(format!(".{FILE_NAME}-{}", Uuid::new_v4().simple()));
     let result = (|| {
         let mut file = fs::OpenOptions::new()
@@ -496,7 +496,7 @@ fn write(path: &Path, directory: &Path, catalog: &Catalog) -> io::Result<()> {
             .create_new(true)
             .mode(0o600)
             .open(&temporary)?;
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         fs::rename(&temporary, path)?;
         fs::File::open(directory)?.sync_all()

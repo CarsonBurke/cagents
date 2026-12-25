@@ -258,8 +258,22 @@ fn a_change_that_would_overflow_the_file_is_refused() {
         }
         Ok(())
     });
-    assert!(result.is_err());
+    assert_eq!(result.unwrap(), Err(CatalogError::OutOfRoom));
     assert!(!path.exists(), "nothing was written");
+
+    // Separations with long paths fill the file before their own bound.
+    let separate = |n: usize| {
+        update(&path, |catalog| {
+            catalog.separate(&at(FW16, &format!("{long}{n}")), &at(LAPTOP, "/a"))
+        })
+        .unwrap()
+    };
+    let saved = (0..MAX_DECLINED)
+        .take_while(|&n| separate(n).is_ok())
+        .count();
+    assert!((1..MAX_DECLINED).contains(&saved));
+    assert_eq!(separate(saved), Err(CatalogError::OutOfRoom));
+    assert_eq!(load(&path).unwrap().declined.len(), saved);
 }
 
 #[test]
@@ -346,11 +360,11 @@ fn separations_are_never_forgotten_to_make_room() {
     let full = catalog.clone();
     assert_eq!(
         catalog.separate(&at(3, "/x"), &laptop),
-        Err(CatalogError::SeparationsFull)
+        Err(CatalogError::OutOfRoom)
     );
     assert_eq!(
         catalog.detach(id, device(FW16)),
-        Err(CatalogError::SeparationsFull)
+        Err(CatalogError::OutOfRoom)
     );
     // Saying again what is remembered already needs no room.
     assert_eq!(catalog.separate(&at(100, "/x"), &laptop), Ok(()));

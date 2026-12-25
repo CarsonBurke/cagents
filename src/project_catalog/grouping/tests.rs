@@ -87,15 +87,17 @@ fn the_same_path_and_history_never_match_by_themselves() {
         Unproven::Submodule,
         Unproven::NoOrigin,
         Unproven::Host,
-        Unproven::Unresolved,
+        Unproven::Unresolved {
+            path: "acme/app".into(),
+        },
     ] {
         let both = [
-            unproven(laptop.clone(), reason),
-            unproven(fw16.clone(), reason),
+            unproven(laptop.clone(), reason.clone()),
+            unproven(fw16.clone(), reason.clone()),
         ];
         assert!(Catalog::default().groups(&both).is_empty(), "{reason:?}");
         // A submodule doesn't match a clone of its repository either.
-        let one = [app(laptop.clone()), unproven(fw16.clone(), reason)];
+        let one = [app(laptop.clone()), unproven(fw16.clone(), reason.clone())];
         assert!(Catalog::default().groups(&one).is_empty(), "{reason:?}");
     }
 }
@@ -147,6 +149,25 @@ fn a_project_that_could_not_be_read_may_be_a_second_clone() {
 }
 
 #[test]
+fn an_address_ssh_did_not_resolve_may_be_a_second_clone() {
+    let (laptop, fw16) = (at(LAPTOP, "/app"), at(FW16, "/app"));
+    let groups = |url: &str| {
+        Catalog::default().groups(&[
+            app(laptop.clone()),
+            app(fw16.clone()),
+            clone_of(url, at(FW16, "/app-2")),
+        ])
+    };
+    assert!(groups("git@work:Acme/App.git").is_empty());
+    // Wherever it leads, this one is another repository. A company's server
+    // behind a proxy doesn't keep the rest of the computer apart.
+    assert_eq!(
+        groups("git@git.example.com:team/tool.git"),
+        [group([&laptop, &fw16])]
+    );
+}
+
+#[test]
 fn a_repository_made_again_under_the_same_name_is_another() {
     let (laptop, fw16) = (at(LAPTOP, "/app"), at(FW16, "/app"));
     let groups = |one: History, other: History| {
@@ -160,18 +181,27 @@ fn a_repository_made_again_under_the_same_name_is_another() {
     assert_eq!(groups(roots(&["a"]), roots(&["b"])), 0);
     // Histories that were joined share one of their first commits.
     assert_eq!(groups(roots(&["a", "c"]), roots(&["b", "c"])), 1);
-    // A repository without commits says nothing against it.
-    assert_eq!(groups(roots(&["a"]), roots(&[])), 1);
+    // Nothing says what a repository without commits will hold.
+    assert_eq!(groups(roots(&["a"]), roots(&[])), 0);
+    assert_eq!(groups(roots(&[]), roots(&[])), 0);
 }
 
 #[test]
-fn a_shallow_boundary_is_not_a_root() {
+fn a_shallow_clone_is_linked_by_hand() {
+    // It may be of a new repository that took the name of a renamed one,
+    // which the other is an old clone of.
     let (laptop, fw16) = (at(LAPTOP, "/app"), at(FW16, "/app"));
     let shallow = with_history(app(fw16.clone()), History::Shallow);
-    assert_eq!(
-        Catalog::default().groups(&[app(laptop.clone()), shallow]),
-        [group([&laptop, &fw16])]
-    );
+    for other in [
+        app(laptop.clone()),
+        with_history(app(laptop.clone()), History::Shallow),
+    ] {
+        let observed = [other, shallow.clone()];
+        assert!(Catalog::default().groups(&observed).is_empty());
+        let mut catalog = Catalog::default();
+        catalog.add_location(&laptop, "app", fw16.clone()).unwrap();
+        assert_eq!(catalog.groups(&observed), [group([&laptop, &fw16])]);
+    }
 }
 
 #[test]
@@ -184,11 +214,11 @@ fn nothing_matches_until_both_histories_are_read() {
 #[test]
 fn a_contradiction_among_several_computers_joins_none_of_them() {
     let (laptop, fw16, third) = (at(LAPTOP, "/app"), at(FW16, "/app"), at(THIRD, "/app"));
-    // The shallow clone fits both of the others, which contradict each other.
+    // The third fits both of the others, which contradict each other.
     let observed = [
         with_history(app(laptop.clone()), roots(&["a"])),
         with_history(app(fw16), roots(&["b"])),
-        with_history(app(third.clone()), History::Shallow),
+        with_history(app(third.clone()), roots(&["a", "b"])),
     ];
     assert!(Catalog::default().groups(&observed).is_empty());
     // One that only contradicts leaves the rest together.

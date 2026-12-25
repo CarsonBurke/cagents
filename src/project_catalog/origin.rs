@@ -66,7 +66,7 @@ pub struct OriginIdentity {
 }
 
 /// Why a project's repository isn't known for certain.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Unproven {
     /// It hasn't been read, or couldn't be. It may be any repository, also
     /// a second clone of one that is known.
@@ -81,12 +81,26 @@ pub enum Unproven {
     Protocol,
     /// An SSH account of somebody's own. The forges have only `git`.
     SshUser,
-    /// The computer's SSH configuration didn't say where the address leads.
-    Unresolved,
+    /// The computer's SSH configuration didn't say for certain where the
+    /// address leads. It may be the repository of this path on any forge.
+    Unresolved {
+        path: String,
+    },
     /// The host isn't one of the listed forges.
     Host,
     Port,
     Path,
+}
+
+impl Unproven {
+    /// Whether the project may still be a clone of `origin`.
+    pub(super) fn may_be(&self, origin: &OriginIdentity) -> bool {
+        match self {
+            Self::Unread => true,
+            Self::Unresolved { path } => *path == origin.path,
+            _ => false,
+        }
+    }
 }
 
 /// Where SSH connects for an address, by the configuration of the computer
@@ -99,7 +113,10 @@ pub struct SshHost {
 }
 
 impl SshHost {
-    /// Reads what `ssh -G` printed.
+    /// Reads what `ssh -G` printed. `None` when it doesn't say who answers: a
+    /// proxy can lead to another server than the one named, and a host key
+    /// alias says that the key to expect is another name's. `ssh` prints the
+    /// three only when they are set.
     pub fn from_configuration(printed: &str) -> Option<Self> {
         let value = |name: &str| {
             printed
@@ -107,6 +124,12 @@ impl SshHost {
                 .filter_map(|line| line.split_once(' '))
                 .find_map(|(key, value)| (key == name).then_some(value))
         };
+        if ["proxycommand", "proxyjump", "hostkeyalias"]
+            .into_iter()
+            .any(|name| value(name).is_some_and(|set| set != "none"))
+        {
+            return None;
+        }
         Some(Self {
             hostname: value("hostname")?.to_owned(),
             port: value("port")?.parse().ok()?,
@@ -237,7 +260,9 @@ impl FetchUrl {
         let ((forge, expected), port) = match &self.route {
             Route::Https { host, port } => (Forge::over_https(host).ok_or(Unproven::Host)?, *port),
             Route::Ssh { .. } => {
-                let ssh = ssh.ok_or(Unproven::Unresolved)?;
+                let ssh = ssh.ok_or_else(|| Unproven::Unresolved {
+                    path: self.path.clone(),
+                })?;
                 let served = Forge::over_ssh(&ssh.hostname).ok_or(Unproven::Host)?;
                 if ssh.user != "git" {
                     return Err(Unproven::SshUser);
