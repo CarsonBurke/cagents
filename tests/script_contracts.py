@@ -196,46 +196,53 @@ class RepositoryManifest(unittest.TestCase):
         seconds = [entry["seconds"] for entry in entries]
         self.assertLessEqual(max(seconds) - min(seconds), contracts.SHARD_SECONDS)
 
-    def workflow(self, path):
-        """The workflow's text, and its steps by name or by what each uses."""
-        text = (ROOT / path).read_text()
-        steps = re.split(r"^      - ", text[text.index("    steps:\n"):], flags=re.MULTILINE)[1:]
-        return text, {re.match(r"(?:name|uses): (.*?)(?: # .*)?$", step, re.MULTILINE)[1]: step for step in steps}
+    def workflow(self):
+        """The text of each of the workflow's two jobs, and its steps by name or by what each uses."""
+        jobs = re.split(r"(?m)^  (?=[\w-]+:$)", (ROOT / contracts.WORKFLOW).read_text().partition("\njobs:\n")[2])[1:]
+        self.assertEqual([job.partition(":")[0] for job in jobs], ["contracts", "more"])
+        return [(job, {re.match(r"(?:name|uses): (.*?)(?: # .*)?$", step, re.MULTILINE)[1]: step
+                       for step in re.split(r"(?m)^      - ", job)[1:]}) for job in jobs]
 
-    def test_the_workflows_test_the_revision_they_were_defined_in(self):
-        for name in contracts.WORKFLOWS:
-            text, _ = self.workflow(name)
-            with self.subTest(workflow=name):
-                self.assertFalse(re.search(r"^\s*ref:", text, re.MULTILINE),
-                                 "every job must check out the event's own revision")
-                self.assertIn("on:\n  push:\n    branches:\n      - main\n\n", text, "only main runs them, and every suite")
+    def test_the_workflow_tests_the_revision_it_was_defined_in(self):
+        text = (ROOT / contracts.WORKFLOW).read_text()
+        self.assertFalse(re.search(r"^\s*ref:", text, re.MULTILINE), "every job must check out the event's own revision")
+        self.assertIn("on:\n  push:\n    branches:\n      - main\n  workflow_call:\n\n", text, "only main runs it")
 
-    def test_the_workflows_run_every_planned_job(self):
-        first, more = map(self.workflow, contracts.WORKFLOWS)
-        # Each job plans alike and takes its own part, so together they must have as many as a plan may.
+    def test_the_workflow_runs_every_planned_job(self):
+        first, more = self.workflow()
         self.assertIn("    name: Script contracts 1\n", first[0])
-        self.assertIn("    name: Script contracts ${{ matrix.job }}\n", more[0])
-        self.assertIn(f"        job: {list(range(2, contracts.MAX_JOBS + 1))}\n", more[0])
-        for (_, steps), number in ((first, "1"), (more, '"${{ matrix.job }}"')):
-            self.assertIn(f'scripts/script-contracts plan --job {number}',
-                          steps["Plan this job"])
+        self.assertIn("    outputs:\n      more: ${{ steps.plan.outputs.more }}\n", first[0])
+        self.assertIn('scripts/script-contracts plan --outputs $SINCE >> "$GITHUB_OUTPUT"\n', first[1]["Plan the suites"])
+        self.assertIn("    name: Script contracts ${{ matrix.job }}\n    needs: contracts\n", more[0])
+        self.assertIn("        include: ${{ fromJSON(needs.contracts.outputs.more) }}\n", more[0])
+        for (_, steps), units in ((first, "steps.plan.outputs.units"), (more, "matrix.units")):
             run = steps["Run this job's suites"]
             # A signal reaches only the step's own process, which must be the one that stops the suites.
             self.assertIn('        run: exec python3 -I -B scripts/script-contracts run --units "$UNITS"\n', run)
-            self.assertIn("UNITS: ${{ steps.plan.outputs.units }}", run)
+            self.assertIn(f"          UNITS: ${{{{ {units} }}}}\n", run)
+
+    def test_only_a_push_leaves_out_suites(self):
+        (_, first), _ = self.workflow()
+        self.assertIn("SINCE: ${{ github.event_name == 'push' && '--since-passed' || '' }}\n", first["Plan the suites"])
+        # It learns the commit that passed with the run's own token.
+        self.assertIn("GH_TOKEN: ${{ github.token }}\n", first["Plan the suites"])
+        daily = (ROOT / ".github/workflows/script-contracts-daily.yml").read_text()
+        self.assertIn(f"    uses: ./{contracts.WORKFLOW}\n", daily)
+        for text in ((ROOT / contracts.WORKFLOW).read_text(), daily):
+            self.assertRegex(text, r"(?m)^permissions:\n  contents: read\n(?:  #.*\n)?  actions: read\n$")
 
     def conditions(self, steps):
         found = {name: re.search(r"^        if: (.*)$", step, re.MULTILINE) for name, step in steps.items()}
         return {name: condition[1] for name, condition in found.items() if condition}
 
     def test_a_job_skips_its_suites_only_when_the_plan_gave_it_none(self):
-        planned = "steps.plan.outputs.units != '[]'"
-        (_, first), (_, more) = map(self.workflow, contracts.WORKFLOWS)
-        # Suites run even after a source check failed; every source check runs on every event.
+        (_, first), (text, more) = self.workflow()
+        # Suites run even after a source check failed. Every source check runs on every push.
         self.assertEqual(self.conditions(first),
-                         {"Run this job's suites": f"${{{{ !cancelled() && steps.setup.outcome == 'success' && {planned} }}}}"})
-        self.assertEqual(self.conditions(more),
-                         {"./.github/actions/script-contracts-setup": planned, "Run this job's suites": planned})
+                         {"Check selected IPC source contract": "github.event_name == 'push'",
+                          "Run this job's suites": "${{ !cancelled() && steps.setup.outcome == 'success' && steps.plan.outputs.units != '[]' }}"})
+        self.assertIn("    if: ${{ !cancelled() && needs.contracts.outputs.more != '' && needs.contracts.outputs.more != '[]' }}\n", text)
+        self.assertEqual(self.conditions(more), {})
         for fixture in contracts.SOURCE_FIXTURES:
             self.assertTrue(any(f"{fixture} -v" in step for step in first.values()), fixture)
 
@@ -1014,7 +1021,7 @@ class Selection(unittest.TestCase):
         self.assertEqual({job.name: [suite.name for suite in job.suites] for job in jobs},
                          {"tooling": ["scan", "other", "guide"]})
         self.assertIn("3 of 6 suites test or read one or have a new entry", reason)
-        for path in ("scripts/new", contracts.WORKFLOWS[0]):
+        for path in ("scripts/new", contracts.WORKFLOW):
             jobs, _ = contracts.select(self.jobs(), ["scripts/script-contracts", path], entries=frozenset())
             self.assertEqual(jobs, self.jobs())
 
@@ -1269,8 +1276,10 @@ def run(): return WORKERS
         repository = self.diverged()
         self.git(repository, "checkout", "-q", "topic")
         # The script main changed is not the topic's; a rename is both paths.
-        self.assertEqual(contracts.changed_paths(repository, "main", merge_base=True), ["src/lib.rs", "src/new.rs", "src/old.rs"])
-        self.assertIsNone(contracts.changed_paths(repository, "no-such-revision", merge_base=True))
+        self.assertEqual(contracts.changed_paths(repository, contracts.merge_base(repository, "main")),
+                         ["src/lib.rs", "src/new.rs", "src/old.rs"])
+        self.assertIsNone(contracts.merge_base(repository, "no-such-revision"))
+        self.assertIsNone(contracts.changed_paths(repository, "no-such-revision"))
 
     def test_the_plan_command_reports_its_selection(self):
         repository = self.diverged()
@@ -1282,19 +1291,53 @@ def run(): return WORKERS
         names = {unit[0] for entry in json.loads(result.stdout) for unit in entry["units"]}
         self.assertIn("provider credential guard", names)
         self.assertNotIn("doctor", names)
-        self.assertRegex(result.stderr, r"^Selected (\d+) suites: \1 of \d+ suites test or read one \(3 changed paths\)")
+        base = contracts.merge_base(repository, "main")
+        self.assertRegex(result.stderr, rf"^Selected (\d+) suites since {base}: \1 of \d+ suites test or read one \(3 changed paths\)")
         whole = contracts.plan()
         command = [sys.executable, "-I", "-B", str(SCRIPT), "--root", str(repository), "plan"]
         result = subprocess.run(command, capture_output=True, text=True, check=True)
         self.assertEqual(json.loads(result.stdout), whole)
-        # What each CI job asks for is its own part, and one the plan does not need gets none.
-        for number in range(1, contracts.MAX_JOBS + 1):
-            with self.subTest(job=number):
-                result = subprocess.run([*command, "--job", str(number)], capture_output=True, text=True, check=True)
-                self.assertEqual(json.loads(result.stdout), whole[number - 1]["units"])
-        result = subprocess.run([*command, "--base", "main", "--job", str(contracts.MAX_JOBS)],
-                                capture_output=True, text=True, check=True)
-        self.assertEqual(result.stdout, "[]\n")
+        # The workflow gets the first job's units, and the others as its matrix, each with the units as text.
+        for arguments, jobs in (([], whole), (["--base", "main"], whole[:1])):
+            result = subprocess.run([*command, "--outputs", *arguments], capture_output=True, text=True, check=True)
+            units, more = (line.partition("=") for line in result.stdout.splitlines())
+            self.assertEqual((units[0], more[0]), ("units", "more"))
+            if not arguments:
+                self.assertEqual(json.loads(units[2]), whole[0]["units"])
+            self.assertEqual([(job["job"], json.loads(job["units"])) for job in json.loads(more[2])],
+                             [(number, job["units"]) for number, job in enumerate(jobs[1:], 2)])
+
+    def test_a_push_runs_what_changed_since_the_commit_that_last_passed(self):
+        origin = self.repository("origin")
+        passed = self.change(origin, "passed", {"src/lib.rs": "", "scripts/doctor": ""})
+        self.change(origin, "landed", {"src/lib.rs": "changed"})
+        self.change(origin, "landed too", {"docs/guide.md": "changed"})
+        self.git(origin, "config", "uploadpack.allowAnySHA1InWant", "true")
+        answers = self.root / "bin"
+        answers.mkdir()
+        gh = answers / "gh"
+        command = [sys.executable, "-I", "-B", str(SCRIPT), "--root", "ROOT", "plan", "--since-passed"]
+        for number, (answer, since) in enumerate(((f"echo {passed}", passed), ("true", None), ("echo refused >&2; exit 1", None),
+                                                  (f"echo {'1' * 40}", None), ("echo main", None))):
+            with self.subTest(answer=answer):
+                # As a run checks it out, without the commit that passed.
+                clone = self.root / f"clone {number}"
+                self.git(self.root, "clone", "-q", "--depth=2", f"file://{origin}", str(clone))
+                gh.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" > "{self.root}/asked"\n{answer}\n')
+                gh.chmod(0o755)
+                result = subprocess.run([str(clone) if part == "ROOT" else part for part in command], capture_output=True,
+                                        text=True, check=True, env=os.environ | {"PATH": f"{answers}:{os.environ['PATH']}"})
+                self.assertIn("/actions/workflows/script-contracts.yml/runs?branch=main&status=success&per_page=1",
+                              (self.root / "asked").read_text())
+                names = {unit[0] for job in json.loads(result.stdout) for unit in job["units"]}
+                if since:
+                    self.assertIn(f"suites since {since}: ", result.stderr)
+                    self.assertIn("(2 changed paths)", result.stderr)
+                    self.assertIn("provider credential guard", names)
+                    self.assertNotIn("doctor", names)
+                else:
+                    self.assertIn("no change to select by, so every suite runs", result.stderr)
+                    self.assertIn("doctor", names)
 
 
 class ProtocolBase(GitTree):
@@ -1307,7 +1350,7 @@ class ProtocolBase(GitTree):
         for invalid in (None, "", "0" * 40, before[:12], before.upper(), before + "0"):
             with self.subTest(before=invalid):
                 with self.assertRaisesRegex(contracts.ContractError, "trusted comparison base"):
-                    contracts.protocol_base(repository, "push", invalid, fetch=False)
+                    contracts.protocol_base(repository, "push", invalid)
         with self.assertRaisesRegex(contracts.ContractError, "No protocol comparison base"):
             contracts.protocol_base(repository, "workflow_dispatch", before)
 
