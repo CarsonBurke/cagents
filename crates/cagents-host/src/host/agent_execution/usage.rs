@@ -159,7 +159,7 @@ fn watch(
         });
         drop(host);
         let ran = model_path.map(|path| {
-            ReadonlyRegistry::read_snapshot(&path, ReadonlySnapshot::conversations_ran)
+            ReadonlyRegistry::read_snapshot(&path, |snapshot| snapshot.conversations_ran())
         });
         let ran = match ran {
             Some(Ok(ran)) => {

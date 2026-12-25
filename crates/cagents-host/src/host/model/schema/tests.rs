@@ -2710,7 +2710,9 @@ fn readonly_registry_reads_without_writing_sees_fresh_snapshots_and_rejects_inva
         .unwrap();
     let seq2 = readonly.saved_session_inventory_sequence().unwrap();
     assert_eq!(seq2, 2);
-    let fresh_projects = readonly.in_snapshot(ReadonlySnapshot::projects).unwrap();
+    let fresh_projects = readonly
+        .in_snapshot(|snapshot| snapshot.projects())
+        .unwrap();
     assert_eq!(fresh_projects.len(), 2);
 
     // External user_version = SCHEMA_VERSION + 1 is rejected by both existing and new readers.
@@ -2721,7 +2723,7 @@ fn readonly_registry_reads_without_writing_sees_fresh_snapshots_and_rejects_inva
     let before_future = (bytes(&path), bytes(&wal(&path)));
     assert!(readonly.saved_session_inventory_sequence().is_err());
     assert!(ReadonlyRegistry::open(&path).is_err());
-    assert!(ReadonlyRegistry::read_snapshot(&path, ReadonlySnapshot::projects).is_err());
+    assert!(ReadonlyRegistry::read_snapshot(&path, |snapshot| snapshot.projects()).is_err());
     assert_eq!((bytes(&path), bytes(&wal(&path))), before_future);
 
     // legacy_kind (missing projects.kind) is rejected by ReadonlyRegistry without writing.
@@ -2735,7 +2737,7 @@ fn readonly_registry_reads_without_writing_sees_fresh_snapshots_and_rejects_inva
     let before_legacy = (bytes(&legacy_path), bytes(&wal(&legacy_path)));
     assert!(legacy_reader.saved_session_inventory_sequence().is_err());
     assert!(ReadonlyRegistry::open(&legacy_path).is_err());
-    assert!(ReadonlyRegistry::read_snapshot(&legacy_path, ReadonlySnapshot::projects).is_err());
+    assert!(ReadonlyRegistry::read_snapshot(&legacy_path, |snapshot| snapshot.projects()).is_err());
     assert_eq!(
         (bytes(&legacy_path), bytes(&wal(&legacy_path))),
         before_legacy

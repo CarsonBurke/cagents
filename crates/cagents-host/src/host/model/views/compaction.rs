@@ -36,7 +36,10 @@ type RemovalEdge = Option<(u64, EditEffects)>;
 /// Whether something saved would open in one of `directories` or below
 /// it: a pane, an agent that isn't closed, or an automation, even one
 /// turned off. Any mention of the path counts, whatever it is there for.
-pub(super) fn names_directory(db: &Connection, directories: &[&Path]) -> Result<bool, String> {
+pub(in crate::host::model) fn names_directory(
+    db: &Connection,
+    directories: &[&Path],
+) -> Result<bool, String> {
     const NAMED: &str = "SELECT EXISTS (
         SELECT 1 FROM panes p JOIN view_scopes s ON s.id = p.scope WHERE s.worktree = ?1
     ) OR EXISTS (
