@@ -83,7 +83,12 @@ fn settle(db: &mut Connection, lost: &[String], now_ms: u64) -> Result<Loss, Str
             || table.starts_with("mailbox")
             || matches!(
                 table,
-                "messages" | "chat_limit_waits" | "chat_owed_modes" | "chat_accounts_left"
+                "messages"
+                    | "chat_limit_waits"
+                    | "chat_owed_modes"
+                    | "chat_accounts_left"
+                    // A run that waited for a later version would start.
+                    | "holds"
             )
     });
     if work || automations {

@@ -10,7 +10,7 @@
 //! [`WAITS_FOR_NEWER`] by its name.
 
 use super::{AWAITS_CONTINUATION, ExecutionError, saved_conversation};
-use crate::model::RunId;
+use crate::{host::model::Registry, model::RunId};
 use rusqlite::{Connection, Transaction};
 
 /// A run that needs a later version, itself or by its agent. Expects the run's
@@ -24,6 +24,13 @@ pub(super) fn waits_for_newer(db: &Connection, run: RunId) -> Result<bool, Execu
         [run.to_string()],
         |row| row.get(0),
     )?)
+}
+
+impl Registry {
+    /// Whether nothing of `run` starts before a later version is back.
+    pub(in crate::host) fn agent_run_waits_for_newer(&self, run: RunId) -> Result<bool, String> {
+        waits_for_newer(&self.db, run).map_err(Into::into)
+    }
 }
 
 /// Why a prompt ended that an older daemon would send without what it needs.

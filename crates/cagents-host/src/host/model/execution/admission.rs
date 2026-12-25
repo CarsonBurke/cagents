@@ -9,9 +9,9 @@ use super::super::{
 };
 use super::{
     Registry, SCHEDULED, Settler, UNACKNOWLEDGED_INTERRUPTION, UNSENT, UNVERIFIED_BEHIND,
-    active_run, advance_agent_run_in, channel_open, decode, encode, holds, interrupted_process_gone,
-    is_live_agent, limits, pin_agent_directory_in, read_agent, read_agent_run, require_checkout,
-    require_placement, run_is_unsent,
+    active_run, advance_agent_run_in, channel_open, decode, encode, holds,
+    interrupted_process_gone, is_live_agent, limits, pin_agent_directory_in, read_agent,
+    read_agent_run, require_checkout, require_placement, run_is_unsent,
     sandbox::{self, Led},
     saved_conversation,
 };
@@ -819,8 +819,8 @@ pub(super) fn run_waits_for_slot(db: &Connection, run: RunId) -> Result<bool, St
 /// Once answered it goes on at once, even past the limit.
 /// Runs queued behind a head wait for it and hold nothing. Neither does a
 /// head that waits for a slot, nor an automation's run that waits for its
-/// account, which may take days, nor a run that waits for a later version of
-/// cagents.
+/// account, which may take days, nor one not sent yet that waits for a later
+/// version of cagents.
 fn concurrency_refusal(
     db: &Connection,
     origin: &Origin,
@@ -842,7 +842,7 @@ fn concurrency_refusal(
                         AND e.rowid < r.rowid AND e.state IN ('accepted', 'running', 'waiting'))
                     AND NOT ({awaits_slot})
                     AND NOT ({held} AND json_extract(a.origin, '$.Automation') IS NOT NULL)
-                    AND NOT {newer}
+                    AND NOT (r.state = 'accepted' AND {newer})
                     AND NOT EXISTS(SELECT 1 FROM agent_runs r WHERE r.agent = a.id
                         AND {UNACKNOWLEDGED_INTERRUPTION}))
                 OR ({UNACKNOWLEDGED_INTERRUPTION}

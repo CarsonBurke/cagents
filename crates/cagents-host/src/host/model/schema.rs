@@ -266,11 +266,14 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
-    let inspected = inspect(&tx)?;
-    let version = inspected.version;
+    let version: u32 = tx
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    // Also one that only a newer release than this one can convert.
     if version <= target {
         return Ok(None);
     }
+    let inspected = inspect(&tx)?;
     if target < OLDEST_DOWNGRADE {
         return Err(format!(
             "workspace registry schema {version} can be converted back only as far as schema \
@@ -693,14 +696,16 @@ fn has_layout(published: &Layout, additions: &Layout, actual: &Layout, added: bo
         }))
         .collect::<Vec<_>>();
     expected.sort_by_cached_key(order);
+    // SQLite keeps the name of a trigger's table as it was written.
+    let table = |object: &Object| object.2.to_ascii_lowercase();
     let known = published
         .iter()
         .chain(additions)
-        .map(|object| object.2.as_str())
+        .map(table)
         .collect::<BTreeSet<_>>();
     actual
         .iter()
-        .filter(|object| known.contains(object.2.as_str()))
+        .filter(|object| known.contains(&table(object)))
         .eq(expected)
 }
 
@@ -835,6 +840,15 @@ fn tokens(sql: &str) -> Result<Vec<String>, String> {
         out.pop();
     }
     Ok(out)
+}
+
+/// The store this release leaves, for a test that keeps it in memory.
+#[cfg(test)]
+pub(super) fn create(tx: &Transaction<'_>) -> Result<(), String> {
+    super::migrate_through(tx, 0, SCHEMA_VERSION)?;
+    additions::add(tx)?;
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+        .map_err(|error| error.to_string())
 }
 
 fn reference_migration(tx: &Transaction<'_>, target: u32) -> Result<(), String> {

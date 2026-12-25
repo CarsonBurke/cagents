@@ -1,4 +1,4 @@
-use super::super::tests::fixture;
+use super::super::tests::{agent_in_a_turn, fixture};
 use super::*;
 use crate::{
     agent_execution::{Accepted, Destination, Origin, State, Submit},
@@ -49,11 +49,14 @@ fn what_a_later_version_marked_waits_for_it() {
         "by-agent",
     );
     hold(&registry, by_agent.agent.id);
+    // Nor does it keep back the update that it waits for.
+    assert_eq!(registry.agent_update_holds(None).unwrap(), []);
     let free = accept(&mut registry, &request, request.destination.clone(), "free");
     assert_eq!(queued(&registry), [free.run.id]);
     for held in [&by_run, &by_agent] {
         assert!(!registry.claim_agent_dispatch(held, 2).unwrap());
         assert!(registry.agent_run_is_queued(held.run.id).unwrap());
+        assert!(registry.agent_run_waits_for_newer(held.run.id).unwrap());
     }
 
     // The version that marked them takes the marks away, or knows the feature.
@@ -84,6 +87,16 @@ fn what_a_later_version_marked_waits_for_it() {
     for kept in [by_run, free] {
         assert_eq!(registry.agent_run(kept.run.id).unwrap(), kept.run);
     }
+}
+
+#[test]
+fn a_marked_run_under_way_still_takes_its_slot() {
+    let (mut registry, _directory, request) = fixture();
+    registry.use_concurrency(crate::agent_execution::concurrency::Setting::fixed(1));
+    let (running, _session) = agent_in_a_turn(&mut registry, &request);
+    hold(&registry, running.agent.id);
+    let next = accept(&mut registry, &request, request.destination.clone(), "next");
+    assert!(registry.agent_run_waits_for_slot(next.run.id).unwrap());
 }
 
 #[test]

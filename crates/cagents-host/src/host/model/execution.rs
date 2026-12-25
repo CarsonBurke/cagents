@@ -1049,7 +1049,8 @@ impl Registry {
     /// a busy conversation under either policy, and a lead whose team keeps
     /// messaging it might never let the update start. Nor does an automation's
     /// run that is tried again, which its scheduler does after the update, or
-    /// a new agent's that waits for an agent slot, which the update defers.
+    /// a new agent's that waits for an agent slot, which the update defers, or
+    /// for the later version an update brings.
     pub(crate) fn agent_update_holds(
         &self,
         session: Option<TerminalId>,
@@ -1069,10 +1070,11 @@ impl Registry {
                  OR EXISTS(SELECT 1 FROM agent_runs r WHERE r.agent = a.id AND
                      ((r.state = 'accepted' AND (NOT ({UNSENT})
                          OR (a.session_id IS NULL AND NOT ({SCHEDULED})
-                             AND NOT ({awaits_slot}))))
+                             AND NOT ({awaits_slot}) AND NOT {newer})))
                       OR (a.session_id IS NULL AND r.state IN ('running', 'waiting'))))
              ) {target} ORDER BY a.id LIMIT ?1",
                 awaits_slot = admission::awaits_slot(),
+                newer = holds::WAITS_FOR_NEWER,
             ))
             .map_err(|error| error.to_string())?;
         let records = query

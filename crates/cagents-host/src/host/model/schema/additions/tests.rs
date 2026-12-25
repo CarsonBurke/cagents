@@ -93,6 +93,15 @@ fn this_release_and_the_next_take_turns_on_a_store() {
             .unwrap();
     });
 
+    // Nor does a release that can't read the store convert it for one that can.
+    let newest = connect(&path, false).unwrap();
+    let raise = |number: u32| newest.pragma_update(None, "user_version", number).unwrap();
+    raise(SCHEMA_VERSION + 1);
+    assert_eq!(downgrade(&path, SCHEMA_VERSION + 1).unwrap(), None);
+    assert!(downgrade(&path, SCHEMA_VERSION).is_err());
+    raise(SCHEMA_VERSION);
+    drop(newest);
+
     // Going back takes no conversion, and leaves what isn't known.
     assert_eq!(downgrade(&path, SCHEMA_VERSION).unwrap(), None);
     let mut registry = Registry::at(&path).unwrap();
@@ -158,7 +167,7 @@ fn only_what_stands_on_tables_of_its_own_is_left_alone() {
         ("CREATE INDEX theirs ON projects(name)", true),
         ("CREATE INDEX theirs ON holds(feature)", true),
         (
-            "CREATE TRIGGER theirs AFTER DELETE ON projects BEGIN SELECT 1; END;",
+            "CREATE TRIGGER theirs AFTER DELETE ON Projects BEGIN SELECT 1; END;",
             true,
         ),
         ("ALTER TABLE channels ADD COLUMN theirs TEXT", true),
