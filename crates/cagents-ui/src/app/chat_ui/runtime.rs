@@ -1320,14 +1320,25 @@ impl Runtime {
         }
     }
 
-    /// The messages asked back whose text has not returned, neither on an
-    /// answer nor with the queue of a provider that ended.
-    pub(super) fn unanswered_take_backs(&self) -> Vec<chat::QueuedMessage> {
-        self.recalling
+    /// The messages asked back whose text has not returned, in the order they
+    /// waited. What the provider last said comes first: an answer, or that it
+    /// ended with its queue, returns the text to the draft here.
+    pub(super) fn unanswered_take_backs(&mut self) -> Vec<chat::QueuedMessage> {
+        let last = self.latest_snapshot();
+        self.settle_recalls(&last);
+        self.restore_exited_queue();
+        let mut unanswered: Vec<_> = self
+            .recalling
             .iter()
             .filter(|recall| recall.returns && !self.queue_taken_back(&recall.message.id))
             .map(|recall| recall.message.clone())
-            .collect()
+            .collect();
+        unanswered.sort_by_key(|message| {
+            last.queued_messages
+                .iter()
+                .position(|queued| queued.id == message.id)
+        });
+        unanswered
     }
 
     /// Nothing more will be said of these: the queue they wait in ended, and

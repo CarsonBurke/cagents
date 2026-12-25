@@ -377,7 +377,7 @@ impl Cagents {
                 // is held nowhere now, and comes back with the reopened
                 // conversation unless the conversation shows it arrived.
                 let stopped_in_place = saved.stopped && attempt.session.id == session.id;
-                let (mut waiting, stopped) = if saved.stopped {
+                let (mut waiting, mut stopped) = if saved.stopped {
                     (Vec::new(), saved.messages)
                 } else if saved.host.is_some() && saved.host == attempt.session.proof {
                     (saved.messages, Vec::new())
@@ -526,6 +526,13 @@ impl Cagents {
                         waiting.clear();
                     }
                 }
+                // This chat's own last queue names all of it that was left,
+                // so nothing else saved of it comes back, but for what was
+                // asked back.
+                if completed_here && attempt.session.id == session.id {
+                    waiting.clear();
+                    stopped.retain(|message| saved.returning.contains(&message.id));
+                }
                 // What the new provider lists is still waiting there,
                 // and what its history shows sent has arrived. The
                 // rest may never have reached the agent, or may have
@@ -536,19 +543,15 @@ impl Cagents {
                         waiting.push(message);
                     }
                 }
-                let waiting = if completed_here && attempt.session.id == session.id {
-                    Vec::new()
-                } else {
-                    waiting.retain(|message| {
-                        !completed.iter().any(|receipt| {
-                            receipt
-                                .messages
-                                .iter()
-                                .any(|returned| returned.id == message.id)
-                        })
-                    });
-                    unaccounted(&snapshot, waiting)
-                };
+                waiting.retain(|message| {
+                    !completed.iter().any(|receipt| {
+                        receipt
+                            .messages
+                            .iter()
+                            .any(|returned| returned.id == message.id)
+                    })
+                });
+                let waiting = unaccounted(&snapshot, waiting);
                 let mut restored_waiting = !waiting.is_empty();
                 let mut draft_echo_settled = false;
                 if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {

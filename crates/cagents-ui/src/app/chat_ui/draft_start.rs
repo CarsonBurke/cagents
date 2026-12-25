@@ -3614,7 +3614,7 @@ impl Cagents {
             let Some(key) = receipt.key else {
                 continue;
             };
-            let ids = receipt
+            let ids: Vec<_> = receipt
                 .messages
                 .iter()
                 .map(|message| message.id.clone())
@@ -3642,8 +3642,15 @@ impl Cagents {
         } else {
             self.restore_saved_exit_queue(card, source, &messages, delivery);
         }
-        if complete_current {
-            self.chat_ui.waiting.remove(&card);
+        // The queue names all of it that was left, but for what was asked back.
+        if complete_current && let Some(mut queue) = self.chat_ui.waiting.remove(&card) {
+            queue.messages.retain(|message| {
+                queue.returning.contains(&message.id)
+                    && !releases.iter().any(|(_, _, ids)| ids.contains(&message.id))
+            });
+            if !queue.messages.is_empty() {
+                self.chat_ui.waiting.insert(card, queue);
+            }
         }
         self.persist();
         Task::batch(releases.into_iter().map(|(source, key, ids)| {

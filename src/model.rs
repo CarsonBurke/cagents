@@ -897,6 +897,11 @@ pub struct SavedQueue {
     /// reopened card connects through.
     #[serde(default)]
     pub stopped: bool,
+    /// Which of `messages`, by ID, the reader had asked back when the answer
+    /// was lost. A queue that ends without one of them doesn't settle it: the
+    /// provider may have let go of it, and its text is nowhere else then.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub returning: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored: Option<RestoredQueue>,
 }

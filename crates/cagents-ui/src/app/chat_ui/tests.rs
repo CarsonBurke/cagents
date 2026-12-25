@@ -23850,6 +23850,7 @@ fn reopen_with(
             host: Some(daemon_proof(queue_daemon)),
             messages: waiting,
             stopped: false,
+            returning: Vec::new(),
             restored: None,
         },
     );
@@ -24178,6 +24179,7 @@ fn a_provider_queue_is_saved_while_it_holds_messages() {
             host: Some(daemon_proof("fixture")),
             messages: saved_queue(),
             stopped: false,
+            returning: Vec::new(),
             restored: None,
         })
     );

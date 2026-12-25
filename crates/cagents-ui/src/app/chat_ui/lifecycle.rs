@@ -2250,18 +2250,16 @@ impl Cagents {
     /// that goes on shows that it neither holds nor received the message.
     pub(in crate::app) fn stash_for_successor(&mut self, card: CardId) {
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
-            let last = runtime.latest_snapshot();
-            runtime.settle_recalls(&last);
-        }
-        self.stash_unsent_chat(card);
-        if let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) {
             let returning = runtime.unanswered_take_backs();
             if !returning.is_empty() {
                 let queue = self.chat_ui.waiting.entry(card).or_default();
                 queue.stopped = true;
+                let ids = returning.iter().map(|message| message.id.clone());
+                queue.returning.extend(ids);
                 queue.messages.extend(returning);
             }
         }
+        self.stash_unsent_chat(card);
     }
 
     /// Captures the unsent text and attachments of `card`'s chat runtime, which is
