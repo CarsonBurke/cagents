@@ -10,6 +10,9 @@ use crate::command_ui::{Catalog, Effect};
 use crate::commands::{MAX_PAGE, Request, Response, Summary};
 use crate::model::AgentId;
 
+/// What the automations that run each saved command are called.
+type Users = std::collections::BTreeMap<uuid::Uuid, Vec<String>>;
+
 #[derive(Default)]
 pub(super) struct Commands {
     pub(super) rows: Vec<Summary>,
@@ -18,12 +21,24 @@ pub(super) struct Commands {
     /// after it, rather than racing it.
     pub(super) reading: bool,
     pub(super) stale: bool,
+    /// The automations that run each command, once the newest read of them
+    /// has answered.
+    users: Option<Users>,
+    /// Numbers the reads of `users`, so that an older answer is told apart.
+    users_read: u64,
     pub(super) pane: crate::command_ui::State,
 }
 
 impl Commands {
     pub(super) fn find(&self, id: uuid::Uuid) -> Option<&Summary> {
         self.rows.iter().find(|row| row.id == id)
+    }
+
+    /// What the automations that run the command `id` are called, or `None`
+    /// while that isn't known.
+    pub(super) fn users(&self, id: uuid::Uuid) -> Option<&[String]> {
+        let users = self.users.as_ref()?;
+        Some(users.get(&id).map_or(&[], Vec::as_slice))
     }
 }
 
@@ -32,6 +47,8 @@ pub enum Action {
     /// The daemon's command list changed, or the window started watching it.
     Changed,
     Read(Arc<Result<Vec<Summary>, String>>),
+    /// Which automations run each command was read.
+    Users(u64, Arc<Result<Users, String>>),
     Pane(crate::command_ui::Action),
 }
 
@@ -84,6 +101,17 @@ fn read_catalog() -> Result<Vec<Summary>, String> {
     )
 }
 
+/// The names of the automations that run each saved command.
+fn read_users() -> Result<Users, String> {
+    let activity = Activity::ViewAutomations;
+    let context = transport::Context::capture();
+    let scoped = context.is_scoped();
+    context
+        .connect_existing_for(activity)?
+        .automations_by_command()
+        .map_err(|error| request_failure::message(error, activity, scoped))
+}
+
 /// Runs a saved-command request off the UI thread, on a connection that may
 /// start the daemon, as a request the reader made.
 pub(super) fn send(request: Request) -> iced::Task<Result<Response, request_failure::Failure>> {
@@ -104,7 +132,7 @@ pub(super) fn send(request: Request) -> iced::Task<Result<Response, request_fail
 
 fn background<T: Send + 'static>(
     read: fn() -> Result<T, String>,
-    done: fn(Arc<Result<T, String>>) -> Action,
+    done: impl Fn(Arc<Result<T, String>>) -> Action + Send + 'static,
 ) -> Task<Message> {
     iced::Task::future(async move {
         tokio::task::spawn_blocking(read)
@@ -129,6 +157,10 @@ impl Cagents {
                 self.commands.reading = false;
                 match &*result {
                     Ok(rows) => {
+                        if self.commands.rows != *rows {
+                            // An automation's page shows its command's text.
+                            self.automation_ui.changed();
+                        }
                         self.commands.rows = rows.clone();
                         self.commands.catalog = Catalog::Read;
                     }
@@ -143,6 +175,7 @@ impl Cagents {
                     .commands
                     .pane
                     .set_catalog(&self.commands.rows, self.commands.catalog.clone());
+                self.automation_ui.set_commands(&self.commands.rows);
                 // An open palette lists the commands as they are now.
                 self.show_read_commands();
                 let reread = if std::mem::take(&mut self.commands.stale) {
@@ -151,6 +184,17 @@ impl Cagents {
                     Task::none()
                 };
                 Task::batch([reread, self.command_pane_effect(effect)])
+            }
+            Action::Users(read, _) if read != self.commands.users_read => Task::none(),
+            Action::Users(_, result) => {
+                self.commands.users = match &*result {
+                    Ok(users) => Some(users.clone()),
+                    Err(error) => {
+                        tracing::debug!(%error, "could not tell which automations run commands");
+                        None
+                    }
+                };
+                Task::none()
             }
             Action::Pane(action) => {
                 if matches!(action, crate::command_ui::Action::Run) && self.refuse_workspace_write()
@@ -168,6 +212,17 @@ impl Cagents {
                 ) {
                     self.refresh_command_choices();
                 }
+                // What a change or removal reaches is said as it is asked for.
+                let users = if matches!(
+                    action,
+                    crate::command_ui::Action::Edit
+                        | crate::command_ui::Action::EditSaved(_)
+                        | crate::command_ui::Action::Remove
+                ) {
+                    self.read_command_users()
+                } else {
+                    Task::none()
+                };
                 let settles = matches!(
                     action,
                     crate::command_ui::Action::Save | crate::command_ui::Action::Received { .. }
@@ -177,9 +232,18 @@ impl Cagents {
                     self.save_unsent_text();
                 }
                 let saved = self.save_unsent_text_soon();
-                Task::batch([self.command_pane_effect(effect), saved])
+                Task::batch([users, self.command_pane_effect(effect), saved])
             }
         }
+    }
+
+    /// Reads which automations run each command, behind what is shown. What
+    /// was read before no longer counts: until this answers, nobody knows.
+    pub(super) fn read_command_users(&mut self) -> Task<Message> {
+        self.commands.users = None;
+        self.commands.users_read += 1;
+        let read = self.commands.users_read;
+        background(read_users, move |result| Action::Users(read, result))
     }
 
     pub(super) fn refresh_command_choices(&mut self) {
@@ -190,10 +254,14 @@ impl Cagents {
         );
     }
 
-    /// A run of `command` started, from the palette or the pane.
-    pub(super) fn command_ran(&mut self, command: uuid::Uuid) -> Task<Message> {
-        let effect = self.commands.pane.ran(command);
-        self.command_pane_effect(effect)
+    /// Something happened to `agents`, perhaps to a run the Commands view
+    /// lists.
+    pub(super) fn command_agents_changed(
+        &mut self,
+        agents: impl Iterator<Item = AgentId>,
+    ) -> Option<Task<Message>> {
+        let effect = self.commands.pane.agents_changed(agents)?;
+        Some(self.command_pane_effect(Some(effect)))
     }
 
     pub(super) fn command_pane_effect(&mut self, effect: Option<Effect>) -> Task<Message> {
@@ -264,10 +332,11 @@ impl Cagents {
     pub(super) fn show_commands(&mut self) -> Task<Message> {
         self.automation_ui.show_commands();
         self.refresh_command_choices();
-        let _ = self
+        let effect = self
             .commands
             .pane
             .set_catalog(&self.commands.rows, self.commands.catalog.clone());
+        let reread = self.command_pane_effect(effect);
         self.sync_pending_proposal_views();
         let open = self.open_utility_card(CardKind::Automations);
         // A window that has not read the list yet, or failed to, reads it now.
@@ -281,7 +350,8 @@ impl Cagents {
         } else {
             self.command_requests_changed()
         };
-        Task::batch([open, read, proposals])
+        // Which automations run a command is said on its page.
+        Task::batch([open, reread, read, proposals, self.read_command_users()])
     }
 
     /// Opens the Commands view on a new command's editor.
@@ -299,9 +369,11 @@ impl Cagents {
     }
 
     pub(super) fn command_pane_view(&self) -> Element<'_, Message> {
-        self.commands
-            .pane
-            .view()
+        let pane = &self.commands.pane;
+        let users = pane
+            .open_command()
+            .and_then(|command| self.commands.users(command));
+        pane.view(users)
             .map(|action| Message::Commands(Action::Pane(action)))
     }
 }

@@ -10563,10 +10563,11 @@ fn an_adapter_made_from_what_was_prepared_decides_nothing_again() {
     use crate::chat::protocol::{self, create_for_start, create_prepared};
 
     let home = tempfile::tempdir().unwrap();
-    let launch = antigravity_launch(home.path(), &[]);
+    let home = home.path().canonicalize().unwrap();
+    let launch = antigravity_launch(&home, &[]);
     let account = |permission: &str| {
         save_antigravity_settings(
-            home.path(),
+            &home,
             &json!({"toolPermission": permission, "permissions": {"deny": ["command(example)"]}})
                 .to_string(),
         );
@@ -10590,7 +10591,7 @@ fn an_adapter_made_from_what_was_prepared_decides_nothing_again() {
         adapter.delegation_restrictions(&spec)
     );
     helper.place_private_files(&mut made.arguments).unwrap();
-    let settings = crate::agent::antigravity::settings_path(None, home.path());
+    let settings = crate::agent::antigravity::settings_path(None, &home);
     let placed = settings
         .parent()
         .unwrap()

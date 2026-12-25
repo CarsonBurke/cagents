@@ -26,6 +26,8 @@ mod view;
 /// appear at once, and between later listings.
 const FIRST_BATCH: usize = 64;
 const BATCH: usize = 512;
+/// Why a second chat isn't opened from the list of saved ones.
+const ALREADY_OPENING: &str = "A chat is already opening. Wait for it to open, then try again.";
 /// A conversation written to this recently may still be running elsewhere.
 /// Not said of a conversation an agent lists: whether something holds it is
 /// known instead.
@@ -166,12 +168,17 @@ impl Selection {
 }
 
 impl State {
+    /// Takes back what the picker said about a chat that was opening.
+    pub(super) fn withdraw_wait(&mut self) {
+        self.error
+            .take_if(|error| error.as_str() == ALREADY_OPENING);
+    }
+
     /// Whether any chat listed, whatever the search, holds something unsent,
     /// or did until it was thrown away, which Undo can still take back.
     fn holds_unsent(&self) -> bool {
         !self.discarded.is_empty() || self.rows.iter().any(|row| row.unsent.is_some())
     }
-
     fn row_at(&self, index: usize) -> Option<&Row> {
         self.visible
             .get(index)
@@ -3265,16 +3272,19 @@ impl Cagents {
         self.recoverable_queued_draft(entry).is_some() || self.has_background_close(&entry.session)
     }
 
-    fn refuse_busy_resume(&mut self) -> bool {
-        if !self.resume_ui.loading {
+    pub(super) fn refuse_busy_resume(&mut self) -> bool {
+        // A Codex being ended for chat opens its conversation next, and has
+        // ended for nothing if another is opening by then.
+        if !self.resume_ui.loading && !self.chat_ui.awaits_ended_codex() {
             return false;
         }
-        let error = "A chat is already opening. Wait for it to open, then try again.";
-        self.resume_error(error);
-        if self.resume_ui.open {
-            // The first request can close the picker before its error is drawn.
-            self.status = Some(TransientNotice::error(Raised::Asked, error));
-        }
+        self.resume_ui.error = Some(ALREADY_OPENING.into());
+        // Beside the picker too, which the first request can close before its
+        // error is drawn.
+        self.report_wait(
+            Wait::Resume,
+            TransientNotice::error(Raised::Asked, ALREADY_OPENING),
+        );
         true
     }
 

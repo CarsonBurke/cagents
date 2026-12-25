@@ -843,6 +843,34 @@ impl Cagents {
                 self.load_stashes_for_section_toggle()
             }
             SidebarAction::OpenCommit { key, oid } => self.open_history_commit(key, oid),
+            SidebarAction::CommitCommand { key, oid, command } => match command {
+                sidebar::CommitCommand::CopyId => {
+                    chat_ui::invalidate_copy_intent();
+                    iced::clipboard::write(oid.to_string()).map(cosmic::Action::App)
+                }
+                sidebar::CommitCommand::CopyMessage => {
+                    source_control_binding::copy_commit_message(&key, oid)
+                },
+                sidebar::CommitCommand::NewWorktree => {
+                    let Some(repository) = self
+                        .sidebar_model
+                        .project(key.project_id)
+                        .filter(|project| project.kind == ProjectKind::Git)
+                        .map(|project| project.repository.clone())
+                    else {
+                        return ControlFlow::Break(Task::none());
+                    };
+                    self.open_worktree_dialog(
+                        key.project_id,
+                        repository,
+                        WorktreeDraft {
+                            base: oid.to_string(),
+                            ..WorktreeDraft::default()
+                        },
+                        None,
+                    )
+                }
+            },
             SidebarAction::CloseCommit { key } => {
                 if self.source_control_is_active(&key) {
                     self.history_ui.cancel_commit(&key);
@@ -1328,6 +1356,27 @@ impl Cagents {
                 sidebar::FileCommand::Rename
                 | sidebar::FileCommand::CopyFile
                 | sidebar::FileCommand::Delete => Task::none(),
+                sidebar::FileCommand::AddToGitignore => {
+                    let Some(operation) =
+                        self.begin_mutation(&key, MutationKind::AddToGitignore, None)
+                    else {
+                        return ControlFlow::Break(Task::none());
+                    };
+                    let action = MutationOperation::AddToGitignore;
+                    let request = RepositoryRequest::AddToGitignore {
+                        worktree: key.canonical_path.clone(),
+                        path,
+                    };
+                    self.mutation_task(key, operation, action, request, move |reply| {
+                        (
+                            mutation_report(
+                                action,
+                                reply.and_then(RepositoryReply::into_mutation),
+                            ),
+                            false,
+                        )
+                    })
+                }
             },
             SidebarAction::NewEntry { .. } => Task::none(),
             // Hiding removes the control that did it.

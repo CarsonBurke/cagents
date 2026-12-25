@@ -663,25 +663,35 @@ impl PinnedChild {
 /// Whether `descriptor` polls readable within `timeout`, rounding a
 /// sub-millisecond rest up so a short wait cannot spin.
 fn ready(descriptor: BorrowedFd<'_>, timeout: Duration) -> io::Result<bool> {
-    let mut poll = libc::pollfd {
-        fd: descriptor.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let milliseconds = timeout
-        .as_nanos()
-        .div_ceil(1_000_000)
-        .min(libc::c_int::MAX as u128) as libc::c_int;
-    // SAFETY: one initialized pollfd for a descriptor the caller borrows for
-    // the whole call.
-    if unsafe { libc::poll(&mut poll, 1, milliseconds) } < 0 {
-        return Err(io::Error::last_os_error());
+    let deadline = (!timeout.is_zero()).then(|| std::time::Instant::now() + timeout);
+    loop {
+        let remaining = deadline.map_or(Duration::ZERO, |until| {
+            until.saturating_duration_since(std::time::Instant::now())
+        });
+        let mut poll = libc::pollfd {
+            fd: descriptor.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let milliseconds = remaining
+            .as_nanos()
+            .div_ceil(1_000_000)
+            .min(libc::c_int::MAX as u128) as libc::c_int;
+        // SAFETY: one initialized pollfd for a descriptor the caller borrows for
+        // the whole call.
+        if unsafe { libc::poll(&mut poll, 1, milliseconds) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        // An unobservable pin proves nothing, least of all an exit.
+        if poll.revents & (libc::POLLNVAL | libc::POLLERR) != 0 {
+            return Err(io::Error::other("process exit cannot be observed"));
+        }
+        return Ok(poll.revents & (libc::POLLIN | libc::POLLHUP) != 0);
     }
-    // An unobservable pin proves nothing, least of all an exit.
-    if poll.revents & (libc::POLLNVAL | libc::POLLERR) != 0 {
-        return Err(io::Error::other("process exit cannot be observed"));
-    }
-    Ok(poll.revents & (libc::POLLIN | libc::POLLHUP) != 0)
 }
 
 /// A Darwin ancestry observation for a process outside the account. It is
@@ -991,19 +1001,25 @@ mod imp {
                 return Ok(true);
             }
             let dir_path = proc_fd_path(pid, None);
-            // SAFETY: `dir_path` is NUL-terminated; `openat` returns a fresh
-            // close-on-exec directory descriptor or -1.
-            let raw_fd = unsafe {
-                libc::openat(
-                    libc::AT_FDCWD,
-                    dir_path.as_ptr().cast(),
-                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-                )
+            let raw_fd = loop {
+                // SAFETY: `dir_path` is NUL-terminated; `openat` returns a fresh
+                // close-on-exec directory descriptor or -1.
+                let descriptor = unsafe {
+                    libc::openat(
+                        libc::AT_FDCWD,
+                        dir_path.as_ptr().cast(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                    )
+                };
+                if descriptor >= 0 {
+                    break descriptor;
+                }
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    forget_held_fd(key);
+                    return Err(error);
+                }
             };
-            if raw_fd < 0 {
-                forget_held_fd(key);
-                return Err(io::Error::last_os_error());
-            }
             // SAFETY: `raw_fd` is fresh and owned only here; on success
             // `fdopendir` takes ownership, and on failure we close it at once.
             let stream = unsafe { libc::fdopendir(raw_fd) };
@@ -2105,5 +2121,114 @@ mod tests {
             process.holds_open(&other_meta).unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
+    }
+
+    #[test]
+    fn ready_and_exited_retry_eintr_on_signal_delivery() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        const CHILD: &str = "CAGENTS_TEST_PINNED_PROCESS_EINTR";
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "pinned_process::tests::ready_and_exited_retry_eintr_on_signal_delivery",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "child test failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                output.status
+            );
+            return;
+        }
+
+        static HITS: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn record_signal(_: libc::c_int) {
+            HITS.fetch_add(1, Ordering::Relaxed);
+        }
+
+        struct TargetThread(libc::pthread_t);
+        // SAFETY: `pthread_t` is passed to `pthread_kill` while `Guard` keeps
+        // this thread alive until the sender thread has been joined.
+        unsafe impl Send for TargetThread {}
+
+        struct Guard {
+            stop: Arc<AtomicBool>,
+            sender: Option<std::thread::JoinHandle<()>>,
+            child: std::process::Child,
+        }
+
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Relaxed);
+                if let Some(sender) = self.sender.take() {
+                    let _ = sender.join();
+                }
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+
+        // SAFETY: async-signal-safe handler writing one atomic counter, and
+        // unblocking SIGUSR1 on this thread so thread-directed signals arrive.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            libc::sigemptyset(&mut action.sa_mask);
+            action.sa_sigaction = record_signal as *const () as libc::sighandler_t;
+            assert_eq!(
+                libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut()),
+                0
+            );
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGUSR1);
+            assert_eq!(
+                libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut()),
+                0
+            );
+        }
+
+        let child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let process = PinnedProcess::open(child.id()).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_sender = Arc::clone(&stop);
+        let started = Arc::new(std::sync::Barrier::new(2));
+        let started_sender = Arc::clone(&started);
+        // SAFETY: returns this thread's own pthread identifier.
+        let target = TargetThread(unsafe { libc::pthread_self() });
+        let sender = std::thread::spawn(move || {
+            started_sender.wait();
+            while !stop_sender.load(Ordering::Relaxed) {
+                // SAFETY: `Guard::drop` joins this thread before `target` exits.
+                unsafe { libc::pthread_kill(target.0, libc::SIGUSR1) };
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let _guard = Guard {
+            stop,
+            sender: Some(sender),
+            child,
+        };
+
+        started.wait();
+        let before = HITS.load(Ordering::Relaxed);
+        assert!(!ready(process.exit_readiness(), Duration::from_millis(60)).unwrap());
+        assert!(
+            HITS.load(Ordering::Relaxed) > before,
+            "expected SIGUSR1 delivery during ready()"
+        );
+        for _ in 0..20 {
+            assert!(!process.exited().unwrap());
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }

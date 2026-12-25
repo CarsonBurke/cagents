@@ -59,6 +59,26 @@ impl Operation for WorkspaceSequence {
     }
 }
 
+/// Asks what an in-progress daemon shutdown is currently waiting on, if
+/// anything. Answered without taking the host lock so `daemon stop` and
+/// `daemon status` can report stalls while the daemon drains.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonShutdownWaiting;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonShutdownWaitingReply {
+    pub waiting: Option<String>,
+}
+
+impl Operation for DaemonShutdownWaiting {
+    const CAPABILITY: Capability = Capability::DaemonShutdownWaiting;
+    type Reply = DaemonShutdownWaitingReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Here
+    }
+}
+
 /// Refreshes the selected device's stale usage for one registered account.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoutingUsage {
@@ -319,6 +339,31 @@ impl Operation for ChatContinueOn {
     type Reply = ChatContinueOnReply;
 }
 
+/// Ends the Codex that a person runs by hand in `terminal`, so that its
+/// conversation can go on in chat. The rest of the terminal ends with it. Codex run that
+/// way keeps its conversation in its own process, which chat can't join. The
+/// daemon refuses, and leaves it running, where it can't tell which one
+/// conversation it holds, or while it works, unless `end_turn` says that the
+/// person agreed to end its turn.
+///
+/// The answer comes once it ended, with what resumes the conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndCodexForChat {
+    pub terminal: TerminalId,
+    pub end_turn: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndCodexForChatReply {
+    /// As [`crate::model::TerminalSession::resume_hint`] saves it.
+    pub resume_hint: String,
+}
+
+impl Operation for EndCodexForChat {
+    const CAPABILITY: Capability = Capability::EndCodexForChat;
+    type Reply = EndCodexForChatReply;
+}
+
 /// Removes the name an agent gave a pane or channel, which then shows the
 /// person's name if they gave it one, or else its automatic title. Only the
 /// person may send it: an agent's connection is refused, and removes its own
@@ -360,6 +405,18 @@ impl Operation for crate::workspace_model::arrange::Arrangement {
 impl Operation for crate::work::PlanClearing {
     const CAPABILITY: Capability = Capability::WorktreeClearing;
     type Reply = crate::work::ClearingPlan;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
+}
+
+/// Checks whether the card's worktree is currently blocked from removal by
+/// hosted work or a running process, attributed to the requesting caller with
+/// the same rules as `work::Request::Remove`.
+impl Operation for crate::work::RemovalBlocker {
+    const CAPABILITY: Capability = Capability::WorktreeRemovalBlocker;
+    type Reply = Option<String>;
 
     fn asked(&self) -> Asked {
         Asked::Again
@@ -593,13 +650,17 @@ mod automation_reply_json {
     }
 }
 
-/// [`automation_reply_json`] for a request, with the ID to create an
-/// automation under, which the positional layout has no place for.
+/// [`automation_reply_json`] for a request, carrying fields the positional
+/// layout has no place for: the ID to create an automation under, and the
+/// command revision the person was shown.
 mod automation_request_json {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser};
+    use serde_json::Value;
     use uuid::Uuid;
 
     use crate::automations::{Definition, Request};
+
+    const SHOWN_COMMAND: &str = "shown_command";
 
     #[derive(Serialize)]
     enum WithId<'a> {
@@ -617,23 +678,36 @@ mod automation_request_json {
         },
     }
 
+    /// The fields of the request in `json`, which names its kind outside them.
+    fn fields(json: &mut Value) -> Option<&mut serde_json::Map<String, Value>> {
+        json.as_object_mut()?.values_mut().next()?.as_object_mut()
+    }
+
     pub(super) fn serialize<S: Serializer>(
         request: &Request,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        match request {
-            Request::Create {
-                id: Some(id),
-                definition,
-            } => super::automation_reply_json::serialize(
+        if let Request::Create {
+            id: Some(id),
+            definition,
+        } = request
+        {
+            return super::automation_reply_json::serialize(
                 &WithId::Create {
                     id: *id,
                     definition,
                 },
                 serializer,
-            ),
-            _ => super::automation_reply_json::serialize(request, serializer),
+            );
         }
+        let Some(shown) = request.shown_command() else {
+            return super::automation_reply_json::serialize(request, serializer);
+        };
+        let mut json = serde_json::to_value(request).map_err(ser::Error::custom)?;
+        if let Some(fields) = fields(&mut json) {
+            fields.insert(SHOWN_COMMAND.into(), shown.into());
+        }
+        json.to_string().serialize(serializer)
     }
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
@@ -645,6 +719,12 @@ mod automation_request_json {
             let IdOf::Create { id: sent } =
                 serde_json::from_str(&json).map_err(de::Error::custom)?;
             *id = sent;
+        }
+        if let Some(shown) = request.shown_command_mut() {
+            let mut json: Value = serde_json::from_str(&json).map_err(de::Error::custom)?;
+            *shown = fields(&mut json)
+                .and_then(|fields| fields.get(SHOWN_COMMAND))
+                .and_then(Value::as_u64);
         }
         Ok(request)
     }
@@ -1757,6 +1837,36 @@ impl Operation for ChatPendingRequests {
     }
 }
 
+/// Reads when each currently pending request was first observed, by chat and
+/// request ID.
+///
+/// Admitted as the session listing it complements.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatRequestTimes {
+    pub authority: crate::agent_execution::Authority,
+}
+
+/// One entry per pending request with a known observation time. As JSON, so an
+/// entry can gain fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatRequestTimesReply(#[serde(with = "automation_reply_json")] pub Vec<ChatRequestTime>);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatRequestTime {
+    pub chat_id: TerminalId,
+    pub request_id: String,
+    pub asked_at_ms: u64,
+}
+
+impl Operation for ChatRequestTimes {
+    const CAPABILITY: Capability = Capability::ChatRequestTimes;
+    type Reply = ChatRequestTimesReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
+}
+
 /// A phone's session listing with answer tokens from the same read.
 #[derive(Serialize, Deserialize)]
 pub struct MobileSessions;
@@ -1910,6 +2020,7 @@ impl PendingRequestLine {
                     declines: quick.declines,
                 })
                 .collect(),
+            asked_at_ms: None,
         };
         (TerminalId::from_uuid(self.chat_id), summary)
     }
@@ -2147,7 +2258,7 @@ impl NamedEnvelope {
             request_id,
             proof,
             name: capability.name().to_owned(),
-            payload: postcard::to_stdvec(&payload)?,
+            payload: postcard::to_allocvec(&payload)?,
         })
     }
 
@@ -3092,6 +3203,52 @@ mod tests {
     }
 
     #[test]
+    fn end_codex_for_chat_frames_match_the_recording() {
+        // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1; the payload never
+        // changes shape afterwards.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/terminal.end_codex.v1.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = EndCodexForChat::CAPABILITY;
+        let asked = EndCodexForChat {
+            terminal: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+            end_turn: true,
+        };
+        let ended = EndCodexForChatReply {
+            resume_hint: "hint".into(),
+        };
+        let request = NamedEnvelope::new(319, 41, proof.clone(), feature, asked).unwrap();
+        assert_eq!(request.decode_payload::<EndCodexForChat>().unwrap(), asked);
+        let response = NamedEnvelope::new(319, 41, proof, feature, &ended).unwrap();
+        assert_eq!(
+            response.decode_payload::<EndCodexForChatReply>().unwrap(),
+            ended
+        );
+        let bytes = |envelope: NamedEnvelope| {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            hex(&bytes)
+        };
+        let current = serde_json::json!({
+            "feature": feature.name(),
+            "request": bytes(request),
+            "response": bytes(response),
+        });
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(current, recorded);
+    }
+
+    #[test]
     fn chat_continue_on_frames_match_the_recording() {
         // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1; the payload never
         // changes shape afterwards.
@@ -3620,6 +3777,7 @@ mod tests {
             paused_because: None,
             visibility: Visibility::Headfull,
             event: None,
+            command: None,
             builtin: None,
         }]);
         let request = NamedEnvelope::new(298, 41, proof.clone(), feature, request).unwrap();
@@ -3642,6 +3800,41 @@ mod tests {
             let mut bytes = Vec::new();
             write_frame(&mut bytes, &envelope.wire()).unwrap();
             assert_eq!(hex(&bytes), fixture[name].as_str().unwrap(), "{name}");
+        }
+    }
+
+    /// The command revision a person was shown travels with what they agreed
+    /// to, and only there.
+    #[test]
+    fn a_shown_command_travels_in_the_json_request_alone() {
+        use crate::automations::Request;
+        let run = |shown_command| Request::RunNow {
+            id: uuid::Uuid::from_u128(1),
+            execution_revision: 2,
+            request: uuid::Uuid::from_u128(3),
+            confirmed: true,
+            shown_command,
+        };
+        let enable = |shown_command| Request::SetEnabled {
+            id: uuid::Uuid::from_u128(1),
+            revision: 2,
+            enabled: true,
+            confirmed: true,
+            shown_command,
+        };
+        for (shown, plain) in [(run(Some(7)), run(None)), (enable(Some(7)), enable(None))] {
+            for operation in [&shown, &plain] {
+                let bytes = postcard::to_allocvec(&AutomationJson {
+                    authority: crate::agent_execution::Authority::default(),
+                    operation: operation.clone(),
+                })
+                .unwrap();
+                let read: AutomationJson = postcard::from_bytes(&bytes).unwrap();
+                assert_eq!(read.operation, *operation);
+            }
+            let bytes = postcard::to_allocvec(&shown).unwrap();
+            assert_eq!(bytes, postcard::to_allocvec(&plain).unwrap());
+            assert_eq!(postcard::from_bytes::<Request>(&bytes).unwrap(), plain);
         }
     }
 
@@ -3685,7 +3878,6 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn automation_json_frames_match_the_recording() {
         use crate::automations::{
@@ -4265,7 +4457,7 @@ mod tests {
             serde_json::to_value(&outcome).unwrap(),
             serde_json::json!({"Failed": "Claude Code could not read usage just now"})
         );
-        let sent = postcard::to_stdvec(&AccountCheckReply(AccountChecked::new(outcome.clone())));
+        let sent = postcard::to_allocvec(&AccountCheckReply(AccountChecked::new(outcome.clone())));
         let AccountCheckReply(read) = postcard::from_bytes(&sent.unwrap()).unwrap();
         assert_eq!(read.into_outcome(), outcome);
     }
@@ -4551,7 +4743,7 @@ mod tests {
             (crate::device_trust::RelayReach::Hooked, 3u8),
         ] {
             let reply = RelayReply::Replied { reach, waits: true };
-            let encoded = postcard::to_stdvec(&reply).unwrap();
+            let encoded = postcard::to_allocvec(&reply).unwrap();
             assert_eq!(encoded, vec![3, wire_index, 1]);
             assert_eq!(postcard::from_bytes::<RelayReply>(&encoded).unwrap(), reply);
         }
@@ -5029,6 +5221,37 @@ mod tests {
         let response = NamedEnvelope::new(319, 47, proof, feature, &reply).unwrap();
         assert_eq!(
             response.decode_payload::<AgentStandingsReply>().unwrap(),
+            reply
+        );
+        check_recorded_frames(feature, &framed, &response);
+    }
+
+    #[test]
+    fn chat_request_times_frames_match_the_recording() {
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = ChatRequestTimes::CAPABILITY;
+        let request = ChatRequestTimes {
+            authority: crate::agent_execution::Authority::session(
+                "00000000-0000-0000-0000-000000000000".into(),
+            ),
+        };
+        let framed = NamedEnvelope::new(332, 47, proof.clone(), feature, &request).unwrap();
+        assert_eq!(
+            framed.decode_payload::<ChatRequestTimes>().unwrap(),
+            request
+        );
+        let reply = ChatRequestTimesReply(vec![ChatRequestTime {
+            chat_id: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+            request_id: "r0123456789abcdef0123456789abcdef".into(),
+            asked_at_ms: 1_700_000_000_000,
+        }]);
+        let response = NamedEnvelope::new(332, 47, proof, feature, &reply).unwrap();
+        assert_eq!(
+            response.decode_payload::<ChatRequestTimesReply>().unwrap(),
             reply
         );
         check_recorded_frames(feature, &framed, &response);
@@ -6115,6 +6338,7 @@ mod tests {
                     answers: Vec::new(),
                     declines: false,
                 }],
+                asked_at_ms: None,
             }),
             background: None,
             standing: None,
@@ -6850,6 +7074,16 @@ mod tests {
             note: Some("moved".into()),
         };
         exchange_matches_its_recording(329, &request, &reply);
+    }
+
+    #[test]
+    fn worktree_removal_blocker_frames_match_the_recording() {
+        let request = crate::work::RemovalBlocker {
+            scope: crate::work::Scope::Project("/project".into()),
+            item: "/project/.worktrees/feature".into(),
+        };
+        let reply = Some(String::from("blocked"));
+        exchange_matches_its_recording(332, &request, &reply);
     }
 
     #[test]

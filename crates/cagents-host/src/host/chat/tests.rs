@@ -3727,7 +3727,7 @@ for line in sys.stdin:
     // An earlier switch may leave a terminal that started and couldn't take
     // the chat's place. No pane shows it, so the next switch closes it.
     let recipe = LaunchRecipe {
-        program: "/usr/bin/cat".into(),
+        program: "/bin/cat".into(),
         arguments: Vec::new(),
         working_directory: directory.path().to_owned(),
         environment: BTreeMap::new(),
@@ -5034,8 +5034,11 @@ fn managed_cli_keeps_the_active_actor_and_close_retires_both_views() {
     session.launch.recipe.arguments = vec![
         "--remote".into(),
         format!(
-            "unix://{}/cagents-codex-{chat_id}/control.sock",
-            std::env::temp_dir().display()
+            "unix://{}",
+            std::env::temp_dir()
+                .join(format!("cagents-codex-{chat_id}"))
+                .join("control.sock")
+                .display()
         ),
     ];
     assert!(

@@ -46,15 +46,28 @@ impl Adapter for Codex {
     }
 
     fn stopped_continuity(&self) -> super::super::StoppedContinuity {
-        self.confirmed_policy
+        let policy = self
+            .confirmed_policy
             .stopped(self.goal_stop_unanswered())
             // The next server isn't to be asked for settings that aren't the
             // chat's.
-            .filter(|_| self.unconfirmed.is_none())
-            .map_or(
-                super::super::StoppedContinuity::None,
-                super::super::StoppedContinuity::Codex,
-            )
+            .filter(|_| self.unconfirmed.is_none());
+        let unfinished_goal = self.goals.unfinished().map(str::to_owned);
+        if policy.is_none() && unfinished_goal.is_none() {
+            super::super::StoppedContinuity::None
+        } else {
+            super::super::StoppedContinuity::Codex {
+                policy,
+                unfinished_goal,
+            }
+        }
+    }
+
+    fn goal_stayed_behind(&mut self, goal: String) -> Step {
+        Step {
+            events: self.goals.stayed_behind(goal).into_iter().collect(),
+            ..Step::default()
+        }
     }
 
     fn unanswered_permission_mode(&self) -> Option<String> {
@@ -571,17 +584,23 @@ impl Adapter for Codex {
             // asked before a turn is known waits for that reply.
             Command::Interrupt => {
                 self.goals.keep_turn();
-                match self.turn().map(str::to_owned) {
-                    Some(turn) => self.send_interrupt(turn, &mut step)?,
-                    None if self.starting_turn() => self.held_stop = HeldStop::Waiting,
+                self.interrupted = match self.turn().map(str::to_owned) {
+                    Some(turn) => {
+                        self.send_interrupt(turn.clone(), &mut step)?;
+                        InterruptedTurn::Named(turn)
+                    }
+                    None if self.starting_turn() => {
+                        self.held_stop = HeldStop::Waiting;
+                        InterruptedTurn::None
+                    }
                     // First, as it also keeps what it withholds from being sent.
-                    None if self.withhold_text_for_goal() => {}
+                    None if self.withhold_text_for_goal() => InterruptedTurn::None,
                     // The turn has stopped, and what was written since is
                     // about to start the next.
                     None if self.stopped.as_ref().is_some_and(|stopped| !stopped.written.is_empty())
-                        && !self.pending.values().any(|pending| matches!(pending, Pending::QueueStart(..))) => {}
+                        && !self.pending.values().any(|pending| matches!(pending, Pending::QueueStart(..))) => InterruptedTurn::Ended,
                     None => return Err("There is no known active Codex turn to interrupt".into()),
-                }
+                };
                 self.stop_queue();
             }
             // The client's form of the model's own `interrupt_agent`: a child
@@ -644,9 +663,8 @@ impl Adapter for Codex {
             Command::Branch { id } => {
                 if self.activity.is_busy() || !self.direct_input { return Err("Fork requires an idle writable Codex conversation".into()); }
                 if id.as_ref().is_some_and(|id| !self.branch_points.iter().any(|point| &point.id == id)) { return Err("Choose a completed turn from this conversation".into()); }
-                let mut params = json!({"threadId":self.thread,"lastTurnId":id,"excludeTurns":true});
-                // The branch has the modes of its source, as a resumed one has.
-                self.settle_project(&mut params, false);
+                let mut params = self.fork_params();
+                params["lastTurnId"] = json!(id);
                 self.call(&mut step, "thread/fork", params, Pending::Fork)?;
             }
             Command::Answer { request_id, action, answers } => self.answer(request_id, action, answers, &mut step)?,
@@ -745,6 +763,15 @@ impl Adapter for Codex {
     fn held_stop(&self) -> HeldStop {
         self.held_stop
     }
+
+    fn interrupted_turn_ended(&self) -> bool {
+        self.interrupted == InterruptedTurn::Ended
+    }
+
+    fn next_turn_due(&self) -> bool {
+        !self.activity.is_busy() && self.goals.next_turn_due()
+    }
+
     fn unstopped_turn_runs(&self) -> bool {
         // A held stop goes by itself once its turn is named.
         self.held_stop != HeldStop::Waiting
@@ -925,7 +952,7 @@ impl Codex {
         let input = self.input(text, attachments.clone())?;
         let mode = match mode {
             PromptMode::Send if self.activity.is_busy() => {
-                return Err("A Codex turn is active; explicitly steer or queue instead".into());
+                return Err(chat::failure::delivery::TURN_BEGAN.into());
             }
             // The goal can have begun another turn, which the stop then
             // interrupts together with any message Codex added to it. In the

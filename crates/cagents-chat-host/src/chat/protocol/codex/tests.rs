@@ -3187,6 +3187,25 @@ fn a_message_codex_refuses_after_a_stop_does_not_start_the_queue() {
     }
 }
 
+/// No turn runs by then, so a close has none to wait for.
+#[test]
+fn a_stop_before_the_queue_starts_again_keeps_it() {
+    let (mut adapter, older) = turn_with_a_queue();
+    adapter.command(Command::Interrupt).unwrap();
+    queue_turn(&mut adapter, "first", "interrupted");
+    let (request, since) = queue_message(&mut adapter, "since");
+    assert!(
+        adapter
+            .command(Command::Interrupt)
+            .unwrap()
+            .writes
+            .is_empty()
+    );
+    assert!(adapter.interrupted_turn_ended());
+    adapter.receive(json!({"id":request,"result":{}})).unwrap();
+    assert!(queue_started(&mut adapter, &[&older, &since]).is_none());
+}
+
 /// Codex can refuse what would have started a turn after it closed the
 /// conversation, whose queue is then left alone.
 #[test]
@@ -4166,6 +4185,61 @@ fn fast_mode_settings_notifications_win_over_delayed_acknowledgements() {
     );
 }
 
+/// The tiers are what Codex 0.177.1 answers after `fast` and after `null`.
+#[test]
+fn a_chat_that_codex_says_is_on_priority_is_in_fast_mode() {
+    let mode = |step: &Step| {
+        step.events.iter().rev().find_map(|event| match event {
+            Event::FastMode(mode) => Some(mode.enabled()),
+            _ => None,
+        })
+    };
+    for (tier, fast) in [
+        (json!("priority"), true),
+        (json!("default"), false),
+        (Value::Null, false),
+    ] {
+        let mut adapter = adapter();
+        adapter.fast_models.insert("model".into());
+        adapter.pending.insert(
+            json!("attach").to_string(),
+            Pending::Attach {
+                renamed: None,
+                source_order: 1,
+            },
+        );
+        let opened = adapter
+            .receive(json!({"id":"attach","result":{"thread":{"id":"thread-exact","canAcceptDirectInput":true,"status":{"type":"idle"}},"model":"model","serviceTier":tier,"initialTurnsPage":{"data":[],"nextCursor":null}}}))
+            .unwrap();
+        assert_eq!(mode(&opened), Some(fast), "{tier}");
+    }
+
+    // Codex answers first and then tells of the setting.
+    let mut adapter = adapter();
+    adapter.fast_models.insert("model".into());
+    for (enabled, sent, told) in [
+        (true, json!("fast"), "priority"),
+        (false, Value::Null, "default"),
+    ] {
+        let request = adapter.command(Command::SetFastMode { enabled }).unwrap();
+        assert_eq!(request.writes[0]["params"]["serviceTier"], sent);
+        adapter
+            .receive(json!({"id":request.writes[0]["id"],"result":{}}))
+            .unwrap();
+        let updated = adapter
+            .receive(json!({"method":"thread/settings/updated","params":{"threadId":"thread-exact","threadSettings":{"model":"model","effort":null,"serviceTier":told}}}))
+            .unwrap();
+        assert_eq!(mode(&updated), Some(enabled), "{told}");
+        // A fork goes on at this speed, whatever the account's default is.
+        let fork = adapter.command(Command::Branch { id: None }).unwrap();
+        assert_eq!(fork.writes[0]["method"], "thread/fork");
+        assert_eq!(fork.writes[0]["params"]["serviceTier"], sent);
+        adapter
+            .pending
+            .retain(|_, pending| !matches!(pending, Pending::Fork));
+    }
+}
+
 #[test]
 fn fast_mode_is_advertised_only_by_selected_model_service_tiers() {
     let mut adapter = adapter();
@@ -4177,6 +4251,8 @@ fn fast_mode_is_advertised_only_by_selected_model_service_tiers() {
     for field in [
         json!({"serviceTiers":[{"id":"fast","name":"Fast","description":"Faster generation"}]}),
         json!({"additionalSpeedTiers":["fast"]}),
+        // As Codex 0.177.1 lists it.
+        json!({"additionalSpeedTiers":["fast"],"serviceTiers":[{"id":"priority","name":"Fast","description":"2x speed, increased usage"}],"defaultServiceTier":null}),
     ] {
         let mut value =
             json!({"model":"model","displayName":"Model","supportedReasoningEfforts":[]});
@@ -4333,6 +4409,7 @@ pub(super) fn adapter() -> Codex {
         turn_pricing: Default::default(),
         history_turn: None,
         held_stop: HeldStop::None,
+        interrupted: Default::default(),
         stopped: None,
         turn_boundary: NamedTurnBoundary::default(),
         notification_revision: 0,
@@ -6678,6 +6755,42 @@ fn queue_mutations_and_forks_use_exact_provider_identifiers() {
     }
     assert!(response.events.contains(&Event::Forked(fork_id.into())));
     assert_eq!(adapter.thread.as_deref(), Some("thread-exact"));
+}
+
+/// Codex gives a fork the account's defaults for whatever it isn't told.
+#[test]
+fn a_fork_keeps_the_settings_of_the_chat_it_came_from() {
+    let mut adapter = adapter();
+    adapter.trust = Some(crate::project_trust::CodexTrust {
+        projects: json!({"/work":{"trust_level":"trusted"}}),
+        ..crate::project_trust::CodexTrust::default()
+    });
+    adapter.service_tier = Some("fast".into());
+    adapter.fast_models.insert("model".into());
+    adapter.models[0].reasoning = vec!["high".into()];
+    // Chosen for the next message, so that Codex hasn't heard of it yet.
+    adapter
+        .command(Command::SetModel {
+            model: "model".into(),
+            reasoning: Some("high".into()),
+        })
+        .unwrap();
+    let fork = adapter.command(Command::Branch { id: None }).unwrap();
+    assert_eq!(fork.writes[0]["method"], "thread/fork");
+    assert_eq!(
+        fork.writes[0]["params"],
+        json!({
+            "threadId":"thread-exact",
+            "lastTurnId":null,
+            "excludeTurns":true,
+            "model":"model",
+            "serviceTier":"fast",
+            "config":{
+                "projects":{"/work":{"trust_level":"trusted"}},
+                "model_reasoning_effort":"high",
+            },
+        })
+    );
 }
 
 #[test]

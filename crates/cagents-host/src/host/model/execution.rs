@@ -44,7 +44,7 @@ pub(in crate::host) const RESUMED_SIGN_IN_KEY: &str = "resume-sign-in:";
 pub(in crate::host) const UNNAMED_CODEX_TURN: &str = "codex-asked:";
 /// What the key begins with of a run whose Codex turn its conversation can't be
 /// asked for by.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const EARLIER_CODEX_KEY: &str = "codex-request:";
 
 /// How the diagnostic begins of a run that another agent than its owner
@@ -638,14 +638,37 @@ pub(super) fn waits_to_go_on(db: &Connection, run: RunId) -> Result<bool, Execut
     Ok(awaits_continuation(db, run)? || limits::is_held(db, run)?)
 }
 
-/// Whether `run`'s owner interrupted it as an update stopped its turn, or as
-/// it waited to carry that turn on, so that turn stays stopped.
+/// Whether someone stopped `run` before an update stopped its turn too, as the
+/// update did, or as it waited to carry that turn on, so that turn stays
+/// stopped.
 fn continuation_forgone(db: &Connection, run: RunId) -> Result<bool, ExecutionError> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM agent_run_update_forgone WHERE run = ?1)",
         [run.to_string()],
         |row| row.get(0),
     )?)
+}
+
+/// Keeps a stop someone asked of `run` as an update is about to mark it as
+/// stopped by the update, so that the run doesn't go on after it.
+///
+/// One that already has the mark is left alone: a daemon before this one
+/// recorded the update's own stop as though someone had asked for it.
+fn keep_stop_over_update(db: &Connection, run: RunId) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT OR IGNORE INTO agent_run_update_forgone(run)
+         SELECT id FROM agent_runs r
+         WHERE id = ?1
+           AND (r.state IN ('running', 'waiting')
+                OR (r.state = 'accepted'
+                    AND EXISTS(SELECT 1 FROM agent_dispatches d
+                               WHERE d.run = r.id)))
+           AND stop_asked = 1
+           AND NOT EXISTS(SELECT 1 FROM agent_run_update_suspensions s
+                          WHERE s.run = r.id AND s.stopped = 1)",
+        [run.to_string()],
+    )
+    .map(drop)
 }
 
 /// Whether `run` waits to carry on the turn an update stopped, or is doing so.
@@ -741,6 +764,21 @@ pub(in crate::host) struct PreLaunchClaim {
     pub(in crate::host) stage: ClaimStage,
     #[serde(default)]
     pub(in crate::host) session_id: Option<TerminalId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::host) actor_instance: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::host) once_name: Option<String>,
+}
+
+/// Host-private sidecar stored under `agent_runs.request -> '$.retained_send_attempt'`
+/// when a prior daemon's [`ClaimStage::SendingRetained`] claim is retracted to
+/// `UNSENT`. Re-dispatch reuses the exact same `once_name` only on that exact
+/// surviving `takes_once` helper `actor_instance`; if that helper died or
+/// changed, re-dispatch fails closed to `State::Interrupted`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::host) struct RetainedSendAttempt {
+    pub(in crate::host) actor_instance: Uuid,
+    pub(in crate::host) once_name: String,
 }
 
 impl PreLaunchClaim {
@@ -771,6 +809,7 @@ pub(in crate::host) enum ClaimStage {
     PreLaunch,
     Spawning,
     PreSend,
+    SendingRetained,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -779,10 +818,32 @@ pub(in crate::host) enum ClaimCas {
     Superseded,
 }
 
+/// What a surviving `takes_once` retained helper reported for a prior daemon's
+/// [`ClaimStage::SendingRetained`] claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::host) enum RetainedSendVerdict {
+    Untaken,
+    Taken,
+    Pending,
+}
+
+/// A prior-incarnation, same-boot [`ClaimStage::SendingRetained`] run whose
+/// surviving helper must be queried before deciding whether to keep, defer, or
+/// retract the dispatch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::host) struct PendingRetainedSend {
+    pub(in crate::host) run: RunId,
+    pub(in crate::host) claim: PreLaunchClaim,
+    pub(in crate::host) session: TerminalId,
+    pub(in crate::host) actor_instance: Uuid,
+    pub(in crate::host) once_name: String,
+}
+
 /// Removes the launch that `claim` reserved for `agent` in an earlier daemon,
-/// given as its row's ID and source, where nothing of it exists: no helper on
-/// disk or on its way back, and no ownership of one. Returns whether it did;
-/// otherwise nothing has changed.
+/// given as its row's ID and source, where nothing of it still lives: no live
+/// or unproved helper on disk or on its way back, and no ownership of one
+/// except pending rows whose uninstalled helpers were proved gone. Returns
+/// whether it did; otherwise nothing has changed.
 fn forget_unstarted_launch(
     tx: &Transaction<'_>,
     agent: AgentId,
@@ -804,16 +865,43 @@ fn forget_unstarted_launch(
     if launch_source.id() != launch_sid || launch_source.proof().as_ref() != Some(&claim.proof()) {
         return Ok(false);
     }
-    let has_ownership: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM native_actor_ownerships
-             WHERE allocation = ?1 OR allocation IS NULL)",
-            [launch_sid.to_string()],
-            |row| row.get(0),
+    let ownership_rows: Vec<(String, Option<String>, String, bool)> = tx
+        .prepare(
+            "SELECT o.actor, o.allocation, o.ownership,
+                    EXISTS(SELECT 1 FROM native_actor_cursors c WHERE c.actor = o.actor)
+                    OR EXISTS(SELECT 1 FROM native_actor_retirements r WHERE r.actor = o.actor)
+                    OR EXISTS(SELECT 1 FROM console_relaunches l WHERE l.actor = o.actor)
+             FROM native_actor_ownerships o
+             WHERE o.allocation = ?1 OR o.allocation IS NULL",
         )
+        .map_err(|error| error.to_string())?
+        .query_map([launch_sid.to_string()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, bool>(3)?,
+            ))
+        })
+        .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
         .map_err(|error| error.to_string())?;
-    if has_ownership {
-        return Ok(false);
+    let mut forgotten_actors = Vec::with_capacity(ownership_rows.len());
+    for (actor_raw, allocation, ownership_raw, has_durable_history) in ownership_rows {
+        if allocation.is_none() || has_durable_history {
+            return Ok(false);
+        }
+        let Ok(owned) = decode::<super::NativeActorOwnership>(&ownership_raw) else {
+            return Ok(false);
+        };
+        if !owned.is_pending()
+            || owned.actor().to_string() != actor_raw
+            || owned.source().id != launch_sid
+            || owned.source().proof.as_ref() != Some(&claim.proof())
+            || !retained.abandoned_pending_actors.contains(&owned.actor())
+        {
+            return Ok(false);
+        }
+        forgotten_actors.push(actor_raw);
     }
     // Check authority BEFORE mutating: retire only an authority row carrying
     // the dead daemon's exact prior proof (preserving `session_lineages`), and
@@ -830,6 +918,20 @@ fn forget_unstarted_launch(
         let authority_source: HostedSession = decode(authority_raw)?;
         if authority_source.proof().as_ref() != Some(&claim.proof()) {
             return Ok(false);
+        }
+    }
+    for actor_raw in &forgotten_actors {
+        let removed = tx
+            .execute(
+                "DELETE FROM native_actor_ownerships WHERE actor = ?1
+                 AND NOT EXISTS(SELECT 1 FROM native_actor_cursors WHERE actor = ?1)
+                 AND NOT EXISTS(SELECT 1 FROM native_actor_retirements WHERE actor = ?1)
+                 AND NOT EXISTS(SELECT 1 FROM console_relaunches WHERE actor = ?1)",
+                [actor_raw],
+            )
+            .map_err(|error| error.to_string())?;
+        if removed != 1 {
+            return Err("A durable outcome still needs its exact actor census entry".into());
         }
     }
     tx.execute(
@@ -861,7 +963,9 @@ fn take_back_in(tx: &Transaction<'_>, mut run: Run, carry_on: bool) -> Result<Ru
     let id = run.id.to_string();
     tx.execute(
         "UPDATE agent_runs SET state = 'accepted', revision = ?2, record = ?3, stop_asked = 0,
-             request = CASE WHEN json_valid(request) THEN json_remove(request, '$.pre_launch_claim') ELSE request END
+             request = CASE WHEN json_valid(request)
+                       THEN json_remove(request, '$.pre_launch_claim', '$.retained_send_attempt')
+                       ELSE request END
          WHERE id = ?1",
         params![id, run.revision, run_over_stored(tx, &run)?],
     )?;
@@ -879,6 +983,27 @@ fn take_back_in(tx: &Transaction<'_>, mut run: Run, carry_on: bool) -> Result<Ru
     tx.execute(
         "UPDATE metadata SET sequence = sequence + 1 WHERE key = 0",
         [],
+    )?;
+    Ok(run)
+}
+
+/// Retracts a provably untaken [`ClaimStage::SendingRetained`] run back to
+/// `UNSENT` while recording `attempt` under `$.retained_send_attempt` so the
+/// next dispatch reuses the exact same `Once` name only on that exact
+/// surviving helper instance.
+fn take_back_for_retained_retry_in(
+    tx: &Transaction<'_>,
+    run: Run,
+    attempt: &RetainedSendAttempt,
+) -> Result<Run, ExecutionError> {
+    let run = take_back_in(tx, run, false)?;
+    tx.execute(
+        "UPDATE agent_runs
+         SET request = CASE WHEN json_valid(request)
+                       THEN json_set(request, '$.retained_send_attempt', json(?2))
+                       ELSE request END
+         WHERE id = ?1",
+        params![run.id.to_string(), encode(attempt)?],
     )?;
     Ok(run)
 }
@@ -962,6 +1087,7 @@ impl Registry {
         if run_is_unsent(&tx, run)? {
             return Ok(None);
         }
+        keep_stop_over_update(&tx, run).map_err(|error| error.to_string())?;
         tx.execute(
             "INSERT INTO agent_run_update_suspensions(run, marked_ms, stopped) VALUES (?1, ?2, 1)
              ON CONFLICT(run) DO UPDATE SET stopped = 1",
@@ -975,7 +1101,7 @@ impl Registry {
     /// Has the run under way in `chat` go on, although an update killed the
     /// service its provider ended with, and its agent keep the permission
     /// `mode` it had there.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(in crate::host) fn continue_ended_agent(
         &mut self,
         chat: crate::model::TerminalId,
@@ -1004,7 +1130,7 @@ impl Registry {
     /// the turn that Codex saves too, so the turn is known by when it was asked
     /// for and when that service ended. Its agent keeps the permission `mode` it
     /// had.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(in crate::host) fn follow_codex_that_stayed(
         &mut self,
         chat: crate::model::TerminalId,
@@ -1058,7 +1184,7 @@ impl Registry {
     /// which may have kept the name to itself. Neither its agent nor its pane
     /// can be opened again without it. False where the agent has one, or a
     /// helper that saves it.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(in crate::host) fn name_ended_conversation(
         &mut self,
         ended: &crate::update::EndedName,
@@ -1102,15 +1228,22 @@ impl Registry {
     }
 
     /// Withdraws [`Self::mark_update_suspension`]'s mark when the provider
-    /// refused to stop the run's turn, which goes on as before.
+    /// refused to stop the run's turn, which goes on as before. A stop someone
+    /// asked of the run stays on record with the run itself.
     pub(in crate::host) fn clear_update_suspension(&mut self, run: RunId) -> Result<(), String> {
-        self.db
-            .execute(
-                "DELETE FROM agent_run_update_suspensions WHERE run = ?1",
-                [run.to_string()],
-            )
-            .map(drop)
-            .map_err(|error| error.to_string())
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        for statement in [
+            "DELETE FROM agent_run_update_suspensions WHERE run = ?1",
+            "DELETE FROM agent_run_update_forgone
+             WHERE run = ?1 AND run IN (SELECT id FROM agent_runs WHERE stop_asked = 1)",
+        ] {
+            tx.execute(statement, [run.to_string()])
+                .map_err(|error| error.to_string())?;
+        }
+        tx.commit().map_err(|error| error.to_string())
     }
 
     /// Gives up, as `agent`'s owner interrupts it, the update's carrying on
@@ -1209,6 +1342,9 @@ impl Registry {
             .map_err(|error| error.to_string())?;
         let mut marked = Vec::new();
         for (run, suspension) in runs {
+            if *suspension == UpdateSuspension::Stopped {
+                keep_stop_over_update(&tx, *run).map_err(|error| error.to_string())?;
+            }
             let inserted = tx
                 .execute(
                     "INSERT OR IGNORE INTO agent_run_update_suspensions(run, marked_ms, stopped)
@@ -1536,6 +1672,137 @@ impl Registry {
         self.commit_without_sync(|tx| {
             Self::adopt_authenticated_agent_session_in(tx, retained, &successor, None)
         })
+    }
+
+    /// Read-only preflight matching [`Self::adopt_and_register_native_actor`]
+    /// so lineage, retired-agent, and console refusals fail before a new
+    /// helper commits installation and becomes detached from startup rollback.
+    pub(in crate::host) fn preflight_adopt_native_actor(
+        &self,
+        retained: &[HostedSession],
+        release_console: bool,
+        replacement: Option<&super::console_relaunch::ConsoleRelaunch>,
+        source: &crate::chat::Session,
+    ) -> Result<(), String> {
+        use crate::agent_execution::{same_chat_process, same_terminal_process};
+        let successor = HostedSession::Chat(source.clone());
+        if retained.is_empty() || retained.iter().any(|entry| entry.id() != successor.id()) {
+            return Err("Agent adoption requires exact same-session holder lineage".into());
+        }
+        if let Some(intent) = replacement {
+            super::console_relaunch::require_current(&self.db, intent)?;
+            if source.id != intent.source.id
+                || !source
+                    .terminal
+                    .as_ref()
+                    .is_some_and(|terminal| intent.recognizes_target(terminal))
+                || intent.replacement_holder.is_none()
+            {
+                return Err(
+                    "The acknowledged console does not match its replacement intent".into(),
+                );
+            }
+        }
+        let authority: Option<String> = self
+            .db
+            .query_row(
+                "SELECT source FROM agent_authorities WHERE session_id = ?1",
+                [source.id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        let recognizes = |stored: &HostedSession| {
+            same_authenticated_session(&successor, stored)
+                || retained
+                    .iter()
+                    .any(|expected| same_authenticated_session(expected, stored))
+        };
+        if let Some(authority) = &authority
+            && !recognizes(&decode::<HostedSession>(authority)?)
+        {
+            return Err("The issuing capability belongs to another session lineage".into());
+        }
+        let row: Option<String> = self
+            .db
+            .query_row(
+                "SELECT record FROM agents WHERE session_id = ?1 OR id = (SELECT agent FROM agent_launches WHERE session_id = ?1)",
+                [source.id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        if replacement.is_some() && row.is_none() {
+            return Err("The console replacement's agent binding disappeared".into());
+        }
+        if let Some(row) = row {
+            let agent: Agent = decode(&row)?;
+            if !is_live_agent(&self.db, agent.id)? {
+                return Err("A retired agent cannot regain process authority".into());
+            }
+            if replacement.is_some_and(|intent| {
+                agent.id != intent.agent || agent.console.as_ref() != Some(&intent.console)
+            }) {
+                return Err("The agent's console changed during its replacement".into());
+            }
+            if let Some(bound) = &agent.session {
+                let mut console_released = false;
+                if release_console
+                    && replacement.is_none()
+                    && let (Some(console), HostedSession::Chat(bound_chat)) =
+                        (&agent.console, bound)
+                {
+                    let issued = || {
+                        retained.iter().filter_map(|entry| match entry {
+                            HostedSession::Chat(chat) => Some(chat),
+                            HostedSession::Terminal(_) => None,
+                        })
+                    };
+                    let gave_up = source.terminal.is_none()
+                        && crate::agent_execution::console_agent(&console.launch) == Some(agent.id)
+                        && issued().any(|entry| same_chat_process(entry, bound_chat))
+                        && issued()
+                            .filter_map(|entry| entry.terminal.as_deref())
+                            .any(|had| same_terminal_process(had, console));
+                    if gave_up
+                        && super::console_relaunch::agent_console_relaunch_in(&self.db, agent.id)?
+                            .is_none()
+                    {
+                        console_released = true;
+                    }
+                }
+                if !console_released {
+                    if !recognizes(bound) {
+                        return Err("The durable agent belongs to another session lineage".into());
+                    }
+                    if let Some(console) = &agent.console {
+                        source
+                            .terminal
+                            .as_deref()
+                            .filter(|terminal| {
+                                terminal.id == console.id
+                                    && (terminal.launch == console.launch || replacement.is_some())
+                            })
+                            .ok_or(
+                                "The retained console does not match the durable provider pair",
+                            )?;
+                    }
+                }
+            } else {
+                let pending: String = self
+                    .db
+                    .query_row(
+                        "SELECT source FROM agent_launches WHERE agent = ?1",
+                        [agent.id.to_string()],
+                        |row| row.get(0),
+                    )
+                    .map_err(|error| error.to_string())?;
+                if !recognizes(&decode::<HostedSession>(&pending)?) {
+                    return Err("The private launch belongs to another session lineage".into());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Adopt an authenticated retained native actor's durable agent/authority
@@ -2970,6 +3237,8 @@ impl Registry {
                 ClaimStage::PreSend
             },
             session_id: agent.session.as_ref().map(HostedSession::id),
+            actor_instance: None,
+            once_name: None,
         };
         tx.execute(
             "UPDATE agent_runs SET request = json_set(request, '$.pre_launch_claim', json(?2)) WHERE id = ?1",
@@ -2978,6 +3247,15 @@ impl Registry {
         .map_err(|error| error.to_string())?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(Some(claim))
+    }
+
+    /// Prior surviving-helper send attempt preserved when a crashed
+    /// [`ClaimStage::SendingRetained`] claim was retracted to `UNSENT`.
+    pub(in crate::host) fn retained_send_attempt(
+        &self,
+        run: RunId,
+    ) -> Result<Option<RetainedSendAttempt>, String> {
+        retained_send_attempt_in(&self.db, run)
     }
 
     /// Read check verifying `claim` still owns `run` at [`ClaimStage::PreSend`]
@@ -2994,15 +3272,25 @@ impl Registry {
         }
     }
 
-    /// Durable pre-send fence committed immediately before submitting a prompt
-    /// to the provider. Removes `$.pre_launch_claim` while keeping the
-    /// `agent_dispatches` row so any crash afterward fails closed.
-    pub(in crate::host) fn commit_agent_send(
+    /// Durable fence committed immediately before submitting a named (`Once`)
+    /// prompt to a surviving `takes_once` retained helper. Advances the claim
+    /// sidecar from [`ClaimStage::PreSend`] to [`ClaimStage::SendingRetained`]
+    /// with `actor_instance` and `once_name` so a restarted daemon can verify
+    /// delivery with that exact helper and reuse the exact `once_name` on
+    /// crash-recovery retry.
+    pub(in crate::host) fn arm_retained_send(
         &mut self,
         run: RunId,
-        claim: &PreLaunchClaim,
+        claim: &mut PreLaunchClaim,
+        actor_instance: Uuid,
+        once_name: String,
     ) -> Result<ClaimCas, String> {
-        if claim.stage != ClaimStage::PreSend {
+        if claim.stage != ClaimStage::PreSend
+            || claim.session_id.is_none()
+            || claim.actor_instance.is_some()
+            || claim.once_name.is_some()
+            || once_name.is_empty()
+        {
             return Ok(ClaimCas::Superseded);
         }
         let tx = self
@@ -3012,15 +3300,278 @@ impl Registry {
         if !claim_matches_in(&tx, run, claim, ClaimStage::PreSend)? {
             return Ok(ClaimCas::Superseded);
         }
+        let mut next = claim.clone();
+        next.stage = ClaimStage::SendingRetained;
+        next.actor_instance = Some(actor_instance);
+        next.once_name = Some(once_name);
+        tx.execute(
+            "UPDATE agent_runs SET request = json_set(request, '$.pre_launch_claim', json(?2)) WHERE id = ?1",
+            params![run.to_string(), encode(&next)?],
+        )
+        .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())?;
+        *claim = next;
+        Ok(ClaimCas::Applied)
+    }
+
+    /// Prior-incarnation, same-boot [`ClaimStage::SendingRetained`] runs whose
+    /// surviving retained helper should be queried via `taken_and_pending`
+    /// before deciding whether to strip the claim, defer, or retract.
+    pub(in crate::host) fn pending_retained_sends(
+        &self,
+        current_proof: &HostSessionProof,
+    ) -> Result<Vec<PendingRetainedSend>, String> {
+        if !current_proof.is_complete() {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<(String, String, String, String, String)> = self
+            .db
+            .prepare(
+                "SELECT r.id, r.record, json_extract(r.request, '$.pre_launch_claim'), a.id, a.record
+                 FROM agent_runs r
+                 JOIN live_agents a ON a.id = r.agent
+                 WHERE r.state = 'accepted'
+                   AND EXISTS(SELECT 1 FROM agent_dispatches d WHERE d.run = r.id)
+                   AND CASE WHEN json_valid(r.request)
+                            THEN json_type(r.request, '$.pre_launch_claim') = 'object'
+                                 AND json_extract(r.request, '$.pre_launch_claim.stage') = 'sending_retained'
+                            ELSE 0 END
+                 ORDER BY r.rowid",
+            )
+            .map_err(|error| error.to_string())?
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+            .map_err(|error| error.to_string())?;
+        let mut pending = Vec::new();
+        for (id_raw, run_record, claim_json, agent_id_raw, agent_record) in rows {
+            let Some(run) = readable("agent_runs", &id_raw, decode::<Run>(&run_record)) else {
+                continue;
+            };
+            if run.state != State::Accepted
+                || run.started_ms.is_some()
+                || run.provider_key.is_some()
+            {
+                continue;
+            }
+            let Some(agent) = readable("agents", &agent_id_raw, decode::<Agent>(&agent_record))
+            else {
+                continue;
+            };
+            if agent.closed {
+                continue;
+            }
+            let Ok(claim) = decode::<PreLaunchClaim>(&claim_json) else {
+                continue;
+            };
+            if claim.stage != ClaimStage::SendingRetained
+                || !claim.has_valid_proof()
+                || claim.matches_proof(current_proof)
+                || claim.boot_id != current_proof.boot_id
+                || claim.revision != run.revision
+            {
+                continue;
+            }
+            let Some(actor_instance) = claim.actor_instance else {
+                continue;
+            };
+            let Some(once_name) = claim.once_name.clone().filter(|name| !name.is_empty()) else {
+                continue;
+            };
+            let Some(HostedSession::Chat(bound)) = &agent.session else {
+                continue;
+            };
+            if claim.session_id != Some(bound.id) {
+                continue;
+            }
+            pending.push(PendingRetainedSend {
+                run: run.id,
+                claim,
+                session: bound.id,
+                actor_instance,
+                once_name,
+            });
+        }
+        Ok(pending)
+    }
+
+    /// Durable pre-send (or post-send for [`ClaimStage::SendingRetained`])
+    /// fence. Removes `$.pre_launch_claim` and `$.retained_send_attempt` while
+    /// keeping the `agent_dispatches` row so any crash afterward fails closed.
+    pub(in crate::host) fn commit_agent_send(
+        &mut self,
+        run: RunId,
+        claim: &PreLaunchClaim,
+    ) -> Result<ClaimCas, String> {
+        if !matches!(
+            claim.stage,
+            ClaimStage::PreSend | ClaimStage::SendingRetained
+        ) {
+            return Ok(ClaimCas::Superseded);
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        if !claim_matches_in(&tx, run, claim, claim.stage)? {
+            return Ok(ClaimCas::Superseded);
+        }
         tx.execute(
             "UPDATE agent_runs
-             SET request = CASE WHEN json_valid(request) THEN json_remove(request, '$.pre_launch_claim') ELSE request END
+             SET request = CASE WHEN json_valid(request)
+                           THEN json_remove(request, '$.pre_launch_claim', '$.retained_send_attempt')
+                           ELSE request END
              WHERE id = ?1",
             [run.to_string()],
         )
         .map_err(|error| error.to_string())?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(ClaimCas::Applied)
+    }
+
+    /// Settles a deferred prior-incarnation [`ClaimStage::SendingRetained`]
+    /// run once its surviving helper leaves `Pending`. Returns `Ok(true)` when
+    /// the run was retracted to `UNSENT` (preserving `$.retained_send_attempt`).
+    pub(in crate::host) fn settle_sending_retained(
+        &mut self,
+        run: RunId,
+        claim: &PreLaunchClaim,
+        verdict: RetainedSendVerdict,
+        current_proof: &HostSessionProof,
+        still_retained: bool,
+    ) -> Result<bool, String> {
+        if !current_proof.is_complete()
+            || !claim.has_valid_proof()
+            || claim.matches_proof(current_proof)
+        {
+            return Ok(false);
+        }
+        let Some(expected_actor) = claim.actor_instance else {
+            return Ok(false);
+        };
+        let Some(once_name) = claim.once_name.as_deref().filter(|name| !name.is_empty()) else {
+            return Ok(false);
+        };
+        match verdict {
+            RetainedSendVerdict::Pending => Ok(false),
+            RetainedSendVerdict::Taken => {
+                let tx = self
+                    .db
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|error| error.to_string())?;
+                if !claim_matches_in(&tx, run, claim, ClaimStage::SendingRetained)? {
+                    return Ok(false);
+                }
+                tx.execute(
+                    "UPDATE agent_runs
+                     SET request = CASE WHEN json_valid(request)
+                                   THEN json_remove(request, '$.pre_launch_claim', '$.retained_send_attempt')
+                                   ELSE request END
+                     WHERE id = ?1",
+                    [run.to_string()],
+                )
+                .map_err(|error| error.to_string())?;
+                tx.commit().map_err(|error| error.to_string())?;
+                Ok(false)
+            }
+            RetainedSendVerdict::Untaken => {
+                if still_retained || claim.boot_id != current_proof.boot_id {
+                    return Ok(false);
+                }
+                let tx = self
+                    .db
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|error| error.to_string())?;
+                let current_run = read_agent_run(&tx, run)?;
+                let current_agent = read_agent(&tx, current_run.agent)?;
+                if current_run.state != State::Accepted
+                    || current_run.revision != claim.revision
+                    || current_run.started_ms.is_some()
+                    || current_run.provider_key.is_some()
+                    || current_agent.closed
+                    || !is_live_agent(&tx, current_agent.id)?
+                    || continuation_forgone(&tx, current_run.id)?
+                    || holds::waits_for_newer(&tx, current_run.id)?
+                    || !claim_matches_in(&tx, current_run.id, claim, ClaimStage::SendingRetained)?
+                {
+                    return Ok(false);
+                }
+                let Some(bound) = current_agent.session.as_ref() else {
+                    return Ok(false);
+                };
+                if claim.session_id != Some(bound.id()) {
+                    return Ok(false);
+                }
+                let has_launch: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM agent_launches WHERE agent = ?1)",
+                        [current_agent.id.to_string()],
+                        |row| row.get(0),
+                    )
+                    .map_err(|error| error.to_string())?;
+                if has_launch {
+                    return Ok(false);
+                }
+                let attempt = RetainedSendAttempt {
+                    actor_instance: expected_actor,
+                    once_name: once_name.to_owned(),
+                };
+                take_back_for_retained_retry_in(&tx, current_run, &attempt)?;
+                tx.commit().map_err(|error| error.to_string())?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Fails closed a deferred [`ClaimStage::SendingRetained`] run whose
+    /// surviving helper was lost or replaced before it could settle.
+    pub(in crate::host) fn interrupt_lost_sending_retained(
+        &mut self,
+        run: RunId,
+        claim: &PreLaunchClaim,
+        now_ms: u64,
+    ) -> Result<bool, String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        if !claim_matches_in(&tx, run, claim, ClaimStage::SendingRetained)? {
+            return Ok(false);
+        }
+        let current = read_agent_run(&tx, run)?;
+        if current.state != State::Accepted
+            || current.revision != claim.revision
+            || current.started_ms.is_some()
+            || current.provider_key.is_some()
+        {
+            return Ok(false);
+        }
+        advance_agent_run_in(
+            &tx,
+            current.id,
+            current.revision,
+            Update::Finished {
+                state: State::Interrupted,
+                result: ResultSummary {
+                    diagnostic: Some(
+                        "The retained helper was lost before confirming whether this prompt arrived. Its effects may have occurred; inspect the conversation before sending more work."
+                            .into(),
+                    ),
+                    ..Default::default()
+                },
+            },
+            now_ms,
+            Settler::Daemon,
+        )?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(true)
     }
 
     /// Whether `run`'s stored revision and optional host-private claim ID still
@@ -3032,6 +3583,12 @@ impl Registry {
         expected_claim: Option<Uuid>,
     ) -> Result<bool, String> {
         run_matches_expected_in(&self.db, run, expected_revision, expected_claim)
+    }
+
+    /// Whether `run` ended `Interrupted` before its prompt was ever handed to a
+    /// provider.
+    pub(in crate::host) fn run_interrupted_before_send(&self, run: RunId) -> Result<bool, String> {
+        interrupted_before_send(&self.db, run)
     }
 
     pub(in crate::host) fn execution_origin(
@@ -3107,20 +3664,31 @@ impl Registry {
         &self,
         session: &crate::chat::Session,
     ) -> Result<Option<Authority>, String> {
+        let Some((authority, stored)) = self.authority_entry_for_session(session.id)? else {
+            return Ok(None);
+        };
+        let same = HostedSession::Chat(session.clone()).same_process(&stored);
+        Ok(same.then_some(authority))
+    }
+
+    /// The authority token and recorded session currently stored for
+    /// `session_id`, if any.
+    pub(in crate::host) fn authority_entry_for_session(
+        &self,
+        session_id: TerminalId,
+    ) -> Result<Option<(Authority, HostedSession)>, String> {
         let given: Option<(String, String)> = self
             .db
             .query_row(
                 "SELECT token, source FROM agent_authorities WHERE session_id = ?1",
-                [session.id.to_string()],
+                [session_id.to_string()],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(|error| error.to_string())?;
-        let Some((token, source)) = given else {
-            return Ok(None);
-        };
-        let same = HostedSession::Chat(session.clone()).same_process(&decode(&source)?);
-        Ok(same.then(|| Authority::session(token)))
+        given
+            .map(|(token, source)| Ok((Authority::session(token), decode(&source)?)))
+            .transpose()
     }
 
     /// The provider that an earlier daemon ran `session` in has ended. It is
@@ -4910,9 +5478,11 @@ impl Registry {
                     // A claimed prompt may be with the provider, awaiting its
                     // acknowledgement, so only a queued one is proved unsent;
                     // one carrying on an update's stopped turn had its
-                    // message taken already.
+                    // message taken already, and one carrying an unconfirmed
+                    // retained send may still arrive late on its helper.
                     let returned = unsent
                         && run.provider_key.is_none()
+                        && !has_unconfirmed_retained_send_in(&tx, run.id)?
                         && super::mailbox::return_run_message_in(&tx, run.id)?;
                     // One waiting to go on past a usage limit was sent before,
                     // so it ends as that stopped it, not as unsent.
@@ -4960,7 +5530,9 @@ impl Registry {
                         .ok_or("Agent run revision exhausted")?;
                     tx.execute(
                         "UPDATE agent_runs SET state = 'cancelled', revision = ?2, record = ?3,
-                             request = CASE WHEN json_valid(request) THEN json_remove(request, '$.pre_launch_claim') ELSE request END
+                             request = CASE WHEN json_valid(request)
+                                       THEN json_remove(request, '$.pre_launch_claim', '$.retained_send_attempt')
+                                       ELSE request END
                          WHERE id = ?1",
                         params![run.id.to_string(), run.revision, run_over_stored(&tx, &run)?],
                     )
@@ -5632,7 +6204,6 @@ impl Registry {
         if run.state != State::Accepted
             || run.started_ms.is_some()
             || run.provider_key.is_some()
-            || retained.runs.iter().any(|(id, _)| *id == run.id)
             || continuation_forgone(&self.db, run.id)?
             || holds::waits_for_newer(&self.db, run.id)?
         {
@@ -5657,6 +6228,10 @@ impl Registry {
         {
             return Ok(());
         }
+        let run_is_retained = retained.runs.iter().any(|(id, _)| *id == run.id);
+        if run_is_retained && claim.stage != ClaimStage::SendingRetained {
+            return Ok(());
+        }
         match claim.stage {
             ClaimStage::PreLaunch => {
                 let tx = self
@@ -5675,6 +6250,7 @@ impl Registry {
                     || continuation_forgone(&tx, current_run.id)?
                     || holds::waits_for_newer(&tx, current_run.id)?
                     || !claim_matches_in(&tx, current_run.id, &claim, ClaimStage::PreLaunch)?
+                    || retained_send_attempt_in(&tx, current_run.id)?.is_some()
                 {
                     return Ok(());
                 }
@@ -5727,6 +6303,7 @@ impl Registry {
                     || continuation_forgone(&tx, current_run.id)?
                     || holds::waits_for_newer(&tx, current_run.id)?
                     || !claim_matches_in(&tx, current_run.id, &claim, ClaimStage::Spawning)?
+                    || retained_send_attempt_in(&tx, current_run.id)?.is_some()
                 {
                     return Ok(());
                 }
@@ -5907,20 +6484,28 @@ impl Registry {
                 if has_launch {
                     return Ok(());
                 }
+                let prior_attempt = retained_send_attempt_in(&tx, current_run.id)?;
+                if prior_attempt.is_some() && claim.boot_id != current_proof.boot_id {
+                    return Ok(());
+                }
                 let prior_proof = claim.proof();
                 let adopted_matches = retained.adopted_chats.iter().any(|adopted| {
-                    adopted.session.same_process(bound)
-                        || (adopted.session.id() == bound.id()
-                            && matches!(
-                                (&adopted.session, bound),
-                                (HostedSession::Chat(a), HostedSession::Chat(b))
-                                    if a.proof.as_ref() == Some(current_proof)
-                                        && b.proof.as_ref() == Some(&prior_proof)
-                                        && a.launch.provider == b.launch.provider
-                                        && a.launch.recipe.starts_the_same(&b.launch.recipe)
-                            ))
+                    prior_attempt
+                        .as_ref()
+                        .is_none_or(|attempt| adopted.actor == Some(attempt.actor_instance))
+                        && (adopted.session.same_process(bound)
+                            || (adopted.session.id() == bound.id()
+                                && matches!(
+                                    (&adopted.session, bound),
+                                    (HostedSession::Chat(a), HostedSession::Chat(b))
+                                        if a.proof.as_ref() == Some(current_proof)
+                                            && b.proof.as_ref() == Some(&prior_proof)
+                                            && a.launch.provider == b.launch.provider
+                                            && a.launch.recipe.starts_the_same(&b.launch.recipe)
+                                )))
                 });
-                let cross_boot_resumable = claim.boot_id != current_proof.boot_id
+                let cross_boot_resumable = prior_attempt.is_none()
+                    && claim.boot_id != current_proof.boot_id
                     && matches!(
                         bound,
                         HostedSession::Chat(chat)
@@ -5936,8 +6521,116 @@ impl Registry {
                 if !adopted_matches && !cross_boot_resumable {
                     return Ok(());
                 }
-                take_back_in(&tx, current_run, false)?;
+                if let Some(attempt) = prior_attempt.as_ref() {
+                    take_back_for_retained_retry_in(&tx, current_run, attempt)?;
+                } else {
+                    take_back_in(&tx, current_run, false)?;
+                }
                 tx.commit().map_err(|error| error.to_string())?;
+            }
+            ClaimStage::SendingRetained => {
+                let Some(expected_actor) = claim.actor_instance else {
+                    return Ok(());
+                };
+                let Some(once_name) = claim.once_name.as_deref().filter(|name| !name.is_empty())
+                else {
+                    return Ok(());
+                };
+                match retained
+                    .sending_verdicts
+                    .get(&(run.id, claim.claim_id))
+                    .copied()
+                {
+                    Some(RetainedSendVerdict::Taken) => {
+                        let tx = self
+                            .db
+                            .transaction_with_behavior(TransactionBehavior::Immediate)
+                            .map_err(|error| error.to_string())?;
+                        if !claim_matches_in(&tx, run.id, &claim, ClaimStage::SendingRetained)? {
+                            return Ok(());
+                        }
+                        tx.execute(
+                            "UPDATE agent_runs
+                             SET request = CASE WHEN json_valid(request)
+                                           THEN json_remove(request, '$.pre_launch_claim', '$.retained_send_attempt')
+                                           ELSE request END
+                             WHERE id = ?1",
+                            [run.id.to_string()],
+                        )
+                        .map_err(|error| error.to_string())?;
+                        tx.commit().map_err(|error| error.to_string())?;
+                    }
+                    Some(RetainedSendVerdict::Pending) | None => {}
+                    Some(RetainedSendVerdict::Untaken) => {
+                        if run_is_retained || claim.boot_id != current_proof.boot_id {
+                            return Ok(());
+                        }
+                        let tx = self
+                            .db
+                            .transaction_with_behavior(TransactionBehavior::Immediate)
+                            .map_err(|error| error.to_string())?;
+                        let current_run = read_agent_run(&tx, run.id)?;
+                        let current_agent = read_agent(&tx, run.agent)?;
+                        if current_run.state != State::Accepted
+                            || current_run.revision != claim.revision
+                            || current_run.started_ms.is_some()
+                            || current_run.provider_key.is_some()
+                            || current_agent.closed
+                            || !is_live_agent(&tx, current_agent.id)?
+                            || continuation_forgone(&tx, current_run.id)?
+                            || holds::waits_for_newer(&tx, current_run.id)?
+                            || !claim_matches_in(
+                                &tx,
+                                current_run.id,
+                                &claim,
+                                ClaimStage::SendingRetained,
+                            )?
+                        {
+                            return Ok(());
+                        }
+                        let Some(bound) = current_agent.session.as_ref() else {
+                            return Ok(());
+                        };
+                        if claim.session_id != Some(bound.id())
+                            || retained.returning.contains(&bound.id())
+                        {
+                            return Ok(());
+                        }
+                        let has_launch: bool = tx
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM agent_launches WHERE agent = ?1)",
+                                [current_agent.id.to_string()],
+                                |row| row.get(0),
+                            )
+                            .map_err(|error| error.to_string())?;
+                        if has_launch {
+                            return Ok(());
+                        }
+                        let prior_proof = claim.proof();
+                        let adopted_matches = retained.adopted_chats.iter().any(|adopted| {
+                            adopted.actor == Some(expected_actor)
+                                && (adopted.session.same_process(bound)
+                                    || (adopted.session.id() == bound.id()
+                                        && matches!(
+                                            (&adopted.session, bound),
+                                            (HostedSession::Chat(a), HostedSession::Chat(b))
+                                                if a.proof.as_ref() == Some(current_proof)
+                                                    && b.proof.as_ref() == Some(&prior_proof)
+                                                    && a.launch.provider == b.launch.provider
+                                                    && a.launch.recipe.starts_the_same(&b.launch.recipe)
+                                        )))
+                        });
+                        if !adopted_matches {
+                            return Ok(());
+                        }
+                        let attempt = RetainedSendAttempt {
+                            actor_instance: expected_actor,
+                            once_name: once_name.to_owned(),
+                        };
+                        take_back_for_retained_retry_in(&tx, current_run, &attempt)?;
+                        tx.commit().map_err(|error| error.to_string())?;
+                    }
+                }
             }
         }
         Ok(())
@@ -6333,6 +7026,106 @@ pub(in crate::host) struct Retained {
     pub(in crate::host) occupied_sessions: BTreeSet<TerminalId>,
     /// Whether the holder directories were scanned without I/O error.
     pub(in crate::host) holder_scan_ok: bool,
+    /// Pending `native_actor_ownerships` actor UUIDs whose uninstalled helper
+    /// and provider were proved gone, so an unstarted launch can clear them.
+    pub(in crate::host) abandoned_pending_actors: BTreeSet<Uuid>,
+    /// Verdicts from surviving `takes_once` helpers for prior-incarnation
+    /// [`ClaimStage::SendingRetained`] claims, keyed by `(run, claim_id)`.
+    pub(in crate::host) sending_verdicts: BTreeMap<(RunId, Uuid), RetainedSendVerdict>,
+}
+
+fn retained_send_attempt_in(
+    db: &Connection,
+    run: RunId,
+) -> Result<Option<RetainedSendAttempt>, String> {
+    let row: Option<(bool, Option<String>, Option<String>)> = db
+        .query_row(
+            "SELECT json_valid(request),
+                    CASE WHEN json_valid(request) THEN json_type(request, '$.retained_send_attempt') END,
+                    CASE WHEN json_valid(request) THEN json_extract(request, '$.retained_send_attempt') END
+             FROM agent_runs WHERE id = ?1",
+            [run.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    let Some((valid, kind, raw)) = row else {
+        return Ok(None);
+    };
+    if !valid {
+        return Err("Stored agent request JSON is invalid".into());
+    }
+    match kind.as_deref() {
+        None => Ok(None),
+        Some("object") => {
+            let raw = raw.ok_or_else(|| "Missing retained_send_attempt payload".to_string())?;
+            let attempt: RetainedSendAttempt = decode(&raw)?;
+            if attempt.once_name.is_empty() {
+                return Err("Stored retained_send_attempt has empty once_name".into());
+            }
+            Ok(Some(attempt))
+        }
+        Some(other) => Err(format!("Invalid retained_send_attempt JSON type: {other}")),
+    }
+}
+
+/// Whether `run` carries a `$.retained_send_attempt` sidecar, a
+/// [`ClaimStage::SendingRetained`] claim, or unreadable request/claim JSON,
+/// meaning a prior retained-helper send may still arrive late and its mailbox
+/// message must not be returned to `pending`.
+fn has_unconfirmed_retained_send_in(db: &Connection, run: RunId) -> Result<bool, ExecutionError> {
+    let unconfirmed: Option<bool> = db
+        .query_row(
+            "SELECT CASE WHEN NOT json_valid(request) THEN 1
+                         WHEN json_type(request, '$.retained_send_attempt') IS NOT NULL THEN 1
+                         WHEN json_extract(request, '$.pre_launch_claim.stage') = 'sending_retained' THEN 1
+                         WHEN json_type(request, '$.pre_launch_claim') IS NOT NULL
+                              AND json_type(request, '$.pre_launch_claim') != 'object' THEN 1
+                         ELSE 0 END
+             FROM agent_runs WHERE id = ?1",
+            [run.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(unconfirmed.unwrap_or(false))
+}
+
+/// Extracts the `(actor_instance, once_name)` guard from a run's
+/// `$.pre_launch_claim` (when [`ClaimStage::SendingRetained`]) or
+/// `$.retained_send_attempt` sidecar.
+fn unconfirmed_retained_attempt_in(
+    db: &Connection,
+    run: RunId,
+) -> Result<Option<RetainedSendAttempt>, String> {
+    let raw_claim: Option<String> = db
+        .query_row(
+            "SELECT CASE WHEN json_valid(request)
+                              AND json_type(request, '$.pre_launch_claim') = 'object'
+                         THEN json_extract(request, '$.pre_launch_claim') END
+             FROM agent_runs WHERE id = ?1",
+            [run.to_string()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?
+        .flatten();
+    if let Some(raw_claim) = raw_claim {
+        let claim: PreLaunchClaim = decode(&raw_claim)?;
+        if claim.stage == ClaimStage::SendingRetained {
+            let actor_instance = claim
+                .actor_instance
+                .ok_or_else(|| "SendingRetained claim missing actor_instance".to_string())?;
+            let once_name = claim
+                .once_name
+                .filter(|name| !name.is_empty())
+                .ok_or_else(|| "SendingRetained claim missing once_name".to_string())?;
+            return Ok(Some(RetainedSendAttempt {
+                actor_instance,
+                once_name,
+            }));
+        }
+    }
+    retained_send_attempt_in(db, run)
 }
 
 fn claim_matches_in(
@@ -6342,6 +7135,11 @@ fn claim_matches_in(
     expected_stage: ClaimStage,
 ) -> Result<bool, String> {
     if !claim.has_valid_proof() || claim.stage != expected_stage {
+        return Ok(false);
+    }
+    if expected_stage == ClaimStage::SendingRetained
+        && (claim.actor_instance.is_none() || claim.once_name.as_deref().is_none_or(str::is_empty))
+    {
         return Ok(false);
     }
     let row: Option<(String, u64, bool, Option<String>)> = db
@@ -6374,7 +7172,9 @@ fn claim_matches_in(
         && stored.matches_proof(&claim.proof())
         && stored.revision == claim.revision
         && stored.stage == expected_stage
-        && stored.session_id == claim.session_id)
+        && stored.session_id == claim.session_id
+        && stored.actor_instance == claim.actor_instance
+        && stored.once_name == claim.once_name)
 }
 
 pub(super) fn run_matches_expected_in(
@@ -6515,6 +7315,7 @@ fn apply_run_update(
     settler: Settler,
 ) -> Result<Run, ExecutionError> {
     let id = run.id;
+    let was_accepted = run.state == State::Accepted;
     match update {
         Update::Started { provider_key } => {
             run.provider_key = Some(provider_key);
@@ -6599,17 +7400,24 @@ fn apply_run_update(
                 && !forgone
                 && requeues_unstarted(tx, &run)?
             {
-                return take_back_in(tx, run, false);
+                if has_unconfirmed_retained_send_in(tx, id)? {
+                    if let Ok(Some(attempt)) = unconfirmed_retained_attempt_in(tx, id) {
+                        return take_back_for_retained_retry_in(tx, run, &attempt);
+                    }
+                } else {
+                    return take_back_in(tx, run, false);
+                }
             }
             // A run that fails or is cancelled before its provider started
             // the turn never gave the provider its prompt, when that is
             // proved. An interrupted one may have, so its message stays given,
             // as does one whose provider started its turn before an update
-            // stopped it.
+            // stopped it or whose prior retained-helper send may still arrive.
             if run.state == State::Accepted
                 && run.provider_key.is_none()
                 && matches!(state, State::Failed | State::Cancelled)
                 && (settler != Settler::Close || run_is_unsent(tx, id)?)
+                && !has_unconfirmed_retained_send_in(tx, id)?
             {
                 let returned = super::mailbox::return_run_message_in(tx, id)?;
                 if returned && result.diagnostic.as_deref() == Some(UNVERIFIED_BEHIND) {
@@ -6714,15 +7522,29 @@ fn apply_run_update(
         .revision
         .checked_add(1)
         .ok_or("Agent run revision exhausted")?;
+    let interrupted_before_send = was_accepted
+        && run.state == State::Interrupted
+        && run.started_ms.is_none()
+        && run.provider_key.is_none();
     tx.execute(
         "UPDATE agent_runs SET state = ?2, revision = ?3, record = ?4,
-             request = CASE WHEN json_valid(request) THEN json_remove(request, '$.pre_launch_claim') ELSE request END
+             request = CASE WHEN json_valid(request) THEN
+                 CASE WHEN ?5 AND json_type(request, '$.pre_launch_claim') = 'object'
+                      THEN json_set(
+                          json_remove(request, '$.pre_launch_claim', '$.retained_send_attempt'),
+                          '$.prompt_unsent',
+                          json('true')
+                      )
+                      ELSE json_remove(request, '$.pre_launch_claim', '$.retained_send_attempt')
+                 END
+             ELSE request END
          WHERE id = ?1",
         params![
             id.to_string(),
             state_key(run.state),
             run.revision,
-            run_over_stored(tx, &run)?
+            run_over_stored(tx, &run)?,
+            interrupted_before_send,
         ],
     )?;
     super::automation_attention::stage(tx, &run)?;
@@ -6731,6 +7553,20 @@ fn apply_run_update(
         [],
     )?;
     Ok(run)
+}
+
+/// Whether `run` ended `Interrupted` while it still held a pre-send
+/// [`PreLaunchClaim`], proving its prompt was never handed to a provider.
+/// Kept beside the request, where older builds ignore it.
+pub(super) fn interrupted_before_send(db: &Connection, run: RunId) -> Result<bool, String> {
+    db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM agent_runs
+         WHERE id = ?1 AND state = 'interrupted'
+           AND json_valid(request)
+           AND json_type(request, '$.prompt_unsent') = 'true')",
+    )
+    .and_then(|mut query| query.query_row([run.to_string()], |row| row.get(0)))
+    .map_err(|error| error.to_string())
 }
 
 /// Whether `current` is `accepted` with only its provider-confirmed first

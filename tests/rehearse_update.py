@@ -4724,5 +4724,63 @@ class ChangesDuringUpdate(unittest.TestCase):
                 self.assertIn(message, stderr.getvalue())
 
 
+class DarwinRehearsalShell(unittest.TestCase):
+    def test_darwin_feed_install_stop_and_desktop_refusal(self):
+        with tempfile.TemporaryDirectory(prefix="ru-mac-", dir="/var/tmp") as temporary:
+            base = Path(temporary)
+            fake_bin = base / "fake-bin"
+            fake_bin.mkdir()
+            uname = fake_bin / "uname"
+            uname.write_text("#!/bin/sh\necho Darwin\n")
+            uname.chmod(0o755)
+            env = {k: v for k, v in os.environ.items() if k not in AUTHORITY}
+            env["PATH"] = f"{fake_bin}:{env.get('PATH', '/usr/bin:/bin')}"
+            env["CAGENTS_PYTHON"] = sys.executable
+            root = base / "r"
+
+            def run_rehearse(*args):
+                return subprocess.run(
+                    [str(SCRIPT), "--root", str(root), *args],
+                    env=env, capture_output=True, text=True, timeout=HANG_GUARD,
+                )
+
+            for cmd in (("desktop", "start"), ("wm", "msg"), ("drive", "observe")):
+                res = run_rehearse(*cmd)
+                self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+                self.assertIn("unsupported on macOS", res.stderr)
+
+            res = run_rehearse("init")
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+            feed = base / "feed"
+            rel = feed / "download/v0.2.20"
+            rel.mkdir(parents=True)
+            (feed / "latest").mkdir()
+            (feed / "latest/download").symlink_to("../download/v0.2.20")
+            (rel / "release-metadata-2.json").write_text('{"version":"0.2.20"}\n')
+            (rel / "cagents-0.2.20-aarch64-apple-darwin.tar.gz").write_bytes(b"archive")
+            (rel / "SHA256SUMS-macos").write_text("0" * 64 + "  install-macos.sh\n")
+            res = run_rehearse("feed", str(feed))
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+            installer = rel / "install-macos.sh"
+            probe = base / "install-env.txt"
+            installer.write_text(
+                f'printf "ARCHIVE=%s\\nCHECKSUMS=%s\\nREPO=%s\\nPATH=%s\\n" '
+                f'"$CAGENTS_ARCHIVE" "$CAGENTS_CHECKSUMS" "${{CAGENTS_REPOSITORY:-}}" "$PATH" > "{probe}"\n'
+            )
+            installer.chmod(0o755)
+            res = run_rehearse("install", str(rel), "0.2.20", str(installer))
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            recorded = dict(line.split("=", 1) for line in probe.read_text().splitlines())
+            self.assertTrue(recorded["ARCHIVE"].endswith("cagents-0.2.20-aarch64-apple-darwin.tar.gz"))
+            self.assertTrue(recorded["CHECKSUMS"].endswith("SHA256SUMS-macos"))
+            self.assertEqual(recorded["REPO"], "CarsonBurke/cagents")
+            self.assertIn("/opt/homebrew/bin", recorded["PATH"].split(":"))
+
+            res = run_rehearse("stop")
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

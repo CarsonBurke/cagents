@@ -72,6 +72,16 @@ pub(super) fn delete_landed(
     if default.is_some_and(|default| crate::repository::is_ref_of_branch(&default, branch)) {
         return Err(format!("{branch} is the default branch"));
     }
+    // On platforms without registered HEAD fencing for forced deletion, delete
+    // natively when Git can prove the branch is merged into its upstream or
+    // HEAD, and fall through to the fenced forced path only for unmerged (for
+    // example squash-merged) branches.
+    #[cfg(not(target_os = "linux"))]
+    match delete_branch_checked_at(repository, branch, false, head, cancellation) {
+        Ok(()) => return Ok(()),
+        Err(BranchDeleteFailure::Unmerged(_)) => {}
+        Err(failure) => return Err(failure.to_string()),
+    }
     // A squash-merged branch is not merged as far as Git can tell; the caller
     // has proof that its work landed, at exactly this commit.
     delete_branch_checked_at(repository, branch, true, head, cancellation)

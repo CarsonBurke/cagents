@@ -13,9 +13,10 @@ use crate::terminal_ipc::named::{
     CandidateItemsReply, CandidateList, CandidateRevision, ChatAccountRoute, ChatAnswerPending,
     ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatContinueOn, ChatFind, ChatFindReply,
     ChatLatest, ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatOwnWindow,
-    ChatPendingRequests, ChatPendingRequestsReply, ChatReopens, ChatRunningCommands,
-    ChatRunningCommandsReply, ChatSent, ChatSentReply, ChatSettle, ChatStop, ChatStopReply,
-    ChatUnfinished, ChatUnfinishedReply, ChatWaitingWork, ChatWaitingWorkReply, CheckoutChannel,
+    ChatPendingRequests, ChatPendingRequestsReply, ChatReopens, ChatRequestTime, ChatRequestTimes,
+    ChatRequestTimesReply, ChatRunningCommands, ChatRunningCommandsReply, ChatSent, ChatSentReply,
+    ChatSettle, ChatStop, ChatStopReply, ChatUnfinished, ChatUnfinishedReply, ChatWaitingWork,
+    ChatWaitingWorkReply, CheckoutChannel, DaemonShutdownWaiting, DaemonShutdownWaitingReply,
     HostedChat, InterruptAgent, LimitWaitChange, LimitWaits, MergePullRequest,
     MergePullRequestReply, MobileSession, MobileSessions, MobileSessionsV2, NamedEnvelope,
     Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
@@ -238,6 +239,17 @@ fn dispatch(
         Some(crate::device_trust::RelayStatuses::CAPABILITY) => {
             device::relay_statuses(host, client_id, frame, proof)
         }
+        Some(DaemonShutdownWaiting::CAPABILITY) => {
+            let DaemonShutdownWaiting = payload::<DaemonShutdownWaiting>(frame)?;
+            reply::<DaemonShutdownWaiting>(
+                frame,
+                proof,
+                DaemonShutdownWaitingReply {
+                    waiting: host.lifecycle().shutdown_waiting(),
+                },
+                Vec::new(),
+            )
+        }
         Some(crate::device_trust::Sessions::CAPABILITY) => {
             device::sessions(host, client_id, frame, proof)
         }
@@ -268,6 +280,9 @@ fn dispatch(
         Some(ChatFind::CAPABILITY) => chats::find(host, client_id, frame, proof),
         Some(ChatOwnWindow::CAPABILITY) => chats::own_window(host, client_id, frame, proof),
         Some(HostedChat::CAPABILITY) => chats::hosted(host, client_id, frame, proof),
+        Some(terminals::EndCodexForChat::CAPABILITY) => {
+            terminals::end_codex_for_chat(host, client_id, frame, proof)
+        }
         Some(ChatStop::CAPABILITY) => chats::stop(host, client_id, frame, proof),
         Some(ChatAccountRoute::CAPABILITY) => {
             accounts::route_chat(host, client_id, stream, frame, proof)
@@ -371,6 +386,9 @@ fn dispatch(
         Some(crate::work::PlanClearing::CAPABILITY) => {
             worktrees::plan_clearing(host, client_id, frame, proof)
         }
+        Some(crate::work::RemovalBlocker::CAPABILITY) => {
+            worktrees::removal_blocker(host, client_id, frame, proof)
+        }
         Some(WorkFetch::CAPABILITY) => worktrees::fetch(host, client_id, frame, proof),
         Some(device_service::file_upload::TerminalFilePart::CAPABILITY) => {
             device::receive_terminal_file(host, client_id, frame, proof)
@@ -391,6 +409,7 @@ fn dispatch(
         Some(ChatPendingRequests::CAPABILITY) => {
             chats::pending_requests(host, client_id, stream, frame, proof)
         }
+        Some(ChatRequestTimes::CAPABILITY) => chats::request_times(host, client_id, frame, proof),
         Some(ArtifactShow::CAPABILITY) => agents::show_artifact_page(host, frame, proof),
         Some(crate::mobile::access::Request::CAPABILITY) => {
             device::phone_access(host, client_id, frame, proof)
@@ -645,6 +664,7 @@ fn reopen_observed_project(
 /// request.
 fn needs(frame: &NamedEnvelope, capability: Option<Capability>) -> Needs {
     match capability {
+        Some(DaemonShutdownWaiting::CAPABILITY) => Needs::Nothing,
         Some(AttachCheckedTerminal::CAPABILITY) => payload::<AttachCheckedTerminal>(frame)
             .map_or(Needs::Nothing, |attach| {
                 Needs::Session(Kind::Terminal, attach.terminal_id)

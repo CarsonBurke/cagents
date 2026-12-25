@@ -51,6 +51,18 @@ pub struct Script {
     pub outbox_ack: u64,
     /// The latest turn's count, and the outcome sequence it started after.
     pub attention_turn: Option<(u64, u64)>,
+    /// The helper is of a version that predates `takes_once`.
+    pub predates_takes_once: bool,
+    /// Names settled as taken on the scripted helper.
+    pub taken_names: Vec<String>,
+    /// Names still admitted and awaiting settlement on the scripted helper.
+    pub pending_names: Vec<String>,
+    /// When set, `"taken_or_pending"` returns this error.
+    pub fail_taken_or_pending: Option<String>,
+    /// Names carried by each `"input"` request, in arrival order.
+    pub input_names_received: Vec<Vec<String>>,
+    /// Number of `"input"` requests accepted (excluding `ALREADY_TAKEN` refusals).
+    pub inputs_executed: usize,
     /// Every method the daemon called, in order.
     pub calls: Vec<String>,
     changed: u64,
@@ -236,6 +248,9 @@ fn answer(template: &Resident, script: &mut Script, request: Invocation) -> Resu
             }
             resident.delegation_restrictions =
                 (!script.predates_restrictions).then(|| script.delegation_restrictions.clone());
+            if script.predates_takes_once {
+                resident.takes_once = false;
+            }
             resident.outbox_ack = script.outbox_ack;
             resident.attention_turn = script.attention_turn;
             resident.outbox_latest = script
@@ -245,7 +260,63 @@ fn answer(template: &Resident, script: &mut Script, request: Invocation) -> Resu
             Ok(serde_json::to_value(Some(resident)).unwrap())
         }
         "snapshot" => Ok(serde_json::to_value(&script.snapshot).unwrap()),
-        "recognize_sources" | "preserve" => Ok(Value::Null),
+        "recognize_sources" | "preserve" | "retire_acknowledged_inputs" => Ok(Value::Null),
+        "taken_or_pending" => {
+            if let Some(error) = &script.fail_taken_or_pending {
+                return Err(error.clone());
+            }
+            let (names,): (Vec<String>,) = serde_json::from_value(request.args).unwrap();
+            let taken: Vec<String> = names
+                .iter()
+                .filter(|name| script.taken_names.contains(name))
+                .cloned()
+                .collect();
+            let pending: Vec<String> = names
+                .into_iter()
+                .filter(|name| script.pending_names.contains(name))
+                .collect();
+            Ok(serde_json::to_value((taken, pending)).unwrap())
+        }
+        "input" => {
+            let (identity, payload): (InputIdentity, Value) =
+                serde_json::from_value(request.args).unwrap();
+            let parsed = serde_json::from_value::<InputPayload>(payload)
+                .map_err(|error| error.to_string())?;
+            let (names, inner) = match parsed {
+                InputPayload::Once { names, input } => (names, *input),
+                other => (Vec::new(), other),
+            };
+            script.input_names_received.push(names.clone());
+            if names.iter().any(|name| {
+                script.taken_names.contains(name) || script.pending_names.contains(name)
+            }) {
+                let receipt = InputReceipt {
+                    identity,
+                    state: InputState::Acknowledged(Err(ALREADY_TAKEN.into())),
+                };
+                return Ok(serde_json::to_value(receipt).unwrap());
+            }
+            let run = match &inner {
+                InputPayload::Command { run, .. } | InputPayload::Mailbox { run, .. } => *run,
+                _ => None,
+            };
+            for name in names {
+                if !script.taken_names.contains(&name) {
+                    script.taken_names.push(name);
+                }
+            }
+            if let Some(run) = run
+                && !script.retained_runs.contains(&run)
+            {
+                script.retained_runs.push(run);
+            }
+            script.inputs_executed += 1;
+            let receipt = InputReceipt {
+                identity,
+                state: InputState::Acknowledged(Ok(())),
+            };
+            Ok(serde_json::to_value(receipt).unwrap())
+        }
         "outbox_unacked" => Ok(serde_json::to_value(&script.outbox).unwrap()),
         "ack_outbox" => {
             let (through,): (u64,) = serde_json::from_value(request.args).unwrap();

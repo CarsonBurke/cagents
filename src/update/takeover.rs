@@ -18,6 +18,8 @@
 
 use super::installed::{DAEMON_BINARY, UI_BINARY};
 use super::*;
+#[cfg(target_os = "linux")]
+use crate::instance::{WindowDisplay, WindowDisplays};
 use crate::{
     agent::Provider,
     chat::{
@@ -26,14 +28,17 @@ use crate::{
     },
     daemon::{RuntimePaths, lease_handoff::LeaseHandoff, standby::Parked},
     install_guard::CurrentExchange,
-    instance::{UiUpdateGuard, WindowDisplay, WindowDisplays},
+    instance::UiUpdateGuard,
     model::TerminalId,
     pinned_process::PinnedProcess,
 };
+#[cfg(target_os = "linux")]
 use std::collections::BTreeSet;
 
+#[cfg(target_os = "linux")]
 mod package;
 
+#[cfg(target_os = "linux")]
 pub use package::{
     PACKAGE_UPGRADE_LIMIT, finish_package_upgrade, package_upgrade_waits, run_package_upgrade,
 };
@@ -60,6 +65,7 @@ const STORE_GROWTH: u64 = 8 << 20;
 /// Finishes the update `job_id` in place of the installed version's worker,
 /// which waits for the installer that runs this. False leaves the update to
 /// that worker.
+#[cfg(target_os = "linux")]
 pub fn take_over(job_id: &str) -> Result<bool, UpdateError> {
     let candidate = locate(&crate::process::current_executable()?)?;
     let state = state_dir(&candidate.prefix)?;
@@ -84,7 +90,6 @@ pub fn take_over(job_id: &str) -> Result<bool, UpdateError> {
         let recorded = read_job(&state)
             .is_ok_and(|saved| saved.is_some_and(|it| it.id == job.id && it.phase == job.phase));
         if !recorded && !replaced {
-            forget(job_id);
             return result.map(|()| true);
         }
     }
@@ -466,6 +471,7 @@ impl EndedChat {
 }
 
 /// The update worker above this process.
+#[cfg(target_os = "linux")]
 fn waiting_worker(job_id: &str) -> io::Result<Option<PinnedProcess>> {
     let mut pid = std::os::unix::process::parent_id();
     for _ in 0..8 {
@@ -489,6 +495,7 @@ fn waiting_worker(job_id: &str) -> io::Result<Option<PinnedProcess>> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Fence {
     /// The worker that waits for this process holds it too.
+    #[cfg(target_os = "linux")]
     Inherited,
     Acquired,
 }
@@ -508,6 +515,7 @@ pub(super) fn replace(
         return Ok(None);
     };
     let guard = match fence {
+        #[cfg(target_os = "linux")]
         Fence::Inherited => UiUpdateGuard::from_inherited(UPDATE_GUARD_WAIT),
         Fence::Acquired => UiUpdateGuard::acquire_waiting(UPDATE_GUARD_WAIT),
     };
@@ -522,6 +530,7 @@ pub(super) fn replace(
     let service = match Service::new(kept) {
         Ok(service) => service,
         Err(error) => {
+            #[cfg(target_os = "linux")]
             if fence == Fence::Inherited {
                 guard.leave_launch_fence_with_successor();
             }
@@ -534,9 +543,13 @@ pub(super) fn replace(
         candidate,
         previous,
         service,
+        #[cfg(target_os = "linux")]
         opens_on: BTreeSet::new(),
+        #[cfg(not(target_os = "linux"))]
+        probed_window: false,
     };
     if !resumed && let Err(error) = takeover.try_window(&mut guard) {
+        #[cfg(target_os = "linux")]
         if fence == Fence::Inherited {
             guard.leave_launch_fence_with_successor();
         }
@@ -551,6 +564,7 @@ pub(super) fn replace(
             Err(error) if !resumed => {
                 declined(&error);
                 forget(&takeover.job.id);
+                #[cfg(target_os = "linux")]
                 if fence == Fence::Inherited {
                     guard.leave_launch_fence_with_successor();
                 }
@@ -733,7 +747,11 @@ struct Takeover<'a> {
     previous: PathBuf,
     service: Service,
     /// Where the new version has opened a window.
+    #[cfg(target_os = "linux")]
     opens_on: BTreeSet<WindowDisplay>,
+    /// Whether the new version has opened a window.
+    #[cfg(not(target_os = "linux"))]
+    probed_window: bool,
 }
 
 impl Takeover<'_> {
@@ -755,31 +773,51 @@ impl Takeover<'_> {
     /// That changes nothing yet, so messages go on meanwhile: the running
     /// version takes none while the launch fence is held.
     fn try_window(&mut self, guard: &mut UiUpdateGuard) -> Result<(), UpdateError> {
-        guard.capture_window_displays()?;
-        if guard.window_displays().is_some() {
-            let guard = &*guard;
-            guard.while_free(FENCE_WAIT, || self.open_window(guard))?;
+        #[cfg(target_os = "linux")]
+        {
+            guard.capture_window_displays()?;
+            if guard.window_displays().is_some() {
+                let guard = &*guard;
+                guard.while_free(FENCE_WAIT, || self.open_window(guard))?;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        if guard.has_running_windows()? {
+            guard.while_free(FENCE_WAIT, || self.open_window())?;
         }
         Ok(())
     }
 
-    fn open_window(&mut self, guard: &UiUpdateGuard) -> Result<(), UpdateError> {
+    fn open_window(
+        &mut self,
+        #[cfg(target_os = "linux")] guard: &UiUpdateGuard,
+    ) -> Result<(), UpdateError> {
         let root = &self.candidate.version_root;
+        #[cfg(target_os = "linux")]
         let displays = guard.window_displays();
         let cancellation = CancellationToken::for_job(self.state, &self.job.id)?;
         windows::verify_candidate(
             self.state,
             self.job,
+            #[cfg(target_os = "linux")]
             displays.is_some(),
+            #[cfg(not(target_os = "linux"))]
+            true,
             &cancellation,
             || installed::stamp(root)?.open_ui(root),
+            #[cfg(target_os = "linux")]
             displays,
         )?;
+        #[cfg(target_os = "linux")]
         self.opens_on.extend(
             displays
                 .into_iter()
                 .flat_map(|it| it.slots.values().cloned()),
         );
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.probed_window = true;
+        }
         Ok(())
     }
 
@@ -794,6 +832,8 @@ impl Takeover<'_> {
         let prefix = &self.candidate.prefix;
         let stamp = installed::stamp(root)?;
         let standby = Parked::launch(&self.daemon(), stamp.daemon_inode(), guard, None)?;
+        #[cfg(target_os = "macos")]
+        super::ready_plan::require_no_activation()?;
         let selection = if served_version_root(self.candidate)? == *root {
             None
         } else {
@@ -811,6 +851,7 @@ impl Takeover<'_> {
     fn close_windows(&mut self, guard: &mut UiUpdateGuard) -> Result<(), UpdateError> {
         // An earlier run may have closed some already.
         let closed = windows::slots_to_reopen_in(self.state)?;
+        #[cfg(target_os = "linux")]
         if closed.is_empty() {
             guard.capture_window_displays()?;
             let elsewhere =
@@ -820,6 +861,10 @@ impl Takeover<'_> {
             }
         } else {
             windows::restore_displays(guard, self.state, self.job, &closed)?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        if closed.is_empty() && !self.probed_window && guard.has_running_windows()? {
+            self.open_window()?;
         }
         if !guard.has_running_windows()? {
             return Ok(());
@@ -837,8 +882,16 @@ impl Takeover<'_> {
             |_, _| Ok(()),
         )?;
         if closed.is_empty() {
+            #[cfg(target_os = "linux")]
             let displays = guard.window_displays().cloned();
-            windows::remember_slots(self.state, self.job, prepared, None, displays)?;
+            windows::remember_slots(
+                self.state,
+                self.job,
+                prepared,
+                None,
+                #[cfg(target_os = "linux")]
+                displays,
+            )?;
         }
         confirmation::check_cancelled(self.state, self.job)?;
         guard.close_remaining_prepared_windows(CLOSE_WAIT)?;
@@ -894,15 +947,24 @@ impl Takeover<'_> {
     }
 
     fn finish(self, guard: UiUpdateGuard) -> Completion {
-        let published =
-            installed::publish_selection(None, self.candidate).and_then(|staged| match staged {
-                true => Ok(()),
-                false => installed::publish_local_editor_launchers(self.candidate),
-            });
-        if let Err(error) = published {
-            eprintln!("Could not publish the editor's launchers: {error}");
+        #[cfg(target_os = "linux")]
+        {
+            let published =
+                installed::publish_selection(None, self.candidate).and_then(
+                    |staged| match staged {
+                        true => Ok(()),
+                        false => installed::publish_local_editor_launchers(self.candidate),
+                    },
+                );
+            if let Err(error) = published {
+                eprintln!("Could not publish the editor's launchers: {error}");
+            }
+            installed::refresh_selected_editor_mime_database(self.candidate);
         }
-        installed::refresh_selected_editor_mime_database(self.candidate);
+        #[cfg(not(target_os = "linux"))]
+        if let Err(error) = installed::publish_selection(None, self.candidate) {
+            eprintln!("Could not finish publishing the selected version: {error}");
+        }
         let pane_notes = self.reopen(guard, &self.candidate.version_root);
         self.job.in_flight = self.interrupted();
         Completion {
@@ -917,6 +979,7 @@ impl Takeover<'_> {
         let ui = root.join("bin").join(UI_BINARY);
         guard.set_fallback_executable(ui.clone());
         let reopened = windows::slots_to_reopen_in(self.state).and_then(|slots| {
+            #[cfg(target_os = "linux")]
             windows::restore_displays(&mut guard, self.state, self.job, &slots)?;
             Ok(guard.relaunch_missing_windows_with_notes(&slots, &ui)?)
         });
@@ -967,6 +1030,7 @@ impl Takeover<'_> {
             UpdatePhase::Installing,
             &format!("Starting cagents {old} again"),
         );
+        let _ = self.service.kept.forget_partial();
         let back = self.start_previous(&guard, &reason);
         let reason = first_line(&reason);
         let windows = self
@@ -1118,6 +1182,7 @@ impl Kept {
         self.directory.join("stores")
     }
 
+    #[cfg(target_os = "linux")]
     fn forget_stores(&self) -> io::Result<()> {
         optional(fs::remove_dir_all(self.stores())).map(drop)
     }
@@ -1136,14 +1201,8 @@ impl Kept {
         create_directory(&partial)?;
         for name in STORES {
             let size = optional(fs::metadata(self.data.join(name)))?.map_or(0, |file| file.len());
-            let size = libc::off_t::try_from(size.saturating_add(STORE_GROWTH))
-                .map_err(io::Error::other)?;
             let copy = Self::open_copy(&partial.join(name))?;
-            // SAFETY: the descriptor stays open during the call.
-            match unsafe { libc::posix_fallocate(copy.as_raw_fd(), 0, size) } {
-                0 => {}
-                error => return Err(io::Error::from_raw_os_error(error)),
-            }
+            reserve_file(&copy, size.saturating_add(STORE_GROWTH))?;
         }
         Ok(())
     }
@@ -1244,6 +1303,44 @@ impl Kept {
         }
         optional(fs::remove_dir_all(&self.directory)).map(drop)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn reserve_file(file: &File, size: u64) -> io::Result<()> {
+    let size = libc::off_t::try_from(size).map_err(io::Error::other)?;
+    // SAFETY: the descriptor stays open during the call.
+    match unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, size) } {
+        0 => Ok(()),
+        error => Err(io::Error::from_raw_os_error(error)),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn reserve_file(file: &File, size: u64) -> io::Result<()> {
+    let current = file.metadata()?.len();
+    let needed = size.saturating_sub(current);
+    if needed == 0 {
+        return Ok(());
+    }
+    let length = libc::off_t::try_from(needed).map_err(io::Error::other)?;
+    let mut store = libc::fstore_t {
+        fst_flags: libc::F_ALLOCATECONTIG | libc::F_ALLOCATEALL,
+        fst_posmode: libc::F_PEOFPOSMODE,
+        fst_offset: 0,
+        fst_length: length,
+        fst_bytesalloc: 0,
+    };
+    // SAFETY: the descriptor is live, and the kernel reads and writes one
+    // `fstore_t` through the pointer.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &mut store) } == -1 {
+        store.fst_flags = libc::F_ALLOCATEALL;
+        store.fst_bytesalloc = 0;
+        // SAFETY: same live descriptor and initialized `fstore_t`.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &mut store) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    file.set_len(size)
 }
 
 fn in_plain_words(error: io::Error) -> UpdateError {
