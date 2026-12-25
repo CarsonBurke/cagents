@@ -388,6 +388,14 @@ impl Submissions {
         self.queued.retain(|queued| queued.id != id);
     }
 
+    /// Whether a message waits for `turn`, which Codex says it started.
+    pub(super) fn start_awaited(&self, turn: &str) -> bool {
+        self.turn
+            .taken
+            .iter()
+            .any(|sent| sent.starts && sent.turn.as_deref() == Some(turn))
+    }
+
     /// Whether only a listing of the queue asked for from now on can say what
     /// the turn was given.
     pub(super) fn turn_started(&mut self, turn: &str) -> bool {
@@ -1014,6 +1022,57 @@ mod tests {
             );
             assert!(codex.submissions.turn.taken.is_empty());
             assert!(codex.submissions.unanswered.is_empty());
+        }
+    }
+
+    /// The turn of a message Codex answered early is shown at work, can be
+    /// stopped, and says when it ends.
+    #[test]
+    fn a_turn_named_before_it_began_is_the_one_under_way() {
+        for answered in 0..3 {
+            let mut codex = working(true);
+            ended(&mut codex, "completed", json!([]));
+            let next = send(&mut codex, "next", PromptMode::Send);
+            for (at, (method, status)) in [
+                ("turn/started", "inProgress"),
+                ("turn/completed", "completed"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if answered == at {
+                    starts(&mut codex, &next, "turn-3");
+                }
+                turn_is(&mut codex, method, "turn-2", status);
+            }
+            if answered == 2 {
+                starts(&mut codex, &next, "turn-3");
+            }
+            turn_is(&mut codex, "turn/started", "turn-3", "inProgress");
+            assert_eq!(codex.turn(), Some("turn-3"), "answered at {answered}");
+            let stop = codex.command(Command::Interrupt).unwrap();
+            assert!(
+                stop.writes.iter().any(|frame| {
+                    frame["method"] == "turn/interrupt" && frame["params"]["turnId"] == "turn-3"
+                }),
+                "answered at {answered}"
+            );
+            let end = codex
+                .receive(
+                    json!({"method":"turn/completed","params":{"threadId":"thread-exact",
+                    "turn":{"id":"turn-3","status":"interrupted","items":[]}}}),
+                )
+                .unwrap();
+            assert!(!end.suppress_current_notification);
+            assert!(
+                end.events.iter().any(|event| matches!(
+                    event,
+                    Event::TurnFinished { key, .. }
+                        if key.as_deref() == Some("codex:thread-exact:turn-3")
+                )),
+                "answered at {answered}"
+            );
+            assert!(codex.turn().is_none());
         }
     }
 
