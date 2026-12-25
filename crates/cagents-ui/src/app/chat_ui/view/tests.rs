@@ -5879,6 +5879,36 @@ fn a_conversation_opened_for_the_first_time_shows_its_messages_together() {
     assert!(!shown.contains("Reading paragraph 0079"), "{shown}");
 }
 
+/// A chat that opens waits for no answer that is still being written, but one
+/// that opens at its end does: the answer can be longer than the pane.
+#[test]
+fn a_chat_left_at_its_end_waits_for_the_answer_that_is_being_written() {
+    let mut reader = NativeReader::new(&[]);
+    reader.publish(|snapshot| {
+        snapshot.items = vec![
+            Arc::new(said("asked", chat::Role::User, "Read it to me")),
+            Arc::new(cold_rich()),
+        ];
+    });
+    // Only now, as such an answer is prepared in the same update if it can be.
+    Arc::make_mut(&mut reader.runtime_mut().snapshot).busy = true;
+    assert!(reader.runtime().cache["cold-rich"].placeholder);
+    let memory = &reader.runtime().scroll_memory;
+    memory.request_edge(None, scroll::Edge::End);
+    assert!(memory.unread(None));
+
+    let mut frame = reader.fresh_frame();
+    redraw_at(&mut frame, std::time::Instant::now());
+    let waiting = reader_says(&frame);
+    assert!(!waiting.contains("Read it to me"), "{waiting}");
+    drop(frame);
+
+    reader.drain();
+    reader.lay_out();
+    let reading = reader.runtime().scroll_memory.reading(None).unwrap();
+    assert!(reading.at_end);
+}
+
 #[test]
 fn an_answer_that_arrives_while_read_hides_nothing() {
     let mut reader = NativeReader::new(&[said("asked", chat::Role::User, "Read it to me")]);
@@ -17633,6 +17663,7 @@ fn what_others_sent_names_its_sender_and_can_only_be_removed() {
         (For::Usage, "Waiting for usage"),
         (For::Access, "Waiting. The agent can't take work now"),
         (For::Slot, "Waiting for an agent slot"),
+        (For::Newer, "Waiting for a cagents update"),
     ] {
         runtime.waiting_work = waiting_work::Waiting::of(vec![crate::chat::waiting_work::Entry {
             waits,
@@ -19518,7 +19549,8 @@ fn the_step_in_hand_spins_only_while_the_agent_works_on_it() {
     assert_eq!(PlanMarker::of(Done, false), PlanMarker::Check);
     assert_eq!(PlanMarker::of(Active, true), PlanMarker::Spinner);
     assert_eq!(PlanMarker::of(Active, false), PlanMarker::Pointer);
-    assert_eq!(PlanMarker::of(Pending, true), PlanMarker::None);
+    assert_eq!(PlanMarker::of(Pending, true), PlanMarker::Ring);
+    assert_eq!(PlanMarker::of(Pending, false), PlanMarker::Ring);
 
     let mut snapshot = chat::Snapshot::default();
     assert!(!snapshot.works_on_plan(), "an idle agent works on nothing");
@@ -19578,6 +19610,58 @@ fn the_plan_card_heads_its_steps_with_how_many_are_done() {
     assert!(
         a11y_labels.iter().any(|label| label == "1 of 3 steps done"),
         "expected accessible progress label in {a11y_labels:?}"
+    );
+}
+
+#[test]
+fn a_pending_plan_step_centers_its_ring_in_the_marker_column() {
+    use chat::PlanState::{Active, Done, Pending};
+    use cosmic::iced::advanced::Layout;
+
+    let plan = [
+        plan_step("Reproduce with 50 concurrent requests", Done),
+        plan_step("Hold the token behind the refresh lock", Active),
+        plan_step("Run the focused auth tests", Pending),
+    ];
+    let mut card = plan_card(&plan, false);
+    let renderer = crate::app::tests::headless_renderer();
+    let (_tree, node) = laid_out(&mut card, &renderer, iced::Size::new(520.0, 1000.0));
+    let card_layout = Layout::new(&node);
+    let body_col = card_layout.children().next().expect("card column");
+    let scrollable = body_col.children().nth(1).expect("steps scrollable");
+    let steps_col = scrollable.children().next().expect("steps column");
+    let rows: Vec<_> = steps_col.children().collect();
+    assert_eq!(rows.len(), 3);
+
+    let text_x: Vec<f32> = rows
+        .iter()
+        .map(|row| row.children().nth(1).expect("step text").bounds().x)
+        .collect();
+    assert!((text_x[0] - text_x[1]).abs() < 0.5);
+    assert!((text_x[1] - text_x[2]).abs() < 0.5);
+
+    let pending_slot = rows[2].children().next().expect("pending marker slot");
+    let slot_bounds = pending_slot.bounds();
+    let ring_bounds = pending_slot
+        .children()
+        .next()
+        .expect("pending ring")
+        .bounds();
+    assert!((slot_bounds.width - PLAN_MARKER).abs() < 0.5);
+    assert!((slot_bounds.height - design::LINE_BODY).abs() < 0.5);
+    assert!((ring_bounds.width - PENDING_RING).abs() < 0.5);
+    assert!((ring_bounds.height - PENDING_RING).abs() < 0.5);
+    assert!(
+        (ring_bounds.center_x() - slot_bounds.center_x()).abs() < 0.5,
+        "ring center_x {} vs slot center_x {}",
+        ring_bounds.center_x(),
+        slot_bounds.center_x(),
+    );
+    assert!(
+        (ring_bounds.center_y() - slot_bounds.center_y()).abs() < 0.5,
+        "ring center_y {} vs slot center_y {}",
+        ring_bounds.center_y(),
+        slot_bounds.center_y(),
     );
 }
 

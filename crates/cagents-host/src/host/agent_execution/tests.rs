@@ -4975,7 +4975,7 @@ fn codex_upgrade_relaunch(relaunch: CodexUpgradeRelaunch) {
                 let thread =
                     json!({"id":THREAD,"canAcceptDirectInput":true,"status":{"type":"idle"}});
                 let result = match method.as_str() {
-                    // A version outside VERIFIED_CODEX_VERSIONS, as in production.
+                    // Not a version a holder keeps its server for.
                     "initialize" => {
                         json!({"userAgent":"codex/0.166.0", "codexHome":server_root.join("home/.codex")})
                     }
@@ -15031,23 +15031,34 @@ fn answer_fields_resolve_exact_ids_and_unique_short_headers() {
     let error = resolve_answer_fields(&ambiguous, vec![answer("Style", "Brief")]).unwrap_err();
     assert_eq!(
         error,
-        "Request fw-qreq-1 has multiple fields labeled Style; use the full field key: \"Which header style?\", \"Which footer style?\""
+        "Request fw-qreq-1 has multiple fields labeled Style; use the full field key: 'Which header style?', 'Which footer style?'"
     );
     let error = resolve_answer_fields(&ambiguous, vec![answer("style", "Brief")]).unwrap_err();
     assert_eq!(
         error,
-        "Request fw-qreq-1 has multiple fields labeled style; use the full field key: \"Which header style?\", \"Which footer style?\""
+        "Request fw-qreq-1 has multiple fields labeled style; use the full field key: 'Which header style?', 'Which footer style?'"
     );
     // Unknown field on a request with duplicate headers names the full keys, not the ambiguous label.
     let error = resolve_answer_fields(&ambiguous, vec![answer("Other", "x")]).unwrap_err();
     assert_eq!(
         error,
-        "Request fw-qreq-1 has no field Other; accepted fields: \"Which header style?\", \"Which footer style?\""
+        "Request fw-qreq-1 has no field Other; accepted fields: 'Which header style?', 'Which footer style?'"
     );
     // Full keys still succeed even when headers collide.
     assert_eq!(
         resolve_answer_fields(&ambiguous, vec![answer("Which header style?", "Brief")]).unwrap(),
         vec![answer("Which header style?", "Brief")]
+    );
+
+    // Keys with apostrophes or shell metacharacters are shell-quoted so they can be pasted.
+    let metachars = chat::Request {
+        fields: vec![field("What's the $target?", "")],
+        ..request.clone()
+    };
+    let error = resolve_answer_fields(&metachars, vec![answer("Other", "x")]).unwrap_err();
+    assert_eq!(
+        error,
+        "Request fw-qreq-1 has no field Other; accepted field: 'What'\\''s the $target?'"
     );
 
     // Exact field.id always takes precedence over another field's label.

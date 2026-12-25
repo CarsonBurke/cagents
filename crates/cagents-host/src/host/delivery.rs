@@ -8,8 +8,8 @@ use crate::{
     model::{HostSessionProof, TerminalId},
     terminal_ipc::{
         EncodedFrame, FrameCodec, FrameError, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode,
-        ServerEnvelope, ServerEnvelopeRef, ServerMessage, ServerResponse,
-        capabilities::Capabilities, named::NamedEnvelope,
+        ServerEnvelope, ServerEnvelopeRef, ServerMessage, ServerResponse, capabilities::Trailer,
+        named::NamedEnvelope,
     },
 };
 
@@ -57,7 +57,7 @@ pub(crate) struct Outbound {
 #[derive(Debug)]
 enum Encoding {
     Baseline,
-    Hello(Capabilities, Option<crate::device::DeviceId>),
+    Hello(Trailer),
     Named(Box<NamedEnvelope>),
 }
 
@@ -125,8 +125,13 @@ impl Outbound {
 
     /// This message as `client` receives it: in its envelope version, with a
     /// reply it cannot decode replaced by a refusal. A notification it cannot
-    /// decode is withheld.
+    /// decode is withheld. The reply to a named request reads the same in every
+    /// protocol, and answers in the version it was asked in.
     fn for_older(mut self, client: OlderClient) -> Option<Self> {
+        if let Encoding::Named(reply) = &self.encoding {
+            debug_assert_eq!(reply.version, client.protocol);
+            return Some(self);
+        }
         // Older peers must be checked against the actual response variant.
         // Only this upgrade compatibility path needs to decode a relay payload.
         if let Some(bytes) = self.encoded_response.take() {
@@ -135,7 +140,7 @@ impl Outbound {
                 Err(_) => ServerMessage::Error(client.refusal()),
             });
         }
-        if matches!(self.encoding, Encoding::Named(_)) || !client.admits_message(self.message()) {
+        if !client.admits_message(self.message()) {
             self.request_id?;
             tracing::debug!(
                 protocol = client.protocol,
@@ -174,12 +179,9 @@ impl Outbound {
         }
     }
 
-    pub(crate) fn with_hello(
-        mut self,
-        answer: Option<(Capabilities, Option<crate::device::DeviceId>)>,
-    ) -> Self {
-        if let Some((capabilities, device_id)) = answer {
-            self.encoding = Encoding::Hello(capabilities, device_id);
+    pub(crate) fn with_hello(mut self, answer: Option<Trailer>) -> Self {
+        if let Some(answer) = answer {
+            self.encoding = Encoding::Hello(answer);
         }
         self
     }
@@ -204,8 +206,8 @@ impl Outbound {
         codec: &mut FrameCodec,
         writer: &mut impl io::Write,
     ) -> Result<(), String> {
-        let result = if let Encoding::Hello(capabilities, device_id) = self.encoding {
-            codec.write(writer, &capabilities.with_device_id(self.wire(), device_id))
+        let result = if let Encoding::Hello(trailer) = self.encoding {
+            codec.write(writer, &trailer.with_frame(self.wire()))
         } else if let Encoding::Named(reply) = &self.encoding {
             codec.write(writer, &reply.wire())
         } else if let Payload::Shared(publication) = &self.payload
@@ -590,6 +592,8 @@ struct QueueState {
     discarded: VecDeque<Outbound>,
     close_after_drain: bool,
     aborted: bool,
+    /// Nothing is queued any more, while the connection stays open.
+    mute: bool,
 }
 
 impl QueueState {
@@ -668,6 +672,13 @@ impl DeliveryQueue {
         let _ = self.older.set(client);
     }
 
+    /// Sends nothing more by itself, for a client that asks in words of any
+    /// version and can't read this protocol's messages. The connection closes
+    /// with the queue, as every other does.
+    pub(crate) fn mute(&self) {
+        self.lock().mute = true;
+    }
+
     /// Enqueues a message without allowing a slow client to apply backpressure
     /// to a terminal worker. Redraw edges and chat activity for the same
     /// session and full Work board publications are collapsed to the newest
@@ -685,7 +696,7 @@ impl DeliveryQueue {
     pub(crate) fn push(&self, message: impl Into<Outbound>) -> Result<(), DeliveryError> {
         let message = message.into();
         let mut state = self.lock();
-        if state.aborted || state.close_after_drain {
+        if state.aborted || state.close_after_drain || state.mute {
             return Err(DeliveryError::Closed);
         }
         let backlog = state.backlog();
@@ -1252,6 +1263,45 @@ mod tests {
             delivered[2].message(),
             ServerMessage::Redraw { generation: 9, .. }
         ));
+    }
+
+    #[test]
+    fn a_named_reply_reaches_an_older_client_as_it_was_asked_for() {
+        use crate::terminal_ipc::{
+            MAX_FRAME_BYTES,
+            capabilities::Capability,
+            named::{Frame, WorkspaceSequenceReply},
+        };
+        let queue = DeliveryQueue::new(1, 4);
+        queue.speak_older(OlderClient::knowing(7, 7, 2));
+        let reply = NamedEnvelope::new(
+            7,
+            3,
+            redraw(TerminalId::new(), 0).proof,
+            Capability::WorkspaceSequenceNamed,
+            WorkspaceSequenceReply {
+                identity: uuid::Uuid::nil(),
+                sequence: 9,
+            },
+        )
+        .unwrap();
+        queue.push(Outbound::named(reply)).unwrap();
+        queue.close_after_drain();
+        let mut bytes = Vec::new();
+        queue
+            .pop()
+            .unwrap()
+            .write(&mut FrameCodec::new(MAX_FRAME_BYTES), &mut bytes)
+            .unwrap();
+        let Some(Frame::Named(reply)) = FrameCodec::new(MAX_FRAME_BYTES)
+            .read_decoding(&mut bytes.as_slice(), Frame::<ServerEnvelope>::decode)
+            .unwrap()
+        else {
+            panic!("a request made by name is answered by name");
+        };
+        assert_eq!((reply.version, reply.request_id), (7, 3));
+        let sequence: WorkspaceSequenceReply = reply.decode_payload().unwrap();
+        assert_eq!(sequence.sequence, 9);
     }
 
     /// What the daemon writes to a CLI from before `ToolStatus::Waiting` is

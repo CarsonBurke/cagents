@@ -1810,15 +1810,15 @@ fn files_section_parts<'a>(
             key: filter_key.clone(),
             query,
         });
-        if !state.files_query().is_empty() {
-            filter = filter.trailing_icon(crate::ui_controls::field::clear(
-                SidebarAction::FilesQueryChanged {
-                    key: key.clone(),
-                    query: String::new(),
-                },
-            ));
-        }
     }
+    let filter = crate::ui_controls::field::clearable(
+        filter,
+        state.files_query(),
+        (!modal_open).then(|| SidebarAction::FilesQueryChanged {
+            key: key.clone(),
+            query: String::new(),
+        }),
+    );
     let folded = fold(state.files_query().trim());
     // File browsing is always a tree: the flat list exists only for
     // diff/change review. A text filter still flattens to matching files.
@@ -1995,7 +1995,7 @@ fn files_section_parts<'a>(
         })),
     ]);
     FilesParts {
-        filter: state.worktree_view.files_filter_open.then(|| filter.into()),
+        filter: state.worktree_view.files_filter_open.then_some(filter),
         notice: notice.map(|notice| {
             design::caption(notice)
                 .wrapping(cosmic::iced::widget::text::Wrapping::Word)
@@ -2528,13 +2528,10 @@ fn operation_banner<'a>(
         .as_deref()
         .filter(|subject| *subject != "detached HEAD");
     let mut title = match (operation.kind, subject) {
-        (OperationKind::Merge, _) => "Merge in progress".to_owned(),
         (OperationKind::Rebase, Some(subject)) => format!("Rebasing {subject}"),
-        (OperationKind::Rebase, None) => "Rebase in progress".to_owned(),
         (OperationKind::CherryPick, Some(subject)) => format!("Cherry-picking “{subject}”"),
-        (OperationKind::CherryPick, None) => "Cherry-pick in progress".to_owned(),
         (OperationKind::Revert, Some(subject)) => format!("Reverting “{subject}”"),
-        (OperationKind::Revert, None) => "Revert in progress".to_owned(),
+        (kind, _) => kind.in_progress().to_owned(),
     };
     if let Some((step, steps)) = operation.progress {
         title.push_str(&format!(" · step {step} of {steps}"));

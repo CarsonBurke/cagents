@@ -225,15 +225,7 @@ impl Registry {
         &self,
         agent: AgentId,
     ) -> Result<Option<ConsoleRelaunch>, String> {
-        let intent = stored(
-            &self.db,
-            "SELECT record FROM console_relaunches WHERE agent=?1",
-            &agent.to_string(),
-        )?;
-        if intent.as_ref().is_some_and(|intent| intent.agent != agent) {
-            return Err("Console replacement key changed its agent".into());
-        }
-        Ok(intent)
+        agent_console_relaunch_in(&self.db, agent)
     }
 
     /// The caller has already proved the original holder's exact close receipt.
@@ -342,4 +334,19 @@ impl Registry {
         }
         self.replace_console_relaunch(before, after)
     }
+}
+
+pub(super) fn agent_console_relaunch_in(
+    db: &Connection,
+    agent: AgentId,
+) -> Result<Option<ConsoleRelaunch>, String> {
+    let intent = stored(
+        db,
+        "SELECT record FROM console_relaunches WHERE agent=?1",
+        &agent.to_string(),
+    )?;
+    if intent.as_ref().is_some_and(|intent| intent.agent != agent) {
+        return Err("Console replacement key changed its agent".into());
+    }
+    Ok(intent)
 }

@@ -2128,13 +2128,57 @@ fn dismissing_a_candidate_and_going_back_before_the_daemon_answers_updates_the_l
 }
 
 #[test]
-fn opening_a_channel_and_going_back_before_the_daemon_answers_still_opens_it() {
+fn opening_a_channel_on_the_current_page_opens_it_but_a_late_reply_after_back_does_not() {
     let first = candidate(1, "First", 200);
     let second = candidate(2, "Second", 100);
     let channel_id = ChannelId::from_uuid(uuid::Uuid::from_u128(42));
     let mut with_channel = first.clone();
     with_channel.channel = Some(channel_id);
 
+    // Staying on the candidate page that asked opens the channel when the
+    // daemon answers, updates both page and list, and refreshes them.
+    let mut state = listed(vec![first.clone(), second.clone()]);
+    state.open_page(first.id);
+    let current_visit = state.page_visit().expect("a page is open");
+    let ask_effects = state.update(Action::Page(page::Action::OpenChannel));
+    assert!(
+        matches!(
+            ask_effects.as_slice(),
+            [Effect::Page(page::Effect::EnsureChannel(id))] if *id == first.id
+        ),
+        "{ask_effects:?}"
+    );
+    let effects = state.update(Action::Answer(
+        current_visit,
+        page::Action::ChannelReady(Ok(Box::new(with_channel.clone()))),
+    ));
+    let [
+        Effect::Page(page::Effect::Show { .. }),
+        Effect::Page(page::Effect::OpenChannel(opened)),
+        Effect::List(..),
+    ] = effects.as_slice()
+    else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(*opened, channel_id);
+    assert_eq!(
+        state
+            .page()
+            .and_then(Page::candidate)
+            .and_then(|c| c.channel),
+        Some(channel_id)
+    );
+    assert_eq!(
+        state
+            .candidates()
+            .iter()
+            .find(|c| c.id == first.id)
+            .and_then(|c| c.channel),
+        Some(channel_id)
+    );
+
+    // After pressing Back, a late ChannelReady updates the list and cancels
+    // stale reads without emitting OpenChannel to pull focus away.
     let mut state = listed(vec![first.clone(), second.clone()]);
     let stale_effects = state.update(Action::Refresh);
     let [Effect::List(stale_ticket, _)] = stale_effects[..] else {
@@ -2148,14 +2192,9 @@ fn opening_a_channel_and_going_back_before_the_daemon_answers_still_opens_it() {
         left,
         page::Action::ChannelReady(Ok(Box::new(with_channel.clone()))),
     ));
-    let [
-        Effect::Page(page::Effect::OpenChannel(opened)),
-        Effect::List(fresh_ticket, _),
-    ] = effects[..]
-    else {
+    let [Effect::List(fresh_ticket, _)] = effects[..] else {
         panic!("{effects:?}");
     };
-    assert_eq!(opened, channel_id);
     assert_ne!(fresh_ticket, stale_ticket);
     assert_eq!(
         state
@@ -2197,9 +2236,42 @@ fn opening_a_channel_and_going_back_before_the_daemon_answers_still_opens_it() {
         "{effects:?}"
     );
 
-    // Reopening the same candidate before the channel answer arrives updates
-    // the reopened page and the list, opens the channel, and cancels stale
-    // in-flight List and Show reads so neither can clear the channel.
+    // Switching to a different candidate after Back also updates the list
+    // without emitting OpenChannel or touching the other open page.
+    let mut state = listed(vec![first.clone(), second.clone()]);
+    state.open_page(first.id);
+    let left = state.page_visit().expect("a page is open");
+    state.update(Action::Back);
+    state.open_page(second.id);
+    let effects = state.update(Action::Answer(
+        left,
+        page::Action::ChannelReady(Ok(Box::new(with_channel.clone()))),
+    ));
+    assert!(
+        matches!(effects.as_slice(), [Effect::List(..)]),
+        "{effects:?}"
+    );
+    assert_eq!(
+        state
+            .candidates()
+            .iter()
+            .find(|c| c.id == first.id)
+            .and_then(|c| c.channel),
+        Some(channel_id)
+    );
+    assert_eq!(state.page().map(Page::id), Some(second.id));
+    assert_eq!(
+        state
+            .page()
+            .and_then(Page::candidate)
+            .and_then(|c| c.channel),
+        None
+    );
+
+    // Reopening the same candidate before the departed channel answer arrives
+    // updates the reopened page and the list, cancels stale in-flight List and
+    // Show reads so neither can clear the channel, and does not auto-open the
+    // channel from the left visit.
     let mut state = listed(vec![first.clone(), second.clone()]);
     let stale_list_effects = state.update(Action::Refresh);
     let [Effect::List(stale_list_ticket, _)] = stale_list_effects[..] else {
@@ -2229,13 +2301,11 @@ fn opening_a_channel_and_going_back_before_the_daemon_answers_still_opens_it() {
             ticket: fresh_page_ticket,
             ..
         }),
-        Effect::Page(page::Effect::OpenChannel(opened)),
         Effect::List(fresh_list_ticket, _),
     ] = effects.as_slice()
     else {
         panic!("{effects:?}");
     };
-    assert_eq!(*opened, channel_id);
     assert_ne!(*fresh_page_ticket, stale_page_ticket);
     assert_ne!(*fresh_list_ticket, stale_list_ticket);
     assert_eq!(
@@ -2375,9 +2445,12 @@ fn a_review_sent_keeps_drafts_written_meanwhile_and_the_one_being_edited() {
     draft(&mut state, 3, "Rename this");
     let review = sent(&state.update(Action::Page(page::Action::SendReview)));
     // While the review is on its way: another comment, and an edit of the
-    // draft being sent, still open when the review lands.
+    // draft being sent, still open with new text when the review lands.
     draft(&mut state, 7, "And this");
     state.update(Action::Page(page::Action::EditDraft(0)));
+    state.update(Action::Page(page::Action::Draft(
+        text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new("Please: ".into()))),
+    )));
     state.update(Action::Page(page::Action::Sent(
         review.id,
         Ok(FeedbackReceipt {
@@ -2408,8 +2481,101 @@ fn a_review_sent_keeps_drafts_written_meanwhile_and_the_one_being_edited() {
     state.update(Action::Page(page::Action::SaveDraft));
     assert_eq!(
         lines(&state),
-        [(7, "And this".to_owned()), (3, "Rename this".to_owned())]
+        [
+            (7, "And this".to_owned()),
+            (3, "Please: Rename this".to_owned())
+        ]
     );
+}
+
+#[test]
+fn send_review_button_counts_saved_drafts_and_open_editor_without_double_counting() {
+    let mut state = page_on(candidate(1, "Fix", 100), Vec::new());
+    state.set_local(true);
+    state.update(Action::Page(page::Action::Tab(PageTab::Files)));
+    state.update(Action::Page(page::Action::Compared(Ok(Arc::new(
+        one_changed_file(),
+    )))));
+    let send_review_labels = |state: &mut State, tab: PageTab| {
+        state.update(Action::Page(page::Action::Tab(tab)));
+        let work = work_ui::State::default();
+        crate::ui_controls::accessibility_probe::control_bounds(
+            state.view(&work, false, &crate::daemon_health::State::Responsive),
+            900.0,
+        )
+        .into_iter()
+        .filter_map(|(name, _)| name.starts_with("Send review").then_some(name))
+        .collect::<Vec<_>>()
+    };
+    let paste = |state: &mut State, text: &str| {
+        state.update(Action::Page(page::Action::Draft(
+            text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(text.into()))),
+        )));
+    };
+    let clear = |state: &mut State| {
+        state.update(Action::Page(page::Action::Draft(
+            text_editor::Action::SelectAll,
+        )));
+        state.update(Action::Page(page::Action::Draft(
+            text_editor::Action::Edit(text_editor::Edit::Delete),
+        )));
+    };
+
+    assert!(send_review_labels(&mut state, PageTab::Files).is_empty());
+    assert!(send_review_labels(&mut state, PageTab::Conversation).is_empty());
+
+    // Unsaved non-empty inline comment is counted on both tabs.
+    state.update(Action::Page(page::Action::Comment(0, 3)));
+    paste(&mut state, "First");
+    assert_eq!(
+        send_review_labels(&mut state, PageTab::Files),
+        ["Send review (1) to the authoring agent"]
+    );
+    assert_eq!(
+        send_review_labels(&mut state, PageTab::Conversation),
+        ["Send review (1)"]
+    );
+
+    // Saving keeps the count at 1, and editing the saved draft does not double-count.
+    state.update(Action::Page(page::Action::SaveDraft));
+    state.update(Action::Page(page::Action::EditDraft(0)));
+    assert_eq!(
+        send_review_labels(&mut state, PageTab::Files),
+        ["Send review (1) to the authoring agent"]
+    );
+    assert_eq!(
+        send_review_labels(&mut state, PageTab::Conversation),
+        ["Send review (1)"]
+    );
+
+    // Opening a new unsaved comment alongside the saved draft counts both.
+    state.update(Action::Page(page::Action::Comment(0, 7)));
+    paste(&mut state, "Second");
+    assert_eq!(
+        send_review_labels(&mut state, PageTab::Files),
+        ["Send review (2) to the authoring agent"]
+    );
+    assert_eq!(
+        send_review_labels(&mut state, PageTab::Conversation),
+        ["Send review (2)"]
+    );
+
+    // Clearing the unsaved comment leaves only the saved draft counted.
+    clear(&mut state);
+    assert_eq!(
+        send_review_labels(&mut state, PageTab::Files),
+        ["Send review (1) to the authoring agent"]
+    );
+    assert_eq!(
+        send_review_labels(&mut state, PageTab::Conversation),
+        ["Send review (1)"]
+    );
+
+    // Clearing the only saved draft hides the button.
+    state.update(Action::Page(page::Action::EditDraft(0)));
+    clear(&mut state);
+    assert!(send_review_labels(&mut state, PageTab::Files).is_empty());
+    assert!(send_review_labels(&mut state, PageTab::Conversation).is_empty());
 }
 
 #[test]

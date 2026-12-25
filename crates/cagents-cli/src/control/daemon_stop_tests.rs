@@ -289,3 +289,15 @@ fn pin_failure_still_requests_shutdown_without_claiming_completion() {
         assert!(peer.child.try_wait().unwrap().is_none());
     }
 }
+
+#[test]
+fn stop_wait_notice_is_suppressed_under_json_even_on_a_terminal() {
+    let timeout = Duration::from_secs(30);
+    assert_eq!(stop_wait_notice(false, true, timeout), None);
+    assert_eq!(stop_wait_notice(false, false, timeout), None);
+    assert_eq!(stop_wait_notice(true, false, timeout), None);
+    assert_eq!(
+        stop_wait_notice(true, true, timeout).as_deref(),
+        Some("Shutdown accepted; waiting up to 30 seconds for the background service to exit…")
+    );
+}

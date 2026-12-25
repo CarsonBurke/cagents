@@ -257,7 +257,7 @@ impl Runtime {
             let heading = self.cut_off_heading(&cut_off);
             return Some((
                 Cause::CutOff,
-                Some(format!("{heading}. It continues by itself.")),
+                Some(format!("{heading}. {}", cut_off.goes_on())),
             ));
         }
         if !self.rested() {
@@ -633,11 +633,14 @@ mod tests {
             distinct: true,
             sending: crate::model::MessageSending {
                 key,
-                service: Some(crate::model::HostSessionProof {
-                    host_session_id: "first-host".into(),
-                    boot_id: "first".into(),
-                    host_incarnation: "first-incarnation".into(),
-                }),
+                service: Some(
+                    crate::model::HostSessionProof {
+                        host_session_id: "first-host".into(),
+                        boot_id: "first".into(),
+                        host_incarnation: "first-incarnation".into(),
+                    }
+                    .into(),
+                ),
                 lost: false,
             },
             earlier: Vec::new(),

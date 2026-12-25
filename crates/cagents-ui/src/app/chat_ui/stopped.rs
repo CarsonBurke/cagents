@@ -107,14 +107,8 @@ pub(super) enum Press {
     StartFresh,
     /// Send a first message a refusal kept, once that refusal is lifted.
     SendAgain,
-    /// Retry sending a draft's kept message after a missing-CLI failure.
-    TryDraftAgain,
     /// Start again a conversation the update stopped.
     Reopen,
-    /// Install a missing provider's CLI from Accounts.
-    Install(Provider),
-    /// Open the Accounts pane to install or inspect agents.
-    OpenAccounts,
     Close,
 }
 
@@ -125,12 +119,7 @@ impl Press {
             Self::ResumeSaved => action(Action::ResumeSaved(target)),
             Self::StartFresh => action(Action::StartFresh(target.card)),
             Self::SendAgain => action(Action::SendAgain(target)),
-            Self::TryDraftAgain => action(Action::Submit(target, PromptMode::Send)),
             Self::Reopen => action(Action::ReopenStopped(target.card)),
-            Self::Install(provider) => {
-                Message::AccountUi(crate::app::account_ui::Action::Install(provider))
-            }
-            Self::OpenAccounts => Message::AccountUi(crate::app::account_ui::Action::OpenPane),
             Self::Close => Message::CloseCard(target.card),
         }
     }
@@ -286,39 +275,6 @@ impl Runtime {
                 primary_labels: &[],
             };
         }
-        if let Some(provider) = self.missing_cli_provider() {
-            let guidance = self.error.clone().unwrap_or_else(|| {
-                format!(
-                    "{} isn't installed. Install it, then try again.",
-                    provider.label()
-                )
-            });
-            let primary = if !crate::device::is_remote() {
-                (
-                    install_provider_label(provider),
-                    Press::Install(provider),
-                    !transitioning,
-                )
-            } else {
-                ("Open Accounts", Press::OpenAccounts, !transitioning)
-            };
-            let retry_enabled = if self.is_draft() {
-                enabled && (!self.composer.text().trim().is_empty() || !self.attachments.is_empty())
-            } else {
-                self.reconnect_enabled(transitioning)
-            };
-            let retry = if self.is_draft() {
-                Press::TryDraftAgain
-            } else {
-                Press::Reconnect
-            };
-            return Stopped {
-                guidance,
-                primary: Some(primary),
-                secondary: Some(("Try again", retry, retry_enabled)),
-                primary_labels: &[],
-            };
-        }
         if saved_history {
             return Stopped {
                 guidance: match snapshot.read_only_reason.as_deref() {
@@ -362,7 +318,7 @@ impl Runtime {
                 } else if unresumable {
                     format!(
                         "{provider} stopped before the saved chat loaded. {}",
-                        blocked_recovery::FRESH_EXPLANATION
+                        blocked_recovery::RETRY_OR_FRESH
                     )
                 } else if snapshot.provider_parked {
                     format!("{provider} paused while idle. Send a message to resume.")
@@ -394,7 +350,7 @@ impl Runtime {
             return Stopped {
                 guidance: format!(
                     "The saved chat did not load. {}",
-                    blocked_recovery::FRESH_EXPLANATION
+                    blocked_recovery::RETRY_OR_FRESH
                 ),
                 primary: Some(("Try again", Press::Reconnect, enabled)),
                 secondary: Some(("Start a new chat", Press::StartFresh, enabled)),
@@ -918,13 +874,6 @@ impl Runtime {
         }
     }
 
-    fn press_message(&self, press: Press) -> Message {
-        match press {
-            Press::TryDraftAgain => action(self.submit_action(PromptMode::Send, false)),
-            other => other.message(self.target),
-        }
-    }
-
     /// Controls shown above the composer when starting this chat failed
     /// because its agent CLI wasn't found: never claims the chat "isn't
     /// connected" or offers a looping Reconnect.
@@ -1044,7 +993,7 @@ impl Runtime {
             .map(|(label, pressed, enabled)| {
                 crate::ui_controls::button::quiet(label)
                     .keep_room_for(stopped.primary_labels.iter().copied())
-                    .on_press_maybe(enabled.then(|| self.press_message(pressed)))
+                    .on_press_maybe(enabled.then(|| pressed.message(self.target)))
                     .into()
             })
             .collect();
@@ -1086,14 +1035,14 @@ impl Runtime {
                     crate::ui_controls::button::secondary(label)
                 }
                 .keep_room_for(primary_labels.iter().copied())
-                .on_press_maybe(enabled.then(|| self.press_message(pressed)))
+                .on_press_maybe(enabled.then(|| pressed.message(self.target)))
                 .into(),
             );
         }
         if let Some((label, pressed, enabled)) = secondary {
             controls.push(
                 crate::ui_controls::button::secondary(label)
-                    .on_press_maybe(enabled.then(|| self.press_message(pressed)))
+                    .on_press_maybe(enabled.then(|| pressed.message(self.target)))
                     .into(),
             );
         }

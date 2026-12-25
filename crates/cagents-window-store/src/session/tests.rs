@@ -232,6 +232,7 @@ fn workspace() -> WorkspaceState {
         schema_version: 1,
         id: WorkspaceId::new(),
         generation: 0,
+        carried: None,
         existence: Existence::Open,
         focused: None,
         active_worktree: None,

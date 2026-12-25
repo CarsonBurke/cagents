@@ -1681,6 +1681,10 @@ const DEVICE_SAVE_CONFLICT: &str = "The file changed on the device after it was 
 /// The same, noticed before any save.
 const NEWER_ON_DISK: &str =
     "The file has changed since this text was written. Overwriting replaces that newer version.";
+/// The same of text a window that is gone left, which can be the newer one: a
+/// power cut takes back a save the disk didn't confirm.
+const OTHER_ON_DISK: &str =
+    "The file on disk holds another version of this text. Overwriting replaces that version.";
 
 /// Why the open file can no longer be read as its buffer's text.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3202,6 +3206,8 @@ struct LeftLine {
     line: u32,
     /// Digests of that line and those after it, zero for a blank one.
     lines: [u64; 8],
+    /// Whether the row at the top was a deleted one shown above that line.
+    deleted: bool,
     /// Whether a fold hid it.
     folded: bool,
 }
@@ -3754,6 +3760,9 @@ pub struct RepositoryRuntime {
     /// A line, and column on it, asked of a file still loading, as
     /// "path:line" in quick open names one. See [`Self::go_to_line_on_open`].
     pending_line: Option<(PathBuf, usize, Option<usize>)>,
+    /// A conflicted text file opened from Source Control, waiting to land in
+    /// the editor at its first conflict marker once its buffer loads.
+    pending_conflict_open: Option<PathBuf>,
     /// A match to show in the file still loading, and whether the reader goes
     /// to it.
     pending_match: Option<(PathBuf, Box<MatchTarget>, bool)>,
