@@ -1114,6 +1114,29 @@ fn a_run_asked_to_stop_does_not_go_on_after_a_cut() {
     }
 }
 
+/// An older daemon kept no stop and no permission mode, so what was under way
+/// there doesn't go on by itself. What starts afterwards does.
+#[test]
+fn a_run_from_before_stops_were_kept_does_not_go_on_after_a_cut() {
+    let (mut registry, directory, spawn) = fixture();
+    let (run, _queued) = at_work(&mut registry, &spawn);
+    drop(registry);
+    let path = directory.path().join("model.sqlite3");
+    crate::host::model::schema::downgrade(&path, 65).unwrap();
+    let mut registry = Registry::at(&path).unwrap();
+    assert_eq!(registry.agent_run(run).unwrap().state, State::Running);
+    let other = Submit {
+        idempotency_key: "another".into(),
+        ..spawn
+    };
+    let (later, _source) = agent_in_a_turn(&mut registry, &other);
+    registry.interrupt_unproven_agent_runs(6).unwrap();
+    let ended = registry.agent_run(run).unwrap();
+    assert_eq!(ended.state, State::Interrupted);
+    assert!(!registry.agent_run_was_cut_off(run).unwrap());
+    assert!(registry.agent_run_was_cut_off(later.run.id).unwrap());
+}
+
 /// An older daemon would send a cut off run on as one a limit stopped.
 #[test]
 fn downgrading_interrupts_a_cut_off_run_and_keeps_a_held_one() {
