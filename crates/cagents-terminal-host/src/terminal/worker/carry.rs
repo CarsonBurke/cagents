@@ -84,8 +84,7 @@ fn draw(
         Screen::Alternate => {
             // Entered the way the program entered it, which on the new
             // terminal saves the primary screen's cursor for the program's
-            // exit to restore, and leaves the cursor where the alternate
-            // screen's content starts. Entering it again is then a no-op.
+            // exit to restore. Entering it again is then a no-op.
             let mode = if terminal.mode(Mode::ALT_SCREEN_SAVE)? {
                 1049
             } else if terminal.mode(Mode::ALT_SCREEN)? {
@@ -95,7 +94,7 @@ fn draw(
             };
             let shape = cursor_shape(terminal)?;
             let mut alternate = format!("\x1b[?{mode}h").into_bytes();
-            alternate.extend_from_slice(HOME);
+            alternate.extend_from_slice(UNTOUCHED);
             alternate.extend_from_slice(shape);
             alternate.extend_from_slice(&active(terminal)?);
             terminal.vt_write(format!("\x1b[?{mode}l").as_bytes());
@@ -239,6 +238,11 @@ enum Rows {
 
 const RESET: &[u8] = b"\x1b[0m";
 const HOME: &[u8] = b"\x1b[H";
+/// Undoes what an alternate screen takes over from the primary one drawn
+/// before it, so that its rows land where they were and look as they did.
+/// Restoring a cursor that this screen never saved gives it a new one, at the
+/// top left; the margins and the scrolling region belong to both screens.
+const UNTOUCHED: &[u8] = b"\x1b8\x1b[?69l\x1b[r";
 /// The most that saving the cursor somewhere takes.
 const SAVED_CURSOR: usize = b"\x1b[65535;65535H\x1b7\x1b[H".len();
 const NEWLINE: &[u8] = b"\r\n";
@@ -665,6 +669,29 @@ mod tests {
         // Quitting shows the primary screen, cursor and all, as it was.
         assert_carried(output, b"\x1b[?1049l typed");
         assert_carried(b"$ less\x1b[?47h\x1b[Hpage", b"\x1b[?47l");
+    }
+
+    #[test]
+    fn an_alternate_screen_is_drawn_as_if_nothing_came_before_it() {
+        // tmux keeps its region set, which leaves out the status line.
+        let output = b"$ tmux\x1b[?1049ha\r\nb\r\nc\r\nstatus\x1b[1;3r\x1b[2;2H";
+        assert_carried(output, b"");
+        assert_carried(output, b"\x1b[3;1H\r\nscrolled");
+        assert_carried(output, b"\x1b[r\x1b[?1049l typed");
+        assert_carried(b"\x1b[?1049ha\r\nb\r\nc\r\nd\x1b[2;3r\x1b[?6h", b"top");
+        assert_carried(
+            b"\x1b[?1049ha\r\nb\r\nc\r\nd\x1b[?69h\x1b[3;9s",
+            b"wraps here",
+        );
+        assert_carried(b"$ \x1b[?1047ha\r\nb\r\nc\r\nd\x1b[1;2r", b"");
+        // The primary screen was left in red, drawing lines.
+        let output = b"\x1b[41m\x1b(0$ \x1b[?1049h\x1b[0m\x1b(Bqqq";
+        assert_carried(output, b"");
+        assert_carried(output, b"\x1b[?1049lqqq");
+        let (_, _, drawn) = carried(output, b"");
+        let mut successor = terminal();
+        successor.vt_write(&drawn);
+        assert_eq!(screen(&mut successor, 1 << 20).unwrap(), drawn);
     }
 
     #[test]

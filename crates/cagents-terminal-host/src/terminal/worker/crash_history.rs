@@ -651,8 +651,14 @@ impl Recorder {
         {
             return;
         }
+        let started = std::time::Instant::now();
         match carry::checkpoint(terminal, CHECKPOINT_SCROLLBACK, BASELINE) {
-            Ok(screen) => history.publish(self.offset, size, &screen),
+            Ok(screen) => {
+                history.publish(self.offset, size, &screen);
+                let elapsed_us = started.elapsed().as_micros();
+                let bytes = screen.len();
+                tracing::debug!(elapsed_us, bytes, "terminal history checkpoint was taken");
+            }
             Err(error) => {
                 tracing::debug!(%error, "terminal history checkpoint was skipped");
                 self.retry_at = self.offset + CHECKPOINT_INTERVAL;
