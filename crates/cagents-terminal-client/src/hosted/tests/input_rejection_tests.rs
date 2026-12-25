@@ -174,6 +174,12 @@ impl MockHost {
     }
     /// Takes the new connection as far as [`Self::begin`] does.
     fn resume(&mut self) {
+        let restored = self.resume_view();
+        assert!(restored.is_empty(), "nothing to restore: {restored:?}");
+    }
+    /// [`Self::resume`], returning what the handle restored ahead of the
+    /// terminal's visibility.
+    fn resume_view(&mut self) -> Vec<ClientRequest> {
         let connect: ClientEnvelope = read_frame(&mut self.stream).unwrap().unwrap();
         assert!(matches!(connect.request, ClientRequest::Connect { .. }));
         self.response(
@@ -186,12 +192,15 @@ impl MockHost {
         let attachment = self.request();
         assert!(matches!(attachment.request, ClientRequest::Attach { .. }));
         self.attachment = attachment.request_id;
-        let visibility = self.request();
-        assert!(matches!(
-            visibility.request,
-            ClientRequest::SetVisibility { .. }
-        ));
-        self.response(visibility.request_id, ServerResponse::Accepted);
+        let mut restored = Vec::new();
+        loop {
+            let request = self.request();
+            self.response(request.request_id, ServerResponse::Accepted);
+            if matches!(request.request, ClientRequest::SetVisibility { .. }) {
+                return restored;
+            }
+            restored.push(request.request);
+        }
     }
     fn event(&mut self, sequence: u64, event: WireTerminalEvent) {
         self.send(
@@ -587,6 +596,71 @@ fn typing_after_a_dropped_connection_is_not_sent_without_its_beginning() {
     mock.handle.input(b"seen again".to_vec()).unwrap();
     let typed = mock.request();
     assert!(matches!(typed.request, ClientRequest::Input { bytes, .. } if bytes == b"seen again"));
+    mock.stop();
+}
+
+/// The daemon forgets a view with its connection. The view is still there,
+/// and sees no change of its own to report.
+#[test]
+fn a_view_keeps_its_size_focus_and_place_across_a_dropped_connection() {
+    let size = |columns| TerminalSize {
+        columns,
+        rows: 10,
+        cell_width_px: 8,
+        cell_height_px: 16,
+    };
+    let mut mock = MockHost::begin(false);
+    let terminal_id = mock.session.id;
+    mock.attach();
+    mock.handle.resize(size(100)).unwrap();
+    mock.handle.focus(true).unwrap();
+    for _ in 0..2 {
+        let sent = mock.request();
+        mock.response(sent.request_id, ServerResponse::Accepted);
+    }
+    let mut frame = published_grid(1, "history");
+    frame.scroll = cagents::terminal::ScrollSnapshot {
+        total: 90,
+        offset: 30,
+        len: 10,
+        ..Default::default()
+    };
+    mock.send(
+        None,
+        ServerMessage::Snapshot {
+            terminal_id,
+            snapshot: TerminalSnapshot::full(&frame),
+        },
+    );
+    mock.event(1, WireTerminalEvent::Bell);
+    assert_eq!(
+        mock.handle.events().recv_timeout(Duration::from_secs(2)),
+        Ok(TerminalEvent::Bell)
+    );
+    assert_eq!(mock.handle.snapshot().scroll.offset, 30);
+
+    mock.drop_connection();
+    mock.handle.resize(size(120)).unwrap();
+    let restored = mock.resume_view();
+    assert!(
+        matches!(
+            restored.as_slice(),
+            [
+                ClientRequest::Resize { size: restored, .. },
+                ClientRequest::Scroll {
+                    scroll: TerminalScroll::Row(30),
+                    ..
+                },
+                ClientRequest::Focus { focused: true, .. },
+            ] if *restored == WireTerminalSize::from(size(100))
+        ),
+        "{restored:?}"
+    );
+    // What changed meanwhile follows, and so holds.
+    assert!(matches!(
+        mock.request().request,
+        ClientRequest::Resize { size: newer, .. } if newer == WireTerminalSize::from(size(120))
+    ));
     mock.stop();
 }
 

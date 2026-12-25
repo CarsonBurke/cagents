@@ -748,7 +748,7 @@ impl Runtime {
         if self
             .opening_attachment
             .as_ref()
-            .is_some_and(|(_, attachment)| !self.attachments.contains(attachment))
+            .is_some_and(|opening| !self.attachments.contains(&opening.attachment))
         {
             self.opening_attachment = None;
         }
@@ -1889,6 +1889,7 @@ impl Runtime {
             self.opening_attachment = None;
             self.reopening_queue_source = None;
             self.deferred_hold = false;
+            self.own_message = None;
             // A look back scheduled for restored prompts is addressed to
             // the old target, and would not find this runtime.
             self.restored_wait = None;
@@ -2003,6 +2004,7 @@ impl Runtime {
             limit_wait: Default::default(),
             limit_ways: Default::default(),
             continuing: Default::default(),
+            has_keyboard: Default::default(),
             cut_off: Default::default(),
             limit_refresh_pending: false,
             visible_limit_episode: None,
@@ -2188,6 +2190,7 @@ impl Runtime {
             scroll: view::Scroll::default(),
             history_estimate: Default::default(),
             sought: None,
+            own_message: None,
             window_held: false,
             deferred_hold: false,
             awaits_answer: None,
@@ -2238,6 +2241,7 @@ impl Runtime {
         self.scroll = view::Scroll::default();
         self.history_estimate.take();
         self.sought = None;
+        self.own_message = None;
         self.window_held = false;
         self.deferred_hold = false;
         self.observed_scroll.borrow_mut().clear();
@@ -2308,7 +2312,7 @@ impl Runtime {
                 subagents: &snapshot.subagents,
                 addresses: &self.agent_addresses,
                 settled_folds: &self.settled_folds,
-                plan_pinned: view::pinned_plan(snapshot, self.plan_turn).is_some(),
+                plan_pinned: snapshot.pinned_plan(self.plan_turn).is_some(),
                 directory: &self.session.launch.recipe.working_directory,
             },
         )
@@ -3481,7 +3485,11 @@ impl Runtime {
     pub(in crate::app) fn defer_history_hold(&mut self) {
         // When the live window already holds Latest, a wheel away from its
         // end replaces the deferred snap to the bottom.
-        if self.deferred_page == Some(HistoryNavigation::Latest) && !self.needs_latest_history() {
+        if matches!(
+            self.deferred_page,
+            Some(HistoryNavigation::Latest | HistoryNavigation::CatchUp)
+        ) && !self.needs_latest_history()
+        {
             self.deferred_page = None;
         }
         self.deferred_hold = true;
@@ -3970,6 +3978,7 @@ impl Runtime {
     /// in place of the one shown: what choosing a subagent's row changes in
     /// the chat itself, apart from resuming history navigation.
     pub(in crate::app) fn select_subagent(&mut self, selected: Option<String>) {
+        self.find_navigation.reader_moved();
         self.find_navigation.cancel_all();
         if selected != self.selected_subagent {
             self.page_previews.clear_sight();
@@ -3986,12 +3995,16 @@ impl Runtime {
             self.dirty_transcript_items.borrow_mut().mark_all();
         }
         // Paging toward a reader waiting in the main transcript's
-        // history waits while they read a subagent, and resumes
-        // once they are back there; paging at an edge they
-        // scrolled to does not.
+        // history, or left behind there, waits while they read a
+        // subagent, and resumes once they are back there; paging at an
+        // edge they scrolled to does not.
         if !matches!(
             self.deferred_page,
-            Some(HistoryNavigation::Seek | HistoryNavigation::ContinueSeek)
+            Some(
+                HistoryNavigation::Seek
+                    | HistoryNavigation::ContinueSeek
+                    | HistoryNavigation::CatchUp
+            )
         ) {
             self.deferred_page = None;
         }

@@ -1069,7 +1069,8 @@ fn list_other_checks<E: crate::repository::ProcessExecutor>(
 /// read again: what its description says, whether the same commit merges, and
 /// the list of its checks while they are that commit's and come to the same.
 /// A list that lacks some could lack the one that failed, which only the
-/// summary would then say.
+/// summary would then say, as it would what a list that doesn't show why they
+/// come to that leaves out.
 fn keep_details(found: &mut PullRequest, held: &PullRequest) {
     if found.number != held.number {
         return;
@@ -1087,6 +1088,7 @@ fn keep_details(found: &mut PullRequest, held: &PullRequest) {
         && summed.is_some()
         && summed == held.status_check_state
         && !held.has_unlisted_checks()
+        && held.lists_its_verdict()
     {
         found
             .status_check_rollup
@@ -3132,6 +3134,44 @@ mod tests {
         let mut found = with(vec![check("All checks", "FAILURE")], "a");
         keep_details(&mut found, &partial);
         assert_eq!(found.check_summaries()[0].state.0, "FAILURE");
+    }
+
+    #[test]
+    fn a_held_list_that_passes_never_stands_for_anything_else() {
+        let with = |context: &str, state: &str| {
+            let mut open = pull_request(7, "feature", "a", "OPEN", "2026-10-03T00:00:00Z");
+            open.status_check_rollup = Some(
+                serde_json::from_value(serde_json::json!([
+                    {"__typename": "StatusContext", "context": context, "state": state},
+                ]))
+                .unwrap(),
+            );
+            open
+        };
+        // GitHub said the same of the held list, also where its one check
+        // passed.
+        for (verdict, state, kept) in [
+            ("FAILURE", "SUCCESS", false),
+            ("FAILURE", "FAILURE", true),
+            ("FAILURE", "CANCELLED", true),
+            ("PENDING", "SUCCESS", false),
+            ("PENDING", "PENDING", true),
+            ("EXPECTED", "SUCCESS", false),
+        ] {
+            let mut held = with("ci", state);
+            held.status_check_state = Some(RemoteValue(verdict.into()));
+            let mut found = with("All checks", verdict);
+            keep_details(&mut found, &held);
+            assert_eq!(
+                found.status_check_rollup == held.status_check_rollup,
+                kept,
+                "{state} under {verdict}"
+            );
+            assert_ne!(
+                found.check_outcome(),
+                Some(crate::work::CheckOutcome::Passing)
+            );
+        }
     }
 
     #[test]

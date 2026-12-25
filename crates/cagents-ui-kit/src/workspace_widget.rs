@@ -667,13 +667,13 @@ pub const GLOBAL_SHORTCUT_DESCRIPTORS: &[ShortcutDescriptor] = &[
     },
     ShortcutDescriptor {
         action: GlobalShortcut::ReviewNextChange,
-        label: "Next changed hunk",
+        label: "Next change, then next file",
         repeatable: true,
         scope: ShortcutScope::Review,
     },
     ShortcutDescriptor {
         action: GlobalShortcut::ReviewPreviousChange,
-        label: "Previous changed hunk",
+        label: "Previous change, then previous file",
         repeatable: true,
         scope: ShortcutScope::Review,
     },

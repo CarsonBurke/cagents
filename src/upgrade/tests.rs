@@ -2577,7 +2577,7 @@ fn unattached_conversations_are_recorded_exactly_bounded_and_retired() {
 }
 
 #[test]
-fn abandoning_preserves_checkpoint_and_never_replaces_prior_evidence() {
+fn abandoning_again_keeps_both_checkpoints() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::open(directory.path()).unwrap();
     let first = checkpoint(directory.path());
@@ -2587,10 +2587,17 @@ fn abandoning_preserves_checkpoint_and_never_replaces_prior_evidence() {
     assert!(store.load().unwrap().is_none());
     let second = checkpoint(directory.path());
     store.save(&second).unwrap();
-    assert!(store.archive().is_err());
+    let later = store.archive().unwrap();
+    assert_ne!(later, archive);
     assert_eq!(fs::read(&archive).unwrap(), evidence);
+    assert!(store.load().unwrap().is_none());
     assert_eq!(
-        store.load().unwrap().unwrap().terminals[0].source.id,
-        second.terminals[0].source.id
+        store
+            .abandoned_checkpoints()
+            .unwrap()
+            .map(|saved| saved.unwrap().terminals[0].source.id)
+            .collect::<Vec<_>>(),
+        [first.terminals[0].source.id, second.terminals[0].source.id],
+        "the next daemon reads conversation IDs from both"
     );
 }

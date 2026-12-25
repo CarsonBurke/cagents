@@ -82,6 +82,8 @@ impl WorktreeField {
 pub struct WorktreeInputError {
     pub field: Option<WorktreeField>,
     pub message: String,
+    /// The worktree that has the branch already, where it can be opened.
+    pub existing: Option<PathBuf>,
 }
 
 impl WorktreeInputError {
@@ -89,6 +91,7 @@ impl WorktreeInputError {
         Self {
             field: Some(field),
             message: message.into(),
+            existing: None,
         }
     }
 
@@ -96,6 +99,7 @@ impl WorktreeInputError {
         Self {
             field: None,
             message: sentence(message.as_ref()),
+            existing: None,
         }
     }
 
@@ -104,6 +108,7 @@ impl WorktreeInputError {
         Self {
             field: None,
             message: punctuated(detail),
+            existing: None,
         }
     }
 
@@ -118,6 +123,10 @@ impl WorktreeInputError {
                 WorktreeField::Branch,
                 invalid_value(detail, &draft.branch, "branch name"),
             ),
+            ValidationError::BranchCheckedOut { path, missing, .. } => Self {
+                existing: (!missing).then(|| path.clone()),
+                ..Self::at(WorktreeField::Branch, punctuated(&error.to_string()))
+            },
             ValidationError::InvalidBase(detail) => Self::at(
                 WorktreeField::Base,
                 invalid_value(detail, &draft.base, "base revision"),
@@ -945,6 +954,15 @@ impl Cagents {
         }
     }
 
+    /// Leaves the dialog for the worktree that has its branch already.
+    pub(super) fn open_existing_worktree(&mut self, path: PathBuf) -> Task<Message> {
+        let Some(dialog) = self.dialogs.worktree.take() else {
+            return Task::none();
+        };
+        dialog.cancel();
+        self.open_project_worktree(Some(dialog.project_id), path)
+    }
+
     /// Reopens a failed creation's input in the dialog, with the failure
     /// beside it; `submit` runs it again straight away. The row that
     /// reported the failure goes once the input resolves again.
@@ -1023,8 +1041,19 @@ impl Cagents {
             .project(dialog.project_id)
             .map_or("project", |project| project.name.as_str());
 
+        let existing = dialog
+            .error
+            .as_ref()
+            .filter(|error| error.field == Some(WorktreeField::Branch))
+            .and_then(|error| error.existing.as_ref());
         let branch_note = field_error(WorktreeField::Branch)
-            .map(error_note)
+            .map(|message| {
+                let note = error_note(message);
+                match existing {
+                    Some(path) => existing_worktree_row(note, path, editable),
+                    None => note,
+                }
+            })
             .map(|error| match dialog.issue_note(editable) {
                 // The branch it is about came from the issue.
                 Some(issue) => widget::column::with_children(vec![error, issue])
@@ -1300,6 +1329,24 @@ fn outcome_row<'a>(
         .into()
 }
 
+/// `note`, that the branch has the worktree at `path`, with the way there.
+fn existing_worktree_row<'a>(
+    note: Element<'a, Message>,
+    path: &Path,
+    editable: bool,
+) -> Element<'a, Message> {
+    widget::row::with_children(vec![
+        widget::container(note).width(Length::Fill).into(),
+        crate::ui_controls::button::secondary("Open worktree")
+            .id(widget::Id::new("dialog.worktree.open-existing"))
+            .on_press_maybe(editable.then(|| Message::OpenExistingWorktree(path.to_path_buf())))
+            .into(),
+    ])
+    .spacing(space::S)
+    .align_y(Alignment::Center)
+    .into()
+}
+
 /// A labelled input with the one line under it that is about it, shown
 /// together when the keyboard focuses the input.
 pub(super) fn field<'a>(
@@ -1378,7 +1425,8 @@ pub(super) fn worktree_setup_launch_recipe(
 }
 
 /// What setup did besides starting its terminal, when it did anything or
-/// held its commands back.
+/// held its commands back. The dialog that could trust them has closed by
+/// then, so the notice names the commands that do.
 fn worktree_setup_notice(
     prepared: &crate::worktree_setup::SetupPreparation,
 ) -> Option<TransientNotice> {
@@ -1397,7 +1445,10 @@ fn worktree_setup_notice(
         message.push(summary);
     }
     if prepared.trust_required {
-        message.push("Its setup commands didn't run because you haven't trusted them.".to_owned());
+        message.push(
+            "Its setup commands didn't run because you haven't trusted them. To run them, open a terminal in the worktree. Read them with `cagents work setup show`, trust them with `cagents work setup trust`, then enter `cagents work setup run .`"
+                .to_owned(),
+        );
     }
     if message.is_empty() {
         return None;
@@ -1643,7 +1694,14 @@ mod tests {
             BaseRevision, PrWorktreeCreationConsent, ValidatedBranchName, WorktreeLock,
             WorktreeRecord,
         };
-        for boundary in ["submit", "resolved", "accepted", "published"] {
+        for boundary in [
+            "submit",
+            "resolved",
+            "accepted",
+            "lost",
+            "changed",
+            "published",
+        ] {
             let Fixture {
                 mut app,
                 project,
@@ -1737,7 +1795,7 @@ mod tests {
                 operation_id: id,
                 setup_intent: None,
             };
-            if matches!(boundary, "accepted" | "published") {
+            if matches!(boundary, "accepted" | "lost" | "changed" | "published") {
                 // Accept the actual operation Task and hold it before worker execution.
                 drop(app.update(Message::WorktreeInputResolved {
                     project_id: project,
@@ -1748,6 +1806,27 @@ mod tests {
                 assert_eq!(app.worktree_operations[&id].pr_origin(), Some(&origin));
                 drop(app.update(Message::CloseCardUnasked(card)));
                 assert!(app.cards.contains_key(&card));
+            }
+            if matches!(boundary, "lost" | "changed") {
+                drop(app.update(Message::DeviceWorktreeLost {
+                    operation: id,
+                    generation: 1,
+                    reason: "broken pipe".into(),
+                }));
+            }
+            if boundary == "lost" {
+                // The device goes on without this window, so the pane can
+                // close, and that cancels nothing there.
+                drop(app.update(Message::CloseCardUnasked(card)));
+                drop(app.update(Message::CommitClose(card)));
+                assert!(!app.cards.contains_key(&card));
+                drop(app.catch_up_device_creations(false));
+                drop(app.update(Message::CancelDialog));
+                let operation = &app.worktree_operations[&id];
+                assert!(operation.pr_origin().is_none());
+                assert!(operation.outdated_origin_for_test().is_none());
+                assert!(!operation.pr_cancellation_for_test().unwrap().is_cancelled());
+                continue;
             }
             // Deliver same-OID metadata adoption through the actual App reducer behind the dialog.
             loaded.pull_request.head_ref_name = "renamed".into();
@@ -1772,6 +1851,13 @@ mod tests {
                         result: Ok(Box::new(request.clone())),
                     }));
                     assert!(dialog(&app).error.is_some());
+                }
+                "changed" => {
+                    // It goes on there too, and says what changed once ready.
+                    let operation = &app.worktree_operations[&id];
+                    assert!(operation.pr_origin().is_none());
+                    assert_eq!(operation.outdated_origin_for_test(), Some(&origin));
+                    assert!(operation.failure().is_some());
                 }
                 _ => assert!(
                     app.worktree_operations[&id]
@@ -1986,6 +2072,7 @@ mod tests {
         dialog.error = Some(WorktreeInputError {
             field: None,
             message: long_message(),
+            existing: None,
         });
         assert_actions_stay_in_reach(
             || super::super::dialog_ui::overlay(app.worktree_dialog_view().unwrap().0, None, 1.0),
@@ -2010,6 +2097,7 @@ mod tests {
         dialog.error = Some(WorktreeInputError {
             field: None,
             message: long_message(),
+            existing: None,
         });
         let (_, viewport, content, error) = action_geometry(
             super::super::dialog_ui::overlay(app.worktree_dialog_view().unwrap().0, None, 1.0),
@@ -2209,17 +2297,19 @@ mod tests {
             WorktreeInputError::from_resolution(&error.into(), draft)
         };
         let checked_out = read(
-            ValidationError::InvalidBranch(
-                "main is already checked out at /repo; use that worktree or switch its branch first"
-                    .into(),
-            ),
+            ValidationError::BranchCheckedOut {
+                branch: "main".into(),
+                path: "/repo".into(),
+                missing: true,
+            },
             &typed,
         );
         assert_eq!(checked_out.field, Some(WorktreeField::Branch));
         assert_eq!(
             checked_out.message,
-            "main is already checked out at /repo; use that worktree or switch its branch first."
+            "main is already checked out at /repo, but that folder is gone. `git worktree prune` frees the branch."
         );
+        assert_eq!(checked_out.existing, None);
         let occupied = read(ValidationError::DestinationOccupied, &typed);
         assert_eq!(occupied.field, Some(WorktreeField::Destination));
         assert!(occupied.message.contains("for this branch"));
@@ -2250,6 +2340,40 @@ mod tests {
         );
         assert_eq!(general.field, None);
         assert_eq!(general.message, "Invalid git output for refs: truncated.");
+    }
+
+    #[test]
+    fn a_branch_with_a_worktree_offers_that_worktree() {
+        let Fixture {
+            mut app, project, ..
+        } = fixture();
+        let _ = app.update(Message::WorktreeBranchChanged("topic".into()));
+        let _ = app.update(Message::SubmitWorktree);
+        let refusal = WorktreeInputError::from_resolution(
+            &ValidationError::BranchCheckedOut {
+                branch: "topic".into(),
+                path: "/repo/topic".into(),
+                missing: false,
+            }
+            .into(),
+            &dialog(&app).draft,
+        );
+        assert_eq!(refusal.existing.as_deref(), Some(Path::new("/repo/topic")));
+        let operation_id = resolution(&app);
+        let _ = app.update(Message::WorktreeInputResolved {
+            project_id: project,
+            operation_id,
+            result: Err(refusal),
+        });
+        assert!(dialog(&app).error.is_some());
+        // It is about the branch, so another name takes the offer away.
+        let mut renamed = dialog(&app).clone();
+        renamed.edit(WorktreeField::Branch, "topic-2".into());
+        assert_eq!(renamed.error, None);
+
+        let _ = app.update(Message::OpenExistingWorktree("/repo/topic".into()));
+        assert!(app.dialogs.worktree.is_none());
+        assert!(app.worktree_operations.is_empty());
     }
 
     #[test]
@@ -2992,7 +3116,7 @@ mod tests {
     }
 
     /// Untrusted commands start no terminal, and the notice says they were
-    /// held back beside what was copied.
+    /// held back, and how to run them, beside what was copied.
     #[test]
     fn untrusted_setup_reports_its_copies_and_the_commands_it_held_back() {
         let mut app = fixture().app;
@@ -3010,7 +3134,7 @@ mod tests {
         let notice = &app.notices.entries.back().expect("a notice").notice;
         assert_eq!(
             notice.message,
-            "Worktree setup copied 1 file. Its setup commands didn't run because you haven't trusted them."
+            "Worktree setup copied 1 file. Its setup commands didn't run because you haven't trusted them. To run them, open a terminal in the worktree. Read them with `cagents work setup show`, trust them with `cagents work setup trust`, then enter `cagents work setup run .`"
         );
         assert_eq!(notice.severity, NoticeSeverity::Warning);
     }

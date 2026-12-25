@@ -595,6 +595,25 @@ pub struct BranchChangesModel {
 }
 
 impl BranchChangesModel {
+    /// What the diff of one of its files compares.
+    pub fn basis(&self) -> DiffBasis {
+        DiffBasis::MergeBaseToHead {
+            base_ref: self.base_ref.clone(),
+            head: self.head.clone(),
+            merge_base: self.merge_base.clone(),
+        }
+    }
+
+    /// Where `path` is, or would be, among the files the Branch view lists.
+    pub fn review_position(&self, path: &RepoPath) -> ReviewPosition<'_> {
+        let files: Vec<ReviewEntry<'_>> = (self.listed())
+            .map(|row| ReviewEntry::from(&row.entry))
+            .collect();
+        let paths: Vec<&RepoPath> = files.iter().map(|entry| entry.path).collect();
+        let at = tree_position(&paths, path);
+        ReviewPosition { files, at }
+    }
+
     /// The branch's changed files in the order the Branch view lists them,
     /// in a list as in a tree.
     pub fn listed(&self) -> impl Iterator<Item = &BranchChangeRow> {
@@ -764,6 +783,9 @@ pub struct SourceControlModel {
     pub branch_changes: BranchChanges,
     pub history: Vec<CommitRow>,
     pub commit_changes: Option<CommitChanges>,
+    /// A commit the panel has gone back from while a pane still steps through
+    /// its files.
+    pub(super) reviewed_commit: Option<CommitChanges>,
     /// False until a page has landed. Without it an empty `history` is
     /// indistinguishable from a branch that has no commits.
     pub history_loaded: bool,
