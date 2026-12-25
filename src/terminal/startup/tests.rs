@@ -1129,6 +1129,58 @@ fn launched_daemon_that_dies_while_restoring_fails_without_its_allowance() {
     assert!(started.elapsed() < Duration::from_secs(5));
 }
 
+#[test]
+fn a_daemon_that_ends_over_an_interrupted_update_is_named_for_it() {
+    use crate::upgrade::handoff::Store;
+    use std::os::unix::{
+        fs::{OpenOptionsExt, PermissionsExt},
+        process::ExitStatusExt,
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let store = Store::open(directory.path()).unwrap();
+    let exited = || HostedTerminalStartError::HostExited {
+        path: "daemon.sock".into(),
+        status: ExitStatus::from_raw(1 << 8),
+    };
+    let closed = || HostedTerminalStartError::HostProtocol(ControlError::ConnectionClosed);
+    let slow = || HostedTerminalStartError::HostReadyTimeout {
+        path: "daemon.sock".into(),
+        timeout: Duration::from_secs(5),
+    };
+    let named = |error| {
+        matches!(
+            name_interrupted_update(error, || store.holds_interrupted_update()),
+            HostedTerminalStartError::UpdateInterrupted
+        )
+    };
+    assert!(
+        !named(exited()) && !named(closed()),
+        "no update was running"
+    );
+    for (phase, interrupted) in [("Prepared", true), ("Ready", false), ("Restoring", true)] {
+        let checkpoint = serde_json::json!({
+            "version": 5,
+            "proof": {"host_session_id": "host", "boot_id": "boot", "host_incarnation": "daemon"},
+            "phase": phase,
+        });
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&store.path)
+            .unwrap();
+        serde_json::to_writer(&mut file, &checkpoint).unwrap();
+        assert_eq!(named(exited()), interrupted, "{phase}");
+        assert_eq!(named(closed()), interrupted, "{phase}");
+        assert!(!named(slow()), "{phase}");
+    }
+    std::fs::write(&store.path, "damaged").unwrap();
+    assert!(!named(exited()));
+}
+
 fn scope_fixture_lease(root: &Path) -> crate::daemon::lease_handoff::LeaseHandoff {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -1174,6 +1226,30 @@ fn scoped_launch_passes_reserved_lease_through_the_scope_launcher() {
     unsafe { command.pre_exec(crate::daemon::seal_inherited_descriptors) };
     lease.inherit(&mut command).unwrap();
     assert!(command.status().unwrap().success());
+}
+
+/// A command that runs out of memory beside the daemon must not end it, and
+/// systemd before 253 refuses the property, which would leave the daemon
+/// without a scope.
+#[test]
+fn scoped_launch_outlives_a_memory_kill_where_systemd_can_do_that() {
+    for (said, version) in [
+        ("systemd 262 (262.2-1-arch)\n+PAM +AUDIT", Some(262)),
+        ("systemd 252 (252.39-1~deb12u1)", Some(252)),
+        ("systemd 253", Some(253)),
+        ("systemd-run: unknown", None),
+        ("", None),
+    ] {
+        assert_eq!(systemd_version(said), version, "{said:?}");
+    }
+    let stated = daemon_launch_command(
+        Path::new("/opt/cagents/bin/cagentsd"),
+        crate::notifications::Application::Cagents,
+        true,
+    )
+    .get_args()
+    .any(|argument| argument == "--property=OOMPolicy=continue");
+    assert_eq!(stated, scopes_take_oom_policy());
 }
 
 /// systemd before 254 refuses `--expand-environment=no`, which would leave

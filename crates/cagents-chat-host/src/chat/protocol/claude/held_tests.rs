@@ -329,6 +329,42 @@ fn messages_a_stop_is_still_withdrawing_keep_their_order_over_a_reset() {
     );
 }
 
+/// Claude Code 2.1.354 keeps its queue over `/clear` and starts what is in it
+/// afterwards, so the person still sees it, and can still take it back.
+#[test]
+fn messages_queued_behind_a_clear_wait_for_the_next_conversation() {
+    let mut adapter = working();
+    let first = queue(&mut adapter, "first", PromptMode::Queue, true);
+    let second = queue(&mut adapter, "second", PromptMode::Queue, true);
+    adapter.attached_files.push_back("/work/notes.txt".into());
+    let reset = adapter
+        .receive(json!({"type":"conversation_reset","session_id":"5f0c1d52-6a55-4c1e-9b51-0f2f3a7f3c02"}))
+        .unwrap();
+    assert_eq!(listed(&reset), Some(vec!["first", "second"]));
+    assert!(adapter.attached_files.is_empty(), "neither brought a file");
+    let place = |wanted: fn(&Event) -> bool| reset.events.iter().position(wanted).unwrap();
+    assert!(
+        place(|event| matches!(event, Event::Reset { .. }))
+            < place(|event| matches!(event, Event::QueueChanged(_))),
+        "the reset empties the listing published before it"
+    );
+
+    let started = lifecycle(&mut adapter, &first, "started");
+    assert_eq!(listed(&started), Some(vec!["second"]));
+    assert!(started.events.iter().any(|event| matches!(
+        event,
+        Event::Item(item) if matches!(&item.content, ItemContent::Text { text, .. } if text == "first")
+    )));
+
+    let taken = adapter
+        .command(Command::RemoveQueued { id: second.clone() })
+        .unwrap();
+    assert_eq!(taken.writes[0]["request"]["message_uuid"], second);
+    let gone = lifecycle(&mut adapter, &second, "cancelled");
+    assert_eq!(listed(&gone), Some(vec![]));
+    assert!(adapter.submissions.is_empty());
+}
+
 /// A command may replace the conversation they were written for.
 #[test]
 fn a_command_leaves_what_a_stop_left_waiting() {

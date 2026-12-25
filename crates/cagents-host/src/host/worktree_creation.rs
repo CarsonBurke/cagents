@@ -17,7 +17,7 @@ use crate::{
     repository::{
         CreateWorktreeRequest, PrWorktreeCreationConsent, RepositoryService,
         WorktreeOperationReport, WorktreeOperationState, WorktreeProgress, WorktreeProgressEvent,
-        WorktreeProgressStage, release_vanished_worktree_creations,
+        WorktreeProgressStage,
     },
     worktree_creation::{self, Issue, MAX_OPERATIONS, MAX_OPERATIONS_BYTES, Operation, Progress},
 };
@@ -212,9 +212,6 @@ impl Creations {
                 ));
             }
         }
-        // A worktree deleted here since leaves its name and folder free.
-        release_vanished_worktree_creations(store.as_ref(), &request.destination)
-            .map_err(|error| error.to_string())?;
         let token = CancellationToken::new();
         {
             let mut creations = lock(&self.creations);
@@ -298,6 +295,17 @@ impl Creations {
         match lock(&self.creations).get_mut(&operation) {
             Some(Creation::Finished { setup_waits, .. }) => std::mem::take(setup_waits),
             _ => false,
+        }
+    }
+
+    /// Lists the setup of what `operation` created as waiting again, since the
+    /// window that took it left before it could hear which commands to run.
+    /// Preparing it once more copies only what is missing.
+    pub(in crate::host) fn return_setup(&self, operation: OperationId) {
+        if let Some(Creation::Finished { setup_waits, .. }) =
+            lock(&self.creations).get_mut(&operation)
+        {
+            *setup_waits = true;
         }
     }
 
@@ -592,14 +600,15 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert!(waits(&creations).is_empty());
-        if let Some(Creation::Finished { setup_waits, .. }) =
-            lock(&creations.creations).get_mut(&operation)
-        {
-            *setup_waits = true;
-        }
+        creations.return_setup(operation);
         assert_eq!(waits(&creations), [(operation, true)]);
         assert!(creations.take_setup(operation));
         assert!(!creations.take_setup(operation));
+        assert!(waits(&creations).is_empty());
+        // That window left before it heard what to run.
+        creations.return_setup(operation);
+        assert_eq!(waits(&creations), [(operation, true)]);
+        assert!(creations.take_setup(operation));
         assert!(waits(&creations).is_empty());
         assert_eq!(creations.operations(true).unwrap().len(), 2);
     }

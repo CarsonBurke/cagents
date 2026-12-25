@@ -5,6 +5,7 @@ import fcntl
 import io
 import json
 import os
+import re
 import signal
 from pathlib import Path
 import subprocess
@@ -128,6 +129,13 @@ with open(os.environ['SENTINEL_CALLS'], 'a') as out:
 if os.environ.get('SENTINEL_DEFER_CHECK') == lane or (
         os.environ.get('CAGENTS_BUILD_YIELD') == '1' and os.environ.get('SENTINEL_YIELD_CHECK') == lane):
     sys.exit(124)
+stopped, _, how = os.environ.get('SENTINEL_STOP_CHECK', '').partition(':')
+if stopped == lane:
+    # A refusal by its status, or a kill by its signal, with another reason each time.
+    print(f'build-disk-guard: refusing to build: {os.getpid()} KiB free', file=sys.stderr, flush=True)
+    if how.startswith('-'):
+        os.kill(os.getpid(), -int(how))
+    sys.exit(int(how))
 def diagnostic(package_id, level, text):
     print(json.dumps({'reason': 'compiler-message', 'package_id': package_id,
                       'message': {'level': level, 'message': text,
@@ -169,20 +177,49 @@ if Path('broken-' + lane).exists():
         self.command("git", "clone", "-q", str(self.origin), str(self.repo))
         gh = self.bin / "gh"
         gh.write_text('''#!/usr/bin/python3
-import json, os, sys
-with open(os.environ['SENTINEL_CALLS'], 'a') as out:
-    out.write(json.dumps(sys.argv[1:]) + '\\n')
-if os.environ.get('SENTINEL_RATE_LIMIT'):
-    if sys.argv[1:3] == ['api', 'rate_limit']:
-        print(json.dumps({'resources': {'core': {'remaining': 0, 'reset': 9999999999}}}))
-        sys.exit(0)
-    print('API rate limit exceeded', file=sys.stderr)
-    sys.exit(1)
-if sys.argv[1:3] == ['issue', 'list']:
-    print('[]')
-if sys.argv[1:3] == ['issue', 'create']:
-    print('https://github.com/fixture/repository/issues/42')
-if sys.argv[1:3] == ['workflow', 'run'] and os.environ.get('SENTINEL_QUALIFY_FAIL'):
+import json, os, re, sys
+from urllib.parse import parse_qs, urlsplit
+arguments = sys.argv[1:]
+def record(*call):
+    with open(os.environ['SENTINEL_CALLS'], 'a') as out:
+        out.write(json.dumps(call) + '\\n')
+def answer(status, body, **headers):
+    print(f'HTTP/2.0 {status} Said', *(f"{name.replace('_', '-')}: {value}" for name, value in headers.items()), '', json.dumps(body), sep='\\r\\n')
+    sys.exit(0 if status < 300 else 1)
+if arguments[:3] == ['api', '--include', '--allow-escape-sequences']:
+    # Recorded by what it does to an issue, as ['issue', 'comment', '42', '--body', ...].
+    method, path = arguments[arguments.index('--method') + 1], arguments[-1]
+    fields = json.load(sys.stdin) if '--input' in arguments else {}
+    where = re.fullmatch('repos/fixture/repository/issues(?:/([0-9]+))?(/comments)?', path)
+    if method == 'GET' and urlsplit(path).path == 'search/issues':
+        does = 'list'
+        record('issue', does, *parse_qs(urlsplit(path).query)['q'])
+    elif method == 'POST' and where and where[2]:
+        does = 'comment'
+        record('issue', does, where[1], '--body', fields['body'])
+    elif method == 'POST' and where and not where[1]:
+        does = 'create'
+        record('issue', does, '--title', fields['title'], '--body', fields['body'])
+    elif method == 'PATCH' and where and where[1]:
+        does = 'edit'
+        if 'body' in fields:
+            record('issue', 'edit', where[1], '--body', fields['body'])
+        if 'state' in fields:
+            record('issue', {'open': 'reopen', 'closed': 'close'}[fields['state']], where[1])
+    else:
+        sys.exit(f'no such request: {method} {path}')
+    if os.environ.get('SENTINEL_COMMENT_FAIL') and does == 'comment':
+        sys.exit(1)
+    if limit := os.environ.get('SENTINEL_RATE_LIMIT'):
+        answer(403, {'message': 'API rate limit exceeded'}, **json.loads(limit))
+    answer(201 if method == 'POST' else 200, {'items': []} if does == 'list' else {'number': 42})
+record(*arguments)
+# What a busy day leaves of the quota that `gh issue` spends.
+if arguments[0] == 'issue':
+    sys.exit('GraphQL: API rate limit already exceeded')
+if arguments == ['api', 'rate_limit']:
+    print(json.dumps({'resources': {'core': {'remaining': 4000, 'reset': 1}, 'graphql': {'remaining': 0, 'reset': 9999999999}}}))
+if arguments[:2] == ['workflow', 'run'] and os.environ.get('SENTINEL_QUALIFY_FAIL'):
     print('HTTP 502: Bad Gateway', file=sys.stderr)
     sys.exit(1)
 ''')
@@ -457,14 +494,13 @@ if Path('warning-' + lane).exists():
             (directory / f"{self.first}-{name}.log").write_text(text)
         bodies = []
 
-        def github(path, state, *args):
-            if args[:2] == ("issue", "list"):
-                self.assertEqual(args[args.index("--author") + 1], "@me")
-                return "[]"
-            if args[:2] == ("issue", "create"):
-                bodies.append(Path(args[args.index("--body-file") + 1]).read_text())
-                return "https://github.com/o/r/issues/42"
-            return ""
+        def github(path, state, method, where, /, **fields):
+            if method == "GET":
+                self.assertIn("author%3A%40me", where)
+                return {"items": []}
+            self.assertEqual((method, where), ("POST", "issues"))
+            bodies.append(fields["body"])
+            return {"number": 42}
 
         state = {"github_repository": "o/r",
                  "pending": {"sha": self.first, "lanes": statuses, "warnings": warnings or {}}}
@@ -483,8 +519,9 @@ if Path('warning-' + lane).exists():
         limit.start()
         self.addCleanup(limit.stop)
         long = {lane: f"error: {lane} ```fenced```\n" * 2000 for lane in sentinel.CHECKS}
-        shipped_pass = {lane: 0 if lane in sentinel.MACOS_TEST_LANES.values() else 101 for lane in sentinel.CHECKS}
-        for statuses in (dict.fromkeys(sentinel.CHECKS, 101), shipped_pass):
+        failing = dict.fromkeys(sentinel.CHECKS, 101) | {sentinel.ISOLATION: 1}
+        shipped_pass = failing | dict.fromkeys(sentinel.MACOS_TEST_LANES.values(), 0)
+        for statuses in (failing, shipped_pass):
             with self.subTest(failing=[lane for lane, status in statuses.items() if status]):
                 body = self.report_body(statuses, long)
                 self.assertLessEqual(len(body), sentinel.ISSUE_BODY_LIMIT)
@@ -500,7 +537,6 @@ if Path('warning-' + lane).exists():
                 self.assertNotIn("```fenced", body)
 
         # Short logs leave the room they don't use to the long ones.
-        failing = dict.fromkeys(sentinel.CHECKS, 101)
         shown = [lane for lane in sentinel.CHECKS if lane not in sentinel.MACOS_TEST_LANES]
         short = shown[:len(shown) // 2]
         logs = {lane: f"error: {lane}\n" if lane in short else long[lane] for lane in sentinel.CHECKS}
@@ -586,17 +622,62 @@ if Path('warning-' + lane).exists():
         self.assertFalse(state["failing"])
         self.assertNotIn("build_recovery", state)
 
+    def test_the_commits_that_changed_what_fails_come_first(self):
+        self.tick()
+        self.assertEqual(json.loads((self.state / "state.json").read_text())["lane_passed"],
+                         dict.fromkeys([*sentinel.LANES], self.first))
+        logs = self.state / "logs"
+        for path in ("ui.rs", "host.rs"):
+            (self.origin / path).write_text("one\n")
+            self.commit(f"add {path}")
+        later = self.commit("the daemon still passed here")
+        (self.origin / "host.rs").write_text("two\n")
+        self.command("git", "-C", str(self.origin), "add", ".")
+        tip = self.commit("change host.rs")
+        self.command("git", "-C", str(self.repo), "fetch", "-q", "origin")
+        for name, text in (("daemon", "error: said\n --> host.rs:1:1\n"), ("ui-warnings", "warning: said\n --> ui.rs:1:1\n"),
+                           ("ui", "warning: a dependency's\n --> host.rs:1:1\n")):
+            (logs / f"{tip}-{name}.log").write_text(text)
+        state = {"github_repository": "o/r", "issue": 42, "last_good": self.first, "lane_passed": {"daemon": later},
+                 "pending": {"sha": tip, "lanes": {"daemon": 101, "ui": 0}, "warnings": {"ui": 1}}}
+
+        def named():
+            with patch.object(sentinel, "github", return_value=""):
+                sentinel.report(self.repo, self.state, state)
+            found = re.search(r"^Likely \(.*\):((?:\n  .*)+)", (self.state / "issue.md").read_text(), re.MULTILINE)
+            return re.findall(r"^  \w+ (.+)$", found[1], re.MULTILINE) if found else []
+
+        # Without a lane's own pass, the last commit every lane passed at.
+        self.assertEqual(named(), ["change host.rs", "add ui.rs"])
+        del state["lane_passed"]
+        self.assertEqual(named(), ["change host.rs", "add host.rs", "add ui.rs"])
+
+    def test_the_test_issue_names_the_commit_that_changed_a_failing_test(self):
+        self.tick()
+        (self.origin / "tests.rs").write_text("fn lane_breaks() {}\n")
+        self.commit("add the test that breaks")
+        (self.origin / "failing-host").touch()
+        self.commit("break it")
+        self.now += sentinel.TEST_PASS_COOLDOWN
+        self.tick()
+        body = (self.state / "test-issue.md").read_text()
+        self.assertRegex(body, r"(?m)^Likely \(.*\):\n  \w+ add the test that breaks$")
+        # Its lanes are read up to the first code block.
+        self.assertIn("- host: exit 101", body.partition("```")[0])
+        passed = json.loads((self.state / "state.json").read_text())["tests_lane_passed"]
+        self.assertEqual((passed["host"], passed["cli"] != self.first), (self.first, True))
+
     def test_build_recovery_closes_the_issue_once_across_a_failed_call(self):
         self.state.mkdir()
         state = {"failing": True, "issue": 42, "github_repository": "o/r",
                  "pending": {"sha": self.first, "lanes": {"daemon": 0, "ui": 0}}}
         calls = []
 
-        def github(path, state, *args):
-            calls.append(args[:3])
-            if args[:2] == ("issue", "close") and len(calls) == 3:
+        def github(path, state, method, where, /, **fields):
+            calls.append((method, where, fields.get("state")))
+            if fields.get("state") == "closed" and len(calls) == 3:
                 raise sentinel.GitHubNotificationError("HTTP 502")
-            return ""
+            return {}
 
         with patch.object(sentinel, "github", github):
             with self.assertRaises(sentinel.GitHubNotificationError):
@@ -605,8 +686,8 @@ if Path('warning-' + lane).exists():
             # what it saved, and closes it without a second comment.
             state = json.loads((self.state / "state.json").read_text())
             sentinel.report("o/r", self.state, state)
-        self.assertEqual(calls, [("issue", "edit", "42"), ("issue", "comment", "42"),
-                                 ("issue", "close", "42"), ("issue", "close", "42")])
+        self.assertEqual(calls, [("PATCH", "issues/42", None), ("POST", "issues/42/comments", None),
+                                 ("PATCH", "issues/42", "closed"), ("PATCH", "issues/42", "closed")])
         self.assertFalse(state["failing"])
         self.assertNotIn("build_recovery", state)
 
@@ -720,6 +801,253 @@ if Path('warning-' + lane).exists():
         self.now += 120
         self.tick()
         self.assertNotEqual(json.loads(path.read_text())["checked"], self.first)
+
+    def refused_tick(self, stop, wait=120):
+        """A tick that a check stopped as STOP says, as LANE:STATUS, ends."""
+        lane, _, status = stop.partition(":")
+        self.now += wait
+        with (patch.dict(os.environ, SENTINEL_STOP_CHECK=stop),
+              self.assertRaisesRegex(RuntimeError, f"without an answer about main's code: {lane} with status {status}\\.")):
+            self.tick()
+
+    def issues(self):
+        """The calls that opened, changed or closed an issue: each one's kind, and the title of a new one."""
+        return [(entry[1], *(entry[3:4] if entry[1] == "create" else ())) for entry in self.recorded()
+                if entry[0] == "issue" and entry[1] != "list"]
+
+    def test_a_check_stopped_outside_the_code_blames_no_commit_and_is_checked_again(self):
+        for _ in range(2):
+            self.refused_tick("ui:2")
+        state = self.saved()
+        self.assertNotIn("checked", state)
+        self.assertNotIn("pending", state)
+        self.assertEqual(state["background_checks"]["lanes"], {lane: 0 for lane in sentinel.LANES if lane != "ui"})
+        self.assertFalse((self.state / "issue.md").exists())
+        self.assertEqual(self.recorded_tests(), [])
+        # One issue, on the watcher, that a second refusal leaves as it is.
+        self.assertEqual(self.issues(), [("create", sentinel.WATCHER_TITLE)])
+        # Killed, which Python tells by a negative status and a shell by one over 128.
+        for status in ("-9", "143"):
+            self.refused_tick(f"ui:{status}")
+        self.assertNotIn(sentinel.TITLE, str(self.recorded()))
+        self.now += 120
+        self.tick()
+        self.assertEqual(self.saved()["last_good"], self.first)
+        self.assertNotIn("background_checks", self.saved())
+        self.assertEqual(self.issues()[-1], ("close",))
+        checks = [entry[1] for entry in self.recorded() if len(entry) == 4 and entry[0] == self.first]
+        self.assertEqual(checks, [*sentinel.LANES, *["ui"] * 4])
+
+    def break_gate(self):
+        """Commits a gate that refuses every build; returns what mends it, uncommitted."""
+        gate = self.origin / "scripts/cargo-gate"
+        whole = gate.read_text()
+        gate.write_text("#!/bin/sh\nexit 2\n")
+        self.broken_gate = self.commit("break the gate")
+        return lambda: gate.write_text(whole)
+
+    def test_a_commit_whose_own_scripts_stop_its_check_gives_way_to_a_later_one(self):
+        self.tick()
+        mend = self.break_gate()
+        self.now += 120
+        with self.assertRaisesRegex(RuntimeError, "daemon with status 2, ui with status 2"):
+            self.tick()
+        mend()
+        mended = self.commit("mend the gate")
+        self.now += 120
+        self.tick()
+        self.assertEqual(self.saved()["last_good"], mended)
+
+    def test_a_stopped_check_gives_way_while_a_test_verdict_waits_to_be_reported(self):
+        self.tick()
+        (self.origin / "failing-cli").touch()
+        self.commit("break a test")
+        self.now += sentinel.TEST_PASS_COOLDOWN
+        self.tick()
+        self.assertTrue(self.saved()["tests_failing"])
+        (self.origin / "failing-cli").unlink()
+        passing = self.commit("mend the test")
+        mend = self.break_gate()
+        self.now += 120
+        with self.assertRaisesRegex(RuntimeError, "daemon with status 2"):
+            self.tick()
+        self.assertTrue(sentinel.require_tests(self.repo, self.state, passing)["passed"])
+        self.assertEqual(self.saved()["tests_pending"], passing)
+        mend()
+        mended = self.commit("mend the gate")
+        self.now += 120
+        self.tick()
+        self.assertEqual(self.saved()["last_good"], mended)
+        self.assertFalse(self.saved()["tests_failing"])
+
+    def test_a_lane_that_fails_is_reported_once_beside_one_that_gives_no_answer(self):
+        self.tick()
+        broken = self.commit("bad daemon merge", broken="daemon")
+        before = len(self.recorded())
+        for _ in range(2):
+            self.refused_tick("transcript:2")
+        checks = [entry[1] for entry in self.recorded()[before:] if len(entry) == 4 and entry[0] == broken]
+        self.assertEqual(checks, [*sentinel.LANES, "transcript"])
+        self.assertEqual(self.issues(), [("create", sentinel.TITLE), ("create", sentinel.WATCHER_TITLE)])
+        body = (self.state / "issue.md").read_text()
+        self.assertIn("- daemon: exit 101\n", body)
+        self.assertIn("- transcript: exit 2, which says nothing about the code\n", body)
+        self.assertIn("deliberately incompatible merge", body)
+        self.assertNotIn("transcript diagnostics", body)
+        self.assertEqual(self.saved()["checked"], self.first)
+        # Its answer completes the check, whose failure stands.
+        self.now += 120
+        self.tick()
+        self.assertEqual(self.saved()["checked"], broken)
+        self.assertEqual(self.saved()["last_good"], self.first)
+        self.assertIn("- transcript: exit 0\n", (self.state / "issue.md").read_text())
+
+    def bisected(self):
+        [comment] = [entry[4] for entry in self.recorded() if entry[:2] == ["issue", "comment"] and "Bisected" in entry[4]]
+        return comment
+
+    def test_a_bisection_passes_over_a_commit_that_gives_no_answer(self):
+        self.tick()
+        self.break_gate()()
+        self.commit("mend the gate")
+        bad = self.commit("bad daemon merge", broken="daemon")
+        self.now += 120
+        with self.assertRaisesRegex(RuntimeError, "daemon with status 2"):
+            self.tick()
+        bounds = self.saved()["bisect"]["lanes"]["daemon"]
+        self.assertEqual((bounds["good"], bounds["bad"]), (-1, 2))
+        self.now += 120
+        self.tick()
+        self.assertNotIn("bisect", self.saved())
+        self.assertIn(f"- `{bad}` (bad daemon merge): daemon\n", self.bisected())
+        # The watcher's issue closes, and what follows the checks goes on.
+        self.assertEqual(self.issues()[-1], ("close",))
+        (self.origin / "broken-daemon").unlink()
+        fixed = self.commit("mend the daemon")
+        self.now += sentinel.TEST_PASS_COOLDOWN
+        self.tick()
+        self.assertEqual(self.saved()["last_good"], fixed)
+        self.assertTrue(sentinel.read_verdict(self.state, fixed)["passed"])
+
+    def bisection_on_a_full_disk(self):
+        """A search among three commits that the first tick leaves with its bounds as they were."""
+        self.tick()
+        commits = [self.commit("bad daemon merge", broken="daemon"), self.commit("merge two"), self.commit("merge three")]
+        real = sentinel.check_commit
+
+        def refused(repository, directory, sha, lanes, *args, **options):
+            # The tip had its answers before the disk was full.
+            with patch.dict(os.environ, SENTINEL_STOP_CHECK="daemon:2" if lanes == ["daemon"] else ""):
+                return real(repository, directory, sha, lanes, *args, **options)
+
+        def tick(wait=120):
+            self.now += wait
+            with (patch.object(sentinel, "check_commit", refused),
+                  self.assertRaisesRegex(RuntimeError, "daemon with status 2")):
+                self.tick()
+            bounds = self.saved()["bisect"]["lanes"]["daemon"]
+            self.assertEqual((bounds["good"], bounds["bad"]), (-1, 2))
+            return bounds["skipped"]
+
+        self.assertEqual(tick(), [])
+        return commits, tick
+
+    def test_a_bisection_waits_for_a_build_host_that_answers_for_no_commit(self):
+        commits, tick = self.bisection_on_a_full_disk()
+        for _ in range(4):
+            self.assertEqual(tick(), [])
+        self.now += 120
+        self.tick()
+        self.assertIn(f"- `{commits[0]}` (bad daemon merge): daemon\n", self.bisected())
+
+    def test_a_bisection_waits_no_longer_than_its_limit(self):
+        commits, tick = self.bisection_on_a_full_disk()
+        self.assertEqual(tick(sentinel.BISECT_WAIT_LIMIT - 120), [])
+        self.assertEqual(tick(), [0])
+        self.assertEqual(tick(), [0, 1])
+        self.now += 120
+        self.tick()
+        self.assertNotIn("bisect", self.saved())
+        self.assertIn(f"- `{commits[2]}` (merge three): daemon; or a commit before it whose check gave no answer: "
+                      f"`{commits[0]}`, `{commits[1]}`\n", self.bisected())
+
+    def test_a_bisection_waits_once_for_all_its_lanes(self):
+        self.tick()
+        (self.origin / "broken-ui").touch()
+        self.commit("merge one", broken="daemon")
+        self.commit("merge two")
+        real = sentinel.check_commit
+
+        def refused(repository, directory, sha, lanes, *args, **options):
+            with patch.dict(os.environ, SENTINEL_STOP_CHECK=f"{lanes[0]}:2" if len(lanes) == 1 else ""):
+                return real(repository, directory, sha, lanes, *args, **options)
+
+        def skipped(wait):
+            self.now += wait
+            with patch.object(sentinel, "check_commit", refused), self.assertRaisesRegex(RuntimeError, "with status 2"):
+                self.tick()
+            return [bounds.get("skipped", []) for bounds in self.saved()["bisect"]["lanes"].values()]
+
+        self.assertEqual(len(skipped(120)), 2)
+        self.assertEqual(skipped(sentinel.BISECT_WAIT_LIMIT), [[0], []])
+        self.assertEqual(skipped(120), [[0], [0]])
+
+    def stopped_bisection(self, control):
+        """Runs a tick whose search stops at its first commit; CONTROL answers for the
+        check of the one known to fail."""
+        self.tick()
+        self.commit("bad daemon merge", broken="daemon")
+        tip = self.commit("merge two")
+        real = sentinel.check_commit
+
+        def check(repository, directory, sha, lanes, *args, **options):
+            if lanes != ["daemon"]:
+                return real(repository, directory, sha, lanes, *args, **options)
+            return control(options) if sha == tip else ({"daemon": 2}, {"daemon": 0})
+
+        self.now += 120
+        with patch.object(sentinel, "check_commit", check):
+            self.tick()
+
+    def test_a_bisection_does_not_take_a_busy_build_host_for_a_stopped_one(self):
+        with self.assertRaisesRegex(RuntimeError, "daemon with status 2"):
+            self.stopped_bisection(lambda options: ({"daemon": 124 if options.get("yielding", True) else 101}, {"daemon": 0}))
+        search = self.saved()["bisect"]
+        self.assertEqual(search["lanes"]["daemon"]["skipped"], [0])
+        self.assertNotIn("stopped_since", search)
+
+    def test_an_interrupted_bisection_keeps_how_long_it_has_waited(self):
+        def interrupted(options):
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.stopped_bisection(interrupted)
+        self.assertEqual(self.saved()["bisect"]["stopped_since"], self.now)
+
+    def test_a_bisection_saved_before_lanes_shared_their_wait_goes_on(self):
+        with self.assertRaisesRegex(RuntimeError, "daemon with status 2"):
+            self.stopped_bisection(lambda options: ({"daemon": 2}, {"daemon": 0}))
+        path = self.state / "state.json"
+        state = self.saved()
+        state["bisect"]["lanes"]["daemon"]["stopped_since"] = state["bisect"].pop("stopped_since")
+        path.write_text(json.dumps(state))
+        self.now += 120
+        self.tick()
+        self.assertNotIn("bisect", self.saved())
+        self.assertIn("(bad daemon merge): daemon\n", self.bisected())
+
+    def test_a_bisection_that_gets_no_answer_ends_and_names_what_it_could_not_tell(self):
+        self.tick()
+        self.break_gate()()
+        bad = self.commit("mend the gate, break the daemon", broken="daemon")
+        self.now += 120
+        with self.assertRaisesRegex(RuntimeError, "daemon with status 2"):
+            self.tick()
+        self.now += 120
+        self.tick()
+        self.assertNotIn("bisect", self.saved())
+        self.assertIn(f"- `{bad}` (mend the gate, break the daemon): daemon; or a commit before it whose check gave no "
+                      f"answer: `{self.broken_gate}`\n", self.bisected())
 
     def test_an_automatic_test_pass_resumes_and_an_exact_request_runs_at_normal_priority(self):
         with patch.dict(os.environ, SENTINEL_YIELD_TEST="host"):
@@ -888,7 +1216,7 @@ if Path('warning-' + lane).exists():
 
     def test_rate_limit_waits_for_reset_and_retries_report_without_rebuilding(self):
         self.commit("broken", broken="ui")
-        with patch.dict(os.environ, SENTINEL_RATE_LIMIT="1"):
+        with patch.dict(os.environ, SENTINEL_RATE_LIMIT=json.dumps({"X_RateLimit_Remaining": 0, "X_RateLimit_Reset": 9_999_999_999})):
             with self.assertRaisesRegex(RuntimeError, "rate limit"):
                 self.tick()
         before = self.recorded()
@@ -900,6 +1228,40 @@ if Path('warning-' + lane).exists():
         builds = [entry for entry in self.recorded() if len(entry) == 4 and entry[1] in sentinel.LANES]
         self.assertEqual(len(builds), len(sentinel.LANES))
         self.assertNotIn("pending", json.loads((self.state / "state.json").read_text()))
+
+    def test_a_report_arrives_though_graphqls_quota_is_used_up(self):
+        # `gh issue` fails here as it does then, in every test.
+        self.commit("broken", broken="ui")
+        self.tick()
+        state = self.saved()
+        self.assertEqual((state["issue"], state["failing"]), (42, True))
+        self.assertNotIn("retry_after", state)
+        self.assertEqual([call[1] for call in self.recorded() if call[0] == "issue"], ["list", "create"])
+        [body] = [call[5] for call in self.recorded() if call[:2] == ["issue", "create"]]
+        self.assertEqual(body, (self.state / "issue.md").read_text())
+
+    def test_a_limited_report_waits_only_for_the_limit_it_met(self):
+        self.commit("broken", broken="ui")
+        for headers, wait in (({"X_RateLimit_Remaining": 0, "X_RateLimit_Reset": self.now + 900}, 900),
+                              ({"Retry_After": 300}, 300),
+                              ({"Retry_After": 5}, 120),
+                              ({}, 120)):
+            with self.subTest(headers=headers), patch.dict(os.environ, SENTINEL_RATE_LIMIT=json.dumps(headers)):
+                (self.state / "state.json").unlink(missing_ok=True)
+                with self.assertRaisesRegex(RuntimeError, "rate limit"):
+                    self.tick()
+                self.assertEqual(self.saved()["retry_after"], self.now + wait)
+
+    def test_the_newest_issue_with_the_title_is_found_open_or_closed(self):
+        self.state.mkdir()
+        title = sentinel.TITLE
+        found = {"items": [{"number": 9, "title": f"{title} again"}, {"number": 8, "title": title, "state": "closed"},
+                           {"number": 3, "title": title, "state": "open"}]}
+        with patch.object(sentinel.github_runs, "ask", return_value=(200, {}, json.dumps(found))) as ask:
+            number = sentinel.issue_titled(self.state / "state.json", {"github_repository": "o/r"}, title)
+        self.assertEqual(number, 8)
+        self.assertNotIn("state%3A", ask.call_args.args[0])
+        self.assertIn("sort=created&order=desc", ask.call_args.args[0])
 
     def test_notification_error_waits_before_retrying(self):
         self.commit("broken", broken="ui")
@@ -1012,11 +1374,11 @@ if Path('warning-' + lane).exists():
         passed = {"sha": self.first, "passed": True, "lanes": {}}
         calls = []
 
-        def github(path, state, *args):
-            calls.append(args[:3])
-            if args[:2] == ("issue", "close") and len(calls) == 3:
+        def github(path, state, method, where, /, **fields):
+            calls.append((method, where, fields.get("state")))
+            if fields.get("state") == "closed" and len(calls) == 3:
                 raise sentinel.GitHubNotificationError("HTTP 502")
-            return ""
+            return {}
 
         with patch.object(sentinel, "github", github):
             with self.assertRaises(sentinel.GitHubNotificationError):
@@ -1025,8 +1387,8 @@ if Path('warning-' + lane).exists():
             # what it saved, and closes it without a second comment.
             state = json.loads((self.state / "state.json").read_text())
             sentinel.report_tests(self.state, state, passed)
-        self.assertEqual(calls, [("issue", "edit", "7"), ("issue", "comment", "7"),
-                                 ("issue", "close", "7"), ("issue", "close", "7")])
+        self.assertEqual(calls, [("PATCH", "issues/7", None), ("POST", "issues/7/comments", None),
+                                 ("PATCH", "issues/7", "closed"), ("PATCH", "issues/7", "closed")])
         self.assertEqual((self.state / "test-issue.md").read_text(),
                          f"Main's tests pass at `{self.first}` in every lane.\n")
         self.assertFalse(state["tests_failing"])
@@ -1501,7 +1863,7 @@ if Path('warning-' + lane).exists():
         self.assertEqual(self.recorded_tests(), recorded)
         self.assertEqual((self.state / "test-issue.md").read_text(),
                          f"Main's tests pass at `{fixed}` in every lane.\n")
-        self.assertIn(["issue", "close", str(after["test_issue"]), "--repo", "fixture/repository"],
+        self.assertIn(["issue", "close", str(after["test_issue"])],
                       self.recorded())
 
         # A newer commit after `fixed` is still tested normally once cooldown elapses.
@@ -1937,11 +2299,14 @@ if Path('warning-' + lane).exists():
         calls = []
         failing = {"close"}
 
-        def github(path, state, *args):
-            calls.append(args[1])
-            if args[1] in failing:
+        def github(path, state, method, where, /, **fields):
+            does = {("GET", None): "list", ("POST", None): "comment" if where.endswith("/comments") else "create",
+                    ("PATCH", None): "edit", ("PATCH", "open"): "reopen", ("PATCH", "closed"): "close"}[
+                        method, fields.get("state")]
+            calls.append(does)
+            if does in failing:
                 raise sentinel.GitHubNotificationError("fixture outage")
-            return "[]" if args[1] == "list" else "https://github.com/fixture/repository/issues/42"
+            return {"items": [], "number": 42}
 
         def status(error=None):
             self.now += 120
@@ -1955,7 +2320,7 @@ if Path('warning-' + lane).exists():
             # The same error returning before the close succeeded is reported again.
             calls.clear()
             status(RuntimeError("first"))
-            self.assertEqual(calls, ["edit", "reopen"])
+            self.assertEqual(calls, ["reopen"])
             calls.clear()
             status()
             failing.clear()
@@ -2037,6 +2402,54 @@ cat {answer}
         self.assertIn("GitHub's Rust run 8 passed.", closed[1])
         self.assertEqual(issues({rust: passed}), [])
 
+    def test_an_open_issue_gets_one_comment_on_each_new_failure(self):
+        rust, state = ".github/workflows/rust.yml", self.state / "github-run-rust.json"
+
+        def issues(number, *failing, known=True, at=self.first, **more):
+            """The calls once run NUMBER failed with the tests FAILING, whether or not what is `known` says which."""
+            found = {f"test {test}": {"says": f"test {test}", "search": ["-G", test, "--"], "passed": None, "sha": at,
+                                      "run": f"Rust run {number}"} for test in failing}
+            self.github_runs = {rust: {"opening": "Failed.", "detail": f"Run {number}"} | ({"found": found} if known else {}) | more}
+            before = len(self.recorded()) if self.calls.exists() else 0
+            self.now += 120
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.tick()
+            return [entry for entry in self.recorded()[before:] if entry[0] == "issue"]
+
+        def said(calls):
+            return [entry[1] for entry in calls]
+
+        self.assertEqual(said(issues(1, "a", "b")), ["list", "create"])
+        # A later run or a retry that fails with the same, in another order or in part.
+        self.assertEqual(said(issues(2, "b", "a")), ["edit", "reopen"])
+        self.assertEqual(said(issues(3, "a")), ["edit", "reopen"])
+        self.assertEqual(said(issues(4, "a", "b")), ["edit", "reopen"])
+        # A comment that fails is tried again, alone.
+        with patch.dict(os.environ, SENTINEL_COMMENT_FAIL="1"):
+            self.assertEqual(said(issues(5, "a", "c", "d")), ["edit", "reopen", "comment"])
+        [comment] = issues(5, "a", "c", "d")
+        self.assertEqual(comment[:3], ["issue", "comment", "42"])
+        self.assertEqual(comment[comment.index("--body") + 1], "New in GitHub's Rust run 5:\n\n```text\ntest c\ntest d\n```")
+        self.assertEqual(issues(5, "a", "c", "d"), [])
+        # Once it closes, the next failure opens it anew with all it has to say.
+        self.assertEqual(said(issues(6, detail=None, recovery="Passed.")), ["edit", "comment", "close"])
+        self.assertNotIn("seen", json.loads(state.read_text()))
+        self.assertEqual(said(issues(7, "e")), ["edit", "reopen"])
+        self.assertEqual(said(issues(8, "a", "e")), ["edit", "reopen", "comment"])
+        # What an earlier sentinel had posted is not news, nor is what it doesn't say.
+        incident = json.loads(state.read_text())
+        del incident["seen"]
+        state.write_text(json.dumps(incident))
+        self.assertEqual(issues(8, "a", known=False), [])
+        self.assertEqual(issues(8, "a"), [])
+        self.assertEqual(said(issues(9, "a", "f")), ["edit", "reopen", "comment"])
+        # One that is back after its lane passed, while another lane kept the issue open, is told again, once.
+        with patch.object(sentinel.github_runs, "returned", side_effect=lambda _, seen_at, entry: seen_at != entry["sha"]) as returned:
+            self.assertEqual(said(issues(10, "a", at="b" * 40)), ["edit", "reopen", "comment"])
+            self.assertEqual(issues(10, "a", at="b" * 40), [])
+            self.assertEqual(json.loads(state.read_text())["seen"], {"test a": "b" * 40, "test f": self.first})
+        self.assertEqual(returned.call_args.args[0], self.repo)
+
     def test_a_long_tick_reads_github_again_after_each_lane(self):
         failed = {".github/workflows/rust.yml": {"opening": "Failed.", "detail": "Run 9"}}
         # The run fails once the tick has begun and checked its first lane.
@@ -2089,11 +2502,11 @@ cat {answer}
         self.state.mkdir()
         state_path = self.state / "state.json"
         state_path.write_text("{")
-        with patch.dict(os.environ, SENTINEL_RATE_LIMIT="1"):
+        with patch.dict(os.environ, SENTINEL_RATE_LIMIT=json.dumps({"X_RateLimit_Remaining": 0, "X_RateLimit_Reset": 9_999_999_999})):
             with self.assertRaises(json.JSONDecodeError):
                 self.tick()
         before = self.recorded()
-        self.assertEqual(before[-1], ["api", "rate_limit"])
+        self.assertEqual(before[-1][:2], ["issue", "list"])
         self.assertEqual(state_path.read_text(), "{")
 
         state_path.unlink()
@@ -2218,6 +2631,24 @@ print('check-lane-isolation: 6 lanes resolve only their own graphs')
         self.tick()
         self.assertTrue(any(entry[:3] == ["issue", "comment", "42"] and f"Recovered at `{fixed}`" in entry[4]
                             for entry in self.recorded()))
+
+    def test_a_killed_isolation_check_found_no_leak(self):
+        self.tick()
+        self.with_isolation_check()
+        script = self.origin / "scripts/check-lane-isolation"
+        finds = script.read_text()
+        script.write_text("#!/bin/sh\nkill -KILL $$\n")
+        self.commit("a check that is killed")
+        self.now += 120
+        with self.assertRaisesRegex(RuntimeError, "isolation with status -9"):
+            self.tick()
+        self.assertEqual(self.saved()["checked"], self.first)
+        self.assertFalse((self.state / "issue.md").exists())
+        script.write_text(finds)
+        fixed = self.commit("a check that ends")
+        self.now += 120
+        self.tick()
+        self.assertEqual(self.saved()["last_good"], fixed)
 
     def test_a_leak_is_bisected_like_a_lane_to_the_commit_that_made_it(self):
         self.tick()
@@ -2778,6 +3209,12 @@ for name in BINS:
         self.assertNotIn("inherited_from", rename_verdict)
         self.assertGreater(len(self.recorded_tests()), tests_before_rename)
 
+        # The settings page is compiled into a test, which a release asking for the commit gets run.
+        (self.origin / "docs/configuration.md").write_text("a setting is no longer named\n")
+        page_sha = self.commit("shorten the settings page")
+        page_verdict = sentinel.require_tests(self.repo, self.state, page_sha)
+        self.assertNotIn("inherited_from", page_verdict)
+
     def release_workflow(self, text="name: Release\n"):
         path = self.origin / ".github/workflows/release.yml"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -3061,9 +3498,23 @@ class HandOverTests(unittest.TestCase):
     def test_a_removed_runner_is_checked_out_again(self):
         _, lock = self.watcher()
         lock.close()
-        subprocess.run(["rm", "-rf", str(self.runner)], check=True)
+        theirs = self.repo / ".worktrees/theirs"
+        self.git("worktree", "add", "-q", "--detach", str(theirs), cwd=self.repo)
+        subprocess.run(["rm", "-rf", str(self.runner), str(theirs)], check=True)
         script, _ = self.watcher()
         self.assertIn("first", script.read_text())
+        # Its record may hold the only trace of somebody's staged work.
+        self.assertIn(str(theirs), self.git("worktree", "list", cwd=self.repo))
+
+    def test_a_removed_checkout_is_made_again(self):
+        head = self.git("rev-parse", "HEAD", cwd=self.repo)
+        checkout = sentinel.checkout_commit(self.repo, head)
+        theirs = self.repo / ".worktrees/theirs"
+        self.git("worktree", "add", "-q", "--detach", str(theirs), cwd=self.repo)
+        subprocess.run(["rm", "-rf", str(checkout), str(theirs)], check=True)
+        self.assertEqual(sentinel.checkout_commit(self.repo, head), checkout)
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=checkout), head)
+        self.assertIn(str(theirs), self.git("worktree", "list", cwd=self.repo))
 
     def test_a_running_watcher_keeps_its_copy_in_place(self):
         self.watcher()

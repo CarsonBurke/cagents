@@ -252,6 +252,18 @@ class MergeTrain(Fixture):
         # Git run there would have acted on the caller's checkout.
         self.assertEqual(self.git("symbolic-ref", "--short", "HEAD"), "main")
 
+    def test_repairing_its_worktree_keeps_the_records_of_other_missing_ones(self):
+        self.assertEqual(self.run_train("1"), 0, self.output)
+        theirs = self.repo / ".worktrees/theirs"
+        self.git("worktree", "add", "-q", "--detach", str(theirs))
+        shutil.rmtree(theirs)
+        # A train ended while it was changing its own, which was then deleted.
+        (self.repo / ".git/merge-train/changing-worktree").touch()
+        shutil.rmtree(self.repo / ".worktrees/merge-train")
+        self.assertEqual(self.run_train("1"), 0, self.output)
+        # Its record may hold the only trace of somebody's staged work.
+        self.assertIn(str(theirs), self.git("worktree", "list"))
+
     def test_bad_requests_run_nothing(self):
         for arguments in (("missing",), ("1", "1"), ("1", "--lanes", "gui"), ("1", "--lanes", "")):
             with self.subTest(arguments=arguments):

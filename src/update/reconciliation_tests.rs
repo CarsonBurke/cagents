@@ -138,6 +138,38 @@ fn failed_with(message: &str) -> UpdateJob {
     }
 }
 
+/// `cagents daemon reopen-update-windows` opens them from what they saved.
+#[test]
+fn a_failed_update_names_its_windows_until_it_is_settled() {
+    let state = tempfile::tempdir().unwrap();
+    let named = || windows::slots_to_reopen_in(state.path());
+    assert!(named().unwrap().is_empty(), "no update yet");
+    let mut job = failed_with("Some saved windows did not reopen");
+    write_job(state.path(), &job).unwrap();
+    assert!(named().unwrap().is_empty(), "it closed no windows");
+    let slots = vec!["primary".to_owned(), "device-w0123456789abcde".to_owned()];
+    windows::remember_slots(
+        state.path(),
+        &job,
+        slots.clone(),
+        None,
+        #[cfg(target_os = "linux")]
+        None,
+    )
+    .unwrap();
+    assert_eq!(named().unwrap(), slots);
+
+    let record = state.path().join(format!("{}.saved-windows.json", job.id));
+    let saved = fs::read(&record).unwrap();
+    fs::write(&record, b"not valid json").unwrap();
+    assert!(named().is_err(), "which windows is unknown, not none");
+    fs::write(&record, saved).unwrap();
+
+    job.phase = UpdatePhase::Complete;
+    write_job(state.path(), &job).unwrap();
+    assert!(named().unwrap().is_empty());
+}
+
 #[test]
 fn structural_settlement_checks_older_worker_no_refusal_and_no_restore_failure() {
     let state = tempfile::tempdir().unwrap();

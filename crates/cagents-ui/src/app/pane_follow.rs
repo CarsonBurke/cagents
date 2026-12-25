@@ -182,7 +182,9 @@ impl Cagents {
         // whose strip has yet to show it.
         if departure.from == departure.to {
             return if departure.follow && !self.slots_shown() {
-                self.focus_workspace_card(departure.card)
+                self.follow_unasked(departure.card, |app| {
+                    app.focus_workspace_card(departure.card)
+                })
             } else {
                 Task::none()
             };
@@ -198,7 +200,10 @@ impl Cagents {
                 .find(|channel| channel.id == departure.to)
                 .expect("found above")
                 .focused = Some(departure.card);
-            self.reveal_channel_card(departure.to, departure.card)
+            // The pane was in front already, whoever moved it.
+            self.follow_unasked(departure.card, |app| {
+                app.reveal_channel_card(departure.to, departure.card)
+            })
         } else {
             Task::none()
         };
@@ -342,7 +347,9 @@ impl Cagents {
         let moved = destination.cards.clone();
         // Leaving a strip discards the unused chats it opened with, but these
         // left it before the window did.
-        self.sparing_default_chats(&moved, |app| app.reveal_channel_card(channel, card))
+        self.sparing_default_chats(&moved, |app| {
+            app.follow_unasked(card, |app| app.reveal_channel_card(channel, card))
+        })
     }
 
     /// Moves strip panes into their channels as [`Self::adopt_strip_cards`]

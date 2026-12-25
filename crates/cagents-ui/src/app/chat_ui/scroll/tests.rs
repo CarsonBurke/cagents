@@ -5287,6 +5287,13 @@ fn a_reader_brought_back_sees_the_rows_they_saw() {
     assert_eq!(memory.returning(), None);
     assert_eq!(memory.landing(), None);
 
+    // A row they go to themselves needn't be one they saw.
+    memory.go_to("c", 24.0);
+    settle(&memory, &window, Some(1_100.0), None);
+    assert_eq!(top(&memory), Some(1_976.0));
+    assert_eq!(memory.offsets()["b"], -976.0);
+    assert!(!memory.at_edge(Edge::Start) && !memory.at_edge(Edge::End));
+
     // Whatever else takes the reader somewhere goes before it.
     memory.go_back(reading.clone());
     memory.land(9, 0.0);

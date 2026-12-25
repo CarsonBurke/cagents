@@ -187,6 +187,7 @@ mod edits;
 mod failed_reply;
 mod failure;
 mod file_suggestions;
+mod filed_turn;
 mod find_navigation;
 mod flow_layout;
 #[cfg(test)]
@@ -196,6 +197,7 @@ mod kept_draft;
 pub(in crate::app) mod limit_wait;
 mod reported_reset;
 use kept_draft::ConfirmedLoss;
+pub(super) use kept_draft::KeptWork;
 use revised::Revised;
 mod held_first_send;
 mod history_resume;
@@ -208,6 +210,9 @@ mod new_defaults;
 use new_chat_scope::carry_project_unchosen;
 pub use new_chat_scope::{DeviceWindow, ScopeKind};
 mod opening_name;
+mod own_messages;
+pub(in crate::app) use own_messages::own_message_key;
+use own_messages::own_message_modifiers;
 mod page_previews;
 mod pending_admission;
 #[cfg(test)]
@@ -1217,6 +1222,9 @@ pub(super) struct State {
     /// been dropped, until the next one opens. They last as long as the
     /// window: what they were made from is on this computer.
     unsent_attachments: HashMap<CardId, attachment_inserts::Unsent>,
+    /// Those of closed chats, for as long as `kept_chat_drafts` keeps a draft
+    /// under the same card that says so.
+    kept_attachments: HashMap<CardId, attachment_inserts::Unsent>,
     recovered_draft_selections: HashMap<CardId, pending_admission::RecoveredDraftSelection>,
     restored_draft_queues: HashMap<CardId, RestoredWaiting>,
     /// The model and effort of drafts whose runtime has been dropped, and what
@@ -1315,6 +1323,8 @@ pub(super) struct State {
     copied_images: Option<draft_images::Copied>,
     /// Dictation: the helper, the pane listening, and the model download.
     pub(super) dictation: dictation::Shared,
+    /// The turn that filed a candidate, while the reader is on the way to it.
+    filed_turn: filed_turn::State,
 }
 impl Default for State {
     fn default() -> Self {
@@ -1357,6 +1367,7 @@ impl Default for State {
             drafts: HashMap::new(),
             draft_attachments: HashMap::new(),
             unsent_attachments: HashMap::new(),
+            kept_attachments: HashMap::new(),
             recovered_draft_selections: HashMap::new(),
             restored_draft_queues: HashMap::new(),
             draft_models: HashMap::new(),
@@ -1395,6 +1406,7 @@ impl Default for State {
             rejected_draft_models: HashMap::new(),
             copied_images: None,
             dictation: dictation::Shared::default(),
+            filed_turn: filed_turn::State::default(),
         }
     }
 }
@@ -1494,7 +1506,9 @@ impl State {
             fresh_starts: _,
             deferred_pane_resumes: _,
             // Intentionally outlive card tombstoning (in-flight stops, return
-            // guards, cross-card queue recovery checkpoints, or window-wide state):
+            // guards, cross-card queue recovery checkpoints, what a closed
+            // chat reopens with, or window-wide state):
+            kept_attachments: _,
             checked_titles: _,
             image_dialog: _,
             sender: _,
@@ -1524,6 +1538,8 @@ impl State {
             copied_images: _,
             dictation: _,
             unsent_answers: _,
+            // One wish for the window, which lapses by itself.
+            filed_turn: _,
         } = self;
 
         channel_names.retain(|target, _| target.card != card);
@@ -3443,10 +3459,10 @@ enum Carrying {
     /// What the composer holds, which leaves it now.
     Draft,
     /// The held follow-ups, by ID, as the one message they make.
-    Followups(Vec<u64>, commands::Outgoing),
-    /// A message whose outcome was never confirmed, sent again under its
-    /// own key.
-    Again(commands::Outgoing),
+    Followups(Vec<u64>, Box<commands::Outgoing>),
+    /// The message whose outcome was never confirmed that was sent under
+    /// this key, sent again. It stays not confirmed unless the command goes.
+    Again(chat::DeliveryKey),
 }
 
 /// When and how the last turn ended, as the transcript's closing stamp says.
@@ -3473,7 +3489,6 @@ impl FinishedStamp {
     }
 }
 
-/// [`Action::CommandsDue`] for `target`, once a turn has had time to begin.
 fn is_stale_pagination_edge_error(page: Option<view::Page>, error: &str) -> bool {
     let trimmed = error.trim();
     match page {
@@ -3483,9 +3498,11 @@ fn is_stale_pagination_edge_error(page: Option<view::Page>, error: &str) -> bool
     }
 }
 
+/// [`Action::CommandsDue`] for `target`, once a turn has had time to begin
+/// and a choice to be reported.
 fn commands_due(target: Target) -> Task<Message> {
     cosmic::task::future(async move {
-        tokio::time::sleep(commands::TURN_PATIENCE).await;
+        tokio::time::sleep(commands::TURN_PATIENCE.max(commands::CHOICE_PATIENCE)).await;
         Message::ChatUi(Action::CommandsDue(target))
     })
 }
@@ -3899,7 +3916,23 @@ struct Recall {
     /// The take-back of every waiting message it was asked back with, and
     /// its place among them, where it was.
     batch: Option<BatchMember>,
+    /// Whether what came of asking was lost, with the connection or with an
+    /// answer that never came. The provider may let go of the message yet,
+    /// so its text still has a way back, but nobody waits for it: the
+    /// message can be asked for again.
+    doubtful: bool,
+    /// Whether this asks again for a message whose first answer was lost.
+    /// The provider may have let go of it then, so refusing now doesn't say
+    /// that its text won't come back.
+    again: bool,
+    /// When it was asked.
+    asked: Instant,
 }
+
+/// How long closing the window waits for a message on its way back: well past
+/// the wait for the command's own answer, and not for good, since the
+/// provider may never say.
+const RECALL_WAIT: Duration = Duration::from_secs(30);
 
 /// One message of a [`RecallBatch`]: the batch, and where it waited among
 /// the messages the batch takes back.
@@ -3982,6 +4015,17 @@ impl Recall {
                 format!("Couldn't {asked}: {detail}{stop}")
             }
             None => format!("{label} couldn't {asked}, so it will still be sent."),
+        }
+    }
+
+    /// What the composer says when nothing was heard of asking.
+    fn unanswered(&self, label: &str) -> String {
+        if self.returns {
+            format!(
+                "{label} didn't answer, so that message may still be sent. If {label} lets go of it, it comes back here."
+            )
+        } else {
+            format!("{label} didn't answer, so that message may still be sent.")
         }
     }
 
@@ -4277,6 +4321,15 @@ pub(super) struct ModelPicker {
     pub(super) provider: Option<Provider>,
 }
 
+/// The draft image a preview was last asked of, until its pixels are read.
+struct OpeningAttachment {
+    request: uuid::Uuid,
+    attachment: Attachment,
+    /// The control a key asked from. Another press may come before the image
+    /// opens.
+    opener: Option<iced::widget::Id>,
+}
+
 pub(super) struct Runtime {
     /// The card of the plan that what is in the composer was written about,
     /// which it asks to change. A message is written about none; see
@@ -4342,6 +4395,8 @@ pub(super) struct Runtime {
     /// Whether the person was having the conversation continue on another
     /// account when the pane was last drawn, which sends nothing again.
     continuing: std::cell::Cell<bool>,
+    /// Whether the keyboard belonged to the pane when it was last drawn.
+    has_keyboard: std::cell::Cell<bool>,
     /// How the chat was cut off, by the daemon's word when the pane was last
     /// drawn, until it goes on or the person says it is done.
     cut_off: std::cell::RefCell<Option<cut_off::CutOff>>,
@@ -4379,7 +4434,8 @@ pub(super) struct Runtime {
     /// when Send is pressed: a draft from before a stop is not a message that
     /// came after it.
     send_refused: bool,
-    /// Whether a Send waits for the usage of other accounts to be read.
+    /// Whether a Send waits for an account to go to: for the usage of others
+    /// to be read, or for the daemon to choose one.
     send_waits: bool,
     /// Whether a look at messages waiting for usage is already scheduled:
     /// see [`Self::followups_wait_for_usage`].
@@ -4633,15 +4689,15 @@ pub(super) struct Runtime {
     /// The tile whose image the composer's caret is on, which the tray shows
     /// as it shows a hovered one.
     caret_reference: Option<uuid::Uuid>,
-    /// The outstanding preview request and the draft image it reads.
-    opening_attachment: Option<(uuid::Uuid, Attachment)>,
+    opening_attachment: Option<OpeningAttachment>,
     thumbnails: thumbnails::Cache,
     attachment_inserts: attachment_inserts::Pending,
     /// The composer revision at which carried-over unsent text may still
     /// repeat a message the conversation received, and which one. Cleared
     /// once the transcript settles it, or the reader edits the text.
     draft_echo: Option<(u64, DraftEcho)>,
-    /// A refresh removed delivered text that may still be in the last save.
+    /// A refresh removed delivered text that may still be in the last save,
+    /// or put in the draft what was typed for a question that is gone.
     draft_echo_settled: bool,
     expanded: Revised<HashSet<String>>,
     /// The rare duplicate IDs in the active window need independent widget
@@ -4663,6 +4719,8 @@ pub(super) struct Runtime {
     answers: view::Answers,
     /// Answers a window saved, whose question hasn't come back.
     saved_answers: Vec<crate::model::UnsentAnswer>,
+    /// The requests whose answer was sent and may have arrived.
+    doubtful_answers: HashSet<String>,
     /// The pending requests whose refusal the reader is writing a note for.
     denial_notes: HashSet<String>,
     /// The card of each pending request.
@@ -4774,6 +4832,8 @@ pub(super) struct Runtime {
     /// The conversation index the window was last moved to, while the
     /// reader is still in the unloaded history around it.
     sought: Option<u64>,
+    /// The message of their own the reader is on the way to.
+    own_message: Option<own_messages::Going>,
     /// The conversation's window was last told to stay with the reader
     /// rather than follow its newest items: by a seek, which holds it, and
     /// until a refresh, which follows them again.
@@ -4876,6 +4936,12 @@ pub(super) const COMPOSER_SEARCH: &str = "chat-actions-search";
 const FORK_BACK_CONTROL: &str = "chat-fork-back";
 /// The permission mode in which a provider plans before it changes anything.
 pub(super) const PLAN_MODE: &str = chat::permission_mode::PLAN;
+/// Closing the window, or installing an update, would lose what a chat's
+/// device never received, which nothing saves.
+const UNSENT_ATTACHMENT_BLOCKER: &str =
+    "An attachment hasn't reached its chat's device. Retry or discard it in that chat first.";
+/// The same of a chat without a connection, whose pane offers neither.
+const UNCONNECTED_ATTACHMENT_BLOCKER: &str = "An attachment hasn't reached its chat's device, and that chat isn't connected. Close that chat first, or reconnect it to send the attachment.";
 pub(super) use chat::compose::{COMPACT_COMMAND, PERMISSIONS_COMMAND, permissions_available};
 use chat::compose::{SlashInvocation, slash_invocation};
 

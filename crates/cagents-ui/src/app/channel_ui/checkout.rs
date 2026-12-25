@@ -252,10 +252,10 @@ impl Cagents {
     ///
     /// The checkout is resolved as the daemon resolves a channel's, so the
     /// answer is the form the registry records and every window compares: a
-    /// submodule's main checkout, which the rows cannot tell from a linked
-    /// worktree, is still the main checkout, and a worktree reached through a
-    /// symlink is still the one worktree. Opening a checkout is a user's
-    /// action, so the few small reads this takes stay out of the view.
+    /// submodule's main checkout is the main one, also under the key panes were
+    /// once saved with, and a worktree reached through a symlink is still the
+    /// one worktree. Opening a checkout is a user's action, so the few small
+    /// reads this takes stay out of the view.
     fn checkout_at(
         &self,
         root: &Path,
@@ -269,10 +269,14 @@ impl Cagents {
                 super::super::worktree_ui::project_main_checkout(project)
             }
         };
+        // Panes from before the main checkout was found name the key instead.
+        let is_main = |project: &SidebarProject, main: &Path| {
+            main == root || (project.is_relocated() && project.repository == root)
+        };
         let (project, main) = if let Some(expected) = expected_project {
             let project = self.sidebar_model.project(expected)?;
             let main = main_checkout(project);
-            if main != root
+            if !is_main(project, &main)
                 && !project
                     .worktrees
                     .iter()
@@ -289,7 +293,7 @@ impl Cagents {
                 }
                 None => self.sidebar_model.projects.iter().find_map(|project| {
                     let main = main_checkout(project);
-                    (main == root).then_some((project, main))
+                    is_main(project, &main).then_some((project, main))
                 })?,
             }
         };
@@ -297,7 +301,10 @@ impl Cagents {
             // Device navigation has already checked the rows on their owner.
             // The registry uses None for the main checkout, wherever Git keeps
             // that checkout's metadata.
-            return Some((project.id, (main != root).then(|| root.to_path_buf())));
+            return Some((
+                project.id,
+                (!is_main(project, &main)).then(|| root.to_path_buf()),
+            ));
         }
         // A Git directory kept elsewhere, as a submodule's is, names none of
         // its rows, so which row is its main checkout rests on their order,
@@ -1763,6 +1770,56 @@ mod tests {
             assert_eq!((joined.title.as_str(), &joined.checkout), ("", &None));
             assert_eq!(joined.cards, vec![pane.id]);
         }
+    }
+
+    /// A pane saved while a submodule's Git directory stood for its main
+    /// checkout belongs to that checkout, whose folder is now its own.
+    #[test]
+    fn a_strip_pane_in_a_separate_git_directory_joins_the_main_checkout() {
+        let mut fixture = fixture();
+        let main = fixture.main.path().canonicalize().unwrap();
+        let kept = tempfile::tempdir().unwrap();
+        let key = kept.path().canonicalize().unwrap().join("metadata");
+        git(
+            &main,
+            &[
+                "init",
+                "--quiet",
+                "--separate-git-dir",
+                key.to_str().unwrap(),
+            ],
+        );
+        let project = &mut fixture.app.sidebar_model.projects[0];
+        project.repository.clone_from(&key);
+        project.primary = Some(main.clone());
+        let pane = strip_pane(&key);
+        Arc::make_mut(&mut fixture.app.durable).cards = vec![pane.clone()].into();
+        drop(fixture.app.refresh_sidebar_worktree_panes());
+        assert_eq!(
+            fixture.app.checkout_at(&key, None),
+            Some((fixture.project, None))
+        );
+        assert_eq!(
+            fixture.app.checkout_at(&key, Some(fixture.project)),
+            Some((fixture.project, None))
+        );
+        assert_eq!(
+            fixture.app.checkout_at(&main, None),
+            Some((fixture.project, None))
+        );
+        fixture.connect();
+
+        fixture.app.adopt_strip_cards();
+
+        let [channel] = &fixture.app.durable.channels[..] else {
+            panic!("one channel");
+        };
+        assert_eq!(channel.checkout, None);
+        assert_eq!(channel.cards, vec![pane.id]);
+        let CardKind::Terminal(session) = &fixture.app.card_state(pane.id).unwrap().kind else {
+            unreachable!();
+        };
+        assert_eq!(session.launch.working_directory, key, "left as saved");
     }
 
     /// An automation's unnamed channel in the main checkout, such as the

@@ -1333,9 +1333,9 @@ impl Cagents {
             })
             .map(|card| card.id)
             .collect::<Vec<_>>();
-        let mut kept = false;
+        let mut kept = super::chat_ui::KeptWork::default();
         for card in cards {
-            kept |= self.keep_unsent_on_close(card);
+            kept = kept.max(self.keep_unsent_on_close(card));
             self.chat_discard(card);
             self.teardown_removed_card(card);
             if let Some(state) = self.card_state_mut(card) {
@@ -1343,9 +1343,7 @@ impl Cagents {
             }
             Arc::make_mut(&mut self.durable).card_scopes.remove(&card);
         }
-        if kept {
-            self.report_kept_chat_work();
-        }
+        self.report_kept_chat_work(kept);
         let active_here = self.durable.channels.iter().any(|channel| {
             channel.project_id == id && self.durable.active_channel == Some(channel.id)
         }) || self
@@ -1392,7 +1390,7 @@ impl Cagents {
                     },
                     |worktree| worktree.path.clone(),
                 );
-                self.select_worktree(path, false)
+                self.unasked(|app| app.select_worktree(path, false))
             } else {
                 Arc::make_mut(&mut self.durable).active_channel = None;
                 self.active_workspace = None;
@@ -2260,9 +2258,9 @@ impl Cagents {
                         // The daemon has already closed every terminal and chat in
                         // the directory, so their cards are tombstoned here without
                         // a second close request: dropping a runtime only detaches.
-                        let mut kept = false;
+                        let mut kept = super::chat_ui::KeptWork::default();
                         for &id in &ids {
-                            kept |= self.keep_unsent_on_close(id);
+                            kept = kept.max(self.keep_unsent_on_close(id));
                             self.chat_discard(id);
                             self.teardown_removed_card(id);
                             if let Some(card) = self.card_state_mut(id) {
@@ -2327,7 +2325,9 @@ impl Cagents {
                         // window into the project.
                         let select =
                             match (self.durable.active_channel, self.active_workspace.clone()) {
-                                (Some(channel), _) => self.select_channel(channel),
+                                (Some(channel), _) => {
+                                    self.unasked(|app| app.select_channel(channel))
+                                }
                                 (None, None) => Task::none(),
                                 (None, Some(active)) => {
                                     let scope = if active.starts_with(&target.path) {
@@ -2335,7 +2335,7 @@ impl Cagents {
                                     } else {
                                         active
                                     };
-                                    self.select_worktree(scope, false)
+                                    self.unasked(|app| app.select_worktree(scope, false))
                                 }
                             };
                         self.persist();
@@ -2353,9 +2353,7 @@ impl Cagents {
                             &done.branch,
                         );
                         self.status = Some(self.offer_worktree_restore(notice, deleted));
-                        if kept {
-                            self.report_kept_chat_work();
-                        }
+                        self.report_kept_chat_work(kept);
                         let refresh = self.repository_load_task(
                             target.repository,
                             Some(target.project),
@@ -2621,6 +2619,28 @@ impl Cagents {
         };
         self.status = Some(TransientNotice::warning(Raised::Asked, reason));
         true
+    }
+
+    /// Refuses, and says so, to start an agent in a project whose main
+    /// checkout can't be found.
+    pub(super) fn refuse_without_main_checkout(&mut self, directory: &Path) -> bool {
+        let Some(reason) = self.missing_checkout_reason(directory) else {
+            return false;
+        };
+        self.status = Some(TransientNotice::error(Raised::Asked, reason));
+        true
+    }
+
+    /// Why no agent may start in `directory`: all it holds is Git's own data
+    /// for a project whose main checkout can't be found.
+    pub(super) fn missing_checkout_reason(&self, directory: &Path) -> Option<&'static str> {
+        (!crate::device::is_remote()
+            && self
+                .sidebar_model
+                .projects
+                .iter()
+                .any(|project| project.repository == directory && project.lacks_main_checkout()))
+        .then_some(crate::project_location::NO_MAIN_CHECKOUT)
     }
 
     /// Why nothing may start in `directory`: the project or worktree it is
@@ -3231,7 +3251,13 @@ impl Cagents {
                 design::title("Remove project from cagents?").into(),
                 super::notice_body(&removal.name),
                 super::notice_detail(
-                    crate::workspace_model::primary_checkout(&removal.repository)
+                    removal
+                        .project
+                        .and_then(|id| self.sidebar_model.project(id))
+                        .map_or_else(
+                            || crate::workspace_model::primary_checkout(&removal.repository),
+                            |project| project.folder(),
+                        )
                         .display()
                         .to_string(),
                 ),
@@ -3368,13 +3394,19 @@ fn project_worktree_roots(project: &SidebarProject) -> Vec<PathBuf> {
         .iter()
         .map(|worktree| worktree.path.clone())
         .collect::<Vec<_>>();
-    if let Some(primary) = project
-        .repository
-        .parent()
-        .filter(|parent| sidebar::is_primary_worktree(&project.repository, parent))
-        && !roots.iter().any(|root| root == primary)
+    let primary = project.primary_worktree();
+    // Panes from before the main checkout was found name the key.
+    let saved = project.is_relocated().then_some(&*project.repository);
+    for root in [
+        Some(primary).filter(|root| *root != project.repository),
+        saved,
+    ]
+    .into_iter()
+    .flatten()
     {
-        roots.push(primary.to_path_buf());
+        if !roots.iter().any(|known| known == root) {
+            roots.push(root.to_path_buf());
+        }
     }
     roots
 }
@@ -3647,9 +3679,12 @@ pub(super) fn runs_in_device_window(action: &Action) -> bool {
         | Action::DeleteBranchToo(..)
         | Action::Dismiss
         | Action::EditorsLoaded(_)
+        // An owner's picture is public, and comes from GitHub to this
+        // computer whichever computer the project is on.
+        | Action::AvatarLoaded { .. }
         | Action::Finished(_) => true,
         // Commands arrive through the sidebar.
-        Action::Command { .. } | Action::AvatarLoaded { .. } => false,
+        Action::Command { .. } => false,
     }
 }
 

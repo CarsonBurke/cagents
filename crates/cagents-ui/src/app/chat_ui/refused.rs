@@ -58,7 +58,7 @@ impl Action {
         Some(match self {
             Self::Attach(_) | Self::Dropped(..) => "nothing was attached",
             Self::Paste(_) => "nothing was pasted",
-            Self::Quote(..) => "nothing was quoted",
+            Self::Quote(..) | Self::QuoteWords(..) => "nothing was quoted",
             Self::Interrupt(_) => "nothing was stopped",
             Self::TakeBackQueued(..) | Self::TakeBackAllQueued(_) => "nothing was taken back",
             Self::RemoveQueued(..) => "the message wasn't removed",
@@ -368,6 +368,35 @@ impl Cagents {
         }
     }
 
+    /// Ends what waits for the start `attempted` to bring its chat's provider
+    /// up, now that it won't, and says what that came to.
+    pub(super) fn end_idle_resume(&mut self, attempted: Target) {
+        let runtime = match self.cards.get_mut(&attempted.card) {
+            Some(CardRuntime::Chat(runtime)) => Some(runtime),
+            _ => self.chat_ui.parked.get_mut(&attempted.card),
+        };
+        let Some(runtime) = runtime else {
+            return;
+        };
+        let target = runtime.target;
+        if let Some(pending) = runtime.take_idle_resume(attempted) {
+            self.say_wake_refused(target, &pending);
+        }
+    }
+
+    /// Ends what waits for the start `attempted`, whose answer was handled
+    /// without its provider coming to its chat's pane and which isn't still
+    /// being saved.
+    pub(super) fn end_unstarted_idle_resume(&mut self, attempted: Target) {
+        let starting = matches!(
+            self.chat_ui.phases.get(&attempted.card),
+            Some(Phase::Starting(attempt)) if attempt.target == attempted
+        );
+        if !starting && self.chat_runtime(attempted).is_none() {
+            self.end_idle_resume(attempted);
+        }
+    }
+
     /// Says what `pending` came to when the chat it woke didn't start again,
     /// unless the start said why itself.
     pub(super) fn say_wake_refused(&mut self, target: Target, pending: &IdleResumeAction) {
@@ -394,12 +423,20 @@ impl Cagents {
                 )
                 .note(undone)
             });
+            runtime.composer_notes.declined = submits;
+        } else if submits && runtime.disconnected && runtime.connect == saved_view::Connect::Failed
+        {
+            // The card that says it didn't connect says this too.
+            runtime.mark_unconnected_send();
         } else if runtime.composer_note().is_none() {
             runtime.note_attempt(if submits {
                 draft_start::NOT_CONNECTED_NOT_SENT.to_owned()
             } else {
                 Refusal::new("This chat isn't connected", "Try again once it is.").note(undone)
             });
+            runtime.composer_notes.declined = submits;
+        } else if submits {
+            runtime.mark_unconnected_send();
         }
     }
 }

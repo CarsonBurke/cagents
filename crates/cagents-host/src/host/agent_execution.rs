@@ -50,14 +50,14 @@ pub(super) mod terminals;
 mod transcript;
 pub(super) use transcript::{Conversation, Rollouts, conversation, conversation_id, sessions};
 pub(super) mod working_directory;
-#[cfg(target_os = "linux")]
-pub(in crate::host) use ownership::claims_deferred_interaction;
 pub(super) use ownership::{
     AutomationRelease, Reconciliation, cancel_agent_run_under_control, interactive_unless,
     reconcile_agent_run_under_control, take_over,
 };
 #[cfg(test)]
 pub(super) use ownership::{cancel_agent_run, interactive, reconcile_agent_run};
+#[cfg(target_os = "linux")]
+pub(in crate::host) use ownership::{claim_from_owner, claims_deferred_interaction};
 
 // Client IDs allocated to external sockets begin at one. This subscriber owns
 // only accepted execution sessions and never requests presentation delivery.
@@ -476,14 +476,24 @@ fn spawn_spec(
     host: &SharedHost,
     registry: &SharedRegistry,
     authority: &Authority,
+    destination: &Destination,
     spec: &Spec,
 ) -> Result<SpawnSpec, String> {
     let mut selected = spec.clone();
     let model = registry.lock().unwrap_or_else(|p| p.into_inner()).model()?;
-    selected.target.repository =
-        crate::project_location::resolve(&spec.target.repository, Some(&model))?.key;
+    let project = crate::project_location::resolve(&spec.target.repository, Some(&model))?;
     selected.target.directory =
         std::fs::canonicalize(&spec.target.directory).map_err(|e| e.to_string())?;
+    // A saved conversation goes on where it was, which its provider files it
+    // under.
+    if matches!(destination, Destination::New(_)) {
+        selected.target.directory = crate::project_location::start_directory(
+            selected.target.directory,
+            &project,
+            &project.key,
+        )?;
+    }
+    selected.target.repository = project.key;
     if !selected.target.directory.is_dir() {
         return Err("The agent working directory is not a directory".into());
     }
@@ -526,8 +536,9 @@ fn previous_spawn(
         .previous_agent_acceptance(origin, request)?)
 }
 
-/// A new agent, and what it started with in place of the person's choices, as
-/// sentences to say. Nothing is said again for a repeated request.
+/// A new agent, and what it started with in place of the person's choices or
+/// may not run on although the request names it, as sentences to say. Nothing
+/// is said again for a repeated request.
 pub(super) struct Started {
     pub(super) accepted: Accepted,
     pub(super) replaced: Vec<String>,
@@ -593,7 +604,14 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
         directory,
         inherit_sandbox,
         person,
-    } = spawn_spec(host, &execution_registry, authority, spec).map_err(invalid)?;
+    } = spawn_spec(
+        host,
+        &execution_registry,
+        authority,
+        &request.destination,
+        spec,
+    )
+    .map_err(invalid)?;
     // A saved conversation goes on as its provider has it: it is no new chat.
     let starting = if person && matches!(request.destination, Destination::New(_)) {
         starting::Starting::of(&selected, unnamed).map_err(invalid)?
@@ -635,7 +653,14 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
         if let Some(previous) = previous_spawn(&execution_registry, &owner, request)? {
             return Ok(previous.into());
         }
-        let current = spawn_spec(host, &execution_registry, authority, spec).map_err(invalid)?;
+        let current = spawn_spec(
+            host,
+            &execution_registry,
+            authority,
+            &request.destination,
+            spec,
+        )
+        .map_err(invalid)?;
         if current.spec.target.repository != selected.target.repository
             || current.spec.target.directory != selected.target.directory
             || working_directory::identity(&current.directory).map_err(invalid)? != recorded
@@ -669,15 +694,19 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
     );
     // The account decides which models and modes there are, so what the
     // person chose is held to them only now. A refusal drops the reservation.
-    let replaced = match &starting {
+    let catalog = accounts.catalog(&account);
+    let mut replaced: Vec<String> = match &starting {
         Some(starting) => starting
-            .settle(&mut selected, &account, accounts.catalog(&account).as_ref())
+            .settle(&mut selected, &account, catalog.as_ref())
             .map_err(invalid)?
             .iter()
             .map(|replaced| replaced.sentence())
             .collect(),
         None => Vec::new(),
     };
+    if matches!(request.destination, Destination::New(_)) {
+        replaced.extend(starting::unlisted(&selected, catalog.as_ref()));
+    }
     selected.account = Some(account.id());
     let accepted = execution_registry
         .lock()
@@ -689,7 +718,9 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
                 spec: Some(&selected),
                 directory: Some(recorded),
                 attachments,
-                ..Default::default()
+                // The courier starts what waited, and knows nothing of a
+                // sandbox its parent keeps.
+                waits_for_slot: !inherit_sandbox,
             },
             None,
             now(),
@@ -1217,6 +1248,13 @@ fn start_with_interrupt(
         Some(Provider::Busy(None | Some(FollowUpInterrupt::Nothing(_))))
     ) {
         let mut store = registry.lock().unwrap_or_else(|p| p.into_inner());
+        // A new agent's channel may be gone since; it must not wait for good.
+        if agent.session.is_none()
+            && let Err(error) = store.require_agent_place(&agent)
+        {
+            drop(store);
+            return Err(fail(format!("Not started: {error}")));
+        }
         if !store.take_agent_slot(id)? {
             return Ok((Start::Queued { behind: None }, None));
         }
@@ -1750,6 +1788,11 @@ fn dispatch_accepted_with_options(
     directory: Option<Arc<std::fs::File>>,
     inherit_sandbox: bool,
 ) -> Result<(), String> {
+    // One that waits for an agent slot is the courier's to start, which may
+    // have begun to. Its account's reservation stays, for as long as one lasts.
+    if accepted.run.result.diagnostic.as_deref() == Some(crate::agent_execution::WAITS_FOR_SLOT) {
+        return Ok(());
+    }
     let registry = registry(host)
         .inspect_err(|_| account_selection::release_run(host, accepted.run.id, false))?;
     let claimed = registry
@@ -1758,6 +1801,16 @@ fn dispatch_accepted_with_options(
         .claim_agent_dispatch(&accepted, now());
     if !claimed.inspect_err(|_| account_selection::release_run(host, accepted.run.id, false))? {
         account_selection::release_run(host, accepted.run.id, false);
+        let ended = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .agent_run(accepted.run.id)?
+            .state
+            .is_terminal();
+        if ended {
+            // Its scheduler has yet to let go of its agent.
+            announce(host, &registry);
+        }
         return Ok(());
     }
     if matches!(accepted.agent.origin, Origin::Automation { .. }) {
@@ -5219,19 +5272,22 @@ fn console(
             let accepted = registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .submit_agent(&agent.origin, &request, now())?;
+                .submit_agent_with_spec(
+                    &agent.origin,
+                    &request,
+                    Selection {
+                        waits_for_slot: true,
+                        ..Default::default()
+                    },
+                    None,
+                    now(),
+                )?;
             registry
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .claim_agent_interaction(id, Some(accepted.run.id))?;
             super::unfinished::wrote(host, terminal.id, Who::Person, stops);
-            // One that waits for an agent slot is the courier's to start, which
-            // may have begun to: a refused dispatch would call it unsent.
-            if accepted.run.result.diagnostic.as_deref()
-                != Some(crate::agent_execution::WAITS_FOR_SLOT)
-            {
-                dispatch_accepted(host, accepted.clone())?;
-            }
+            dispatch_accepted(host, accepted.clone())?;
             Ok(Reply::Accepted(accepted))
         }
         ConsoleCommand::Interrupt {
@@ -5297,7 +5353,7 @@ fn console(
                     .find(|request| request.id == *request_id)
                     .ok_or_else(|| format!("No pending request {request_id}"))?;
                 if answer_outlasts_chat(request, action) {
-                    use crate::pull_request_signals::shell_quote;
+                    use crate::process::shell_quote;
                     return Err(format!(
                         "The answer {action} is kept for later chats too, so it can't be given in this console. Choose one that ends with this chat, or run `cagents agent answer {id} {} {}` in a terminal you opened yourself.",
                         shell_quote(request_id),
