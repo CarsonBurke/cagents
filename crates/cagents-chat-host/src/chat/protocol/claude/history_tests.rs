@@ -875,3 +875,294 @@ fn abandoned_branch_plan_calls_and_reused_tool_ids_do_not_leak_into_active_branc
         }]]
     );
 }
+
+/// A long conversation of one turn, whose plan and first agent are at its
+/// start.
+fn long_conversation() -> Fixture {
+    let agent = |id: &str| {
+        json!({"type":"assistant","message":{"id":id,"role":"assistant","content":[
+            {"type":"tool_use","id":id,"name":"Agent","input":{"description":format!("Review {id}")}}
+        ]}})
+    };
+    let reviewed = |id: &str, address: &str| {
+        json!({"type":"user","toolUseResult":{"agentId":address},"message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":id,"content":"Reviewed"}
+        ]}})
+    };
+    Fixture::of(620, move |index| match index {
+        0 => {
+            json!({"type":"user","message":{"role":"user","content":"Speed up the opening of long chats"}})
+        }
+        1 => json!({"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"tool_use","id":"todo","name":"TodoWrite","input":{"todos":[
+                {"content":"Land the fix","status":"in_progress"}
+            ]}}
+        ]}}),
+        2 => json!({"type":"user","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"todo","content":"Todos have been modified successfully."}
+        ]}}),
+        3 => agent("early"),
+        4 => reviewed("early", "a0000000000000001"),
+        600 => agent("late"),
+        601 => reviewed("late", "a0000000000000002"),
+        // Every page has a call whose result follows it.
+        i if i % 10 == 5 => json!({"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"tool_use","id":format!("call-{i}"),"name":"Bash","input":{"command":format!("make {i}")}}
+        ]}}),
+        i if i % 10 == 6 => json!({"type":"user","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":format!("call-{}", i - 1),"content":format!("Built {i}")}
+        ]}}),
+        i => {
+            json!({"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":format!("Work {i}")}]}})
+        }
+    })
+}
+
+/// What `adapter` says once an earlier page is no longer on its way.
+fn arrived(adapter: &mut dyn Adapter) -> Step {
+    crate::test_timing::wait_for("the rest of the transcript", || {
+        adapter
+            .refresh_metadata()
+            .filter(|step| step.events.contains(&Event::HistoryLoading(false)))
+    })
+}
+
+/// The earlier page `adapter` hands over, once it has read what it needs.
+fn earlier(adapter: &mut dyn Adapter) -> Result<Step, String> {
+    let asked = adapter.command(Command::LoadEarlier)?;
+    if !asked.events.contains(&Event::HistoryLoading(true)) {
+        return Ok(asked);
+    }
+    assert_eq!(asked.events.len(), 1, "it only says that it is loading");
+    let mut read = arrived(adapter);
+    read.events
+        .retain(|event| *event != Event::HistoryLoading(false));
+    match read.events.pop() {
+        Some(Event::HistoryError(error)) => Err(error),
+        last => {
+            read.events.extend(last);
+            Ok(read)
+        }
+    }
+}
+
+/// The rows of each page a reader hands over, from the newest to the oldest,
+/// and everything else it says about the conversation.
+fn read_to_the_start(adapter: &mut dyn Adapter) -> (Vec<Vec<Item>>, Vec<Event>) {
+    let (mut pages, mut about) = (Vec::new(), Vec::new());
+    let mut step = adapter.initialize().unwrap();
+    loop {
+        let mut more = None;
+        for event in step.events {
+            match event {
+                Event::History {
+                    items,
+                    has_earlier,
+                    unfetched,
+                } => {
+                    assert_eq!(unfetched.unwrap() > 0, has_earlier);
+                    pages.push(items);
+                    more = Some(has_earlier);
+                }
+                event => about.push(event),
+            }
+        }
+        if !more.expect("each step hands over a page") {
+            return (pages, about);
+        }
+        step = earlier(adapter).unwrap();
+    }
+}
+
+fn opened_from_its_end(fixture: &Fixture) -> Box<dyn Adapter> {
+    let quarter = fixture.bytes.len() as u64 / 4;
+    create_history_page(&fixture.launch, quarter).unwrap().1
+}
+
+#[test]
+fn a_conversation_opened_from_its_end_pages_back_to_its_start() {
+    let fixture = long_conversation();
+    let mut whole = create_history_for_start(&fixture.launch).unwrap().1;
+    let (expected, _) = read_to_the_start(whole.as_mut());
+    assert!(expected.len() > 4, "{} pages", expected.len());
+
+    let mut page = opened_from_its_end(&fixture);
+    let (pages, _) = read_to_the_start(page.as_mut());
+    assert_eq!(pages, expected);
+    // It is at the start now, as the whole reader is.
+    let again = page.command(Command::LoadEarlier).unwrap();
+    let expected = whole.command(Command::LoadEarlier).unwrap();
+    assert_eq!(
+        format!("{:?}", again.events),
+        format!("{:?}", expected.events)
+    );
+}
+
+#[test]
+fn what_only_all_of_a_conversation_says_comes_with_its_earlier_pages() {
+    let fixture = long_conversation();
+    let count = |events: &[Event], wanted: fn(&Event) -> bool| {
+        events.iter().filter(|event| wanted(event)).count()
+    };
+    let plan: fn(&Event) -> bool = |event| matches!(event, Event::Plan { .. });
+    let title: fn(&Event) -> bool = |event| matches!(event, Event::OpeningTitle(_));
+    let early: fn(&Event) -> bool =
+        |event| matches!(event, Event::AgentAddress(address) if address.subagent == "early");
+    let late: fn(&Event) -> bool =
+        |event| matches!(event, Event::AgentAddress(address) if address.subagent == "late");
+
+    let mut page = opened_from_its_end(&fixture);
+    let opened = page.initialize().unwrap().events;
+    assert_eq!(
+        [plan, title, early, late].map(|of| count(&opened, of)),
+        [0, 0, 0, 1]
+    );
+
+    let mut page = opened_from_its_end(&fixture);
+    let (_, about) = read_to_the_start(page.as_mut());
+    assert_eq!(
+        [plan, title, early, late].map(|of| count(&about, of)),
+        [1, 1, 1, 1]
+    );
+    // It is still a page to read, and says so once.
+    assert_eq!(
+        count(&about, |event| matches!(event, Event::Exited { .. })),
+        1
+    );
+}
+
+#[test]
+fn what_claude_wrote_after_a_conversation_opened_stays_out_of_its_earlier_pages() {
+    let fixture = long_conversation();
+    let mut whole = create_history_for_start(&fixture.launch).unwrap().1;
+    let (expected, _) = read_to_the_start(whole.as_mut());
+
+    let mut page = opened_from_its_end(&fixture);
+    let mut file = std::fs::File::options()
+        .append(true)
+        .open(&fixture.path)
+        .unwrap();
+    for index in 0..150 {
+        let parent = if index == 0 {
+            "row-619".to_owned()
+        } else {
+            format!("later-{}", index - 1)
+        };
+        writeln!(
+            file,
+            "{}",
+            json!({"type":"assistant","uuid":format!("later-{index}"),"parentUuid":parent,
+                "sessionId":SESSION,"message":{"role":"assistant","content":format!("Later {index}")}})
+        )
+        .unwrap();
+    }
+    assert_eq!(read_to_the_start(page.as_mut()).0, expected);
+}
+
+#[test]
+fn a_page_nobody_asked_for_never_reads_the_rest_of_a_conversation() {
+    let fixture = long_conversation();
+    let mut whole = create_history_for_start(&fixture.launch).unwrap().1;
+    let (expected, _) = read_to_the_start(whole.as_mut());
+
+    let mut page = opened_from_its_end(&fixture);
+    let rows = |step: Step| {
+        step.events
+            .into_iter()
+            .find_map(|event| match event {
+                Event::History { items, .. } => Some(items),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let mut pages = vec![rows(page.initialize().unwrap())];
+    while let Some(step) = page.fill_earlier().unwrap() {
+        pages.push(rows(step));
+    }
+    assert!(pages.len() < expected.len());
+    assert!(page.fill_earlier().unwrap().is_none());
+    // Someone pages back, and it goes on from there.
+    pages.push(rows(earlier(page.as_mut()).unwrap()));
+    assert_eq!(pages, expected[..pages.len()]);
+    // From then on a page is only a page.
+    pages.push(rows(page.fill_earlier().unwrap().unwrap()));
+    assert_eq!(pages, expected[..pages.len()]);
+}
+
+#[test]
+fn a_page_on_its_way_is_not_read_twice() {
+    let fixture = long_conversation();
+    let mut page = opened_from_its_end(&fixture);
+    page.initialize().unwrap();
+    while page.fill_earlier().unwrap().is_some() {}
+    let asked = page.command(Command::LoadEarlier).unwrap();
+    assert_eq!(asked.events, [Event::HistoryLoading(true)]);
+    assert!(page.metadata_wake().is_some());
+    // Asked again before it has come.
+    assert!(
+        page.command(Command::LoadEarlier)
+            .unwrap()
+            .events
+            .is_empty()
+    );
+    assert!(page.fill_earlier().unwrap().is_none());
+    let read = arrived(page.as_mut());
+    let pages = read
+        .events
+        .iter()
+        .filter(|event| matches!(event, Event::History { .. }))
+        .count();
+    assert_eq!(pages, 1);
+    assert_eq!(read.events.last(), Some(&Event::HistoryLoading(false)));
+}
+
+#[test]
+fn a_rest_that_cannot_be_read_is_asked_for_again() {
+    let fixture = long_conversation();
+    let mut whole = create_history_for_start(&fixture.launch).unwrap().1;
+    let (expected, _) = read_to_the_start(whole.as_mut());
+
+    let mut page = opened_from_its_end(&fixture);
+    page.initialize().unwrap();
+    // Shorter than it was when the page opened.
+    let file = std::fs::File::options()
+        .write(true)
+        .open(&fixture.path)
+        .unwrap();
+    file.set_len(fixture.bytes.len() as u64 / 2).unwrap();
+    earlier(page.as_mut()).unwrap_err();
+    std::fs::write(&fixture.path, &fixture.bytes).unwrap();
+    let mut pages = Vec::new();
+    loop {
+        let step = earlier(page.as_mut()).unwrap();
+        let Some((items, has_earlier)) = step.events.into_iter().find_map(|event| match event {
+            Event::History {
+                items, has_earlier, ..
+            } => Some((items, has_earlier)),
+            _ => None,
+        }) else {
+            panic!("no page");
+        };
+        pages.push(items);
+        if !has_earlier {
+            break;
+        }
+    }
+    assert_eq!(pages, expected[1..]);
+}
+
+/// A reader asked for no more than the end, as one that only looks for the
+/// last answer, still refuses what comes before it.
+#[test]
+fn a_reader_of_only_the_end_refuses_what_comes_before_it() {
+    let fixture = long_conversation();
+    let quarter = fixture.bytes.len() as u64 / 4;
+    let mut ending = create_history_ending(&fixture.launch, quarter).unwrap().1;
+    ending.initialize().unwrap();
+    let error = loop {
+        if let Err(error) = ending.command(Command::LoadEarlier) {
+            break error;
+        }
+    };
+    assert_eq!(error, history::BEFORE_ENDING);
+}

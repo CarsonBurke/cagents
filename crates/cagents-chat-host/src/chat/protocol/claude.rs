@@ -156,12 +156,31 @@ pub(super) fn create_history_ending(
     create_inner(launch, None, true, Reading::Ending(bytes))
 }
 
+pub(super) fn transcript_length(launch: &Launch) -> u64 {
+    let id = launch.session_id.as_deref().unwrap_or_default();
+    History::locate(launch, id)
+        .ok()
+        .and_then(|(config, cwd)| History::length(&config, &cwd, id))
+        .unwrap_or_default()
+}
+
+/// [`create_history_ending`], whose reader reads the rest of the conversation
+/// once it is asked for a page before that end.
+pub(super) fn create_history_page(
+    launch: &Launch,
+    bytes: u64,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
+    create_inner(launch, None, true, Reading::EndingFirst(bytes))
+}
+
 /// How much of a resumed conversation's transcript to read.
 #[derive(Clone, Copy)]
 enum Reading {
     Whole,
     /// About this many of its last bytes.
     Ending(u64),
+    /// The same, and the rest once it is asked for.
+    EndingFirst(u64),
     /// None of it, once it is known to be there, when a provider resumes it.
     None,
 }
@@ -386,9 +405,13 @@ fn create_inner(
                 }
                 // A reader with no provider is all that will show it.
                 Reading::Whole | Reading::None => None,
-                Reading::Ending(bytes) => Some(bytes),
+                Reading::Ending(bytes) | Reading::EndingFirst(bytes) => Some(bytes),
             };
-            History::open(&config, &cwd, id, saved_root, ending).map(Some)
+            let mut history = History::open(&config, &cwd, id, saved_root, ending)?;
+            if let (Reading::EndingFirst(_), Some(ending)) = (reading, &mut history.ending) {
+                ending.goes_on = true;
+            }
+            Ok(Some(history))
         })
         .transpose()
     {
@@ -1694,6 +1717,7 @@ struct Claude {
     context_result_window: Option<u64>,
     context_usage_stale: bool,
     history: Option<History>,
+    history_rest: history_rest::HistoryRest,
     /// Why a resumed conversation's saved history could not be read. The
     /// provider still resumes it; the transcript says what is missing.
     history_error: Option<String>,
@@ -3857,6 +3881,7 @@ mod blocked_calls;
 mod events;
 mod history;
 mod history_branches;
+mod history_rest;
 mod history_scan;
 #[cfg(test)]
 mod history_tests;

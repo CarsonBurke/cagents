@@ -370,6 +370,7 @@ impl Claude {
             forget: [
                 session_id,
                 history,
+                history_rest,
                 history_error,
                 pending,
                 retired,

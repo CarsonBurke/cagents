@@ -209,6 +209,10 @@ impl Adapter for Claude {
         if self.activity.is_busy() {
             return None;
         }
+        // The title can wait for the page someone asked for.
+        if let Some(rest) = self.history_rest.wake() {
+            return Some(rest);
+        }
         let title = self
             .titles
             .as_ref()
@@ -250,6 +254,9 @@ impl Adapter for Claude {
         }
         if self.activity.is_busy() {
             return None;
+        }
+        if self.history_rest.wake().is_some() {
+            return self.earlier_page_read();
         }
         let title = self.session_id.as_ref().and_then(|id| {
             self.titles
@@ -512,7 +519,11 @@ impl Adapter for Claude {
                 has_earlier: history.offset > 0,
             });
             step.events.extend(children);
-            step.events.extend(plan.map(|steps| Event::Plan { steps }));
+            // The indexed end can lack tasks the plan began with.
+            step.events.extend(
+                plan.filter(|_| history.ending.is_none())
+                    .map(|steps| Event::Plan { steps }),
+            );
             self.history = Some(history);
         }
         if self.history_only {
@@ -802,48 +813,11 @@ impl Adapter for Claude {
             }
             Command::ResumeAfterLogin { failure, .. } => self.verify_login(failure),
             Command::Refresh => self.control(json!({"subtype":"get_context_usage"})),
-            Command::LoadEarlier => {
-                let Some(mut history) = self.history.take() else {
-                    return Err("Claude has no earlier persisted history".into());
-                };
-                let from = history.offset;
-                // An earlier page replays launches whose agents settled long
-                // ago; which agents are still running is already known.
-                let running = self.background_agents.clone();
-                // Nor does it change the plan the newer history left: its
-                // tasks were created before the ones the plan already has.
-                let plan_tasks = std::mem::take(&mut self.plan_tasks);
-                let plan_calls = std::mem::take(&mut self.plan_calls);
-                let replay = history
-                    .page()
-                    .and_then(|frames| self.replay_history_page(&frames));
-                self.plan_tasks = plan_tasks;
-                self.plan_calls = plan_calls;
-                let step = match replay {
-                    Ok(step) => step,
-                    Err(error) => {
-                        // Validation refused the page. Retry reads the same records.
-                        history.offset = from;
-                        self.history = Some(history);
-                        return Err(error);
-                    }
-                };
-                self.background_agents = running;
-                let mut items = settled(step.events);
-                self.stop_earlier_steps(&mut items);
-                let has_earlier = history.offset > 0;
-                let unfetched = Some(history.unfetched(from - history.offset, items.len()));
-                self.history = Some(history);
-                Ok(Step {
-                    events: vec![Event::History {
-                        items,
-                        has_earlier,
-                        unfetched,
-                    }],
-                    ..Step::default()
-                })
-            }
+            Command::LoadEarlier => Ok(self.load_earlier(true)?.unwrap_or_default()),
         }
+    }
+    fn fill_earlier(&mut self) -> Result<Option<Step>, String> {
+        self.load_earlier(false)
     }
     fn expendable_write(&self, frame: &Value) -> bool {
         frame["type"] == "control_request"
