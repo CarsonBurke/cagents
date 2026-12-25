@@ -247,7 +247,20 @@ impl Runtime {
     /// to work.
     fn ending_heading(&self, signed_in: bool) -> Option<(Cause, Option<String>)> {
         // One that can't be started has a card above the composer.
-        if self.is_draft() || self.start_blocked.is_some() || !self.rested() {
+        if self.is_draft() || self.start_blocked.is_some() {
+            return None;
+        }
+        // Its card takes the place of all others.
+        if self.cut_off_waits()
+            && let Some(cut_off) = self.cut_off()
+        {
+            let heading = self.cut_off_heading(&cut_off);
+            return Some((
+                Cause::CutOff,
+                Some(format!("{heading}. It continues by itself.")),
+            ));
+        }
+        if !self.rested() {
             return None;
         }
         let outcome = self.finished_outcome();
