@@ -717,6 +717,7 @@ impl RepositoryRuntime {
                 let (wanted, chosen_tone) = self.wanted_pdf_view();
                 let drawn = self.document_read_view;
                 self.original_read_attested = false;
+                let compared = self.diff_pathspec();
                 if self.rejects_reload_replacement(&result) {
                     let DocumentState::Loading { predecessor } = &mut self.document else {
                         unreachable!("only a retained reload rejects its replacement");
@@ -745,6 +746,7 @@ impl RepositoryRuntime {
                     self.refresh_find_matches();
                     // The kept comparison is asked for again, as on any
                     // landing.
+                    self.drop_diffs_of_another_file(compared.as_deref());
                     return Task::batch([
                         self.restore_visible_scroll(),
                         self.ensure_current_diff(identity.card),
@@ -811,6 +813,7 @@ impl RepositoryRuntime {
                         });
                     // The open asked Git again for the comparison it kept on
                     // screen, as the reader asked for a fresh read.
+                    self.drop_diffs_of_another_file(compared.as_deref());
                     return Task::batch([
                         line.unwrap_or_else(Task::none),
                         self.restore_visible_scroll(),
@@ -1001,12 +1004,7 @@ impl RepositoryRuntime {
                 // to re-render, so the page reconciles with the shell as it is
                 // now. Nothing to reconcile renders nothing.
                 let retone = self.retone_document(identity.card, &cosmic::theme::active());
-                // The row may already have asked Git about itself, which for a
-                // symbolic link is the link. The buffer is the target, so that
-                // comparison is discarded and read again from the target.
-                if self.followed_source().is_some() {
-                    self.drop_mutable_diffs();
-                }
+                self.drop_diffs_of_another_file(compared.as_deref());
                 // The comparison the shown buffer reads: Diff's rows, or the
                 // index baseline Edit marks the uncommitted lines against.
                 let reload = self.ensure_current_diff(identity.card);
@@ -1255,18 +1253,17 @@ impl RepositoryRuntime {
                             self.diff_change.min(self.change_count().saturating_sub(1));
                         // Edit reads the comparison only for its markers, so
                         // its buffer and scroll stay where the reader has them.
-                        if self.source_surface == SourceSurface::Diff {
+                        let scroll = if self.source_surface == SourceSurface::Diff {
                             self.restore_native_viewport();
-                            let scroll = self.restore_visible_scroll();
-                            if self.followed().is_some() {
-                                // Gone back to, a commit may have been
-                                // rewritten since. Its rows tell what to look
-                                // for.
-                                let recheck = self.refresh_head_basis(identity.card);
-                                return Task::batch([scroll, recheck]);
-                            }
-                            return scroll;
-                        }
+                            self.restore_visible_scroll()
+                        } else {
+                            Task::none()
+                        };
+                        // `HEAD` may have moved since a comparison gone back
+                        // to was taken. Its rows tell what to look for in a
+                        // rewritten commit, and the line the reader was on.
+                        let recheck = self.refresh_head_basis(identity.card);
+                        return Task::batch([scroll, recheck]);
                     }
                 }
                 Task::none()
@@ -2291,10 +2288,12 @@ impl RepositoryRuntime {
                     }
                 }
                 // Only a comparison still on its old `HEAD`, with no choice
-                // in progress, is replaced; anything else has moved on.
+                // in progress, is replaced; anything else has moved on. One
+                // whose rows the reader's place awaits asks again with them.
                 if !self.accepts_selected(&identity)
                     || self.diff_basis != previous
                     || self.basis_resolution.is_some()
+                    || self.place_awaits_rows()
                 {
                     return Task::none();
                 }
@@ -2472,6 +2471,7 @@ impl RepositoryRuntime {
                 self.pending_diff_source = Some(SourceLineAnchor {
                     side,
                     line,
+                    in_buffer: false,
                     fraction: 0.0,
                     horizontal: self.live_diff_horizontal(),
                 });
