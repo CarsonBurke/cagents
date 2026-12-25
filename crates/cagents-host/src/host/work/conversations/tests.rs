@@ -1979,6 +1979,11 @@ fn a_number_or_branch_used_in_another_checkout_is_not_the_conversation_s_own() {
         std::fs::create_dir_all(root.join(directory)).unwrap();
     }
     std::fs::create_dir_all(&sibling).unwrap();
+    // Git passes over a `.git` directory without it.
+    for repository in ["app", "stats", "clone"] {
+        let head = root.join(repository).join(".git/HEAD");
+        std::fs::write(head, "ref: refs/heads/main\n").unwrap();
+    }
     std::fs::write(sibling.join("commondir"), "../..\n").unwrap();
     std::fs::write(
         root.join("sibling/.git"),
