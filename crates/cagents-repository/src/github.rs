@@ -250,12 +250,12 @@ pub struct GitHubHeadRepository {
 
 /// Source identity is never inferred from the PR's base repository or author.
 impl PullRequest {
-    /// Keeps only the first sentence of its description. A listing is held
+    /// Keeps only what its description opens with. A listing is held
     /// in memory, on disk and in caches other processes read, and shows no
     /// more of it than that.
     pub fn summarize(&mut self) {
         if let Some(body) = self.body.take() {
-            self.summary = crate::work::first_sentence(&body);
+            self.summary = crate::work::opening(&body);
         }
     }
 
@@ -294,8 +294,7 @@ pub struct PullRequest {
     pub title: String,
     #[serde(default)]
     pub body: Option<String>,
-    /// The first sentence of its description, in a listing that kept no more
-    /// of it.
+    /// What its description opens with, in a listing that kept no more of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
     pub state: RemoteValue,

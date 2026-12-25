@@ -334,7 +334,7 @@ fn describe(item: &mut Item, local: &scan::Local, summary: Option<String>, sizes
     item.size = own.and_then(|own| sizes.get(&own.span)?.size());
 }
 
-/// The pull request of `branch`, with the first sentence of its description.
+/// The pull request of `branch`, with what its description opens with.
 fn pull_request_for(
     project: &ProjectView<'_>,
     local: &scan::Local,

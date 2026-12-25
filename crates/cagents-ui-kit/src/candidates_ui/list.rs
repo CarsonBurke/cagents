@@ -24,7 +24,7 @@ use super::{
 use crate::{
     candidates::{
         Candidate,
-        steward::{Mode, Request},
+        steward::{Mode, Request, State as Stage},
     },
     design::{self, space},
     interaction::{RichTip, context_menu_lazy, focused_unclaimed_key, is_space, tooltip},
@@ -55,6 +55,9 @@ const MENU_WIDTH: f32 = 280.0;
 /// beside another pane keeps that room for the words, over a line more of them.
 const WIDE: f32 = 720.0;
 const WIDE_LINES: usize = 2;
+/// How much of what stands in the way of the work is said before what it is
+/// about, which would have no room after more.
+const DRAWN_SENTENCES: usize = 2;
 const SLIM_LINES: usize = 3;
 
 /// The room around a row's words.
@@ -605,8 +608,9 @@ impl<'a> View<'a> {
         let current = matches!(&state.cursor, Some(Cursor::Card(card)) if *card == row.card);
         let halt = state.halt(row);
         let said = self.said(&entry, halt.map(|(_, halt)| halt), calendar);
+        let unsaid = entry.unsaid(&said, halt.is_none());
         let touched = entry.touched(calendar);
-        let name = self.name(&entry, &said, touched.as_ref());
+        let name = self.name(&entry, &said, &unsaid, touched.as_ref());
 
         let title = widget::container(
             // What the person hasn't opened as it is now stands out.
@@ -620,19 +624,24 @@ impl<'a> View<'a> {
         .class(design::transparent())
         .center_y(TITLE_LINE);
         let hover = hover_reveal::Region::new();
-        // The bar at the foot has the actions for what is selected.
-        let shown = (current && !selected)
-            .then(|| self.actions(row, halt, true))
+        // While rows are selected, the bar at the foot has the actions, which
+        // are about those.
+        let actions = state
+            .selection
+            .is_empty()
+            .then(|| self.actions(&entry, halt, current))
             .flatten();
-        let revealed = (!current && !selected)
-            .then(|| self.actions(row, halt, false))
-            .flatten();
-        let mut title = ui_controls::row_end(
-            title,
-            Some(shown.unwrap_or_else(|| self.end(row, wide, touched))),
-        )
-        .gap(space::M)
-        .height(TITLE_LINE);
+        // Beside another pane they would leave no room for the title of the
+        // row being read, which keeps them until the pointer or Tab is there.
+        let (shown, revealed) = if current && wide {
+            (actions, None)
+        } else {
+            (None, actions)
+        };
+        let mut title =
+            ui_controls::row_end(title, shown.or_else(|| wide.then(|| self.figures(row))))
+                .gap(space::M)
+                .height(TITLE_LINE);
         if let Some(actions) = revealed {
             title = title.actions(
                 actions,
@@ -643,7 +652,13 @@ impl<'a> View<'a> {
                 },
             );
         }
-        let mut lines = vec![title.into()];
+        let mut first = vec![title.into()];
+        first.extend(touched.map(|touched| time(touched, unsaid, wide)));
+        let first = widget::row::with_children(first)
+            .width(Length::Fill)
+            .spacing(space::S)
+            .align_y(Alignment::Center);
+        let mut lines = vec![first.into()];
         lines.extend(self.about(&entry, &said, wide, theme).map(|about| {
             match self.tip(&entry, halt.map(|(_, halt)| halt), &said) {
                 Some(tip) => tooltip(about, tip),
@@ -703,13 +718,15 @@ impl<'a> View<'a> {
     /// stops only on the row the keyboard is on.
     fn actions(
         &self,
-        row: &'a Row,
+        entry: &Entry<'a>,
         halt: Option<(TerminalId, &'a Halt)>,
         stops: bool,
     ) -> Option<Element<'a, Action>> {
+        let row = entry.row;
         let button = |label: &'static str, tip: &'static str, key: &'static str, action| {
             tooltip(
                 ui_controls::button::secondary(label)
+                    .name(format!("{label}: {}", row.title))
                     .compact()
                     .focus_stop(stops)
                     .on_press_maybe(self.gated(action)),
@@ -718,19 +735,28 @@ impl<'a> View<'a> {
         };
         let mut actions = Vec::with_capacity(2);
         // The person can help an agent that can't go on in its chat.
-        actions.extend(halt.map(|(chat, _)| {
-            button(
-                "Open chat",
-                "Go to the agent that stopped",
-                CHAT_KEY,
-                Action::OpenChat(chat),
-            )
-        }));
+        let tip = if halt.is_some() {
+            "Go to the agent that stopped"
+        } else {
+            "Go to the agent that waits for you"
+        };
+        actions.extend(
+            (self.state.chat_to_help(row))
+                .map(|chat| button("Open chat", tip, CHAT_KEY, Action::OpenChat(chat))),
+        );
         actions.extend(self.state.steward_toggle(row).map(|command| {
             let (label, tip) = match &command {
                 steward_ui::Command::Ask(Request::Remove { .. }) => {
                     ("Don’t steward", "Take it off the queue")
                 }
+                steward_ui::Command::Ask(Request::Mark { mode, .. }) => (
+                    if self.state.stewarded(&row.card).is_some() {
+                        "Steward again"
+                    } else {
+                        mode.label()
+                    },
+                    steward_ui::mode_detail(*mode),
+                ),
                 _ => (Mode::Soft.label(), steward_ui::mode_detail(Mode::Soft)),
             };
             button(label, tip, STEWARD_KEY, Action::Steward(command))
@@ -783,7 +809,13 @@ impl<'a> View<'a> {
     ) -> Vec<Said<'a>> {
         let state = self.state;
         let mut said: Vec<Said<'a>> = Vec::new();
-        let mut say = |text: Cow<'a, str>, class: TextClass| said.push(Said { text, class });
+        let mut say = |text: Cow<'a, str>, class: TextClass| {
+            said.push(Said {
+                drawn: said.len() < DRAWN_SENTENCES,
+                text,
+                class,
+            });
+        };
         let agent = entry.attention();
         if let Some(waiting) = agent.filter(|agent| agent.waits_on_user()) {
             say(waiting.look().label.into(), design::warning_text);
@@ -800,6 +832,12 @@ impl<'a> View<'a> {
         }
         for trouble in entry.trouble() {
             say(trouble.into(), design::destructive_text);
+        }
+        if entry.unread_status().is_some() {
+            say(
+                "Its status couldn’t be read".into(),
+                design::destructive_text,
+            );
         }
         if entry.unpushed() {
             say(
@@ -820,20 +858,25 @@ impl<'a> View<'a> {
             };
             say(words.into(), design::accent_text);
         }
-        if let Some(stewarded) = state.stewarded(&entry.row.card) {
-            let landing = state.landing(entry.row, stewarded);
-            say(
-                steward_ui::sentence(stewarded, landing),
-                steward_ui::text_class(stewarded, landing),
-            );
-        }
-        if halt.is_none()
-            && matches!(
-                agent,
-                Some(AttentionState::Working | AttentionState::Background)
-            )
+        // The agent that waits there is the one that stewards it, or else
+        // keeps the one that does from going on.
+        let asks = agent.is_some_and(AttentionState::waits_on_user);
+        if let Some(stewarded) = state
+            .stewarded(&entry.row.card)
+            .filter(|stewarded| !(asks && stewarded.state == Stage::NeedsMe))
         {
-            say("Being worked on".into(), design::muted_text);
+            let landing = state.landing(entry.row, stewarded);
+            // Only what needs the person has a colour.
+            let class = match stewarded.state {
+                Stage::NeedsMe | Stage::Failed => steward_ui::text_class(stewarded, landing),
+                Stage::Queued | Stage::Running | Stage::Done => design::muted_text,
+            };
+            // What came of the person's own mark is told whatever else is.
+            said.push(Said {
+                text: steward_ui::sentence(stewarded, landing),
+                class,
+                drawn: true,
+            });
         }
         said
     }
@@ -874,7 +917,7 @@ impl<'a> View<'a> {
             let lead = if follows { format!("{lead} · ") } else { lead };
             span(lead.into(), design::muted_text)
         }));
-        for said in said {
+        for said in said.iter().filter(|said| said.drawn) {
             let stop = if said.text.ends_with(['.', '…', '!', '?']) {
                 " "
             } else {
@@ -882,7 +925,7 @@ impl<'a> View<'a> {
             };
             spans.push(span(format!("{}{stop}", said.text).into(), said.class));
         }
-        spans.extend(summary.map(|summary| span(summary.into(), design::secondary_text)));
+        spans.extend(summary.map(|summary| span(summary.into(), design::timeline_text)));
         (!spans.is_empty()).then(|| {
             widget::container(
                 iced::widget::rich_text(spans)
@@ -916,7 +959,12 @@ impl<'a> View<'a> {
         if let Some(Halt::Stopped(fact)) = halt {
             notes.extend(fact.detail.clone());
         }
-        notes.extend(entry.unsaid(said));
+        notes.extend(
+            said.iter()
+                .filter(|said| !said.drawn)
+                .map(|said| said.text.to_string()),
+        );
+        notes.extend(entry.unread_status().map(str::to_owned));
         notes.extend(
             (entry.item)
                 .filter(|_| entry.agent().is_some())
@@ -946,7 +994,7 @@ impl<'a> View<'a> {
             };
             return attention_mark(state, design::LEADING_ICON_SIZE);
         }
-        if !entry.blocked().is_empty() {
+        if !entry.blocked().is_empty() || entry.unread_status().is_some() {
             return glyph((Icon::Warning, design::destructive_color));
         }
         let checks = entry.checks_summary().map(|checks| checks.worst);
@@ -979,71 +1027,45 @@ impl<'a> View<'a> {
         }
     }
 
-    /// How much there is to read and when it last changed. The figures are
-    /// each in a column as wide as the longest listed, and a zero is left
-    /// blank.
-    fn end(&self, row: &Row, wide: bool, touched: Option<Touched>) -> Element<'a, Action> {
-        let column = |text: String, width: f32, class: TextClass| -> Element<'a, Action> {
+    /// How much there is to read. The figures are each in a column as wide as
+    /// the longest listed, and a zero is left blank.
+    fn figures(&self, row: &Row) -> Element<'a, Action> {
+        let column = |text: String, width: f32| -> Element<'a, Action> {
             widget::container(
                 design::caption(text)
-                    .class(cosmic::theme::Text::Custom(class))
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
                     .wrapping(iced::widget::text::Wrapping::None),
             )
             .width(width)
             .align_x(iced::alignment::Horizontal::Right)
             .into()
         };
-        let mut end = Vec::with_capacity(4);
-        if wide {
-            let figures = self.state.figures;
-            let size = &row.size;
-            let lines = |sign: char, lines: u64, figures: u8, class| {
-                (figures > 0).then(|| {
-                    let text = match lines {
-                        0 => String::new(),
-                        lines => format!("{sign}{lines}"),
-                    };
-                    column(text, (f32::from(figures) + 1.0) * FIGURE_WIDTH, class)
-                })
-            };
-            end.extend((figures.files > 0).then(|| {
-                column(
-                    match size.files {
-                        0 => String::new(),
-                        count => files(count),
-                    },
-                    f32::from(figures.files) * FIGURE_WIDTH + FILES_WORD_WIDTH,
-                    design::muted_text,
-                )
-            }));
-            end.extend(lines(
-                '+',
-                size.additions,
-                figures.added,
-                design::added_text,
-            ));
-            end.extend(lines(
-                '−',
-                size.deletions,
-                figures.removed,
-                design::removed_text,
-            ));
-        }
-        end.extend(touched.map(|touched| {
-            let time = design::caption(touched.short)
-                .class(cosmic::theme::Text::Custom(design::muted_text))
-                .wrapping(iced::widget::text::Wrapping::None);
-            let time = tooltip(time, RichTip::new(touched.said).note(touched.full));
-            if wide {
-                widget::container(time)
-                    .width(TOUCHED_WIDTH)
-                    .align_x(iced::alignment::Horizontal::Right)
-                    .into()
-            } else {
-                time
-            }
-        }));
-        widget::row::with_children(end)
+        let figures = self.state.figures;
+        let size = &row.size;
+        let lines = |sign: char, lines: u64, figures: u8| {
+            (figures > 0).then(|| {
+                let text = match lines {
+                    0 => String::new(),
+                    lines => format!("{sign}{lines}"),
+                };
+                column(text, (f32::from(figures) + 1.0) * FIGURE_WIDTH)
+            })
+        };
+        let changed = (figures.files > 0).then(|| {
+            column(
+                match size.files {
+                    0 => String::new(),
+                    count => files(count),
+                },
+                f32::from(figures.files) * FIGURE_WIDTH + FILES_WORD_WIDTH,
+            )
+        });
+        let columns = changed
+            .into_iter()
+            .chain(lines('+', size.additions, figures.added))
+            .chain(lines('−', size.deletions, figures.removed))
+            .collect();
+        widget::row::with_children(columns)
             .spacing(space::S)
             .align_y(Alignment::Center)
             .into()
@@ -1051,7 +1073,13 @@ impl<'a> View<'a> {
 
     /// What a screen reader announces for a row: what pressing it opens, and
     /// what the row says.
-    fn name(&self, entry: &Entry<'a>, said: &[Said<'a>], touched: Option<&Touched>) -> String {
+    fn name(
+        &self,
+        entry: &Entry<'a>,
+        said: &[Said<'a>],
+        unsaid: &[String],
+        touched: Option<&Touched>,
+    ) -> String {
         let state = self.state;
         let row = entry.row;
         let mut name = vec![format!("Open {}", row.title)];
@@ -1073,7 +1101,7 @@ impl<'a> View<'a> {
             name.push(work_ui::name(item).to_owned());
         }
         name.extend(said.iter().map(|said| said.text.to_string()));
-        name.extend(entry.unsaid(said));
+        name.extend(unsaid.iter().cloned());
         let filed = row
             .filed
             .and_then(|filed| state.summaries.get(filed)?.as_deref());
@@ -1294,10 +1322,12 @@ impl<'a> Entry<'a> {
         if let Some(review @ Review::ChangesRequested) = self.review() {
             blocked.push(ui_controls::review_label(review).to_owned());
         }
-        if let Some(error) = self.item.and_then(|item| item.error.as_ref()) {
-            blocked.push(format!("Its status could not be read: {error}"));
-        }
         blocked
+    }
+
+    /// Why its worktree's status is not known.
+    fn unread_status(&self) -> Option<&'a str> {
+        self.item?.error.as_deref()
     }
 
     /// What keeps it from landing, the worst first.
@@ -1330,10 +1360,17 @@ impl<'a> Entry<'a> {
             .is_some_and(|known| known.confirmed && known.pull_request.awaits_merge_answer())
     }
 
-    /// What is known of how the work stands and `said` leaves out: checks still
+    /// What is known of how the work stands and `said` leaves out: that an
+    /// agent is at it, unless what is said is why it doesn't go on, checks still
     /// running or done, whether it merges, and changes nobody committed.
-    fn unsaid(&self, said: &[Said<'_>]) -> Vec<String> {
+    fn unsaid(&self, said: &[Said<'_>], goes_on: bool) -> Vec<String> {
         let mut unsaid = Vec::new();
+        let works = goes_on
+            && matches!(
+                self.attention(),
+                Some(AttentionState::Working | AttentionState::Background)
+            );
+        unsaid.extend(works.then(|| "Being worked on".to_owned()));
         unsaid.extend(self.checks_summary().map(|checks| checks.name()));
         unsaid.extend(
             self.awaits_merge_answer()
@@ -1437,6 +1474,25 @@ struct Touched {
 struct Said<'a> {
     text: Cow<'a, str>,
     class: TextClass,
+    /// Whether the row has room for it, or else tells it on hover.
+    drawn: bool,
+}
+
+/// When a row's work last changed, over which is what else is known of it.
+fn time<'a>(touched: Touched, unsaid: Vec<String>, wide: bool) -> Element<'a, Action> {
+    let time = design::caption(touched.short)
+        .class(cosmic::theme::Text::Custom(design::muted_text))
+        .wrapping(iced::widget::text::Wrapping::None);
+    let tip = RichTip::new(touched.said).note(touched.full);
+    let time = tooltip(time, unsaid.into_iter().fold(tip, RichTip::note));
+    if wide {
+        widget::container(time)
+            .width(TOUCHED_WIDTH)
+            .align_x(iced::alignment::Horizontal::Right)
+            .into()
+    } else {
+        time
+    }
 }
 
 /// How a run of text is drawn, read from the drawing theme.

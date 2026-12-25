@@ -61,7 +61,7 @@ pub fn card(candidate: &Candidate) -> CardRef {
     }
 }
 
-/// What a row's work is about, in a sentence: a pull request's description
+/// What a row's work is about, in a few sentences: a pull request's description
 /// was written last, and for others to read, then comes what was `filed`,
 /// then what the first commit says beneath its subject.
 pub fn summary<'a>(item: Option<&'a Item>, filed: Option<&'a str>) -> Option<&'a str> {
@@ -81,8 +81,8 @@ pub fn is_open(state: &CandidateState) -> bool {
 /// Every piece of work to go through: the board's candidates, with what was
 /// filed about them, and the filed ones the board has no card for.
 ///
-/// `summaries` holds the first sentence of each filed candidate's
-/// description, by its position in `candidates`.
+/// `summaries` holds what each filed candidate's description opens with, by its
+/// position in `candidates`.
 pub fn rows(board: &Board, candidates: &[Candidate], summaries: &[Option<String>]) -> Vec<Row> {
     let filed = filed(candidates);
     let projects: HashMap<&Path, _> = board

@@ -229,9 +229,14 @@ pub fn toggle(queue: &Queue, items: &[ItemRef]) -> Option<Command> {
         }
     }
     if !unmarked.is_empty() {
+        // One that is taken up again goes as far as it was to go before.
+        let mode = match &unmarked[..] {
+            [item] => queue.of(item).map_or(Mode::Soft, |entry| entry.mode),
+            _ => Mode::Soft,
+        };
         Some(Command::Ask(Request::Mark {
             items: unmarked,
-            mode: Mode::Soft,
+            mode,
         }))
     } else if !waiting.is_empty() {
         Some(Command::Ask(Request::Remove { ids: waiting }))
@@ -343,7 +348,7 @@ pub fn sentence(entry: &Entry, landing: Option<Landing>) -> Cow<'static, str> {
                 Mode::Merge => "Will be merged when it’s ready",
             };
             if entry.automation.is_none() {
-                format!("{marked}, once an automation that does it is on").into()
+                format!("{marked} once an automation for it is on").into()
             } else if entry.note.is_some() {
                 format!("{marked}, but is held up").into()
             } else {
@@ -781,7 +786,7 @@ mod tests {
         waiting.automation = None;
         assert_eq!(
             sentence(&waiting, None),
-            "Will be stewarded, once an automation that does it is on"
+            "Will be stewarded once an automation for it is on"
         );
     }
 
@@ -813,6 +818,20 @@ mod tests {
         assert_eq!(of(&["runs", "one"]), Some(Request::Remove { ids }));
         assert_eq!(of(&["runs"]), None);
         assert_eq!(of(&[]), None);
+
+        // One taken up again is to go as far as it was before.
+        let mut failed = entry(branch("one"), State::Failed);
+        failed.mode = Mode::Merge;
+        let queue = Queue {
+            entries: vec![failed],
+        };
+        assert_eq!(
+            toggle(&queue, &[branch("one")]),
+            Some(Command::Ask(Request::Mark {
+                items: vec![branch("one")],
+                mode: Mode::Merge,
+            }))
+        );
     }
 
     #[test]

@@ -28,7 +28,7 @@ macro_rules! checks {
 pub(super) const CHECKS: &str = checks!();
 /// Review and check state, which GitHub computes per pull request (a hundred
 /// rollups can time out a query), so it is asked for open ones alone, as is
-/// the description, of which only its first sentence is kept.
+/// the description, of which only what it opens with is kept.
 pub(super) const REVIEW: &str =
     concat!("body mergeable mergeStateStatus reviewDecision ", checks!());
 /// Further pages of one pull request's checks, at the commit they belong to.
@@ -464,7 +464,10 @@ mod tests {
         assert_eq!(listing.open[0].additions, Some(7));
         assert_eq!(listing.open[0].changed_files, Some(3));
         // Of its description, only what that says first is kept.
-        assert_eq!(listing.open[0].summary.as_deref(), Some("Says what broke."));
+        assert_eq!(
+            listing.open[0].summary.as_deref(),
+            Some("Says what broke. And why.")
+        );
         assert_eq!(listing.open[0].body, None);
         assert_eq!(listing.open[1].summary, None);
         let carded = listing.open[0].to_work(true);

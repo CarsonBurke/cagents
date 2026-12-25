@@ -232,7 +232,7 @@ pub struct Read {
 }
 
 impl Listed {
-    /// Takes what was read, and reads each description's first sentence
+    /// Takes what was read, and reads what each description opens with
     /// here, where the list was read rather than where it is drawn.
     pub fn new(
         candidates: Vec<Candidate>,
@@ -281,7 +281,7 @@ fn last_edited(item: &crate::work::Item) -> Option<u64> {
 
 /// What a filed candidate's description says first.
 fn summary(candidate: &Candidate) -> Option<String> {
-    crate::work::first_sentence(&candidate.description)
+    crate::work::opening(&candidate.description)
 }
 
 /// The list's read, which is checked against the daemon's revision first.
@@ -364,7 +364,8 @@ pub enum Action {
     ClearSelection,
     /// Asks to dismiss what is selected and still open.
     DismissSelected,
-    /// Opens the chat of the agent on a row that stopped.
+    /// Opens the chat of the agent on a row that waits for the person or
+    /// stopped.
     OpenChat(TerminalId),
     /// The person says the selected rows' stopped agents left nothing to do.
     SettleSelected,
@@ -1201,6 +1202,20 @@ impl State {
         self.halts(row)
             .into_iter()
             .max_by_key(|(chat, halt)| (halt.stopped_at(), *chat))
+    }
+
+    /// The agent on `row` that needs the person: one that waits for them, or
+    /// that stopped.
+    fn chat_to_help(&self, row: &Row) -> Option<TerminalId> {
+        let waits = |session: &&crate::work::Session| {
+            session.is_agent()
+                && AttentionState::of_activity(session.state)
+                    .is_some_and(AttentionState::waits_on_user)
+        };
+        self.item(row)
+            .and_then(|item| work_ui::urgent_sessions(item).into_iter().find(waits))
+            .map(|session| session.id)
+            .or_else(|| self.halt(row).map(|(chat, _)| chat))
     }
 
     /// Every chat that stopped on each selected row that has one, so that a
@@ -2379,9 +2394,9 @@ impl State {
     /// The key the view answers while it has the keyboard and nothing in it
     /// took the key. The arrows, Page Up and Page Down, Home and End walk the
     /// list, selecting with Shift; Enter opens the row, `c` the chat of its
-    /// agent that stopped, `s` marks it for stewarding or takes it off the
-    /// queue, Space selects it, Ctrl+A selects every row listed and Escape
-    /// clears the selection. On a candidate's page, Escape goes back
+    /// agent that waits or stopped, `s` marks it for stewarding or takes it
+    /// off the queue, Space selects it, Ctrl+A selects every row listed and
+    /// Escape clears the selection. On a candidate's page, Escape goes back
     /// and `c` writes feedback.
     pub fn key(&self, event: &iced::keyboard::Event) -> Option<Action> {
         use iced::keyboard::{Event, Key, key::Named};
@@ -2438,8 +2453,7 @@ impl State {
             Key::Named(Named::Enter) => Some(Action::OpenCurrent),
             _ if letter == Some('c') => match self.current() {
                 Some((_, Line::Row(row))) => {
-                    let (chat, _) = self.halt(&self.rows[row])?;
-                    Some(Action::OpenChat(chat))
+                    self.chat_to_help(&self.rows[row]).map(Action::OpenChat)
                 }
                 _ => None,
             },

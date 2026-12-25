@@ -1299,16 +1299,17 @@ command palette's **Open candidates** open the pane on the list.
 Under each title is what you should know first: that an agent there waits for
 you, what keeps the work from landing, such as failing checks, a merge conflict
 or changes a reviewer asked for, commits in its worktree that aren't pushed, and
-feedback you wrote and didn't send. The first sentence of its description
-follows. At the end of the row are the files and lines it changes and when it
-last changed; beside another pane, only when. Hover the words under the title
-for the rest, such as how its checks went and what is not committed yet. Work
+feedback you wrote and didn't send. The first sentences of its description
+follow. At the end of the row are the files and lines it changes and when it
+last changed; in a narrow pane, only when. Hover that for the rest, such as how
+its checks went and what is not committed yet. Work
 nobody touched for as long as makes a card **Stale** waits behind one line at
 the end of the list.
 
 A row also says when the agent stopped partway through, such as "Cut off 5 min
 ago", or is out of usage, and until when if the provider says. Press **Open
-chat**, or `C` on the row, to carry on there. If there is nothing left to do,
+chat**, or `C` on the row, to carry on there, or to answer an agent that waits
+for you. If there is nothing left to do,
 select the row and press **Mark as done**, and it stops saying so. Usage limits
 show only for chats this window has loaded.
 
@@ -1975,21 +1976,23 @@ project does, and each run uses an account as the automation's other runs would.
 An item's row shows whether it is queued, running, finished, failed or needs
 you: because its run asks something, or was cut off and may have left work half
 done. One marked **Steward and merge** whose run finished without merging its
-pull request says **Finished · not merged**, or **Finished · no pull request
-found** where GitHub was read since and cagents found none from its branch. One
+pull request says **Stewarded, but not merged** in Candidates, or **Stewarded,
+but no pull request was found** where GitHub was read since and cagents found none from its branch. One
 opened by another account can take half an hour to show. Once it merges, its
-work leaves the list, and its pull request says **Merged**. A run's chat closes
+work leaves the list, and its pull request says **Merged**. Elsewhere, such as
+on a pull request, the same reads **Finished · not merged** and **Finished · no
+pull request found**. A run's chat closes
 when the run ends, which stops what its agent had left running in the
-background. The agent may have been waiting for that, so the row says **Finished
-· background work stopped**. Hovering over a row whose run ended shows what was
+background. The agent may have been waiting for that, so the row says
+**Stewarded, but its background work was stopped**. Hovering over a row whose run ended shows what was
 stopped and the last thing its agent said, or the reason when the run failed
 with one. A run that waits for your answer doesn't count towards **At once**, so
 one question doesn't hold up the items after it; an automation still has at most
 8 runs open. Answer the question in its chat, or with `cagents agent requests`
 and `cagents agent answer`. An item also waits while another agent is working in
 its worktree, or needs you there, and while subagents of the run before it are
-still at work. A row that waits for more than its turn says **held up**, or **no
-automation on**, and hovering over it says why. While an item waits you can move
+still at work. A row that waits for more than its turn says that it is held up,
+or that it waits for an automation to be on, and hovering over it says why. While an item waits you can move
 it or take it off the queue; while an agent works on it, choose **Stop its run**
 first. The queue is kept when cagents restarts, and no item is given to two
 runs. An item whose pull request merged or closed before its turn is marked

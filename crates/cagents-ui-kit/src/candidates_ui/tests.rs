@@ -948,9 +948,14 @@ fn a_row_says_that_its_agent_stopped_or_has_no_usage_left() {
     settled.sort();
     assert_eq!(settled, [session(1), session(2)]);
     item.sessions = vec![agent(2, ActivityState::Approval)];
-    let asking = row_name(&state(&item, &[(session(2), limit.clone())]));
+    let mut waits = state(&item, &[(session(2), limit.clone())]);
+    let asking = row_name(&waits);
     assert!(asking.contains("Waiting for your permission"), "{asking}");
     assert!(!asking.contains("Out of usage"), "{asking}");
+    // Its question is answered in its chat, a key away.
+    waits.update(Action::Step(ListStep::Next));
+    let opens = waits.key(&pressing("c", Modifiers::empty()));
+    assert!(matches!(opens, Some(Action::OpenChat(chat)) if chat == session(2)));
 
     // Tried again, it is at work before the daemon takes its record back.
     item.sessions = vec![agent(2, ActivityState::Working)];

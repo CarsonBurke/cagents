@@ -43,7 +43,7 @@ pub struct WorkItem {
     /// title, else what someone filed it as, its first commit's subject, or
     /// what its agent calls it, else its branch's name.
     pub title: String,
-    /// The first sentence written about what it does, as plain text.
+    /// The first sentences written about what it does, as plain text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
     /// The branch as it is on the computer; absent for a pull request whose
