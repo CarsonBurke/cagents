@@ -35,6 +35,7 @@ pub mod terminal {
     pub use worker::holder::{
         inspect as inspect_holder, inspect_current as inspect_current_holder,
     };
+    pub use worker::sweep_stale_report_sockets;
     pub use worker::{InputHandoffRefusal, InputSettling};
     pub use worker::{UpgradePreview, UpgradeSnapshot, UpgradeView};
     #[cfg(any(test, feature = "test-support"))]

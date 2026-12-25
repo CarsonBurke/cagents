@@ -580,9 +580,12 @@ pub(super) fn start_terminal_view_owned_reserved(
     // Adoption already inspected this holder's issued source. Keep that exact
     // receipt alias in the independently installed owner, including when the
     // startup commit fails; the relaunch projection has no ownership proof.
-    let install_session = previous
+    let mut install_session = previous
         .as_ref()
         .map_or_else(|| session.clone(), |previous| previous.source.clone());
+    if adoption.is_some() && session.resume_hint.is_some() {
+        install_session.resume_hint = session.resume_hint.clone();
+    }
     #[cfg(target_os = "linux")]
     let may_defer_publication = client_id == 0
         && adoption.is_some()
@@ -1273,7 +1276,22 @@ pub(super) fn publish_installed_terminal(
     {
         return Err(not_found(id));
     }
-    let canonical = state.descriptor_as(false, id)?.session;
+    let mut canonical = state.descriptor_as(false, id)?.session;
+    if expected.was_adopted()
+        && canonical.resume_hint.is_none()
+        && let Some(sql) = &sql
+        && let Some(hint) = sql
+            .saved_terminal_resume_hint(&canonical)
+            .map_err(model_unavailable)?
+    {
+        canonical.resume_hint = Some(hint.clone());
+        if let Some(record) = state.terminals.get_mut(&id)
+            && record.handle.same_worker(expected)
+        {
+            record.set_resume_hint(Some(&hint));
+        }
+        state.presentation.set_resume_hint(id, expected, Some(hint));
+    }
     let basis = crate::workspace_model::views::TerminalRemovalBasis::Worker {
         owner: state.proof().clone(),
         instance: expected.execution_instance(),
