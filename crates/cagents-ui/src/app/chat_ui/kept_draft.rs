@@ -71,6 +71,29 @@ impl Cagents {
         self.collect_unsent_work(card, loss, self.durable.kept_chat_drafts.get(&card))
     }
 
+    /// [`Self::draft_to_keep`] for a close that ends the chat, with what was
+    /// typed for its questions, which end with it, ahead of the rest. Where
+    /// the agent goes on, its question does too and keeps them.
+    fn draft_of_closing_chat(&self, card: CardId, loss: Option<ConfirmedLoss>) -> KeptChatDraft {
+        let mut draft = self.draft_to_keep(card, loss);
+        if self.close_only_removes_pane(card) {
+            return draft;
+        }
+        if let Some((words, sent)) = self.words_for_questions(card) {
+            draft.text = if draft.text.is_empty() {
+                words
+            } else {
+                format!("{words}\n{}", draft.text)
+            };
+            // Nothing can tell which part of the text arrived.
+            if sent || draft.sending {
+                draft.sending = true;
+                draft.sent_after = SentAfter::Unseen;
+            }
+        }
+        draft
+    }
+
     fn collect_unsent_work(
         &self,
         card: CardId,
@@ -237,8 +260,11 @@ impl Cagents {
             .filter(|loss| {
                 *loss != ConfirmedLoss::Draft || self.blocked_draft_discard(card) == Some(session)
             });
-        let draft = self.draft_to_keep(card, loss);
+        let draft = self.draft_of_closing_chat(card, loss);
         let unsent = self.attachments_left_unsent(card);
+        if !self.close_only_removes_pane(card) {
+            self.forget_unsent_answers(card, session);
+        }
         self.record_kept_draft(card, draft, unsent)
     }
 
@@ -1312,7 +1338,7 @@ impl Cagents {
         question: dialog_ui::Question,
     ) -> bool {
         !self
-            .draft_to_keep(card, ConfirmedLoss::of(question))
+            .draft_of_closing_chat(card, ConfirmedLoss::of(question))
             .is_empty()
     }
 

@@ -908,10 +908,14 @@ impl Cagents {
     /// from recently closed - but asks nothing of its agent. Its saved
     /// session is unconfirmed or held only as saved draft data.
     pub(super) fn close_fenced_card(&mut self, card: CardId) -> Option<Task<Message>> {
-        if !self.shared_views.quarantined.contains(&card) && !self.is_retained_chat_copy(card) {
-            return None;
-        }
-        Some(self.request_card_removal(card))
+        self.close_only_removes_pane(card)
+            .then(|| self.request_card_removal(card))
+    }
+
+    /// Whether closing `card` leaves its agent as it is, as a fenced pane or
+    /// a kept copy of a draft does.
+    pub(super) fn close_only_removes_pane(&self, card: CardId) -> bool {
+        self.shared_views.quarantined.contains(&card) || self.is_retained_chat_copy(card)
     }
 
     pub(super) fn begin_card_close(&mut self, card: CardId) -> Task<Message> {
