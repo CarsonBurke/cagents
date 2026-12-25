@@ -404,20 +404,23 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         Ok(())
     }
 
-    /// Moves a local branch that nothing has checked out forward from
-    /// `existing` to the reviewed commit, which has been fetched.
-    pub(super) fn advance_branch_to_reviewed_head(
+    /// Refuses a local branch, at `existing`, that the reviewed commit, which
+    /// has been fetched, isn't ahead of.
+    pub(super) fn refuse_branch_not_behind_reviewed_head(
         &self,
         request: &CreateWorktreeRequest,
         consent: &PrWorktreeCreationConsent,
         existing: &str,
-        lease: &fs::File,
         cancellation: &CancellationToken,
     ) -> Result<(), RepositoryError> {
-        let head = consent.expected_head.as_str();
         let behind = self.git_read(
             &request.repository,
-            ["merge-base", "--is-ancestor", existing, head],
+            [
+                "merge-base",
+                "--is-ancestor",
+                existing,
+                consent.expected_head.as_str(),
+            ],
         );
         let output = self.run(&behind, cancellation)?;
         if output.exit_code == Some(1) {
@@ -426,47 +429,6 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         if !output.success {
             return Err(git_failure(&behind, output).into());
         }
-        // The fetch may have taken long enough for somebody to check it out.
-        for worktree in self.list_worktrees(&request.repository, cancellation)? {
-            let missing = !worktree.path.exists();
-            if request.replaces_missing && missing_registration(&worktree, &request.destination) {
-                continue;
-            }
-            // A rebase detaches HEAD and moves its branch when it finishes,
-            // which it can't once the branch has moved.
-            let holds = worktree.branch.as_deref() == Some(request.branch.full_ref().as_str())
-                || (worktree.detached
-                    && !missing
-                    && self
-                        .operation_state(&worktree.path, false, cancellation)?
-                        .is_some_and(|operation| {
-                            operation.kind == OperationKind::Rebase
-                                && operation.subject.as_deref() == Some(request.branch.as_str())
-                        }));
-            if holds {
-                return Err(ValidationError::BranchCheckedOut {
-                    branch: request.branch.as_str().to_owned(),
-                    path: worktree.path,
-                    missing,
-                }
-                .into());
-            }
-        }
-        let reference = request.branch.full_ref();
-        let mut advance = self.git_mutation(
-            &request.repository,
-            [
-                "update-ref",
-                "--no-deref",
-                "-m",
-                "cagents: fast-forward to the pull request",
-                reference.as_str(),
-                head,
-                existing,
-            ],
-        );
-        advance.inherited_lease = Some(inherited_worktree_lease(lease)?);
-        self.run_checked(&advance, cancellation)?;
         Ok(())
     }
 

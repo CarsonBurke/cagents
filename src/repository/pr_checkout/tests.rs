@@ -3533,21 +3533,32 @@ fn new_pr_creation_never_moves_a_branch_that_diverged_or_is_in_use() {
     )) {
         return;
     }
-    for case in ["diverged", "committed", "checked out", "rebased"] {
+    for case in [
+        "diverged",
+        "committed",
+        "checked out",
+        "checked out late",
+        "rebased",
+        "stacked",
+    ] {
         let fixture = Fixture::new(false);
         let (request, _, store) = creation_request(&fixture, true);
         let root = fixture.root.clone();
         run_git(&root, &["branch", "reviewed", fixture.original.as_str()]);
-        if matches!(case, "diverged" | "rebased") {
+        if matches!(case, "diverged" | "rebased" | "stacked") {
             run_git(&root, &["switch", "reviewed"]);
             fs::write(root.join("file"), "local work\n").unwrap();
             run_git(&root, &["commit", "-qam", "local"]);
+            if case == "stacked" {
+                run_git(&root, &["switch", "-c", "on-top"]);
+                run_git(&root, &["commit", "--allow-empty", "-qm", "on top"]);
+            }
             run_git(&root, &["switch", "feature"]);
         }
         let mut head =
             fixture.advance(|producer| fs::write(producer.join("file"), "pushed\n").unwrap());
         let elsewhere = fixture.temporary.path().join("elsewhere");
-        if case == "rebased" {
+        if matches!(case, "rebased" | "stacked") {
             // The pull request holds what is being rebased, and more.
             let producer = fixture.temporary.path().join("producer");
             run_git(&producer, &["fetch", root.to_str().unwrap(), "reviewed"]);
@@ -3558,18 +3569,25 @@ fn new_pr_creation_never_moves_a_branch_that_diverged_or_is_in_use() {
             );
             run_git(&producer, &["push", "--force"]);
             head = Oid::parse_object(git_text(&producer, &["rev-parse", "HEAD"])).unwrap();
+            // The whole list stays, as Git forgets a branch that isn't in it.
+            let (branch, upstream) = if case == "stacked" {
+                ("on-top", "HEAD~2")
+            } else {
+                ("reviewed", "HEAD~1")
+            };
             run_git(
                 &root,
-                &["worktree", "add", elsewhere.to_str().unwrap(), "reviewed"],
+                &["worktree", "add", elsewhere.to_str().unwrap(), branch],
             );
             run_git(
                 &elsewhere,
                 &[
                     "-c",
-                    "sequence.editor=echo break >",
+                    "sequence.editor=sed -i 1ibreak",
                     "rebase",
                     "-i",
-                    "HEAD~1",
+                    "--update-refs",
+                    upstream,
                 ],
             );
         }
@@ -3588,8 +3606,8 @@ fn new_pr_creation_never_moves_a_branch_that_diverged_or_is_in_use() {
         let (scope, meanwhile, mut changed) = (root.clone(), commit.clone(), false);
         fixture.intercept(move |command| {
             let gate = match case {
-                "committed" => "update-ref",
                 "checked out" => "fetch",
+                "committed" | "checked out late" => "add",
                 _ => return,
             };
             if changed || !command.arguments.iter().any(|argument| argument == gate) {
@@ -3613,7 +3631,8 @@ fn new_pr_creation_never_moves_a_branch_that_diverged_or_is_in_use() {
             ),
             "{case}: {report:?}"
         );
-        assert!(!request.destination.exists(), "{case}");
+        // Git had made the worktree when it refused to move the commit.
+        assert_eq!(request.destination.exists(), case == "committed", "{case}");
         assert_eq!(
             git_text(&root, &["rev-parse", "refs/heads/reviewed"]),
             if case == "committed" { commit } else { local },

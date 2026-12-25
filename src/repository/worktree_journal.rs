@@ -825,15 +825,12 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 if let Some(existing) = &journal.existing_branch_oid
                     && existing != consent.expected_head().as_str()
                 {
-                    self.advance_branch_to_reviewed_head(
+                    self.refuse_branch_not_behind_reviewed_head(
                         &journal.request,
                         consent,
                         existing,
-                        &lease,
                         cancellation,
                     )?;
-                    // Settling compares the branch with where this left it.
-                    journal.existing_branch_oid = Some(consent.expected_head().to_string());
                 }
             } else if let BaseRevision::RemoteRef(reference) = &journal.request.base {
                 let base = base_refresh::RemoteBase {
@@ -924,6 +921,11 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                             ["merge-base", "--is-ancestor", existing.as_str(), oid.as_str()]), cancellation)
                             .map_err(|_| ValidationError::InvalidBranch(
                                 "Local and upstream branches diverged; reconcile them before creating a worktree".into()))?;
+                        self.refuse_branch_in_use(
+                            &journal.request,
+                            &journal.common_dir,
+                            cancellation,
+                        )?;
                     } else {
                         return Err(git_failure(&ahead, output).into());
                     }
@@ -1416,6 +1418,52 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         }
     }
 
+    /// Refuses a branch that is about to move forward while a worktree has it
+    /// checked out or is rebasing it. The fetch may have taken long enough for
+    /// that to begin since the creation did. Git itself refuses most of these
+    /// when it adds the worktree, but not a branch that a rebase of another
+    /// one moves with it, nor any when it replaces a missing worktree.
+    fn refuse_branch_in_use(
+        &self,
+        request: &CreateWorktreeRequest,
+        common_dir: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<(), RepositoryError> {
+        if rebase_updates_branch(common_dir, &request.branch) {
+            return Err(ValidationError::InvalidBranch(format!(
+                "A rebase that isn't finished moves the branch {} too. Finish or abort the rebase, then try again",
+                request.branch.as_str()
+            ))
+            .into());
+        }
+        for worktree in self.list_worktrees(&request.repository, cancellation)? {
+            let missing = !worktree.path.exists();
+            if request.replaces_missing && missing_registration(&worktree, &request.destination) {
+                continue;
+            }
+            // A rebase detaches HEAD and moves its branch when it finishes,
+            // which it can't once the branch has moved.
+            let holds = worktree.branch.as_deref() == Some(request.branch.full_ref().as_str())
+                || (worktree.detached
+                    && !missing
+                    && self
+                        .operation_state(&worktree.path, false, cancellation)?
+                        .is_some_and(|operation| {
+                            operation.kind == OperationKind::Rebase
+                                && operation.subject.as_deref() == Some(request.branch.as_str())
+                        }));
+            if holds {
+                return Err(ValidationError::BranchCheckedOut {
+                    branch: request.branch.as_str().to_owned(),
+                    path: worktree.path,
+                    missing,
+                }
+                .into());
+            }
+        }
+        Ok(())
+    }
+
     /// Whether the branch is as it was before this creation or, where there
     /// was none, as Git makes it before it checks it out. Git keeps such a
     /// branch when the checkout fails or is cancelled. One checked out
@@ -1621,6 +1669,24 @@ pub(super) fn lease_file_identity(file: &fs::File) -> io::Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     let metadata = file.metadata()?;
     Ok((metadata.dev(), metadata.ino()))
+}
+
+/// Whether an unfinished `git rebase --update-refs` in some worktree moves
+/// `branch` along with its own. Git lists those as a reference and two commits,
+/// each on a line, beside the state of the rebase.
+fn rebase_updates_branch(common_dir: &Path, branch: &ValidatedBranchName) -> bool {
+    let reference = branch.full_ref();
+    let linked = fs::read_dir(common_dir.join("worktrees"))
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path());
+    std::iter::once(common_dir.to_path_buf())
+        .chain(linked)
+        .any(|git_dir| {
+            fs::read_to_string(git_dir.join("rebase-merge/update-refs"))
+                .is_ok_and(|updated| updated.lines().any(|line| line == reference))
+        })
 }
 
 /// Why a creation stopped, to go after what it left. It comes from the
