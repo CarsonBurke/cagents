@@ -839,3 +839,27 @@ fn a_chat_that_went_on_after_it_was_cut_off_no_longer_waits() {
     publish(&mut app, target, &handle, |snapshot| snapshot.busy = true);
     assert!(!waits(&app));
 }
+
+/// Someone there as it was cut off hears what its card says, and not that
+/// nobody knows how its turn ended.
+#[test]
+fn a_reader_who_was_there_hears_that_a_cut_off_chat_continues() {
+    use super::super::tests::{history_app_for, publish};
+    let (mut app, card, target, handle) = history_app_for(Provider::Claude);
+    bring_in_sight(&mut app, target);
+    publish(&mut app, target, &handle, |snapshot| snapshot.busy = true);
+    announced(&app, card);
+    told_waiting(&mut app, target, true);
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.busy = false;
+        snapshot.finished_at = chat::now_ms();
+        snapshot.detail = chat::TURN_OUTCOME_UNKNOWN.into();
+    });
+    let said = announced(&app, card);
+    let continues = "Claude Code was cut off. It continues by itself.";
+    assert!(said.iter().any(|words| words == continues), "{said:?}");
+    assert!(
+        !said.iter().any(|words| words.contains("without reporting")),
+        "{said:?}"
+    );
+}
