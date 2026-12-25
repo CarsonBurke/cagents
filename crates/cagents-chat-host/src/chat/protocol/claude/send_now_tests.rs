@@ -809,6 +809,88 @@ fn a_turn_that_compacts_and_goes_idle_without_a_result_frees_the_conversation() 
     }
 }
 
+/// Claude Code can report idle only while the turn still compacts. Once the
+/// compaction is over, or a Stop was accepted, and nothing follows, that idle
+/// ends the turn, even with every message it was for taken back.
+#[test]
+fn an_idle_seen_only_while_compacting_frees_the_conversation_in_the_end() {
+    use crate::notifications::Kind;
+
+    for taken_back_first in [true, false] {
+        for end in ["success", "failed", "stop"] {
+            let (mut adapter, run, first) = handed_over(true);
+            adapter.receive(compacting(0)).unwrap();
+            if !taken_back_first {
+                idle(&mut adapter);
+            }
+            adapter
+                .command(Command::RemoveQueued { id: first.clone() })
+                .unwrap();
+            let gone = lifecycle(&mut adapter, &first, "cancelled");
+            assert_eq!(run_outcome(&gone, run), None);
+            if taken_back_first {
+                idle(&mut adapter);
+            }
+            assert_eq!(adapter.outcome_deadline(), None, "it is still compacting");
+            assert!(adapter.activity.is_busy());
+
+            let outcome = if end == "stop" {
+                // Claude Code never says that the compaction ended.
+                let asked = adapter.interrupt_by_reader().unwrap();
+                assert_eq!(adapter.outcome_deadline(), None, "nothing answered yet");
+                let still = json!({"still_queued":[]});
+                reply(&mut adapter, &asked, "interrupt", Some(still));
+                Kind::Cancelled
+            } else {
+                adapter.receive(compacted(end)).unwrap();
+                Kind::Interrupted
+            };
+            assert!(adapter.activity.is_busy(), "it can still go on");
+            let ended = expire(&mut adapter);
+            assert!(ended.writes.is_empty(), "nothing is sent");
+            assert_eq!(run_outcome(&ended, run), Some(outcome));
+            assert!(!adapter.activity.is_busy() && !adapter.compacting());
+            assert!(adapter.hand_over.is_none());
+            assert!(adapter.queued.is_empty() && adapter.held.is_empty());
+        }
+    }
+}
+
+/// An idle that trails in while the next turn compacts ends nothing once
+/// Claude Code shows that it is still at work.
+#[test]
+fn work_after_an_idle_seen_while_compacting_keeps_the_turn() {
+    let requesting = || json!({"type":"system","subtype":"status","status":"requesting"});
+    for work in [
+        [compacting(10), compacted("success")],
+        [compacted("success"), requesting()],
+    ] {
+        let (mut adapter, run, first) = handed_over(true);
+        adapter.receive(compacting(0)).unwrap();
+        idle(&mut adapter);
+        adapter
+            .command(Command::RemoveQueued { id: first.clone() })
+            .unwrap();
+        lifecycle(&mut adapter, &first, "cancelled");
+        for frame in work {
+            adapter.receive(frame).unwrap();
+        }
+        assert_eq!(adapter.outcome_deadline(), None);
+        assert!(adapter.activity.is_busy() && adapter.hand_over.is_some());
+        let ended = adapter
+            .receive(
+                json!({"type":"result","uuid":"next","subtype":"success","is_error":false,
+                "terminal_reason":"completed","stop_reason":"end_turn"}),
+            )
+            .unwrap();
+        assert_eq!(
+            run_outcome(&ended, run),
+            Some(crate::notifications::Kind::Succeeded)
+        );
+        assert!(!adapter.activity.is_busy());
+    }
+}
+
 /// An idle conversation that shows "first" as a message Claude Code lost, and
 /// the message's ID.
 fn lost_first() -> (Claude, String) {

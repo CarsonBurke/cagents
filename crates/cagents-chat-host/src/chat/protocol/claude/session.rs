@@ -672,7 +672,7 @@ impl Claude {
     pub(super) fn idle_result_deadline(&self) -> Option<Instant> {
         match self.idle_result {
             Some(IdleResult::WaitingForResult(deadline)) => Some(deadline),
-            Some(IdleResult::AwaitingStop) | None => None,
+            Some(IdleResult::AwaitingStop | IdleResult::WhileCompacting) | None => None,
         }
     }
 
@@ -681,6 +681,25 @@ impl Claude {
             self.idle_result = Some(IdleResult::WaitingForResult(
                 Instant::now() + IDLE_RESULT_GRACE,
             ));
+        }
+    }
+
+    /// Claude Code went idle before it started what a turn made way for. A
+    /// compaction is the next turn at work, so an idle meanwhile waits for
+    /// its end: Claude Code may never report another.
+    pub(super) fn idle_in_hand_over(&mut self) {
+        if self.activity.is_compacting() && self.interruption != Some(StopProgress::Accepted) {
+            self.idle_result.get_or_insert(IdleResult::WhileCompacting);
+        } else {
+            self.arm_idle_result_grace();
+        }
+    }
+
+    /// Gives Claude Code the grace to go on, now that nothing accounts any
+    /// more for its having gone idle while it compacted.
+    fn count_idle_while_compacting(&mut self) {
+        if matches!(self.idle_result, Some(IdleResult::WhileCompacting)) {
+            self.arm_idle_result_grace();
         }
     }
 
@@ -765,6 +784,8 @@ impl Claude {
         self.clear_between_turn_interrupts();
         self.advance_attention_generation();
         self.activity.end_turn();
+        // One whose end was never reported is over with its turn.
+        self.activity.set_compacting(false);
         self.ended_interrupted = stopped;
         stopped
     }
@@ -1365,6 +1386,7 @@ impl Claude {
         self.activity.set_compacting(false);
         self.trying_again = None;
         self.compaction_failed = failed;
+        self.count_idle_while_compacting();
         step.events.push(self.turn_status());
     }
     pub(super) fn retire(&mut self, id: String, step: &mut Step) {
@@ -1559,6 +1581,7 @@ impl Claude {
                     self.arm_idle_result_grace();
                 }
             }
+            self.count_idle_while_compacting();
             // Claude Code has stopped the turn, which still has to end.
             step.events.push(self.turn_status());
         }

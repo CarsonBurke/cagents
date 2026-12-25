@@ -642,6 +642,11 @@ pub(super) struct HeldStopNotice {
 pub(super) enum IdleResult {
     /// An untagged idle that needs a Stop acknowledgement for this turn.
     AwaitingStop,
+    /// An idle reported while the turn that takes over from one that made
+    /// way was compacting. It can trail the turn before, so it counts once
+    /// the compaction has ended or a Stop was accepted, unless Claude Code
+    /// shows work first.
+    WhileCompacting,
     WaitingForResult(Instant),
 }
 

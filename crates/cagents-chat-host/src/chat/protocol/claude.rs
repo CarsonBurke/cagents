@@ -3327,11 +3327,8 @@ impl Claude {
                 if state == "idle" && self.hand_over.is_some() {
                     // It can trail the turn that made way, whichever command
                     // it names. Should nothing follow, Claude Code is asked
-                    // what it still holds. A compaction is the next turn at
-                    // work, whatever trails in meanwhile.
-                    if !self.activity.is_compacting() {
-                        self.arm_idle_result_grace();
-                    }
+                    // what it still holds.
+                    self.idle_in_hand_over();
                     return Ok(());
                 }
                 if !self.matches_turn_command(frame) {
