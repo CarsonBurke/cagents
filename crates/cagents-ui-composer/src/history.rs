@@ -224,17 +224,11 @@ impl<Editor> History<Editor> {
         {
             recoverable.retain(|recovered| recovered != &prompt);
         }
-        let images = |prompt: &Prompt| {
-            let attachments = prompt.attachments.iter();
-            attachments
-                .filter(|attachment| attachment.reference.is_some())
-                .count()
-        };
         if !self.entries.last().is_some_and(|newest| {
             newest.prompt == prompt
                 || newest.key.is_some()
                     && same_words(&newest.prompt.text, &prompt.text)
-                    && images(&newest.prompt) == images(&prompt)
+                    && newest.prompt.attachments.len() == prompt.attachments.len()
         }) {
             if let Some(browse) = &mut self.browse
                 && browse.index >= self.entries.len()
@@ -507,7 +501,9 @@ impl<Editor> History<Editor> {
                 .draft
                 .attachments
                 .iter()
-                .filter(|attachment| attachment.reference.is_none())
+                .filter(|attachment| {
+                    attachment.reference.is_none() && !prompt.attachments.contains(attachment)
+                })
                 .chain(&prompt.attachments)
                 .cloned()
                 .collect(),
@@ -720,10 +716,8 @@ fn sent<'a>(provider: Provider, page: &'a chat::Snapshot, starts: bool) -> Vec<S
                 open = true;
             }
             ItemContent::Image {
-                path,
-                reference: Some(reference),
-                ..
-            } if reference.validate().is_ok() => {
+                path, reference, ..
+            } => {
                 if !open
                     || !sent
                         .last()
@@ -733,12 +727,9 @@ fn sent<'a>(provider: Provider, page: &'a chat::Snapshot, starts: bool) -> Vec<S
                     open = true;
                 }
                 if let Some(message) = sent.last_mut() {
-                    // Snapshot paths belong to the producing backend. Replay
-                    // resolves the immutable receipt on that backend.
-                    message.attachments.push(Attachment {
-                        path: path.into(),
-                        reference: Some(reference.clone()),
-                    });
+                    message
+                        .attachments
+                        .extend(attachment(path, reference.as_ref()));
                 }
             }
             _ => {}
@@ -776,6 +767,20 @@ fn sent<'a>(provider: Provider, page: &'a chat::Snapshot, starts: bool) -> Vec<S
     sent
 }
 
+/// The file or image a transcript item shows, to send again. `None` for one the
+/// conversation keeps only a trace of, such as a document's title.
+fn attachment(path: &str, reference: Option<&chat::ImageReference>) -> Option<Attachment> {
+    match reference {
+        // Snapshot paths belong to the producing backend. Replay resolves the
+        // immutable receipt on that backend.
+        Some(reference) => reference.validate().is_ok().then(|| Attachment {
+            path: path.into(),
+            reference: Some(reference.clone()),
+        }),
+        None => path.starts_with('/').then(|| Attachment::file(path)),
+    }
+}
+
 /// Whether `later`, the reader's item right after `earlier`, is another part of
 /// the same message. Where their IDs don't say, a file goes with what it
 /// follows: an agent that speaks ACP shows a message's words, then its files.
@@ -811,14 +816,7 @@ pub fn last_sent(provider: Provider, items: &[Arc<chat::Item>]) -> Option<Prompt
             ItemContent::Text { text: said, .. } if text.is_none() => text = Some(said.clone()),
             ItemContent::Image {
                 path, reference, ..
-            } => attachments.push(match reference {
-                Some(reference) if reference.validate().is_ok() => Attachment {
-                    path: path.into(),
-                    reference: Some(reference.clone()),
-                },
-                None if path.starts_with('/') => Attachment::file(path),
-                _ => return None,
-            }),
+            } => attachments.push(attachment(path, reference.as_ref())?),
             _ => return None,
         }
     }

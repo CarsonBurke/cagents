@@ -17060,6 +17060,58 @@ fn up_recalls_a_message_shown_in_parts_whole_and_once() {
 }
 
 #[test]
+fn up_recalls_a_message_with_its_files() {
+    let notes = Attachment::file("/fixture/notes.txt");
+    let kept = Attachment::file("/fixture/kept.txt");
+    // Antigravity's IDs don't say which items make up a message.
+    for (provider, ids) in [
+        (Provider::Codex, ["a/input/0", "a/input/1", "b/input/0"]),
+        (Provider::Claude, ["a:0", "a:1", "b:0"]),
+        (Provider::Antigravity, ["a", "b", "c"]),
+    ] {
+        let (mut app, _, target, handle) = history_app_for(provider);
+        let file = |id: &str, path: &str| {
+            item(
+                id,
+                chat::Role::User,
+                ItemContent::Image {
+                    path: path.into(),
+                    description: String::new(),
+                    reference: None,
+                    steered: false,
+                },
+            )
+        };
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.items = vec![
+                item(ids[0], chat::Role::User, text("Read these")),
+                file(ids[1], "/fixture/notes.txt"),
+                presentation_text("answer", "Done"),
+                file(ids[2], "/fixture/notes.txt"),
+            ];
+        });
+        assert_eq!(
+            recalled(&mut app, target),
+            [
+                (String::new(), vec![notes.clone()]),
+                ("Read these".to_owned(), vec![notes.clone()]),
+            ],
+            "{provider:?}"
+        );
+
+        // The draft's own files go along, each once.
+        let draft = vec![notes.clone(), kept.clone()];
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.replace_attachments(draft.clone());
+        assert_eq!(
+            recalled(&mut app, target)[1].1,
+            [kept.clone(), notes.clone()]
+        );
+        assert_eq!(chat_runtime(&app, target.card).attachments, draft);
+    }
+}
+
+#[test]
 fn refreshed_history_keeps_identical_prose_turns_separate_and_replays_all_image_only_inputs() {
     chat::attachment_assets::with_test_image(|first| {
         let second = chat::attachment_assets::test_image("second history.png");
