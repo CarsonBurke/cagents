@@ -21,6 +21,9 @@ const NAMES: &str =
 /// Ends a value cut short by [`clipped`].
 const TRUNCATED: &str = "… [truncated]";
 
+/// Ends the JSON that [`Prompt::data`] adds.
+const DATA_END: &str = "\n}\n```";
+
 /// The most that [`Prompt::data`] adds around values besides their names.
 pub const FRAME_BYTES: usize = NOTICE.len() + NAMES.len() + 64;
 
@@ -63,7 +66,7 @@ impl Prompt {
             self.text.push_str("\": ");
             self.text.push_str(&escaped(&value.to_string()));
         }
-        self.text.push_str("\n}\n```");
+        self.text.push_str(DATA_END);
     }
 
     pub fn finish(self) -> String {
@@ -82,6 +85,23 @@ impl Prompt {
         }
         self.text.push_str(words);
     }
+}
+
+/// What `prompt` tells an agent to do, without the values that end it, to
+/// show a reader first. `None` when it ends in none, or tells nothing else.
+///
+/// Only [`Prompt`]'s own notice marks where the values start. A value is
+/// written on one line, so none can hold a second notice.
+pub fn instructions(prompt: &str) -> Option<&str> {
+    if !prompt.ends_with(DATA_END) {
+        return None;
+    }
+    let (at, _) = prompt
+        .match_indices(NOTICE)
+        .find(|(at, _)| prompt[..*at].ends_with("\n\n"))?;
+    let told = prompt[..at].trim_end();
+    let told = told.strip_suffix(NAMES).map_or(told, str::trim_end);
+    (!told.is_empty()).then_some(told)
 }
 
 /// How instructions name the value `name` in the JSON after them.
@@ -220,6 +240,25 @@ mod tests {
     #[test]
     fn instructions_without_values_are_left_as_they_are() {
         assert_eq!(Prompt::new("Tidy up").finish(), "Tidy up");
+    }
+
+    #[test]
+    fn a_reader_is_shown_the_instructions_and_no_value_moves_where_they_end() {
+        let notice = prompt(&format!("a\n\n{NOTICE}\n\nb"));
+        for text in HOSTILE.iter().map(|value| prompt(value)).chain([notice]) {
+            assert_eq!(instructions(&text), Some("Review <title>."));
+        }
+        let mut two = Prompt::new("Look at both.\n\nThen say which.");
+        two.data([("title", "One".into())]);
+        two.data([("title", "Two".into())]);
+        assert_eq!(
+            instructions(&two.finish()),
+            Some("Look at both.\n\nThen say which.")
+        );
+        let mut untold = Prompt::new("");
+        untold.data([("title", "One".into())]);
+        assert_eq!(instructions(&untold.finish()), None);
+        assert_eq!(instructions("Tidy up\n\nand test"), None);
     }
 
     #[test]
