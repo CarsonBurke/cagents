@@ -393,6 +393,10 @@ pub(in crate::host) fn update(host: &SharedHost, to: Option<&Path>) -> Result<()
     if host.shutdown_state() != ShutdownState::Running {
         return Err(cant("The background service is stopping", true));
     }
+    // Until then it holds the launch fence itself, as an installer would.
+    if !host.lifecycle().taking_up().is_open() {
+        return Err(cant("The background service is still starting", true));
+    }
     let underway = |why| Refused {
         retry: true,
         ..Refused::because(Refused::UPDATE, why)

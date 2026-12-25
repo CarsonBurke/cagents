@@ -337,3 +337,15 @@ fn a_version_says_whether_it_answers_the_windows_that_are_open() {
     assert!(answers_windows(&silent));
     assert!(!answers_windows(&far));
 }
+
+/// It holds the launch fence itself until then.
+#[test]
+fn a_service_that_still_starts_says_so_when_an_update_is_asked_for() {
+    let host = test_host();
+    let tree = tempfile::tempdir().unwrap();
+    std::fs::create_dir(tree.path().join("bin")).unwrap();
+    std::fs::write(tree.path().join("bin/cagentsd"), "").unwrap();
+    host.lifecycle().taking_up().begin();
+    let refused = update(&host, Some(tree.path())).unwrap_err();
+    assert!(refused.retry && refused.reason.is_none(), "{refused:?}");
+}

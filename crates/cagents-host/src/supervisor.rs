@@ -92,8 +92,9 @@ const PAUSES: [Duration; 6] = [
 const UNDISTURBED: Duration = Duration::from_secs(5);
 /// From this many daemons in a row that ended soon, the person is told.
 const TOLD_FROM: u32 = 3;
-/// After this many daemons in a row that ended before they served, the
-/// supervisor lets go. Whoever starts the next one is told why it fails.
+/// After this many daemons in a row that ended before their start was
+/// finished, the supervisor lets go. Whoever starts the next one is told why
+/// it fails.
 const UNSERVED_LIMIT: u32 = 3;
 /// After this many supervisors in a row that ended soon, a daemon goes on
 /// without one. The pauses between them are shorter than [`LETTING_GO`].
@@ -115,6 +116,10 @@ struct Word {
     /// later one when that has changed.
     #[serde(skip_serializing_if = "Option::is_none")]
     serving: Option<Serving>,
+    /// Its start is finished. It serves before that, but one that ends without
+    /// having said this couldn't start.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    started: bool,
     /// While on trial: everything the one before it had in hand goes on.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     healthy: bool,
@@ -579,10 +584,11 @@ fn supervise() -> io::Result<()> {
             }
             Outcome::Died(status) => {
                 let lived = service.started.elapsed();
-                if service.served.is_some_and(|since| since.elapsed() >= SOON) {
+                let served = service.has_started;
+                if served && service.served.is_some_and(|since| since.elapsed() >= SOON) {
                     place.back = None;
                 }
-                (lived, service.served.is_some(), status)
+                (lived, served, status)
             }
             // The other version's end says nothing about this one.
             Outcome::Back => (SOON, true, None),
@@ -595,7 +601,7 @@ fn supervise() -> io::Result<()> {
                     continue;
                 }
                 return Err(io::Error::other(format!(
-                    "{UNSERVED_LIMIT} daemons in a row ended before they served"
+                    "{UNSERVED_LIMIT} daemons in a row ended before they had started"
                 )));
             };
             place.kept.stand_in();
@@ -706,7 +712,7 @@ enum Outcome {
 struct Deaths {
     /// In a row, each soon after its start.
     soon: u32,
-    /// In a row, each before it served.
+    /// In a row, each before its start was finished.
     unserved: u32,
 }
 
@@ -733,6 +739,8 @@ struct Service {
     started: Instant,
     /// Since when it has served.
     served: Option<Instant>,
+    /// Its start is finished.
+    has_started: bool,
 }
 
 /// What reaches the supervisor from a daemon.
@@ -805,6 +813,7 @@ fn hear(
             {
                 match channel.receive() {
                     Ok((word, kept)) => {
+                        service.has_started |= word.started;
                         return Ok(Some((index, Heard::Said(Box::new(word), kept))));
                     }
                     Err(_) => {
@@ -840,6 +849,7 @@ impl Service {
             silent_from: None,
             started: Instant::now(),
             served: Some(Instant::now()),
+            has_started: false,
         })
     }
 
@@ -863,6 +873,7 @@ impl Service {
             silent_from: None,
             started,
             served: None,
+            has_started: false,
         })
     }
 
@@ -910,7 +921,7 @@ impl Service {
         loop {
             let chosen = self
                 .served
-                .filter(|_| place.chosen())
+                .filter(|_| self.has_started && place.chosen())
                 .map(|since| since + trial());
             match hear(&mut [&mut *self], chosen)? {
                 Some((_, Heard::Said(word, _))) if word.leaving => return Ok(Outcome::Settled),
@@ -1489,6 +1500,8 @@ struct LineState {
     instead: Option<Instead>,
     /// No supervisor is started any more.
     alone: bool,
+    /// This daemon's start is finished.
+    started: bool,
 }
 
 /// Several daemons in a row ended soon after their start.
@@ -1591,6 +1604,20 @@ impl LineState {
 impl Line {
     fn lock(&self) -> std::sync::MutexGuard<'_, LineState> {
         self.0.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// This daemon's start is finished, so from now on it counts as one that
+    /// can.
+    pub(crate) fn started(&self) {
+        let mut state = self.lock();
+        state.started = true;
+        if let Some(channel) = &state.channel {
+            // One that can't hear it ends, and the next one is told.
+            let _ = channel.say(&Word {
+                started: true,
+                ..Word::default()
+            });
+        }
     }
 
     /// Has `program` take this daemon's place, which goes on serving until
@@ -1768,6 +1795,12 @@ impl Line {
     fn begin(&self, channel: &Channel) -> io::Result<()> {
         let mut state = self.lock();
         let own = Channel(channel.0.try_clone()?);
+        if state.started {
+            own.say(&Word {
+                started: true,
+                ..Word::default()
+            })?;
+        }
         if let Some(found) = state.trial.as_ref().and_then(|trial| trial.found.as_ref()) {
             own.say(&found.word())?;
         }
@@ -2007,6 +2040,41 @@ mod tests {
         assert!(deaths.after(Duration::ZERO, false).is_some());
         assert!(deaths.after(Duration::ZERO, false).is_some());
         assert_eq!(deaths.after(Duration::ZERO, false), None);
+    }
+
+    /// It answers clients while it still opens what is saved, so that it serves
+    /// doesn't mean that it can start.
+    #[test]
+    fn a_daemon_counts_as_started_only_once_its_start_is_finished() {
+        let (daemon, supervisor) = UnixStream::pair().unwrap();
+        let daemon = Channel(daemon);
+        let mut service = Service {
+            channel: Some(Channel(supervisor)),
+            process: None,
+            child: None,
+            silent_from: None,
+            started: Instant::now(),
+            served: None,
+            has_started: false,
+        };
+        let line = Line::default();
+        let serving = Word {
+            serving: Some(line.serving(&[])),
+            ..Word::default()
+        };
+        daemon.say(&serving).unwrap();
+        line.begin(&daemon).unwrap();
+        assert!(matches!(
+            hear(&mut [&mut service], None).unwrap(),
+            Some((0, Heard::Said(word, _))) if word.serving.is_some()
+        ));
+        assert!(!service.has_started);
+
+        line.started();
+        hear(&mut [&mut service], None).unwrap();
+        assert!(service.has_started);
+        // The next supervisor hears it at once.
+        assert!(heard_first(&line).unwrap().started);
     }
 
     #[test]

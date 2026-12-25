@@ -2682,6 +2682,8 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     acknowledge_standby(standby.take());
     let _supervised = supervised
         .or_else(|| supervision.and_then(|supervision| supervise(supervision, &listener)));
+    // One that ends before this couldn't start, though it answered clients.
+    host.services().supervisor().started();
     // The settlement thread authenticates the serving socket. Start it only
     // when synchronous startup work is done and the accept loop can answer.
     #[cfg(not(target_os = "macos"))]

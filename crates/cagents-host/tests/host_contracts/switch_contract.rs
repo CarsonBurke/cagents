@@ -151,10 +151,16 @@ impl Service {
         })
     }
 
+    /// Asks for the version in `tree`, again as long as that can help: a
+    /// service answers before its start is finished.
     fn update(&self, tree: &Path) {
-        let answer = self.answer(&Ask {
-            to: Some(tree.to_owned()),
-            ..Ask::new(UPDATE)
+        let answer = self.eventually("an answer that stays", || {
+            let answer = self.answer(&Ask {
+                to: Some(tree.to_owned()),
+                ..Ask::new(UPDATE)
+            });
+            let refused = answer.refused.as_ref();
+            (!refused.is_some_and(|refused| refused.retry)).then_some(answer)
         });
         assert!(
             answer

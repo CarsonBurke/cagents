@@ -623,8 +623,9 @@ refused, and no other daemon can take the place. The supervisor starts the same
 program again, waiting longer each time daemons in a row end within a minute of
 their start, up to a minute, or five seconds once a client waits. From the third
 in a row, the next daemon says so in its answer to `status`. The supervisor gives
-up after three in a row that ended before they served, and whoever starts the
-next daemon then learns why it fails. Between two daemons the
+up after three in a row that ended before their start was finished, though they
+may have answered clients by then, and whoever starts the next daemon then learns
+why it fails. Between two daemons the
 lease names the supervisor, so `SIGTERM` to the process it names and `cagents
 daemon stop-for-rebuild` then stop the supervisor instead, and none comes back.
 `cagents daemon stop` asks a daemon that serves, so it works again with the next
@@ -640,7 +641,7 @@ select it. If it ends, or something doesn't go on, the supervisor starts the old
 version again, and `status` says why in `update_failed`. If the old version can't
 go on either, the new one does after all, and `status` says so in `trouble`. With
 a store that only the new one can use, the installation selects it once it has
-run for a minute. If the old one just ended three times before it served, the
+run for a minute. If the old one just ended three times during its start, the
 next ordinary start tries it again.
 
 While an installation or another update is at work, no daemon takes another's
