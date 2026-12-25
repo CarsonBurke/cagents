@@ -1706,6 +1706,64 @@ impl Registry {
         Ok(Some(changed || pane))
     }
 
+    /// Saves a terminal's resume hint that exists only in an abandoned
+    /// update's checkpoint to the pane still showing the exact process the
+    /// checkpoint issued it for. A pane that holds a hint keeps it unless the
+    /// process has just `ended` with that update, whose hint, read as the
+    /// daemon stopped, is then the later one. Returns whether the pane
+    /// changed; repeating this changes nothing.
+    pub(in crate::host) fn save_checkpoint_hint(
+        &mut self,
+        source: &crate::model::TerminalSession,
+        previous: &[crate::model::TerminalSession],
+        ended: bool,
+    ) -> Result<bool, String> {
+        use crate::{
+            model::agent_recovery::observed_hint_from_launch,
+            workspace_model::{ModelEdit, views::Change},
+        };
+        // Recovery derives a launch's own hint from the pane's command.
+        let launched = observed_hint_from_launch(&source.launch);
+        if source.resume_hint.is_none() || source.resume_hint == launched {
+            return Ok(false);
+        }
+        let Some(id) = super::views::store::terminal_pane(&self.db, source.id)? else {
+            return Ok(false);
+        };
+        let Some(scope) = super::views::owner(&self.db, id)? else {
+            return Ok(false);
+        };
+        let view = super::views::read(&self.db, &scope)?;
+        if view.retired.contains(&id) {
+            return Ok(false);
+        }
+        let Some(before) = view.panes.into_iter().find(|pane| pane.id == id) else {
+            return Ok(false);
+        };
+        let CardKind::Terminal(saved) = &before.kind else {
+            return Ok(false);
+        };
+        let issued = previous
+            .iter()
+            .chain([source])
+            .any(|issued| same_authenticated_terminal(saved, issued));
+        let keeps = !ended && saved.resume_hint.is_some() && saved.resume_hint != launched;
+        if !issued || keeps || saved.resume_hint == source.resume_hint {
+            return Ok(false);
+        }
+        let mut session = saved.clone();
+        session.resume_hint = source.resume_hint.clone();
+        let mut pane = before.clone();
+        pane.kind = CardKind::Terminal(session);
+        self.apply_delta(&ModelEdit::ChangeView {
+            scope,
+            expected_revision: view.revision,
+            operation: uuid::Uuid::new_v4(),
+            change: Change::Update { before, pane },
+        })?;
+        Ok(true)
+    }
+
     /// Archive a completed execution reference from a kernel boot that cannot
     /// still own a process. The caller separately authenticates the current
     /// cleanup actor; this never binds the historical source to that actor.

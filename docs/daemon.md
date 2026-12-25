@@ -572,6 +572,14 @@ holders as described above. After a reboot, or for older sessions without a
 surviving holder, the application recovers each terminal card from its saved
 record instead. The daemon keeps that record current for every terminal,
 including ones not on screen, by observing the foreground agent periodically.
+A reboot during an update is no different. No agent can have survived it, so
+the daemon replays nothing: it keeps the update's checkpoint in
+`daemon-upgrade/` as `daemon-upgrade.abandoned.json`, or as
+`daemon-upgrade.abandoned.ID.json` beside an earlier one, and starts. It then
+saves the conversation IDs and terminal resume hints that only the checkpoint
+recorded to the cards still showing those exact sessions. `cagents daemon
+status` names each chat whose ID could not be saved, until the next daemon
+start.
 
 The daemon also stops itself rather than stay wedged. Everything it hosts
 serializes on one internal lock; if a single hold keeps another thread waiting
@@ -661,7 +669,8 @@ example after a reboot), when only the log names it for manual recovery from
 provider storage. Failures that concern the checkpoint itself still stop
 startup and keep it replayable.
 
-An interrupted checkpoint is never blindly replayed. Opening cagents then says
+Within the boot that saved it, an interrupted checkpoint is never blindly
+replayed or skipped. Opening cagents then says
 that an update was interrupted, and its **Open cagents** button starts without
 the checkpoint. The button first looks for agent programs the stopped daemon
 left running, and names any it finds instead of starting.

@@ -1710,7 +1710,7 @@ fn describe_unattached(
         ),
         (
             UnattachedDisposition::Stopped,
-            "chat{s} could not be restarted after the background service update. Each restart was stopped and nothing was resent; open each in cagents to reopen it.",
+            "chat{s} could not be restarted after the background service update. None of them is running and nothing was resent; open each in cagents to reopen it.",
         ),
     ] {
         let group = conversations

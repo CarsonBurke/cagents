@@ -986,10 +986,13 @@ pub(crate) fn observe_fixture_startup(phase: &'static str, error: Option<&str>) 
     crate::fixture_startup::observe(phase, error);
 }
 
-/// Saves the conversation IDs an abandoned update's checkpoint alone records,
-/// so the chats they name resume their conversations rather than start new
-/// ones. The archive stays as evidence; a later start finds nothing to save.
+/// Saves the conversation IDs and terminal resume hints an abandoned update's
+/// checkpoint alone records, so the panes they name resume their conversations
+/// rather than start new ones. The archive stays as evidence; a later start
+/// finds nothing to save.
 fn save_abandoned_identities(host: &SharedHost) {
+    use crate::upgrade::handoff::UnattachedChat;
+    use std::collections::BTreeSet;
     // A daemon without its shared model has nothing to save them to.
     let Ok(registry) = agent_execution::registry(host) else {
         return;
@@ -1011,22 +1014,54 @@ fn save_abandoned_identities(host: &SharedHost) {
     };
     // A conversation restore reattached is its holder's to name: that
     // reattachment saves the identity it confirmed, through the lineage it
-    // authenticates.
-    let restored: std::collections::BTreeSet<_> = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .chats
-        .keys()
-        .copied()
+    // authenticates. An adopted terminal likewise reports its own hint.
+    let (restored, hosted, ended) = {
+        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        (
+            state.chats.keys().copied().collect::<BTreeSet<_>>(),
+            state.terminals.keys().copied().collect::<BTreeSet<_>>(),
+            state.update_ended_by_reboot.take(),
+        )
+    };
+    let mut checkpoints: Vec<_> = checkpoints
+        .filter_map(|checkpoint| {
+            checkpoint
+                .inspect_err(|error| {
+                    tracing::warn!(%error, "cannot read an abandoned update's conversation IDs");
+                })
+                .ok()
+        })
         .collect();
+    // An archive fills only what a pane lacks, so the one this start set aside
+    // goes first: an older update must not name a conversation it moved on from.
+    checkpoints.sort_by_key(|checkpoint| Some(&checkpoint.proof) != ended.as_ref());
+    let mut lost = Vec::new();
     for checkpoint in checkpoints {
-        let checkpoint = match checkpoint {
-            Ok(checkpoint) => checkpoint,
-            Err(error) => {
-                tracing::warn!(%error, "cannot read an abandoned update's conversation IDs");
-                continue;
+        let just_ended = Some(&checkpoint.proof) == ended.as_ref();
+        for (source, previous) in checkpoint
+            .terminals
+            .iter()
+            .map(|terminal| (&terminal.source, &terminal.previous_sources))
+            .chain(
+                checkpoint
+                    .carried
+                    .iter()
+                    .map(|terminal| (&terminal.source, &terminal.previous_sources)),
+            )
+            .filter(|(source, _)| !hosted.contains(&source.id))
+        {
+            let saved = registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .save_checkpoint_hint(source, previous, just_ended);
+            match saved {
+                Ok(true) => tracing::info!(terminal = %source.id,
+                    "saved a resume hint only the abandoned update recorded"),
+                Ok(false) => {}
+                Err(error) => tracing::warn!(terminal = %source.id, %error,
+                    "cannot save the abandoned update's resume hint for this terminal"),
             }
-        };
+        }
         let unheld: Vec<_> = checkpoint
             .chats
             .into_iter()
@@ -1039,11 +1074,22 @@ fn save_abandoned_identities(host: &SharedHost) {
         if !saved.written.is_empty() {
             tracing::info!(chats = ?saved.written, "saved conversation IDs only the abandoned update recorded");
         }
+        // A person learns once of an ID this reboot cost its card. Older
+        // archives are read at every start, long after they were acted on.
+        let mut tell = |chat: crate::model::TerminalId, reason: String| {
+            if just_ended && let Some(entry) = unheld.iter().find(|entry| entry.source.id == chat) {
+                lost.push(UnattachedChat::stopped(entry.clone(), reason));
+            }
+        };
         for chat in saved.unrecoverable {
             let conversation = unheld
                 .iter()
                 .find(|entry| entry.source.id == chat)
                 .and_then(|entry| entry.launch.session_id.as_deref());
+            tell(
+                chat,
+                "This computer restarted during the update, and the chat's card now shows another conversation".to_owned(),
+            );
             tracing::warn!(
                 %chat,
                 conversation,
@@ -1052,7 +1098,16 @@ fn save_abandoned_identities(host: &SharedHost) {
         }
         for (chat, error) in saved.failed {
             tracing::warn!(%chat, %error, "cannot save the abandoned update's ID for this chat; a later start tries again unless it is reopened first");
+            tell(
+                chat,
+                format!(
+                    "This computer restarted during the update, and the conversation's ID could not be saved to its card: {error}"
+                ),
+            );
         }
+    }
+    if let Err(error) = store.record_unattached(&lost, &[]) {
+        tracing::warn!(%error, "cannot report the chats whose conversation IDs were not saved");
     }
 }
 
@@ -1593,18 +1648,21 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         None
     };
     #[cfg(target_os = "macos")]
-    let mut cutover_checkpoint = {
-        if standby.is_none()
-            && let Err(error) = crate::update::retire_completed_cutover_checkpoint()
-        {
-            tracing::warn!(%error, "could not retire the selected daemon's verified checkpoint");
-        }
-        Some(if parked_installed.is_some() {
-            crate::update::CutoverStartupCheckpoint::Unsettled
-        } else {
-            crate::update::cutover_startup_checkpoint().map_err(io::Error::other)?
-        })
-    };
+    if standby.is_none()
+        && let Err(error) = crate::update::retire_completed_cutover_checkpoint()
+    {
+        tracing::warn!(%error, "could not retire the selected daemon's verified checkpoint");
+    }
+    // Before anything reads the checkpoint to replay, park or settle it.
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+    let ended_by_reboot =
+        update_recovery::set_aside_ended_by_reboot(&host).map_err(io::Error::other)?;
+    #[cfg(target_os = "macos")]
+    let mut cutover_checkpoint = Some(if parked_installed.is_some() || ended_by_reboot {
+        crate::update::CutoverStartupCheckpoint::Unsettled
+    } else {
+        crate::update::cutover_startup_checkpoint().map_err(io::Error::other)?
+    });
     #[cfg(target_os = "macos")]
     if let Some(crate::update::CutoverStartupCheckpoint::ParkedReady { digest, .. }) =
         &cutover_checkpoint

@@ -4143,6 +4143,108 @@ fn abandoned_checkpoint_identities_reach_only_chats_still_showing_their_process(
     );
 }
 
+/// A hint only an abandoned update recorded reaches the pane still showing that
+/// terminal's process, and never replaces what the pane learned since.
+#[test]
+fn checkpoint_hints_reach_only_panes_still_showing_their_process() {
+    use crate::{
+        model::{CardId, CardKind, TerminalContinuity, TerminalSession},
+        workspace_model::views::{Pane, Scope},
+    };
+    let (mut registry, _directory, request) = fixture();
+    let accepted = registry.submit_agent(&Origin::User, &request, 1).unwrap();
+    let issued_by = |name: &str| TerminalContinuity::DetachedSameBoot {
+        host_session_id: crate::model::HostSessionId::new(name),
+        boot_id: crate::model::BootId::new("earlier-boot"),
+        host_incarnation: crate::model::HostIncarnation::new(name),
+    };
+    let terminal = |hint: Option<&str>| TerminalSession {
+        owned_codex_listener: None,
+        recovery_origin: None,
+        predecessor: None,
+        id: TerminalId::new(),
+        launch: crate::model::LaunchRecipe::shell("/work".into()).unwrap(),
+        transcript_path: None,
+        resume_hint: hint.map(str::to_owned),
+        continuity: issued_by("source"),
+    };
+    let recorded = |shown: &TerminalSession| TerminalSession {
+        resume_hint: Some("recorded".into()),
+        ..shown.clone()
+    };
+    let unlearned = terminal(None);
+    let older = terminal(None);
+    let learned = terminal(Some("learned"));
+    let mut replaced = terminal(None);
+    let replaced_source = recorded(&replaced);
+    replaced.continuity = issued_by("later");
+    let closed = terminal(None);
+    // The update before this one issued what the pane still shows.
+    let mut carried_again = recorded(&older);
+    carried_again.continuity = issued_by("later");
+    registry
+        .apply(&ModelEdit::SeedView {
+            scope: Scope::Channel(accepted.agent.channel().unwrap()),
+            panes: [&unlearned, &older, &learned, &replaced]
+                .into_iter()
+                .map(|session| Pane {
+                    id: CardId::new(),
+                    title: "Terminal".into(),
+                    user_title: None,
+                    agent_title: None,
+                    width_fraction: 0.25,
+                    pending_terminal_start: false,
+                    kind: CardKind::Terminal(session.clone()),
+                    scope: None,
+                })
+                .collect(),
+            closed: vec![],
+        })
+        .unwrap();
+    let hint = |registry: &Registry, id: TerminalId| {
+        registry
+            .model()
+            .unwrap()
+            .views
+            .into_iter()
+            .flat_map(|view| view.panes)
+            .find_map(|pane| match pane.kind {
+                CardKind::Terminal(session) if session.id == id => Some(session.resume_hint),
+                _ => None,
+            })
+            .unwrap()
+    };
+
+    let unlearned_source = recorded(&unlearned);
+    let learned_source = recorded(&learned);
+    let none: &[TerminalSession] = &[];
+    for (source, previous, ended, changed) in [
+        (&unlearned_source, none, false, true),
+        (&unlearned_source, none, false, false),
+        (&carried_again, std::slice::from_ref(&older), false, true),
+        (&learned_source, none, false, false),
+        (&replaced_source, none, true, false),
+        (&recorded(&closed), none, true, false),
+    ] {
+        assert_eq!(
+            registry.save_checkpoint_hint(source, previous, ended),
+            Ok(changed)
+        );
+    }
+    assert_eq!(hint(&registry, unlearned.id).as_deref(), Some("recorded"));
+    assert_eq!(hint(&registry, older.id).as_deref(), Some("recorded"));
+    assert_eq!(hint(&registry, learned.id).as_deref(), Some("learned"));
+    assert_eq!(hint(&registry, replaced.id), None);
+
+    // The hint read as the daemon stopped for an update is the later one, if
+    // nothing has run since.
+    assert_eq!(
+        registry.save_checkpoint_hint(&learned_source, none, true),
+        Ok(true)
+    );
+    assert_eq!(hint(&registry, learned.id).as_deref(), Some("recorded"));
+}
+
 /// A Codex agent bound to an owned listener before its provider names the
 /// thread: the agent, its descriptor without and with the thread, its
 /// pane's ID and its channel.

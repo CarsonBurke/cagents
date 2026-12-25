@@ -2601,3 +2601,69 @@ fn abandoning_again_keeps_both_checkpoints() {
         "the next daemon reads conversation IDs from both"
     );
 }
+
+/// Nothing an update left running outlives a reboot, so no phase of its
+/// checkpoint may hold back the next start. Within its boot, each still does.
+#[test]
+fn a_checkpoint_from_an_earlier_boot_is_set_aside_whatever_its_phase() {
+    use std::os::unix::fs::PermissionsExt;
+    for phase in [Phase::Prepared, Phase::Ready, Phase::Restoring] {
+        for preserve_carried in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let store = Store::open(directory.path()).unwrap();
+            assert_eq!(
+                store.archive_ended_by_reboot(&BootId::new("later")),
+                Ok(None)
+            );
+            let mut saved = checkpoint(directory.path());
+            saved.phase = phase;
+            saved.preserve_carried = preserve_carried;
+            store.save(&saved).unwrap();
+            let evidence = fs::read(&store.path).unwrap();
+
+            assert_eq!(
+                store.archive_ended_by_reboot(&saved.proof.boot_id),
+                Ok(None)
+            );
+            assert_eq!(fs::read(&store.path).unwrap(), evidence);
+
+            let (source, archive) = store
+                .archive_ended_by_reboot(&BootId::new("later"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(source, saved.proof);
+            assert_eq!(fs::read(archive).unwrap(), evidence);
+            assert!(!store.path.exists());
+            assert_eq!(store.abandoned_checkpoints().unwrap().count(), 1);
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path()).unwrap();
+    let write = |value: &serde_json::Value| {
+        fs::write(&store.path, serde_json::to_vec(value).unwrap()).unwrap();
+        fs::set_permissions(&store.path, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    store.save(&checkpoint(directory.path())).unwrap();
+    let mut damaged: serde_json::Value =
+        serde_json::from_slice(&fs::read(&store.path).unwrap()).unwrap();
+    damaged["terminals"] = "damaged".into();
+    write(&damaged);
+    assert!(store.load().is_err());
+    assert!(
+        store
+            .archive_ended_by_reboot(&BootId::new("later"))
+            .unwrap()
+            .is_some(),
+        "a reboot ended the writers of a checkpoint whose sessions can't be read"
+    );
+
+    damaged["proof"] = serde_json::Value::Null;
+    write(&damaged);
+    assert_eq!(
+        store.archive_ended_by_reboot(&BootId::new("later")),
+        Ok(None),
+        "a checkpoint of an unknown boot is left for restore to refuse"
+    );
+    assert!(store.path.exists());
+}

@@ -9,6 +9,30 @@ use crate::upgrade::{
 };
 use std::collections::BTreeSet;
 
+/// Starts as after any other reboot when one interrupted an update: panes and
+/// agents recover from their saved records, and the settings decide what
+/// resumes by itself. [`super::save_abandoned_identities`] then saves what only
+/// the checkpoint recorded. Returns whether there was such a checkpoint. A
+/// failure to set it aside is an error, as going on would lose that record.
+pub(super) fn set_aside_ended_by_reboot(host: &SharedHost) -> Result<bool, String> {
+    let Some(store) = Store::existing()? else {
+        return Ok(false);
+    };
+    let boot = host.proof().boot_id.clone();
+    let Some((source, archive)) = store.archive_ended_by_reboot(&boot).map_err(|error| {
+        format!("This computer restarted during an update, and its checkpoint could not be set aside: {error}")
+    })?
+    else {
+        return Ok(false);
+    };
+    tracing::warn!(archive = %archive.display(),
+        "this computer restarted during an update; its checkpoint was set aside and nothing was replayed");
+    host.lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .update_ended_by_reboot = Some(source);
+    Ok(true)
+}
+
 /// A settled outcome says only that this exact Prepared checkpoint has already
 /// been handled. It supplies no launch recipes or renewed execution authority.
 pub(super) fn restore_settled(host: &SharedHost) -> Result<bool, String> {
@@ -1862,5 +1886,190 @@ mod tests {
         handle.close().unwrap();
         drop(client);
         server.join().unwrap();
+    }
+
+    /// A power cut can leave the checkpoint at any point of an update. The next
+    /// boot must serve, with every ID the checkpoint alone recorded either on
+    /// its pane or named to the person.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_reboot_during_an_update_starts_and_accounts_for_every_conversation() {
+        use crate::{
+            agent::Provider,
+            chat::NativeContinuity,
+            model::{CardId, CardKind, TerminalContinuity, TerminalSession},
+            upgrade::handoff::{Carried, Chat, Checkpoint, Phase, Store},
+            workspace_model::{
+                ModelEdit,
+                views::{Pane, Scope},
+            },
+        };
+        if !super::super::state::tests::upgrade_fixture_in_fresh_process() {
+            return;
+        }
+        let proof = |boot: &str, name: &str| HostSessionProof {
+            host_session_id: HostSessionId::new(name),
+            boot_id: BootId::new(boot),
+            host_incarnation: HostIncarnation::new(name),
+        };
+        for (archived, phase) in [Phase::Prepared, Phase::Ready, Phase::Restoring]
+            .into_iter()
+            .enumerate()
+        {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path().canonicalize().unwrap();
+            let old = proof("earlier-boot", "source");
+            let chat = || Session {
+                id: TerminalId::new(),
+                launch: chat::Launch {
+                    provider: Provider::Claude,
+                    recipe: LaunchRecipe {
+                        program: "claude".into(),
+                        arguments: Vec::new(),
+                        working_directory: root.clone(),
+                        environment: Default::default(),
+                        unset_environment: Default::default(),
+                    },
+                    session_id: None,
+                    draft_model: None,
+                },
+                proof: Some(old.clone()),
+                terminal: None,
+                owned_codex_listener: None,
+                native_continuity: NativeContinuity::RetainedClaudeActor {
+                    protocol: NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+                },
+            };
+            let named = |source: &Session| {
+                let mut launch = source.launch.clone();
+                launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+                launch
+            };
+            let (shown, moved_on) = (chat(), chat());
+            let (shown_launch, moved_on_launch) = (named(&shown), named(&moved_on));
+            let mut other = moved_on.clone();
+            other.proof = None;
+            let terminal = TerminalSession {
+                owned_codex_listener: None,
+                recovery_origin: None,
+                predecessor: None,
+                id: TerminalId::new(),
+                launch: LaunchRecipe::shell(root.clone()).unwrap(),
+                transcript_path: None,
+                resume_hint: None,
+                continuity: TerminalContinuity::DetachedSameBoot {
+                    host_session_id: old.host_session_id.clone(),
+                    boot_id: old.boot_id.clone(),
+                    host_incarnation: old.host_incarnation.clone(),
+                },
+            };
+            let mut hinted = terminal.clone();
+            hinted.resume_hint = crate::model::agent_recovery::hint_from_launch(&LaunchRecipe {
+                arguments: vec!["--resume".into(), uuid::Uuid::new_v4().to_string()],
+                ..shown.launch.recipe.clone()
+            });
+            assert!(hinted.resume_hint.is_some());
+            let mut checkpoint = Checkpoint::new(
+                old.clone(),
+                Vec::new(),
+                vec![Carried {
+                    source: hinted.clone(),
+                    previous_sources: Vec::new(),
+                    relaunches: Vec::new(),
+                    options: Default::default(),
+                }],
+                [(&shown, &shown_launch), (&moved_on, &moved_on_launch)]
+                    .into_iter()
+                    .map(|(source, launch)| Chat {
+                        source: source.clone(),
+                        previous_sources: Vec::new(),
+                        launch: launch.clone(),
+                    })
+                    .collect(),
+            );
+            checkpoint.phase = phase;
+            checkpoint.preserve_carried = true;
+            let store = Store::discover().unwrap();
+            store.save(&checkpoint).unwrap();
+
+            let mut registry =
+                super::super::model::Registry::at(&root.join("model.sqlite3")).unwrap();
+            registry
+                .apply(&ModelEdit::OpenProject {
+                    repository: root.clone(),
+                    name: "reboot".into(),
+                    kind: Default::default(),
+                })
+                .unwrap();
+            let pane = |kind| Pane {
+                id: CardId::new(),
+                title: "Session".into(),
+                user_title: None,
+                agent_title: None,
+                pending_terminal_start: false,
+                width_fraction: 0.5,
+                scope: Some(root.clone()),
+                kind,
+            };
+            registry
+                .apply(&ModelEdit::SeedView {
+                    scope: Scope::Worktree {
+                        repository: root.clone(),
+                        path: root.clone(),
+                    },
+                    closed: Vec::new(),
+                    panes: vec![
+                        pane(CardKind::Terminal(terminal)),
+                        pane(CardKind::Chat(shown.clone())),
+                        pane(CardKind::Chat(other.clone())),
+                    ],
+                })
+                .unwrap();
+            let mut state = state::HostState::new(proof("this-boot", "successor"));
+            state.install_model(registry);
+            let host = Arc::new(state::HostLock::new(state));
+
+            assert!(set_aside_ended_by_reboot(&host).unwrap(), "{phase:?}");
+            assert!(!restore_settled(&host).unwrap(), "{phase:?}");
+            restore_ordinary_with_process_fixture(&host, &root).unwrap();
+            super::super::save_abandoned_identities(&host);
+
+            assert!(host.lock().unwrap().chats.is_empty());
+            assert!(host.lock().unwrap().terminals.is_empty());
+            assert!(store.load().unwrap().is_none());
+            assert_eq!(
+                store.abandoned_checkpoints().unwrap().count(),
+                archived + 1,
+                "{phase:?}"
+            );
+            let panes = || {
+                host.lock()
+                    .unwrap()
+                    .read_model()
+                    .unwrap()
+                    .views
+                    .into_iter()
+                    .flat_map(|view| view.panes)
+                    .map(|pane| pane.kind)
+                    .collect::<Vec<_>>()
+            };
+            let mut learned = shown.clone();
+            learned.launch = shown_launch;
+            let expected = vec![
+                CardKind::Terminal(hinted),
+                CardKind::Chat(learned),
+                CardKind::Chat(other),
+            ];
+            assert_eq!(panes(), expected, "{phase:?}");
+            let told = store.unattached().unwrap();
+            assert_eq!(told.len(), 1, "{phase:?}");
+            assert_eq!(told[0].id, moved_on.id);
+            assert_eq!(told[0].conversation, moved_on_launch.session_id);
+
+            // A later start of this boot reads the archives again.
+            assert!(!set_aside_ended_by_reboot(&host).unwrap());
+            super::super::save_abandoned_identities(&host);
+            assert_eq!(panes(), expected, "{phase:?}");
+        }
     }
 }

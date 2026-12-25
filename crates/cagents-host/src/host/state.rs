@@ -1985,6 +1985,9 @@ pub(crate) struct HostState {
     /// well as its Store handle. This is live custody, not a durable retry or
     /// permission to replay any recipe.
     retained_startup_checkpoint: Option<crate::upgrade::handoff::Checkpoint>,
+    /// Whose checkpoint this start set aside because its boot had ended, until
+    /// what only that checkpoint records is saved.
+    pub(super) update_ended_by_reboot: Option<HostSessionProof>,
     /// What this daemon started while startup recovery held original
     /// ownership, which that hold therefore does not cover.
     pub(super) recovery_independence: super::recovery_admission::Independence,
@@ -2338,6 +2341,7 @@ impl HostState {
             paused_update_terminals: BTreeSet::new(),
             startup_recovery: None,
             retained_startup_checkpoint: None,
+            update_ended_by_reboot: None,
             recovery_independence: Default::default(),
             #[cfg(test)]
             test_fail_startup_commit: None,

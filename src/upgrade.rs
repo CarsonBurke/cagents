@@ -2228,6 +2228,8 @@ pub mod handoff {
         /// The previous daemon stopped it for the update. Its restart failed,
         /// and what that restart started was stopped again, so nothing of it
         /// runs; reopening the conversation starts it again.
+        /// Also one a reboot ended during the update, whose ID could not be
+        /// saved to its pane.
         Stopped,
     }
 
@@ -2945,6 +2947,32 @@ pub mod handoff {
                 Err(error) if error.is_not_found() => self.archive_as(ABANDONED_FILE),
                 _ => self.archive_as(&format!("{ABANDONED_PREFIX}{}.json", uuid::Uuid::new_v4())),
             }
+        }
+
+        /// Set aside, like an abandoned one, a checkpoint an earlier boot than
+        /// `boot` saved, and return whose it was. The reasons to replay or
+        /// refuse a checkpoint, whatever its phase, are writers that can
+        /// outlive a daemon. None outlives a reboot, so there is nothing to
+        /// adopt, to run twice, or for a person to decide.
+        ///
+        /// One that can't say which boot saved it stays for restore to refuse.
+        #[cfg(any(feature = "host", test))]
+        pub fn archive_ended_by_reboot(
+            &self,
+            boot: &crate::model::BootId,
+        ) -> Result<Option<(HostSessionProof, PathBuf)>, String> {
+            let checkpoint = match self.checkpoint_status() {
+                Ok(Some(checkpoint)) => checkpoint,
+                Ok(None) => return Ok(None),
+                Err(error) => {
+                    tracing::warn!(%error, "cannot tell which boot saved the upgrade checkpoint");
+                    return Ok(None);
+                }
+            };
+            if checkpoint.proof.boot_id == *boot {
+                return Ok(None);
+            }
+            Ok(Some((checkpoint.proof, self.archive()?)))
         }
 
         /// Keep the exact failed job separate from any earlier abandonment.

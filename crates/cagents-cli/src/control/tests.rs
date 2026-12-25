@@ -1399,7 +1399,7 @@ fn unattached_upgrade_conversations_are_named_with_their_reasons() {
         lines[2].starts_with("1 chat could not be restarted"),
         "{mixed}"
     );
-    assert!(lines[2].contains("Each restart was stopped"), "{mixed}");
+    assert!(lines[2].contains("None of them is running"), "{mixed}");
     assert!(lines[3].ends_with("within 15 seconds"), "{mixed}");
 }
 
