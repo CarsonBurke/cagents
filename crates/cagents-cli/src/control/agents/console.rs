@@ -133,6 +133,7 @@ fn connect_console(socket: &Path, deadline: Instant) -> Result<ControlClient, Co
 
 fn console_connection_transient(error: &ControlError) -> bool {
     match error {
+        ControlError::NotSent(error) => console_connection_transient(error),
         ControlError::ConnectionClosed | ControlError::ReplyTimeout { .. } => true,
         ControlError::Connect(error)
         | ControlError::Frame(cagents::terminal_ipc::FrameError::Io(error)) => matches!(
