@@ -1954,7 +1954,7 @@ impl Cagents {
             runtime.note_attempt(note.text.clone());
         }
         // Last, as they may join the draft.
-        self.restore_unsent_answers(runtime);
+        self.chat_ui.restore_unsent_answers(runtime);
     }
 
     pub(in crate::app) fn shared_chat_has_local_work(&self, card: CardId) -> bool {
@@ -1971,6 +1971,8 @@ impl Cagents {
                 || !runtime.commands.unconfirmed().is_empty()
                 || !runtime.followups.is_empty()
                 || runtime.transition_blocker().is_some()
+                // Their question can be gone, which leaves no answer begun.
+                || runtime.words_for_questions().is_some()
         }) || self
             .chat_ui
             .drafts
@@ -2143,6 +2145,8 @@ impl Cagents {
             }) {
                 runtime.await_draft_echo(DraftEcho::Repeat(delivery));
             }
+            // Last, as they may join the draft.
+            self.chat_ui.restore_unsent_answers(runtime);
             return;
         }
         if let Some(text) = text {
@@ -3201,7 +3205,14 @@ impl Cagents {
                     .card_state(*card)
                     .is_some_and(|state| matches!(state.kind, CardKind::Terminal(_)));
                 if in_terminal {
-                    runtime.unfinished_blocker()
+                    // Nor has it the question.
+                    runtime.unfinished_blocker().map(|reason| {
+                        if reason == SECRET_ANSWER_BLOCKER {
+                            PARKED_SECRET_ANSWER_BLOCKER
+                        } else {
+                            reason
+                        }
+                    })
                 } else {
                     runtime.restart_blocker()
                 }

@@ -727,9 +727,17 @@ impl Runtime {
     /// it and a returning runtime restores it, so typing a single character no
     /// longer makes the card impossible to leave. Attached files and managed
     /// image receipts are stashed alongside it, and so are the messages that
-    /// wait here for their turn. An image with a malformed receipt and
-    /// half-entered request answers still need this runtime.
+    /// wait here for their turn. An image with a malformed receipt still needs
+    /// this runtime, and so does an answer begun, since a choice or a secret
+    /// is nothing a draft can keep.
     pub(in crate::app) fn transition_blocker(&self) -> Option<&'static str> {
+        self.pending_blocker().or_else(|| {
+            self.answer_begun()
+                .then_some("Submit or clear the answer you started first.")
+        })
+    }
+    /// What only this runtime has, beside the answers begun.
+    fn pending_blocker(&self) -> Option<&'static str> {
         if self.choosing_attachments() {
             Some("Finish or cancel the file chooser first.")
         } else if self.attachment_inserts.count() != 0 {
@@ -755,12 +763,6 @@ impl Runtime {
             })
         {
             Some("Send or remove the attached images first.")
-        } else if self
-            .answers
-            .values()
-            .any(|answers| answers.iter().any(|answer| !answer.is_empty()))
-        {
-            Some("Submit or clear the answer you started first.")
         } else {
             None
         }
@@ -812,18 +814,21 @@ impl Runtime {
     }
     /// What is under way here that a restart would cut off.
     ///
-    /// Composer text, attached files, managed image receipts and the messages
-    /// waiting for their turn are included in the workspace snapshot flushed
-    /// before the window goes. An image whose receipt is malformed, answers
-    /// and in-flight work still need a live UI, a message on its way out
-    /// would come back as an unsent draft, and the text of one on its way
-    /// back would be lost.
+    /// Composer text, attached files, managed image receipts, the messages
+    /// waiting for their turn and the answers begun are included in the
+    /// workspace snapshot flushed before the window goes, but a secret among
+    /// them never is. It and an image whose receipt is malformed still need a
+    /// live UI, as does in-flight work: a message on its way out would come
+    /// back as an unsent draft, and the text of one on its way back would be
+    /// lost.
     pub(in crate::app) fn unfinished_blocker(&self) -> Option<&'static str> {
-        self.transition_blocker().or_else(|| {
+        self.pending_blocker().or_else(|| {
             if self.send_under_way() {
                 Some("Wait for your message to be sent first.")
             } else if self.text_returning() {
                 Some("Wait for the message you took back first.")
+            } else if self.secret_answer_begun() {
+                Some(SECRET_ANSWER_BLOCKER)
             } else {
                 None
             }

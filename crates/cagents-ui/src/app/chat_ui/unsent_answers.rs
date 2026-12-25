@@ -72,26 +72,81 @@ impl Runtime {
             .chain(self.saved_answers.iter().cloned())
     }
 
-    /// The answers begun and not sent to the questions shown.
-    fn begun_answers(&self) -> impl Iterator<Item = UnsentAnswer> + '_ {
+    /// The answers to the questions shown that aren't as they came, secrets
+    /// among them.
+    fn changed_answers(&self) -> impl Iterator<Item = (&chat::Request, &chat::Field, &[String])> {
         self.snapshot.requests.iter().flat_map(move |request| {
             request.fields.iter().filter_map(move |field| {
                 let values = self.answers.get(&(request.id.clone(), field.id.clone()))?;
-                let sent = self.doubtful_answers.contains(&request.id)
-                    || self.commands.answering(&request.id);
-                (!field.secret && *values != initial(field)).then(|| UnsentAnswer {
-                    chat: self.session.id,
-                    request: request.id.clone(),
-                    field: field.id.clone(),
-                    asked: asked(request, field),
-                    values: values.clone(),
-                    typed: values
-                        .iter()
-                        .position(|value| field.choices.iter().all(|c| c.id != *value)),
-                    sent,
-                })
+                (*values != initial(field)).then_some((request, field, values.as_slice()))
             })
         })
+    }
+
+    /// The answers begun and not sent to the questions shown.
+    fn begun_answers(&self) -> impl Iterator<Item = UnsentAnswer> + '_ {
+        self.changed_answers()
+            .filter(|(_, field, _)| !field.secret)
+            .map(move |(request, field, values)| UnsentAnswer {
+                chat: self.session.id,
+                request: request.id.clone(),
+                field: field.id.clone(),
+                asked: asked(request, field),
+                values: values.to_vec(),
+                typed: values
+                    .iter()
+                    .position(|value| field.choices.iter().all(|c| c.id != *value)),
+                sent: self.doubtful_answers.contains(&request.id)
+                    || self.commands.answering(&request.id),
+            })
+    }
+
+    /// Whether the reader gave a question shown an answer and hasn't sent it.
+    /// One it came with is not theirs.
+    pub(super) fn answer_begun(&self) -> bool {
+        self.changed_answers()
+            .any(|(_, _, values)| values.iter().any(|value| !value.is_empty()))
+    }
+
+    /// [`Self::answer_begun`] for a secret, which is never saved. A chat
+    /// behind its terminal doesn't show what was answered there, so the
+    /// question has to be open still.
+    pub(super) fn secret_answer_begun(&self) -> bool {
+        self.changed_answers()
+            .filter(|(_, field, values)| {
+                field.secret && values.iter().any(|value| !value.is_empty())
+            })
+            .any(|(request, ..)| {
+                self.handle().is_none_or(|handle| {
+                    let open = handle.snapshot();
+                    open.requests.iter().any(|open| open.id == request.id)
+                })
+            })
+    }
+
+    /// What was typed for the questions of this chat, and whether some of it
+    /// may have arrived.
+    pub(super) fn words_for_questions(&self) -> Option<(String, bool)> {
+        typed_words(self.unsent_answers())
+    }
+
+    /// Moves what was typed for questions that can't be answered here any more
+    /// to the message box. A choice means nothing without its question, and a
+    /// secret goes nowhere.
+    pub(super) fn return_answers(&mut self) {
+        let words = self.words_for_questions();
+        self.answers.clear();
+        self.saved_answers.clear();
+        if let Some((words, sent)) = words {
+            // Whoever is writing goes on where they are.
+            self.prepend_to_draft_with_selection(&words, Vec::new(), true);
+            self.note_attempt(if sent {
+                QUESTION_GONE_IN_DOUBT
+            } else {
+                QUESTION_GONE
+            });
+            self.draft_echo_settled = true;
+        }
     }
 
     pub(super) fn restore_answers(&mut self, saved: Vec<UnsentAnswer>) {
@@ -189,35 +244,22 @@ impl Runtime {
                 .saved_answers
                 .iter()
                 .any(|answer| self.commands.answering(&answer.request))
-            // Last, since it takes the answers.
-            && let Some((words, sent)) = typed_words(std::mem::take(&mut self.saved_answers))
         {
-            // Whoever is writing goes on where they are.
-            self.prepend_to_draft_with_selection(&words, Vec::new(), true);
-            self.note_attempt(if sent {
-                QUESTION_GONE_IN_DOUBT
-            } else {
-                QUESTION_GONE
-            });
-            self.draft_echo_settled = true;
+            self.return_answers();
         }
     }
 }
 
 impl Cagents {
     fn chat_runtimes(&self) -> impl Iterator<Item = &Runtime> {
-        let open = self.cards.values().filter_map(|card| match card {
-            CardRuntime::Chat(runtime) => Some(runtime),
+        self.cards.values().filter_map(|card| match card {
+            CardRuntime::Chat(runtime) => Some(&**runtime),
             _ => None,
-        });
-        self.chat_ui
-            .parked
-            .values()
-            .chain(open)
-            .map(|runtime| &**runtime)
+        })
     }
 
-    /// The answers begun in this window's open chats and not sent.
+    /// The answers begun in this window's open chats and not sent. A chat
+    /// behind its terminal has its words in the draft kept for that terminal.
     pub(in crate::app) fn unsent_answers(&self) -> Vec<UnsentAnswer> {
         let shown = |answer: &UnsentAnswer| {
             self.durable.cards.iter().any(|card| {
@@ -251,19 +293,18 @@ impl Cagents {
     /// What was typed for the questions of `card`'s chat, for a close that
     /// ends them, and whether some of it may have arrived.
     pub(super) fn words_for_questions(&self, card: CardId) -> Option<(String, bool)> {
+        let runtime = match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime)) => Some(runtime),
+            _ => self.chat_ui.parked.get(&card),
+        };
+        if let Some(runtime) = runtime {
+            return runtime.words_for_questions();
+        }
         let CardKind::Chat(session) = &self.card_state(card)?.kind else {
             return None;
         };
-        match self.cards.get(&card) {
-            Some(CardRuntime::Chat(runtime)) => typed_words(runtime.unsent_answers()),
-            _ => typed_words(
-                self.chat_ui
-                    .unsent_answers
-                    .iter()
-                    .filter(|answer| answer.chat == session.id)
-                    .cloned(),
-            ),
-        }
+        let held = self.chat_ui.unsent_answers.iter();
+        typed_words(held.filter(|answer| answer.chat == session.id).cloned())
     }
 
     /// Lets go of the answers begun in `card`'s chat `session`, once its close
@@ -277,11 +318,12 @@ impl Cagents {
             runtime.saved_answers.clear();
         }
     }
+}
 
+impl State {
     /// Gives `runtime` what was saved of its conversation's answers.
     pub(super) fn restore_unsent_answers(&mut self, runtime: &mut Runtime) {
         let saved: Vec<_> = self
-            .chat_ui
             .unsent_answers
             .extract_if(.., |answer| answer.chat == runtime.session.id)
             .collect();

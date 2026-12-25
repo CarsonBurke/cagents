@@ -44,6 +44,7 @@ impl Cagents {
             }
             if closed {
                 runtime.return_set_aside();
+                runtime.return_answers();
             }
         }
         if let Some(runtime) = self.chat_ui.parked.get_mut(&card) {
@@ -88,6 +89,7 @@ impl Cagents {
             .iter()
             .filter(|attachment| attachment.reference.is_none())
             .map(Attachment::label)
+            .chain(runtime.attachment_inserts.left_unsent_labels())
             .collect();
         let task = self.handle_chat_ui(Action::CopyLiteral(text));
         self.chat_ui.copied_images = copied;

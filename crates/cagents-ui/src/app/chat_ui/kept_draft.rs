@@ -72,13 +72,20 @@ impl Cagents {
     }
 
     /// [`Self::draft_to_keep`] for a close that ends the chat, with what was
-    /// typed for its questions, which end with it, ahead of the rest. Where
-    /// the agent goes on, its question does too and keeps them.
+    /// typed for its questions, which end with it. Where the agent goes on,
+    /// its question does too and keeps them.
     fn draft_of_closing_chat(&self, card: CardId, loss: Option<ConfirmedLoss>) -> KeptChatDraft {
-        let mut draft = self.draft_to_keep(card, loss);
+        let draft = self.draft_to_keep(card, loss);
         if self.close_only_removes_pane(card) {
-            return draft;
+            draft
+        } else {
+            self.with_words_for_questions(card, draft)
         }
+    }
+
+    /// `draft` with what was typed for the questions of `card`'s chat, which
+    /// this pane no longer shows, ahead of the rest.
+    fn with_words_for_questions(&self, card: CardId, mut draft: KeptChatDraft) -> KeptChatDraft {
         if let Some((words, sent)) = self.words_for_questions(card) {
             draft.text = if draft.text.is_empty() {
                 words
@@ -272,8 +279,11 @@ impl Cagents {
     /// its actor. Save the window's unfinished work for the same CardId.
     pub(in crate::app) fn keep_unsent_on_automation_hide(&mut self, card: CardId) {
         self.checkpoint_card_recovered_prompts(card);
-        let draft = self.draft_to_keep(card, None);
+        let draft = self.with_words_for_questions(card, self.draft_to_keep(card, None));
         let unsent = self.attachments_left_unsent(card);
+        if let Some(chat) = self.chat_return_session(card) {
+            self.forget_unsent_answers(card, chat.id);
+        }
         self.forget_archived_work(card);
         let kept = self.record_kept_draft(card, draft, unsent);
         if kept != KeptWork::Nothing {
@@ -412,11 +422,12 @@ impl Cagents {
             return KeptWork::Nothing;
         };
         let existing = self.terminal_return_draft(terminal, Some(&source));
-        let mut draft = self.collect_unsent_work(
+        let draft = self.collect_unsent_work(
             card,
             None,
             existing.and_then(|origin| self.durable.kept_chat_drafts.get(&origin)),
         );
+        let mut draft = self.with_words_for_questions(card, draft);
         if existing.is_none() && draft.is_empty() {
             return KeptWork::Nothing;
         }
@@ -507,7 +518,11 @@ impl Cagents {
             .filter(chat::Session::is_unstarted)
             .and_then(|_| conversion(terminal).ok())
             .filter(|chat| chat.launch.session_id.is_some());
+        let chat = self.chat_return_session(card);
         let kept = self.keep_chat_on_terminal_return(card, terminal.id, started);
+        if let Some(chat) = chat {
+            self.forget_unsent_answers(card, chat.id);
+        }
         if kept != KeptWork::Nothing {
             // A chat that wasn't connected here held it for its pane, which
             // would hand it to whatever chat the pane shows next.

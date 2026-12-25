@@ -418,6 +418,22 @@ impl Pending {
         all
     }
 
+    /// What to call each attachment a device hasn't received.
+    pub(super) fn left_unsent_labels(&self) -> Vec<String> {
+        let sources = self.left_unsent().map(|unsent| unsent.sources);
+        sources
+            .into_iter()
+            .flatten()
+            .flat_map(|source| match source {
+                Source::Image(_) => vec!["an image".to_owned()],
+                Source::Files(paths) => paths
+                    .iter()
+                    .map(|path| Attachment::file(path).label())
+                    .collect(),
+            })
+            .collect()
+    }
+
     /// What a device hasn't received of a draft whose pane is being replaced,
     /// for the next one to offer. What is still on its way ends with the pane.
     pub(super) fn left_unsent(&self) -> Option<Unsent> {
