@@ -1381,6 +1381,25 @@ fn requests_say_what_each_action_does() {
         "{text}"
     );
 
+    // One the caller has no answer to give offers none.
+    let unanswerable = Request {
+        id: "theirs".into(),
+        description: "Ask the person to answer it.".into(),
+        fields: vec![],
+        actions: vec![],
+        ..request.clone()
+    };
+    assert_eq!(
+        requests_lines(
+            agent,
+            std::slice::from_ref(&unanswerable),
+            Handles::default()
+        ),
+        "request theirs: Claude proposed a plan\n  Ask the person to answer it."
+    );
+    let text = requests_lines(agent, &[unanswerable, request.clone()], Handles::default());
+    assert!(text.contains(" plan-1 ACTION"), "{text}");
+
     // A patch keeps its tabs and shows what would act on the terminal.
     let patch = Request {
         kind: RequestKind::Approval,

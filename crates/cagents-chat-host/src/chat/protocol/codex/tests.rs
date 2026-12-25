@@ -13886,6 +13886,17 @@ fn a_one_tap_answer_is_the_decision_codex_reads_never_its_position() {
             .map(|action| (action.id.clone(), codex.plain_answer(request, &action.id)))
             .collect::<Vec<_>>()
     };
+    // What a caller that may only refuse is offered is what Codex takes for
+    // a refusal, one that ends the turn included.
+    for request in [&positional, &legacy, &cancel_only, &permissions] {
+        for action in &request.actions {
+            assert_eq!(
+                request.refused_by(crate::agent::Provider::Codex, action),
+                codex.answer_declines(&request.id, &action.id),
+                "{action:?}"
+            );
+        }
+    }
     let reading = |pairs: &[(&str, Option<PlainAnswer>)]| {
         pairs
             .iter()

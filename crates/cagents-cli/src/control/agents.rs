@@ -3117,7 +3117,9 @@ fn requests_lines(agent: AgentId, requests: &[cagents::chat::Request], handles: 
                 .lines()
                 .map(|line| format!("  {line}").trim_end().to_owned()),
         );
-        lines.push("  actions:".into());
+        if !request.actions.is_empty() {
+            lines.push("  actions:".into());
+        }
         for action in &request.actions {
             // What each does, where it says more than its ID.
             let said = [action.label.trim(), action.description.trim()]
@@ -3149,11 +3151,17 @@ fn requests_lines(agent: AgentId, requests: &[cagents::chat::Request], handles: 
             lines.push(line);
         }
     }
-    let request = match requests {
+    // One this caller has no answer to give says so in its description.
+    let answerable: Vec<_> = requests
+        .iter()
+        .filter(|request| !request.actions.is_empty())
+        .collect();
+    let request = match answerable.as_slice() {
+        [] => return printable_lines(&lines.join("\n")),
         [only] => super::format::shell_word(&only.id),
         _ => "REQUEST".into(),
     };
-    let fields = if requests.iter().any(|request| !request.fields.is_empty()) {
+    let fields = if answerable.iter().any(|request| !request.fields.is_empty()) {
         " --field FIELD=VALUE"
     } else {
         ""
