@@ -145,6 +145,8 @@ pub enum PdfAction {
     ToggleTone,
     PreviousPage,
     NextPage,
+    /// Renders the pages that failed once more.
+    TryAgain,
 }
 
 /// Where the reader was when the pane's width began to change.
@@ -356,7 +358,21 @@ impl PdfDocument {
                 let current = self.current_page();
                 self.go_to((current + 1).min(self.sizes.len().saturating_sub(1)))
             }
+            PdfAction::TryAgain => {
+                self.failed.clear();
+                self.schedule()
+            }
         }
+    }
+
+    /// Whether a page on screen is blank because its render failed. One that
+    /// failed at a new size keeps the raster it had.
+    fn shows_a_failure(&self) -> bool {
+        let (first, last) = self
+            .visible
+            .map_or((0, 0), |visible| (visible.first, visible.last));
+        (first..=last)
+            .any(|page| self.failed.contains_key(&page) && !self.rasters.contains_key(&page))
     }
 
     /// The page the reader is on.
@@ -580,7 +596,7 @@ impl PdfDocument {
         let pages = self.sizes.len();
         let current = self.current_page();
         let fitted = self.fitted();
-        let mut paging: Vec<Element<'_, PdfAction>> = Vec::with_capacity(3);
+        let mut paging: Vec<Element<'_, PdfAction>> = Vec::with_capacity(4);
         if pages > 1 {
             paging.push(
                 icon_button(Icon::ChevronUp, "Previous page")
@@ -597,6 +613,13 @@ impl PdfDocument {
             paging.push(
                 design::body(format!("Page {} of {pages}", current + 1))
                     .wrapping(iced::widget::text::Wrapping::None)
+                    .into(),
+            );
+        }
+        if self.shows_a_failure() {
+            paging.push(
+                icon_button(Icon::Refresh, "Try drawing the page again")
+                    .on_press(PdfAction::TryAgain)
                     .into(),
             );
         }
@@ -674,6 +697,7 @@ impl PdfDocument {
             sizes: &self.sizes,
             zoom: self.zoom,
             rasters: &self.rasters,
+            failed: &self.failed,
             paper,
             current: self.current_page(),
             on_visible: Box::new(PdfAction::Visible),
@@ -912,6 +936,7 @@ struct PageColumn<'a> {
     sizes: &'a [PageSize],
     zoom: Zoom,
     rasters: &'a HashMap<usize, Raster>,
+    failed: &'a HashMap<usize, String>,
     paper: Color,
     current: usize,
     on_visible: Box<dyn Fn(Visible) -> PdfAction + 'a>,
@@ -1017,7 +1042,11 @@ impl Widget<PdfAction, Theme, Renderer> for PageColumn<'_> {
         _cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        use iced::advanced::{Renderer as _, image::Renderer as _};
+        use iced::advanced::{
+            Renderer as _,
+            image::Renderer as _,
+            text::{self, Renderer as _},
+        };
         let state = tree.state.downcast_ref::<ColumnState>();
         let Some(geometry) = &state.geometry else {
             return;
@@ -1065,6 +1094,31 @@ impl Widget<PdfAction, Theme, Renderer> for PageColumn<'_> {
                     rect,
                     *viewport,
                 );
+            } else if self.failed.contains_key(&page)
+                && let Some(seen) = rect.intersection(viewport)
+            {
+                let ink = if self.paper.relative_luminance() > 0.5 {
+                    Color::BLACK
+                } else {
+                    Color::WHITE
+                };
+                renderer.fill_text(
+                    text::Text {
+                        content: "This page couldn't be drawn".to_owned(),
+                        bounds: seen.size(),
+                        size: renderer.default_size(),
+                        line_height: text::LineHeight::default(),
+                        font: renderer.default_font(),
+                        align_x: text::Alignment::Center,
+                        align_y: iced::alignment::Vertical::Center,
+                        shaping: text::Shaping::Advanced,
+                        wrapping: text::Wrapping::Word,
+                        ellipsize: text::Ellipsize::None,
+                    },
+                    seen.center(),
+                    ink,
+                    seen,
+                );
             }
         }
     }
@@ -1088,6 +1142,22 @@ impl Widget<PdfAction, Theme, Renderer> for PageColumn<'_> {
             1 => "PDF document, 1 page".to_owned(),
             pages => format!("PDF document, {pages} pages"),
         });
+        let mut blank: Vec<usize> = self
+            .failed
+            .keys()
+            .filter(|page| !self.rasters.contains_key(*page))
+            .map(|page| page + 1)
+            .collect();
+        if !blank.is_empty() {
+            blank.sort_unstable();
+            node.set_description(
+                blank
+                    .iter()
+                    .map(|page| format!("Page {page} couldn't be drawn."))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
+        }
         iced_accessibility::A11yTree::leaf(
             node,
             tree.state.downcast_ref::<ColumnState>().a11y.clone(),
@@ -1338,6 +1408,68 @@ mod tests {
         settle(&mut document, &mut cache, at(800.0), turn);
         settle(&mut document, &mut cache, at(1000.0), Task::none());
         assert_eq!(document.current_page(), 4);
+    }
+
+    /// The pages as the reader sees them.
+    fn drawn(
+        document: &PdfDocument,
+        cache: &mut iced::runtime::user_interface::Cache,
+        size: Size,
+    ) -> Vec<u8> {
+        use iced::advanced::renderer::Headless as _;
+        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut ui = iced::runtime::UserInterface::build(
+            document.view(),
+            size,
+            std::mem::take(cache),
+            &mut renderer,
+        );
+        ui.draw(
+            &mut renderer,
+            &Theme::dark(),
+            &renderer::Style::default(),
+            mouse::Cursor::Unavailable,
+        );
+        *cache = ui.into_cache();
+        renderer.screenshot(
+            Size::new(size.width as u32, size.height as u32),
+            1.0,
+            Color::BLACK,
+        )
+    }
+
+    #[test]
+    fn a_page_that_could_not_be_drawn_says_so_and_can_be_tried_again() {
+        let (mut document, _task) =
+            PdfDocument::open(PathBuf::from("report.pdf"), PdfTone::Original, 1.0);
+        document.sizes = letter(3).into();
+        let mut cache = iced::runtime::user_interface::Cache::new();
+        let size = Size::new(800.0, 700.0);
+        settle(&mut document, &mut cache, size, Task::none());
+        let blank = drawn(&document, &mut cache, size);
+
+        let active = document.rendering.as_ref().unwrap();
+        assert_eq!(active.page, 0);
+        let request = active.request;
+        drop(document.update(PdfAction::Rendered {
+            page: 0,
+            request,
+            result: Err("This document could not be rendered in time.".into()),
+        }));
+        assert!(
+            document.shows_a_failure(),
+            "the toolbar offers to try again"
+        );
+        assert_ne!(
+            drawn(&document, &mut cache, size),
+            blank,
+            "the sheet says why it is empty"
+        );
+
+        drop(document.update(PdfAction::TryAgain));
+        assert_eq!(document.rendering.as_ref().unwrap().page, 0);
+        assert!(!document.shows_a_failure());
+        assert_eq!(drawn(&document, &mut cache, size), blank);
     }
 
     #[test]
