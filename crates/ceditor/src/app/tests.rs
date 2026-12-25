@@ -10272,6 +10272,35 @@ fn a_choice_in_quick_open_supersedes_a_step_back_to_the_folder() {
 }
 
 #[test]
+fn a_file_dialogs_late_answer_opens_behind_a_choice_in_quick_open() {
+    for (query, pick) in [(":2", None), ("", Some("a.txt")), ("", Some("b.txt"))] {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().canonicalize().unwrap().join("folder");
+        std::fs::create_dir(&root).unwrap();
+        for file in ["a.txt", "b.txt"] {
+            std::fs::write(root.join(file), "one\ntwo\n").unwrap();
+        }
+        let chosen = parent.path().join("chosen.txt");
+        std::fs::write(&chosen, "chosen\n").unwrap();
+        let mut app = editor();
+        let id = open_real_folder(&mut app, &root, None);
+        let open = app.request_file(id, "a.txt".into());
+        run_tasks(&mut app, open);
+
+        drop(app.update(Message::Choose(false)));
+        let answer = Message::Chosen(app.selection_epoch, Ok(Some(chosen)));
+        drop(app.update(Message::QuickOpen));
+        drop(app.update(Message::QuickOpenQueryChanged(query.into())));
+        let picked = app.update(Message::QuickOpenPick(pick.map(PathBuf::from)));
+        run_tasks(&mut app, picked);
+        let opened = app.update(answer);
+        run_tasks(&mut app, opened);
+        assert_eq!(app.tabs.len(), 2, "{query:?} {pick:?}");
+        assert_eq!(app.active, Some(id), "{query:?} {pick:?}");
+    }
+}
+
+#[test]
 fn back_to_the_folder_over_a_refused_save_keeps_the_file_and_the_step() {
     let (_parent, _root, mut app, id) = edited_file_opened_from_its_folder();
     refuse_saves(&mut app, id);
