@@ -200,12 +200,14 @@ mod tests {
             let (answers, answer) = mpsc::channel();
             let leaving = Leaving {
                 save: WorkspaceSave {
+                    edits: Vec::new(),
                     settings: Err("settings.toml can't be written".into()),
                     view: None,
                     flush,
                 },
                 settings_matter,
                 store: Arc::clone(&store),
+                carried: None,
                 hold: Arc::new(hold),
                 opening: None,
                 host: speaker,

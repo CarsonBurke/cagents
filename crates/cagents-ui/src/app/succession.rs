@@ -589,7 +589,7 @@ impl Cagents {
             ),
             (PROCESS.to_owned(), std::process::id().into()),
         ]);
-        let save = self.capture_workspace_save();
+        let save = self.capture_update_save();
         let settings_matter = self.unsaved_setting().is_some();
         let succession = &mut self.succession;
         let (answer, answers) = mpsc::channel();

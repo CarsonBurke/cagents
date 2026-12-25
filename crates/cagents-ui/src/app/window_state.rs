@@ -514,7 +514,7 @@ impl WorkspaceSave {
                     .map_err(|error| format!("this window did not finish saving: {error}"))?
             })
             .and_then(|()| {
-                let kept = save.edits.iter().all(|edits| edits.write());
+                let kept = self.edits.iter().all(|edits| edits.write());
                 kept.then_some(()).ok_or_else(|| {
                     "the unsaved text of an open file couldn't be kept, so save it first".into()
                 })
