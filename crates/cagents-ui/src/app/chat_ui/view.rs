@@ -1857,6 +1857,8 @@ enum QueueTiming {
     Check,
     /// On its way to the agent.
     Leaving,
+    /// Asked to go now, a while ago, without the agent taking it.
+    Overdue,
     /// On its way back to the composer.
     Returning,
     /// Sent, without the agent confirming it got it.
@@ -1958,6 +1960,10 @@ impl QueueTiming {
                 "It may already be in this chat. Check, then send it or remove it",
             ),
             Self::Leaving => (None, "On its way to the agent"),
+            Self::Overdue => (
+                Some(Icon::Pending),
+                "Asked to go now, but the agent hasn't taken it",
+            ),
             Self::Returning => (None, "On its way back to the composer"),
             Self::Unconfirmed(standing) => (
                 matches!(standing, commands::Standing::Unknown(_)).then_some(Icon::Warning),
@@ -1986,6 +1992,7 @@ impl QueueTiming {
             Self::AfterStop => "Goes after the stop",
             Self::HeldByStop => "Waits for you after the stop",
             Self::Leaving => "Sending…",
+            Self::Overdue => "Not gone yet",
             Self::Returning => "Taking back…",
             Self::Unconfirmed(standing) => unconfirmed_words(standing),
         }
@@ -1998,7 +2005,7 @@ impl QueueTiming {
     }
 
     /// Which goes first: a message for this turn, then one for a later.
-    /// `None` for one already on its way somewhere.
+    /// `None` for one already on its way somewhere, or asked to be.
     fn turn(self) -> Option<u8> {
         match self {
             Self::NextStep | Self::AfterCompaction => Some(0),
@@ -2016,7 +2023,11 @@ impl QueueTiming {
             | Self::AfterStop
             | Self::HeldByStop
             | Self::Check => Some(1),
-            Self::WithAgent | Self::Leaving | Self::Returning | Self::Unconfirmed(_) => None,
+            Self::WithAgent
+            | Self::Leaving
+            | Self::Overdue
+            | Self::Returning
+            | Self::Unconfirmed(_) => None,
         }
     }
 }

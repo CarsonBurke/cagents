@@ -240,7 +240,7 @@ fn saved_untyped_blocks_are_skipped_but_live_frames_stay_strict() {
     let record = HistoryRecord {
         steered: false,
         stop_markers: Vec::new(),
-        stopped_by_update: false,
+        stop_notice: None,
         stopped_tools: HashSet::new(),
         unavailable_results: HashSet::new(),
         frame: frame(content),
@@ -7753,7 +7753,7 @@ fn saved_instructions_without_their_call_load_nowhere() {
     let call = HistoryRecord {
         steered: false,
         stop_markers: Vec::new(),
-        stopped_by_update: false,
+        stop_notice: None,
         stopped_tools: HashSet::new(),
         unavailable_results: HashSet::new(),
         frame: json!({"type":"assistant","uuid":"call","message":{"id":"msg-call","role":"assistant","content":[{"type":"tool_use","id":"toolu_skill","name":"Skill","input":{"skill":"release-notes"}}]}}),
@@ -7764,7 +7764,7 @@ fn saved_instructions_without_their_call_load_nowhere() {
     let instructions = HistoryRecord {
         steered: false,
         stop_markers: Vec::new(),
-        stopped_by_update: false,
+        stop_notice: None,
         stopped_tools: HashSet::new(),
         unavailable_results: HashSet::new(),
         frame: json!({"type":"user","uuid":"instructions","isMeta":true,"sourceToolUseID":"toolu_skill","message":{"role":"user","content":[{"type":"text","text":SKILL_BODY}]}}),
@@ -13163,7 +13163,7 @@ fn history_notification_rendering_does_not_settle_live_owners() {
     let record = HistoryRecord {
         steered: false,
         stop_markers: Vec::new(),
-        stopped_by_update: false,
+        stop_notice: None,
         stopped_tools: HashSet::new(),
         unavailable_results: HashSet::new(),
         frame: frame.clone(),
@@ -19512,10 +19512,27 @@ fn a_saved_stop_says_whether_an_update_or_the_person_made_it() {
         ]
     );
 
+    // A reply noted as making way for a Send now says that instead, and only
+    // that one.
+    let made_way = StopReceipt {
+        id: "theirs-later".into(),
+        anchors: Vec::new(),
+        made_way: true,
+    };
+    assert_eq!(
+        stops(&frames, vec![made_way]),
+        [
+            shown("theirs:0", chat::STOPPED_NOTICE),
+            shown("update:0", chat::STOPPED_BY_UPDATE_NOTICE),
+            shown("theirs-later:0", chat::CUT_SHORT_NOTICE),
+        ]
+    );
+
     // Nothing says when a stop only cagents recorded was made.
     let receipt = StopReceipt {
         id: "saved:stopped".into(),
         anchors: vec!["answer".into()],
+        made_way: false,
     };
     assert_eq!(
         stops(&[prompt("updated"), answer], vec![receipt]),
@@ -19561,6 +19578,7 @@ fn a_provider_stop_record_replaces_only_its_own_fallback_on_replay() {
             vec![StopReceipt {
                 id: "fallback:stopped".into(),
                 anchors: vec!["call-carrier".into()],
+                made_way: false,
             }],
         )
         .unwrap();
@@ -19643,6 +19661,7 @@ fn a_saved_stop_settles_only_its_tools_across_older_pages() {
                 } else {
                     vec!["refusal-carrier".into(), "call-carrier".into()]
                 },
+                made_way: false,
             }],
         )
         .unwrap();
@@ -19789,6 +19808,7 @@ fn a_saved_stop_follows_results_across_task_notices_but_not_message_forks() {
                 vec![StopReceipt {
                     id: "saved:stop".into(),
                     anchors: vec!["missing-live-refusal".into(), "call-carrier".into()],
+                    made_way: false,
                 }],
             )
             .unwrap();
@@ -19940,6 +19960,7 @@ fn a_saved_stop_respects_a_scheduled_turn_boundary_and_sibling_branch() {
         vec![StopReceipt {
             id: "saved:stopped".into(),
             anchors: vec!["stopped".into(), "timer".into()],
+            made_way: false,
         }],
     )
     .unwrap();
@@ -20005,6 +20026,7 @@ fn a_saved_stop_keeps_an_agent_start_in_a_later_turn() {
                 vec![StopReceipt {
                     id: "saved:stop".into(),
                     anchors: vec!["call".into()],
+                    made_way: false,
                 }],
                 "call",
             )
@@ -24765,6 +24787,7 @@ fn a_reopened_stop_follows_the_steer_it_came_after() {
         vec![StopReceipt {
             id: "saved-stop".into(),
             anchors: vec!["steer".into(), "work".into(), "prompt".into()],
+            made_way: false,
         }],
     )
     .unwrap();

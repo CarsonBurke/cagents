@@ -770,6 +770,7 @@ impl Claude {
                 reported,
                 ended_interrupted,
                 stop_marked,
+                stop_drawn,
                 refused_calls,
                 suggestion_turn,
                 turn_start,
