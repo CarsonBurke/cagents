@@ -1905,17 +1905,10 @@ pub fn remote_for_repository(
 }
 
 fn preferred_remote<'a>(
-    mut matching: impl Iterator<Item = &'a crate::git::RemoteRecord>,
+    matching: impl Iterator<Item = &'a crate::git::RemoteRecord>,
 ) -> Option<String> {
-    let first = matching.next()?;
-    Some(
-        std::iter::once(first)
-            .chain(matching)
-            .find(|remote| remote.name == "origin")
-            .unwrap_or(first)
-            .name
-            .clone(),
-    )
+    crate::git::preferred_remote_name(matching.map(|remote| remote.name.as_str()))
+        .map(str::to_owned)
 }
 
 pub(crate) fn review_aliases<'a>(
