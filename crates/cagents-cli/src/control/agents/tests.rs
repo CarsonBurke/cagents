@@ -2358,6 +2358,15 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
         let mut data = json!({});
         standing_json(&mut data, Some(&agent), 0);
         assert_eq!(data["background"], says);
+        let mut waited = status_reply(running().1).unwrap();
+        waited.agent.id = agent.session.delegation.as_ref().unwrap().agent;
+        let waited = [waited];
+        let mut data = wait_data(&waited, false, false, "runs");
+        results_background(&mut data, &waited, std::slice::from_ref(&agent), 0);
+        assert_eq!(data["results"][0]["background"], says);
+        agent.limit = found.unwrap().limit.clone();
+        assert!(!with_standing(status.into(), Some(&agent), 0).contains(says));
+        agent.limit = None;
         agent.exited = true;
         assert_eq!(with_standing(status.into(), Some(&agent), 0), status);
     }

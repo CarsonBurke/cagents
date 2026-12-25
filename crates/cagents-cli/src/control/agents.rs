@@ -1938,6 +1938,7 @@ pub(super) fn execute_with_context(
                 human.push_str(&super::format::hint(&steps));
             }
             let mut data = wait_data(&statuses, any, timed_out, ended_by);
+            results_background(&mut data, &statuses, &members, now);
             data["unresolved_runs"] = json!(
                 targets
                     .iter()
@@ -2698,7 +2699,8 @@ fn woke(after: Option<&Value>, before: &Value) -> bool {
     after.is_none_or(|after| after["cache"]["expires_at"] != before["expires_at"])
 }
 
-/// A status with what stops the agent's provider, the account it runs on
+/// A status with what stops the agent's provider, what the agent left
+/// running, the account it runs on
 /// when that account could change what the caller does next, and whether
 /// its prompt cache has likely expired, as of `now`, after its first line,
 /// which readers of the output parse. Status and wait run in loops, so an
@@ -2725,7 +2727,10 @@ fn with_standing_once(
         standing.push('\n');
         standing.push_str(line);
     }
-    if let Some(left) = super::sessions::left_going(member, now) {
+    // As in `ls`, a limit goes before what was left running.
+    if member.limit.is_none()
+        && let Some(left) = super::sessions::left_going(member, now)
+    {
         standing.push('\n');
         standing.push_str(&left);
     }
@@ -2923,6 +2928,17 @@ fn wait_data(statuses: &[ObservedStatus], any: bool, timed_out: bool, ended_by: 
         "ended_by": ended_by,
         "outcome": wait_outcome(&states, any, timed_out, ended_by == "messages"),
     })
+}
+
+/// Adds to each result of a wait what its agent left running.
+fn results_background(data: &mut Value, statuses: &[ObservedStatus], members: &[Member], now: u64) {
+    for (index, status) in statuses.iter().enumerate() {
+        if let Some(left) = member_of(members, status.agent.id)
+            .and_then(|member| super::sessions::left_going(member, now))
+        {
+            data["results"][index]["background"] = json!(left);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
