@@ -2943,9 +2943,11 @@ terminal and try again.
   in the background end with it, and so does text you haven't sent. The chat keeps
   the permissions Codex had, also ones you chose while it ran, but not web search or
   folders you added when starting it. It can't switch before the first message, while
-  the terminal runs something else, or when you started Codex with its own workspace
+  the terminal runs something else, when you started Codex with its own workspace
   sandbox, a profile or other configuration options, or with credentials or a proxy
-  the chat wouldn't have.
+  the chat wouldn't have, or when Codex has full access under a permission profile. If
+  you chose another profile in Codex than your account's, the chat asks for a
+  permission mode before it goes on.
 
 The switch keeps the account and environment the terminal had. While Claude still
 runs there, it also keeps a stricter permission mode you chose: the chat starts in

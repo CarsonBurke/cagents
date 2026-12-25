@@ -289,6 +289,60 @@ fn a_codex_with_its_own_permissions_ends_for_chat_and_names_none() {
     crate::host::finish_chat_shutdown(&host).unwrap();
 }
 
+/// A profile chosen in Codex shows in no option, and a chat in full access
+/// would go on without it.
+#[test]
+fn a_codex_in_full_access_under_a_profile_stays_a_terminal() {
+    const NAME: &str =
+        "host::chat::end_codex::tests::a_codex_in_full_access_under_a_profile_stays_a_terminal";
+    if isolated(NAME).is_some() {
+        return;
+    }
+    let (host, _, path) = fixture();
+    let home = Home::new(path.parent().unwrap());
+    host.lock().unwrap().register_client(CLIENT);
+    let thread = uuid::Uuid::new_v4().to_string();
+    let settings = |at: &str, profile: serde_json::Value, named: serde_json::Value| {
+        // Codex names the kind of a record before the rest.
+        format!(
+            r#"{{"timestamp":"{at}","type":"event_msg","payload":{{"type":"thread_settings_applied","thread_id":"{thread}","thread_settings":{{"approval_policy":"never","permission_profile":{profile},"active_permission_profile":{named},"cwd":"/work"}}}}}}"#
+        )
+    };
+    let denying = serde_json::json!({
+        "type": "managed",
+        "file_system": {"type": "restricted", "entries": [
+            {"path": {"type": "path", "path": "/work/secret"}, "access": "deny"},
+            {"path": {"type": "special", "value": {"kind": "root"}}, "access": "write"},
+        ]},
+        "network": "enabled",
+    });
+    let work = serde_json::json!({"id": "work"});
+    home.record(
+        &thread,
+        &settings("2026-12-24T09:00:00.000Z", denying, work),
+    );
+    home.record(&thread, COMPLETE);
+    let (id, handle) = home.run(&host, &[&thread]);
+    let refusal = end_codex(&host, id, false).unwrap_err();
+    assert_eq!(refusal.message, PROFILE);
+    assert!(!handle.is_completed(), "a refusal leaves Codex running");
+
+    // Full access chosen since has no profile to keep.
+    let disabled = serde_json::json!({"type": "disabled"});
+    home.record(
+        &thread,
+        &settings(
+            "2026-12-24T10:00:00.000Z",
+            disabled,
+            serde_json::Value::Null,
+        ),
+    );
+    end_codex(&host, id, false).unwrap();
+    assert!(handle.is_completed());
+
+    crate::host::finish_chat_shutdown(&host).unwrap();
+}
+
 #[test]
 fn only_options_a_conversation_does_not_save_keep_it_a_terminal() {
     let own = |arguments: &[&str]| {
@@ -303,7 +357,6 @@ fn only_options_a_conversation_does_not_save_keep_it_a_terminal() {
         &["-s", "danger-full-access"],
         &["-c", "approval_policy=never"],
         &["-c", "sandbox_mode=\"read-only\""],
-        &["-c", "default_permissions=work"],
         &["--config", "model_reasoning_effort=high"],
         &["resume", "--search"],
     ] {
@@ -320,6 +373,8 @@ fn only_options_a_conversation_does_not_save_keep_it_a_terminal() {
             &["-c", "sandbox_workspace_write.network_access=false"],
             "-c",
         ),
+        // Its chat has the profile the account selects.
+        (&["-c", "default_permissions=work"], "-c"),
         // Only the name of a profile is saved, not what it is.
         (&["-c", "permissions.work.network.enabled=false"], "-c"),
         (

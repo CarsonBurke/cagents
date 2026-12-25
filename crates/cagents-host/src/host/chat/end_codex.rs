@@ -24,6 +24,7 @@ mod tests;
 const WORKING: &str = "Codex is working in this terminal. Switch again to end its turn, or wait until it has finished.";
 const OPTIONS: &str = "This Codex was started with options its chat can't use. To go on without them, quit Codex and open the chat from Resume chat.";
 const SHELL: &str = "This Codex's shell has other settings than its chat would, such as an account key. To go on without them, quit Codex and open the chat from Resume chat.";
+const PROFILE: &str = "This Codex has full access under a permission profile, and its chat might not keep what the profile denies. To go on anyway, quit Codex and open the chat from Resume chat.";
 const NOT_CODEX: &str =
     "Codex isn't running in the foreground of this terminal. Bring it back, then switch.";
 
@@ -66,6 +67,10 @@ pub(in crate::host) fn end_codex(
         return Err(retryable_unavailable(
             "This terminal's conversation changed while it was read. Switch again.",
         ));
+    }
+    // Read while it is stopped, so that nobody chooses another meanwhile.
+    if seen.may_lose_denied_paths() {
+        return Err(error(PROFILE));
     }
     remember(host, terminal, &handle, &seen.hint)?;
     stop_source(&handle, &mut frozen).map_err(|failure| {
@@ -179,6 +184,15 @@ impl Conversation {
         })
     }
 
+    /// Whether its chat could go on without what Codex's permission profile
+    /// denies. It asks before it does, except in full access.
+    fn may_lose_denied_paths(&self) -> bool {
+        let home = self.launch.provider.session_root(&self.launch.recipe);
+        let id = self.launch.session_id.as_deref();
+        home.zip(id)
+            .is_some_and(|(home, id)| chat::protocol::codex::may_lose_denied_paths(&home, id))
+    }
+
     /// Checks what a start would refuse anyway, while there is still a
     /// terminal to keep.
     fn require_startable(&self, host: &SharedHost) -> Result<(), ProtocolError> {
@@ -203,10 +217,9 @@ impl Conversation {
 /// The first option in `arguments` that sets Codex up in a way its saved
 /// conversation doesn't bring back, so that its chat could do more than it.
 ///
-/// The conversation brings back its approvals, its model and effort, a
-/// permission profile the account's configuration names, and a sandbox that
-/// allows no writes or everything. Of one that allows writes in the workspace
-/// it doesn't, and takes the account's own sandbox instead.
+/// The conversation brings back its approvals, its model and effort, and a
+/// sandbox that allows no writes or everything. A permission profile it brings
+/// back only where the account's configuration selects the same one.
 fn own_setup(arguments: &[String]) -> Option<String> {
     let kept_sandbox = |sandbox: &str| matches!(sandbox, "read-only" | "danger-full-access");
     let mut arguments = arguments.iter();
@@ -224,7 +237,7 @@ fn own_setup(arguments: &[String]) -> Option<String> {
                     .split_once('=')
                     .map(|(key, value)| (key.trim(), value))
                 {
-                    Some(("approval_policy" | "default_permissions", _)) => true,
+                    Some(("approval_policy", _)) => true,
                     Some(("sandbox_mode", sandbox)) => {
                         kept_sandbox(sandbox.trim().trim_matches(['"', '\'']))
                     }
