@@ -281,6 +281,12 @@ pub(crate) fn device_reconnect_lock_name(slot: &str) -> String {
     format!("{APPLICATION_LOCK_FILE}-reconnect-{slot}")
 }
 
+/// Where that screen is asked to come forward. The window it opens listens on
+/// its slot's own socket, so this is another.
+fn device_reconnect_socket_name(slot: &str) -> String {
+    format!("{ACTIVATION_SOCKET_FILE}-reconnect-{slot}")
+}
+
 pub(crate) fn device_identity_file_name(slot: &str) -> String {
     format!("{ACTIVATION_SOCKET_FILE}.{slot}.device")
 }
@@ -2052,6 +2058,22 @@ pub fn device_reconnect_showing(slot: &str) -> bool {
         .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
 }
 
+/// Asks the screen that explains why device window `slot` did not open to
+/// come forward. `false` when none takes it.
+pub fn activate_device_reconnect(slot: &str) -> io::Result<bool> {
+    validate_window_slot(slot)?;
+    let token = env::var("XDG_ACTIVATION_TOKEN").ok();
+    activate_device_reconnect_in(&runtime_directory()?, slot, token.as_deref())
+}
+
+fn activate_device_reconnect_in(
+    runtime: &Path,
+    slot: &str,
+    token: Option<&str>,
+) -> io::Result<bool> {
+    activate_socket_with_token(runtime, device_reconnect_socket_name(slot), token)
+}
+
 /// Opens saved window `slot` of `device` with this computer's UI. A start
 /// that fails is returned, not shown in a startup dialog: the caller explains
 /// it. An open window is brought forward instead.
@@ -2407,6 +2429,20 @@ impl UiActivationListener {
         Self::bind_named(
             &runtime_directory()?,
             destination_socket_name(destination),
+            events,
+        )
+    }
+
+    /// Listens for [`activate_device_reconnect`], for the screen that holds
+    /// [`hold_device_reconnect`].
+    pub fn bind_device_reconnect(
+        slot: &str,
+        events: async_channel::Sender<UiActivation>,
+    ) -> io::Result<Self> {
+        validate_window_slot(slot)?;
+        Self::bind_named(
+            &runtime_directory()?,
+            device_reconnect_socket_name(slot),
             events,
         )
     }
