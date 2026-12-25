@@ -7,7 +7,7 @@ use std::{
 };
 
 use cagents::window_words::{Facts, Speaker, Word};
-use cagents_window_store::{CarriedBarrier, StateStore};
+use cagents_window_store::{CarriedBarrier, StateStore, StoreError};
 
 use super::super::{
     Opening,
@@ -60,7 +60,10 @@ pub(super) enum How {
     /// The window is this program's as before.
     Kept,
     /// It is nobody's, and this program can't go on with what is on disk.
-    Lost,
+    Lost {
+        /// Whether its version can: another one may have raised the schema.
+        readable: bool,
+    },
     /// Meanwhile somebody opened the window, and has it.
     Taken,
 }
@@ -115,7 +118,7 @@ impl Leaving {
             return end(if cagents::instance::is_already_running(&error) {
                 How::Taken
             } else {
-                How::Lost
+                How::Lost { readable: true }
             });
         }
         match lent.take_back() {
@@ -127,12 +130,14 @@ impl Leaving {
             }
             Ok(false) => {
                 self.hold.let_go();
-                end(How::Lost)
+                end(How::Lost { readable: true })
             }
             Err(error) => {
                 tracing::error!(%error, "this window's data could not be opened again");
                 self.hold.let_go();
-                end(How::Lost)
+                end(How::Lost {
+                    readable: !matches!(error, StoreError::UnsupportedSchema { .. }),
+                })
             }
         }
     }
@@ -348,6 +353,17 @@ mod tests {
             )
             .unwrap();
         window.answers.send(Answer::Stay).unwrap();
-        window.assert_left(How::Lost);
+        window.assert_left(How::Lost { readable: true });
+    }
+
+    #[test]
+    fn a_window_whose_next_program_raised_the_schema_is_not_for_this_version() {
+        let window = Window::gone();
+        rusqlite::Connection::open(window.directory.path().join("sessions.sqlite3"))
+            .unwrap()
+            .pragma_update(None, "user_version", 1_000_000)
+            .unwrap();
+        window.answers.send(Answer::Stay).unwrap();
+        window.assert_left(How::Lost { readable: false });
     }
 }

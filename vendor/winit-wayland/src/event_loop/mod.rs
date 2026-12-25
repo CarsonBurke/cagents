@@ -5,8 +5,9 @@ use std::io::Result as IOResult;
 use std::mem;
 use std::os::fd::OwnedFd;
 use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,7 @@ use dpi::LogicalSize;
 use rustix::event::{PollFd, PollFlags};
 use rustix::pipe::{self, PipeFlags};
 use sctk::reexports::calloop_wayland_source::WaylandSource;
-use sctk::reexports::client::{Connection, QueueHandle, globals};
+use sctk::reexports::client::{ConnectError, Connection, QueueHandle, globals};
 use tracing::warn;
 use winit_core::application::ApplicationHandler;
 use winit_core::cursor::{CustomCursor as CoreCustomCursor, CustomCursorSource};
@@ -50,6 +51,25 @@ type WaylandDispatcher = calloop::Dispatcher<'static, WaylandSource<WinitState>,
 pub(crate) enum Event {
     WindowEvent { window_id: WindowId, event: WindowEvent },
     DeviceEvent { event: DeviceEvent },
+}
+
+static PREPARED: Mutex<Option<UnixStream>> = Mutex::new(None);
+
+/// Has the event loop speak to the compositor over `stream`, a connection the
+/// application was started with, instead of making its own.
+///
+/// `WAYLAND_SOCKET` would do the same, but every process started before the
+/// event loop would inherit it, and a window whose environment names it can't
+/// be opened again by anyone who reads that environment.
+pub fn connect_over(stream: UnixStream) {
+    *PREPARED.lock().unwrap_or_else(PoisonError::into_inner) = Some(stream);
+}
+
+fn connect() -> Result<Connection, ConnectError> {
+    match PREPARED.lock().unwrap_or_else(PoisonError::into_inner).take() {
+        Some(stream) => Connection::from_socket(stream),
+        None => Connection::connect_to_env(),
+    }
 }
 
 /// The Wayland event loop.
@@ -88,7 +108,7 @@ impl EventLoop {
             return Err(EventLoopError::RecreationAttempt);
         }
 
-        let connection = Connection::connect_to_env().map_err(|err| os_error!(err))?;
+        let connection = connect().map_err(|err| os_error!(err))?;
 
         let (globals, mut event_queue) =
             globals::registry_queue_init(&connection).map_err(|err| os_error!(err))?;

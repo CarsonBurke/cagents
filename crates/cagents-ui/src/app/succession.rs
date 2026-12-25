@@ -91,7 +91,8 @@ enum Stage {
     /// The window is let go, or about to be.
     Leaving {
         _turn: Arc<follow::Turn>,
-        answer: mpsc::Sender<Answer>,
+        /// Nothing once the host has said how it ends.
+        answer: Option<mpsc::Sender<Answer>>,
         /// What happened since, for this program if it stays.
         since: Vec<Message>,
         /// Whether it stays because of something the person did since.
@@ -115,9 +116,12 @@ pub(super) struct State {
     step: u64,
     /// How often in a row something was in the way.
     looks: u32,
-    /// What the host calls the program asked for last.
+    /// The program asked for last, which stays known when another service
+    /// makes it the wrong one.
+    next: Option<PathBuf>,
+    /// What the host calls it.
     ask: u64,
-    /// How that one crashed, in one clause.
+    /// How it crashed, in one clause.
     crashed: Option<String>,
     host: Option<Host>,
     watcher: Option<Speaker>,
@@ -139,6 +143,7 @@ impl Default for State {
             stage: Stage::default(),
             step: 0,
             looks: 0,
+            next: None,
             ask: 0,
             crashed: None,
             host: None,
@@ -241,6 +246,7 @@ impl State {
 
     fn ask(&mut self, wanted: follow::Wanted, turn: Arc<follow::Turn>) -> std::io::Result<()> {
         let window = self.window();
+        self.next = Some(wanted.program.clone());
         let next = take_over::successor(wanted.program, &self.me);
         self.ask += 1;
         self.crashed = None;
@@ -253,11 +259,11 @@ impl State {
     }
 
     /// What has the window when this program can't go on with what the next
-    /// one has written: that one, unless it crashed. Another version may not
-    /// even be able to read it.
-    fn opens_anew(&self) -> Program {
-        let program = match self.following.asked() {
-            Some(asked) if self.crashed.is_none() => &asked.program,
+    /// one has written. That one, if only the person was in its way or if this
+    /// version can't read it, even if it crashed: this one would surely fail.
+    fn opens_anew(&self, withdrawn: bool, readable: bool) -> Program {
+        let program = match &self.next {
+            Some(next) if !readable || (withdrawn && self.crashed.is_none()) => next,
             _ => &self.me.program,
         };
         Program {
@@ -299,9 +305,14 @@ impl State {
     }
 
     /// The person still does something in a window that stands still for its
-    /// next program, which would never hear of it.
+    /// next program, which would never hear of it. What comes after the host's
+    /// answer changes nothing: a keeper then gives back the keys it held.
     fn withdraws(&mut self) {
-        if let Stage::Leaving { withdrawn, .. } = &mut self.stage
+        if let Stage::Leaving {
+            answer: Some(_),
+            withdrawn,
+            ..
+        } = &mut self.stage
             && !std::mem::replace(withdrawn, true)
         {
             self.tell_host(Word::Withdraw);
@@ -549,7 +560,7 @@ impl Cagents {
                 .unwrap_or_else(PoisonError::into_inner)
                 .is_some_and(|typed| typed.elapsed() < TYPES)
             || self.chat_ui.dictation.listening()
-            || self.browser_downloads_under_way()
+            || self.a_download_holds_a_file()
             // The next program opens files while this one still runs, and only
             // finds the copies of unsaved text that a program left behind.
             || self.device_ui.dirty()
@@ -565,12 +576,12 @@ impl Cagents {
     }
 
     #[cfg(target_os = "linux")]
-    fn browser_downloads_under_way(&self) -> bool {
-        self.browser_downloads.under_way()
+    fn a_download_holds_a_file(&self) -> bool {
+        self.browser_downloads.hold_a_file()
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn browser_downloads_under_way(&self) -> bool {
+    fn a_download_holds_a_file(&self) -> bool {
         false
     }
 
@@ -617,7 +628,7 @@ impl Cagents {
             // About a program this window has taken back its wish for.
             return Task::none();
         }
-        match (&succession.stage, word) {
+        match (&mut succession.stage, word) {
             (Stage::Asked(_), Some(Word::LetGo(_))) => return self.let_go(),
             // It hasn't heard yet that nobody wants it any more. Saying
             // nothing, this program would be ended as one that hangs.
@@ -625,10 +636,14 @@ impl Cagents {
                 succession.tell_host(Word::Withdraw);
             }
             (Stage::Leaving { answer, .. }, Some(Word::End)) => {
-                let _ = answer.send(Answer::End);
+                if let Some(answer) = answer.take() {
+                    let _ = answer.send(Answer::End);
+                }
             }
             (Stage::Leaving { answer, .. }, Some(Word::Stay(_, crashed))) => {
-                let _ = answer.send(Answer::Stay);
+                if let Some(answer) = answer.take() {
+                    let _ = answer.send(Answer::Stay);
+                }
                 succession.crashed = crashed;
             }
             (Stage::Asked(_), Some(Word::Stay(_, crashed))) => {
@@ -655,9 +670,11 @@ impl Cagents {
             .host
             .take()
             .is_some_and(|host| host.own.is_none());
-        match &self.succession.stage {
+        match &mut self.succession.stage {
             Stage::Leaving { answer, .. } => {
-                let _ = answer.send(Answer::Stay);
+                if let Some(answer) = answer.take() {
+                    let _ = answer.send(Answer::Stay);
+                }
             }
             Stage::Asked(_) => self.successor_failed(),
             Stage::Settled | Stage::Queued => {}
@@ -727,7 +744,7 @@ impl Cagents {
         };
         succession.enter(Stage::Leaving {
             _turn: turn,
-            answer,
+            answer: Some(answer),
             since: Vec::new(),
             withdrawn: false,
         });
@@ -766,16 +783,17 @@ impl Cagents {
                 self.succession.closes();
                 self.end_at_once()
             }
-            How::Lost if closes => {
+            How::Lost { .. } if closes => {
                 self.succession.closes();
                 self.end_at_once()
             }
-            How::Lost => {
-                // A keeper sees to it as after a crash.
+            How::Lost { readable } => {
                 let keeper = (self.succession.host.as_ref()).is_some_and(|host| host.own.is_none());
-                if !keeper {
+                if keeper {
+                    self.succession.tell_host(Word::Again);
+                } else {
                     let again = window_host::start_again(
-                        &self.succession.opens_anew(),
+                        &self.succession.opens_anew(withdrawn, readable),
                         self.succession.following.tried(),
                         self.succession.crashed.as_deref(),
                     );
@@ -820,7 +838,7 @@ mod tests {
         app.succession.host = Some(Host { speaker, own: None });
         app.succession.enter(Stage::Leaving {
             _turn: Arc::default(),
-            answer: mpsc::channel().0,
+            answer: Some(mpsc::channel().0),
             since: Vec::new(),
             withdrawn: false,
         });
@@ -902,36 +920,45 @@ mod tests {
         assert_eq!(app.succession.looks, 1, "it goes to its program later");
     }
 
-    /// It was called off or too slow, and has changed what this one saved.
+    /// Otherwise a program that crashes would be tried again each time the
+    /// person had typed while it did.
     #[test]
-    fn a_program_that_did_not_crash_keeps_the_window_it_wrote_to() {
-        let versions = tempfile::tempdir().unwrap();
-        let next = versions.path().join("2/bin/cagents-ui");
-        std::fs::create_dir_all(next.parent().unwrap()).unwrap();
-        std::fs::copy("/bin/sh", &next).unwrap();
+    fn keys_that_a_keeper_gives_back_dont_ask_for_a_failed_program_again() {
+        let (mut app, _) = alt_tab_test_app();
+        let mut host = leaves(&mut app);
+        drop(app.host_said(Some(Word::Stay(None, Some("it crashed".into())))));
+        drop(app.update(Message::Succession(Event::Touched)));
+        assert_eq!(word(&mut host), None);
+        drop(app.left(Left {
+            settings: Err("nothing to save".into()),
+            how: How::Kept,
+        }));
+        assert_eq!(app.succession.looks, 0, "it stays with this program");
+    }
+
+    /// The next program has changed what this one saved, and doesn't have the
+    /// window after all.
+    #[test]
+    fn a_window_that_is_opened_anew_gets_the_program_that_can_go_on() {
+        let program = |version: &str| PathBuf::from(format!("/versions/{version}/bin/cagents-ui"));
         let mut state = State::default();
         state.me = Program {
-            program: "/versions/1/bin/cagents-ui".into(),
+            program: program("1"),
             arguments: vec!["--window".into(), "primary".into()],
         };
-        state.following = Following::new(Some("/versions/1".into()), None);
-        assert!(state.following.meets(&Hello {
-            tree: Some(versions.path().join("2")),
-            pid: 10,
-            serving: true,
-            ..Hello::default()
-        }));
-        state.following.asks().unwrap();
-        assert_eq!(
-            state.opens_anew(),
-            Program {
-                program: next,
-                arguments: state.me.arguments.clone(),
-            }
-        );
+        state.next = Some(program("2"));
+        let opens = |state: &State, withdrawn, readable| {
+            let opened = state.opens_anew(withdrawn, readable);
+            assert_eq!(opened.arguments, state.me.arguments);
+            opened.program
+        };
+        assert_eq!(opens(&state, true, true), program("2"), "called off");
+        assert_eq!(opens(&state, false, true), program("1"), "too slow");
+        assert_eq!(opens(&state, false, false), program("2"), "too slow");
 
         state.crashed = Some("its window ended before its first picture".into());
-        assert_eq!(state.opens_anew(), state.me);
+        assert_eq!(opens(&state, true, true), program("1"), "crashed");
+        assert_eq!(opens(&state, false, false), program("2"), "crashed");
     }
 
     /// An event loop that fails drops the application as well, and whoever

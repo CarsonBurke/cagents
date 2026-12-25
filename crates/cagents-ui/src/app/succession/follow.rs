@@ -102,11 +102,6 @@ impl Following {
         Some(wanted)
     }
 
-    /// The program that gets ready, or has the window by now.
-    pub(super) fn asked(&self) -> Option<&Wanted> {
-        self.asked.as_ref()
-    }
-
     /// What was asked for is called off here, with nothing wrong with it.
     pub(super) fn calls_off(&mut self) {
         if let Some(asked) = self.asked.take() {

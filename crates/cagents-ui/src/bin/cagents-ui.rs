@@ -280,6 +280,11 @@ pub(crate) fn main_with_before_start(
         Ok(None) => return std::process::ExitCode::SUCCESS,
         Err(error) => return report(Err(error)),
     };
+    #[cfg(target_os = "linux")]
+    if inherited.wayland.is_none() && inherited.words.is_none() {
+        // SAFETY: no thread has been started yet.
+        unsafe { cagents_ui::window_keeper::become_keeper(&arguments, &inherited) };
+    }
     #[cfg(target_os = "macos")]
     if let Err(error) = cagents::instance::connect_ui_launcher() {
         return report(Err(error.into()));
@@ -327,7 +332,7 @@ pub(crate) fn main_with_before_start(
     }));
 
     #[cfg(target_os = "linux")]
-    let _browser_cleanup = cagents_ui::browser::ProcessShutdown;
+    let browser_cleanup = cagents_ui::browser::ProcessShutdown;
     let send_diagnostics = cagents::diagnostics::start_chat_send_writer()
         .inspect_err(|_| eprintln!("{PRODUCT}: chat send diagnostics are unavailable"))
         .ok();
@@ -345,6 +350,13 @@ pub(crate) fn main_with_before_start(
     }
     // Whatever ended startup explains itself from here; the wait is over.
     cagents::instance::dismiss_startup_wait_notice();
+    #[cfg(target_os = "linux")]
+    if result.is_err() && cagents_ui::window_keeper::is_gone() {
+        tracing::error!("the window's keeper ended; opening the window without one");
+        drop(browser_cleanup);
+        let error = cagents_ui::window_keeper::go_on_alone(&arguments);
+        tracing::error!(%error, "could not open the window again");
+    }
     match &result {
         Err(error) if cagents::instance::is_update_in_progress(error.as_ref()) => {
             // Expected coordinator ownership is not a crash. Preserve the
@@ -820,7 +832,11 @@ fn run(
         Some(words) => Some(cagents::window_words::on(words.try_clone()?)?.0),
         None => None,
     };
+    let takes_over = options.take_over;
     open(options, inherited, first_frame_probe).map_err(|error| {
+        // A keeper has no window yet that would go on without its first
+        // program, so the person has to hear of that one.
+        let host = host.filter(|_| takes_over);
         let told = error.is::<take_over::NotOurs>()
             || host.is_some_and(|host| host.say(Word::Cant(error.to_string())).is_ok());
         if told && !cagents::instance::ui_window_opened() {
@@ -894,9 +910,6 @@ fn open(
     // A keeper speaks with every program of its window, also with one that
     // takes nothing over.
     let keeper = inherited.wayland.is_some();
-    if keeper {
-        return Err("this version can't draw a window that is kept for it".into());
-    }
     let mut words = match inherited.words {
         Some(words) if takes_over || keeper => {
             let (speaker, listener) = cagents::window_words::on(words)?;
@@ -909,6 +922,10 @@ fn open(
         _ if takes_over => return Err("there is no window to take over".into()),
         _ => None,
     };
+    #[cfg(target_os = "linux")]
+    if let Some(display) = inherited.wayland {
+        cagents_ui::window_keeper::draw_behind(display);
+    }
     // An application opened from the Dock may hold 256 descriptors, and a
     // process may watch only a twelfth as many directories, which is less than
     // one project has. Linux limits watches on their own. The staged window
