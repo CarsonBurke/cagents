@@ -1368,6 +1368,31 @@ fn a_cagents_terminal_starts_no_window_but_a_window_there_still_opens_others() {
     cagents::device::select(Some("fixture-remote")).unwrap();
     assert_eq!(refusal(true), Some("launch"));
     assert_eq!(refusal(false), Some("permission_denied"));
+
+    // A screen that explains why the window didn't open comes forward.
+    let slot = cagents::device::window_slot(Some("work")).unwrap().unwrap();
+    let _screen = cagents::instance::hold_device_reconnect(&slot)
+        .unwrap()
+        .unwrap();
+    assert_eq!(refusal(false), None, "it is the one to use, raised or not");
+    let screen = UnixListener::bind(paths.directory.with_file_name(format!(
+        "{}-reconnect-{slot}",
+        if cagents::instance::IS_DEVELOPMENT {
+            "cagents-development-ui.activate"
+        } else {
+            "cagents-ui.activate"
+        },
+    )))
+    .unwrap();
+    let raised = thread::spawn(move || {
+        let (mut stream, _) = screen.accept().unwrap();
+        let mut request = String::new();
+        BufReader::new(&stream).read_line(&mut request).unwrap();
+        stream.write_all(b"ok\n").unwrap();
+        request
+    });
+    assert_eq!(refusal(false), None);
+    assert_eq!(raised.join().unwrap(), "activate\n");
 }
 
 #[test]
@@ -3405,4 +3430,25 @@ fn opening_cagents_waits_for_a_closed_window_as_long_as_the_person_knows_why() {
     assert_eq!(exit.unwrap(), PredecessorExit::Released);
     let exit = PredecessorWait::new().wait(|| Ok(true), || true, || panic!("told at once"));
     assert_eq!(exit.unwrap(), PredecessorExit::Raised);
+}
+
+#[test]
+fn a_window_is_told_that_this_computer_was_chosen() {
+    let options = |device, local_chosen| {
+        let arguments: Vec<String> = window_device_arguments(device, local_chosen)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let options = instance::ui_options::parse(&arguments).unwrap().unwrap();
+        (
+            options.device.map(str::to_owned),
+            options.device_window_scoped,
+        )
+    };
+    assert_eq!(options(None, true), (Some("local".to_owned()), false));
+    // Nobody named a computer, so the window may say why it opened here.
+    assert_eq!(options(None, false), (None, false));
+    let device = (Some("build-host".to_owned()), true);
+    assert_eq!(options(Some("build-host"), false), device);
+    assert_eq!(options(Some("build-host"), true), device);
 }

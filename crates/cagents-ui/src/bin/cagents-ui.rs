@@ -414,6 +414,7 @@ fn report_startup_failure(
                     reachability: error
                         .downcast_ref::<std::io::Error>()
                         .and_then(cagents::device::reachability_kind),
+                    answered: DEVICE_ANSWERED.load(std::sync::atomic::Ordering::Relaxed),
                 })
             }
             None => spawn_startup_error_dialog(message, trouble),
@@ -456,6 +457,9 @@ fn truncated(message: &str) -> &str {
 /// The device and slot of this window, when it is a device window, known
 /// before it connects so that a failure to connect can say which.
 static DEVICE_WINDOW: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+
+/// Whether that device has answered this process.
+static DEVICE_ANSWERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn spawn_device_reconnect(
     request: &cagents_ui::app::DeviceReconnectRequest,
@@ -779,6 +783,10 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
         }
     }
     prepare_device(caller_reports_startup_failure)?;
+    DEVICE_ANSWERED.store(
+        cagents::device::is_remote(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     if !first_frame_probe
         && !cagents::device::is_remote()
         && let Some(executable) = cagents::control::staged_ui_executable(
@@ -898,7 +906,11 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
         {
             opening.over();
         }
-        let restored = restored?;
+        let mut restored = restored?;
+        // One that was opened to be new was on no device before.
+        if repair && !new_window && !cagents::device::is_remote() {
+            restored.note_lost_placement(slot.unwrap_or(cagents::instance::PRIMARY_WINDOW));
+        }
         cagents_ui_kit::ui_trace::startup("workspace read");
         Ok((
             lease,
@@ -1642,6 +1654,7 @@ mod reconnect_payload_tests {
             slot: cagents::device::scoped_window_slot("build-host", "primary"),
             reason: cut.to_owned(),
             reachability: None,
+            answered: false,
         })
         .unwrap();
         assert!(payload.len() <= MAX_RECONNECT_PAYLOAD_BYTES);
