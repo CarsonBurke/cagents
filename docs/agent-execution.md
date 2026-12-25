@@ -475,13 +475,18 @@ couldn't do another way; it only stopped legitimate work, such as a lead agent
 arranging its workers' panes and channels. Such a session may also change
 other sessions and the shared workspace: move, rename, resize and close their
 panes, terminals and channels, and use the daemon's other workspace, file and
-lifecycle requests. Its permission is read again on every request, so a
-session whose mode is lowered loses this at once. Each such change is written
-to the daemon log with the agent's lineage, and a request that names an
-authority must carry the session's own, so commands, candidates, messages and
-account resets record the agent rather than the person. A linked computer's
-session keeps the lineage rule whatever its permission, since it does not run
-as this computer's user.
+lifecycle requests. It may merge a pull request (`cagents work merge`), remove
+a worktree and bring it back (`cagents work rm`, `cagents work restore`) and
+approve a project's worktree setup commands (`cagents work setup trust`), each
+with the checks the person gets. Its permission is read again on every
+request, so a session whose mode is lowered loses this at once. Each such
+change is written to the daemon log with the agent's lineage, and a request
+that names an authority must carry the session's own, so commands, candidates,
+messages and account resets record the agent rather than the person. The CLI
+also lets it change the saved Linear key once the daemon confirms its
+permission; the key is in the desktop keyring, not the daemon, so the log
+doesn't name that change. A linked computer's session keeps the lineage rule
+whatever its permission, since it does not run as this computer's user.
 
 Some requests stay the person's even for a session with Full permission. They
 are consent guardrails, not security boundaries: an unsandboxed agent could
@@ -508,8 +513,7 @@ from taking the person's decision or voice. They are:
 - reporting where the person is watching or what they have seen, such as
   notification presence and acknowledgement, which decides whether a request
   for their decision reaches them, and sending them test notifications;
-- reviewing a candidate and giving the go-ahead to land it;
-- accepting what removing a worktree from the Work board would lose.
+- reviewing a candidate and giving the go-ahead to land it.
 
 Each refusal says which, and what to do instead. Browser panes keep their own
 rules: an agent moves or closes one, directly or by closing its channel or
