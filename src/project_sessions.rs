@@ -149,11 +149,28 @@ pub fn shared_project_session_scope(
         }
         match project.kind {
             ProjectKind::Folder => protected.push(project.repository.clone()),
-            ProjectKind::Git => {
-                let worktrees = list_worktree_paths(&project.repository)
-                    .map_err(|error| format!("Could not verify worktrees owned by {} before removing this project: {error}", project.name))?;
-                protected.extend(worktrees);
-            }
+            ProjectKind::Git => match list_worktree_paths(&project.repository) {
+                Ok(worktrees) => protected.extend(worktrees),
+                // Deleted, or on a drive that isn't mounted. Its own place
+                // stays protected, and nothing more can be learned of it.
+                Err(_)
+                    if matches!(
+                        project.repository.symlink_metadata(),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                    ) =>
+                {
+                    protected.extend([
+                        crate::workspace_model::primary_checkout(&project.repository).to_path_buf(),
+                        project.repository.clone(),
+                    ])
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "Could not verify worktrees owned by {} before removing this project: {error}",
+                        project.name
+                    ));
+                }
+            },
         }
     }
     Ok(ProjectSessionScope::new(roots.to_vec(), protected))

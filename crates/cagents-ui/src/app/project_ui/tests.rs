@@ -3257,7 +3257,24 @@ fn shared_removal_scope_preserves_nested_folders_and_linked_git_worktrees() {
         "removing a child still owns its scope beneath another project's root"
     );
     let mut missing = model;
-    missing.projects[1].repository = root.join("missing.git");
+    let gone = folder.join("gone");
+    missing.projects[1].repository = gone.join(".git");
+    let scope = shared_project_session_scope(
+        std::slice::from_ref(&folder),
+        &folder,
+        &missing.projects,
+        list_worktree_paths,
+    )
+    .expect("a project whose folder is gone doesn't stop another's removal");
+    assert!(scope.contains(&folder.join("owned")));
+    assert!(!scope.contains(&gone.join("work")));
+    assert!(!scope.contains(&child.join("work")));
+
+    // One that is there but can't be read may own any worktree.
+    git(&root, &["init", "-b", "main", "unreadable"]);
+    let unreadable = root.join("unreadable/.git");
+    std::fs::write(unreadable.join("HEAD"), "broken\n").unwrap();
+    missing.projects[1].repository = unreadable;
     assert!(
         shared_project_session_scope(
             std::slice::from_ref(&folder),
