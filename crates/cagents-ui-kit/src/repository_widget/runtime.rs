@@ -5454,8 +5454,8 @@ impl RepositoryRuntime {
     }
 
     /// What this editor has to finish before the window's process can be
-    /// replaced by another. Unsaved text is no reason, as its copy brings it
-    /// back, unless none can be kept.
+    /// replaced by another. Unsaved text is no reason where its copy brings it
+    /// back.
     pub fn restart_blocker(&self) -> Option<&'static str> {
         if self.is_saving() || self.reload_holds_edits() {
             Some("Wait for the open file to be saved or read before updating.")
@@ -5467,7 +5467,7 @@ impl RepositoryRuntime {
             Some(
                 "The disk didn't confirm the last save of the open file. Save it again before updating.",
             )
-        } else if self.cannot_keep_edits() {
+        } else if self.edits_end_with_process() {
             Some("Save or discard open editor changes before updating.")
         } else {
             None

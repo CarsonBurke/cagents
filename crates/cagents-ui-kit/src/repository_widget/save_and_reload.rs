@@ -126,10 +126,22 @@ impl RepositoryRuntime {
             .place(self.descriptor.worktree.join(&document.source))
     }
 
-    /// Whether unsaved text stays in this process alone.
-    pub(super) fn cannot_keep_edits(&self) -> bool {
-        matches!(&self.document, DocumentState::Editable(document)
-            if document.dirty && self.copy_place(document).is_none())
+    /// Whether unsaved text would not be there again in another process: no
+    /// copy of it can be kept, or opening its file again wouldn't find it, as
+    /// that goes by the file that is read then.
+    pub(super) fn edits_end_with_process(&self) -> bool {
+        let DocumentState::Editable(document) = &self.document else {
+            return false;
+        };
+        let found_again = match &document.disk_problem {
+            None => true,
+            Some(DiskProblem::Deleted) => document.source == document.path,
+            Some(DiskProblem::Unreadable { .. }) => {
+                !self.host.is_local() && document.source == document.path
+            }
+            Some(DiskProblem::Relinked { .. } | DiskProblem::NotText { .. }) => false,
+        };
+        document.dirty && !(found_again && self.copy_place(document).is_some())
     }
 
     /// The copy of the unsaved text, which has been given all of it. None

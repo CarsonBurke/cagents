@@ -1378,9 +1378,16 @@ impl Cagents {
         if let Some(reason) = self.parked_chat_restart_blocker() {
             return Some(reason.into());
         }
-        for runtime in self.cards.values() {
+        for (card, runtime) in &self.cards {
             let reason = match runtime {
-                CardRuntime::Repository(editor) => editor.restart_blocker(),
+                // Closing asks about an editor's work by itself, so that isn't
+                // among [`CardRuntime::restart_blocker`]'s.
+                CardRuntime::Repository(editor) => editor.restart_blocker().or_else(|| {
+                    // The next process would show the file another window put
+                    // in this one's place.
+                    (editor.is_dirty() && self.shared_views.holds_editor(*card))
+                        .then_some("Save or discard open editor changes before updating.")
+                }),
                 _ => runtime.restart_blocker(),
             };
             if let Some(reason) = reason {

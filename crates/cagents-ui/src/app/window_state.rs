@@ -385,7 +385,7 @@ impl SettingsSave {
 }
 
 pub(super) struct WorkspaceSave {
-    /// The unsaved text of open files, which nothing else has once this
+    /// The unsaved text of open files, where nothing else has it once this
     /// process is gone.
     pub(super) edits: Vec<crate::editor::unsaved::Unwritten>,
     /// What settings.toml is to hold, or why this window can't write it. The

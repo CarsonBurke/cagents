@@ -579,6 +579,48 @@ async fn an_update_leaves_a_window_whose_unsaved_text_cannot_be_kept() {
     );
 }
 
+/// An automatic save that falls due once an update has the window would hold
+/// it up. It comes after the update, where that leaves the window as it is.
+#[test]
+fn an_automatic_save_waits_for_an_update() {
+    use iced::futures::StreamExt;
+
+    /// The automatic save `task` announces, without the wait for it.
+    fn due(task: Task<Message>) -> Message {
+        let mut stream = iced::runtime::task::into_stream(task).expect("a save falls due");
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(async {
+                loop {
+                    if let iced::runtime::Action::Output(cosmic::Action::App(
+                        message @ Message::Repository(RepositoryAction::AutoSaveDue { .. }),
+                    )) = stream.next().await.expect("a save falls due")
+                    {
+                        return message;
+                    }
+                }
+            })
+    }
+
+    let mut app = context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    let _checkout = CloseSaveFixture::install(&mut app, card);
+    CloseSaveFixture::edit(&mut app, card, "B\n");
+    let runtime = repository_runtime_mut(&mut app, card);
+    runtime.set_auto_save(true);
+    let save = due(repository_task(runtime.auto_save_now(card)));
+
+    app.window_exit.update_prepared = true;
+    let later = app.update(save);
+    assert!(!repository_runtime_mut(&mut app, card).is_saving());
+    app.window_exit.cancel_update_prepare();
+    drop(app.update(due(later)));
+    assert!(repository_runtime_mut(&mut app, card).is_saving());
+}
+
 /// The update starts the window again from settings.toml, so it waits for a
 /// setting changed here that isn't in there.
 #[tokio::test]

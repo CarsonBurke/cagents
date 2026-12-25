@@ -1140,6 +1140,19 @@ mod tests {
         assert_eq!(after.find(file).unwrap().text, "from an older version");
     }
 
+    /// What was written for an update that is then called off.
+    #[test]
+    fn a_copy_written_for_an_update_is_synced_later() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        let copy = UnsavedCopy::default();
+        write(&copy, store, &here("/project/notes.txt"), 1, "typed");
+        assert!(copy.write_soon_in(store).is_some());
+        copy.clear();
+        let copy = UnsavedCopy::default();
+        assert!(copy.write_soon_in(store).is_none(), "nothing to do");
+    }
+
     #[test]
     fn text_saved_while_its_copy_is_written_leaves_none() {
         let root = tempfile::tempdir().unwrap();

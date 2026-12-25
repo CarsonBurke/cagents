@@ -1266,6 +1266,22 @@ async fn a_running_save_holds_an_update_up_and_unsaved_text_does_not() {
     finish(&mut runtime, save).await;
     assert_eq!(runtime.restart_blocker(), None);
     assert!(runtime.unwritten_edits().is_none());
+
+    // Nor does it take text that opening the file again wouldn't bring back.
+    insert(&mut runtime, card, '?');
+    let cause = || "refused".to_owned();
+    for (problem, waits) in [
+        (DiskProblem::Deleted, false),
+        (DiskProblem::Unreadable { cause: cause() }, true),
+        (DiskProblem::NotText { cause: cause() }, true),
+        (DiskProblem::Relinked { opens: true }, true),
+    ] {
+        let DocumentState::Editable(document) = &mut runtime.document else {
+            panic!("editable");
+        };
+        document.note_disk_problem(problem);
+        assert_eq!(runtime.restart_blocker().is_some(), waits);
+    }
 }
 
 /// Saving from Preview keeps the reader in Preview: the write changes nothing

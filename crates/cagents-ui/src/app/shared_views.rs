@@ -1003,6 +1003,12 @@ struct DeferredViewConflict {
 }
 
 impl State {
+    /// Whether an editor stays in this window only for its unsaved work, where
+    /// its view has something else by now.
+    pub(super) fn holds_editor(&self, card: CardId) -> bool {
+        self.held_editor_placements.contains(&card)
+    }
+
     /// Whether this window takes `pane` to be in the registry's view of `scope`.
     #[cfg(test)]
     pub(super) fn holds_as_shared(&self, scope: &Scope, pane: CardId) -> bool {
