@@ -1727,6 +1727,74 @@ fn a_worktree_links_to_its_open_candidate_over_a_closed_one() {
     assert_eq!(linked[&old.worktree].title, "New");
 }
 
+/// Commits and changes stay on a page that can't read them again, and on no
+/// other.
+#[test]
+fn what_stays_on_one_candidates_page_never_shows_on_another() {
+    let says = |state: &State, what: &str| {
+        let work = work_ui::State::default();
+        crate::ui_controls::accessibility_probe::texts(state.view(
+            &work,
+            false,
+            &crate::daemon_health::State::Responsive,
+        ))
+        .iter()
+        .any(|text| text.contains(what))
+    };
+    let commits = |head: &str, subject: &str| {
+        page::Action::Commits(Ok(git::Log {
+            tips: git::Tips {
+                head: head.repeat(40),
+                merge_base: Some("0".repeat(40)),
+            },
+            commits: vec![git::Commit {
+                oid: head.repeat(40),
+                subject: subject.into(),
+                author: "Ada".into(),
+                at_ms: 0,
+            }],
+        }))
+    };
+    let failures = || {
+        [
+            page::Action::Commits(Err("Git was stopped".into())),
+            page::Action::Compared(Err("Git was stopped".into())),
+        ]
+    };
+    let first = candidate(1, "First", 100);
+    let second = candidate(2, "Second", 200);
+    let mut state = listed(vec![first.clone(), second.clone()]);
+    state.set_local(true);
+    show(&mut state, first, Vec::new());
+    state.update(Action::Page(page::Action::Tab(PageTab::Commits)));
+    state.update(Action::Page(commits("a", "Add a button")));
+    state.update(Action::Page(page::Action::Compared(Ok(Arc::new(
+        one_changed_file(),
+    )))));
+    for failed in failures() {
+        state.update(Action::Page(failed));
+    }
+    assert!(says(&state, "Add a button"));
+    assert!(says(&state, "From before"));
+    let left = state.page_visit().expect("a page is open");
+
+    state.update(Action::Back);
+    show(&mut state, second, Vec::new());
+    state.update(Action::Page(page::Action::Tab(PageTab::Commits)));
+    assert!(says(&state, "Reading commits…"));
+    state.update(Action::Page(commits("b", "Fix a typo")));
+    // The first page's reads answer only now.
+    state.update(Action::Answer(left, commits("a", "Add a button")));
+    for failed in failures() {
+        state.update(Action::Answer(left, failed));
+    }
+    assert!(says(&state, "Fix a typo"));
+    assert!(!says(&state, "Add a button"));
+    assert!(!says(&state, "From before"));
+    state.update(Action::Page(page::Action::Tab(PageTab::Files)));
+    assert!(says(&state, "Reading changes…"));
+}
+
 #[test]
 fn an_answer_for_a_page_since_left_never_lands_on_another() {
     let first = candidate(1, "First", 100);

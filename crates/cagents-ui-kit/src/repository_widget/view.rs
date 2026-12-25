@@ -2729,69 +2729,70 @@ pub(super) fn editable_document_view<'a>(
         let settings =
             crate::design::markdown_settings(&cosmic::theme::active(), runtime.editor_font_size);
         let find = runtime.find_open.then_some(&runtime.preview_find);
-        // One selection across the whole rendered document, its margins
-        // included, so a drag can start beside the text, and past its edges
-        // scroll it. The keyboard pages through it, as there is no caret to move.
-        let preview = widget::scrollable(
-            widget::container(if preview::standalone(&document.path) {
-                preview::diagram_view(
+        // One selection across the whole rendered document and the pane's
+        // width, so a drag can start beside the text. The keyboard pages
+        // through it, as there is no caret to move.
+        let column = widget::container(if preview::standalone(&document.path) {
+            preview::diagram_view(
+                document
+                    .diagrams
+                    .get(&blake3::hash(document.preview_text.as_bytes())),
+                &document.preview_text,
+                document.diagram_pending.is_some(),
+                settings.code_size,
+            )
+        } else if !document.markdown {
+            crate::text_selection::rich::<(), RepositoryAction>([iced::widget::text::Span::new(
+                document.preview_text.as_str(),
+            )])
+            .font(Font::MONOSPACE)
+            .size(settings.code_size)
+            .marks(find.and_then(|find| {
+                find.marks(
+                    document.preview_text.as_ptr().addr(),
+                    &runtime.preview_find_target,
+                )
+            }))
+            .into()
+        } else {
+            crate::interaction::track_child_y_bounds(
+                widget::column::with_children(
                     document
-                        .diagrams
-                        .get(&blake3::hash(document.preview_text.as_bytes())),
-                    &document.preview_text,
-                    document.diagram_pending.is_some(),
-                    settings.code_size,
+                        .markdown_items
+                        .iter()
+                        .enumerate()
+                        .map(|(index, item)| {
+                            let content = markdown::item(
+                                &preview::Viewer {
+                                    diagrams: &document.diagrams,
+                                    loading: document.diagram_pending.is_some(),
+                                    fences: &document.fences,
+                                    find,
+                                    find_target: &runtime.preview_find_target,
+                                    fence_scroll: &runtime.preview_fence_scroll,
+                                },
+                                settings,
+                                item,
+                                index,
+                            )
+                            .map(move |uri| RepositoryAction::MarkdownLink { card, uri });
+                            widget::container(content)
+                                .id(crate::markdown_links::heading_id(card, index))
+                                .into()
+                        })
+                        .collect::<Vec<_>>(),
                 )
-            } else if !document.markdown {
-                crate::text_selection::rich::<(), RepositoryAction>([
-                    iced::widget::text::Span::new(document.preview_text.as_str()),
-                ])
-                .font(Font::MONOSPACE)
-                .size(settings.code_size)
-                .marks(find.and_then(|find| {
-                    find.marks(
-                        document.preview_text.as_ptr().addr(),
-                        &runtime.preview_find_target,
-                    )
-                }))
-                .into()
-            } else {
-                crate::interaction::track_child_y_bounds(
-                    widget::column::with_children(
-                        document
-                            .markdown_items
-                            .iter()
-                            .enumerate()
-                            .map(|(index, item)| {
-                                let content = markdown::item(
-                                    &preview::Viewer {
-                                        diagrams: &document.diagrams,
-                                        loading: document.diagram_pending.is_some(),
-                                        fences: &document.fences,
-                                        find,
-                                        find_target: &runtime.preview_find_target,
-                                        fence_scroll: &runtime.preview_fence_scroll,
-                                    },
-                                    settings,
-                                    item,
-                                    index,
-                                )
-                                .map(move |uri| RepositoryAction::MarkdownLink { card, uri });
-                                widget::container(content)
-                                    .id(crate::markdown_links::heading_id(card, index))
-                                    .into()
-                            })
-                            .collect::<Vec<_>>(),
-                    )
-                    .spacing(settings.spacing.0),
-                    space::XL,
-                    &runtime.preview_block_bounds,
-                )
-            })
-            .padding(space::XL)
-            .width(Length::Fill)
-            .max_width(900),
-        )
+                .spacing(settings.spacing.0),
+                space::XL,
+                &runtime.preview_block_bounds,
+            )
+        })
+        .padding(space::XL)
+        .width(Length::Fill)
+        .max_width(900);
+        let preview = widget::scrollable(crate::text_selection::scope(
+            widget::container(column).width(Length::Fill),
+        ))
         .id(runtime.preview_scroll_id.clone())
         .direction(iced::widget::scrollable::Direction::Vertical(
             crate::design::scrollbar(),
@@ -2800,7 +2801,7 @@ pub(super) fn editable_document_view<'a>(
         .width(Length::Fill);
         crate::interaction::track_scroll_y_changes_with_user_scroll(
             crate::ui_controls::keyboard_scroll::keyboard_scroll(
-                crate::text_selection::scope(preview),
+                crate::text_selection::drag_scroll(preview),
                 preview_focus_id(card),
             ),
             &runtime.preview_scroll_seen,
@@ -2887,12 +2888,12 @@ pub(super) fn editable_document_view<'a>(
             Some(
                 widget::container(
                     widget::row::with_children([
-                        crate::text_selection::scope(
-                            widget::scrollable(
+                        crate::text_selection::drag_scroll(
+                            widget::scrollable(crate::text_selection::scope(
                                 widget::column::with_children(rows)
                                     .push_maybe(copy)
                                     .spacing(space::M),
-                            )
+                            ))
                             .height(Length::Shrink),
                         ),
                         close.into(),
@@ -3482,18 +3483,19 @@ fn under_discussion<'a>(
     let Some((review, path)) = discussed else {
         return page(Length::Fill);
     };
-    widget::scrollable(
-        widget::column::with_children([
-            review
-                .leading_annotation(path, [0; 2])
-                .map(move |action| RepositoryAction::Review { card, action }),
-            page(Length::Shrink),
-        ])
+    crate::text_selection::drag_scroll(
+        widget::scrollable(
+            widget::column::with_children([
+                review
+                    .leading_annotation(path, [0; 2])
+                    .map(move |action| RepositoryAction::Review { card, action }),
+                page(Length::Shrink),
+            ])
+            .width(Length::Fill),
+        )
+        .height(Length::Fill)
         .width(Length::Fill),
     )
-    .height(Length::Fill)
-    .width(Length::Fill)
-    .into()
 }
 
 /// A comparison with no text rows, reported as the fact it is.
@@ -3949,8 +3951,10 @@ pub(super) fn diff_model_view<'a>(
                     ),
                 ),
             });
+            // The document scrolls under a drag over its rows, and this under
+            // one over a comment between them.
             let body = crate::text_selection::document::document_with_keys(
-                observed,
+                crate::text_selection::drag_scroll(observed),
                 std::rc::Rc::new(runtime),
                 diff_focus_id(card),
                 format!("Changes from {old_label} to {new_label}"),
