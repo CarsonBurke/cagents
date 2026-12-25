@@ -2171,6 +2171,7 @@ fn a_devices_accounts_are_read_again_as_their_pane_comes_into_view() {
                 "--nocapture",
             ])
             .env(CHILD, "1")
+            .env("HOME", directory.path())
             .env("XDG_CONFIG_HOME", directory.path().join("config"))
             .env("XDG_DATA_HOME", directory.path().join("data"))
             .env("XDG_STATE_HOME", directory.path().join("state"))
@@ -2205,6 +2206,15 @@ fn a_devices_accounts_are_read_again_as_their_pane_comes_into_view() {
     crate::device::select(Some("fixture")).unwrap();
     drop(app.accounts_pane_shown_again());
     assert_ne!(app.account_ui.discovery_generation, read);
+    // Coming back while the accounts are being looked for replaces that read,
+    // so it must ask for no less: only this one looks for the agents anew.
+    let refresh = Some(crate::device_service::Operation::AccountsRefresh);
+    drop(app.locate_accounts());
+    assert_eq!(app.account_ui.device_read, refresh);
+    let read = app.account_ui.discovery_generation;
+    drop(app.accounts_pane_shown_again());
+    assert_ne!(app.account_ui.discovery_generation, read);
+    assert_eq!(app.account_ui.device_read, refresh);
     let read = app.account_ui.discovery_generation;
     drop(app.update(Message::AccountUi(Action::Tick)));
     assert_eq!(app.account_ui.discovery_generation, read);

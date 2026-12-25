@@ -209,9 +209,11 @@ impl Cagents {
             });
         if !due {
             // A device's list comes with its accounts, which looking for them
-            // below would have read.
+            // below would have read. This read replaces one still under way,
+            // so it asks for as much as any: where the device's agents are
+            // now, too, or one just installed there would read as missing.
             return if crate::device::is_remote() {
-                self.load_accounts()
+                self.reload_registry()
             } else {
                 registry
             };
@@ -445,6 +447,10 @@ impl Cagents {
         operation: crate::device_service::Operation,
     ) -> Task<Message> {
         let generation = self.account_ui.begin_discovery();
+        #[cfg(test)]
+        {
+            self.account_ui.device_read = Some(operation.clone());
+        }
         cosmic::task::future(async move {
             let result =
                 tokio::task::spawn_blocking(move || {
