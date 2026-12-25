@@ -179,7 +179,6 @@ impl World {
         let mut published = self.server.files.borrow_mut();
         published.insert(format!("{base}/{stem}.files.json"), list);
         published.insert(format!("{base}/{stem}.pieces"), pieces);
-        drop(published);
         self.latest(version);
     }
 

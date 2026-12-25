@@ -207,7 +207,7 @@ impl Feed {
     }
 
     fn signed_status(&self, patience: &mut Patience) -> Result<Status> {
-        let unreadable = |error| invalid(format!("unreadable status: {error}"));
+        let unreadable = |error: serde_json::Error| invalid(format!("unreadable status: {error}"));
         let bytes = patience.persist(|| self.fetch.small(STATUS, STATUS_LIMIT))?;
         let envelope: Envelope = serde_json::from_slice(&bytes).map_err(unreadable)?;
         signature::verify(
