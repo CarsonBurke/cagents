@@ -16638,6 +16638,14 @@ fn foreground_agents_settle_after_their_tools_fill_the_cache() {
     for (id, name) in [("one", "Agent"), ("two", "Task")] {
         lead.receive(scoped_call(None, id, id, name, json!({"description":id})));
     }
+    // Heard from, so its failure isn't that of a launch that started no agent.
+    lead.receive(scoped_call(
+        Some("two"),
+        "look",
+        "look",
+        "Read",
+        json!({"file_path":"b"}),
+    ));
     for n in 0..=MAX_TOOLS {
         let id = format!("read-{n}");
         lead.receive(scoped_call(
