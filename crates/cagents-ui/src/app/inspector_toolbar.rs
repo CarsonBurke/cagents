@@ -108,18 +108,15 @@ impl Cagents {
                     title: String,
                     press: Result<Action, Cow<'static, str>>|
          -> Element<'_, Message> {
-            let (press, reason) = match press {
-                Ok(action) => (Some(Message::InspectorToolbar(action)), Cow::Borrowed("")),
-                Err(reason) => (None, reason),
-            };
-            crate::ui_controls::popover_item(
-                icon,
-                title,
-                reason,
-                Message::InspectorToolbar(Action::CloseMenu),
-            )
-            .on_press_maybe(press)
-            .into()
+            crate::interaction::keyboard_list_row(match press {
+                Ok(action) => crate::ui_controls::popover_item(
+                    icon,
+                    title,
+                    "",
+                    Message::InspectorToolbar(action),
+                ),
+                Err(reason) => crate::ui_controls::popover_item_unavailable(icon, title, reason),
+            })
         };
         let mut items = Vec::new();
         for entry in self.inspector_toolbar_entries(card, crate::device::is_remote()) {
@@ -287,16 +284,15 @@ impl Cagents {
                 self.input_focus.escape_answered = true;
                 crate::ui_controls::return_focus(opener).map(cosmic::Action::App)
             }
-            // The new pane takes the keyboard.
-            Action::NewTerminal(card) => {
-                self.pane_inspectors.close_menu();
-                match self.quick_action_target(card) {
-                    // A device window's terminals run on the device, in its
-                    // folders.
-                    Some(directory) => self.add_terminal(directory),
-                    None => Task::none(),
+            Action::NewTerminal(card) => match self.quick_action_target(card) {
+                // The new pane takes the keyboard. A device window's
+                // terminals run on the device, in its folders.
+                Some(directory) => {
+                    self.pane_inspectors.close_menu();
+                    self.add_terminal(directory)
                 }
-            }
+                None => self.leave_inspector_menu(card),
+            },
             Action::OpenInEditor { card, editor } => {
                 let focus = self.leave_inspector_menu(card);
                 let Some(directory) = self.quick_action_target(card) else {
@@ -503,6 +499,91 @@ mod tests {
         drop(app.set_pane_inspector_open(card, false));
         drop(app.set_pane_inspector_open(card, true));
         assert_eq!(app.pane_inspectors.menu(), None);
+    }
+
+    /// The arrows step through the menu, over an item that can't run too.
+    #[test]
+    fn the_arrows_step_through_the_menu() {
+        use iced::{
+            Event, Rectangle, Size,
+            advanced::{
+                Layout, Shell, clipboard, layout,
+                widget::{Operation, Tree, operation},
+            },
+            keyboard::{self, key::Named},
+            mouse,
+        };
+        let app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        // The first item can run, and the editor, of which none is found,
+        // can't.
+        let mut menu = app.inspector_menu_items(card, Some(false));
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut tree = Tree::new(menu.as_widget());
+        let bounds = Rectangle::with_size(Size::new(MENU_WIDTH, 600.0));
+        let node = menu.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, bounds.size()),
+        );
+        let mut step: Option<Box<dyn Operation>> =
+            Some(Box::new(operation::focusable::focus_next()));
+        while let Some(mut operation) = step.take() {
+            menu.as_widget_mut().operate(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                operation.as_mut(),
+            );
+            if let operation::Outcome::Chain(next) = operation.finish() {
+                step = Some(next);
+            }
+        }
+        let mut stops = Vec::new();
+        for key in [
+            None,
+            Some(Named::ArrowDown),
+            Some(Named::End),
+            Some(Named::Home),
+        ] {
+            if let Some(key) = key {
+                menu.as_widget_mut().update(
+                    &mut tree,
+                    &Event::Keyboard(keyboard::Event::KeyPressed {
+                        key: keyboard::Key::Named(key),
+                        modified_key: keyboard::Key::Named(key),
+                        physical_key: keyboard::key::Physical::Unidentified(
+                            keyboard::key::NativeCode::Unidentified,
+                        ),
+                        location: keyboard::Location::Standard,
+                        modifiers: keyboard::Modifiers::empty(),
+                        text: None,
+                        repeat: false,
+                    }),
+                    Layout::new(&node),
+                    mouse::Cursor::Unavailable,
+                    &renderer,
+                    &mut clipboard::Null,
+                    &mut Shell::new(&mut Vec::new()),
+                    &bounds,
+                );
+            }
+            let mut find = operation::focusable::find_focused();
+            menu.as_widget_mut().operate(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &mut operation::black_box(&mut find),
+            );
+            let operation::Outcome::Some(focused) = find.finish() else {
+                panic!("{key:?} dropped the keyboard");
+            };
+            stops.push(focused);
+        }
+        assert_ne!(stops[0], stops[1], "Down");
+        assert_ne!(stops[1], stops[2], "End");
+        assert_ne!(stops[0], stops[2], "End");
+        assert_eq!(stops[0], stops[3], "Home");
     }
 
     /// A browser names no folder of its own; its actions act in the
