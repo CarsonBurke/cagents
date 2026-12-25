@@ -2695,6 +2695,11 @@ fn escape_in_a_panels_field_reaches_the_panel_at_once() {
             );
             (messages, statuses)
         };
+        // The window draws once the keyboard has moved, and an editor that it
+        // isn't on says there that it dropped its selection, not on the key.
+        send(&[Event::Window(window::Event::RedrawRequested(
+            std::time::Instant::now(),
+        ))]);
         if right_click {
             send(&[
                 Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)),
