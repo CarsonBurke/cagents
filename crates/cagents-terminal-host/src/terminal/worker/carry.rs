@@ -12,11 +12,17 @@ use ghostty_vt::{
 /// Draws `terminal`'s screen again on a new terminal of the same size: its
 /// scrollback, as much of it as fits in `budget` bytes, then its active area
 /// with the cursor, modes and working directory, then its alternate screen if
-/// that is showing, then its title.
+/// that is showing, then its title, then the sequence or character its output
+/// has so far only begun, which the output still to come finishes.
 ///
 /// Leaves `terminal` on its primary screen: this is its last use.
 pub(super) fn screen(terminal: &mut Terminal<'_>, budget: usize) -> Result<Vec<u8>, String> {
     let failed = |error: ghostty_vt::Error| format!("format terminal screen: {error}");
+    // Read first: leaving the alternate screen ends it. One too long to have
+    // been kept is left out, and what remains of it shows as text.
+    let unfinished = terminal.unfinished_input().unwrap_or_default();
+    // So is the title, which an unfinished one would then replace.
+    let title = title(terminal);
     let alternate = match terminal.active_screen().map_err(failed)? {
         Screen::Primary => None,
         Screen::Alternate => {
@@ -39,8 +45,8 @@ pub(super) fn screen(terminal: &mut Terminal<'_>, budget: usize) -> Result<Vec<u
         }
     };
     let primary = active(terminal).map_err(failed)?;
-    let title = title(terminal);
-    let drawn = primary.len() + alternate.as_ref().map_or(0, Vec::len) + title.len();
+    let drawn =
+        primary.len() + alternate.as_ref().map_or(0, Vec::len) + title.len() + unfinished.len();
     let rows = terminal.rows().map_err(failed)?;
     // Scrolling the history out of the active area costs a line feed a row.
     let padding = RESET.len() + 2 * usize::from(rows) + HOME.len();
@@ -61,6 +67,9 @@ pub(super) fn screen(terminal: &mut Terminal<'_>, budget: usize) -> Result<Vec<u
     screen.extend_from_slice(&title);
     if screen.len() > budget {
         return Err("the terminal's screen is too large to carry".into());
+    }
+    if unfinished.len() <= budget - screen.len() {
+        screen.extend_from_slice(&unfinished);
     }
     Ok(screen)
 }
@@ -128,15 +137,9 @@ fn active(terminal: &Terminal<'_>) -> Result<Vec<u8>, ghostty_vt::Error> {
         .with_tabstops(true)
         .with_pwd(true)
         .with_cursor(true);
-    let mut active = Formatter::new(terminal, options)?.format_vec()?;
-    // The formatter places the cursor before it sets the scrolling region
-    // and tab stops, both of which move it. With origin mode on, a position
-    // would be read within the scrolling region; the formatter's is kept.
-    if !terminal.mode(Mode::ORIGIN)? {
-        let (x, y) = (terminal.cursor_x()?, terminal.cursor_y()?);
-        active.extend_from_slice(format!("\x1b[{};{}H", y + 1, x + 1).as_bytes());
-    }
-    Ok(active)
+    // The formatter places the cursor last, and prints a line's last cell
+    // again where the next character still has to wrap.
+    Formatter::new(terminal, options)?.format_vec()
 }
 
 /// The newest scrollback that fits in `budget` bytes, without a final line
@@ -324,6 +327,13 @@ mod tests {
         .unwrap()
     }
 
+    /// One that keeps what its output leaves unfinished, as a worker's does.
+    fn carried_terminal() -> Terminal<'static> {
+        let mut terminal = terminal();
+        terminal.keep_unfinished_input(1024).unwrap();
+        terminal
+    }
+
     /// Everything a person could see of a terminal, and where they would type.
     #[derive(Debug, PartialEq, Eq)]
     struct Seen {
@@ -384,7 +394,7 @@ mod tests {
     /// Carries a terminal that was sent `output`, and returns what each side
     /// shows, the successor's after the same `after`.
     fn carried(output: &[u8], after: &[u8]) -> (Seen, Seen, Vec<u8>) {
-        let mut original = terminal();
+        let mut original = carried_terminal();
         original.vt_write(output);
         let expected = {
             let mut reference = terminal();
@@ -438,6 +448,45 @@ mod tests {
         );
         // A custom tab stop still stops a tab, and the cursor stays put.
         assert_carried(b"\x1b[3g\x1b[5G\x1bH\r$ ", b"\tafter tab");
+    }
+
+    #[test]
+    fn output_carried_partway_through_a_sequence_continues_it() {
+        let output = "one\r\n\x1b[31mred\x1b[0m\x1b]2;building\x1b\\ 界\x1b[2;5Hhere\x1b[?2004h";
+        for split in 1..output.len() {
+            let (before, after) = output.as_bytes().split_at(split);
+            assert_carried(before, after);
+        }
+        // The one lasting harm: a program's exit from its alternate screen
+        // that is cut in two leaves the terminal there.
+        let output = b"$ vim\x1b[?1049h\x1b[2;3Hediting\x1b[?1049l$ ";
+        for split in 1..output.len() {
+            let (before, after) = output.split_at(split);
+            assert_carried(before, after);
+        }
+        // A title begun on the alternate screen is not the title yet.
+        let (_, carried, _) = carried(b"\x1b]2;old\x1b\\\x1b[?1049h\x1b]2;ne", b"");
+        assert_eq!(carried.title, "old");
+        // Too long to have been kept, it does not stop the carry.
+        let mut original = carried_terminal();
+        original.vt_write(b"shown\x1b]52;c;");
+        original.vt_write(&[b'A'; 2048]);
+        let mut successor = terminal();
+        successor.vt_write(&screen(&mut original, 1 << 20).unwrap());
+        assert_eq!(seen(&successor).active[0], "shown");
+        assert!(successor.at_ground().unwrap());
+    }
+
+    #[test]
+    fn a_full_line_wraps_at_the_next_character_after_a_carry() {
+        let full = "0123456789abcdefghij";
+        assert_eq!(full.len(), usize::from(COLS));
+        assert_carried(full.as_bytes(), b"next");
+        assert_carried(format!("\x1b[41m{full}\x1b[0m").as_bytes(), b"next");
+        assert_carried(format!("{}界", &full[2..]).as_bytes(), b"next");
+        // A line drawn exactly to the edge, then ended, takes one row.
+        assert_carried(full.as_bytes(), b"\r\nnext");
+        assert_carried(format!("\x1b[2;3r\x1b[3;1H{full}").as_bytes(), b"next");
     }
 
     #[test]
