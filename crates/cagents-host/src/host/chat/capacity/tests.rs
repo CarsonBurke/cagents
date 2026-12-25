@@ -76,6 +76,56 @@ fn the_resident_census_names_transcripts_held_by_close_and_handoff() {
     });
 }
 
+/// A chat on its way to a terminal has no process to read from. A reader who
+/// asks for a window of its own is given the one its receipt keeps, and told
+/// that it is that one.
+#[test]
+fn a_chat_being_handed_off_has_only_the_window_its_receipt_keeps() {
+    use crate::{
+        chat::own_window::{Ask, Scope},
+        host::{chat::own_window, client::tests::terminal_with_transcript},
+    };
+    const SHOWN: ClientId = 1;
+    const HIDDEN: ClientId = 2;
+    let host = host();
+    let source = session();
+    let chat = source.id;
+    let replacement = terminal_with_transcript(
+        source.launch.recipe.clone(),
+        "/transcripts/replacement.log".into(),
+    );
+    host.lock().unwrap().chat_handoffs.insert(
+        chat,
+        TerminalHandoff::new(
+            source,
+            replacement,
+            4,
+            [(SHOWN, true), (HIDDEN, false)].into(),
+            Instant::now() + ACKNOWLEDGEMENT_GRACE,
+        ),
+    );
+    let ask = |after| Ask {
+        chat,
+        rows: 256,
+        from: None,
+        before: None,
+        after,
+        more: false,
+    };
+    let shown = |after| {
+        let reply = own_window(&host, SHOWN, &ask(after)).unwrap();
+        assert_eq!(reply.scope, Scope::SharedOnly);
+        match postcard::from_bytes(&reply.response).unwrap() {
+            ServerResponse::ChatSnapshot { snapshot, .. } => snapshot,
+            other => panic!("unexpected window: {other:?}"),
+        }
+    };
+    assert_eq!(shown(None).unwrap().generation, 4);
+    assert!(shown(Some(4)).is_none(), "it holds that window already");
+    assert!(own_window(&host, HIDDEN, &ask(None)).is_err());
+    assert!(own_window(&host, 3, &ask(None)).is_err());
+}
+
 #[test]
 fn shared_chat_removal_allows_exact_cleanup_but_fences_identical_startup() {
     use crate::{

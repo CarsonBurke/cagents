@@ -3393,6 +3393,70 @@ pub(super) fn read_presentation(
     after_generation: Option<u64>,
     shared: Option<Shared<'_>>,
 ) -> Result<crate::terminal_ipc::PreparedResponse, ProtocolError> {
+    read_window(
+        host,
+        client,
+        chat_id,
+        after_generation,
+        shared,
+        |handle, after| {
+            handle
+                .presentation_wire(chat_id, after)
+                .map(|response| (chat::own_window::Scope::Shared, response))
+        },
+    )
+    .map(|(_, response)| response)
+}
+
+/// What `client` wants to be shown of a chat it has attached and shown.
+pub(super) fn own_window(
+    host: &SharedHost,
+    client: ClientId,
+    ask: &chat::own_window::Ask,
+) -> Result<chat::own_window::Reply, ProtocolError> {
+    let (scope, response) =
+        read_window(host, client, ask.chat, ask.after, None, |handle, after| {
+            handle.own_window(&chat::own_window::Ask {
+                after,
+                ..ask.clone()
+            })
+        })?;
+    let response = match response {
+        crate::terminal_ipc::PreparedResponse::EncodedChat { bytes, .. } => bytes,
+        crate::terminal_ipc::PreparedResponse::Decoded(response) => postcard::to_stdvec(&response)
+            .map_err(|error| {
+                ProtocolError::new(ProtocolErrorCode::Internal, error.to_string(), false)
+            })?,
+    };
+    Ok(chat::own_window::Reply { scope, response })
+}
+
+/// Reads a window of a chat that `client` has attached and shown, with
+/// `read`, which is given the generation a change may be based on. A chat
+/// between two processes has the one window its receipt keeps.
+fn read_window(
+    host: &SharedHost,
+    client: ClientId,
+    chat_id: crate::model::TerminalId,
+    after_generation: Option<u64>,
+    shared: Option<Shared<'_>>,
+    read: impl FnOnce(
+        &Handle,
+        Option<u64>,
+    ) -> Result<
+        (
+            chat::own_window::Scope,
+            crate::terminal_ipc::PreparedResponse,
+        ),
+        chat::runtime::ReadFailure,
+    >,
+) -> Result<
+    (
+        chat::own_window::Scope,
+        crate::terminal_ipc::PreparedResponse,
+    ),
+    ProtocolError,
+> {
     let handle = match host.chat_presentation().read_handle(client, chat_id) {
         Some(result) => result?,
         None => {
@@ -3404,13 +3468,13 @@ pub(super) fn read_presentation(
                         "Hidden chat has no presentation stream; make it visible before reading",
                     ));
                 }
-                return Ok(ServerResponse::ChatSnapshot {
+                let response = ServerResponse::ChatSnapshot {
                     chat_id,
                     snapshot: after_generation
                         .is_none_or(|generation| generation < receipt.generation)
                         .then(|| receipt.snapshot()),
-                }
-                .into());
+                };
+                return Ok((chat::own_window::Scope::SharedOnly, response.into()));
             }
             let record = attached(&state, client, chat_id)?;
             if !record.stream().is_visible_to(client) {
@@ -3428,9 +3492,7 @@ pub(super) fn read_presentation(
     let plan = approvals.prepare_read(client, chat_id, after_generation);
     // The owner asks for another read after a failure it may recover from;
     // until then the reader shows the failure.
-    let response = handle
-        .presentation_wire(chat_id, plan.actor_after())
-        .map_err(read_failure)?;
+    let (scope, response) = read(&handle, plan.actor_after()).map_err(read_failure)?;
     let (response, applied) =
         super::sandbox_approvals::SandboxApprovals::apply_to_response(&plan, response);
     // A close, detach, replacement actor, or visibility change during
@@ -3445,7 +3507,7 @@ pub(super) fn read_presentation(
     if applied && let Some(overlay_gen) = plan.overlay_gen() {
         approvals.record_served(client, chat_id, overlay_gen);
     }
-    Ok(response)
+    Ok((scope, response))
 }
 
 /// Borrow the complete native transition only while its closing reservation is
