@@ -186,6 +186,8 @@ pub(super) enum NoticeKey {
     PrCheckout(CardId),
     /// Finding the chat to ask about the lines selected in this card.
     AskedLines(CardId),
+    /// Pinning a card of the Work board. Pinning again withdraws it.
+    WorkPin,
     /// Queuing the work of the worktree at this path for stewarding.
     StewardWorktree(PathBuf),
     /// The pane that last left the channel this window shows, and the way to
@@ -959,9 +961,8 @@ pub(super) fn notice_surface<'a>(
     severity: NoticeSeverity,
     body: Element<'a, Message>,
     action: Option<Element<'a, Message>>,
-    compact: bool,
 ) -> Element<'a, Message> {
-    notice_surface_with_footer(severity, body, action, None, compact)
+    notice_surface_with_footer(severity, body, action, None)
 }
 
 /// [`notice_surface`], with `footer` beneath the body and its action, as wide
@@ -971,7 +972,6 @@ pub(super) fn notice_surface_with_footer<'a>(
     body: Element<'a, Message>,
     action: Option<Element<'a, Message>>,
     footer: Option<Element<'a, Message>>,
-    compact: bool,
 ) -> Element<'a, Message> {
     let mut children = vec![severity.mark(NOTICE_ICON_SIZE), body];
     if let Some(action) = action {
@@ -998,7 +998,7 @@ pub(super) fn notice_surface_with_footer<'a>(
         .into(),
         None => row,
     };
-    let mut surface = widget::container(content)
+    widget::container(content)
         .class(cosmic::theme::Container::custom(|theme| {
             let ink: iced::Color = theme.current_container().on.into();
             cosmic::iced::widget::container::Style {
@@ -1013,18 +1013,9 @@ pub(super) fn notice_surface_with_footer<'a>(
                 ..Default::default()
             }
         }))
-        .padding(if compact {
-            Padding::from([0.0, space::M])
-        } else {
-            Padding::from(space::M)
-        })
-        .width(Length::Fill);
-    if compact {
-        surface = surface
-            .height(Length::Fixed(NOTICE_ROW_HEIGHT))
-            .align_y(Alignment::Center);
-    }
-    surface.into()
+        .padding(space::M)
+        .width(Length::Fill)
+        .into()
 }
 
 /// Notice text the user has to read and often copy.
@@ -1309,7 +1300,6 @@ pub(super) fn save_quarantine_view<'a>(
             .width(Length::Fill)
             .into(),
         None,
-        false,
     ))
 }
 
@@ -1411,6 +1401,5 @@ pub(super) fn save_lane_view(
         .width(Length::Fill)
         .into(),
         action,
-        false,
     ))
 }

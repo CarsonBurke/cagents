@@ -2908,6 +2908,9 @@ fn conflicts_show_both_halves_of_their_code() {
             ("theirs", true, true, Some("UD"))
         ]
     );
+    assert!(files.iter().all(|file| file.conflicted
+        && file.has_basis(&DiffBasis::IndexToWorktree)
+        && !file.has_basis(&DiffBasis::HeadToIndex)));
 }
 
 #[test]
@@ -2977,6 +2980,7 @@ fn worktree_rename_uses_the_old_baseline_and_suppresses_the_source_row() {
             status: Some(" R".into()),
             directory: false,
             index_oid: None,
+            conflicted: false,
         }]
     );
 }
@@ -3011,6 +3015,7 @@ fn real_git_fixture_lists_tracked_and_changed_files() {
                 status: Some("??".into()),
                 directory: false,
                 index_oid: None,
+                conflicted: false,
             },
             RepositoryFile {
                 path: PathBuf::from("renamed.md"),
@@ -3022,6 +3027,7 @@ fn real_git_fixture_lists_tracked_and_changed_files() {
                 directory: false,
                 // The object Git stores for the staged contents.
                 index_oid: Some("4eea88a852fde1261c409090a7aae3f0d957e349".into()),
+                conflicted: false,
             },
             RepositoryFile {
                 path: PathBuf::from("tracked.md"),
@@ -3032,6 +3038,7 @@ fn real_git_fixture_lists_tracked_and_changed_files() {
                 status: Some(" M".into()),
                 directory: false,
                 index_oid: Some("9b0bc14618e153a36acf33348cda02d0082f4470".into()),
+                conflicted: false,
             },
         ]
     );
@@ -3130,6 +3137,7 @@ fn save_completion_keeps_edits_made_while_the_write_was_in_flight_dirty() {
         status: Some(" M".into()),
         directory: false,
         index_oid: None,
+        conflicted: false,
     });
     let mut document = EditorDocument::unlinked(
         path.clone(),
@@ -3938,6 +3946,7 @@ fn obsolete_save_completion_cannot_change_document_or_release_navigation_fence()
         status: Some(" M".into()),
         directory: false,
         index_oid: None,
+        conflicted: false,
     });
     let mut document = EditorDocument::unlinked(
         path.clone(),
@@ -4061,6 +4070,7 @@ fn active_save_rejects_open_reload_and_discard_transitions() {
         status: Some(" M".into()),
         directory: false,
         index_oid: None,
+        conflicted: false,
     });
     let identity = AsyncIdentity {
         card,
@@ -4281,6 +4291,7 @@ fn file_list_refresh_does_not_obsolete_a_pending_document_load() {
         status: Some(" M".into()),
         directory: false,
         index_oid: None,
+        conflicted: false,
     });
     runtime.document = DocumentState::Loading { predecessor: None };
 
@@ -4319,6 +4330,7 @@ fn file_list_refresh_does_not_obsolete_a_pending_document_load() {
             status: Some("M ".into()),
             directory: false,
             index_oid: None,
+            conflicted: false,
         }]),
     });
 
@@ -4357,6 +4369,7 @@ fn file_list_refresh_does_not_obsolete_an_active_save() {
         status: Some(" M".into()),
         directory: false,
         index_oid: None,
+        conflicted: false,
     });
     let identity = AsyncIdentity {
         card,
@@ -4763,6 +4776,7 @@ fn inspector_projection_tracks_loading_conflict_and_active_diff_facts() {
         status: Some("MM".into()),
         directory: false,
         index_oid: None,
+        conflicted: false,
     };
     runtime.files = FileListState::Ready(vec![file.clone()]);
     runtime.selected = Some(file);
@@ -4856,6 +4870,7 @@ fn direct_diff_basis_action_cannot_select_an_absent_basis() {
         status: Some(" M".into()),
         directory: false,
         index_oid: None,
+        conflicted: false,
     });
     runtime.diff_basis = DiffBasis::IndexToWorktree;
     let card = CardId::new();
@@ -4889,6 +4904,7 @@ fn successful_save_reads_fresh_changes_for_the_editor_markers_and_the_diff() {
             status: (!tracked).then(|| "??".into()),
             directory: false,
             index_oid: None,
+            conflicted: false,
         });
         let mut document = EditorDocument::unlinked(
             path.clone(),
@@ -4989,6 +5005,7 @@ fn diff_completions_are_fenced_per_basis_and_preserve_the_active_viewport() {
         status: Some("MM".into()),
         directory: false,
         index_oid: None,
+        conflicted: false,
     });
     runtime.diff_basis = DiffBasis::IndexToWorktree;
     runtime.diff_change = 2;
@@ -5066,6 +5083,7 @@ fn stale_file_completion_cannot_replace_current_selection() {
         status: Some(" M".into()),
         directory: false,
         index_oid: None,
+        conflicted: false,
     });
     runtime.document = DocumentState::Loading { predecessor: None };
     let stale = AsyncIdentity {
@@ -6388,6 +6406,7 @@ fn diff_viewport_height_and_horizontal_survive_apply_and_realize_change() {
         status: Some(" M".into()),
         directory: false,
         index_oid: None,
+        conflicted: false,
     });
     let row = InlineDiffRow {
         old_line: Some(1),
@@ -6522,6 +6541,7 @@ fn actual_widget_trees_stay_bounded_at_top_middle_and_end_of_100k_rows() {
         status: Some(" M".into()),
         directory: false,
         index_oid: None,
+        conflicted: false,
     });
     runtime.set_diff_state(
         DiffBasis::IndexToWorktree,
@@ -10509,6 +10529,7 @@ fn diff_runtime(card: CardId) -> (RepositoryRuntime, AsyncIdentity) {
         status: Some("MM".into()),
         directory: false,
         index_oid: None,
+        conflicted: false,
     };
     runtime.generation = 1;
     runtime.files = FileListState::Ready(vec![file.clone()]);
@@ -11257,6 +11278,7 @@ fn opening_an_image_reconciles_the_mounted_file_list_and_renders_pixels() {
         status: Some("??".into()),
         directory: false,
         index_oid: None,
+        conflicted: false,
     };
     runtime.files = FileListState::Ready(vec![file.clone()]);
     let mut tree = Tree::new(view(card, &runtime).as_widget());

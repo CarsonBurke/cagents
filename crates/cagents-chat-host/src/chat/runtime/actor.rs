@@ -1022,7 +1022,7 @@ impl Actor {
                 &command,
                 ActorCommand::Provider {
                     run: None,
-                    command: Command::Prompt { .. },
+                    command: Command::Prompt { .. } | Command::Slash { .. },
                     ..
                 }
             );
@@ -1503,6 +1503,9 @@ impl Actor {
             } else {
                 match run {
                     Some(run) => self.adapter.command_for_run(run, command),
+                    None if matches!(command, Command::Interrupt) => {
+                        self.adapter.interrupt_for_daemon()
+                    }
                     None => self.adapter.command(command),
                 }
             };

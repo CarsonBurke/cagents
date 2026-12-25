@@ -4,7 +4,7 @@
 //! answer stays `FAILURE` over a cancelled check that a later run replaced.
 //! Only the checks themselves tell that from a failure, so the open rows
 //! GitHub calls failing have theirs listed in a short read of their own.
-use super::repo_cache::{CachedNumbered, CachedNumberedValue};
+use super::repo_cache::{CachedNumbered, CachedNumberedValue, MissedRead};
 use super::*;
 use std::thread;
 
@@ -22,7 +22,8 @@ const ROWS: usize = 2 * PULL_REQUEST_CHECKS_BATCH;
 /// can still become a failure, which GitHub's summary wouldn't show.
 const FAILING_FRESH_SECS: u64 = 5 * 60;
 const OTHER_FRESH_SECS: u64 = 2 * 60;
-/// How soon a read that failed is tried again.
+/// How soon a read that failed is tried again. Each further failure doubles
+/// it, up to eight times this.
 const RETRY_SECS: u64 = 60;
 /// How long the last answer is shown while no newer one can be had.
 const KEPT_SECS: u64 = 15 * 60;
@@ -63,13 +64,22 @@ impl<E: ProcessExecutor> GitHubService<E> {
             }
             None => vec![None; rows.len()],
         };
-        let asked = (0..rows.len())
-            .filter(|&index| {
-                !remembered[index]
-                    .as_ref()
-                    .is_some_and(|entry| is_fresh(entry, now))
-            })
-            .collect::<Vec<_>>();
+        let wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+        let (mut asked, mut fresh) = (Vec::new(), Vec::new());
+        for (index, entry) in remembered.iter().enumerate() {
+            match entry {
+                Some(entry) if fresh_until(entry) > now => fresh.push((fresh_until(entry), index)),
+                Some(entry) if is_held_back(entry, wait_ms, now) => {}
+                _ => asked.push(index),
+            }
+        }
+        // A request costs the same however few it asks for, so it takes along
+        // the rows due next, unless someone waits for it: more take longer.
+        if wait > BROWSING_CHECKS_WAIT {
+            fresh.sort_unstable();
+            let room = asked.len().next_multiple_of(PULL_REQUEST_CHECKS_BATCH) - asked.len();
+            asked.extend(fresh.into_iter().take(room).map(|(_, index)| index));
+        }
         if !asked.is_empty() && !polling::runs_low(&repository.authority()) {
             let numbers = asked
                 .iter()
@@ -91,8 +101,16 @@ impl<E: ProcessExecutor> GitHubService<E> {
                         recorded_at: now,
                         expires_at: now.saturating_add(KEPT_SECS),
                         value: CachedNumberedValue::PullRequest(listed),
+                        missed: None,
                     },
-                    _ => missed(remembered[index].take(), rows[index], now),
+                    // Only taken along, it wasn't due.
+                    _ if remembered[index]
+                        .as_ref()
+                        .is_some_and(|entry| fresh_until(entry) > now) =>
+                    {
+                        continue;
+                    }
+                    _ => missed(remembered[index].take(), rows[index], wait_ms, now),
                 };
                 if let (Some((_, credential)), Some(listed)) = (&shared, listed(&entry)) {
                     updates.push((fingerprint(credential, repository, listed), entry.clone()));
@@ -108,9 +126,11 @@ impl<E: ProcessExecutor> GitHubService<E> {
         }
         for (row, entry) in rows.into_iter().zip(remembered) {
             if let Some(CachedNumbered {
+                recorded_at,
                 value: CachedNumberedValue::PullRequest(listed),
                 ..
             }) = entry
+                && now.saturating_sub(recorded_at) < KEPT_SECS
                 && listed.head_ref_oid == row.head_ref_oid
                 && accounts_for_its_state(&listed)
             {
@@ -149,22 +169,49 @@ fn fresh_secs(listed: &PullRequest) -> u64 {
     }
 }
 
-fn is_fresh(entry: &CachedNumbered, now: u64) -> bool {
-    listed(entry).is_some_and(|listed| now.saturating_sub(entry.recorded_at) < fresh_secs(listed))
+/// When the answer kept is to be asked for again.
+fn fresh_until(entry: &CachedNumbered) -> u64 {
+    listed(entry).map_or(0, |listed| {
+        entry.recorded_at.saturating_add(fresh_secs(listed))
+    })
 }
 
-/// What is remembered of a `row` whose read failed: its last answer, for no
-/// longer than that was to be kept, or that it has none. Either is dated so
-/// that it is asked for again after [`RETRY_SECS`].
-fn missed(last: Option<CachedNumbered>, row: &PullRequest, now: u64) -> CachedNumbered {
-    let retry_at = now.saturating_add(RETRY_SECS);
-    let mut kept = last.unwrap_or_else(|| CachedNumbered {
-        recorded_at: now,
-        expires_at: retry_at,
-        value: CachedNumberedValue::PullRequest(Box::new(row.clone())),
-    });
-    kept.recorded_at = retry_at.saturating_sub(listed(&kept).map_or(0, fresh_secs));
-    kept
+/// Whether a read missed so lately that one no more patient should wait: the
+/// more have missed in a row, the longer.
+fn is_held_back(entry: &CachedNumbered, wait_ms: u64, now: u64) -> bool {
+    entry.missed.is_some_and(|missed| {
+        let retry_secs = RETRY_SECS << missed.count.saturating_sub(1).min(3);
+        missed.wait_ms >= wait_ms && now.saturating_sub(missed.at) < retry_secs
+    })
+}
+
+/// What is remembered of a `row` whose read got no answer: its last one, or
+/// that it has none, which is as old as can be.
+fn missed(
+    last: Option<CachedNumbered>,
+    row: &PullRequest,
+    wait_ms: u64,
+    now: u64,
+) -> CachedNumbered {
+    let count = last
+        .as_ref()
+        .and_then(|last| last.missed)
+        .map_or(0, |missed| missed.count);
+    let (recorded_at, value) = match last {
+        Some(last) => (last.recorded_at, last.value),
+        None => (0, CachedNumberedValue::PullRequest(Box::new(row.clone()))),
+    };
+    CachedNumbered {
+        recorded_at,
+        // Past what is shown of it, so misses go on being counted.
+        expires_at: now.saturating_add(KEPT_SECS),
+        value,
+        missed: Some(MissedRead {
+            at: now,
+            wait_ms,
+            count: count.saturating_add(1),
+        }),
+    }
 }
 
 /// Whether all a row says of its checks is that GitHub calls them failing.
@@ -266,7 +313,7 @@ mod tests {
     }
 
     fn repository(owner: &str) -> GitHubRepoKey {
-        GitHubRepoKey::new(&format!("{owner}.invalid"), None, owner, "repo").unwrap()
+        GitHubRepoKey::new(format!("{owner}.invalid"), None, owner, "repo").unwrap()
     }
 
     /// A listing's row, whose checks only come to `state`.
@@ -327,13 +374,15 @@ mod tests {
     where
         F: Fn(u64) -> Option<serde_json::Value> + Send + Sync,
     {
-        read_with_head(repository, rows, "", answer)
+        read_with(repository, rows, REFRESH_CHECKS_WAIT, "", answer)
     }
 
-    /// As [`read`], where each answer comes after the headers in `head`.
-    fn read_with_head<F>(
+    /// As [`read`], waiting `wait`, where each answer comes after the headers
+    /// in `head`.
+    fn read_with<F>(
         repository: &GitHubRepoKey,
         mut rows: Vec<PullRequest>,
+        wait: Duration,
         head: &str,
         answer: F,
     ) -> (Vec<PullRequest>, Vec<Vec<u64>>)
@@ -348,7 +397,7 @@ mod tests {
         GitHubService::new("gh", forge.clone()).list_failing_checks(
             repository,
             &mut rows,
-            REFRESH_CHECKS_WAIT,
+            wait,
             &CancellationToken::new(),
         );
         let asked = std::mem::take(&mut *forge.asked.lock().unwrap());
@@ -430,7 +479,7 @@ mod tests {
         );
         for answer in [Some(unexplained), Some(pushed), None] {
             let (rows, asked) = read(&repository, vec![failing.clone()], |_| answer.clone());
-            assert_eq!(rows, [failing.clone()]);
+            assert_eq!(rows, std::slice::from_ref(&failing));
             assert_eq!(asked.len(), 1);
         }
     }
@@ -480,8 +529,10 @@ mod tests {
             let mut cache: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             for entry in cache["entries"].as_object_mut().unwrap().values_mut() {
-                for field in ["recorded_at", "expires_at"] {
-                    entry[field] = (entry[field].as_u64().unwrap() - seconds).into();
+                for field in ["/recorded_at", "/expires_at", "/missed/at"] {
+                    if let Some(at) = entry.pointer_mut(field) {
+                        *at = at.as_u64().unwrap().saturating_sub(seconds).into();
+                    }
                 }
             }
             std::fs::write(&path, cache.to_string()).unwrap();
@@ -529,16 +580,56 @@ mod tests {
         assert!(asked.is_empty());
         // One that no longer fails can fail unseen, so it is asked for sooner.
         cache.age(OTHER_FRESH_SECS);
-        let (_, asked) = read(&repository, rows.clone(), answer);
+        let (_, asked) = read(&repository, vec![rows[1].clone()], answer);
+        assert!(asked.is_empty());
+        let browse = |rows| read_with(&repository, rows, BROWSING_CHECKS_WAIT, "", answer);
+        let (_, asked) = browse(rows.clone());
         assert_eq!(asked, [[1]]);
-        cache.age(FAILING_FRESH_SECS - OTHER_FRESH_SECS);
+        // A refresh takes the other along, which then isn't due by itself.
+        cache.age(OTHER_FRESH_SECS);
         let (_, asked) = read(&repository, rows.clone(), answer);
         assert_eq!(asked, [[1, 2]]);
-        // Another commit's checks are its own.
-        let mut pushed = rows;
-        pushed[1].head_ref_oid = "b".repeat(40);
-        let (_, asked) = read(&repository, pushed, answer);
+        cache.age(FAILING_FRESH_SECS - 60);
+        let (_, asked) = read(&repository, vec![rows[1].clone()], answer);
+        assert!(asked.is_empty());
+        cache.age(60);
+        let (_, asked) = read(&repository, vec![rows[1].clone()], answer);
         assert_eq!(asked, [[2]]);
+        // Another commit's checks are its own.
+        let mut pushed = rows[1].clone();
+        pushed.head_ref_oid = "b".repeat(40);
+        let (_, asked) = read(&repository, vec![pushed], answer);
+        assert_eq!(asked, [[2]]);
+    }
+
+    #[test]
+    fn a_refresh_asks_again_after_a_page_that_could_not_wait() {
+        let cache = SharedCache::new();
+        let repository = repository("impatient-checks");
+        let head = "a".repeat(40);
+        let failing = vec![row(&repository, 7, "FAILURE")];
+        let asked = |wait, answers: bool| {
+            let (rows, asked) = read_with(&repository, failing.clone(), wait, "", |number| {
+                answers.then(|| {
+                    listed(
+                        &repository,
+                        number,
+                        &head,
+                        &[("CANCELLED", 1), ("SUCCESS", 5)],
+                    )
+                })
+            });
+            (rows[0].check_outcome().unwrap(), !asked.is_empty())
+        };
+        let (failing, passing) = (CheckOutcome::Failing, CheckOutcome::Passing);
+        assert_eq!(asked(BROWSING_CHECKS_WAIT, false), (failing, true));
+        assert_eq!(asked(BROWSING_CHECKS_WAIT, true), (failing, false));
+        // The refresh's own miss holds both back.
+        assert_eq!(asked(REFRESH_CHECKS_WAIT, false), (failing, true));
+        assert_eq!(asked(BROWSING_CHECKS_WAIT, true), (failing, false));
+        assert_eq!(asked(REFRESH_CHECKS_WAIT, true), (failing, false));
+        cache.age(2 * RETRY_SECS);
+        assert_eq!(asked(REFRESH_CHECKS_WAIT, true), (passing, true));
     }
 
     #[test]
@@ -562,7 +653,10 @@ mod tests {
         // It isn't asked for on every listing until GitHub answers.
         assert_eq!(miss(), (passing.clone(), vec![]));
         cache.age(RETRY_SECS);
-        assert_eq!(miss(), (passing, vec![vec![7]]));
+        assert_eq!(miss(), (passing.clone(), vec![vec![7]]));
+        // Each further miss waits longer.
+        cache.age(RETRY_SECS);
+        assert_eq!(miss(), (passing, vec![]));
         // Too old to trust, it is as GitHub calls it.
         cache.age(KEPT_SECS);
         assert_eq!(miss(), (vec![failing.clone()], vec![vec![7]]));
@@ -575,9 +669,10 @@ mod tests {
         let head = "a".repeat(40);
         let reset = polling::now() + 600;
         for (remaining, asks) in [(1000, true), (999, true), (998, false)] {
-            let (_, asked) = read_with_head(
+            let (_, asked) = read_with(
                 &repository,
                 vec![row(&repository, 7, "FAILURE")],
+                REFRESH_CHECKS_WAIT,
                 &format!(
                     "HTTP/2.0 200 OK\r\nX-RateLimit-Limit: 5000\r\nX-RateLimit-Remaining: {remaining}\r\nX-RateLimit-Reset: {reset}\r\n\r\n"
                 ),
@@ -628,7 +723,7 @@ mod tests {
             Duration::from_millis(20),
             &CancellationToken::new(),
         );
-        assert_eq!(rows, [failing.clone()]);
+        assert_eq!(rows, std::slice::from_ref(&failing));
         // Out of time before it could start, it says nothing.
         let _ = has_started.try_recv();
 

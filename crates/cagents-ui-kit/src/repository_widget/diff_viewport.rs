@@ -263,12 +263,24 @@ impl RepositoryRuntime {
             .committed_selection
             .as_ref()
             .is_some_and(|(basis, _)| *basis == previous);
+        if self.basis_resolution.is_some() || self.is_saving() {
+            return Task::none();
+        }
+        if let Some(followed) = self.followed() {
+            // The change being read is in that commit, not in a later one, for
+            // as long as `HEAD`'s history has it.
+            let searching =
+                (self.departed.as_ref()).is_some_and(|departed| departed.search == Search::Running);
+            if searching || followed.head.as_ref() == Some(&head) {
+                return Task::none();
+            }
+            let old_path = followed.old_path.clone();
+            return self
+                .find_committed_change(card, old_path)
+                .unwrap_or_else(Task::none);
+        }
         if named == head
             || opened_directly
-            // The change being read is in that commit, not in a later one.
-            || self.followed().is_some()
-            || self.basis_resolution.is_some()
-            || self.is_saving()
             || self.head_refresh.as_ref().is_some_and(|attempt| {
                 attempt.head == head && (attempt.running || attempt.basis == previous)
             })
@@ -543,6 +555,7 @@ impl RepositoryRuntime {
                     status: None,
                     directory: false,
                     index_oid: None,
+                    conflicted: false,
                 }
             }
             None => return Task::none(),
@@ -584,6 +597,27 @@ impl RepositoryRuntime {
                 line_layout: document.history_line_layout(),
             },
         );
+    }
+
+    /// Opens `file` on its `basis` comparison, beside its buffer. `followed`
+    /// says how the pane came to show that, if it went there by itself.
+    pub(super) fn open_comparison(
+        &mut self,
+        card: CardId,
+        file: RepositoryFile,
+        basis: DiffBasis,
+        followed: Option<Followed>,
+    ) -> Task<RepositoryAction> {
+        let task = self.open_file_entry(card, file);
+        self.set_source_surface(SourceSurface::Diff);
+        self.diff_basis = basis;
+        self.followed = followed;
+        self.start_opened_comparison();
+        Task::batch([
+            task,
+            self.ensure_current_diff(card),
+            self.trigger_diff_surface_working_diff(card),
+        ])
     }
 
     pub(super) fn open_file_entry(

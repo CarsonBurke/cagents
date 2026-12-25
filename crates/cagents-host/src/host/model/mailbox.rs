@@ -1203,7 +1203,7 @@ impl Registry {
     ) -> Result<MessageHandoff, String> {
         use super::execution::QUEUE_FULL;
         use crate::agent_execution::AcceptanceError;
-        let limits = self.concurrency();
+        let slots = self.concurrency();
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1225,15 +1225,15 @@ impl Registry {
         }
         // Dropping the transaction returns a message that cannot become a run
         // yet to its queue.
-        let accepted =
-            match Self::submit_agent_in(&tx, origin, request, waits_for_slot, now, limits) {
-                Ok(accepted) => accepted,
-                Err(AcceptanceError::LimitReached(_)) => return Ok(MessageHandoff::NoSlot),
-                Err(AcceptanceError::Invalid(error)) if error.starts_with(QUEUE_FULL) => {
-                    return Ok(MessageHandoff::QueueFull);
-                }
-                Err(error) => return Err(error.into()),
-            };
+        let accepted = match Self::submit_agent_in(&tx, origin, request, waits_for_slot, now, slots)
+        {
+            Ok(accepted) => accepted,
+            Err(AcceptanceError::LimitReached(_)) => return Ok(MessageHandoff::NoSlot),
+            Err(AcceptanceError::Invalid(error)) if error.starts_with(QUEUE_FULL) => {
+                return Ok(MessageHandoff::QueueFull);
+            }
+            Err(error) => return Err(error.into()),
+        };
         tx.commit().map_err(|error| error.to_string())?;
         Ok(MessageHandoff::Accepted(Box::new(accepted)))
     }
