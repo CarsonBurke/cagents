@@ -3,12 +3,13 @@
 
 use super::*;
 use crate::{
-    device_service, file_search,
+    device_service,
+    file_search::{self, text},
     file_watch::{self, Observed, Target, Watched, paths::PathWatch},
     process::CancellationToken,
 };
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
         mpsc,
@@ -52,20 +53,31 @@ fn refused(message: String) -> ProtocolError {
     ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
 }
 
+fn too_busy() -> ProtocolError {
+    refused("This computer is already searching as much as it can. Try again shortly.".into())
+}
+
 /// Admitted as listing the folder is: a window that may read a file may ask
-/// whether it changed or what it holds.
+/// whether it changed or what it is called.
 fn admit(host: &SharedHost, client_id: ClientId, path: &Path) -> Result<(), ProtocolError> {
+    let listing = device_service::Operation::ListPage {
+        path: path.to_owned(),
+        after: None,
+    };
+    admit_as(host, client_id, listing)
+}
+
+fn admit_as(
+    host: &SharedHost,
+    client_id: ClientId,
+    operation: device_service::Operation,
+) -> Result<(), ProtocolError> {
     let gate = control_gate(host);
     let _shared = gate.shared();
     admit_shared_request(
         host,
         client_id,
-        &ClientRequest::DeviceOperation {
-            operation: device_service::Operation::ListPage {
-                path: path.to_owned(),
-                after: None,
-            },
-        },
+        &ClientRequest::DeviceOperation { operation },
     )
 }
 
@@ -77,10 +89,27 @@ pub(super) fn search(
 ) -> Result<String, ProtocolError> {
     let request = file_search::Request::decode(request).map_err(refused)?;
     admit(host, client_id, request.root())?;
-    let _slot = SearchSlot::take().ok_or_else(|| {
-        refused("This computer is already searching as much as it can. Try again shortly.".into())
-    })?;
+    let _slot = SearchSlot::take().ok_or_else(too_busy)?;
     abandonment::while_connected(stream, |cancel| file_search::carry_out(&request, cancel))
+        .and_then(|reply| reply.encode())
+        .map_err(refused)
+}
+
+pub(super) fn search_text(
+    host: &SharedHost,
+    client_id: ClientId,
+    stream: &UnixStream,
+    request: &str,
+) -> Result<String, ProtocolError> {
+    let request = text::remote::Request::decode(request).map_err(refused)?;
+    // Its answer holds what the files do, so it is admitted as reading one.
+    let read = device_service::Operation::Read {
+        root: request.root.clone(),
+        path: PathBuf::new(),
+    };
+    admit_as(host, client_id, read)?;
+    let _slot = SearchSlot::take().ok_or_else(too_busy)?;
+    abandonment::while_connected(stream, |cancel| text::remote::carry_out(&request, cancel))
         .and_then(|reply| reply.encode())
         .map_err(refused)
 }
