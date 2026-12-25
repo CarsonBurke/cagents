@@ -456,6 +456,31 @@ class Others(unittest.TestCase):
         self.assertEqual(run.failures, [("chat_did_not_start", "agy-2: no")])
 
 
+class Talked(unittest.TestCase):
+    def run_with(self, talked, silent=()):
+        asked, failures = [], []
+        run = SimpleNamespace(
+            options=SimpleNamespace(talked=talked), chats={"chat-1": {}},
+            others=SimpleNamespace(
+                chats={"agy-1": "agy", "omp-1": "omp"},
+                tell_all=lambda names, *_: {"agy-1": ("a", None), "omp-1": ("o", "no")},
+                wait_for=lambda tokens, event, seconds: asked.append((tokens, event)) or set(silent),
+                fail=lambda kind, detail, kill_index: failures.append((kind, detail, kill_index))),
+            send_all=lambda kind, work, kill_index: {name: "c" for name in work},
+            record_failure=lambda kind, area, detail, kill_index: failures.append((kind, detail, kill_index)))
+        proof.Proof.talk(run)
+        return asked, failures
+
+    def test_every_chat_answers_each_prompt_before_the_next(self):
+        self.assertEqual(self.run_with(0), ([], []))
+        self.assertEqual(self.run_with(2), ([(["a", "c"], "prompt_done")] * 2, [("prompt_refused", "omp-1: no", 0)] * 2))
+
+    def test_a_chat_that_never_answers_ends_it(self):
+        asked, failures = self.run_with(3, silent=["c"])
+        self.assertEqual(len(asked), 1)
+        self.assertEqual(failures[-1], ("prompt_stuck", "no answer within 60 s before the first switch: c", 0))
+
+
 class Modes(unittest.TestCase):
     def test_only_an_accepted_prompt_can_be_stuck(self):
         failures = []

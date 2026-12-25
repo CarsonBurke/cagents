@@ -104,6 +104,8 @@ PROFILES = {
     },
 }
 
+# Without work for this long, a chat's provider may end (`UNKNOWN_CACHE_IDLE` in the service).
+IDLE_PROVIDER_MS = 30 * 60 * 1000
 PROVIDER_ORDER = ("claude", "codex", "agy", "muse")
 
 
@@ -443,6 +445,16 @@ def is_transient_prelaunch_child(agent_obj, run_obj, ever_bound):
     if not isinstance(run_obj, dict):
         return False
     return str(run_obj.get("state", "")).lower() in ("accepted", "running")
+
+
+def is_at_rest(agent_obj, run_obj, now_ms):
+    """Return True when an open agent had nothing to do for so long that its provider may have ended.
+
+    Its conversation is all there, but `sessions`, which lists what runs, leaves it out."""
+    if not isinstance(agent_obj, dict) or agent_obj.get("closed") or agent_obj.get("session") is None:
+        return False
+    finished = run_obj.get("finished_ms") if isinstance(run_obj, dict) else None
+    return finished is not None and now_ms - finished >= IDLE_PROVIDER_MS
 
 
 def is_codex_durable(chat_session):
@@ -3197,7 +3209,7 @@ class TortureRun:
                         cagent, crun, bool(meta.get("ever_bound"))
                     ):
                         self.transient_prelaunch_children += 1
-                    else:
+                    elif not is_at_rest(cagent, crun, time.time() * 1000):
                         self.record_failure(
                             "child_agent_missing_in_sessions",
                             "agents",
@@ -4387,6 +4399,10 @@ class TortureRun:
                 for cid, meta in self.child_agents.items():
                     row = by_agent.get(cid)
                     if row is None:
+                        _, said, _, _ = self.cli("agent", "status", cid, check=False)
+                        now = (said or {}).get("data") or {}
+                        if is_at_rest(now.get("agent"), now.get("run"), time.time() * 1000):
+                            continue
                         self.record_failure(
                             "child_agent_missing_in_sessions",
                             "agents",
