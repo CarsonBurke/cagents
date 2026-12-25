@@ -9905,6 +9905,31 @@ fn a_window_opened_to_wait_closes_over_notices_already_read() {
     }
 }
 
+/// Choosing again closes the list that said why the chooser was back, which
+/// the person may have answered without reading what else is in it.
+#[test]
+fn a_waiting_window_keeps_a_notice_when_a_list_closes_by_itself() {
+    let (_parent, root, mut app, id) = dirty_tab(false);
+    app.last_tab = launched::LastTab::Closes { told: None };
+    app.push_notice("Couldn't save b.txt.".into());
+    drop(app.save_as(id));
+    let copy = root.with_file_name("copy.txt");
+    std::fs::write(&copy, "theirs").unwrap();
+    drop(app.update(Message::SavedAs(id, Ok(Some(copy.clone())), None)));
+    assert!(app.notices_open);
+    let agreed = file_version(&copy);
+    let task = app.update(Message::SavedAs(id, Ok(Some(copy.clone())), agreed));
+    run_tasks(&mut app, task);
+    assert!(!app.notices_open);
+
+    drop(app.update(Message::CloseTab(app.active.unwrap())));
+    assert!(app.tabs.is_empty());
+    assert!(!app.exiting, "nobody has opened that notice");
+    drop(app.update(Message::Notices));
+    drop(app.update(Message::DismissNotices(widget::Id::new(NOTICES_CONTROL_ID))));
+    assert!(app.exiting);
+}
+
 #[test]
 fn an_ordinary_window_stays_open_without_tabs() {
     let directory = tempfile::tempdir().unwrap();

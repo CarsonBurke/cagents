@@ -885,12 +885,14 @@ impl Editor {
                 Task::none()
             };
         };
-        // The list that opened to say so would keep the file behind it.
-        let resumed = if asked_again && self.notices_answer {
-            self.close_notices()
-        } else {
-            Task::none()
-        };
+        // The list that opened to say so would keep the file behind it. The
+        // person didn't close it, so its other notices may still be unread.
+        let resumed =
+            if asked_again && self.notices_answer && std::mem::take(&mut self.notices_open) {
+                self.resume_pending_files()
+            } else {
+                Task::none()
+            };
         self.set_notice(NoticeSource::SaveAs, None);
         self.close_save_error = None;
         let saved = match result {
