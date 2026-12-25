@@ -3579,10 +3579,12 @@ impl State {
             "{kind} #{number} in {}/{}",
             repository.owner, repository.name
         );
-        let named = if pull_request.is_some() {
-            kind
-        } else {
-            format!("#{number}")
+        // The state alone fits a narrow list column whole, and what it is the
+        // state of stands beneath it.
+        let named = match state {
+            Some(state) => state.label().to_owned(),
+            None if pull_request.is_some() => kind,
+            None => format!("#{number}"),
         };
         let identity = crate::interaction::tooltip(
             widget::row::with_children(vec![
