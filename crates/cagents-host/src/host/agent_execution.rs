@@ -2232,6 +2232,8 @@ fn dispatch(
         } else {
             host.chat_presentation()
                 .running_chat_for_process(session)
+                // Its helper is gone, so it could take nothing.
+                .filter(|(_, handle)| !handle.lost_helper())
                 .ok_or("The exact hosted conversation is unavailable; its prompt was not resent")
         };
         match running {
@@ -4194,10 +4196,8 @@ fn close_as(
         // on under the next account, and ends once it is there.
         let moves =
             continuation::closed_wherever(host, session.id).map_err(|error| error.message)?;
-        if moves == continuation::Elsewhere::ClosesThere {
-            note_closer()?;
-        }
         return Err(if moves == continuation::Elsewhere::ClosesThere {
+            note_closer()?;
             "The agent's conversation is changing accounts and closes once it has. If the agent is still open after that, close it again."
         } else {
             "The agent's conversation is changing accounts. Close the agent once it has."

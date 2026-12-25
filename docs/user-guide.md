@@ -1500,7 +1500,9 @@ last run finished, the next run starts a new chat, so earlier
 runs stop costing more with every turn and stop swaying later ones. The old
 chat stays in run history, and in the window while its pane is open.
 **Never** keeps it for as long as it stays open. Changing it keeps the
-automation on.
+automation on. If the chat's agent stops by itself after a run, the next run
+opens the same chat again. If it can't after five tries, that run fails without
+sending anything, and the one after it starts a new chat.
 
 Subagents that a run with a chat of its own leaves at work when it ends may go on for
 up to six hours. Until they are done, the run says that its subagents are still at

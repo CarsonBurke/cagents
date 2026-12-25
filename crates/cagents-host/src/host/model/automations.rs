@@ -1373,6 +1373,11 @@ impl Registry {
         {
             return Err("Automation session changed before its ownership could be released".into());
         }
+        // A run given up with nothing sent, whose chat has ended, couldn't open
+        // it again. No later run goes on in it.
+        let unopened = firing.state == FiringState::Failed
+            && firing.started_ms.is_none()
+            && super::execution::process_ended(&tx, agent.id)?;
         if !automation_chat_detached(&tx, agent.id)? {
             let latest: String = tx
                 .query_row(
@@ -1394,7 +1399,8 @@ impl Registry {
                     .map_err(|error| error.to_string())?;
             }
             let definition = read_definition(&tx, automation.id, firing.revision)?;
-            let fresh = definition.session_mode == SessionMode::Fresh;
+            // Its chat is let go of as a fresh run's is.
+            let fresh = definition.session_mode == SessionMode::Fresh || unopened;
             let fresh_chat = fresh
                 && agent.spec.surface == crate::agent_execution::Surface::Chat
                 && matches!(
@@ -1445,7 +1451,7 @@ impl Registry {
             });
         let recovered = !blocks && automation.blocked.take().is_some();
         automation.updated_ms = now_ms;
-        if agent.closed && automation.reuse_agent == Some(agent.id) {
+        if (agent.closed || unopened) && automation.reuse_agent == Some(agent.id) {
             automation.reuse_agent = None;
         }
         write_firing(&tx, &firing)?;
