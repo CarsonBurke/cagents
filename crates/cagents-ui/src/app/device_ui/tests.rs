@@ -5827,7 +5827,7 @@ fn device_windows_offer_to_resume_the_devices_conversations() {
         assert!(resume(&app.palette_entries()));
         assert!(
             chrome_ui::new_tab_choices()
-                .any(|(_, _, kind, _)| matches!(kind, chrome_ui::NewTab::Resume))
+                .any(|(_, kind, _)| matches!(kind, chrome_ui::NewTab::Resume))
         );
         let root = tempfile::tempdir().unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -5858,8 +5858,7 @@ fn device_windows_offer_to_resume_the_devices_conversations() {
     let mut app = super::super::tests::context_inspector_test_app(false);
     assert!(resume(&app.palette_entries()));
     assert!(
-        chrome_ui::new_tab_choices()
-            .any(|(_, _, kind, _)| matches!(kind, chrome_ui::NewTab::Resume))
+        chrome_ui::new_tab_choices().any(|(_, kind, _)| matches!(kind, chrome_ui::NewTab::Resume))
     );
     // A device's folder exists there, not here: it is gone only once the
     // device says so.
