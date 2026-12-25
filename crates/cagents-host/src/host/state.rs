@@ -279,11 +279,14 @@ impl SharedHeldFollowups {
     }
 
     /// The conversation in `from` goes on in `to`, and so does what a window
-    /// went away with.
+    /// went away with or is just sending, unless `to` expects more already.
     pub(in crate::host) fn carry_over(&self, from: TerminalId, to: TerminalId) {
         let mut map = self.0.lock();
         if let Some(away) = map.away.remove(&from) {
             map.away.entry(to).or_default().extend(away);
+        }
+        if let Some(coming) = map.coming.remove(&from) {
+            map.coming.entry(to).or_insert(coming);
         }
     }
 
