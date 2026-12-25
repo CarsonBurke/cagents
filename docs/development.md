@@ -3702,6 +3702,13 @@ harness, it provides:
   A window opened by a device switch or the app's new-window action appends
   to the log of the window it came from. `stop` ends all the windows and their
   fixture processes.
+- **Losing the graphics device.** A development build destroys its own
+  graphics device when it gets SIGUSR2, at the next frame it draws, and has to
+  replace it as after a driver reset. The driver and other applications don't
+  notice. In a session, send it to every window with
+  `nested sh -c "niri msg --json windows | jq '.[].pid' | sort -u | xargs kill -USR2"`,
+  then move the pointer or type so that a frame is drawn. The log says
+  `The graphics device was lost`, then `Graphics restored`.
 - **UI-only restart.** To measure restored chats while their providers keep
   running, close the app window normally, then run `relaunch` in the same
   session. It reuses the recorded executables through the development runner

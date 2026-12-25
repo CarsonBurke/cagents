@@ -242,6 +242,15 @@ impl<'a> markdown::Viewer<'a, markdown::Uri, cosmic::Theme, cosmic::Renderer> fo
             Self::on_link_click,
         )
     }
+    fn image(
+        &self,
+        settings: markdown::Settings,
+        _url: &'a markdown::Uri,
+        _title: &'a str,
+        alt: &markdown::Text,
+    ) -> Element<'a, markdown::Uri> {
+        crate::text_selection::markdown_blocks::image(settings, alt, Self::on_link_click)
+    }
     fn task(&self, settings: markdown::Settings, done: bool) -> Element<'a, markdown::Uri> {
         crate::text_selection::markdown_blocks::task(settings, done)
     }

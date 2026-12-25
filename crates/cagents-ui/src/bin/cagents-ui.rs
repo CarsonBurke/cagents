@@ -734,6 +734,9 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
     let slot = scoped_slot.as_deref();
     if let (Some(device), Some(slot)) = (cagents::device::selected(), slot) {
         let _ = DEVICE_WINDOW.set((device.name.clone(), slot.to_owned()));
+        if let Err(error) = cagents::instance::mark_window_opening(slot) {
+            tracing::warn!(%error, slot, "could not mark this window's saved state as in use");
+        }
     }
     prepare_device(caller_reports_startup_failure)?;
     if !first_frame_probe
@@ -823,6 +826,10 @@ fn run(options: Options<'_>, first_frame_probe: bool) -> Result<(), Box<dyn std:
                 })
                 .ok()
         };
+        #[cfg(feature = "development")]
+        if let Err(error) = cagents_ui_kit::window_system::lose_graphics_on_signal() {
+            tracing::warn!(%error, "SIGUSR2 won't take the graphics device away");
+        }
         let restored = cagents_ui::app::Cagents::load_startup(first_frame_probe)?;
         cagents_ui_kit::ui_trace::startup("workspace read");
         Ok((lease, (listener, activation_rx), restored, termination))

@@ -659,23 +659,58 @@ fn a_past_run_says_what_it_ran_on_and_opens_its_agent() {
     ));
 }
 
+/// What a pane draws, and where.
+#[derive(Default)]
+struct Drawn {
+    texts: Vec<(String, cosmic::iced::Rectangle)>,
+    /// The viewport of each region that scrolls.
+    scrolling: Vec<cosmic::iced::Rectangle>,
+}
+
+impl cosmic::iced::advanced::widget::Operation for Drawn {
+    fn traverse(
+        &mut self,
+        visit: &mut dyn FnMut(&mut dyn cosmic::iced::advanced::widget::Operation),
+    ) {
+        visit(self);
+    }
+    fn text(&mut self, _: Option<&widget::Id>, bounds: cosmic::iced::Rectangle, text: &str) {
+        self.texts.push((text.to_owned(), bounds));
+    }
+    fn scrollable(
+        &mut self,
+        _: Option<&widget::Id>,
+        bounds: cosmic::iced::Rectangle,
+        _: cosmic::iced::Rectangle,
+        _: cosmic::iced::Vector,
+        _: &mut dyn cosmic::iced::advanced::widget::operation::Scrollable,
+    ) {
+        self.scrolling.push(bounds);
+    }
+}
+
+impl Drawn {
+    fn text(&self, label: &str) -> cosmic::iced::Rectangle {
+        self.texts
+            .iter()
+            .find(|(text, _)| text == label)
+            .unwrap_or_else(|| panic!("{label:?} is drawn in {:?}", self.texts))
+            .1
+    }
+}
+
 /// The texts `state` draws in a pane `width` wide.
 fn texts(state: &State, width: f32) -> Vec<String> {
-    use cosmic::iced::advanced::{
-        Layout, layout,
-        widget::{Operation, Tree},
-    };
-    use cosmic::iced::{Rectangle, Size};
+    drawn(state, width, 700.0)
+        .texts
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect()
+}
 
-    struct Texts(Vec<String>);
-    impl Operation for Texts {
-        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-            visit(self);
-        }
-        fn text(&mut self, _: Option<&widget::Id>, _: Rectangle, text: &str) {
-            self.0.push(text.to_owned());
-        }
-    }
+fn drawn(state: &State, width: f32, height: f32) -> Drawn {
+    use cosmic::iced::Size;
+    use cosmic::iced::advanced::{Layout, layout, widget::Tree};
 
     let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
     let mut element = state.view();
@@ -683,13 +718,44 @@ fn texts(state: &State, width: f32) -> Vec<String> {
     let node = element.as_widget_mut().layout(
         &mut tree,
         &renderer,
-        &layout::Limits::new(Size::ZERO, Size::new(width, 700.0)),
+        &layout::Limits::new(Size::ZERO, Size::new(width, height)),
     );
-    let mut texts = Texts(Vec::new());
+    let mut drawn = Drawn::default();
     element
         .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
-    texts.0
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut drawn);
+    drawn
+}
+
+/// Save is at the foot of a form that scrolls, so why it was refused stands
+/// above the form, whole, however long the form is.
+#[test]
+fn a_refused_save_says_why_above_the_form_that_scrolls() {
+    let mut state = State::default();
+    state.update(Action::New);
+    assert!(state.update(Action::Save).is_none());
+    let why = state.error.clone().expect("a command needs a name");
+    for width in [400.0, 1200.0] {
+        let drawn = drawn(&state, width, 400.0);
+        let told: Vec<_> = drawn
+            .texts
+            .iter()
+            .filter(|(text, _)| *text == why)
+            .map(|(_, bounds)| *bounds)
+            .collect();
+        let [told] = told[..] else {
+            panic!("{width}: told once in {:?}", drawn.texts);
+        };
+        let field = drawn.text("Runs on");
+        let form = drawn
+            .scrolling
+            .iter()
+            .filter(|region| region.y <= field.y)
+            .max_by(|one, other| one.y.total_cmp(&other.y))
+            .expect("the form scrolls");
+        assert!(told.y + told.height <= form.y, "{width}: {told:?} {form:?}");
+        assert!(form.y + form.height <= 400.0, "{width}: {form:?}");
+    }
 }
 
 /// With no command open, a narrow pane shows its list alone, which has to say

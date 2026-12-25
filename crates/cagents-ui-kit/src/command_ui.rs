@@ -37,6 +37,9 @@ const COMPACT_HEADER_WIDTH: f32 = 440.0;
 const HISTORY: u32 = 10;
 /// Said in an edit of a command that was saved elsewhere meanwhile.
 const CHANGED_ELSEWHERE: &str = "This command was changed elsewhere since you opened it. Save again to replace those changes with yours, or cancel to see them.";
+/// The most of the pane that what is told above its body takes; the rest of
+/// it scrolls.
+const TOLD_SHARE: f32 = 0.4;
 const ACCEPTS: [&str; 3] = [
     accepts_label(Accepts::Nothing),
     accepts_label(Accepts::PullRequest),
@@ -1210,21 +1213,39 @@ impl State {
         } else if self.is_open() {
             self.detail(size.width, false)
         } else {
-            // What came of the last request has no page to be told on.
-            widget::column::with_capacity(2)
-                .push_maybe(self.told().map(|told| {
-                    widget::container(told).padding([space::L, space::L, 0.0, space::L])
-                }))
-                .push(self.list())
-                .into()
+            self.list()
         };
-        let mut column = widget::column::with_capacity(5)
+        // An editor is saved from its foot, so why it wasn't is told where its
+        // scrolling can't hide it; a list alone has no page to tell it on.
+        let told = (self.draft.is_some() || !(side_by_side || self.is_open()))
+            .then(|| self.told())
+            .flatten()
+            .map(|told| {
+                widget::container(
+                    widget::scrollable(
+                        widget::container(told)
+                            .padding([space::S, space::L])
+                            .width(Length::Fill),
+                    )
+                    .width(Length::Fill),
+                )
+                .max_height(size.height * TOLD_SHARE)
+                .width(Length::Fill)
+            });
+        // One place, kept while it is empty: a field typed into beneath it
+        // stays the same field as these come and go.
+        let above = widget::column::with_capacity(3)
+            .push_maybe(self.discard_bar())
+            .push_maybe(
+                self.discarding
+                    .is_some()
+                    .then(crate::design::horizontal_rule),
+            )
+            .push_maybe(told);
+        widget::column::with_capacity(4)
             .push(self.header(size.width))
-            .push(crate::design::horizontal_rule());
-        if let Some(bar) = self.discard_bar() {
-            column = column.push(bar).push(crate::design::horizontal_rule());
-        }
-        column
+            .push(crate::design::horizontal_rule())
+            .push(above)
             .push(body)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -1343,9 +1364,15 @@ impl State {
 
     /// The page of what is open, `beside` the list or in its place.
     fn detail(&self, width: f32, beside: bool) -> Element<'_, Action> {
+        // An editor's is told above it instead.
+        let told = if self.draft.is_none() {
+            self.told()
+        } else {
+            None
+        };
         let column = widget::column::with_capacity(2)
             .spacing(space::L)
-            .push_maybe(self.told());
+            .push_maybe(told);
         let content: Element<'_, Action> = if let Some(draft) = &self.draft {
             self.draft_view(draft, width)
         } else {
