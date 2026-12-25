@@ -595,6 +595,46 @@ impl Recorder {
         self.history.invalidate();
     }
 
+    fn can_checkpoint(terminal: &Terminal<'_>, size: TerminalSize) -> bool {
+        matches!(terminal.at_ground(), Ok(true))
+            && !terminal.has_failed_resize()
+            && terminal.cols().ok() == Some(size.columns)
+            && terminal.rows().ok() == Some(size.rows)
+    }
+
+    /// Publish a fresh baseline right before `CommitAdoption` folds
+    /// `detached_len` bytes into the ring, bypassing `CHECKPOINT_INTERVAL`
+    /// and `CHECKPOINT_MAX_LAG` while keeping the emulator safety guards.
+    pub(super) fn checkpoint_for_adoption(
+        &mut self,
+        terminal: &Terminal<'_>,
+        size: TerminalSize,
+        detached_len: usize,
+    ) {
+        let history = &*self.history;
+        let invalid = history.header().invalid.load(Ordering::Acquire);
+        let origin = history.origin();
+        let would_overflow = self.offset > origin
+            && history
+                .written()
+                .saturating_sub(origin)
+                .saturating_add(detached_len)
+                > RING;
+        if (!invalid && !would_overflow) || !Self::can_checkpoint(terminal, size) {
+            return;
+        }
+        match carry::checkpoint(terminal, CHECKPOINT_SCROLLBACK, BASELINE) {
+            Ok(screen) => {
+                history.publish(self.offset, size, &screen);
+                self.retry_at = 0;
+            }
+            Err(error) => {
+                tracing::debug!(%error, "adoption terminal history checkpoint was skipped");
+                self.retry_at = self.offset + CHECKPOINT_INTERVAL;
+            }
+        }
+    }
+
     /// Publish a new baseline once enough output has passed since the last
     /// one, once the changes to replay on it fill half their table, or once
     /// something invalidated it. Waits for the parser to be between
@@ -607,10 +647,7 @@ impl Recorder {
         if !due
             || self.offset < self.retry_at
             || history.written().saturating_sub(self.offset) > CHECKPOINT_MAX_LAG
-            || !matches!(terminal.at_ground(), Ok(true))
-            || terminal.has_failed_resize()
-            || terminal.cols().ok() != Some(size.columns)
-            || terminal.rows().ok() != Some(size.rows)
+            || !Self::can_checkpoint(terminal, size)
         {
             return;
         }
