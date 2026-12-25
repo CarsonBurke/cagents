@@ -1096,6 +1096,7 @@ where
                 start_work,
                 pair,
                 multiplex,
+                carry,
             },
     } = cli.command
     {
@@ -1117,9 +1118,12 @@ where
             })
         } else if multiplex {
             // Before anything that can wait on the daemon, so the computer
-            // that started this knows SSH got this far.
-            cagents::device::report_bridge_started();
-            cagents::device::serve_multiplexed()
+            // that started this knows SSH got this far. It knows already of a
+            // session that another version served until now.
+            if carry.is_none() {
+                cagents::device::report_bridge_started();
+            }
+            cagents::device::serve_multiplexed(carry)
         } else {
             // Before anything that can wait on the daemon, so the computer
             // that started this knows SSH got this far.
@@ -1299,6 +1303,12 @@ fn routes_to_staged_owner(command: &TopCommand) -> bool {
                     // one can archive a checkpoint that it can't decode.
                     | DaemonCommand::AbandonUpgrade { .. }
                     | DaemonCommand::Upgrade { .. }
+                    // It passes bytes to whichever daemon listens. As an
+                    // older one it would never learn of the next update.
+                    | DaemonCommand::Bridge {
+                        multiplex: true,
+                        ..
+                    }
                     | DaemonCommand::StoreSchema
                     | DaemonCommand::DowngradeStore { .. }
             }
@@ -3019,10 +3029,12 @@ fn terminal_output(
 }
 
 fn protocol_error(mut error: ControlError) -> AppError {
+    let mut not_sent = false;
     while let ControlError::NotSent(inner) = error {
+        not_sent = true;
         error = *inner;
     }
-    if let ControlError::Remote {
+    let mut app_error = if let ControlError::Remote {
         code,
         message,
         retryable,
@@ -3030,46 +3042,57 @@ fn protocol_error(mut error: ControlError) -> AppError {
         && let Some(refusal) =
             cagents::agent_execution::concurrency::LimitReached::recognize(message, *retryable)
     {
-        return limit_reached(*code, message.clone(), &refusal);
-    }
-    if matches!(error, ControlError::UnsupportedVersion { .. }) {
-        return daemon_connection_error(error);
-    }
-    let kind = if is_timeout_error(&error) {
-        "timeout"
+        limit_reached(*code, message.clone(), &refusal)
+    } else if matches!(error, ControlError::UnsupportedVersion { .. }) {
+        daemon_connection_error(error)
     } else {
-        match &error {
-            ControlError::DeviceAccess(_) | ControlError::DeviceIdentity(_) => "permission_denied",
-            ControlError::Connect(_)
-            | ControlError::Configure(_)
-            | ControlError::Frame(_)
-            | ControlError::ConnectionClosed
-            | ControlError::ConnectionRejected { .. } => "connection",
-            _ => "protocol",
-        }
-    };
-    let details = match &error {
-        ControlError::Remote {
-            code, retryable, ..
-        }
-        | ControlError::ConnectionRejected {
-            code, retryable, ..
-        } => Some(json!({ "code": code, "retryable": retryable })),
-        ControlError::WaitTimeout { terminal_id, text } => {
-            Some(json!({ "terminal_id": terminal_id, "text": text }))
-        }
-        _ => None,
-    };
-    AppError {
-        kind,
-        message: match error {
-            ControlError::Remote { code, message, .. } => {
-                remote_display(code, &format::daemon_diagnostic(&message))
+        let kind = if is_timeout_error(&error) {
+            "timeout"
+        } else {
+            match &error {
+                ControlError::DeviceAccess(_) | ControlError::DeviceIdentity(_) => {
+                    "permission_denied"
+                }
+                ControlError::Connect(_)
+                | ControlError::Configure(_)
+                | ControlError::Frame(_)
+                | ControlError::ConnectionClosed
+                | ControlError::ConnectionRejected { .. } => "connection",
+                _ => "protocol",
             }
-            error => error.to_string(),
-        },
-        details,
+        };
+        let details = match &error {
+            ControlError::Remote {
+                code, retryable, ..
+            }
+            | ControlError::ConnectionRejected {
+                code, retryable, ..
+            } => Some(json!({ "code": code, "retryable": retryable })),
+            ControlError::WaitTimeout { terminal_id, text } => {
+                Some(json!({ "terminal_id": terminal_id, "text": text }))
+            }
+            _ => None,
+        };
+        AppError {
+            kind,
+            message: match error {
+                ControlError::Remote { code, message, .. } => {
+                    remote_display(code, &format::daemon_diagnostic(&message))
+                }
+                error => error.to_string(),
+            },
+            details,
+        }
+    };
+    if not_sent {
+        match &mut app_error.details {
+            Some(Value::Object(map)) => {
+                map.insert("sent".into(), Value::Bool(false));
+            }
+            _ => app_error.details = Some(json!({ "sent": false })),
+        }
     }
+    app_error
 }
 
 /// A submission the daemon refused because the runs holding agent slots

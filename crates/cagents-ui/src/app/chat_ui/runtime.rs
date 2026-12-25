@@ -3450,16 +3450,10 @@ impl Runtime {
         if self.start_blocked.is_some() {
             return None;
         }
-        let provider = if let Some((provider, message)) = &self.missing_cli_failure
-            && self.error.as_deref() == Some(message.as_str())
-        {
-            Some(*provider)
-        } else {
-            self.error
-                .as_deref()
-                .and_then(chat::failure::not_installed_provider)
-        };
-        provider.filter(|provider| *provider == self.session.launch.provider)
+        let (provider, message) = self.missing_cli_failure.as_ref()?;
+        (self.error.as_deref() == Some(message.as_str())
+            && *provider == self.session.launch.provider)
+            .then_some(*provider)
     }
 
     /// Whether this pane currently reports a missing-CLI start failure.

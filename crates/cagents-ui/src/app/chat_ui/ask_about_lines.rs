@@ -249,7 +249,6 @@ impl Cagents {
             }
             let (chat, opened) = self.draft_new_chat_at(directory, &quote);
             if let Some(chat) = chat {
-                self.remember_asked_in(card, chat);
                 self.say_where_quoted(chat, &quote, "a new chat".to_owned());
             }
             return opened;
@@ -375,16 +374,6 @@ impl Cagents {
     /// The chat used last among the panes beside `card` that works in
     /// `directory` and can take a message.
     pub(super) fn chat_beside(&self, card: CardId, directory: &Path) -> Option<CardId> {
-        self.chat_beside_where(card, directory, |_| true)
-    }
-
-    /// The same among those that are as `wanted`.
-    pub(super) fn chat_beside_where(
-        &self,
-        card: CardId,
-        directory: &Path,
-        wanted: impl Fn(&Runtime) -> bool,
-    ) -> Option<CardId> {
         let recent = &self.slots_ui.recent_panes;
         let device = self.card_elsewhere_device(card);
         self.workspace
@@ -393,9 +382,6 @@ impl Cagents {
             .map(|pane| pane.id)
             .filter(|pane| self.takes_messages(*pane))
             .filter(|pane| self.card_elsewhere_device(*pane) == device)
-            .filter(|pane| {
-                matches!(self.cards.get(pane), Some(CardRuntime::Chat(runtime)) if wanted(runtime))
-            })
             .filter(|pane| {
                 self.card_state(*pane)
                     .and_then(worktree_ui::card_directory)

@@ -19,7 +19,7 @@ use crate::{
         ServerEnvelope, ServerEnvelopeRef, ServerMessage, ServerResponse, ShutdownOperation,
         ShutdownOutcome, TerminalDescriptor, TerminalScroll, TerminalSnapshot, TerminalVisibility,
         WireTerminalEvent,
-        capabilities::{Capabilities, Capability, Hello, read_hello},
+        capabilities::{Capabilities, Capability, Hello, Trailer, read_hello},
         named::Frame as RequestFrame,
         validate_proof,
     },
@@ -410,7 +410,7 @@ fn serve_connection_inner<R: Into<Answer>>(
     #[cfg(feature = "development")]
     let mut fixture_peer = None;
     loop {
-        let (envelope, offer, expected_device) = if connected {
+        let (envelope, offer, expected_device, positions_from) = if connected {
             // An older CLI's requests are read as it encoded them; see
             // `REQUEST_FIELDS_DECODED_WITHOUT`.
             let frame =
@@ -418,7 +418,7 @@ fn serve_connection_inner<R: Into<Answer>>(
                     codec.read_decoding(&mut reader, RequestFrame::decode)
                 });
             match frame {
-                Ok(Some(RequestFrame::Baseline(envelope))) => (envelope, Ok(None), None),
+                Ok(Some(RequestFrame::Baseline(envelope))) => (envelope, Ok(None), None, None),
                 Ok(Some(RequestFrame::Named(frame))) => {
                     if !named::serve(
                         &host,
@@ -440,11 +440,12 @@ fn serve_connection_inner<R: Into<Answer>>(
                 envelope,
                 capabilities,
                 device_id,
+                turn,
             })) = read_handshake_frame(&mut reader, handshake_deadline)
             else {
                 break;
             };
-            (envelope, capabilities, device_id)
+            (envelope, capabilities, device_id, turn)
         };
         if protocol.is_none() {
             // After the first frame, Darwin's peer PID names the process that
@@ -531,7 +532,7 @@ fn serve_connection_inner<R: Into<Answer>>(
         if !connected {
             let ClientRequest::Connect {
                 expected_host,
-                resume,
+                mut resume,
             } = envelope.request
             else {
                 let error = ProtocolError::new(
@@ -553,6 +554,12 @@ fn serve_connection_inner<R: Into<Answer>>(
                 let _ = push_error(&delivery, &host, envelope.request_id, error);
                 break;
             }
+            // An earlier turn counted these events, and this one's start over.
+            if positions_from.is_some_and(|turn| Some(turn) != host.turn()) {
+                for cursor in &mut resume {
+                    cursor.event_sequence = 0;
+                }
+            }
             // Resume continues to negotiate only identity, when explicitly offered.
             let identity = Capabilities::only(Capability::DeviceIdentity);
             let capabilities = if older.is_none() && resume.is_empty() {
@@ -571,13 +578,10 @@ fn serve_connection_inner<R: Into<Answer>>(
                 };
                 offer.map(|offer| Capabilities::supported().intersect(offer))
             } else if older.is_none() {
-                offer
-                    .ok()
-                    .flatten()
-                    .filter(|offer| offer.contains(Capability::DeviceIdentity))
-                    .map(|_| identity)
+                offer.ok().flatten().map(|offer| identity.intersect(offer))
             } else {
-                None
+                // An offer shows that the client reads what follows a reply.
+                offer.ok().flatten().map(|_| Capabilities::default())
             };
             let device_id = capabilities
                 .filter(|capabilities| capabilities.contains(Capability::DeviceIdentity))
@@ -604,7 +608,11 @@ fn serve_connection_inner<R: Into<Answer>>(
                 } else {
                     capabilities.without(Capability::PersonStanding)
                 };
-                (capabilities, device_id)
+                Trailer {
+                    capabilities,
+                    device_id,
+                    turn: host.turn(),
+                }
             });
             let proof = current_proof(&host);
             if let Some(expected) = expected_host.as_ref()
@@ -650,9 +658,7 @@ fn serve_connection_inner<R: Into<Answer>>(
             {
                 break;
             }
-            negotiated = answer
-                .map(|(capabilities, _)| capabilities)
-                .unwrap_or_default();
+            negotiated = answer.map(|answer| answer.capabilities).unwrap_or_default();
             for message in replay {
                 let message = ServerEnvelope {
                     version: PROTOCOL_VERSION,
@@ -2501,7 +2507,7 @@ pub(super) fn prepare_resume(
     proof: &HostSessionProof,
     request_id: u64,
     version: u16,
-    hello: Option<(Capabilities, Option<crate::device::DeviceId>)>,
+    hello: Option<Trailer>,
 ) -> Result<
     (
         Vec<crate::terminal_ipc::TerminalDescriptor>,
@@ -2551,9 +2557,7 @@ pub(super) fn prepare_resume(
         },
     };
     let size = match hello {
-        Some((capabilities, id)) => {
-            postcard::experimental::serialized_size(&capabilities.with_device_id(envelope, id))
-        }
+        Some(hello) => postcard::experimental::serialized_size(&hello.with_frame(envelope)),
         None => postcard::experimental::serialized_size(&envelope),
     };
     let mut remaining = size
