@@ -1021,6 +1021,9 @@ fn reopen_at(
     let crashed = (basis != Basis::Boot)
         .then(|| super::super::chat::crash_resume(host, source))
         .flatten();
+    if let Some(super::super::chat::CrashResume::Refused(reason)) = &crashed {
+        return Err(reason.clone());
+    }
     if crashed == Some(super::super::chat::CrashResume::Queued) {
         return Err(format!(
             "{} stopped with messages still queued, so it was not started again. Press Resume chat in its pane to start it and get them back",

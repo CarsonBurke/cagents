@@ -9,8 +9,12 @@ use super::{
     Session, SharedHost, TerminalId, chat, direct_resume_source_matches,
 };
 
-pub(super) fn candidate(state: &HostState, source: &Session) -> Option<DirectResume> {
-    let record = state.chats.get(&source.id)?;
+/// Whether `source`'s provider stopped by itself and is proved gone, with no
+/// terminal, pause or sign-in of its own to go on with.
+fn stopped(state: &HostState, source: &Session) -> bool {
+    let Some(record) = state.chats.get(&source.id) else {
+        return false;
+    };
     let handle = record.handle();
     let current = record.current_session();
     let provider = source.launch.provider;
@@ -35,12 +39,21 @@ pub(super) fn candidate(state: &HostState, source: &Session) -> Option<DirectRes
             .failure()
             .is_none_or(|failure| chat::requires_sign_in(provider, &failure))
     {
-        return None;
+        return false;
     }
     #[cfg(target_os = "linux")]
     if handle.native_exit_pending() {
+        return false;
+    }
+    true
+}
+
+pub(super) fn candidate(state: &HostState, source: &Session) -> Option<DirectResume> {
+    if !stopped(state, source) {
         return None;
     }
+    let record = state.chats.get(&source.id)?;
+    let handle = record.handle();
     // It would start in the mode it last confirmed, which can allow more than
     // one the person chose since, or one an account move still owes it.
     if !handle.stopped_mode_settled()
@@ -53,7 +66,7 @@ pub(super) fn candidate(state: &HostState, source: &Session) -> Option<DirectRes
     {
         return None;
     }
-    let permission_mode = match provider {
+    let permission_mode = match source.launch.provider {
         // Restarted into another mode, it can stop before it confirms that
         // mode, and only the last confirmed one is the person's to go on with.
         Provider::Antigravity => {
@@ -100,8 +113,28 @@ pub(super) fn candidate(state: &HostState, source: &Session) -> Option<DirectRes
     })
 }
 
+/// Why `source`'s chat can't start again where it stopped, though nothing runs
+/// it any more: it lacks one of what [`candidate`] asks for, and never gets it.
+/// An ordinary start would say that the chat still owns work.
+pub(super) fn refusal(state: &HostState, source: &Session) -> Option<String> {
+    let provider = source.launch.provider;
+    let ours = match provider {
+        Provider::Antigravity | Provider::Muse => true,
+        // One on a shared server can still join it again.
+        Provider::Codex => source.owns_codex_listener(),
+        _ => false,
+    };
+    (ours && stopped(state, source) && candidate(state, source).is_none())
+    .then(|| {
+        format!(
+            "{} stopped, and this chat can't start it again. Close the chat, then reopen it with Resume chat in the new tab (+) menu",
+            provider.label()
+        )
+    })
+}
+
 /// Whether `source`'s chat can be reopened where it stopped.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::host) enum CrashResume {
     Ready,
     /// It was already started again after it stopped, and hasn't finished a
@@ -112,11 +145,15 @@ pub(in crate::host) enum CrashResume {
     /// them, and gives them back to the person once it runs again. Nothing
     /// else could, so nothing else starts it.
     Queued,
+    /// It can't, for good. Says what to do instead.
+    Refused(String),
 }
 
 pub(in crate::host) fn crash_resume(host: &SharedHost, source: &Session) -> Option<CrashResume> {
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    let resume = candidate(&state, source)?;
+    let Some(resume) = candidate(&state, source) else {
+        return refusal(&state, source).map(CrashResume::Refused);
+    };
     if source.launch.provider == Provider::Codex
         && state
             .chats
