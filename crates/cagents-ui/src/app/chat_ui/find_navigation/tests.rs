@@ -2609,7 +2609,7 @@ fn a_chat_shown_again_goes_on_to_the_match_it_was_going_to() {
 fn a_vanished_match_while_scrolled_keeps_stepping_through_its_neighbour() {
     let (mut app, target, handle) =
         asked_before(&["Is a needle this needle?"], "A needle and a needle.");
-    drop(open_for_test(&mut app, target));
+    drop(app.open_find(target));
     drop(find_for_test(&mut app, target, "needle".into()));
     assert_eq!(
         come_to(&mut app, target),
