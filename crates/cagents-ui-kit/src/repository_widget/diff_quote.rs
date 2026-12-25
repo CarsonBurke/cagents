@@ -4,7 +4,9 @@
 //! writes its lines with the same functions.
 use super::diff_selection::{OLD, UNIFIED, line};
 use crate::diff_view::{DiffMode, DiffModel, DiffRowKind, FOLD_CONTEXT, PatchTarget};
+use crate::hidden_text::reveal_line;
 use crate::text_selection::document::Side;
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::ops::Range;
 use std::path::Path;
@@ -274,6 +276,9 @@ pub fn quote<'a>(
         .max()
         .unwrap_or(0);
     let fence = "`".repeat((ticks + 1).max(3));
+    // A file or branch may be named so that it reads as more than a name.
+    let [reference, comparison] = [reference, comparison]
+        .map(|name| reveal_line(name).map_or(Cow::Borrowed(name), Cow::Owned));
     let mut quote = format!("About {reference}, in {comparison}:\n\n");
     let _ = write!(quote, "{fence}{language}\n{code}{fence}\n");
     if shown < count {

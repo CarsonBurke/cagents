@@ -549,7 +549,7 @@ mod tests {
     use crate::prompt_data::Prompt;
 
     fn feedback(title: &str, body: &str) -> FeedbackText {
-        let mut prompt = Prompt::new(format!("Feedback on candidate c\n\n{body}"));
+        let mut prompt = Prompt::new(format!("Context: c.\n\n{body}"));
         prompt.data([(FeedbackText::TITLE, title.into())]);
         FeedbackText {
             text: prompt.finish(),

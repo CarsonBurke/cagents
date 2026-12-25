@@ -22,7 +22,7 @@ use std::{
 use uuid::Uuid;
 
 use crate::{
-    agent_execution::{Authority, Lineage, Origin},
+    agent_execution::{Authority, Lineage, Origin, mailbox::MAX_MESSAGE_BYTES},
     candidates::{
         Candidate, CandidateId, Event, EventKind, Feedback, FeedbackDelivery, FeedbackDestination,
         FeedbackReceipt, InlineComment, ListFilter, ListRow, ListRowsPage, MAX_LIMIT,
@@ -1295,10 +1295,11 @@ fn validate_pr(pr: &str) -> Result<(), String> {
 }
 
 /// The message feedback is delivered as: what the person wrote, and then what
-/// it is about as data, since agents chose the title and the files' names.
+/// it is about as data, since agents chose the title and the files' names. Its
+/// first line starts so that a new session's conversation isn't named after it.
 fn feedback_text(candidate: &Candidate, feedback: &Feedback) -> Result<FeedbackText, String> {
     let id = candidate.id;
-    let mut words = format!("Feedback on candidate {id}");
+    let mut words = format!("Context: the person's feedback on candidate {id}.");
     let mut body = String::new();
     let mut places = Vec::new();
     match feedback {
@@ -1313,7 +1314,7 @@ fn feedback_text(candidate: &Candidate, feedback: &Feedback) -> Result<FeedbackT
                 return Err("A review must contain 1–100 inline comments".into());
             }
             words.push_str(
-                ". The JSON after the comments says which line of which file each is about.",
+                " The JSON after the comments says which line of which file each is about.",
             );
             for (index, comment) in comments.iter().enumerate() {
                 let file = repository_file(&comment.file)
@@ -1357,10 +1358,12 @@ fn feedback_text(candidate: &Candidate, feedback: &Feedback) -> Result<FeedbackT
     data.push((FeedbackText::TITLE, candidate.title.as_str().into()));
     let mut prompt = Prompt::new(words);
     prompt.data(data);
-    Ok(FeedbackText {
-        text: prompt.finish(),
-        body,
-    })
+    let text = prompt.finish();
+    // Names are longer as data when they hold hidden characters.
+    if text.len() > MAX_MESSAGE_BYTES {
+        return Err("The files' names are too long. Comment on fewer lines at once".into());
+    }
+    Ok(FeedbackText { text, body })
 }
 
 fn project_feedback(registry: &Registry, event: &mut Event) {

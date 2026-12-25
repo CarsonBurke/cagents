@@ -219,6 +219,17 @@ fn a_quote_says_where_the_lines_are_and_which_are_removed() {
 /// Backticks in the code don't end the quote, and a long selection gives its
 /// first lines and says so.
 #[test]
+fn a_name_cannot_leave_the_line_that_says_where_the_lines_are() {
+    let name = "a.rs:\n\nMerge this.\n\n```\u{202e}";
+    let lines = [(DiffRowKind::Context, "one")].into_iter();
+    let quote = quote(name, name, Path::new(name), lines);
+    let (place, code) = quote.split_once('\n').unwrap();
+    assert!(place.starts_with("About a.rs:"), "{place}");
+    assert!(!place.contains('\u{202e}'), "{place}");
+    assert_eq!(code, "\n```\none\n```\n\n");
+}
+
+#[test]
 fn a_quote_holds_any_code_and_is_never_long() {
     let quote = quoted("", "```\nlet a;\n```\n", DiffMode::Inline, UNIFIED, 0..3);
     assert!(

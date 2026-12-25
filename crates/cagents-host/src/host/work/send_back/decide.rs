@@ -664,9 +664,12 @@ mod tests {
             assert_eq!(words, says(&[check("test")], "main").0);
             assert_eq!(data, [json!({"check": clipped(hostile, CHECK_BYTES)})]);
 
-            let (words, data) = says(&[check(hostile), check(&format!("{hostile}2"))], "main");
+            let (words, data) = says(&[check(hostile), check("~")], "main");
             assert_eq!(words, says(&[check("lint"), check("test")], "main").0);
-            assert_eq!(data.len(), 1);
+            assert_eq!(
+                data,
+                [json!({"checks": [clipped(hostile, CHECK_BYTES), "~"]})]
+            );
         }
         let long = "x".repeat(4_000);
         assert!(body(&BTreeSet::from([check(&long)]), &key, "3f2c1ab", "main").len() < 1_000);
