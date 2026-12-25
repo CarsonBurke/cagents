@@ -3434,13 +3434,15 @@ fn with_standing_once(
             "\nStopped by a usage limit: {}",
             super::sessions::limit_phrase(limit, now)
         ));
-        // Its daemon holds such a run rather than end it.
-        if member
-            .session
-            .delegation
-            .as_ref()
-            .and_then(|delegation| delegation.run_state)
-            .is_some_and(|state| !state.wait_ready())
+        // Its daemon holds such a run rather than end it, and says so of one
+        // that usage alone doesn't bring back.
+        if !lines.contains(cagents::agent_execution::WAITS_FOR_NEWER)
+            && member
+                .session
+                .delegation
+                .as_ref()
+                .and_then(|delegation| delegation.run_state)
+                .is_some_and(|state| !state.wait_ready())
         {
             standing.push_str("\nThe run goes on by itself once there is usage again");
         }

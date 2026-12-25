@@ -334,6 +334,48 @@ fn a_prompt_reopens_a_conversation_an_earlier_boot_ran() {
     assert_eq!(after.proof.as_ref(), Some(host.lock().unwrap().proof()));
 }
 
+/// Neither the daemon nor the person, by command or from its pane, starts the
+/// provider of an agent that a later version marked.
+#[test]
+fn an_agent_that_needs_a_newer_version_is_not_reopened() {
+    if in_child("an_agent_that_needs_a_newer_version_is_not_reopened") {
+        return;
+    }
+    let (host, accepted, _) = stopped_agent(BootId::new("a-later-boot"));
+    let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_EXECUTION_FIXTURE").unwrap());
+    registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .hold_for_newer(&accepted.agent.id.to_string());
+    let shown = panes(&host);
+
+    let error = reopen_ended(&host, &accepted.agent).unwrap_err();
+    assert!(error.contains(holds::NEEDS_NEWER), "{error}");
+    let error = resume(&host, accepted.agent.id.to_string()).unwrap_err();
+    assert!(error.contains(holds::NEEDS_NEWER), "{error}");
+    let mut session = shown[0].clone();
+    session.proof = Some(host.lock().unwrap().proof().clone());
+    let refused = crate::host::chat::process(
+        &host,
+        17,
+        ClientRequest::ChatStart {
+            session,
+            source: None,
+            terminate_source: false,
+            execution_environment: Default::default(),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(refused.message, holds::NEEDS_NEWER);
+    assert!(!refused.retryable);
+
+    assert!(host.lock().unwrap().chats.is_empty());
+    assert_eq!(panes(&host), shown);
+    let spawns = std::fs::read_to_string(root.join("spawns")).unwrap();
+    assert_eq!(spawns.lines().count(), 1, "only its first run started one");
+}
+
 /// A message from cagents itself reopens the agent, and the person stops it by `stop`
 /// before its provider can take the message: the courier gives it to nobody
 /// afterwards, not even once the person has the agent carry on.
@@ -620,6 +662,56 @@ fn a_stopped_agent_says_which_command_was_cut_off() {
     crate::host::unfinished::activity(&host, &reopened, crate::agent::ActivityState::Working);
     assert_eq!(unfinished.lost(&reopened), None);
     assert!(lost(&person).is_empty());
+}
+
+/// A later release can leave a run in a state this one has no word for. Its
+/// agent keeps no other out of a list, and isn't told of as one that stopped.
+#[test]
+fn a_run_in_an_unknown_state_fails_no_list() {
+    if in_child("a_run_in_an_unknown_state_fails_no_list") {
+        return;
+    }
+    let (host, accepted, _) = run_and_stop(BootId::new("a-later-boot"), false);
+    let session = session_of(&host, accepted.agent.id);
+    let root = std::path::PathBuf::from(std::env::var_os("CAGENTS_EXECUTION_FIXTURE").unwrap());
+    let _writer = records_chats(&host, &root);
+    crate::host::unfinished::commands(&host, &session, &["Run host tests".into()]);
+    crate::host::unfinished::restored(&host);
+    let person = Authority::default();
+    let other = submit(
+        &host,
+        &person,
+        Submit {
+            name: None,
+            destination: Destination::New(accepted.agent.spec.clone()),
+            prompt: "Read the owned fixture".into(),
+            idempotency_key: "other".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(settled(&host, other.run.id).state, State::Succeeded);
+    let listed = || -> Vec<_> {
+        let Reply::Listed(agents) = process(&host, person.clone(), Operation::List).unwrap() else {
+            panic!("list reply")
+        };
+        agents.into_iter().map(|summary| summary.agent.id).collect()
+    };
+    let lost = || super::super::losses(&host, &person).unwrap().len();
+    assert_eq!(listed(), [other.agent.id, accepted.agent.id]);
+    assert_eq!(lost(), 1);
+    let changed = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .fixture_connection()
+        .execute(
+            "UPDATE agent_runs SET state = 'later', record = json_set(record, '$.state', 'Later')
+             WHERE id = ?1",
+            [accepted.run.id.to_string()],
+        );
+    assert_eq!(changed.unwrap(), 1);
+    assert_eq!(listed(), [other.agent.id]);
+    assert_eq!(lost(), 0);
 }
 
 /// An agent no pane shows is listed in the scope it was placed in, and only

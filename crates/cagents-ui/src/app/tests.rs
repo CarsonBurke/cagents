@@ -11182,6 +11182,7 @@ fn one_unreadable_project_keeps_every_other_project_listed() {
         github: GitHubAvailability::NotAssociated,
         review_binding: None,
         head_repositories: HashMap::new(),
+        default_remote: None,
     };
 
     // The failure lands last on purpose. A failure followed by a success
