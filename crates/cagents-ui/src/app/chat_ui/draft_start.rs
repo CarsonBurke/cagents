@@ -1855,12 +1855,9 @@ impl Cagents {
             stopped::Press::Reconnect => self.handle_chat_ui(Action::Reconnect(target)),
             stopped::Press::ResumeSaved => self.handle_chat_ui(Action::ResumeSaved(target)),
             stopped::Press::Reopen => self.reopen_stopped(target.card),
-            stopped::Press::StartFresh
-            | stopped::Press::SendAgain
-            | stopped::Press::TryDraftAgain
-            | stopped::Press::Install(_)
-            | stopped::Press::OpenAccounts
-            | stopped::Press::Close => Task::none(),
+            stopped::Press::StartFresh | stopped::Press::SendAgain | stopped::Press::Close => {
+                Task::none()
+            }
         }
     }
 
@@ -3490,8 +3487,8 @@ impl Cagents {
         if forget_evicted_position && (runtime.presentation_evicted || handle.is_none()) {
             runtime.commands.forget_draft_position(dispatch.id);
         }
-        if let Some(service) = handle.as_ref().and_then(|handle| handle.proof()) {
-            runtime.commands.goes_to(dispatch.id, service);
+        if let Some(handle) = &handle {
+            runtime.commands.goes_to(dispatch.id, handle.run());
         }
         let carries_held = runtime
             .commands
