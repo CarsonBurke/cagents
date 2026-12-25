@@ -152,10 +152,20 @@ fn unanswered(error: &crate::control::ControlError) -> bool {
 }
 
 const CHAT_REPLACED: &str = "Another chat runs in its place, so nothing was stopped.";
-const CHAT_WENT_ON_ELSEWHERE: &str =
+const CHAT_WENT_ON: &str =
     "It was opened again or moved to another account since you ended it, so it wasn't stopped.";
 const CHAT_MESSAGED_SINCE: &str = "It got a message since you ended it, so it wasn't stopped.";
 const CHAT_HAS_QUEUE: &str = "A message is still waiting in it, so it wasn't stopped.";
+
+/// What a stop asked for earlier finds of its chat.
+#[derive(Debug, PartialEq)]
+pub(super) enum ChatToStop {
+    /// The chat to name in the stop.
+    Here(crate::chat::Session),
+    /// The process that runs the conversation now. The one that was to stop
+    /// is gone, so stopping it would end nothing and yet be confirmed.
+    Elsewhere(crate::chat::Session),
+}
 
 /// The chat to stop now for `source`, the chat as its pane closed. A daemon
 /// that started since hosts it under a proof of its own, and takes only a
@@ -169,7 +179,7 @@ pub(super) fn chat_to_stop(
     client: &mut crate::control::ControlClient,
     source: &crate::chat::Session,
     asked_at: Option<std::time::SystemTime>,
-) -> Result<crate::chat::Session, ChatCloseConnectError> {
+) -> Result<ChatToStop, ChatCloseConnectError> {
     let failed = |error: crate::control::ControlError| {
         if unanswered(&error) {
             ChatCloseConnectError::Unanswered(error.reason())
@@ -183,11 +193,17 @@ pub(super) fn chat_to_stop(
     if live.is_some_and(|live| !same_conversation_hosted(source, live)) {
         return refused(CHAT_REPLACED);
     }
+    let elsewhere = crate::chat::runs_elsewhere(source, &chats);
+    if live.is_none()
+        && let Some(elsewhere) = elsewhere
+    {
+        return Ok(ChatToStop::Elsewhere(elsewhere.clone()));
+    }
     if let Some(asked_at) = asked_at {
-        if crate::chat::runs_elsewhere(source, &chats).is_some()
+        if elsewhere.is_some()
             || live.is_some_and(|live| launched_with(live) != launched_with(source))
         {
-            return refused(CHAT_WENT_ON_ELSEWHERE);
+            return refused(CHAT_WENT_ON);
         }
         if let Some(live) = live {
             let snapshot = client.capture_chat_snapshot(live.clone()).map_err(failed)?;
@@ -199,7 +215,7 @@ pub(super) fn chat_to_stop(
             }
         }
     }
-    Ok(live.unwrap_or(source).clone())
+    Ok(ChatToStop::Here(live.unwrap_or(source).clone()))
 }
 
 /// Whether `live`, hosted under `source`'s identity, is its conversation.

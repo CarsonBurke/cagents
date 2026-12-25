@@ -65,7 +65,9 @@ fn retained_claude() -> crate::chat::Session {
     source
 }
 
-fn listed(sessions: Vec<crate::chat::Session>) -> crate::terminal::ipc::ServerResponse {
+pub(in crate::app) fn listed(
+    sessions: Vec<crate::chat::Session>,
+) -> crate::terminal::ipc::ServerResponse {
     crate::terminal::ipc::ServerResponse::ChatListed { sessions }
 }
 
@@ -103,41 +105,52 @@ fn captured_close(
 
 /// A daemon that answers exactly `steps`, in order, and fails on any
 /// request after them.
-fn scripted_daemon(
+pub(in crate::app) fn scripted_daemon(
     source: &crate::chat::Session,
     steps: Vec<(
         crate::terminal::ipc::ClientRequest,
         crate::terminal::ipc::ServerResponse,
     )>,
 ) -> (crate::control::ControlClient, std::thread::JoinHandle<()>) {
+    scripted_replies(source, replies(steps))
+}
+
+/// [`scripted_daemon`] where the daemon also refuses.
+pub(in crate::app) fn scripted_replies(
+    source: &crate::chat::Session,
+    steps: Vec<(
+        crate::terminal::ipc::ClientRequest,
+        crate::terminal::ipc::ServerMessage,
+    )>,
+) -> (crate::control::ControlClient, std::thread::JoinHandle<()>) {
     let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
     let captured = source.clone();
-    let server = std::thread::spawn(move || answer_steps(peer, &captured, steps));
+    let server = std::thread::spawn(move || answer_with(peer, &captured, steps));
     (
         crate::control::ControlClient::from_stream(stream).unwrap(),
         server,
     )
 }
 
-fn answer_steps(
-    peer: std::os::unix::net::UnixStream,
-    captured: &crate::chat::Session,
+fn replies(
     steps: Vec<(
         crate::terminal::ipc::ClientRequest,
         crate::terminal::ipc::ServerResponse,
     )>,
-) {
-    let steps = steps
+) -> Vec<(
+    crate::terminal::ipc::ClientRequest,
+    crate::terminal::ipc::ServerMessage,
+)> {
+    steps
         .into_iter()
         .map(|(request, response)| {
             let answer = crate::terminal::ipc::ServerMessage::Response { response };
             (request, answer)
         })
-        .collect();
-    answer_with(peer, captured, steps);
+        .collect()
 }
 
-/// [`answer_steps`] where the daemon also refuses.
+/// Answers exactly `steps`, in order, and fails on any request after them.
 fn answer_with(
     mut peer: std::os::unix::net::UnixStream,
     captured: &crate::chat::Session,
@@ -626,7 +639,7 @@ fn stops_now(
         crate::terminal::ipc::ClientRequest,
         crate::terminal::ipc::ServerResponse,
     )>,
-) -> Result<crate::chat::Session, ChatCloseConnectError> {
+) -> Result<ChatToStop, ChatCloseConnectError> {
     let (mut client, server) = scripted_daemon(source, steps);
     let result = chat_to_stop(&mut client, source, asked_at);
     drop(client);
@@ -635,7 +648,7 @@ fn stops_now(
 }
 
 /// The requests that read what `live` holds, answered with `snapshot`.
-fn reads_chat(
+pub(in crate::app) fn reads_chat(
     live: &crate::chat::Session,
     snapshot: crate::chat::Snapshot,
 ) -> Vec<(
@@ -683,7 +696,7 @@ fn a_kept_stop_ends_the_chat_the_next_daemon_hosts() {
             Some(asked_at),
             reads_chat(&live, Default::default())
         ),
-        Ok(live.clone())
+        Ok(ChatToStop::Here(live.clone()))
     );
     assert_eq!(
         stops_now(
@@ -691,7 +704,7 @@ fn a_kept_stop_ends_the_chat_the_next_daemon_hosts() {
             Some(asked_at),
             vec![(ClientRequest::ChatList, listed(vec![]))]
         ),
-        Ok(source.clone())
+        Ok(ChatToStop::Here(source.clone()))
     );
     // Asked for again by the person, it goes to the same chat unread.
     assert_eq!(
@@ -700,12 +713,13 @@ fn a_kept_stop_ends_the_chat_the_next_daemon_hosts() {
             None,
             vec![(ClientRequest::ChatList, listed(vec![live.clone()]))]
         ),
-        Ok(live)
+        Ok(ChatToStop::Here(live))
     );
 }
 
 /// A kept stop never ends another conversation, or one that went on without
-/// it: opened again or moved to another account.
+/// it: opened again or moved to another account. One that runs as another
+/// process alone isn't ended, or said to have, when the person asks either.
 #[test]
 fn a_kept_stop_leaves_a_chat_that_went_on_alone() {
     use crate::terminal::ipc::ClientRequest;
@@ -719,18 +733,28 @@ fn a_kept_stop_leaves_a_chat_that_went_on_alone() {
         .recipe
         .environment
         .insert("CLAUDE_CONFIG_DIR".into(), "/accounts/other".into());
-    let mut elsewhere = live;
+    let mut elsewhere = live.clone();
     elsewhere.id = TerminalId::new();
-    for (chat, reason) in [
-        (replaced, CHAT_REPLACED),
-        (moved, CHAT_WENT_ON_ELSEWHERE),
-        (elsewhere, CHAT_WENT_ON_ELSEWHERE),
+    for asked_at in [Some(std::time::SystemTime::now()), None] {
+        assert_eq!(
+            stops_now(
+                &source,
+                asked_at,
+                vec![(ClientRequest::ChatList, listed(vec![elsewhere.clone()]))]
+            ),
+            Ok(ChatToStop::Elsewhere(elsewhere.clone()))
+        );
+    }
+    for (chats, reason) in [
+        (vec![replaced], CHAT_REPLACED),
+        (vec![moved], CHAT_WENT_ON),
+        (vec![live, elsewhere], CHAT_WENT_ON),
     ] {
         assert_eq!(
             stops_now(
                 &source,
                 Some(std::time::SystemTime::now()),
-                vec![(ClientRequest::ChatList, listed(vec![chat]))]
+                vec![(ClientRequest::ChatList, listed(chats))]
             ),
             Err(ChatCloseConnectError::Refused(reason.into()))
         );
@@ -781,7 +805,7 @@ fn a_kept_stop_leaves_a_chat_that_got_a_message_since() {
         assert_eq!(
             stops_now(&source, Some(asked_at), reads_chat(&live, snapshot)),
             left_for.map_or_else(
-                || Ok(live.clone()),
+                || Ok(ChatToStop::Here(live.clone())),
                 |reason| Err(ChatCloseConnectError::Refused(reason.into()))
             )
         );
