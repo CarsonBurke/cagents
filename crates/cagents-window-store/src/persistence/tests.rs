@@ -3157,6 +3157,20 @@ fn messages_only_the_reader_sends_are_stored_as_a_draft() {
     assert!(!saved.chat_draft_attachments.contains_key(&chat));
     assert!(!saved.chat_drafts_sending.contains_key(&chat));
 
+    // A new window, copied from this one, has the chat and none of what this
+    // one may still send.
+    let copy = directory.path().join("window/copy.sqlite3");
+    StateStore::copy_snapshot(&path, &copy).unwrap();
+    let copied = StateStore::open(&copy, boot("chat-boot"))
+        .unwrap()
+        .load_workspace(workspace.id, None)
+        .unwrap()
+        .unwrap();
+    assert!(copied.cards.iter().any(|card| card.id == chat));
+    assert!(copied.chat_update_held.is_empty());
+    assert!(copied.chat_drafts.is_empty());
+    assert!(copied.chat_drafts_sending.is_empty());
+
     // An older version sends the draft, and saves what it knows.
     store
         .lock_inner()

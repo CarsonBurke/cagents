@@ -1061,7 +1061,8 @@ impl StateStore {
     /// Copies a live store through SQLite's transactionally consistent VACUUM
     /// snapshot. The source is never startup-reconciled or checkpointed here.
     /// What was typed and not sent stays with the window it was typed in: in
-    /// both, it could be sent from both.
+    /// both, it could be sent from both, and a message still waiting there goes
+    /// by itself, also once it was taken back in the other.
     pub fn copy_snapshot(source: &Path, destination: &Path) -> Result<()> {
         enforce_private_database(source)?;
         let parent = destination
@@ -1083,14 +1084,24 @@ impl StateStore {
                 .to_string_lossy()
                 .as_ref()],
         )?;
-        Connection::open_with_flags(
+        let copy = Connection::open_with_flags(
             crate::secure_file::sqlite_path(temporary.path()),
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?
-        .execute(
+        )?;
+        copy.execute(
             "DELETE FROM metadata WHERE key LIKE ?1",
             [unsent_text_key("%")],
         )?;
+        for field in crate::model::UNSENT_CHAT_FIELDS
+            .into_iter()
+            .chain(["chat_draft_deliveries", "chat_drafts_sending"])
+        {
+            copy.execute(
+                "DELETE FROM metadata WHERE key LIKE 'workspace:%:navigation:' || ?1",
+                [field],
+            )?;
+        }
+        drop(copy);
         temporary.as_file().sync_all()?;
         temporary
             .persist_noclobber(destination)
