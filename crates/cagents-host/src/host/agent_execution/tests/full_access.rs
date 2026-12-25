@@ -919,6 +919,8 @@ fn answer(host: &SharedHost, authority: &Authority, agent: AgentId, id: &str, ac
 }
 
 fn assert_takes_nothing(error: &str) {
+    // True as well of an owner whose approvals can't be read.
+    assert!(error.contains("aren't known to cover"), "{error}");
     assert!(error.contains("no more prompts or answers"), "{error}");
 }
 
@@ -1107,6 +1109,104 @@ fn a_lasting_answer_or_rule_from_another_agent_widens_a_limited_owners_child() {
     }
 }
 
+/// A saved command run on an agent is its owner's prompt like any other. What
+/// another agent let that agent do shows in no mode, and still ends them.
+#[test]
+fn a_limited_owner_runs_no_saved_command_on_an_agent_that_was_given_rules() {
+    use crate::{
+        chat::{Command, PermissionBehavior, PermissionSettingsUpdate},
+        commands::{
+            Accepts, Accounts, Definition, Request, Response, RunError, RunOutcome, RunRequest,
+            Session, Variant,
+        },
+    };
+    if isolated("host::agent_execution::tests::full_access::a_limited_owner_runs_no_saved_command_on_an_agent_that_was_given_rules").is_some() {
+        return;
+    }
+    let (host, request, _path) = fixture();
+    let limited = agent_authority(
+        &host,
+        at_rest(&host, &request, "limited", "default").agent.id,
+    );
+    connect_a_full_agent(&host, &request);
+    let child = started(&host, &request, &limited, "child", "default", "Child");
+    assert_eq!(settled(&host, child.run.id).state, State::Succeeded);
+    let agent = child.agent.id;
+
+    let ask = |authority: &Authority, operation| {
+        let authority = authority.clone();
+        let asked = ClientRequest::Command {
+            authority,
+            operation,
+        };
+        let ServerResponse::Command(response) = process_request(&host, USER, asked).unwrap().0
+        else {
+            panic!("expected a saved command reply");
+        };
+        response
+    };
+    let command = uuid::Uuid::new_v4();
+    let definition = Definition {
+        name: "Go on".into(),
+        description: String::new(),
+        accepts: Accepts::Nothing,
+        prompt: "Go on".into(),
+        input_label: None,
+        variants: vec![Variant {
+            provider: crate::agent::Provider::Claude,
+            model: None,
+            reasoning_effort: None,
+            permission_mode: None,
+        }],
+        accounts: Accounts::Auto,
+        session: Session::Background,
+    };
+    let created = ask(
+        &Authority::default(),
+        Request::Create {
+            request: command,
+            definition,
+        },
+    );
+    assert!(matches!(created, Response::Command(_)), "{created:?}");
+    let run = || {
+        ask(
+            &limited,
+            Request::Run(RunRequest {
+                command,
+                revision: 1,
+                subject: None,
+                input: None,
+                project: None,
+                agent: Some(agent),
+                idempotency_key: uuid::Uuid::new_v4(),
+                account: None,
+            }),
+        )
+    };
+
+    let response = run();
+    let Response::Run(outcome) = response else {
+        panic!("the owner may run it on its own agent: {response:?}");
+    };
+    let RunOutcome::Started(first) = *outcome else {
+        panic!("expected the command to start");
+    };
+    assert_eq!(settled(&host, first.id).state, State::Succeeded);
+
+    let update = PermissionSettingsUpdate::AddRule {
+        behavior: PermissionBehavior::Allow,
+        rule: "Bash(true)".into(),
+    };
+    let command = Command::UpdatePermissionSettings { update };
+    change(&host, FULL, agent, command, Ok(()));
+    let response = run();
+    let Response::Refused(RunError::PermissionDenied(why)) = response else {
+        panic!("the agent takes no more commands from its owner: {response:?}");
+    };
+    assert_takes_nothing(&why);
+}
+
 /// An agent another one widened goes on with what the person, other sessions
 /// and its owner asked of it while that owner is away. Only what the owner asks
 /// next is held to the approvals it then has.
@@ -1114,7 +1214,7 @@ fn a_lasting_answer_or_rule_from_another_agent_widens_a_limited_owners_child() {
 fn a_widened_agent_goes_on_while_its_owner_is_away() {
     use crate::agent_execution::{
         mailbox::{Handoff, Outgoing, To},
-        permission::Ceiling,
+        permission::{Ceiling, Restriction},
     };
     if isolated("host::agent_execution::tests::full_access::a_widened_agent_goes_on_while_its_owner_is_away").is_some() {
         return;
@@ -1130,16 +1230,14 @@ fn a_widened_agent_goes_on_while_its_owner_is_away() {
         .unwrap()
         .note_peer_lineage(peer, lineage, lineage, now())
         .unwrap();
-    let connect = |mode| {
-        let ceiling = Ceiling::confirmed(crate::agent::Provider::Claude, Some(mode));
-        Authority::session(host.peers().issue(LINKED, peer, lineage, ceiling))
-    };
+    let connect = |ceiling| Authority::session(host.peers().issue(LINKED, peer, lineage, ceiling));
+    let in_mode = |mode| Ceiling::confirmed(crate::agent::Provider::Claude, Some(mode));
     let succeeds = |run| {
         let run = settled(&host, run);
         assert_eq!(run.state, State::Succeeded, "{run:?}");
     };
 
-    let owner = connect("default");
+    let owner = connect(in_mode("default"));
     let child = started(
         &host,
         &request,
@@ -1175,9 +1273,12 @@ fn a_widened_agent_goes_on_while_its_owner_is_away() {
     };
     succeeds(run);
 
-    let error = follow_up(&host, &connect("default"), agent, "limited").unwrap_err();
-    assert_takes_nothing(&format!("{error:?}"));
-    let full = connect("bypassPermissions");
+    let sandboxed = in_mode("bypassPermissions").restricted(Restriction::Sandbox);
+    for (ceiling, key) in [(in_mode("default"), "limited"), (sandboxed, "sandboxed")] {
+        let error = follow_up(&host, &connect(ceiling), agent, key).unwrap_err();
+        assert_takes_nothing(&format!("{error:?}"));
+    }
+    let full = connect(in_mode("bypassPermissions"));
     succeeds(follow_up(&host, &full, agent, "full").unwrap().run.id);
     host.peers().lapse_now(LINKED);
     let person = Authority::default();

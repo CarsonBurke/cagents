@@ -485,6 +485,8 @@ pub(super) fn accept(
             &origin,
             id,
         )?;
+        // Its mode, checked below, doesn't show the rules it was given.
+        agent_execution::refuse_widened(host, authority, id).map_err(RunError::PermissionDenied)?;
         let (route, constraints) =
             existing_destination(host, &definition, &agent, ceiling.as_ref())?;
         existing_ceilings = constraints;

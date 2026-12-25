@@ -56,14 +56,15 @@ pub(in crate::host) fn operator(
 }
 
 /// Why an agent that another agent gave more than its owner may have takes
-/// nothing from that owner.
-const WIDENED: &str = "An agent with Full approvals gave this agent approvals that yours don't cover, so it takes no more prompts or answers from you. Start another with `cagents agent spawn`, or ask the person to choose this one's permission mode in its pane, which lets you go on with it";
+/// nothing from that owner. The owner also reads it where its own approvals
+/// can't be told, so it doesn't say which of the two are wider.
+const WIDENED: &str = "An agent with Full approvals gave this agent approvals that yours aren't known to cover, so it takes no more prompts or answers from you. Start another with `cagents agent spawn`, or ask the person to choose this one's permission mode in its pane, which lets you go on with it";
 
 /// Refuses `authority` a prompt or an answer to the agent `id` where another
 /// agent gave that one more than the session asking may have now. Nothing
 /// limits the person. What the agent has waiting stays as it is. The caller
 /// holds neither the host's nor the registry's lock.
-pub(super) fn refuse_widened(
+pub(in crate::host) fn refuse_widened(
     host: &SharedHost,
     authority: &Authority,
     id: AgentId,

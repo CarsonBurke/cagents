@@ -53,7 +53,7 @@ pub(super) use transcript::{Conversation, Rollouts, conversation, conversation_i
 pub(super) mod working_directory;
 pub(super) use ownership::{
     AutomationRelease, Reconciliation, cancel_agent_run_under_control, interactive_unless,
-    reconcile_agent_run_under_control, take_over,
+    reconcile_agent_run_under_control, refuse_widened, take_over,
 };
 #[cfg(test)]
 pub(super) use ownership::{cancel_agent_run, interactive, reconcile_agent_run};
