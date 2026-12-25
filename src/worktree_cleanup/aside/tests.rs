@@ -486,6 +486,64 @@ fn a_worktree_that_was_being_made_goes_unless_it_is_whole() {
     }
 }
 
+/// It was whole when the daemon stopped, but something is in its place now.
+#[test]
+fn a_whole_worktree_waits_until_its_place_is_free() {
+    isolated!("a_whole_worktree_waits_until_its_place_is_free");
+    let fixture = Fixture::new();
+    let made = fixture.repository.join("made");
+    let mut removal = fixture.attempt(&made);
+    fixture.make(removal.reason().trim_end());
+    removal.adopt().unwrap();
+    removal.take_unused(&made).unwrap();
+    let (id, aside) = (removal.id, removal.aside());
+    fs::write(aside.join("notes.txt"), "all").unwrap();
+    removal.undecide().unwrap();
+    drop(removal);
+
+    fs::write(&made, "mine").unwrap();
+    resume(&fixture.common, id).unwrap_err();
+    assert_eq!(fs::read_to_string(&made).unwrap(), "mine");
+    fs::remove_file(&made).unwrap();
+    fs::create_dir(&made).unwrap();
+    fs::write(made.join("mine"), "mine").unwrap();
+    resume(&fixture.common, id).unwrap_err();
+    assert_eq!(fs::read_to_string(made.join("mine")).unwrap(), "mine");
+    assert_eq!(fs::read_to_string(aside.join("notes.txt")).unwrap(), "all");
+
+    fs::remove_dir_all(&made).unwrap();
+    resume(&fixture.common, id).unwrap();
+    assert_eq!(fs::read_to_string(made.join("notes.txt")).unwrap(), "all");
+    assert!(!fixture.common.join("worktrees/made/locked").exists());
+    assert!(fixture.settled());
+}
+
+#[test]
+fn taking_back_a_worktree_can_be_cut_short_too() {
+    isolated!("taking_back_a_worktree_can_be_cut_short_too");
+    let fixture = Fixture::new();
+    let made = fixture.repository.join("made");
+    for files_moved in [false, true] {
+        let mut removal = fixture.attempt(&made);
+        fixture.make(removal.reason().trim_end());
+        removal.adopt().unwrap();
+        removal.take_unused(&made).unwrap();
+        fs::write(removal.aside().join("notes.txt"), "some").unwrap();
+        fs::rename(removal.admin(), removal.stored_admin()).unwrap();
+        if files_moved {
+            fs::rename(removal.aside(), removal.stored()).unwrap();
+        }
+        drop(removal);
+        // Someone may have the place by now.
+        fs::create_dir(&made).unwrap();
+        fs::write(made.join("mine"), "mine").unwrap();
+        fixture.recover();
+        assert_eq!(fs::read_to_string(made.join("mine")).unwrap(), "mine");
+        assert!(!fixture.git(&["worktree", "list"]).contains("/made "));
+        fs::remove_dir_all(&made).unwrap();
+    }
+}
+
 #[test]
 fn a_worktree_someone_already_uses_stays_as_it_is() {
     isolated!("a_worktree_someone_already_uses_stays_as_it_is");
