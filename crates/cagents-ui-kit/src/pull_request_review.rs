@@ -532,6 +532,11 @@ pub enum Effect {
     /// control that opened it, to the diff while there is none, or to Review
     /// where no diff is on screen, unless it has gone somewhere else by then.
     ReturnKeyboard(Option<widget::Id>),
+    /// An answer from GitHub took away the control the person had pressed. The
+    /// keyboard goes to this one, or to the diff while there is none, if nothing
+    /// has it. The person may be reading something else by now, so nothing
+    /// scrolls.
+    CatchKeyboard(Option<widget::Id>),
     /// Descriptions are to be shown with every section open, or folded, from
     /// now on.
     DescriptionsOpen(bool),
@@ -1725,8 +1730,9 @@ pub struct AppliedRepositoryEffects {
     pub ask_agent: Option<AgentAsk>,
     /// What was refused that the review may not show, if anything (last wins).
     pub refused: Option<String>,
-    /// Gives the keyboard to a comment that waited for its changes, for the
-    /// shell to run unless the person is in another pane by now.
+    /// Gives the keyboard to a comment that waited for its changes, or to
+    /// what an answer from GitHub left it, for the shell to run unless the
+    /// person is in another pane by now.
     pub focus: ActionTask,
 }
 
@@ -1734,8 +1740,9 @@ impl State {
     /// Drains all accumulated [`Effect`]s, applies the repository-runtime
     /// effects (`OpenFile`, `NextChange`, `PreviousChange`, `CloseFile`,
     /// `RevealFileDiscussion`, `RevealLineDiscussion`, `RevealLine`,
-    /// `ReturnKeyboard`) directly to `runtime`, and returns the remaining
-    /// shell-level actions (URLs, checkout, selection persistence).
+    /// `ReturnKeyboard`, `CatchKeyboard`) directly to `runtime`, and returns
+    /// the remaining shell-level actions (URLs, checkout, selection
+    /// persistence).
     ///
     /// Shared by both `cagents-ui` and `ceditor` so review-to-diff routing stays
     /// identical across shells.
@@ -1807,6 +1814,14 @@ impl State {
                         crate::ui_controls::keep_keyboard(opener, fallback)
                             .chain(crate::interaction::reveal_focused()),
                     );
+                }
+                Effect::CatchKeyboard(control) => {
+                    if let Some(control) = control
+                        .or_else(|| runtime.diff_focus_target(card))
+                        .filter(|control| self.catches_keyboard(control))
+                    {
+                        applied.focus = crate::workspace_widget::focus_if_unheld(control);
+                    }
                 }
                 Effect::OpenUrl(url) => applied.open_urls.push(url),
                 Effect::Checkout(target) => applied.checkout = Some(target),
@@ -1902,7 +1917,7 @@ impl State {
             self.notice = Some(why.into());
         }
         let mut applied = self.apply_repository_effects(card, runtime);
-        applied.focus = self.changes_read(runtime);
+        applied.focus = ActionTask::batch([applied.focus, self.changes_read(card, runtime)]);
         (task, applied)
     }
 
@@ -2306,7 +2321,7 @@ impl State {
                     }
                     Err(message) => {
                         self.pages.hidden_reread = false;
-                        self.pending_still_unread(&message);
+                        self.discussion_unread(&message);
                         if self.target.as_ref().is_some_and(|target| {
                             self.api
                                 .polling_rate_limit(&target.repository.authority())
@@ -3126,7 +3141,7 @@ impl State {
                 self.review_catch_up_due = None;
                 self.last_refresh = Some(now);
                 self.pages.hidden_reread = false;
-                self.pending_still_unread(TIMED_OUT);
+                self.discussion_unread(TIMED_OUT);
                 if self.load == LoadState::Loading {
                     self.load = LoadState::Failed(TIMED_OUT.into());
                 } else {
@@ -3572,6 +3587,7 @@ impl State {
         self.landing = None;
         self.mark_wait.end();
         self.discussion.focus_waits = false;
+        self.discussion.focus_failed = false;
         self.selected = Some(path);
         if matches!(
             self.notice.as_deref(),
