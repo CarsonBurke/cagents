@@ -1069,7 +1069,8 @@ mod tests {
             fast_timeout,
             |line| notices.push(line.to_owned()),
         )
-        .unwrap_err();
+        .err()
+        .expect("missing service should fail");
         assert_eq!(missing.kind, "daemon_connection");
         assert_eq!(
             missing.message,
@@ -1098,7 +1099,8 @@ mod tests {
                 )
             },
         )
-        .unwrap_err();
+        .err()
+        .expect("undecided service should fail");
         assert_eq!(unchanged.kind, "update");
         assert_eq!(unchanged.message, stayed.message);
 
@@ -1114,7 +1116,8 @@ mod tests {
                 |_| (),
             )
         })
-        .unwrap_err();
+        .err()
+        .expect("legacy service should fail");
         assert_eq!(legacy.kind, "unsupported");
         assert_eq!(
             legacy.message,
