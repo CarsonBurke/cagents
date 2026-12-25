@@ -45,7 +45,7 @@ pub const MAX_IMAGE_PIXELS: u64 = 64 * 1024 * 1024;
 pub(crate) const MAX_IMAGE_DECODE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Maximum SVG source size accepted by the safe native previewer.
-const MAX_SVG_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_SVG_BYTES: usize = 2 * 1024 * 1024;
 
 /// Tile edge length used to partition large images into GPU-safe textures.
 ///
@@ -295,6 +295,9 @@ pub enum FileIoError {
     /// known of the file.
     #[error("{0}")]
     DeviceLost(String),
+    /// The file's permissions let nobody write it, and the save asked first.
+    #[error("The file is read-only, so your text was not saved.")]
+    WriteProtected,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
