@@ -964,6 +964,29 @@ fn a_waiting_conversation_reads_its_accounts_again() {
     }
 }
 
+/// An account its saved history can't go to has no room for it, however much
+/// that has. It isn't tried over and over, and the conversation goes on where
+/// it is.
+#[test]
+fn a_conversation_waits_where_its_history_can_not_go() {
+    if isolated("host::agent_execution::continuation::tests::a_conversation_waits_where_its_history_can_not_go").is_some() {
+        return;
+    }
+    let chat = Limited::held("1", |accounts, _| {
+        accounts.keep(&accounts.other, UsageStatus::Limited, 1.0);
+    });
+    chat.run_out();
+    chat.settled();
+    let other = chat.accounts.other.id();
+    chat.change_wait(|wait| wait.waits_for.as_mut().unwrap().closed = vec![other]);
+    chat.accounts
+        .keep(&chat.accounts.other, UsageStatus::Ok, 0.0);
+    chat.assert_rests();
+    chat.assert_stays(1);
+    chat.account_is_back();
+    chat.assert_goes_on_where_it_is();
+}
+
 /// One whose account someone chose waits for that one, whatever room another
 /// has, and goes on there once.
 #[test]

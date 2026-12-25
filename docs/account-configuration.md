@@ -376,7 +376,11 @@ work, also prevents it: the message stays unsent, and the chat names
 the subagent to stop first, from its row in the inspector's Agents section or
 its transcript's header. A failed or partially executed turn is never replayed.
 Missing, divergent or unsupported history pauses the switch and preserves the
-unsent message and original saved chat. Omp handles its own account
+unsent message and original saved chat. A Codex chat moves only when all of it is
+in one plain rollout. One that went back to an earlier message in Codex, was
+branched from another, or was compressed or archived by Codex stays on its
+account and says why, and so does one the other account keeps in a different
+file. At a usage limit such a chat waits for its own account's reset. Omp handles its own account
 rotation. Shell terminals retain their launch homes for their lifetime.
 
 A Claude chat takes along the directory Claude keeps beside its

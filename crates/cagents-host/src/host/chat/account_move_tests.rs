@@ -297,6 +297,41 @@ done
         }
     }
 
+    /// The same for a Codex conversation, whose rollout starts with `meta`
+    /// besides naming the thread.
+    fn of_codex(meta: Value) -> Self {
+        let mut chat = Self::new(false);
+        for (session, home) in [
+            (&mut chat.source, &chat.original_home),
+            (&mut chat.replacement, &chat.alternate_home),
+        ] {
+            session.id = TerminalId::new();
+            session.launch.provider = Provider::Codex;
+            let environment = &mut session.launch.recipe.environment;
+            environment.remove("CLAUDE_CONFIG_DIR");
+            environment.insert("CODEX_HOME".into(), home.to_str().unwrap().into());
+        }
+        let history = PathBuf::from("sessions/2026/12/20")
+            .join(format!("rollout-2026-12-20T10-00-00-{CONVERSATION}.jsonl"));
+        chat.transcript = chat.original_home.join(&history);
+        chat.moved = chat.alternate_home.join(&history);
+        let mut payload = json!({"id": CONVERSATION, "history_mode": "paginated"});
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(meta.as_object().unwrap().clone());
+        std::fs::create_dir_all(chat.transcript.parent().unwrap()).unwrap();
+        std::fs::write(
+            &chat.transcript,
+            format!("{}\n", json!({"type": "session_meta", "payload": payload})),
+        )
+        .unwrap();
+        chat.handle = open(&chat.host, &chat.source, None);
+        chat._kept.0 = CloseOnDrop(chat.handle.clone());
+        chat.generation = chat.handle.snapshot(None).unwrap().generation;
+        chat
+    }
+
     fn request(&self) -> ClientRequest {
         ClientRequest::ChatRecoverAccount {
             source: self.source.clone(),
@@ -793,6 +828,32 @@ fn a_change_just_before_the_close_leaves_the_original_to_be_asked_again() {
     let (response, steps) = chat.run(|_| {});
     assert_eq!(steps, STEPS);
     chat.assert_moved(response);
+}
+
+/// Codex would go on without what another file holds and say nothing, so the
+/// move is refused while the original still runs.
+#[test]
+fn a_move_leaves_a_codex_conversation_whose_history_is_not_all_in_one_file() {
+    let whole = AccountMove::of_codex(json!({}));
+    let revision = whole.transcript.with_file_name(format!(
+        "rollout-2026-12-20T11-00-00-{CONVERSATION}_{}.jsonl",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::copy(&whole.transcript, revision).unwrap();
+    let branch = AccountMove::of_codex(json!({"history_base": {
+        "thread_id": uuid::Uuid::new_v4(), "end_ordinal_exclusive": 2, "end_byte_offset": 100
+    }}));
+    for chat in [whole, branch] {
+        let (response, steps) = chat.run(|_| {});
+        assert_eq!(steps, [Reached::Staging]);
+        let refused = response.unwrap_err();
+        assert_eq!(refused.code, ProtocolErrorCode::NotAdmitted, "{refused:?}");
+        assert!(
+            refused.message.contains("stays on its original account"),
+            "{refused:?}"
+        );
+        chat.assert_untouched();
+    }
 }
 
 /// Two windows can ask for the same move.

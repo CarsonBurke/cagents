@@ -16,7 +16,7 @@ const STATE_DB: &str = "state_5.sqlite";
 const METADATA_LIMIT: u64 = 1024 * 1024;
 
 // Codex appends an underscore and the immutable rollout ID on revert.
-pub(super) fn identity(path: &Path) -> Option<(Uuid, bool)> {
+pub(in crate::account::handoff) fn identity(path: &Path) -> Option<(Uuid, bool)> {
     let plain = plain_sibling(path);
     let stem = plain.file_stem()?.to_str()?.strip_prefix("rollout-")?;
     if plain.extension()? != "jsonl" {
@@ -39,7 +39,7 @@ pub(super) fn identity(path: &Path) -> Option<(Uuid, bool)> {
     Some((Uuid::parse_str(&id).ok()?, false))
 }
 
-pub(super) fn plain_sibling(path: &Path) -> PathBuf {
+pub(in crate::account::handoff) fn plain_sibling(path: &Path) -> PathBuf {
     match path
         .file_name()
         .and_then(|name| name.to_str())
@@ -65,7 +65,7 @@ enum HistoryMode {
     Paginated,
 }
 
-pub(super) fn check_metadata(path: &Path, id: Uuid) -> Result<(), String> {
+pub(in crate::account::handoff) fn check_metadata(path: &Path, id: Uuid) -> Result<(), String> {
     let file = open_transcript(path).map_err(|error| error.to_string())?;
     require_regular(&file).map_err(|error| error.to_string())?;
     if path.extension().is_some_and(|ext| ext == "zst") {

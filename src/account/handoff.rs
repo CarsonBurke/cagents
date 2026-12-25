@@ -151,8 +151,25 @@ fn still_named(parent: &fs_safety::Root, name: &OsStr, expected: (u64, u64)) -> 
         .is_ok_and(|named| named.is_file() && identity(&named) == expected)
 }
 
-/// The source transcript and its place under the alternate account's home.
-fn locate(source: &Session, replacement: &Session) -> Result<(PathBuf, PathBuf), String> {
+/// Why the saved history of `source`, where that can be read, can't go on
+/// under `replacement`'s account. That doesn't change by trying again, unlike
+/// what else [`stage`] refuses for.
+pub fn stays(source: &Session, replacement: &Session) -> Option<String> {
+    if source.launch.provider != Provider::Codex {
+        return None;
+    }
+    let (id, original, target) = homes(source, replacement).ok()?;
+    rollouts::whole(&original, &target, id)
+        .map_err(rollouts::stays)
+        .err()
+}
+
+/// The conversation's identity and its account's home, with links resolved,
+/// and the alternate account's home.
+fn homes<'a>(
+    source: &'a Session,
+    replacement: &Session,
+) -> Result<(&'a str, PathBuf, PathBuf), String> {
     let provider = source.launch.provider;
     let id = source
         .launch
@@ -172,12 +189,23 @@ fn locate(source: &Session, replacement: &Session) -> Result<(PathBuf, PathBuf),
         return Err("Account switching needs absolute provider home paths".into());
     }
     let original = original.canonicalize().map_err(|error| error.to_string())?;
-    let path = match provider {
+    Ok((id, original, target))
+}
+
+/// The source transcript and its place under the alternate account's home.
+fn locate(source: &Session, replacement: &Session) -> Result<(PathBuf, PathBuf), String> {
+    let (id, original, target) = homes(source, replacement)?;
+    let path = match source.launch.provider {
         Provider::Claude => {
             crate::agent::claude_transcript(&original, &source.launch.recipe.working_directory, id)?
         }
-        Provider::Codex => crate::agent::codex_rollout(&original, id)
-            .map_err(|error| format!("{error}; the conversation stays on its original account"))?,
+        Provider::Codex => original.join(
+            rollouts::whole(&original, &target, id)
+                .and_then(|rollout| {
+                    rollout.ok_or_else(|| "The Codex thread's rollout is missing".into())
+                })
+                .map_err(rollouts::stays)?,
+        ),
         Provider::Omp => return Err("Omp manages its own account rotation".into()),
         Provider::Muse => return Err("Muse uses its system sign-in".into()),
         Provider::Antigravity => {
@@ -648,6 +676,7 @@ fn verify_publication(
     })
 }
 
+mod rollouts;
 mod sidecar;
 use sidecar::Sidecar;
 mod sweep;
