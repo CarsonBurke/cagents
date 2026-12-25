@@ -47,12 +47,13 @@ pub enum AgentCommand {
         /// to the one containing the agent's directory.
         #[arg(long, visible_alias = "project")]
         repository: Option<PathBuf>,
-        /// The agent's working directory; defaults to the --project path, or
-        /// else the current directory.
+        /// The agent's working directory; defaults to --channel's worktree if
+        /// it has one, else the --project path or the current directory.
         #[arg(long)]
         directory: Option<PathBuf>,
         /// Place the agent in this channel, by its title, its ID or at least
-        /// four characters of that; the default is below.
+        /// four characters of that; a channel bound to a worktree starts there
+        /// unless --directory names another. The default is below.
         #[arg(long)]
         channel: Option<Handle<ChannelId>>,
         /// Place the agent among the panes of the project's folder or of
@@ -110,9 +111,9 @@ pub enum AgentCommand {
         /// whole run ID: `wait AGENT` follows the last waiting run.
         #[arg(long)]
         interrupt: bool,
-        /// After inspecting the chat, acknowledge the uncertain outcome
-        /// of its interrupted run and start a new run. Takes the run's ID, or
-        /// at least four characters of it, as `agent list` shows it.
+        /// Go on only if this is the run that was interrupted. Without it, the
+        /// prompt goes on from whichever run was. Takes the run's ID, or at
+        /// least four characters of it, as `agent list` shows it.
         #[arg(long, value_name = "RUN", conflicts_with = "interrupt", value_parser = parse_run_prefix)]
         acknowledge_interrupted: Option<String>,
         #[command(flatten)]
@@ -122,11 +123,11 @@ pub enum AgentCommand {
         #[command(flatten)]
         show: ShowArgs,
     },
-    /// Read an agent and its latest run.
+    /// Read agents, each with its latest run.
     #[command(after_help = ANY_AGENT)]
     Status {
-        #[arg(help = ANY_HANDLE)]
-        agent: String,
+        #[arg(help = ANY_HANDLE, value_name = "AGENT", required = true)]
+        agents: Vec<String>,
         #[command(flatten)]
         show: ShowArgs,
     },
@@ -225,7 +226,7 @@ pub enum AgentCommand {
         )]
         #[arg(value_name = "AGENT")]
         agents: Vec<String>,
-        /// Close your open agents whose interrupted runs still hold a slot.
+        /// Close your open agents whose interrupted runs nobody has continued.
         #[arg(long)]
         interrupted: bool,
     },

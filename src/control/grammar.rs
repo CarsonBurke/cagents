@@ -372,7 +372,7 @@ pub enum TopCommand {
         after_help = "A busy chat compacts after its turn and any queued follow-ups. Submitted means the background service handed off the command. Use --wait to report provider-confirmed outcomes. A wait timeout leaves requests queued or running."
     )]
     Compact(compact::CompactArgs),
-    /// See who holds a pull request; list, pin, comment on or remove this project's worktrees and branches in progress.
+    /// See who holds a pull request; list, pin, comment on, merge or remove this project's worktrees and branches in progress.
     #[command(
         after_help = "`cagents work show 123` says how pull request 123 stands and which chat holds it. Alone, `cagents work` lists this project's cards, newest activity first, and takes the list options above."
     )]
@@ -601,6 +601,10 @@ pub enum DaemonCommand {
         /// over this one session, in cagents' own frames.
         #[arg(long, conflicts_with_all = ["mobile", "pair"])]
         multiplex: bool,
+        /// Go on with a session that another version of cagents served, which
+        /// this descriptor tells of.
+        #[arg(long, hide = true, value_name = "DESCRIPTOR", requires = "multiplex", value_parser = clap::value_parser!(i32).range(2..))]
+        carry: Option<i32>,
     },
     /// Start the background service if it is not already running.
     #[cfg_attr(
@@ -1320,6 +1324,31 @@ mod tests {
             } if timeout == 0.5
         ));
         Cli::command().debug_assert();
+    }
+
+    /// Every later version is started this way by this one, so it stays.
+    #[test]
+    fn a_bridge_is_told_which_session_to_go_on_with() {
+        let bridge = |arguments: &[&str]| {
+            Cli::try_parse_from(["cagents", "daemon", "bridge"].iter().chain(arguments)).map(
+                |cli| match cli.command {
+                    TopCommand::Daemon {
+                        command: DaemonCommand::Bridge { carry, .. },
+                    } => carry,
+                    _ => panic!("expected a bridge"),
+                },
+            )
+        };
+        assert_eq!(bridge(&["--multiplex"]).unwrap(), None);
+        assert_eq!(bridge(&["--multiplex", "--carry", "2"]).unwrap(), Some(2));
+        for refused in [
+            &["--carry", "7"][..],
+            &["--multiplex", "--carry", "1"],
+            &["--multiplex", "--carry", "-1"],
+            &["--multiplex", "--carry"],
+        ] {
+            assert!(bridge(refused).is_err(), "{refused:?}");
+        }
     }
 
     #[test]

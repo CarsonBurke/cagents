@@ -1922,3 +1922,94 @@ fn a_merged_worktree_back_in_an_earlier_state_says_so_without_a_new_alert() {
     assert_eq!(notice.id, second.id);
     assert!(notice.acknowledged);
 }
+
+#[test]
+fn only_what_was_recorded_lately_is_news() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut journal = Journal::open(&directory.path().join("attention.sqlite3")).unwrap();
+    let mut record = |key: &str| {
+        let notice = journal
+            .record(event(TerminalId::new(), key), false)
+            .unwrap()
+            .unwrap();
+        (notice.id, journal.latest_ordinal().unwrap())
+    };
+    let (first, oldest) = record("first");
+    let (second, old) = record("second");
+    let (third, last) = record("third");
+    assert!(is_news(third));
+    assert_eq!(journal.old_through(0).unwrap(), 0);
+
+    let then = SystemTime::now().duration_since(UNIX_EPOCH).unwrap() - NEWS * 2;
+    let hours_ago =
+        uuid::Builder::from_unix_timestamp_millis(then.as_millis() as u64, &[7; 10]).into_uuid();
+    // What an earlier release recorded doesn't say when.
+    let unknown = Uuid::new_v4();
+    for (id, was, through) in [(hours_ago, first, oldest), (unknown, second, old)] {
+        journal
+            .0
+            .execute(
+                "UPDATE attention_notices SET id = ?1 WHERE id = ?2",
+                [id.to_string(), was.to_string()],
+            )
+            .unwrap();
+        assert!(!is_news(id));
+        assert_eq!(journal.old_through(0).unwrap(), through);
+    }
+    assert_eq!(journal.old_through(last).unwrap(), last);
+}
+
+#[test]
+fn a_reader_goes_on_with_the_journal_that_replaced_the_one_it_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("attention.sqlite3");
+    let repaired = directory.path().join("repaired.sqlite3");
+    let mut reader = Reader::default();
+    assert!(reader.at(&path).is_err());
+    let damaged = Journal::open(&path).unwrap();
+    assert_eq!(reader.at(&path).unwrap().latest_ordinal().unwrap(), 0);
+    drop(damaged);
+
+    let mut journal = Journal::open(&repaired).unwrap();
+    journal
+        .record(event(TerminalId::new(), "after the repair"), false)
+        .unwrap();
+    drop(journal);
+    // As the broker replaces a damaged one.
+    for log in ["attention.sqlite3-wal", "attention.sqlite3-shm"] {
+        let _ = std::fs::remove_file(directory.path().join(log));
+    }
+    std::fs::rename(&repaired, &path).unwrap();
+    assert_eq!(reader.at(&path).unwrap().latest_ordinal().unwrap(), 1);
+}
+
+#[test]
+fn a_devices_toasts_are_known_after_reopening_until_they_are_gone() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("attention.sqlite3");
+    let (gone, left) = (Uuid::new_v4(), Uuid::new_v4());
+    let mut journal = Journal::open(&path).unwrap();
+    journal.remember_device_toasts([gone, left]).unwrap();
+    journal.remember_device_toasts([left]).unwrap();
+    journal.forget_device_toast(gone).unwrap();
+    drop(journal);
+    let journal = Journal::open(&path).unwrap();
+    assert_eq!(journal.device_toasts(), Ok(BTreeSet::from([left])));
+}
+
+#[test]
+fn a_request_still_unread_after_many_turns_is_known_as_told() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut journal = Journal::open(&directory.path().join("attention.sqlite3")).unwrap();
+    let session = TerminalId::new();
+    let mut asks = event(session, "saved-request:one");
+    asks.evidence.kind = Kind::Waiting;
+    let asked = journal.record(asks.clone(), false).unwrap().unwrap();
+    for turn in 0..KEYS_PER_SESSION {
+        journal
+            .record(event(session, &format!("turn {turn}")), false)
+            .unwrap();
+    }
+    assert_eq!(journal.list().unwrap()[0].id, asked.id);
+    assert_eq!(journal.has_told(&[session], &asks.evidence), Ok(true));
+}

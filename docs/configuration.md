@@ -101,7 +101,7 @@ trust: one cagents can't read is only in the copy. To go back, copy the file you
 over `settings.toml`. cagents does not delete these copies. In a window that
 works with another computer, the reset leaves which projects chats trust as it
 is, on both computers. If this computer's file can't say which, its chats then
-ask first, except in projects you trusted in the provider. Projects stay off
+ask first, except in projects you trusted in the agent itself. Projects stay off
 where cagents still finds a no, or an answer it can't read.
 
 ### Example
@@ -154,7 +154,7 @@ provider_cli_storage_limit_mib = 8192
 work_stale_after_days = 7
 candidates_enabled = true
 terminal_keeps_shell_keys = true
-shortcut_defaults_revision = 11
+shortcut_defaults_revision = 12
 preference_defaults_revision = 5
 
 [keyboard_shortcuts]
@@ -183,8 +183,8 @@ review_toggle_viewed = ["Alt+V"]
 review_next_file = ["Alt+Down"]
 review_previous_file = ["Alt+Up"]
 review_next_unviewed = ["Alt+Shift+Down"]
-review_next_change = ["Alt+J"]
-review_previous_change = ["Alt+K"]
+review_next_change = ["Alt+J", "F7"]
+review_previous_change = ["Alt+K", "Shift+F7"]
 toggle_tab_focus = ["Ctrl+Shift+M"]
 next_decision = ["Alt+Shift+A"]
 end_chat = []
@@ -292,8 +292,8 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `resume_sessions_after_reboot` | boolean | `false` | After this computer restarts, the first daemon to run, at boot or the first time the app or a `cagents` command starts it, reopens every stopped chat and agent that an earlier boot ran, as `cagents resume --all` would, without waiting for a window; that includes ones already stopped before the restart. Each waits idle for its next message, except agents cut off while they worked, which go on by themselves whether this is on or off ([Results and retries](agent-execution.md#results-and-retries)). One that cannot resume, such as one whose provider's sign-in needs attention, gets a **Did not resume when this computer started** notification naming `cagents resume ID`; the ones it leaves untried, such as chats paired with their provider's terminal, share one. Both follow the **An agent fails or is stopped** notification setting. `cagents resume` lists the ones still stopped, and counts those only the app can resume, which is how to see them on a computer with no window; the app resumes each. Once it has run, a daemon restarted within the same boot, as by an update, reopens no other chats by itself; one held back for recovery, or interrupted, leaves it to the next daemon of that boot. Agent apps in terminals, such as Claude Code, aren't reopened. Turn on **Reopen chats and agents** under **Settings → Closing & restarting → When this computer restarts** for the computer the window runs on, or with `cagents daemon boot enable --resume-sessions` (`--no-resume-sessions` turns it off) on the computer it applies to, for example over SSH; the daemon reads it from this file. See [Resume a saved chat](user-guide.md#resume-a-saved-chat) |
 | `send_problems_back` | boolean | `true` | When a pull request of work you handed over conflicts with its base branch, fails a check or is refused by a reviewer, tells its agent, which carries on and counts against your usage limit; see [Problems go back to the agent](user-guide.md#problems-go-back-to-the-agent). Set it under **Settings → Projects → Pull requests** for the computer the window runs on; the daemon reads it from this file |
 | `credit_cagents_in_commits` | boolean | `false` | Has agents credit cagents as co-author of the commits they make |
-| `trust_projects_in_chats` | boolean | `true` | Trusts the projects you added to cagents, and their worktrees, in chats, so Claude Code, Codex and Muse use the permission rules, tools and settings the project brings. When `false`, a chat asks before it starts in a project that brings any. Terminals always show the provider's own question. Set it under **Settings → Projects → Trust**, which in a device's window changes it on that device; the daemon reads it from this file. See [Trust a project in chats](user-guide.md#trust-a-project-in-chats) |
-| `project_trust` | table | empty | Your answer for each project you were asked about or switched on or off, by the path cagents keeps it under, or for a folder that can't be confirmed to belong to one, by its own path: `true` trusts it in chats, `false` doesn't. An answer applies whether `trust_projects_in_chats` is on or off. `false` also comes before a yes in the provider itself, and counts for everything in the folder that has no `true` of its own; see [Turn a project off](user-guide.md#turn-a-project-off); with `true`, what you answered there stands. If the file can't be read, every project counts as `false`. Change one under **Settings → Projects → Trust**, which in a device's window changes it on that device |
+| `trust_projects_in_chats` | boolean | `true` | Trusts the projects you added to cagents, and their worktrees, in chats, so Claude Code, Codex and Muse use the permission rules, tools and settings the project brings. When `false`, a chat asks before it starts in a project that brings any. Terminals always show the agent's own question. Set it under **Settings → Projects → Trust**, which in a device's window changes it on that device; the daemon reads it from this file. See [Trust a project in chats](user-guide.md#trust-a-project-in-chats) |
+| `project_trust` | table | empty | Your answer for each project you were asked about or switched on or off, by the path cagents keeps it under, or for a folder that can't be confirmed to belong to one, by its own path: `true` trusts it in chats, `false` doesn't. An answer applies whether `trust_projects_in_chats` is on or off. `false` also comes before a yes in the agent itself, and counts for everything in the folder that has no `true` of its own; see [Turn a project off](user-guide.md#turn-a-project-off); with `true`, what you answered there stands. If the file can't be read, every project counts as `false`. Change one under **Settings → Projects → Trust**, which in a device's window changes it on that device |
 | `work_stale_after_days` | integer | `7` | Days without a commit, a file change, agent activity or a change to its pull request after which a [Work board](user-guide.md#work-board) card moves to **Stale**. Between 1 and 365; set it under **Settings → Projects → Work**. The daemon reads it from this file too |
 | `delete_finished_worktrees` | boolean | `false` | On Linux, deletes a worktree a day after its pull request merged if it holds no unsaved work and nothing in cagents uses it, and keeps its branch; see [Delete finished worktrees by themselves](user-guide.md#delete-finished-worktrees-by-themselves). Set it under **Settings → Projects → Work** for the computer the window runs on; the daemon reads it from this file |
 | `candidates_enabled` | boolean | `true` | Offers [candidates](user-guide.md#candidates), your open pull requests and branches in progress as one list to go through. When `false`, the window removes the Candidates view, its header button, its links on worktrees and pull request chats, the **Open candidates** palette entry and shortcut, and stops reading candidates from the daemon. The `open_candidates` chords then go to any other action you bind them to, and come back when candidates are turned on if they are still free. The `cagents candidates` commands still work. Set it under **Settings → Projects → Work** |
@@ -306,7 +306,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `lsp_idle_timeout_seconds` | integer | `600` | Idle language-server lifetime after its final document closes (1 second to 7 days) |
 | `lsp_max_sessions` | integer | `8` | Global language-server limit (1–64); idle servers are evicted in least recently used order, active documents are preserved |
 | `language_servers` | array of tables | built-in list | See [Language servers](#language-servers). An empty list turns off language servers |
-| `shortcut_defaults_revision` | integer | `11` | The revision of the built-in shortcut defaults the file's `[keyboard_shortcuts]` has been upgraded to. Written by cagents; a file without it is treated as revision `1`. See [Upgrading older settings files](#upgrading-older-settings-files) |
+| `shortcut_defaults_revision` | integer | `12` | The revision of the built-in shortcut defaults the file's `[keyboard_shortcuts]` has been upgraded to. Written by cagents; a file without it is treated as revision `1`. See [Upgrading older settings files](#upgrading-older-settings-files) |
 | `palette_recents` | array of strings | `[]` | What was last run from the command palette. Written by cagents |
 | `preference_defaults_revision` | integer | `5` | The revision of the built-in preference defaults the file has been upgraded to. Written by cagents; a file without it is treated as revision `1`. See [Upgrading older settings files](#upgrading-older-settings-files) |
 | `keyboard_shortcuts.*` | array of strings | shown above | See [Keyboard shortcuts](#keyboard-shortcuts) |
@@ -380,7 +380,7 @@ modifiers, joined by `+`. Names are case-insensitive.
   width, **Alt+I** to toggle the inspector, **Alt+Shift+I** to show or hide every
   pane's inspector at once, **Alt+A** to show only projects
   needing attention, **Alt+Shift+A** and **Alt+Shift+Z** to go to the next and
-  previous agent waiting, failed or unread, and **Ctrl+T** to create a native
+  previous agent waiting, failed, out of usage, unknown outcome or unread, and **Ctrl+T** to create a native
   thread tab.
 - `find_in_pane` (**Ctrl+F**) finds in the focused editor, chat transcript or
   terminal scrollback, and searches projects from a pane without Find.
@@ -599,6 +599,8 @@ them back as version 3 the next time it saves.
   | `chat_account` | `Ctrl+Shift+A` (revisions 1–7), `Ctrl+U` (revision 8), `Ctrl+A` (revision 9) | `Ctrl+E` |
   | `toggle_inspector` | `Ctrl+Shift+I` (revisions 1–7) | `Alt+I` |
   | `new_native_thread` | `Ctrl+Shift+N` | `Ctrl+T`, `Ctrl+Shift+N` |
+  | `review_next_change` | `Alt+J` (revisions 1–11) | `Alt+J`, `F7` |
+  | `review_previous_change` | `Alt+K` (revisions 1–11) | `Alt+K`, `Shift+F7` |
 
   An action the table leaves out counts as on its old default. A version-2
   file that spells `previous_column` as `"Alt+Q"` or `next_column` as
@@ -606,7 +608,7 @@ them back as version 3 the next time it saves.
   changed, extended, or emptied keeps your chords. A new chord
   another action already uses is not taken from it; if that leaves an action
   with no new chord, it keeps its old default. The next save records
-  `shortcut_defaults_revision = 11`, after which an old default you choose
+  `shortcut_defaults_revision = 12`, after which an old default you choose
   again is kept.
 - **New preference defaults:** a file at an older `preference_defaults_revision`
   (one without it is at revision 1) may hold a preference cagents wrote out
@@ -626,7 +628,7 @@ them back as version 3 the next time it saves.
   `previous_workspace` (Alt+Shift+Tab), `next_workspace` (Alt+Tab),
   `review_toggle_viewed` (Alt+V), `review_next_file` (Alt+Down),
   `review_previous_file` (Alt+Up), `review_next_unviewed` (Alt+Shift+Down),
-  `review_next_change` (Alt+J), `review_previous_change` (Alt+K),
+  `review_next_change` (Alt+J, F7), `review_previous_change` (Alt+K, Shift+F7),
   `fit_panes` (Alt+Shift+W), `toggle_tab_focus` (Ctrl+Shift+M),
   `next_decision` (Alt+Shift+A), `previous_decision` (Alt+Shift+Z),
   `quick_chat` (Ctrl+Shift+A), `go_back` (Alt+Left), `go_forward` (Alt+Right),

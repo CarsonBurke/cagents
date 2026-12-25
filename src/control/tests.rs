@@ -135,6 +135,46 @@ fn a_request_without_an_answer_may_have_been_carried_out() {
     }
 }
 
+#[test]
+fn timeout_classification_unwraps_unsent_requests() {
+    use std::{io::ErrorKind, time::Duration};
+    let reply_timeout = || ControlError::ReplyTimeout {
+        timeout: Duration::from_secs(5),
+        error: super::FrameError::Io(ErrorKind::TimedOut.into()),
+    };
+    let timed_out_frame = || ControlError::Frame(super::FrameError::Io(ErrorKind::TimedOut.into()));
+
+    for timeout in [
+        reply_timeout(),
+        ControlError::NotSent(Box::new(reply_timeout())),
+        ControlError::NotSent(Box::new(ControlError::NotSent(Box::new(reply_timeout())))),
+        ControlError::NotSent(Box::new(timed_out_frame())),
+        ControlError::WaitTimeout {
+            terminal_id: crate::model::TerminalId::new(),
+            text: "ready".into(),
+        },
+        ControlError::SnapshotTimeout {
+            phase: "reading",
+            budget: Duration::from_secs(5),
+        },
+        ControlError::TerminalListTimeout,
+        timed_out_frame(),
+    ] {
+        assert!(is_timeout_error(&timeout), "{timeout:?}");
+    }
+
+    for non_timeout in [
+        ControlError::ConnectionClosed,
+        ControlError::NotSent(Box::new(ControlError::ConnectionClosed)),
+        ControlError::Frame(super::FrameError::Io(ErrorKind::ConnectionReset.into())),
+        ControlError::NotSent(Box::new(ControlError::Frame(super::FrameError::Io(
+            ErrorKind::BrokenPipe.into(),
+        )))),
+    ] {
+        assert!(!is_timeout_error(&non_timeout), "{non_timeout:?}");
+    }
+}
+
 /// A poll that gives up before the wait it is part of ends that wait early,
 /// as one that ran its whole time. A read of its own must still end.
 #[test]

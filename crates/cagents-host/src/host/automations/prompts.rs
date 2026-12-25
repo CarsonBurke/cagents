@@ -2994,7 +2994,7 @@ mod tests {
                 ),
             ),
         ] {
-            let body = crate::host::candidates::feedback_text(&candidate, &feedback)
+            let body = crate::host::candidates::feedback_text(&candidate, None, &feedback)
                 .unwrap()
                 .text;
             assert!(body.contains("The person approves this"));

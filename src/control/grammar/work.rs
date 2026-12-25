@@ -24,6 +24,8 @@ pub enum WorkCommand {
         /// project containing the current directory.
         #[arg(long)]
         project: Option<PathBuf>,
+        #[arg(long, value_name = "N", help = super::LIMIT_HELP)]
+        limit: Option<usize>,
     },
     /// Pin a card to a column, overriding the column its state implies.
     Pin {
@@ -45,6 +47,13 @@ pub enum WorkCommand {
         #[arg(long)]
         project: Option<PathBuf>,
     },
+    /// Merge a pull request on GitHub, or say what merging it would do.
+    #[command(
+        after_help = "Merges the commit the plan shows, the way GitHub offers first in its repository. \
+            Conflicts, a draft and the base's own rules hold a merge back. A check that failed or still \
+            runs, or a review that asks for changes, stops it unless --anyway is given. --dry-run shows the plan."
+    )]
+    Merge(MergeArgs),
     /// Remove a card's worktree, or every landed one, keeping the branch.
     #[command(
         visible_alias = "remove",
@@ -86,7 +95,7 @@ pub enum WorkCommand {
     #[command(
         after_help = "Alone, `cagents work comments` lists every branch and pull request with \
             comments that no agent was given yet, also once it is finished and off the board. A \
-            comment goes to no agent on its own, and not to GitHub. Only you can add, edit or remove one; agents can read them."
+            comment goes to no agent on its own, and not to GitHub. You and agents with Full approvals can add, edit or remove one; other agents can read them."
     )]
     Comments {
         #[command(subcommand)]
@@ -96,7 +105,7 @@ pub enum WorkCommand {
     #[command(
         after_help = "Alone, `cagents work steward` lists the queue. An automation of yours that starts \
             on the steward queue takes one item per run, in its worktree and with your own \
-            prompt. Only you can change the queue; agents can read it."
+            prompt. You and agents with Full approvals can change the queue; other agents can read it."
     )]
     Steward {
         #[command(subcommand)]
@@ -201,7 +210,7 @@ pub enum WorkSetupCommand {
         #[arg(long)]
         project: Option<PathBuf>,
     },
-    /// Record explicit user trust for the current `.cagents/worktree.toml` setup commands.
+    /// Approve the current `.cagents/worktree.toml` setup commands.
     Trust {
         /// Repository or worktree path (default: current directory).
         #[arg(long)]
@@ -238,6 +247,39 @@ pub enum WorkSetupCommand {
         #[arg(long)]
         skip: bool,
     },
+}
+
+#[derive(Debug, clap::Args)]
+pub struct MergeArgs {
+    /// A pull request's number in this project, its URL or OWNER/REPO#N; a
+    /// card's branch, or its worktree's path. A shell reads `#123` as a
+    /// comment unless quoted, so give `123`.
+    #[arg(value_name = "NUMBER|URL|BRANCH|PATH")]
+    pub subject: String,
+    /// The open project it is in, by name or path. The default is the
+    /// project containing the current directory.
+    #[arg(long)]
+    pub project: Option<PathBuf>,
+    /// Merge only if it is still at this commit: its full name, or its first
+    /// 7 characters or more.
+    #[arg(long, value_name = "COMMIT")]
+    pub head: Option<String>,
+    /// The title of the commit it makes, instead of the one GitHub proposes.
+    #[arg(long)]
+    pub title: Option<String>,
+    /// The text of that commit below its title, instead of the one GitHub
+    /// proposes.
+    #[arg(long)]
+    pub body: Option<String>,
+    /// Merge despite what the plan says is against it, such as a failed check.
+    #[arg(long)]
+    pub anyway: bool,
+    /// Show what merging it would do, and merge nothing.
+    #[arg(long, conflicts_with = "yes")]
+    pub dry_run: bool,
+    /// Confirm the merge.
+    #[arg(long, short)]
+    pub yes: bool,
 }
 
 #[derive(Debug, clap::Args)]

@@ -17,7 +17,7 @@
 //! ends the wait: each changes the row only as they last read it.
 
 use super::{
-    super::directory,
+    super::{directory, ownership},
     Asked, Attempt, Continuations, FOLLOW_UP_FIRST, Kept, Lineage, MODE_NOT_SAVED, NEAR_RESET,
     Outcome, RECENT, RECHECK, RETRY, Registry, SETTINGS_ON_THE_WAY, SETTLING, SharedHost, State,
     Stop, Turn, Who,
@@ -357,11 +357,13 @@ impl Continuations {
         limits: &BTreeMap<TerminalId, UsageLimit>,
         now: u64,
     ) -> Result<Look, String> {
-        if let Some(run) = wait.run
-            && !held.values().any(|held| held.run == run && held.may_go_on)
-        {
-            // Whoever ended it, or took the agent over, decides what is next.
-            return Ok(Look::Over(wait.into(), None));
+        if let Some(run) = wait.run {
+            match held.values().find(|held| held.run == run) {
+                Some(held) if held.waits_for_newer => return Ok(Look::At(None)),
+                Some(held) if held.may_go_on => {}
+                // Whoever ended it, or took the agent over, decides what is next.
+                _ => return Ok(Look::Over(wait.into(), None)),
+            }
         }
         let live = match hosted(host, &wait)? {
             Some((_, Availability::Retiring, _)) => {
@@ -1657,6 +1659,10 @@ fn decide(
     chat: TerminalId,
     change: LimitWaitChange,
 ) -> Result<(), String> {
+    // One that was cut off waits for no usage, and has a row of its own.
+    if change == LimitWaitChange::Stop && ownership::stop_cut_run(host, chat)? {
+        return Ok(());
+    }
     let stops = unfinished::stops(host);
     let lineage = lineage_of(host, chat)?;
     let continuations = courier.continuations();
@@ -1815,7 +1821,7 @@ impl Continuations {
             return Ok(false);
         };
         if !matches!(provider, Provider::Claude | Provider::Codex)
-            || super::super::current_chat_limit(provider, &handle).is_none()
+            || super::super::current_chat_limit(host, provider, &handle).is_none()
             || with_registry(host, |registry| {
                 Ok(match registry.agent_for_session(chat)? {
                     Some(agent) => !agent.closed && !registry.agent_is_interactive(agent.id)?,

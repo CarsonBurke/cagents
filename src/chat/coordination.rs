@@ -251,7 +251,7 @@ pub enum Act {
     },
     Agents,
     Status {
-        agent: String,
+        agents: Vec<String>,
     },
     Wait {
         agents: Vec<String>,
