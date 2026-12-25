@@ -861,6 +861,37 @@ fn keeping_automation_draft_focuses_editor_when_no_other_modal_is_open() {
     );
 }
 
+/// Pressing Edit on an open automation focuses the draft instructions editor
+/// instead of leaving keyboard focus nowhere.
+#[test]
+fn editing_an_automation_focuses_the_draft_instructions_editor() {
+    use super::super::tests::AppFrames;
+
+    let mut app = open_automations();
+    let mut frames = AppFrames::new();
+    let saved = automation();
+    listed(&mut app, 1, Ok(Response::Listed(vec![saved.summary(None)])));
+    let Some(Effect::Request { sequence, .. }) = app.automation_ui.update(Action::Select(saved.id))
+    else {
+        panic!("selecting an automation reads its definition");
+    };
+    listed(
+        &mut app,
+        sequence,
+        Ok(Response::Automation(Box::new(saved))),
+    );
+    assert!(!app.automation_ui.has_draft());
+
+    let edit = app.update(Message::AutomationUi(Action::Edit));
+    assert!(app.automation_ui.has_draft());
+    assert!(!app.modal_is_open());
+    frames.settle(&mut app, edit);
+    assert_eq!(
+        frames.focused,
+        Some(crate::automation_ui::draft_editor_focus_id())
+    );
+}
+
 /// Opening or closing the automation draft discard prompt while covered by a
 /// higher-precedence modal leaves keyboard focus untouched inside that
 /// covering modal.
