@@ -1598,6 +1598,12 @@ fn a_command_that_leads_elsewhere_ends_the_wait() {
     );
     assert!(window.app.palette.is_open());
     assert!(!window.app.landed_on(next));
+
+    // The tab only had the keyboard for the wait.
+    window.press(Named::Escape);
+    assert!(!window.app.palette.is_open());
+    let composer = card_control_id(next, "chat-composer");
+    assert_eq!(window.focused(), Some(composer));
 }
 
 /// A press in the pane that took a lost one's place says that the typing is

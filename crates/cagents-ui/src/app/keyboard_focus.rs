@@ -43,6 +43,9 @@ pub(super) struct State {
     /// The pane in front when the palette or a rename opened over the window;
     /// see [`Cagents::leave_window_overlay`].
     overlay_pane: Option<CardId>,
+    /// The pane whose tab had the keyboard then only because it waited there;
+    /// see [`Landing`].
+    overlay_landing: Option<CardId>,
     /// Where the keyboard goes back to once the dialogs have closed, if the
     /// control that had it went as they opened: the opener of the menu an
     /// item of which asked for the dialog, or what the palette opened over.
@@ -55,6 +58,9 @@ pub(super) struct State {
     pub(super) arriving: Option<(CardId, Unasked)>,
     /// See [`Landing`].
     landing: Option<Landing>,
+    /// The pane whose tab the last key found the keyboard waiting on, if that
+    /// key went elsewhere and ended the wait.
+    left_landing: Option<CardId>,
     /// How many landings there have been, which tells one from the next.
     landings: u64,
     /// The pane in front that this window has moved away, until the strip lets
@@ -513,6 +519,7 @@ impl Cagents {
         event: &keyboard::Event,
         captured: bool,
     ) -> Option<(Task<Message>, Projection)> {
+        self.input_focus.left_landing = None;
         let card = self
             .workspace
             .focused()
@@ -531,6 +538,7 @@ impl Cagents {
             }
             (_, LandingKey::Leaves) => {
                 self.input_focus.landing = None;
+                self.input_focus.left_landing = Some(card);
                 None
             }
             (_, LandingKey::Aside) => None,
@@ -901,6 +909,7 @@ impl Cagents {
     /// noting where [`Self::leave_window_overlay`] returns it to.
     pub(super) fn enter_window_overlay(&mut self, field: widget::Id) -> Task<Message> {
         self.input_focus.overlay_pane = self.workspace.focused();
+        self.input_focus.overlay_landing = self.input_focus.left_landing.take();
         crate::ui_controls::focus_from(field)
     }
 
@@ -914,13 +923,20 @@ impl Cagents {
 
     /// Gives the keyboard back once the palette or a rename has closed: to the
     /// control it was on, or else to the focused pane, or to the toolbar with
-    /// no pane open. A command that went to another pane takes it there, and a
+    /// no pane open. A tab it only waited on gives it to the pane. A command that went to another pane takes it there, and a
     /// click that closed the palette leaves it with the pane, where a reader
     /// on the pointer types.
     pub(super) fn leave_window_overlay(&mut self) -> Task<Message> {
         let pane = self.workspace.focused();
-        let left = crate::ui_controls::take_left().filter(|_| {
-            pane == self.input_focus.overlay_pane && !crate::interaction::pointer_pressed_last()
+        let waited = self
+            .input_focus
+            .overlay_landing
+            .take()
+            .map(|card| self.card_header_widget_id(card));
+        let left = crate::ui_controls::take_left().filter(|control| {
+            pane == self.input_focus.overlay_pane
+                && !crate::interaction::pointer_pressed_last()
+                && waited.as_ref() != Some(control)
         });
         if self.modal_is_open() {
             // The dialog the palette's command opened has the keyboard now.
