@@ -259,6 +259,32 @@ fn escape_in_the_composer_closes_the_image_before_interrupting() {
     }
 }
 
+/// The Escape that closed the image, pressed twice, doesn't stop the turn.
+#[test]
+fn an_escape_that_closed_an_image_stops_nothing_pressed_again() {
+    use crate::app::tests::Keyboard;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let (card, target, _) = viewing(&mut app);
+    Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot).busy = true;
+    drop(app.workspace.resize_viewport(1600.0));
+    let composer = card_control_id(card, "chat-composer");
+    let mut window = Keyboard::new(&mut app);
+    let asks_for_a_stop = |window: &mut Keyboard<'_>| {
+        let (messages, _) = window.deliver(Named::Escape);
+        messages
+            .iter()
+            .any(|message| matches!(message, Message::ChatUi(Action::Interrupt(..))))
+    };
+    window.focus(&composer);
+    window.press(Named::Escape);
+    assert!(shown(window.app, target).is_none());
+    assert_eq!(window.focused(), Some(composer));
+    assert!(!asks_for_a_stop(&mut window), "it closed the image");
+
+    chat_runtime(window.app, card).composer_rests.set(None);
+    assert!(asks_for_a_stop(&mut window), "the next is one of its own");
+}
+
 #[test]
 fn sending_and_new_activity_leave_the_viewer_open() {
     let mut app = crate::app::tests::context_inspector_test_app(false);

@@ -301,3 +301,80 @@ fn escape_in_the_accounts_popup_a_chat_opened_returns_to_the_message() {
         assert_eq!(window.focused(), Some(composer.clone()));
     }
 }
+
+/// What `key` asks the chats for in `window`, without it being done.
+fn asks_for(window: &mut Keyboard<'_>, key: Named) -> Vec<&'static str> {
+    let (messages, _) = window.deliver(key);
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::ChatUi(action) => Some(action.name()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Deleting the channel on screen shows the next one. The Enter that agreed to
+/// it, pressed twice, doesn't send the draft waiting there.
+#[test]
+fn an_enter_that_deleted_a_channel_sends_no_draft_in_the_next() {
+    use crate::app::{
+        DurableChange,
+        channel_ui::{Action as Channel, tests::channel_with_a_conversation},
+    };
+    let (mut app, doomed, survivor, _) = channel_with_a_conversation();
+    app.settings.chat_enter_sends = true;
+    drop(app.workspace.resize_viewport(1600.0));
+    drop(app.show_channel(survivor, DurableChange::Navigation));
+    let card = draft_chat_for_provider(&mut app, Provider::Claude);
+    super::tests::chat_runtime_mut(&mut app, card)
+        .replace_draft(text_editor::Content::with_text("Half a message"));
+    drop(app.show_channel(doomed, DurableChange::Navigation));
+    assert_eq!(app.durable.active_channel, Some(doomed));
+
+    let mut window = Keyboard::new(&mut app);
+    let question = window.app.handle_channel_ui(Channel::Delete(doomed));
+    window.run(question);
+    window.focus(&widget::Id::new("dialog.channel.confirm"));
+    // What it asks the daemon for isn't run, and so nor is the focus that
+    // moves with it.
+    let (messages, heard) = window.deliver(Named::Enter);
+    for message in messages.into_iter().chain([heard]) {
+        drop(window.app.update(message));
+    }
+    assert_eq!(window.app.durable.active_channel, Some(survivor));
+    assert_eq!(window.app.workspace.focused(), Some(card));
+    window.focus(&card_control_id(card, "chat-composer"));
+
+    let again = asks_for(&mut window, Named::Enter);
+    assert!(again.contains(&"RequestKeyIgnored"), "{again:?}");
+    assert!(!again.contains(&"Submit"), "{again:?}");
+
+    chat_runtime(window.app, card).composer_rests.set(None);
+    let later = asks_for(&mut window, Named::Enter);
+    assert!(later.contains(&"Submit"), "{later:?}");
+}
+
+/// Only a key that answers or closes something rests the pane it leads to.
+/// After a step between panes the next key is one of its own.
+#[test]
+fn a_step_between_panes_rests_no_key() {
+    let mut app = context_inspector_test_app(false);
+    live_chat_for_provider(&mut app, Provider::Claude, Some("left"));
+    let right = live_chat_for_provider(&mut app, Provider::Codex, Some("right"));
+    drop(app.workspace.resize_viewport(1600.0));
+    let mut window = Keyboard::new(&mut app);
+    for (key, rests) in [
+        (Named::Tab, false),
+        (Named::Enter, true),
+        (Named::ArrowRight, false),
+        (Named::Escape, true),
+    ] {
+        drop(window.deliver(key));
+        let shown = window.app.focus_pane_keyboard(right);
+        window.run(shown);
+        let runtime = chat_runtime(window.app, right);
+        assert_eq!(runtime.composer_keys_rest(), rests, "{key:?}");
+        runtime.composer_rests.set(None);
+    }
+}
