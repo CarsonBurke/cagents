@@ -981,6 +981,95 @@ impl Cagents {
         self.start_git_reads()
     }
 
+    /// Schedules a sidebar Git refresh after a source-control mutation settles
+    /// on `key`. On this computer that routes through [`State`] so the sidebar
+    /// row (branch, dirty count, ahead/behind, and ref comparisons) updates
+    /// immediately even if the user switched away from `key` before the
+    /// mutation finished or `git_watch` is degraded/unattached. On a remote
+    /// device window, wakes and triggers the remote status read (or a project
+    /// reload for operations that can change branch or detached state).
+    pub(super) fn refresh_git_after_mutation(
+        &mut self,
+        key: &ActiveWorktreeKey,
+        kind: MutationKind,
+        reloaded_in_panel: bool,
+    ) -> Task<Message> {
+        enum MutationRefresh {
+            WorktreeOnly,
+            References,
+            BranchAndReferences,
+        }
+        let scope = match kind {
+            MutationKind::DropStash => return Task::none(),
+            MutationKind::Stage
+            | MutationKind::Unstage
+            | MutationKind::Discard
+            | MutationKind::RestoreDiscarded
+            | MutationKind::ResolveConflict
+            | MutationKind::Stash
+            | MutationKind::RestoreStash => MutationRefresh::WorktreeOnly,
+            MutationKind::Commit
+            | MutationKind::Push
+            | MutationKind::Fetch
+            | MutationKind::Pull => MutationRefresh::References,
+            MutationKind::Abort | MutationKind::Continue | MutationKind::Skip => {
+                MutationRefresh::BranchAndReferences
+            }
+        };
+        let references = match scope {
+            MutationRefresh::WorktreeOnly => false,
+            MutationRefresh::References | MutationRefresh::BranchAndReferences => true,
+        };
+        if crate::device::is_remote() {
+            if self.project_elsewhere(key.project_id) {
+                return Task::none();
+            }
+            let Some(repository) = self
+                .sidebar_model
+                .project(key.project_id)
+                .filter(|project| {
+                    project.kind == ProjectKind::Git
+                        && !self.project_ui.closed.contains(&project.repository)
+                })
+                .map(|project| project.repository.clone())
+            else {
+                return Task::none();
+            };
+            return match scope {
+                MutationRefresh::WorktreeOnly if reloaded_in_panel => Task::none(),
+                MutationRefresh::References
+                    if kind == MutationKind::Commit && reloaded_in_panel =>
+                {
+                    Task::none()
+                }
+                MutationRefresh::WorktreeOnly | MutationRefresh::References => {
+                    self.device_ui.statuses.wake(key.project_id);
+                    self.read_device_statuses(key.project_id, false)
+                }
+                MutationRefresh::BranchAndReferences => {
+                    self.device_ui.statuses.wake(key.project_id);
+                    self.device_project_load_task(
+                        repository,
+                        key.project_id,
+                        Some(ProjectKind::Git),
+                    )
+                }
+            };
+        }
+        if !self.refresh_ui.git.entries.contains_key(&key.project_id) {
+            return Task::none();
+        }
+        self.refresh_ui.git.changed(
+            key.project_id,
+            git_watch::Change {
+                worktrees: BTreeSet::from([key.worktree_id]),
+                references,
+                ..Default::default()
+            },
+        );
+        self.start_git_reads()
+    }
+
     /// The checkouts whose rows are drawn: in the sidebar, and every one
     /// while a Worktrees pane is on screen.
     fn shown_worktrees(&self) -> HashSet<(ProjectId, WorktreeId)> {

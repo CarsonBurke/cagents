@@ -543,7 +543,7 @@ impl Cagents {
     ) -> Task<Message> {
         let opened = self.review_pull_request_from(list, project, number, false);
         // It stays on another whose comment is being sent.
-        if let Some(pane) = self.pull_requests_card(&card.project)
+        if let Some(pane) = self.pull_requests_card_for(&card.project, number)
             && let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&pane)
             && pane.review.is_on(number)
         {

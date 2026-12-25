@@ -2881,6 +2881,10 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 .filter(|value| !value.is_null())
                 .cloned();
             if let Some(value) = applied {
+                polling::observed(&repository.authority(), headers);
+                if limit.is_none() {
+                    polling::succeeded(&repository.authority());
+                }
                 return Ok(ReviewMutationOutcome::Applied(value));
             }
             let errors: Vec<&serde_json::Value> = body
