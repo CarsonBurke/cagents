@@ -1177,17 +1177,21 @@ never authorizes conversation recovery.
 ### Git locks left by a crash
 
 A computer that loses power while Git writes leaves Git's lock file behind, such
-as `.git/index.lock` or `.git/config.lock`, and Git then refuses to commit, fetch
-or push with "File exists". On Linux, the daemon removes such a lock when it first
-reads a project, if the lock was made before the computer last started, is on a
-local disk, and no running process may hold it; if one does, it looks again later. The daemon's log names each one. If
-other computers use the repository over the network, one of them may still hold a
-lock that the daemon removes.
-The file that was being written keeps its last whole contents. cagents leaves any
-other lock alone: if no Git command is running in the repository, delete the file
-Git names. It also leaves `.git/objects/maintenance.lock`, which stops Git's
-automatic maintenance, because that maintenance deletes old commits that no branch
-holds.
+as `.git/index.lock`, `.git/config.lock`, `.git/packed-refs.lock` or an empty
+`.git/objects/maintenance.lock`, and Git then refuses to commit, fetch or push
+with "File exists", or skips automatic maintenance for good. On Linux, the
+daemon removes such a lock when it first reads a project, if the lock was made
+before the computer last started, is on a local disk, no running process may
+hold it, and it is still the same file right before removal; if a process may
+hold it, the daemon looks again later. The daemon's log names each one. When an
+empty `.git/objects/maintenance.lock` is dead and the repository has a large
+backlog of loose objects, the daemon first packs loose objects without pruning
+unreachable commits (`git repack -a -d -l -k`) in the background before removing
+the lock, so commits held only by a lost branch are kept. If other computers use
+the repository over the network, one of them may still hold a lock that the
+daemon removes. The file that was being written keeps its last whole contents.
+cagents leaves any other lock alone; when Git fails on a lock that is hours old,
+its error names the file, its age and what to check before deleting it.
 
 ## Debian packages
 

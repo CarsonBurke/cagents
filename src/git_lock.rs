@@ -203,6 +203,12 @@ pub(crate) fn primary_checkout(
 /// [given it](Self::held_by), lives. One that nobody holds any more is removed
 /// by [`clear_abandoned`]. So nothing is ever written to the lock that is meant
 /// for the file it locks; [`Self::replacement`] is.
+///
+/// Foreign Git lock files are evidence this module never removes. The one
+/// narrow exception lives in the daemon (`dead_locks`), which removes a lock
+/// proven to predate the current computer boot on a local filesystem with no
+/// process holding it (packing loose objects without pruning first when
+/// clearing an empty `objects/maintenance.lock` with a large backlog).
 pub struct GitFileLock {
     pub(crate) parent: fs_safety::Root,
     pub(crate) name: OsString,
