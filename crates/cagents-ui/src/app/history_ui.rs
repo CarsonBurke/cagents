@@ -3,56 +3,98 @@ use super::*;
 use crate::repository::{DiffEntry, Oid};
 use crate::sidebar::CommitChanges;
 
+#[derive(Debug)]
+struct PendingCommit {
+    generation: u64,
+    cancellation: CancellationToken,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct State {
     generation: u64,
-    page_generation: u64,
-    secondary_page_generations: HashMap<ActiveWorktreeKey, u64>,
-    cancellation: Option<CancellationToken>,
+    next_page_generation: u64,
+    page_generations: HashMap<ActiveWorktreeKey, u64>,
+    pending_commits: HashMap<ActiveWorktreeKey, PendingCommit>,
 }
 
 impl State {
-    /// Which requests are current and whether one is under way, for the
-    /// projection check: rebinding the source control cancels them.
+    /// Which requests are current and whether any are under way, for the
+    /// projection check: leaving a worktree cancels its own requests without
+    /// disturbing open secondary inspectors.
     #[cfg(any(test, feature = "development"))]
     pub(super) fn projection_view(&self) -> String {
         format!(
-            "history {} page {} running {}",
+            "history {} pages {} pending {}",
             self.generation,
-            self.page_generation,
-            self.cancellation.is_some()
+            super::projection_oracle::sorted_entries(&self.page_generations),
+            super::projection_oracle::sorted_entries(
+                self.pending_commits
+                    .iter()
+                    .map(|(key, pending)| (key, pending.generation))
+            ),
         )
     }
 
-    pub(super) fn next_page_request(&mut self) -> u64 {
-        self.page_generation = self.page_generation.wrapping_add(1);
-        self.page_generation
-    }
-
     pub(super) fn next_page_request_for(&mut self, key: &ActiveWorktreeKey) -> u64 {
-        let next = self
-            .secondary_page_generations
-            .get(key)
-            .copied()
-            .unwrap_or(0)
-            .wrapping_add(1);
-        self.secondary_page_generations.insert(key.clone(), next);
+        self.next_page_generation = self.next_page_generation.wrapping_add(1).max(1);
+        let next = self.next_page_generation;
+        self.page_generations.insert(key.clone(), next);
         next
     }
 
-    pub(super) fn accepts_page(&self, generation: u64) -> bool {
-        self.page_generation == generation
+    pub(super) fn accepts_page_for(&self, key: &ActiveWorktreeKey, generation: u64) -> bool {
+        self.page_generations.get(key) == Some(&generation)
     }
 
-    pub(super) fn accepts_page_for(&self, key: &ActiveWorktreeKey, generation: u64) -> bool {
-        self.accepts_page(generation)
-            || self.secondary_page_generations.get(key) == Some(&generation)
+    fn begin_commit(&mut self, key: &ActiveWorktreeKey) -> (u64, CancellationToken) {
+        self.cancel_commit(key);
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        let cancellation = CancellationToken::default();
+        self.pending_commits.insert(
+            key.clone(),
+            PendingCommit {
+                generation,
+                cancellation: cancellation.clone(),
+            },
+        );
+        (generation, cancellation)
+    }
+
+    pub(super) fn cancel_commit(&mut self, key: &ActiveWorktreeKey) {
+        if let Some(pending) = self.pending_commits.remove(key) {
+            pending.cancellation.cancel();
+        }
+    }
+
+    fn finish_commit(&mut self, key: &ActiveWorktreeKey, generation: u64) -> bool {
+        let current = self
+            .pending_commits
+            .get(key)
+            .is_some_and(|pending| pending.generation == generation);
+        if current {
+            self.pending_commits.remove(key);
+        }
+        current
+    }
+
+    pub(super) fn retain_only(&mut self, active: &HashSet<ActiveWorktreeKey>) {
+        let drop_commits: Vec<ActiveWorktreeKey> = self
+            .pending_commits
+            .keys()
+            .filter(|key| !active.contains(*key))
+            .cloned()
+            .collect();
+        for key in drop_commits {
+            self.cancel_commit(&key);
+        }
+        self.page_generations.retain(|key, _| active.contains(key));
     }
 
     pub(super) fn cancel(&mut self) {
         self.generation = self.generation.wrapping_add(1);
-        if let Some(cancellation) = self.cancellation.take() {
-            cancellation.cancel();
+        for (_, pending) in self.pending_commits.drain() {
+            pending.cancellation.cancel();
         }
     }
 }
@@ -108,10 +150,7 @@ impl Cagents {
             commit,
             result: None,
         });
-        self.history_ui.cancel();
-        let generation = self.history_ui.generation;
-        let cancellation = CancellationToken::default();
-        self.history_ui.cancellation = Some(cancellation.clone());
+        let (generation, cancellation) = self.history_ui.begin_commit(&key);
         cosmic::task::future(async move {
             let worktree = key.canonical_path.clone();
             let revision = oid.clone();
@@ -161,10 +200,10 @@ impl Cagents {
             generation,
             result,
         } = action;
-        if generation != self.history_ui.generation || !self.source_control_is_active(&key) {
+        if !self.history_ui.finish_commit(&key, generation) || !self.source_control_is_active(&key)
+        {
             return Task::none();
         }
-        self.history_ui.cancellation = None;
         if let Some(changes) = self
             .source_control_model_mut(&key)
             .and_then(|source| source.commit_changes.as_mut())
@@ -254,8 +293,8 @@ mod tests {
     fn switching_commits_cancels_the_old_read_and_rejects_its_completion() {
         let (mut app, key, first, second) = fixture();
         drop(app.open_history_commit(key.clone(), first.clone()));
-        let generation = app.history_ui.generation;
-        let cancellation = app.history_ui.cancellation.clone().unwrap();
+        let generation = app.history_ui.pending_commits[&key].generation;
+        let cancellation = app.history_ui.pending_commits[&key].cancellation.clone();
         assert_eq!(
             app.sidebar_model
                 .source_control
@@ -287,7 +326,7 @@ mod tests {
         assert_eq!(changes.commit.oid, second);
         assert_eq!(changes.commit.parent, Some(first));
         assert!(changes.result.is_none());
-        let generation = app.history_ui.generation;
+        let generation = app.history_ui.pending_commits[&key].generation;
         drop(app.update_commit_ui(Action::Loaded {
             key,
             oid: second,
@@ -320,7 +359,8 @@ mod tests {
             result: Ok(vec![]),
         }));
         let left = app.sidebar_model.source_control.take().unwrap();
-        app.inspector_sources.store_demoted(key.clone(), left);
+        app.inspector_sources
+            .store_demoted(key.clone(), left, false);
         app.inspector_sources
             .retain_only(&std::collections::HashSet::new());
 
@@ -332,8 +372,8 @@ mod tests {
     #[test]
     fn an_abandoned_history_error_cannot_replace_a_new_page_request() {
         let (mut app, key, head, _) = fixture();
-        let old = app.history_ui.next_page_request();
-        app.history_ui.next_page_request();
+        let old = app.history_ui.next_page_request_for(&key);
+        app.history_ui.next_page_request_for(&key);
         let source = app.sidebar_model.source_control.as_mut().unwrap();
         source.head_oid = Some(head.to_string().into());
         source.mark_history_requested();
@@ -353,7 +393,7 @@ mod tests {
     fn leaving_and_returning_to_the_same_commit_rejects_the_previous_read() {
         let (mut app, key, first, _) = fixture();
         drop(app.open_history_commit(key.clone(), first.clone()));
-        let generation = app.history_ui.generation;
+        let generation = app.history_ui.pending_commits[&key].generation;
         app.history_ui.cancel();
         drop(app.open_history_commit(key.clone(), first.clone()));
         drop(app.update_commit_ui(Action::Loaded {
@@ -373,5 +413,70 @@ mod tests {
                 .result
                 .is_none()
         );
+    }
+
+    #[test]
+    fn concurrent_primary_and_secondary_history_requests_are_isolated() {
+        let (mut app, key_a, first, second) = fixture();
+        let key_b = ActiveWorktreeKey {
+            project_id: key_a.project_id,
+            worktree_id: crate::model::WorktreeId::new(),
+            canonical_path: "/repo-b".into(),
+        };
+        let mut source_b = app.sidebar_model.source_control.clone().unwrap();
+        source_b.key = key_b.clone();
+        app.inspector_sources.entries.insert(
+            key_b.clone(),
+            source_control_ui::SecondarySource {
+                model: source_b,
+                generation: 1,
+                cancel: None,
+                dirty: false,
+            },
+        );
+
+        // Opening or closing a commit in secondary worktree B must not cancel
+        // primary worktree A's in-flight commit read.
+        drop(app.open_history_commit(key_a.clone(), first.clone()));
+        let gen_a = app.history_ui.pending_commits[&key_a].generation;
+        let cancel_a = app.history_ui.pending_commits[&key_a].cancellation.clone();
+
+        drop(app.open_history_commit(key_b.clone(), second.clone()));
+        let gen_b = app.history_ui.pending_commits[&key_b].generation;
+        let cancel_b = app.history_ui.pending_commits[&key_b].cancellation.clone();
+        assert!(!cancel_a.is_cancelled());
+        assert_ne!(gen_a, gen_b);
+
+        app.history_ui.cancel_commit(&key_b);
+        assert!(cancel_b.is_cancelled());
+        assert!(!cancel_a.is_cancelled());
+
+        drop(app.update_commit_ui(Action::Loaded {
+            key: key_a.clone(),
+            oid: first,
+            generation: gen_a,
+            result: Ok(vec![]),
+        }));
+        assert!(matches!(
+            app.sidebar_model
+                .source_control
+                .as_ref()
+                .unwrap()
+                .commit_changes
+                .as_ref()
+                .unwrap()
+                .result,
+            Some(Ok(_))
+        ));
+
+        // Page generations are globally monotonic and scoped per worktree so an
+        // abandoned generation from one worktree cannot match another.
+        let page_a = app.history_ui.next_page_request_for(&key_a);
+        let page_b = app.history_ui.next_page_request_for(&key_b);
+        assert_ne!(page_a, page_b);
+        assert!(app.history_ui.accepts_page_for(&key_a, page_a));
+        assert!(!app.history_ui.accepts_page_for(&key_b, page_a));
+        assert!(app.history_ui.accepts_page_for(&key_b, page_b));
+        assert!(!app.history_ui.accepts_page_for(&key_a, page_b));
     }
 }

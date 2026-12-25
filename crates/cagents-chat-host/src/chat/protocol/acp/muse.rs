@@ -56,7 +56,15 @@ pub(crate) fn create(
     launch: &Launch,
     prefer_loaded_model: bool,
 ) -> Result<(super::ProcessSpec, Box<dyn super::Adapter>), String> {
-    let (spec, mut adapter) = super::prepare(&PROFILE, launch)?;
+    create_prepared(launch, (PROFILE.launch)(launch)?, prefer_loaded_model)
+}
+
+pub(super) fn create_prepared(
+    launch: &Launch,
+    startup: Startup,
+    prefer_loaded_model: bool,
+) -> Result<(super::ProcessSpec, Box<dyn super::Adapter>), String> {
+    let (spec, mut adapter) = super::prepare_startup(&PROFILE, launch, startup, None)?;
     adapter.prefer_loaded_model = prefer_loaded_model;
     adapter.logs = crate::agent::muse::data_root(&launch.recipe);
     Ok((spec, Box::new(adapter)))

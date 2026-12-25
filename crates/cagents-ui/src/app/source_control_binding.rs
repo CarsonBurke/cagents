@@ -40,8 +40,8 @@ impl Cagents {
             .sidebar_state
             .sync_active_worktree(&self.sidebar_model, &focus);
         if !changed {
-            let history = self.load_pending_history();
             let secondary = self.sync_inspector_sources();
+            let history = self.load_pending_history();
             return Task::batch([history, self.load_deferred_files(), secondary]);
         }
         // What the worktree left behind is still owed, if it stays on screen.
@@ -51,37 +51,31 @@ impl Cagents {
         self.cancel_source_read();
         crate::ui_trace::forget("changes shown");
         self.reset_device_source_poll();
-        self.cancel_branch_changes();
-        self.history_ui.cancel();
-        self.history_ui.next_page_request();
         let key = self.sidebar_state.active_worktree().cloned();
         if let Some(previous) = self.sidebar_model.source_control.take()
             && key.as_ref() != Some(&previous.key)
         {
-            let left = previous.key.clone();
-            self.inspector_sources.store_demoted(left.clone(), previous);
-            if let Some(entry) = self.inspector_sources.entries.get_mut(&left) {
-                entry.dirty |= owed;
-            }
+            self.inspector_sources
+                .store_demoted(previous.key.clone(), previous, owed);
         }
         let Some(key) = key else {
-            return self.sync_inspector_sources();
+            let secondary = self.sync_inspector_sources();
+            let history = self.load_pending_history();
+            return Task::batch([secondary, history]);
         };
+        let mut promoted_ready = false;
         let primary_task =
             if let Some((mut promoted, needs_reload)) = self.inspector_sources.take_model(&key) {
                 show_mutation_in(
                     self.source_control_mutations.get(&key.canonical_path),
                     &mut promoted,
                 );
-                let snapshot = promoted.source_snapshot().cloned();
                 self.sidebar_model.source_control = Some(promoted);
-                match snapshot {
-                    _ if needs_reload => self.source_control_snapshot_task(key),
-                    Some(snapshot) => {
-                        let settled = self.settle_bound_source(&key, &snapshot);
-                        Task::batch([settled, self.load_pending_history()])
-                    }
-                    None => Task::batch([self.load_pending_history(), self.load_deferred_files()]),
+                if needs_reload {
+                    self.source_control_snapshot_task(key.clone())
+                } else {
+                    promoted_ready = true;
+                    Task::none()
                 }
             } else {
                 let source = self.unread_source(&key);
@@ -89,10 +83,46 @@ impl Cagents {
                 if !self.folder_scope(&key) {
                     crate::ui_trace::asked("changes shown");
                 }
-                self.source_control_snapshot_task(key)
+                self.source_control_snapshot_task(key.clone())
             };
         let secondary = self.sync_inspector_sources();
-        Task::batch([primary_task, secondary])
+        if !promoted_ready {
+            let history = self.load_pending_history();
+            return Task::batch([primary_task, secondary, history]);
+        }
+        if let Some(source) = self.sidebar_model.source_control.as_ref() {
+            self.sidebar_state.settle_changes_tab(source);
+            self.sidebar_state.settle_pull_choice(source);
+            self.sidebar_state.retain_picked_changes(source);
+            self.sidebar_state.adopt_operation_message(source);
+        }
+        let branch = if !self.folder_scope(&key) {
+            let needs_branch = self
+                .sidebar_model
+                .source_control
+                .as_ref()
+                .and_then(|source| {
+                    let missing = match &source.branch_changes {
+                        sidebar::BranchChanges::Ready(_)
+                        | sidebar::BranchChanges::OnBase
+                        | sidebar::BranchChanges::Error { .. } => false,
+                        sidebar::BranchChanges::Loading(_) => !self.branch_ui.is_pending(&key),
+                        sidebar::BranchChanges::Unavailable(_) => true,
+                    };
+                    missing.then(|| source.source_snapshot().cloned()).flatten()
+                });
+            match needs_branch {
+                Some(snapshot) => self.refresh_branch_changes_for(&key, &snapshot),
+                None => Task::none(),
+            }
+        } else {
+            Task::none()
+        };
+        self.leave_empty_branch();
+        let amended = self.load_amended_message(&key);
+        let history = self.load_pending_history();
+        let deferred = self.load_deferred_files();
+        Task::batch([secondary, branch, amended, history, deferred])
     }
 
     /// Asks for the first page of history once, and only once the `History`
@@ -120,7 +150,7 @@ impl Cagents {
                 .head_oid
                 .as_deref()
                 .and_then(|oid| crate::repository::Oid::parse_object(oid).ok());
-            let generation = self.history_ui.next_page_request();
+            let generation = self.history_ui.next_page_request_for(&key);
             tasks.push(Self::source_control_history_task(generation, key, head, 0));
         }
         let secondary_keys: Vec<ActiveWorktreeKey> = self

@@ -43,7 +43,7 @@ mod retention;
 pub(super) mod services;
 pub(super) use retention::{Retirement, TerminalRetirements};
 mod setup_restore;
-mod side_by_side;
+pub(in crate::host) mod side_by_side;
 mod subscriptions;
 mod transcript;
 pub(in crate::host) mod watchers;
@@ -2163,6 +2163,9 @@ pub(crate) struct HostState {
     pub(super) chat_handoffs: BTreeMap<TerminalId, super::chat::TerminalHandoff>,
     /// The exact source a handoff stopped and the execution that may resume it.
     pub(super) direct_chat_resumes: BTreeMap<TerminalId, super::chat::DirectResume>,
+    /// The execution of each chat that goes on for one its provider refused
+    /// before naming it, under the tool rules that one had.
+    pub(super) unnamed_chat_resumes: BTreeMap<TerminalId, uuid::Uuid>,
     /// Chats being started, closed, moved, released or opened to read.
     pub(super) chat_spawning: super::chat::capacity::Reservations,
     /// The session taking over each conversation that is changing accounts.
@@ -2485,6 +2488,7 @@ impl HostState {
             held_followups: SharedHeldFollowups::new(Arc::clone(&leaf_watch)),
             chat_handoffs: BTreeMap::new(),
             direct_chat_resumes: BTreeMap::new(),
+            unnamed_chat_resumes: BTreeMap::new(),
             chat_spawning: Default::default(),
             account_moves: BTreeMap::new(),
             transcript_handoffs: 0,
@@ -2762,6 +2766,7 @@ impl HostState {
         self.chat_presentation
             .set_has_unconfirmed_deliberate_closes(!self.unconfirmed_deliberate_closes.is_empty());
         self.direct_chat_resumes.remove(&id);
+        self.unnamed_chat_resumes.remove(&id);
         self.exited_queue_archive
             .get()
             .forget_resident(record.execution_instance());
@@ -3458,7 +3463,7 @@ impl HostState {
                 last_exit: record
                     .last_exit
                     .as_ref()
-                    .or_else(|| record.handle.completed_without_status())
+                    .or_else(|| record.handle.completed_exit())
                     .cloned(),
             }
         };
@@ -3886,8 +3891,10 @@ impl HostState {
                 false,
             ));
         }
-        session.resume_hint =
-            crate::model::agent_recovery::observed_hint_from_launch(&session.launch);
+        if !handle.was_adopted() {
+            session.resume_hint =
+                crate::model::agent_recovery::observed_hint_from_launch(&session.launch);
+        }
         self.inventory_changed();
         self.retired_terminals.remove(&terminal_id);
         self.terminal_completions.watch(terminal_id, &handle);
@@ -4070,6 +4077,11 @@ impl HostState {
         Ok(replay)
     }
 
+    /// Whether a chat or terminal is on its way that no listing shows yet.
+    pub(super) fn is_starting_sessions(&self) -> bool {
+        !self.spawning.is_empty() || !self.chat_spawning.is_empty()
+    }
+
     fn inventory_count(&mut self) -> u64 {
         self.settle_returning_chats();
         let mut count = (self.spawning.len() + self.chat_spawning.len()) as u64;
@@ -4211,7 +4223,7 @@ impl HostState {
         {
             return Err(INVENTORY_CHANGED.into());
         }
-        if !self.spawning.is_empty() || !self.chat_spawning.is_empty() {
+        if self.is_starting_sessions() {
             return Err(
                 "Sessions are still starting; wait for reservations to settle and retry".into(),
             );
@@ -4467,14 +4479,21 @@ impl HostState {
     }
 
     pub(super) fn startup_recovery(&self) -> Option<&str> {
+        self.failed_recovery().or_else(|| {
+            (self.startup_custody.awaiting() != 0)
+                .then_some("Original terminal ownership is awaiting its startup outcome")
+        })
+    }
+
+    /// Why this daemon's recovery failed as a whole. Unlike
+    /// [`Self::startup_recovery`], this leaves out originals that are only
+    /// being adopted, since each one's outcome is its own.
+    pub(super) fn failed_recovery(&self) -> Option<&str> {
         #[cfg(debug_assertions)]
         if let Some(held) = super::fixture_startup_recovery::held() {
             return Some(held.detail());
         }
-        self.startup_recovery.as_deref().or_else(|| {
-            (self.startup_custody.awaiting() != 0)
-                .then_some("Original terminal ownership is awaiting its startup outcome")
-        })
+        self.startup_recovery.as_deref()
     }
 
     /// Whether a terminal this daemon was asked to start runs, or may yet.
@@ -4770,6 +4789,14 @@ impl HostState {
             return true;
         }
         !self.startup_custody.is_empty() || self.recovery_owns_work()
+    }
+
+    /// Somebody asked for the stop that follows, so the daemon doesn't come
+    /// back by itself, whatever ends it from now on.
+    pub(crate) fn stay_away(&self) {
+        if !self.startup_blocks_shutdown() {
+            crate::daemon::supervision::SERVICE.leave();
+        }
     }
 
     pub(crate) fn request_shutdown(&mut self) {

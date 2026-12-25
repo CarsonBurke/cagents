@@ -316,10 +316,10 @@ fn transcript_gate(paths: &RuntimePaths) -> File {
     assert_eq!(metadata.uid(), crate::daemon::current_uid());
     assert_eq!(metadata.nlink(), 1);
     assert_eq!(metadata.mode() & 0o777, 0o600);
-    assert_eq!(
-        unsafe { libc::flock(gate.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-        0
-    );
+    while unsafe { libc::flock(gate.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        let error = io::Error::last_os_error();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted, "{error}");
+    }
     gate
 }
 

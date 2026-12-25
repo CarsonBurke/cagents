@@ -4688,12 +4688,8 @@ fn here_and_brief(command: CommandSpec) -> CommandSpec {
 }
 
 fn empty_repository_base_error(remotes: &[RemoteRecord]) -> ValidationError {
-    let remote = remotes
-        .iter()
-        .find(|remote| remote.name == "origin")
-        .or_else(|| remotes.first());
-    match remote {
+    match preferred_remote(remotes) {
         None => ValidationError::NoCommits,
-        Some(remote) => ValidationError::NothingFetched(remote.name.clone()),
+        Some(remote) => ValidationError::NothingFetched(remote.to_owned()),
     }
 }

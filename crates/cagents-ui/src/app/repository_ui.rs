@@ -90,6 +90,17 @@ impl Cagents {
     }
 
     pub(super) fn update_repository(&mut self, action: RepositoryAction) -> Handled {
+        // An update takes the window with its unsaved text kept, and would
+        // have to wait for a save. This one is due again after it, if the
+        // window is still there.
+        if self.window_exit.update_prepared
+            && matches!(action, RepositoryAction::AutoSaveDue { .. })
+        {
+            return ControlFlow::Break(cosmic::task::future(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Message::Repository(action)
+            }));
+        }
         self.retain_repository_operation(&action);
         if matches!(
             &action,

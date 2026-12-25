@@ -718,13 +718,732 @@ fn last_lines(stream: &str, said: &str) -> Option<String> {
     )
 }
 
+/// Who asked for a removal plan, which decides which blocking agents the
+/// caller owns and may close itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockerCaller {
+    /// Outside any cagents session (`Origin::User`).
+    User,
+    /// Inside a cagents chat or terminal.
+    Session {
+        id: TerminalId,
+        lineage: cagents::agent_execution::Lineage,
+    },
+    /// Caller identity could not be confirmed; never suggest closing anything.
+    Unknown,
+}
+
+/// Who owns a blocking session or agent, from the caller's perspective.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BlockerOwnership {
+    /// An agent the caller itself owns (the only case that emits a close command).
+    OwnedAgent { close_command: String },
+    /// The caller's own session.
+    SelfSession,
+    /// The person's chat, terminal, or user-started agent (when caller does not own it).
+    Person,
+    /// Another session's delegated agent.
+    OtherSession { owner: String },
+    /// An automation's run.
+    Automation,
+    /// Started from the browser.
+    Browser,
+}
+
+/// Something currently running or open in a worktree that would refuse its
+/// removal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct PlanBlocker {
+    kind: &'static str,
+    id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    owner: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    close_command: Option<String>,
+    #[serde(skip)]
+    ownership: BlockerOwnership,
+}
+
+/// What the CLI found running in a worktree, and whether any auxiliary daemon
+/// read failed so the list may be incomplete.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct PlanBlockers {
+    blockers: Vec<PlanBlocker>,
+    incomplete: bool,
+}
+
+enum PlanDecision {
+    DryRun(CommandOutput),
+    Proceed { keep: Keep, token: String },
+}
+
+fn short_prefix(id: impl std::fmt::Display) -> String {
+    id.to_string().chars().take(8).collect()
+}
+
+fn clean_blocker_label(raw: &str) -> Option<String> {
+    let line = raw
+        .lines()
+        .map(super::format::visible)
+        .find(|line| !line.is_empty())?;
+    const MAX_CHARS: usize = 48;
+    let mut chars = line.chars();
+    let shown: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        Some(format!("{}…", shown.trim_end()))
+    } else {
+        Some(shown)
+    }
+}
+
+fn path_in_worktree(candidate: &Path, worktree: &Path) -> bool {
+    if candidate.starts_with(worktree) {
+        return true;
+    }
+    if !cagents::device::is_remote()
+        && let Ok(canonical) = std::fs::canonicalize(candidate)
+    {
+        let worktree = std::fs::canonicalize(worktree).unwrap_or_else(|_| worktree.to_owned());
+        return canonical.starts_with(worktree);
+    }
+    false
+}
+
+fn terminal_is_running(session: &TerminalSession) -> bool {
+    !matches!(
+        session.continuity,
+        TerminalContinuity::Exited { .. }
+            | TerminalContinuity::Failed { .. }
+            | TerminalContinuity::RelaunchAvailable {
+                last_exit: Some(_),
+                ..
+            }
+    )
+}
+
+/// Mirrors the host's `Registry::active_agents()` rule: an open agent blocks
+/// removal when it holds a bound session or has an active (non-terminal) run
+/// or pending launch. Finished unbound agents do not block `--yes`.
+fn agent_is_active(
+    agent: &cagents::agent_execution::Agent,
+    agent_states: &BTreeMap<cagents::model::AgentId, cagents::agent_execution::State>,
+) -> bool {
+    if agent.closed {
+        return false;
+    }
+    if agent.session.is_some() {
+        return true;
+    }
+    agent_states
+        .get(&agent.id)
+        .is_some_and(|state| !state.is_terminal())
+}
+
+fn plan_blockers(
+    daemon: &mut Daemon,
+    context: &ServiceRequestContext,
+    plan: &RemovalPlan,
+    program: &str,
+) -> PlanBlockers {
+    use cagents::agent_execution::{Operation, Reply, State, directory};
+
+    let mut agents = Vec::new();
+    let mut agent_states = BTreeMap::<cagents::model::AgentId, State>::new();
+    let mut directory = None;
+    let mut terminals = Vec::new();
+    let mut board_sessions = Vec::new();
+    let mut incomplete = false;
+    let mut connection_ok = true;
+
+    // A protocol error (`ControlError::Remote`) still consumed a complete reply
+    // frame, so the connection stays synced. Any transport or framing failure
+    // stops further reads so a late reply cannot be read as the next answer.
+    let note_error = |error: ControlError, incomplete: &mut bool, connection_ok: &mut bool| {
+        *incomplete = true;
+        if !matches!(error, ControlError::Remote { .. }) {
+            *connection_ok = false;
+        }
+    };
+
+    match daemon.client.read_workspace_agents() {
+        Ok((_, listed)) => agents = listed,
+        Err(error) => note_error(error, &mut incomplete, &mut connection_ok),
+    }
+
+    if connection_ok {
+        let operation = Operation::Directory(directory::Scope::All);
+        match daemon.client.agent(context.authority.clone(), operation) {
+            Ok(Reply::Directory(listed)) => directory = Some(listed),
+            Ok(_) => {
+                incomplete = true;
+                connection_ok = false;
+            }
+            Err(error) => note_error(error, &mut incomplete, &mut connection_ok),
+        }
+    }
+
+    if connection_ok {
+        match daemon
+            .client
+            .agent(context.authority.clone(), Operation::List)
+        {
+            Ok(Reply::Listed(summaries)) => {
+                for summary in summaries {
+                    agent_states.insert(summary.agent.id, summary.state);
+                }
+            }
+            Ok(_) => {
+                incomplete = true;
+                connection_ok = false;
+            }
+            Err(error) => note_error(error, &mut incomplete, &mut connection_ok),
+        }
+    }
+
+    if connection_ok {
+        let unbound_in_worktree: Vec<cagents::model::AgentId> = agents
+            .iter()
+            .filter(|agent| {
+                !agent.closed
+                    && agent.session.is_none()
+                    && !agent_states.contains_key(&agent.id)
+                    && path_in_worktree(&agent.spec.target.directory, &plan.inspection.path)
+            })
+            .map(|agent| agent.id)
+            .collect();
+        for agent_id in unbound_in_worktree {
+            if !connection_ok {
+                break;
+            }
+            match daemon
+                .client
+                .agent(context.authority.clone(), Operation::Status(agent_id))
+            {
+                Ok(Reply::Status { run, .. }) => {
+                    agent_states.insert(agent_id, run.state);
+                }
+                Ok(_) => {
+                    incomplete = true;
+                    connection_ok = false;
+                }
+                Err(error) => note_error(error, &mut incomplete, &mut connection_ok),
+            }
+        }
+    }
+
+    if connection_ok {
+        match daemon.client.list() {
+            Ok(listed) => terminals = listed,
+            Err(error) => note_error(error, &mut incomplete, &mut connection_ok),
+        }
+    }
+
+    if connection_ok {
+        let request = Request::Board {
+            scope: Scope::Project(plan.project.clone()),
+            fresh: false,
+        };
+        match daemon.send(request, BOARD_TIMEOUT) {
+            Ok(Response::Board(board)) => {
+                for item in board.items {
+                    if item.worktree.as_ref().is_some_and(|worktree| {
+                        path_in_worktree(&worktree.path, &plan.inspection.path)
+                    }) {
+                        board_sessions.extend(item.sessions);
+                    }
+                }
+            }
+            Ok(_) | Err(_) => incomplete = true,
+        }
+    }
+
+    let caller = match &directory {
+        Some(dir) => match &dir.caller {
+            Some(me) => BlockerCaller::Session {
+                id: me.id,
+                lineage: me.lineage,
+            },
+            None if context.authority.token().is_none() => BlockerCaller::User,
+            None => BlockerCaller::Unknown,
+        },
+        None => BlockerCaller::Unknown,
+    };
+
+    PlanBlockers {
+        blockers: collect_plan_blockers(
+            &plan.inspection.path,
+            caller,
+            directory.as_ref(),
+            &terminals,
+            &agents,
+            &agent_states,
+            &board_sessions,
+            program,
+        ),
+        incomplete,
+    }
+}
+
+fn classify_blocker(
+    caller: BlockerCaller,
+    session_id: Option<TerminalId>,
+    entry_lineage: Option<cagents::agent_execution::Lineage>,
+    entry_relation: Option<cagents::agent_execution::directory::Relation>,
+    delegation: Option<&cagents::agent_execution::directory::Delegation>,
+    agent: Option<&cagents::agent_execution::Agent>,
+    program: &str,
+) -> (String, Option<String>, BlockerOwnership) {
+    use cagents::agent_execution::{Origin, directory};
+
+    let is_self = entry_relation == Some(directory::Relation::Myself)
+        || matches!(caller, BlockerCaller::Session { id, .. } if session_id == Some(id))
+        || matches!(caller, BlockerCaller::Session { lineage, .. } if entry_lineage == Some(lineage));
+    if is_self {
+        return ("self".into(), None, BlockerOwnership::SelfSession);
+    }
+
+    let is_automation = delegation
+        .is_some_and(|d| matches!(d.owner, directory::Owner::Automation(_)))
+        || agent.is_some_and(|a| matches!(a.origin, Origin::Automation { .. }));
+    if is_automation {
+        return ("automation".into(), None, BlockerOwnership::Automation);
+    }
+
+    if agent.is_some_and(|a| matches!(a.origin, Origin::Browser)) {
+        return ("browser".into(), None, BlockerOwnership::Browser);
+    }
+
+    let agent_owner = agent
+        .map(|a| (a.id, directory::Owner::from(&a.origin)))
+        .or_else(|| delegation.map(|d| (d.agent, d.owner.clone())));
+    if let Some((agent_id, owner)) = agent_owner {
+        return match owner {
+            directory::Owner::User => {
+                if caller == BlockerCaller::User {
+                    let close_command = format!("{program} agent close {}", short_prefix(agent_id));
+                    (
+                        "you".into(),
+                        Some(close_command.clone()),
+                        BlockerOwnership::OwnedAgent { close_command },
+                    )
+                } else {
+                    ("person".into(), None, BlockerOwnership::Person)
+                }
+            }
+            directory::Owner::Session(parent) => {
+                if matches!(caller, BlockerCaller::Session { lineage, .. } if lineage == parent) {
+                    let close_command = format!("{program} agent close {}", short_prefix(agent_id));
+                    (
+                        "you".into(),
+                        Some(close_command.clone()),
+                        BlockerOwnership::OwnedAgent { close_command },
+                    )
+                } else {
+                    let owner = short_prefix(parent);
+                    (
+                        format!("session {owner}"),
+                        None,
+                        BlockerOwnership::OtherSession { owner },
+                    )
+                }
+            }
+            directory::Owner::Automation(_) => {
+                ("automation".into(), None, BlockerOwnership::Automation)
+            }
+        };
+    }
+
+    ("person".into(), None, BlockerOwnership::Person)
+}
+
+fn collect_plan_blockers(
+    worktree: &Path,
+    caller: BlockerCaller,
+    directory: Option<&cagents::agent_execution::directory::Directory>,
+    terminals: &[TerminalDescriptor],
+    agents: &[cagents::agent_execution::Agent],
+    agent_states: &BTreeMap<cagents::model::AgentId, cagents::agent_execution::State>,
+    board_sessions: &[cagents::work::Session],
+    program: &str,
+) -> Vec<PlanBlocker> {
+    use cagents::agent_execution::{HostedSession, directory};
+    use std::collections::BTreeSet;
+
+    let mut blockers = Vec::new();
+    let mut seen_sessions = BTreeSet::<TerminalId>::new();
+    let mut seen_agents = BTreeSet::<cagents::model::AgentId>::new();
+    let active_agents: Vec<&cagents::agent_execution::Agent> = agents
+        .iter()
+        .filter(|agent| agent_is_active(agent, agent_states))
+        .collect();
+    let running_terminals: BTreeMap<TerminalId, &TerminalDescriptor> = terminals
+        .iter()
+        .filter(|terminal| terminal_is_running(&terminal.session))
+        .map(|terminal| (terminal.session.id, terminal))
+        .collect();
+
+    let agent_for_session = |session_id: TerminalId| {
+        active_agents.iter().copied().find(|agent| {
+            agent
+                .session
+                .as_ref()
+                .is_some_and(|session| session.id() == session_id)
+        })
+    };
+
+    if let Some(directory) = directory {
+        for entry in directory.caller.iter().chain(&directory.sessions) {
+            let inside = entry
+                .worktree
+                .as_deref()
+                .is_some_and(|path| path_in_worktree(path, worktree))
+                || entry
+                    .directory
+                    .as_deref()
+                    .is_some_and(|path| path_in_worktree(path, worktree));
+            if !inside || !seen_sessions.insert(entry.id) {
+                continue;
+            }
+            let agent = entry
+                .delegation
+                .as_ref()
+                .and_then(|delegation| {
+                    active_agents
+                        .iter()
+                        .copied()
+                        .find(|agent| agent.id == delegation.agent)
+                })
+                .or_else(|| agent_for_session(entry.id));
+            if let Some(agent) = agent {
+                seen_agents.insert(agent.id);
+            }
+            let short_id = short_prefix(entry.id);
+            let name = agent
+                .and_then(|agent| agent.name.as_deref())
+                .and_then(clean_blocker_label)
+                .or_else(|| entry.title.as_deref().and_then(clean_blocker_label))
+                .filter(|name| !name.eq_ignore_ascii_case(&short_id));
+            let (owner, close_command, ownership) = classify_blocker(
+                caller,
+                Some(entry.id),
+                Some(entry.lineage),
+                Some(entry.relation),
+                entry.delegation.as_ref(),
+                agent,
+                program,
+            );
+            let kind = if matches!(ownership, BlockerOwnership::Automation) {
+                "automation"
+            } else {
+                match entry.surface {
+                    directory::Surface::Chat => "chat",
+                    directory::Surface::Terminal => "terminal",
+                }
+            };
+            blockers.push(PlanBlocker {
+                kind,
+                id: short_id,
+                name,
+                owner,
+                close_command,
+                ownership,
+            });
+        }
+    }
+
+    for (&id, terminal) in &running_terminals {
+        if !path_in_worktree(&terminal.session.launch.working_directory, worktree)
+            || !seen_sessions.insert(id)
+        {
+            continue;
+        }
+        let agent = agent_for_session(id);
+        if let Some(agent) = agent {
+            seen_agents.insert(agent.id);
+        }
+        let short_id = short_prefix(id);
+        let name = agent
+            .and_then(|agent| agent.name.as_deref())
+            .and_then(clean_blocker_label)
+            .or_else(|| terminal.title.as_deref().and_then(clean_blocker_label))
+            .filter(|name| !name.eq_ignore_ascii_case(&short_id));
+        let (owner, close_command, ownership) =
+            classify_blocker(caller, Some(id), None, None, None, agent, program);
+        let kind = if matches!(ownership, BlockerOwnership::Automation) {
+            "automation"
+        } else {
+            "terminal"
+        };
+        blockers.push(PlanBlocker {
+            kind,
+            id: short_id,
+            name,
+            owner,
+            close_command,
+            ownership,
+        });
+    }
+
+    for session in board_sessions {
+        if !seen_sessions.insert(session.id) {
+            continue;
+        }
+        let agent = agent_for_session(session.id);
+        if let Some(agent) = agent {
+            seen_agents.insert(agent.id);
+        }
+        let short_id = short_prefix(session.id);
+        let is_terminal = running_terminals.contains_key(&session.id);
+        let name = agent
+            .and_then(|agent| agent.name.as_deref())
+            .and_then(clean_blocker_label)
+            .or_else(|| session.title.as_deref().and_then(clean_blocker_label))
+            .or_else(|| {
+                running_terminals
+                    .get(&session.id)
+                    .and_then(|terminal| terminal.title.as_deref())
+                    .and_then(clean_blocker_label)
+            })
+            .filter(|name| !name.eq_ignore_ascii_case(&short_id));
+        let (owner, close_command, ownership) =
+            classify_blocker(caller, Some(session.id), None, None, None, agent, program);
+        let kind = if matches!(ownership, BlockerOwnership::Automation) {
+            "automation"
+        } else if is_terminal {
+            "terminal"
+        } else {
+            "chat"
+        };
+        blockers.push(PlanBlocker {
+            kind,
+            id: short_id,
+            name,
+            owner,
+            close_command,
+            ownership,
+        });
+    }
+
+    for &agent in &active_agents {
+        if !seen_agents.insert(agent.id) {
+            continue;
+        }
+        if agent
+            .session
+            .as_ref()
+            .is_some_and(|session| seen_sessions.contains(&session.id()))
+        {
+            continue;
+        }
+        let session_dir = agent.session.as_ref().map(|session| match session {
+            HostedSession::Chat(chat) => chat.launch.recipe.working_directory.as_path(),
+            HostedSession::Terminal(terminal) => terminal.launch.working_directory.as_path(),
+        });
+        let inside = path_in_worktree(&agent.spec.target.directory, worktree)
+            || session_dir.is_some_and(|path| path_in_worktree(path, worktree));
+        if !inside {
+            continue;
+        }
+        let short_id = short_prefix(agent.id);
+        let name = agent
+            .name
+            .as_deref()
+            .and_then(clean_blocker_label)
+            .filter(|name| !name.eq_ignore_ascii_case(&short_id));
+        let session_id = agent.session.as_ref().map(HostedSession::id);
+        let (owner, close_command, ownership) =
+            classify_blocker(caller, session_id, None, None, None, Some(agent), program);
+        let kind = if matches!(ownership, BlockerOwnership::Automation) {
+            "automation"
+        } else {
+            "agent"
+        };
+        blockers.push(PlanBlocker {
+            kind,
+            id: short_id,
+            name,
+            owner,
+            close_command,
+            ownership,
+        });
+    }
+
+    blockers
+}
+
+fn format_plan_blocker(blocker: &PlanBlocker) -> String {
+    let mut line = format!("  {} {}", blocker.kind, blocker.id);
+    if let Some(name) = &blocker.name {
+        line.push_str(&format!(" ({})", super::format::plain(name)));
+    }
+    match &blocker.ownership {
+        BlockerOwnership::OwnedAgent { close_command } => {
+            line.push_str(&format!(" — close with `{close_command}`"));
+        }
+        BlockerOwnership::SelfSession => {
+            line.push_str(" — your own session; finish here and remove this worktree from outside");
+        }
+        BlockerOwnership::Person => {
+            line.push_str(" — belongs to the person; ask them before removing this worktree");
+        }
+        BlockerOwnership::OtherSession { owner } => {
+            line.push_str(&format!(
+                " — belongs to session {owner}; ask them before removing this worktree"
+            ));
+        }
+        BlockerOwnership::Automation => {
+            line.push_str(" — belongs to an automation; cancel its automation's run");
+        }
+        BlockerOwnership::Browser => {
+            line.push_str(" — started from the browser; wait for it to finish");
+        }
+    }
+    line
+}
+
+fn plan_human_with_blockers(plan: &RemovalPlan, blockers: &PlanBlockers) -> String {
+    let mut text = plan_human(plan);
+    if !blockers.blockers.is_empty() {
+        if blockers.incomplete {
+            text.push_str(
+                "\nBlocked by running work in this worktree (some daemon reads failed, so this list may be incomplete):\n",
+            );
+        } else {
+            text.push_str("\nBlocked by running work in this worktree:\n");
+        }
+        text.push_str(
+            &blockers
+                .blockers
+                .iter()
+                .map(format_plan_blocker)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+    } else if blockers.incomplete {
+        text.push_str(
+            "\nCould not read all running sessions from the daemon; other chats, terminals, or agents may still be using this worktree.",
+        );
+    }
+    text
+}
+
+fn blockers_refusal(blockers: &[PlanBlocker]) -> &'static str {
+    if blockers
+        .iter()
+        .all(|blocker| matches!(blocker.ownership, BlockerOwnership::OwnedAgent { .. }))
+    {
+        if blockers.len() == 1 {
+            "Close your agent running in this worktree, then retry"
+        } else {
+            "Close your agents running in this worktree, then retry"
+        }
+    } else if blockers
+        .iter()
+        .all(|blocker| matches!(blocker.ownership, BlockerOwnership::Automation))
+    {
+        if blockers.len() == 1 {
+            "Cancel the automation run in this worktree, then retry"
+        } else {
+            "Cancel the automation runs in this worktree, then retry"
+        }
+    } else if blockers
+        .iter()
+        .all(|blocker| matches!(blocker.ownership, BlockerOwnership::SelfSession))
+    {
+        "Your own session is running in this worktree; finish here and remove it from outside"
+    } else {
+        "Wait for the running work in this worktree to finish, or ask its owners before retrying"
+    }
+}
+
+fn decide_removal(
+    plan: &RemovalPlan,
+    blockers: &PlanBlockers,
+    arguments: &RemoveArgs,
+    shell_directory: Option<&Path>,
+) -> Result<PlanDecision, AppError> {
+    let shell_inside =
+        shell_directory.is_some_and(|directory| path_in_worktree(directory, &plan.inspection.path));
+    let mut described = plan_human_with_blockers(plan, blockers);
+    if arguments.dry_run {
+        if shell_inside {
+            described.push_str("\nThis shell is inside the worktree; leave it before removing.");
+        }
+        let mut data = json!({ "plan": plan, "removed": null });
+        if !blockers.blockers.is_empty() {
+            data["blockers"] = json!(&blockers.blockers);
+        }
+        if blockers.incomplete {
+            data["blockers_incomplete"] = json!(true);
+        }
+        return Ok(PlanDecision::DryRun(CommandOutput {
+            command: "work.rm",
+            data,
+            human: described,
+        }));
+    }
+    let keep = if arguments.snapshot {
+        Keep::Snapshot
+    } else if arguments.discard {
+        Keep::Discard
+    } else {
+        Keep::Nothing
+    };
+    plan.permits(keep, arguments.delete_branch)
+        .map_err(|reason| {
+            AppError::new("work_removal_refused", format!("{described}\n\n{reason}"))
+        })?;
+    let token = match (arguments.token.as_deref(), plan.inspection.token.as_deref()) {
+        (Some(expected), Some(current)) if expected != current => {
+            return Err(AppError::new(
+                "work_removal_changed",
+                format!(
+                    "{described}\n\nThe worktree changed since the plan with that token; review this plan and retry"
+                ),
+            ));
+        }
+        (_, Some(current)) => current.to_owned(),
+        (_, None) => return Err(AppError::new("work_removal_refused", described)),
+    };
+    // This command's own working directory would refuse the removal.
+    if shell_inside {
+        return Err(AppError::new(
+            "work_removal_refused",
+            format!("{described}\n\nThis shell is inside the worktree; leave it and retry"),
+        ));
+    }
+    if !blockers.blockers.is_empty() {
+        return Err(AppError::new(
+            "work_removal_refused",
+            format!("{described}\n\n{}", blockers_refusal(&blockers.blockers)),
+        ));
+    }
+    if !arguments.yes {
+        return Err(AppError::new(
+            "work_removal_unconfirmed",
+            format!("{described}\n\nPass --yes to remove it, or --dry-run to only see this plan"),
+        ));
+    }
+    Ok(PlanDecision::Proceed { keep, token })
+}
+
 fn remove(
-    arguments: RemoveArgs,
+    mut arguments: RemoveArgs,
     context: &ServiceRequestContext,
 ) -> Result<CommandOutput, AppError> {
     let mut daemon = Daemon::connect_to_remove(&arguments, context)?;
-    let scope = daemon.scope(arguments.project)?;
-    let item = item_argument(arguments.item.expect("clap requires one without --landed"));
+    let named = arguments
+        .project
+        .as_ref()
+        .map(|project| project.display().to_string());
+    let scope = daemon.scope(arguments.project.take())?;
+    let item = item_argument(
+        arguments
+            .item
+            .take()
+            .expect("clap requires one without --landed"),
+    );
     let request = Request::RemovalPlan {
         scope: scope.clone(),
         item: item.clone(),
@@ -738,52 +1457,19 @@ fn remove(
     let Response::RemovalPlan(plan) = daemon.send(request, timeout)? else {
         return Err(AppError::new("work", "Unexpected Work board response"));
     };
+    let program = super::format::program();
+    let blockers = if arguments.dry_run || !arguments.yes {
+        plan_blockers(&mut daemon, context, &plan, &program)
+    } else {
+        PlanBlockers::default()
+    };
     // The removal, which reads the worktree again, asks on a connection of its own.
     drop(daemon);
-    let described = plan_human(&plan);
-    if arguments.dry_run {
-        return Ok(CommandOutput {
-            command: "work.rm",
-            data: json!({ "plan": plan, "removed": null }),
-            human: described,
-        });
-    }
-    let keep = if arguments.snapshot {
-        Keep::Snapshot
-    } else if arguments.discard {
-        Keep::Discard
-    } else {
-        Keep::Nothing
-    };
-    plan.permits(keep, arguments.delete_branch)
-        .map_err(|reason| {
-            AppError::new("work_removal_refused", format!("{described}\n\n{reason}"))
-        })?;
-    let token = match (arguments.token, plan.inspection.token.clone()) {
-        (Some(expected), Some(current)) if expected != current => {
-            return Err(AppError::new(
-                "work_removal_changed",
-                format!(
-                    "{described}\n\nThe worktree changed since the plan with that token; review this plan and retry"
-                ),
-            ));
-        }
-        (_, Some(current)) => current,
-        (_, None) => return Err(AppError::new("work_removal_refused", described)),
-    };
-    // This command's own working directory would refuse the removal.
-    if local_directory().is_some_and(|directory| directory.starts_with(&plan.inspection.path)) {
-        return Err(AppError::new(
-            "work_removal_refused",
-            format!("{described}\n\nThis shell is inside the worktree; leave it and retry"),
-        ));
-    }
-    if !arguments.yes {
-        return Err(AppError::new(
-            "work_removal_unconfirmed",
-            format!("{described}\n\nPass --yes to remove it, or --dry-run to only see this plan"),
-        ));
-    }
+    let (keep, token) =
+        match decide_removal(&plan, &blockers, &arguments, local_directory().as_deref())? {
+            PlanDecision::DryRun(output) => return Ok(output),
+            PlanDecision::Proceed { keep, token } => (keep, token),
+        };
     let request = Request::Remove(Box::new(Removal {
         scope,
         item,
@@ -792,7 +1478,9 @@ fn remove(
         delete_branch: arguments.delete_branch,
     }));
     let Response::Removed(removed) =
-        Daemon::connect(context, true)?.send_with(request, REMOVE_TIMEOUT, unanswered)?
+        Daemon::connect(context, true)?.send_with(request, REMOVE_TIMEOUT, |error| {
+            unanswered(error, named.as_deref())
+        })?
     else {
         return Err(AppError::new("work", "Unexpected Work board response"));
     };
@@ -803,15 +1491,23 @@ fn remove(
     })
 }
 
+/// `--project` as a hint appends it to a command: `=` before a value starting
+/// with `-` so clap does not read a flag, shell-quoted when needed.
+fn format_project(value: &str) -> String {
+    let separator = if value.starts_with('-') { '=' } else { ' ' };
+    format!(" --project{separator}{}", super::format::shell_word(value))
+}
+
 /// A removal's failed request. Without an answer it may still be running.
-fn unanswered(error: ControlError) -> AppError {
+fn unanswered(error: ControlError, project: Option<&str>) -> AppError {
     match error {
         error if error.may_have_been_carried_out() => {
             let program = super::format::program();
+            let project = project.map(format_project).unwrap_or_default();
             AppError::new(
                 "work_removal_unanswered",
                 format!(
-                    "{error}. The removal may still finish. Check `{program} work list` and look for saved changes in `{program} work snapshots`."
+                    "{error}. The removal may still finish. Check `{program} work list{project}` and look for saved changes in `{program} work snapshots{project}`."
                 ),
             )
         }
@@ -827,8 +1523,7 @@ fn snapshots(
     let mut daemon = Daemon::connect(context, false)?;
     let mut again = format!("{} work snapshots", super::format::program());
     if let Some(project) = &project {
-        again.push_str(" --project ");
-        again.push_str(&super::format::shell_word(&project.display().to_string()));
+        again.push_str(&format_project(&project.display().to_string()));
     }
     let request = Request::Snapshots {
         scope: daemon.scope(project)?,
@@ -840,6 +1535,7 @@ fn snapshots(
         snapshots,
         limit,
         &again,
+        super::budget::line_width(),
         cagents::chat::now_ms().unwrap_or_default(),
     ))
 }
@@ -851,11 +1547,12 @@ fn snapshots_output(
     snapshots: Vec<SavedSnapshot>,
     limit: Option<usize>,
     again: &str,
+    width: usize,
     now_ms: u64,
 ) -> CommandOutput {
     let shown = super::budget::rows(limit).min(snapshots.len());
     let omitted = snapshots.len() - shown;
-    let mut human = snapshots_human(&snapshots[..shown], super::budget::line_width(), now_ms);
+    let mut human = snapshots_human(&snapshots[..shown], width, now_ms);
     if let Some(ending) = super::budget::ending(omitted, ["snapshot", "snapshots"], again) {
         human.push('\n');
         human.push_str(&ending);
@@ -1621,10 +2318,6 @@ fn board_human(board: &Board, listing: &Listing<'_>, now_ms: u64) -> String {
             None => format!("(project {name})"),
         });
     }
-    let format_project = |value: &str| {
-        let separator = if value.starts_with('-') { '=' } else { ' ' };
-        format!(" --project{separator}{}", super::format::shell_word(value))
-    };
     let program = listing.program;
     let projects = match (listing.project, listing.all) {
         (Some(project), _) => format_project(project),

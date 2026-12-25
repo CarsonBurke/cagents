@@ -381,6 +381,25 @@ impl TerminalSurface {
         interrupted
     }
 
+    /// Whether input waits here for a paste that isn't ready yet.
+    pub(super) fn input_held(&self) -> bool {
+        let queue = self.inputs.lock().unwrap_or_else(|p| p.into_inner());
+        !queue.entries.is_empty()
+    }
+
+    /// Drops what waits behind a paste for a program that the terminal doesn't
+    /// run any more, and returns whether there was any.
+    pub(super) fn forget_replaced_input(&self) -> bool {
+        let execution = self.execution_instance();
+        let mut queue = self.inputs.lock().unwrap_or_else(|p| p.into_inner());
+        let replaced =
+            queue.execution.is_some() && queue.execution != execution && !queue.entries.is_empty();
+        if replaced {
+            queue.for_execution(execution);
+        }
+        replaced
+    }
+
     pub(super) fn ordered_input(&self, input: Input) -> Result<(), TerminalSendError> {
         let mut queue = self.inputs.lock().unwrap_or_else(|p| p.into_inner());
         if let Input::Paste(text, _) = &input

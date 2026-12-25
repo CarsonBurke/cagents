@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256, Sha512};
 pub enum Purpose {
     /// A release's metadata.
     Release,
-    /// Which releases their publisher took back.
+    /// Which releases are offered to whom, and which were taken back.
     Status,
 }
 
@@ -30,7 +30,7 @@ impl Purpose {
     fn namespace(self) -> &'static str {
         match self {
             Self::Release => "cagents-release",
-            Self::Status => "cagents-release-status",
+            Self::Status => "cagents-status",
         }
     }
 }

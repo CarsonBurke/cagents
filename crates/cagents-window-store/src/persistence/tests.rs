@@ -124,6 +124,7 @@ fn workspace_with_terminal(boot_id: &BootId) -> WorkspaceState {
         schema_version: 1,
         id: WorkspaceId::new(),
         generation: 0,
+        carried: None,
         existence: Existence::Open,
         cards: vec![CardState {
             id: card_id,

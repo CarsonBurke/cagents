@@ -1,0 +1,269 @@
+#!/usr/bin/python3
+"""Record what the chat helper of a released version answers.
+
+    scripts/record-helper-answers BIN_DIR OUTPUT.json
+
+A chat's helper keeps its version for as long as the chat lives, so every later
+version has to read what it says. This runs the `cagents` and `cagentsd` in
+BIN_DIR in a private fixture home with a stand-in for Claude, kills the
+service, takes its place as the owner of its lock and writes the answers to
+OUTPUT.json: one chat waits for a plan's approval, the other ends its turn
+while no service runs.
+
+Put the file under crates/cagents-chat-host/src/chat/runtime/retained_actor/released
+as VERSION.json and name it in RELEASED in reading_tests.rs.
+
+Linux only. Run it from a shell outside cagents, such as `ssh fw16`: an agent's
+shell carries that agent's authority, which this must not use.
+"""
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import tempfile
+import time
+
+from fixture_home import FIXTURE_ROOT_MARKER
+
+REPOSITORY = Path(__file__).resolve().parent.parent
+FIXTURES = REPOSITORY / "tests/fixtures"
+# Each request a service makes of a helper it has attached to, that changes nothing.
+READS = (
+    ("state", [0]),
+    ("snapshot", [None]),
+    ("newest", []),
+    ("outbox_unacked", None),
+)
+
+
+class Installation:
+    """A private home in which one release runs."""
+
+    def __init__(self, binaries, root, runtime):
+        self.cagents = binaries / "cagents"
+        self.root = root
+        self.runtime = runtime
+        self.claude = root / "home/.claude"
+        self.project = root / "project"
+        self.environment = {
+            "HOME": str(root / "home"),
+            "CLAUDE_CONFIG_DIR": str(self.claude),
+            "CODEX_HOME": str(root / "home/.codex"),
+            "XDG_RUNTIME_DIR": str(runtime),
+            "XDG_CACHE_HOME": str(root / "cache"),
+            "XDG_CONFIG_HOME": str(root / "config"),
+            "XDG_DATA_HOME": str(root / "data"),
+            "XDG_STATE_HOME": str(root / "state"),
+            "PATH": f"{root}/bin:/usr/local/bin:/usr/bin:/bin",
+            "LANG": "C.UTF-8",
+            # Later versions bring a killed service back by themselves.
+            "CAGENTS_DAEMON_SUPERVISOR": "off",
+        }
+
+    def prepare(self):
+        (self.root / FIXTURE_ROOT_MARKER).touch()
+        for directory in ("home/.claude", "data", "config", "cache", "state", "bin/lib", "project"):
+            (self.root / directory).mkdir(parents=True)
+        (self.root / "bin/claude").symlink_to(FIXTURES / "chat-composer-claude.sh")
+        shutil.copy(FIXTURES / "lib/fixture-home.sh", self.root / "bin/lib/")
+        (self.claude / "fixture-first-turn-seconds").write_text("1\n")
+        (self.claude / "fixture-hold-turn").touch()
+        (self.claude / "fixture-plan.md").write_text("# Plan\n\nDo it.\n")
+        git = ["git", "-C", str(self.project), "-c", "user.name=f", "-c", "user.email=f@example.test"]
+        subprocess.run([*git, "init", "-q", "--initial-branch=main"], check=True, env=self.environment)
+        subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "f"], check=True, env=self.environment)
+
+    def run(self, *arguments, start=False):
+        command = [str(self.cagents), "--json", *([] if start else ["--no-start"]), *arguments]
+        return subprocess.run(
+            command, env=self.environment, cwd=self.project, capture_output=True, text=True, timeout=120
+        )
+
+    def ask(self, *arguments):
+        try:
+            return json.loads(self.run(*arguments).stdout).get("data") or {}
+        except ValueError:
+            return {}
+
+    def processes(self):
+        """Every process of this installation, by what only it has in its environment."""
+        mark = f"XDG_RUNTIME_DIR={self.runtime}".encode()
+        found = {}
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit() or int(entry.name) == os.getpid():
+                continue
+            try:
+                if mark in (entry / "environ").read_bytes().split(b"\0"):
+                    found[int(entry.name)] = (entry / "cmdline").read_bytes().split(b"\0")
+            except OSError:
+                pass
+        return found
+
+    def kill_service(self):
+        services = [
+            pid
+            for pid, command in self.processes().items()
+            if command[0].endswith(b"cagentsd") and b"--cagents-native-actor" not in command
+        ]
+        if len(services) != 1:
+            raise SystemExit(f"expected one service, found {len(services)}")
+        os.kill(services[0], signal.SIGKILL)
+        until(lambda: services[0] not in self.processes(), "the service's end")
+
+    def stop(self):
+        self.run("daemon", "stop")
+        for number in (signal.SIGTERM, signal.SIGKILL):
+            for pid in self.processes():
+                try:
+                    os.kill(pid, number)
+                except ProcessLookupError:
+                    pass
+            deadline = time.monotonic() + 3
+            while self.processes() and time.monotonic() < deadline:
+                time.sleep(0.1)
+        return not self.processes()
+
+
+def until(holds, what, seconds=30):
+    deadline = time.monotonic() + seconds
+    while not holds():
+        if time.monotonic() > deadline:
+            raise SystemExit(f"waited {seconds} s in vain for {what}")
+        time.sleep(0.25)
+
+
+def receive(connection, count):
+    data = b""
+    while len(data) < count:
+        chunk = connection.recv(count - len(data))
+        if not chunk:
+            raise SystemExit("the helper ended its answer early")
+        data += chunk
+    return data
+
+
+def request(helper, proof, epoch, method, arguments):
+    message = json.dumps({"proof": proof, "epoch": epoch, "method": method, "args": arguments}).encode()
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(20)
+        connection.connect(str(helper))
+        connection.sendall(struct.pack("<I", len(message)) + message)
+        (length,) = struct.unpack("<I", receive(connection, 4))
+        return json.loads(receive(connection, length))
+
+
+def answered(answer, method):
+    if "Ok" not in answer:
+        raise SystemExit(f"the helper refused `{method}`: {answer}")
+    return answer["Ok"]
+
+
+def record(installation):
+    installation.prepare()
+    opened = installation.run("project", "open", str(installation.project), start=True)
+    if opened.returncode:
+        raise SystemExit(f"the service did not start: {opened.stderr[-500:]}")
+    asks = lambda: "Plan" in json.dumps(installation.ask("agent", "requests", "asks"))
+    for name, prompt in (("asks", "Plan it."), ("finishes", "Work on it.")):
+        spawned = installation.run(
+            "agent", "spawn", "--provider", "claude", "--name", name,
+            "--repository", str(installation.project), prompt,
+        )
+        if spawned.returncode:
+            raise SystemExit(f"the chat {name} did not start: {spawned.stderr[-500:]}")
+        if name == "asks":
+            until(asks, "the plan")
+            (installation.claude / "fixture-plan.md").unlink()
+    works = lambda: (installation.ask("agent", "status", "finishes").get("run") or {}).get("state") == "Running"
+    until(works, "the running turn")
+    installation.kill_service()
+    (installation.claude / "fixture-hold-turn").unlink()
+
+    # A helper answers whoever holds the lock and is named in it.
+    lock = next(installation.runtime.rglob("cagentsd.lock"))
+    answers = []
+    with open(lock, "r+b") as file:
+        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        owner = json.loads(file.read())
+        owner["pid"] = os.getpid()
+        file.seek(0)
+        file.truncate()
+        file.write(json.dumps(owner).encode())
+        file.flush()
+        proof = owner["proof"]
+        for path in sorted(lock.parent.rglob("*.json")):
+            try:
+                holder = json.loads(path.read_text())
+            except ValueError:
+                continue
+            if not isinstance(holder, dict) or holder.get("kind") != "Native":
+                continue
+            helper = path.with_suffix("")
+            inspect = lambda: request(helper, proof, None, "inspect", None)
+            state = lambda: answered(inspect(), "inspect")["state"]
+            name = "asks" if state()["requests"] else "finishes"
+            if name == "finishes":
+                until(lambda: not state()["busy"], "the end of the turn")
+            inspected = inspect()
+            attached = request(
+                helper, proof, None, "attach", [answered(inspected, "inspect")["source"], holder]
+            )
+            epoch = answered(attached, "attach")["epoch"]
+            answers += [[name, "inspect", inspected], [name, "attach", attached]]
+            for method, arguments in READS:
+                answers.append([name, method, request(helper, proof, epoch, method, arguments)])
+    if {name for name, _, _ in answers} != {"asks", "finishes"}:
+        raise SystemExit("one of the two chats has no helper")
+    return answers
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("binaries", type=Path, metavar="BIN_DIR")
+    parser.add_argument("output", type=Path, metavar="OUTPUT.json")
+    options = parser.parse_args()
+    if "CAGENTS_AGENT_AUTHORITY" in os.environ:
+        parser.error("run this from a shell outside cagents, such as `ssh fw16`")
+    if options.output.exists():
+        parser.error(f"{options.output} exists; a release is recorded once")
+    home = Path.home()
+    state = home / ".local/state"
+    state.mkdir(parents=True, exist_ok=True)
+    root = Path(tempfile.mkdtemp(prefix="cagents-record.", dir=state))
+    runtime = Path(tempfile.mkdtemp(prefix="cagr.", dir=f"/run/user/{os.getuid()}"))
+    installation = Installation(options.binaries.resolve(), root, runtime)
+    try:
+        answers = record(installation)
+    finally:
+        if installation.stop():
+            shutil.rmtree(root, ignore_errors=True)
+            shutil.rmtree(runtime, ignore_errors=True)
+        else:
+            print(f"processes of {runtime} are left; nothing was removed", file=sys.stderr)
+    text = json.dumps(answers, indent=1, ensure_ascii=False)
+    # Nothing of this computer belongs in the repository.
+    for own, shown in (
+        (str(root), "/fixture"),
+        (str(runtime), "/run/fixture"),
+        (str(options.binaries.resolve()), "/release/bin"),
+        (str(home), "/home/fixture"),
+        (home.name, "fixture"),
+    ):
+        text = text.replace(own, shown)
+    options.output.write_text(text + "\n")
+    print(f"{len(answers)} answers in {options.output}")
+
+
+if __name__ == "__main__":
+    main()
