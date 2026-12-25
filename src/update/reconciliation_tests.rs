@@ -1066,35 +1066,16 @@ enum Service {
     Restarts,
 }
 
-/// An update whose chat starts working while its windows are being saved, and
-/// finishes once the update waits for it. A file named `replaced` gives the
-/// chat another owner, which renews the review shown.
-fn update_reviewed_again(
-    state: &Path,
-    service: Service,
-) -> (
-    UpdateJob,
-    std::thread::JoinHandle<(Result<impact::Preview, UpdateError>, usize)>,
-) {
-    let id = uuid::Uuid::new_v4().to_string();
-    let log_path = state.join(format!("{id}.log"));
-    fs::write(&log_path, b"").unwrap();
-    confirmation::initialize(state, &id).unwrap();
-    let initial = UpdateJob {
-        id,
-        version: "0.2.16".into(),
-        phase: UpdatePhase::Verifying,
-        message: "Verifying".into(),
-        log_path,
-        confirmation: None,
-        refusal: None,
-        in_flight: Vec::new(),
-        recorded_by: None,
-    };
-    write_job(state, &initial).unwrap();
-    let chat = crate::model::TerminalId::new();
-    let replaced = state.join("replaced");
-    let preview = move |policy: impact::Policy, served: bool, working: bool| impact::Preview {
+/// A review of an update for one chat, by who owns it, whether its background
+/// service runs and whether the chat is working.
+fn one_chat_review(
+    chat: crate::model::TerminalId,
+    owner: &str,
+    policy: impact::Policy,
+    served: bool,
+    working: bool,
+) -> impact::Preview {
+    impact::Preview {
         from_version: "0.2.15".into(),
         windows: 1,
         stopped: vec![],
@@ -1123,7 +1104,7 @@ fn update_reviewed_again(
                 id: chat,
                 kind: impact::SessionKind::NativeChat,
                 title: "Alpha research".into(),
-                identity: if replaced.exists() { "beta" } else { "alpha" }.into(),
+                identity: owner.into(),
                 disposition: match (working, policy) {
                     (false, _) => impact::Disposition::Resumes,
                     (true, impact::Policy::WhenIdle) => impact::Disposition::WaitsForIdle,
@@ -1135,6 +1116,40 @@ fn update_reviewed_again(
                 input_only_consent: None,
             }],
         }),
+    }
+}
+
+/// An update whose chat starts working while its windows are being saved, and
+/// finishes once the update waits for it. A file named `replaced` gives the
+/// chat another owner, which renews the review shown.
+fn update_reviewed_again(
+    state: &Path,
+    service: Service,
+) -> (
+    UpdateJob,
+    std::thread::JoinHandle<(Result<impact::Preview, UpdateError>, usize)>,
+) {
+    let id = uuid::Uuid::new_v4().to_string();
+    let log_path = state.join(format!("{id}.log"));
+    fs::write(&log_path, b"").unwrap();
+    confirmation::initialize(state, &id).unwrap();
+    let initial = UpdateJob {
+        id,
+        version: "0.2.16".into(),
+        phase: UpdatePhase::Verifying,
+        message: "Verifying".into(),
+        log_path,
+        confirmation: None,
+        refusal: None,
+        in_flight: Vec::new(),
+        recorded_by: None,
+    };
+    write_job(state, &initial).unwrap();
+    let chat = crate::model::TerminalId::new();
+    let replaced = state.join("replaced");
+    let preview = move |policy: impact::Policy, served: bool, working: bool| {
+        let owner = if replaced.exists() { "beta" } else { "alpha" };
+        one_chat_review(chat, owner, policy, served, working)
     };
     let state = state.to_path_buf();
     let mut job = initial.clone();
@@ -1342,5 +1357,116 @@ fn an_unattended_wait_never_confirms_an_interruption() {
             "{service:?}, renewed: {renews}: {}",
             String::from_utf8_lossy(&terminal.output)
         );
+    }
+}
+
+/// A command beside the app may join a wait that someone confirmed there. With
+/// no choice of its own it keeps theirs in the next review; told to wait, it
+/// asks for that again after they chose to interrupt.
+#[test]
+fn a_wait_confirmed_elsewhere_settles_only_an_unmade_choice() {
+    struct Terminal {
+        reviews: std::collections::VecDeque<UpdateJob>,
+        /// Each answer: a policy it chose, or none for a confirmation.
+        answers: Vec<Option<impact::Policy>>,
+    }
+    impl Terminal {
+        fn next(&mut self) {
+            if self.reviews.len() > 1 {
+                self.reviews.pop_front();
+            }
+        }
+    }
+    impl Write for Terminal {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl TerminalReview for Terminal {
+        fn status(&mut self) -> Result<Option<UpdateJob>, UpdateError> {
+            Ok(self.reviews.front().cloned())
+        }
+        fn decide(
+            &mut self,
+            _: &str,
+            nonce: &str,
+            choice: UpdateChoice,
+        ) -> Result<(), UpdateError> {
+            let shown = self.reviews[0].active_confirmation().unwrap();
+            assert_eq!(shown.nonce, nonce);
+            self.answers.push(match choice {
+                UpdateChoice::Policy(policy) => Some(policy),
+                UpdateChoice::Confirm => None,
+                other => panic!("unexpected answer: {other:?}"),
+            });
+            self.next();
+            Ok(())
+        }
+        fn cancel(&mut self, _: &str) -> Result<bool, UpdateError> {
+            panic!("nobody cancelled")
+        }
+        fn read_line(&mut self, _: &mut String) -> io::Result<usize> {
+            panic!("nobody is there to answer")
+        }
+        fn is_terminal(&self) -> bool {
+            false
+        }
+        fn interrupted(&self) -> bool {
+            false
+        }
+        fn pause(&mut self, _deadline: Instant) {
+            self.next();
+        }
+    }
+
+    use impact::Policy::{Interrupt, WhenIdle};
+    let chat = crate::model::TerminalId::new();
+    let job = |phase, nonce: &str, policy: Option<impact::Policy>| UpdateJob {
+        id: "job".into(),
+        version: "0.2.16".into(),
+        phase,
+        message: String::new(),
+        log_path: PathBuf::new(),
+        confirmation: policy.map(|policy| confirmation::Confirmation {
+            nonce: nonce.into(),
+            stop: None,
+            terminal_command: None,
+            preview: one_chat_review(chat, "alpha", policy, true, true),
+            expires_at_unix_ms: confirmation::now_ms() + 60_000,
+        }),
+        refusal: None,
+        in_flight: Vec::new(),
+        recorded_by: None,
+    };
+    let waiting = |policy| job(UpdatePhase::WaitingForIdle, "elsewhere", Some(policy));
+    let asked = |nonce, policy| job(UpdatePhase::AwaitingConfirmation, nonce, Some(policy));
+    let complete = job(UpdatePhase::Complete, "", None);
+
+    for (policy, reviews, answers) in [
+        (
+            Interrupt,
+            vec![waiting(WhenIdle), asked("renewed", WhenIdle)],
+            vec![None],
+        ),
+        (
+            WhenIdle,
+            vec![
+                waiting(Interrupt),
+                asked("renewed", Interrupt),
+                asked("chosen", WhenIdle),
+            ],
+            vec![Some(WhenIdle), None],
+        ),
+    ] {
+        let mut terminal = Terminal {
+            reviews: reviews.into_iter().chain([complete.clone()]).collect(),
+            answers: Vec::new(),
+        };
+        let initial = terminal.reviews[0].clone();
+        drive_terminal_review_with(initial, true, policy, &mut terminal).unwrap();
+        assert_eq!(terminal.answers, answers, "asked for {policy:?}");
     }
 }

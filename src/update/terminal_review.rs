@@ -358,12 +358,15 @@ pub(super) fn drive_terminal_review_with(
             }
         } else if let Some(confirmation) = job.active_confirmation() {
             if job.phase == UpdatePhase::WaitingForIdle {
-                if confirmation
-                    .preview
-                    .daemon
-                    .as_ref()
-                    .is_some_and(|daemon| Some(daemon.policy) == choose_policy)
-                {
+                // Someone confirmed this review, here or in the app. That
+                // settles a choice it shows, and one to interrupt, which is
+                // only what a command given no choice asks for: it must not
+                // undo a choice to wait made elsewhere. A choice to wait
+                // still holds for the next review.
+                if confirmation.preview.daemon.as_ref().is_some_and(|daemon| {
+                    choose_policy == Some(impact::Policy::Interrupt)
+                        || choose_policy == Some(daemon.policy)
+                }) {
                     choose_policy = None;
                 }
                 let labels = confirmation.preview.waiting_for_idle();
