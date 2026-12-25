@@ -926,8 +926,9 @@ pub(super) fn apply_with_chat_source(
             // IDs are applied first and prevent stale caches from resurrecting.
             for id in closed {
                 // A window that quit may still hold a close from before the
-                // agent's latest wait listed its pane again. One made since
-                // arrives as a change of its own.
+                // agent's latest wait listed its pane again. A seed can't
+                // tell that from a later close the window quit without
+                // sending, so the pane then stays too, until closed again.
                 if is_open_automation_agent(transaction, *id)? {
                     continue;
                 }

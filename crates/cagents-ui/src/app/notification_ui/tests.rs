@@ -2509,6 +2509,12 @@ fn pressing_the_alert_opens_a_listed_agent_whose_pane_was_closed_here() {
         app.complete_automation_pane_open_for_test(card);
         assert_eq!(app.notification_ui.session_activation, Some(session));
         assert!(!app.card_state(card).unwrap().existence.is_open());
+        let attempts = app.notification_ui.activation_attempts;
+        drop(app.retry_notification_activation());
+        assert_eq!(
+            app.notification_ui.activation_attempts, attempts,
+            "nothing it waits for has changed"
+        );
 
         if !kept {
             let view = &mut app.workspace_model.views[0];
@@ -2530,6 +2536,55 @@ fn pressing_the_alert_opens_a_listed_agent_whose_pane_was_closed_here() {
             assert!(app.notification_ui.session_activation.is_none());
         }
     }
+}
+
+/// A seed the registry never answers doesn't hold the alert for good: it ends
+/// as any other that can't open does, and a late answer opens nothing.
+#[test]
+fn an_alert_still_waiting_for_its_views_seed_expires() {
+    use crate::workspace_model::views::{Pane, View};
+    let (mut app, mut agent) = scheduled_attention_fixture();
+    agent.origin = crate::agent_execution::Origin::User;
+    let scope = agent.placement.clone();
+    let console = agent.console.clone().unwrap();
+    let session = console.id;
+    let card = CardId::from_uuid(agent.id.as_uuid());
+    let mut saved = CardState {
+        id: card,
+        generation: 0,
+        title: "Scheduled agent".into(),
+        width_fraction: 0.5,
+        existence: Existence::Open,
+        kind: CardKind::Terminal(console),
+    };
+    let pane = Pane::from_card(&saved, Some(agent.spec.target.directory.clone())).unwrap();
+    saved.existence = super::super::project_ui::removed_existence("closed by user");
+    Arc::make_mut(&mut app.durable).cards.push(saved);
+    app.workspace_model.views = vec![View {
+        revision: 1,
+        panes: vec![pane],
+        ..View::empty(scope.clone())
+    }];
+    app.workspace_model.agents.push(agent);
+    app.status = None;
+
+    drop(app.update_notifications(Action::Activated(Target::Session(session))));
+    assert_eq!(app.notification_ui.session_activation, Some(session));
+    assert!(app.status.is_none());
+    let generation = app.notification_ui.activation_generation;
+    drop(app.update_notifications(Action::SessionActivationExpired {
+        session,
+        generation,
+    }));
+    assert!(app.notification_ui.session_activation.is_none());
+    assert!(
+        app.status.is_some(),
+        "the person is told why nothing opened"
+    );
+
+    app.acknowledge_view_edit(scope, None);
+    drop(app.retry_notification_activation());
+    assert!(!app.card_state(card).unwrap().existence.is_open());
 }
 
 /// What a closed chat had not sent returns with the pane its alert opens,

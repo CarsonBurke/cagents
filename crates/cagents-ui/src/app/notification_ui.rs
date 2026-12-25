@@ -210,6 +210,18 @@ fn read_lifecycle(
 mod unfinished;
 use unfinished::Unfinished;
 
+/// What the last attempt at a pending activation was judged by. Another is
+/// made only once some of it has changed.
+struct ActivationAttempt {
+    workspace: Weak<WorkspaceState>,
+    blocked: bool,
+    identity: uuid::Uuid,
+    sequence: u64,
+    /// The view whose seed the attempt waits for, whose answer need not
+    /// change any of the above.
+    awaited_seed: Option<crate::workspace_model::views::Scope>,
+}
+
 struct ManagedActivation {
     agent: crate::agent_execution::Agent,
     display: crate::workspace_model::views::ManagedDisplay,
@@ -302,7 +314,7 @@ pub(super) struct State {
     session_activation: Option<TerminalId>,
     merged_worktree_activation: Option<(crate::notifications::MergedWorktree, u64)>,
     activation_generation: u64,
-    activation_attempt: Option<(Weak<WorkspaceState>, bool, uuid::Uuid, u64)>,
+    activation_attempt: Option<ActivationAttempt>,
     #[cfg(test)]
     activation_attempts: usize,
 }
@@ -424,7 +436,13 @@ impl State {
     /// leaves one.
     #[cfg(test)]
     pub(super) fn attempt_activation_for_test(&mut self, workspace: &Arc<WorkspaceState>) {
-        self.activation_attempt = Some((Arc::downgrade(workspace), true, uuid::Uuid::nil(), 0));
+        self.activation_attempt = Some(ActivationAttempt {
+            workspace: Arc::downgrade(workspace),
+            blocked: true,
+            identity: uuid::Uuid::nil(),
+            sequence: 0,
+            awaited_seed: None,
+        });
     }
 
     #[cfg(test)]
@@ -1715,12 +1733,12 @@ impl Cagents {
             } => {
                 if self.notification_ui.session_activation == Some(session)
                     && self.notification_ui.activation_generation == generation
-                    && self.resolved_activation_agent(session).is_none()
-                    && !self
-                        .durable
-                        .cards
-                        .iter()
-                        .any(|card| card.existence.is_open() && card_session(card) == Some(session))
+                    && match self.resolved_activation_agent(session) {
+                        Some(activation) => self.reopening_awaits_seed(&activation),
+                        None => !self.durable.cards.iter().any(|card| {
+                            card.existence.is_open() && card_session(card) == Some(session)
+                        }),
+                    }
                 {
                     self.notification_ui.session_activation = None;
                     self.notification_ui.activation_attempt = None;
@@ -1850,21 +1868,26 @@ impl Cagents {
             .notification_ui
             .activation_attempt
             .as_ref()
-            .is_some_and(|(workspace, was_blocked, identity, sequence)| {
-                workspace.as_ptr() == Arc::as_ptr(&self.durable)
-                    && *was_blocked == blocked
-                    && *identity == self.workspace_model.identity
-                    && *sequence == self.workspace_model.sequence
+            .is_some_and(|attempt| {
+                attempt.workspace.as_ptr() == Arc::as_ptr(&self.durable)
+                    && attempt.blocked == blocked
+                    && attempt.identity == self.workspace_model.identity
+                    && attempt.sequence == self.workspace_model.sequence
+                    && attempt
+                        .awaited_seed
+                        .as_ref()
+                        .is_none_or(|scope| self.awaits_view_seed(scope))
             })
         {
             return Task::none();
         }
-        self.notification_ui.activation_attempt = Some((
-            Arc::downgrade(&self.durable),
+        self.notification_ui.activation_attempt = Some(ActivationAttempt {
+            workspace: Arc::downgrade(&self.durable),
             blocked,
-            self.workspace_model.identity,
-            self.workspace_model.sequence,
-        ));
+            identity: self.workspace_model.identity,
+            sequence: self.workspace_model.sequence,
+            awaited_seed: None,
+        });
         if blocked {
             return Task::none();
         }
@@ -1915,19 +1938,20 @@ impl Cagents {
                 // The shared views may list the pane again once they arrive.
                 return Task::none();
             }
-            let listed = managed
+            if let Some(activation) = managed
                 .as_ref()
-                .filter(|activation| activation.display.pane.is_some());
-            if listed.is_some_and(|activation| self.awaits_view_seed(&activation.display.scope)) {
-                // The answer need not change anything an attempt is judged
-                // by, so the next update tries again.
-                self.notification_ui.activation_attempt = None;
+                .filter(|activation| self.reopening_awaits_seed(activation))
+            {
+                if let Some(attempt) = &mut self.notification_ui.activation_attempt {
+                    attempt.awaited_seed = Some(activation.display.scope.clone());
+                }
                 return Task::none();
             }
             // The person asks for this pane, so a close saved here doesn't
             // keep it from them while its view shows it.
-            let returns = listed.is_some_and(|activation| {
-                self.closed_pane_can_return(CardId::from_uuid(activation.agent.id.as_uuid()))
+            let returns = managed.as_ref().is_some_and(|activation| {
+                activation.display.pane.is_some()
+                    && self.closed_pane_can_return(CardId::from_uuid(activation.agent.id.as_uuid()))
             });
             if !returns {
                 self.notification_ui.session_activation = None;
@@ -2173,6 +2197,16 @@ impl Cagents {
             cards.insert(session, canonical);
         }
         cards
+    }
+
+    /// Whether the pane `activation` would reopen is closed here and only
+    /// listed until the seed of its view is answered, which may remove it.
+    fn reopening_awaits_seed(&self, activation: &ManagedActivation) -> bool {
+        activation.display.pane.is_some()
+            && self
+                .card_state(CardId::from_uuid(activation.agent.id.as_uuid()))
+                .is_some_and(|card| !card.existence.is_open())
+            && self.awaits_view_seed(&activation.display.scope)
     }
 
     fn resolved_activation_agent(&self, session: TerminalId) -> Option<ManagedActivation> {
