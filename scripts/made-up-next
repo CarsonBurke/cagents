@@ -1,0 +1,274 @@
+#!/usr/bin/python3
+"""Turn a throwaway checkout of cagents into a made-up next release.
+
+scripts/prove-update moves a working cagents from this version to the next one
+and back. No next one exists yet, so this makes one: it says and stores things
+this version doesn't know, each as the rules for a later release allow. Where
+this version then loses something, the version or the rule is wrong:
+
+- the wire: src/terminal/ipc/named.rs
+- the stores: crates/cagents-host/src/host/model/schema/additions.rs
+- helpers: crates/cagents-chat-host/src/chat/runtime/retained_actor/reading.rs
+
+Only the programs are made to build. Tests that hold this version to what it
+recorded, such as its wire format, fail in the result.
+
+Each edit stands beside one whole line of the source, its anchor. If any anchor
+is missing or there more than once, nothing is written.
+"""
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import NamedTuple
+
+IPC = "src/terminal/ipc.rs"
+SOURCES = "src/update/source.rs"
+PROTOCOL = re.compile(r"^pub const PROTOCOL_VERSION: u16 = (\d+);$", re.MULTILINE)
+OLDEST = re.compile(r"\bconst OLDEST\w*: u16\b")
+PACKAGE = re.compile(r'^name = "([^"]+)"$', re.MULTILINE)
+VERSION = re.compile(r'^version = "(\d+)\.(\d+)\.(\d+)"$', re.MULTILINE)
+# In what the edits add, so a checkout that has either is a made-up next already.
+MARKS = ("made_up_next", "MadeUpNext")
+
+CAPABILITIES = "src/terminal/ipc/capabilities.rs"
+CHAT = "src/chat.rs"
+CHAT_HELPER = "crates/cagents-chat-host/src/chat/runtime/retained_actor/transport"
+TERMINAL_HELPER = "crates/cagents-terminal-host/src/terminal/worker/holder"
+ADDITIONS = "crates/cagents-host/src/host/model/schema/additions.rs"
+
+
+class Failed(Exception):
+    pass
+
+
+class Edit(NamedTuple):
+    """Adds lines around the one line of `path` that is exactly `anchor`."""
+
+    path: str
+    anchor: str
+    above: str = ""
+    below: str = ""
+
+
+NEW_FIELD = """\
+{0}#[serde(default, skip_serializing_if = "Option::is_none")]
+{0}{1}made_up_next: Option<String>,
+"""
+
+CHANGES = [
+    ("a named operation, made_up.next.v1", [
+        Edit(CAPABILITIES, "pub enum Capability {", below="    MadeUpNext,\n"),
+        Edit(CAPABILITIES, "    const ALL: &[Self] = &[", below="        Self::MadeUpNext,\n"),
+        Edit(CAPABILITIES, '            Self::WorkspaceSequence => "workspace.sequence.v1",',
+             above='            Self::MadeUpNext => "made_up.next.v1",\n'),
+        Edit("src/terminal/ipc/named.rs", "pub struct WorkspaceSequence;", below="""
+/// Answered with what it says.
+#[derive(Serialize, Deserialize)]
+pub struct MadeUpNext {
+    pub said: String,
+}
+
+impl Operation for MadeUpNext {
+    const CAPABILITY: Capability = Capability::MadeUpNext;
+    type Reply = String;
+}
+"""),
+        Edit("crates/cagents-host/src/host/client/named.rs",
+             "    match frame.capability().filter(|&name| negotiated.contains(name)) {", below="""\
+        Some(crate::terminal_ipc::named::MadeUpNext::CAPABILITY) => {
+            let asked = payload::<crate::terminal_ipc::named::MadeUpNext>(frame)?;
+            reply::<crate::terminal_ipc::named::MadeUpNext>(frame, proof, asked.said, Vec::new())
+        }
+"""),
+    ]),
+    ("two tables and an index in the shared model, which keeps its number", [
+        Edit(ADDITIONS, "const ADDITIONS: &[&str] = &[", below="""\
+    "CREATE TABLE IF NOT EXISTS made_up_next_projects(
+         repository TEXT PRIMARY KEY REFERENCES projects(repository) ON DELETE CASCADE,
+         seen_ms INTEGER NOT NULL
+     ) STRICT",
+    "CREATE INDEX IF NOT EXISTS made_up_next_projects_by_seen ON made_up_next_projects(seen_ms)",
+    "CREATE TABLE IF NOT EXISTS made_up_next_starts(
+         id INTEGER PRIMARY KEY,
+         started_ms INTEGER NOT NULL
+     ) STRICT",
+"""),
+    ]),
+    ("rows in both at every start, and a field in every agent's record", [
+        Edit(ADDITIONS, "    let build = crate::version();", above="""\
+    tx.execute_batch(
+        "INSERT INTO made_up_next_starts(started_ms) VALUES (unixepoch() * 1000);
+         INSERT INTO made_up_next_projects(repository, seen_ms)
+             SELECT repository, unixepoch() * 1000 FROM projects WHERE true
+             ON CONFLICT(repository) DO UPDATE SET seen_ms = excluded.seen_ms;
+         UPDATE agents SET record = json_set(record, '$.made_up_next', 'kept')
+             WHERE CASE WHEN json_valid(record)
+                        THEN json_type(record, '$.made_up_next') IS NULL END;",
+    )
+    .map_err(|error| error.to_string())?;
+"""),
+    ]),
+    ("a table in chats.sqlite3, which keeps its number, and a row at every start", [
+        Edit("crates/cagents-host/src/host/unfinished/store.rs", "        if version < SCHEMA_VERSION {",
+             above="""\
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS made_up_next (
+                 id INTEGER PRIMARY KEY,
+                 started_ms INTEGER NOT NULL
+             );
+             INSERT INTO made_up_next (started_ms) VALUES (unixepoch() * 1000);",
+        )
+        .map_err(failed)?;
+"""),
+    ]),
+    ("a chat helper's feature, made-up-next-1", [
+        Edit(f"{CHAT_HELPER}/server.rs",
+             "            build.capabilities.push(STARTUP_EXIT_CAPABILITY.into());",
+             below='            build.capabilities.push("made-up-next-1".into());\n'),
+    ]),
+    ("a field in what a chat helper says of itself", [
+        Edit(f"{CHAT_HELPER}.rs", "pub struct Resident {", below=NEW_FIELD.format("    ", "pub ")),
+        Edit(f"{CHAT_HELPER}/server.rs", "        Ok(Resident {",
+             below='            made_up_next: Some("said".into()),\n'),
+        Edit(f"{CHAT_HELPER}.rs", "        let resident = Resident {", below="            made_up_next: None,\n"),
+    ]),
+    # A new word for an old variant: every match on it still covers it, and the
+    # next version reads its older helpers. No store keeps either type.
+    ("a chat helper's word for how a chat opened", [
+        Edit(CHAT, "    Prompt(String),", above='    #[serde(rename = "MadeUpNext", alias = "Prompt")]\n'),
+    ]),
+    ("a chat helper's word for which skills load, with every transcript of a Claude or Muse chat", [
+        Edit(CHAT, "    Leading,", above='    #[serde(rename = "MadeUpNext", alias = "Leading")]\n'),
+    ]),
+    ("a field in how a terminal helper hands its terminal over", [
+        Edit(f"{TERMINAL_HELPER}.rs", "    Attached {", below=NEW_FIELD.format("        ", "")),
+        Edit(f"{TERMINAL_HELPER}.rs", "    let Report::Attached {", below="        made_up_next: _,\n"),
+        Edit(f"{TERMINAL_HELPER}.rs", "    let attached = Report::Attached {",
+             below='        made_up_next: Some("said".into()),\n'),
+        Edit(f"{TERMINAL_HELPER}/tests.rs", "            &Report::Attached {",
+             below="                made_up_next: None,\n"),
+    ]),
+]
+
+
+class Checkout:
+    """The files of the checkout at `root`, as they will be written."""
+
+    def __init__(self, root: Path):
+        self.root = root
+        self.texts: dict[str, str] = {}
+
+    def text(self, path: str) -> str:
+        if path not in self.texts:
+            try:
+                self.texts[path] = (self.root / path).read_text()
+            except OSError as error:
+                raise Failed(f"{path}: {error.strerror}") from error
+        return self.texts[path]
+
+    def replace(self, path: str, old: str, new: str) -> None:
+        """Replaces `old`, whole lines that must be there once."""
+        text = "\n" + self.text(path)
+        found = text.count(f"\n{old}\n")
+        if found != 1:
+            raise Failed(f"{path}: {found or 'no'} lines are {old!r}; this edit needs exactly one")
+        self.texts[path] = text.replace(f"\n{old}\n", f"\n{new}\n")[1:]
+
+    def only(self, path: str, pattern: re.Pattern[str]) -> re.Match[str]:
+        found = list(pattern.finditer(self.text(path)))
+        if len(found) != 1:
+            raise Failed(f"{path}: {len(found) or 'no'} lines match {pattern.pattern}; this edit needs exactly one")
+        return found[0]
+
+
+def raise_version(checkout: Checkout) -> str:
+    """The root package's version, and that of every crate that has the same."""
+    old = checkout.only("Cargo.toml", VERSION)
+    major, minor, patch = old.groups()
+    new = f'version = "{major}.{minor}.{int(patch) + 1}"'
+    manifests = ["Cargo.toml", *(path.relative_to(checkout.root).as_posix()
+                                 for path in sorted(checkout.root.glob("crates/*/Cargo.toml")))]
+    names = []
+    for path in manifests:
+        if f"\n{old[0]}\n" not in checkout.text(path):
+            continue
+        package = PACKAGE.search(checkout.text(path))
+        if package is None:
+            raise Failed(f"{path}: no line matches {PACKAGE.pattern}")
+        checkout.replace(path, old[0], new)
+        checkout.replace("Cargo.lock", f"{package[0]}\n{old[0]}", f"{package[0]}\n{new}")
+        names.append(package[1])
+    return f"{old[0]} is now {new.partition(' = ')[2]}: {', '.join(names)}"
+
+
+def raise_protocol(checkout: Checkout) -> str:
+    old = checkout.only(IPC, PROTOCOL)
+    new = int(old[1]) + 1
+    checkout.replace(IPC, old[0], f"pub const PROTOCOL_VERSION: u16 = {new};")
+    # Without this version there, the next one refuses to update from it.
+    if f"\n        protocol: {old[1]},\n" not in checkout.text(SOURCES):
+        sources = "pub(crate) const RELEASED_SOURCES: &[ReleasedSource] = &["
+        release = ".".join(checkout.only("Cargo.toml", VERSION).groups())
+        checkout.replace(SOURCES, sources, f"""\
+{sources}
+    ReleasedSource {{
+        protocol: {old[1]},
+        release: "{release}",
+    }},""")
+    ranged = any(OLDEST.search(path.read_text()) for path in sorted((checkout.root / "src/terminal").rglob("*.rs")))
+    return f"PROTOCOL_VERSION is now {new}, and it updates from {old[1]}; " + (
+        "the oldest one it speaks stays" if ranged
+        else "there is no oldest one to leave alone, so this version's windows and CLIs can't talk to it")
+
+
+def edited(root: Path) -> tuple[dict[str, str], list[str]]:
+    """What to write, by path, and a line about each change."""
+    checkout = Checkout(root)
+    paths = {edit.path for _, edits in CHANGES for edit in edits}
+    for path in sorted(paths):
+        if any(mark in checkout.text(path) for mark in MARKS):
+            raise Failed(f"{path}: this checkout is a made-up next version already")
+    said = [raise_protocol(checkout), raise_version(checkout)]
+    for what, edits in CHANGES:
+        for edit in edits:
+            checkout.replace(edit.path, edit.anchor, f"{edit.above}{edit.anchor}\n{edit.below}".removesuffix("\n"))
+        said.append(f"{what}: {', '.join(dict.fromkeys(edit.path for edit in edits))}")
+    before = Checkout(root)
+    return {path: text for path, text in checkout.texts.items() if text != before.text(path)}, said
+
+
+def uncommitted(root: Path, paths: list[str]) -> str:
+    # GIT_DIR and its like would point git at another repository.
+    environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    result = subprocess.run(["git", "-C", str(root), "status", "--porcelain", "--", *paths],
+                            env=environment, capture_output=True, text=True)
+    if result.returncode:
+        raise Failed(f"can't tell whether {root} has uncommitted changes: {result.stderr.strip()}")
+    return result.stdout.rstrip()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.partition("\n")[0])
+    parser.add_argument("directory", type=Path, metavar="DIR", help="the checkout to edit")
+    parser.add_argument("--force", action="store_true", help="edit files that have uncommitted changes")
+    arguments = parser.parse_args()
+    root = arguments.directory
+    try:
+        texts, said = edited(root)
+        if not arguments.force and (changes := uncommitted(root, sorted(texts))):
+            raise Failed(f"{root} has uncommitted changes to files this edits (--force edits them anyway):\n{changes}")
+    except Failed as error:
+        print(f"made-up-next: {error}", file=sys.stderr)
+        return 1
+    for path, text in texts.items():
+        (root / path).write_text(text)
+    print("\n".join(said))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
