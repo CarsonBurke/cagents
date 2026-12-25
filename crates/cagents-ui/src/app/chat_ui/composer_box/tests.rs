@@ -287,17 +287,13 @@ fn a_clicked_notification_opens_its_chat_in_the_boxs_place() {
     // answered.
     drop(window.app.update_chrome(chrome_ui::Action::Rename(card)));
     assert!(window.app.chrome_ui.is_renaming());
-    window.app.status = None;
     let click = clicked(window.app, other);
     window.update(click);
     assert!(window.app.chrome_ui.is_renaming());
     assert_eq!(window.app.workspace.focused(), Some(card));
-    assert!(
-        window
-            .app
-            .status
-            .as_ref()
-            .is_some_and(|notice| notice.message.contains("Finish what is open"))
+    assert_eq!(
+        window.app.notices.recent().next().unwrap().notice.message,
+        "Finish what is open in this window, and what you clicked opens."
     );
 }
 

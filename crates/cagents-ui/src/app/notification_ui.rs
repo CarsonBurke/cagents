@@ -809,10 +809,10 @@ impl Cagents {
                 }
                 // It waits only a moment: see `MergedWorktreeActivationExpired`.
                 Target::MergedWorktree(_) if updating => Some(
-                    "An update is being prepared. If it doesn't go ahead, find this merged worktree in Projects.",
+                    "An update is being prepared. If it doesn't go ahead and this merged worktree doesn't open, find it in Projects.",
                 ),
                 Target::MergedWorktree(_) if covered => Some(
-                    "Finish what is open in this window, then find this merged worktree in Projects.",
+                    "Finish what is open in this window. If this merged worktree doesn't open then, find it in Projects.",
                 ),
                 // The others answer for themselves.
                 _ => None,

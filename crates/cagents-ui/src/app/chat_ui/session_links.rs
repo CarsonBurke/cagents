@@ -429,11 +429,10 @@ mod tests {
                 let card = live_chat(&mut app, Some("link"));
                 let session = chat_runtime(&app, card).session.clone();
                 open(&mut app, card);
-                app.status = None;
                 let covered = app.workspace_inputs_blocked();
                 let cards = app.durable.cards.len();
                 drop(app.update(Message::ChatUi(step(session))));
-                assert_eq!(app.status.as_ref().unwrap().message, says);
+                assert_eq!(app.notices.recent().next().unwrap().notice.message, says);
                 assert_eq!(app.durable.cards.len(), cards);
                 assert_eq!(app.workspace_inputs_blocked(), covered);
                 // Nothing is left to jump there once that closes.

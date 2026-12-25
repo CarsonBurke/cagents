@@ -87,7 +87,12 @@ fn automation_activation_opens_it_without_acknowledging_yet() {
             sequence: 42,
         },
     ))));
-    assert!(app.status.is_none(), "nothing is refused");
+    assert!(
+        app.notices
+            .recent()
+            .all(|entry| !entry.notice.message.contains("Automations")),
+        "nothing is refused"
+    );
     let focused = app.workspace.focused().expect("Automations is in front");
     assert_eq!(app.card_state(focused).unwrap().kind, CardKind::Automations);
     assert!(
