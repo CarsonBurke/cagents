@@ -1054,6 +1054,7 @@ fn open(
             std::sync::Arc::clone(&hold),
             opening.clone(),
             inherited.tried,
+            inherited.crashed,
             words,
             facts,
         )?);
