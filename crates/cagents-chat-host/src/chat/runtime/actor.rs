@@ -2059,6 +2059,7 @@ impl Actor {
             execution_without_usage: None,
             execution_capture: None,
             prompt_acknowledgement: None,
+            prompt_queued: false,
             // Its messages begin the turn it starts, as follow-ups would.
             follow_ups: _,
             held_prompt: Some(HeldPrompt::Turn(request)),
