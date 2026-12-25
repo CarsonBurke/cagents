@@ -255,7 +255,12 @@ impl State {
             end,
             facts: facts(place),
             told: facts(&scope),
-            held_up: row.paused_because.clone().or_else(|| row.blocked.clone()),
+            held_up: row
+                .paused_because
+                .as_ref()
+                .or(row.blocked.as_ref())
+                .or(row.wont_start.as_ref())
+                .cloned(),
         }
     }
 

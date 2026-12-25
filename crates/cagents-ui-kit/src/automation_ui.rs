@@ -3645,6 +3645,10 @@ impl State {
                     if let Some(row) = self.rows.iter_mut().find(|row| row.id == id) {
                         *row = Summary {
                             waiting: row.waiting.take(),
+                            wont_start: row
+                                .wont_start
+                                .take()
+                                .filter(|_| row.revision == automation.revision),
                             ..automation.summary(row.last_state)
                         };
                     } else {

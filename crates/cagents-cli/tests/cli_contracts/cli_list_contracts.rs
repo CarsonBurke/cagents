@@ -426,6 +426,7 @@ impl Listing {
                         waiting: None,
                         blocked: None,
                         paused_because: None,
+                        wont_start: None,
                         visibility: automations::Visibility::Headless,
                         event: None,
                         command: None,

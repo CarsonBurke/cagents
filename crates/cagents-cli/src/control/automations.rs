@@ -403,7 +403,7 @@ fn status_human(entry: &cagents::automations::Summary) -> String {
         format!("Blocked: {why}")
     } else if !entry.enabled {
         "Paused".into()
-    } else if let Some(why) = &entry.waiting {
+    } else if let Some(why) = entry.wont_start.as_ref().or(entry.waiting.as_ref()) {
         format!("Enabled · {why}")
     } else if entry.last_state == Some(cagents::automations::FiringState::Waiting) {
         "Enabled · Waiting for input".into()
@@ -801,6 +801,7 @@ mod tests {
             waiting: None,
             blocked: Some("Missing account\nrepair required".into()),
             paused_because: None,
+            wont_start: None,
             visibility: Visibility::Headless,
             event: None,
             command: None,

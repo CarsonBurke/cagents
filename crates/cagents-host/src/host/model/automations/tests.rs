@@ -5424,10 +5424,8 @@ fn a_command_that_cannot_run_pauses_its_automation_and_says_why() {
         assert_eq!(firing.command.as_deref(), Some("Tidy up"));
         let why = firing.diagnostic.unwrap();
         assert!(why.contains(says), "{why}");
-        assert_eq!(
-            why_paused(&registry, automation.id).as_deref(),
-            LifecycleCause::StartPaused.why_paused(Some(StartProblem::Command))
-        );
+        assert!(why.ends_with("Fix that under Edit, then enable it again."));
+        assert_eq!(why_paused(&registry, automation.id), Some(why));
 
         let paused = registry.automation(automation.id).unwrap();
         assert!(!paused.enabled);
@@ -5553,12 +5551,18 @@ fn a_reworded_command_does_not_keep_a_replaced_folder_from_being_confirmed() {
 }
 
 /// A run started by hand is agreed to with what its command said then. If the
-/// command changes while the run waits, nothing starts, and the automation
-/// stays on for its next one.
+/// command says something else while the run waits, nothing starts, and the
+/// automation stays on for its next one. A new name changes nothing.
 #[test]
 fn a_run_by_hand_that_waited_does_not_start_on_a_changed_command() {
     use crate::host::automations::precheck::Outcome;
-    for changed in [false, true] {
+    let mut renamed = saved_command("Tidy up", None);
+    renamed.name = "Tidy".into();
+    for (change, changed) in [
+        (None, false),
+        (Some(renamed), false),
+        (Some(saved_command("Rewrite everything", None)), true),
+    ] {
         let (mut registry, _directory, mut definition) = fixture();
         definition.precheck = Some(crate::automations::Precheck {
             command: "true".into(),
@@ -5573,14 +5577,9 @@ fn a_run_by_hand_that_waited_does_not_start_on_a_changed_command() {
         let claim = run_by_hand(&mut registry, automation.id, 200);
         assert_eq!(claim.firing.state, FiringState::Prechecking);
         assert_eq!(claim.firing.agreed_command, Some(command.revision));
-        if changed {
+        if let Some(change) = change {
             registry
-                .edit_command(
-                    Uuid::new_v4(),
-                    command.id,
-                    command.revision,
-                    saved_command("Rewrite everything", None),
-                )
+                .edit_command(Uuid::new_v4(), command.id, command.revision, change)
                 .unwrap();
         }
         let accepted = registry
@@ -5788,10 +5787,7 @@ fn a_scheduled_run_does_not_follow_a_change_nobody_agreed_to() {
     );
     let paused = registry.automation(automation.id).unwrap();
     assert!(!paused.enabled);
-    assert_eq!(
-        why_paused(&registry, automation.id).as_deref(),
-        LifecycleCause::StartPaused.why_paused(Some(StartProblem::Command))
-    );
+    assert_eq!(why_paused(&registry, automation.id), Some(why));
 
     registry
         .require_shown_command(automation.id, Some(changed.revision))
@@ -5803,7 +5799,204 @@ fn a_scheduled_run_does_not_follow_a_change_nobody_agreed_to() {
     assert_eq!(detail.prompt.as_deref(), Some("Rewrite everything"));
 }
 
-/// Enabling an automation that is on already, as whoever changes its command
+/// Whoever changes a command, having been told which automations run it, has
+/// the enabled ones go on with it. A due run stays due, and nothing else about
+/// them changes.
+#[test]
+fn an_enabled_automation_goes_on_with_a_change_made_by_whoever_was_told() {
+    let (mut registry, _directory, definition) = fixture();
+    let (automation, command) = runs_a_command(
+        &mut registry,
+        definition.clone(),
+        saved_command("Tidy up", None),
+        None,
+    );
+    let mut paused = definition;
+    paused.name = "Paused".into();
+    paused.command.clone_from(&automation.definition.command);
+    paused.session_mode = SessionMode::Fresh;
+    let paused = registry
+        .create_automation(paused, 100, test_identity())
+        .unwrap();
+    let change = saved_command("Rewrite everything", None);
+    let request = Uuid::new_v4();
+    // Its next run is due already.
+    let now_ms = automation.next.as_ref().unwrap().due_ms + 1;
+    let mut changed = || {
+        registry
+            .edit_followed_command(
+                request,
+                command.id,
+                command.revision,
+                change.clone(),
+                Some(now_ms),
+            )
+            .unwrap()
+    };
+    let revision = changed().revision;
+    // Asked again, as after a lost answer, it does nothing more.
+    changed();
+
+    let following = registry.automation(automation.id).unwrap();
+    assert_eq!(following.definition.prompt, "Rewrite everything");
+    let choice = following.definition.command.as_ref().unwrap();
+    assert_eq!(choice.revision, Some(revision));
+    assert!(following.enabled);
+    assert_eq!(following.revision, automation.revision + 1);
+    assert_eq!(following.next, automation.next);
+    assert_eq!(following.execution_revision, automation.execution_revision);
+    assert_eq!(following.target_identity, automation.target_identity);
+    assert_eq!(following.definition.agent, automation.definition.agent);
+    assert_eq!(registry.automation(paused.id).unwrap(), paused);
+    for row in registry.automations(None, 100).unwrap() {
+        assert_eq!(row.wont_start, None);
+    }
+
+    let claim = run_by_schedule(&mut registry, automation.id);
+    assert!(claim.accepted.is_some());
+    let detail = registry.automation_run_detail(claim.firing.id).unwrap();
+    assert_eq!(detail.prompt.as_deref(), Some("Rewrite everything"));
+}
+
+/// Approving an agent's change to a command has the automations follow it as
+/// the person's own does. Declining it, or approving it where nobody said
+/// they would, leaves them on what they had.
+#[test]
+fn an_approved_change_to_a_command_is_followed_where_the_person_was_told() {
+    use crate::{
+        agent_execution::{Lineage, permission::Ceiling},
+        commands::Change,
+        model::TerminalId,
+    };
+    for (approved, told) in [(true, true), (true, false), (false, true)] {
+        let (mut registry, _directory, definition) = fixture();
+        let (automation, command) = runs_a_command(
+            &mut registry,
+            definition,
+            saved_command("Tidy up", None),
+            None,
+        );
+        let proposal = registry
+            .propose_command(
+                Uuid::new_v4(),
+                Lineage(TerminalId::new()),
+                "Agent".into(),
+                Change::Edit {
+                    command: command.id,
+                    revision: command.revision,
+                },
+                saved_command("Rewrite everything", None),
+                &Ceiling::unknown(),
+                200,
+            )
+            .unwrap();
+        registry
+            .resolve_followed_command(
+                proposal.id,
+                proposal.revision,
+                approved,
+                told.then_some(300),
+            )
+            .unwrap();
+        let after = registry.automation(automation.id).unwrap();
+        let row = registry.automations(None, 100).unwrap().remove(0);
+        if approved && told {
+            assert_eq!(after.definition.prompt, "Rewrite everything");
+            assert_eq!(row.wont_start, None);
+        } else {
+            assert_eq!(after, automation);
+        }
+        if approved && !told {
+            let why = row.wont_start.unwrap();
+            assert!(why.contains("changed since this automation was agreed to"));
+        }
+    }
+}
+
+/// An automation that has no answer to what a changed command asks doesn't
+/// follow it, and the list says so before its run does.
+#[test]
+fn an_automation_that_cannot_follow_a_change_says_why() {
+    let (mut registry, _directory, definition) = fixture();
+    let (automation, command) = runs_a_command(
+        &mut registry,
+        definition,
+        saved_command("Tidy up", None),
+        None,
+    );
+    let asks = registry
+        .edit_followed_command(
+            Uuid::new_v4(),
+            command.id,
+            command.revision,
+            saved_command("Tidy the {{input}}", Some("Part")),
+            Some(200),
+        )
+        .unwrap();
+    assert_eq!(registry.automation(automation.id).unwrap(), automation);
+    let row = registry.automations(None, 100).unwrap().remove(0);
+    let why = row.wont_start.unwrap();
+    assert!(why.contains("asks for \"Part\""), "{why}");
+    assert!(why.ends_with("Fix that under Edit, then enable it again."));
+
+    // Asking for nothing again, it can go on.
+    registry
+        .edit_followed_command(
+            Uuid::new_v4(),
+            command.id,
+            asks.revision,
+            saved_command("Tidy everything", None),
+            Some(300),
+        )
+        .unwrap();
+    let row = registry.automations(None, 100).unwrap().remove(0);
+    assert_eq!(row.wont_start, None);
+    let following = registry.automation(automation.id).unwrap();
+    assert_eq!(following.definition.prompt, "Tidy everything");
+}
+
+/// An answer goes with its question: once the command asks for nothing, none
+/// is kept to be given to what it asks for later, or to make a new name for
+/// the automation look like other work.
+#[test]
+fn an_answer_is_dropped_with_its_question() {
+    let (mut registry, _directory, definition) = fixture();
+    let (automation, command) = runs_a_command(
+        &mut registry,
+        definition,
+        saved_command("Tidy the {{input}}", Some("Part")),
+        Some("parser"),
+    );
+    registry
+        .edit_followed_command(
+            Uuid::new_v4(),
+            command.id,
+            command.revision,
+            saved_command("Tidy everything", None),
+            Some(200),
+        )
+        .unwrap();
+    let following = registry.automation(automation.id).unwrap();
+    let choice = following.definition.command.as_ref().unwrap();
+    assert_eq!((&choice.input, &choice.question), (&None, &None));
+
+    let mut renamed = following.definition.clone();
+    renamed.name = "Tidy daily".into();
+    let renamed = registry
+        .edit_automation(
+            following.id,
+            following.revision,
+            renamed,
+            300,
+            test_identity(),
+        )
+        .unwrap();
+    assert!(renamed.enabled);
+    let claim = run_by_schedule(&mut registry, automation.id);
+    let detail = registry.automation_run_detail(claim.firing.id).unwrap();
+    assert_eq!(detail.prompt.as_deref(), Some("Tidy everything"));
+}
+
 /// has it done, agrees to the change and leaves the rest as it was.
 #[test]
 fn an_enabled_automation_goes_on_with_a_change_once_agreed_to() {

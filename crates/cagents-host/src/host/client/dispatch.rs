@@ -135,7 +135,7 @@ pub(super) fn process_admitted_request(
         ClientRequest::Command {
             authority,
             operation,
-        } => agents::command(host, authority, operation),
+        } => agents::command(host, client_id, authority, operation),
         ClientRequest::RetiredPermissionReviewer => Err(ProtocolError::new(
             ProtocolErrorCode::InvalidRequest,
             crate::terminal_ipc::RETIRED_PERMISSION_REVIEWER,

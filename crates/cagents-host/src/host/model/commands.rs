@@ -257,6 +257,25 @@ pub(super) fn read_live(db: &Connection, id: Uuid) -> Result<RevisionRecord, Run
     decode(&row.ok_or(RunError::CommandUnavailable { command: id })?)
 }
 
+/// What the command `id` said at `revision`, also once it is removed.
+pub(super) fn read_revision(
+    db: &Connection,
+    id: Uuid,
+    revision: u64,
+) -> Result<Option<Command>, RunError> {
+    let record: Option<String> = db
+        .query_row(
+            "SELECT record FROM command_revisions WHERE command=?1 AND revision=?2",
+            params![id.to_string(), revision],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(unavailable)?;
+    record
+        .map(|record| decode::<RevisionRecord>(&record).map(|record| record.command))
+        .transpose()
+}
+
 fn check_revision(current_revision: u64, expected: u64) -> Result<(), RunError> {
     if current_revision == expected {
         Ok(())
@@ -475,12 +494,26 @@ impl Registry {
     /// User edits consume their request key only when the change and receipt
     /// both commit. The receipt points to the same revision after later
     /// edits or even removal.
+    #[cfg(test)]
     pub(in crate::host) fn edit_command(
         &mut self,
         request: Uuid,
         id: Uuid,
         revision: u64,
         definition: Definition,
+    ) -> Result<Command, RunError> {
+        self.edit_followed_command(request, id, revision, definition, None)
+    }
+
+    /// Saves the person's change to a command. Given `followed_ms`, the time
+    /// now, the enabled automations that run it go on with it.
+    pub(in crate::host) fn edit_followed_command(
+        &mut self,
+        request: Uuid,
+        id: Uuid,
+        revision: u64,
+        definition: Definition,
+        followed_ms: Option<u64>,
     ) -> Result<Command, RunError> {
         if request.is_nil() {
             return Err(RunError::InvalidRequest(
@@ -532,6 +565,9 @@ impl Registry {
             params![request_id, command_id, revision, command.revision, requested],
         )
         .map_err(unavailable)?;
+        if let Some(now_ms) = followed_ms {
+            super::automations::follow_command(&tx, id, now_ms).map_err(unavailable)?;
+        }
         tx.commit().map_err(unavailable)?;
         Ok(command)
     }
@@ -687,11 +723,24 @@ impl Registry {
         Ok(record.proposal)
     }
 
+    #[cfg(test)]
     pub(in crate::host) fn resolve_command_proposal(
         &mut self,
         id: Uuid,
         revision: u64,
         approved: bool,
+    ) -> Result<Proposal, RunError> {
+        self.resolve_followed_command(id, revision, approved, None)
+    }
+
+    /// Settles an agent's request. An approved change is the person's own
+    /// from then on, and is followed as [`Self::edit_followed_command`] has it.
+    pub(in crate::host) fn resolve_followed_command(
+        &mut self,
+        id: Uuid,
+        revision: u64,
+        approved: bool,
+        followed_ms: Option<u64>,
     ) -> Result<Proposal, RunError> {
         let tx = self
             .db
@@ -724,7 +773,12 @@ impl Registry {
                 Change::Edit { command, revision } => {
                     let current = read_live(&tx, command)?;
                     check_revision(current.command.revision, revision)?;
-                    edit(&tx, current, definition)?
+                    let changed = edit(&tx, current, definition)?;
+                    if let Some(now_ms) = followed_ms {
+                        super::automations::follow_command(&tx, command, now_ms)
+                            .map_err(unavailable)?;
+                    }
+                    changed
                 }
             };
             ProposalState::Approved {

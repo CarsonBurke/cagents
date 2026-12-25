@@ -2166,6 +2166,10 @@ pub struct Summary {
     /// As [`Automation::paused_because`] has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused_because: Option<String>,
+    /// Why its next run won't start, though it is enabled: its saved command
+    /// changed. Told for each list, as `waiting` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wont_start: Option<String>,
     #[serde(default)]
     pub visibility: Visibility,
     /// What starts it, when an event does rather than a schedule.
@@ -2194,6 +2198,7 @@ impl Automation {
             waiting: None,
             blocked: self.blocked.clone(),
             paused_because: self.paused_because.clone(),
+            wont_start: None,
             visibility: self.definition.visibility.unwrap_or_default(),
             event: self
                 .definition

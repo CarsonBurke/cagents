@@ -7,11 +7,11 @@ use super::automation_ui::transport;
 use super::request_failure::{self, Activity};
 use super::*;
 use crate::command_ui::{Catalog, Effect};
-use crate::commands::{MAX_PAGE, Request, Response, Summary};
+use crate::commands::{Follower, MAX_PAGE, Request, Response, Summary};
 use crate::model::AgentId;
 
-/// What the automations that run each saved command are called.
-type Users = std::collections::BTreeMap<uuid::Uuid, Vec<String>>;
+/// The automations that run each saved command.
+pub(super) type Users = std::collections::BTreeMap<uuid::Uuid, Vec<Follower>>;
 
 #[derive(Default)]
 pub(super) struct Commands {
@@ -34,9 +34,9 @@ impl Commands {
         self.rows.iter().find(|row| row.id == id)
     }
 
-    /// What the automations that run the command `id` are called, or `None`
-    /// while that isn't known.
-    pub(super) fn users(&self, id: uuid::Uuid) -> Option<&[String]> {
+    /// The automations that run the command `id`, or `None` while they aren't
+    /// known.
+    pub(super) fn users(&self, id: uuid::Uuid) -> Option<&[Follower]> {
         let users = self.users.as_ref()?;
         Some(users.get(&id).map_or(&[], Vec::as_slice))
     }
@@ -101,8 +101,8 @@ fn read_catalog() -> Result<Vec<Summary>, String> {
     )
 }
 
-/// The names of the automations that run each saved command.
-fn read_users() -> Result<Users, String> {
+/// Reads the automations that run each saved command.
+pub(super) fn read_users() -> Result<Users, String> {
     let activity = Activity::ViewAutomations;
     let context = transport::Context::capture();
     let scoped = context.is_scoped();
@@ -116,20 +116,13 @@ fn read_users() -> Result<Users, String> {
 /// start the daemon, as a request the reader made.
 pub(super) fn send(request: Request) -> iced::Task<Result<Response, request_failure::Failure>> {
     let activity = Activity::command(&request);
-    ask(activity, move |client| client.command(request))
-}
-
-fn ask(
-    activity: Activity,
-    ask: impl FnOnce(&mut transport::Connection) -> Result<Response, crate::control::ControlError>
-    + Send
-    + 'static,
-) -> iced::Task<Result<Response, request_failure::Failure>> {
     iced::Task::future(async move {
         tokio::task::spawn_blocking(move || {
             let context = transport::Context::capture();
             let scoped = context.is_scoped();
-            ask(&mut context.connect(activity)?)
+            context
+                .connect(activity)?
+                .command(request)
                 .map_err(|error| request_failure::Failure::control(error, activity, scoped))
         })
         .await
@@ -163,6 +156,7 @@ impl Cagents {
             Action::Read(result) => {
                 self.commands.reading = false;
                 let mut requests = Task::none();
+                let mut users = Task::none();
                 match &*result {
                     Ok(rows) => {
                         if self.commands.rows != *rows {
@@ -170,6 +164,11 @@ impl Cagents {
                             // and so does a request for one.
                             self.automation_ui.changed();
                             requests = self.requested_commands_changed();
+                            // The open one's page says which automations its
+                            // change leaves behind, and why.
+                            if self.commands.pane.open_command().is_some() {
+                                users = self.read_command_users();
+                            }
                         }
                         self.commands.rows = rows.clone();
                         self.commands.catalog = Catalog::Read;
@@ -193,7 +192,7 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                Task::batch([reread, requests, self.command_pane_effect(effect)])
+                Task::batch([reread, requests, users, self.command_pane_effect(effect)])
             }
             Action::Users(read, _) if read != self.commands.users_read => Task::none(),
             Action::Users(_, result) => {
@@ -264,38 +263,23 @@ impl Cagents {
         );
     }
 
-    /// Something happened to `agents`, perhaps to a run the Commands view
-    /// lists.
-    pub(super) fn command_agents_changed(
-        &mut self,
-        agents: impl Iterator<Item = AgentId>,
-    ) -> Option<Task<Message>> {
-        let effect = self.commands.pane.agents_changed(agents)?;
-        Some(self.command_pane_effect(Some(effect)))
+    /// A run of `command` started, from the palette or the pane.
+    pub(super) fn command_ran(&mut self, command: uuid::Uuid) -> Task<Message> {
+        let effect = self.commands.pane.ran(command);
+        self.command_pane_effect(effect)
     }
 
     pub(super) fn command_pane_effect(&mut self, effect: Option<Effect>) -> Task<Message> {
         match effect {
             None => Task::none(),
-            Some(Effect::Request { sequence, request }) => {
-                let sent = if let Request::Edit { id, .. } = &*request {
-                    // The editor named these under the instructions.
-                    let told = self.commands.users(*id).map(<[String]>::to_vec);
-                    ask(Activity::command(&request), move |client| {
-                        client.change_command(*request, told.as_deref())
-                    })
-                } else {
-                    send(*request)
-                };
-                sent.map(move |result| {
-                    cosmic::Action::App(Message::Commands(Action::Pane(
-                        crate::command_ui::Action::Received {
-                            sequence,
-                            result: Arc::new(result.map_err(request_failure::Failure::into_text)),
-                        },
-                    )))
-                })
-            }
+            Some(Effect::Request { sequence, request }) => send(*request).map(move |result| {
+                cosmic::Action::App(Message::Commands(Action::Pane(
+                    crate::command_ui::Action::Received {
+                        sequence,
+                        result: Arc::new(result.map_err(request_failure::Failure::into_text)),
+                    },
+                )))
+            }),
             Some(Effect::Run(command)) => self.start_command_run(
                 super::palette_ui::command_run::Chosen::from_command(&command),
             ),
@@ -363,11 +347,10 @@ impl Cagents {
     pub(super) fn show_commands(&mut self) -> Task<Message> {
         self.automation_ui.show_commands();
         self.refresh_command_choices();
-        let effect = self
+        let _ = self
             .commands
             .pane
             .set_catalog(&self.commands.rows, self.commands.catalog.clone());
-        let reread = self.command_pane_effect(effect);
         self.sync_pending_proposal_views();
         let open = self.open_utility_card(CardKind::Automations);
         // A window that has not read the list yet, or failed to, reads it now.
@@ -382,7 +365,7 @@ impl Cagents {
             self.command_requests_changed()
         };
         // Which automations run a command is said on its page.
-        Task::batch([open, reread, read, proposals, self.read_command_users()])
+        Task::batch([open, read, proposals, self.read_command_users()])
     }
 
     /// Opens the Commands view on a new command's editor.

@@ -613,6 +613,9 @@ fn serve_connection_inner<R: Into<Answer>>(
                 break;
             }
             connected = true;
+            if capabilities.is_some_and(|known| known.contains(Capability::CommandFollowers)) {
+                host.client_standing().set_names_followers(client_id);
+            }
             let hold = (!resume.is_empty()).then(|| delivery.replay_hold());
             let (resumed, replay) = match prepare_resume(
                 &host,

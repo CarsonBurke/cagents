@@ -1712,6 +1712,8 @@ pub(in crate::host) struct ClientStanding {
         BTreeMap<ClientId, crate::agent_execution::Authority>,
     /// The chat each update connection closes next, for the person to resume.
     reopening: BTreeMap<ClientId, TerminalId>,
+    /// The clients that say which automations follow a changed command.
+    names_followers: BTreeSet<ClientId>,
 }
 
 impl ClientStanding {
@@ -1771,6 +1773,15 @@ impl SharedClientStanding {
         standing.agent_clients.remove(&client);
         standing.agent_client_authorities.remove(&client);
         standing.reopening.remove(&client);
+        standing.names_followers.remove(&client);
+    }
+
+    pub(in crate::host) fn set_names_followers(&self, client: ClientId) {
+        self.lock().names_followers.insert(client);
+    }
+
+    pub(in crate::host) fn names_followers(&self, client: ClientId) -> bool {
+        self.lock().names_followers.contains(&client)
     }
 
     pub(in crate::host) fn reopens(&self, client: ClientId, chat: TerminalId) {

@@ -1813,7 +1813,7 @@ impl NamedEnvelope {
             request_id,
             proof,
             name: capability.name().to_owned(),
-            payload: postcard::to_allocvec(&payload)?,
+            payload: postcard::to_stdvec(&payload)?,
         })
     }
 
@@ -3163,6 +3163,7 @@ mod tests {
             waiting: None,
             blocked: None,
             paused_because: None,
+            wont_start: None,
             visibility: Visibility::Headfull,
             event: None,
             command: None,
@@ -3766,7 +3767,7 @@ mod tests {
             serde_json::to_value(&outcome).unwrap(),
             serde_json::json!({"Failed": "Claude Code could not read usage just now"})
         );
-        let sent = postcard::to_allocvec(&AccountCheckReply(AccountChecked::new(outcome.clone())));
+        let sent = postcard::to_stdvec(&AccountCheckReply(AccountChecked::new(outcome.clone())));
         let AccountCheckReply(read) = postcard::from_bytes(&sent.unwrap()).unwrap();
         assert_eq!(read.into_outcome(), outcome);
     }
@@ -4038,7 +4039,7 @@ mod tests {
             (crate::device_trust::RelayReach::Hooked, 3u8),
         ] {
             let reply = RelayReply::Replied { reach, waits: true };
-            let encoded = postcard::to_allocvec(&reply).unwrap();
+            let encoded = postcard::to_stdvec(&reply).unwrap();
             assert_eq!(encoded, vec![3, wire_index, 1]);
             assert_eq!(postcard::from_bytes::<RelayReply>(&encoded).unwrap(), reply);
         }

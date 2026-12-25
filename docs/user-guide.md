@@ -1374,8 +1374,9 @@ automation do more. **Enable** and **Run now** agree to the command as the page
 shows it: if it was changed since, nothing starts until you have read what it
 says now. That also goes for a run you started that is still waiting to begin.
 When you change the command yourself, or approve a change an agent asked for,
-cagents names the automations that follow it, and they go on with the new
-instructions. After any other change that reaches their instructions, the next
+cagents names the enabled automations that follow it, and they go on with the
+new instructions at their next time. One the new instructions can't run in is
+named with the reason. After any other change that reaches their instructions, the next
 run they start by themselves doesn't begin, and the automation pauses until you
 have read the command and enabled it again. An answer to what a command asks
 counts only for that question. A command that runs on a pull request or an

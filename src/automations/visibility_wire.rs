@@ -47,6 +47,8 @@ struct BaselineSummary {
     blocked: Option<String>,
     #[serde(skip)]
     paused_because: Option<String>,
+    #[serde(skip)]
+    wont_start: Option<String>,
     #[serde(skip, default = "baseline_visibility")]
     visibility: Visibility,
     #[serde(skip)]
