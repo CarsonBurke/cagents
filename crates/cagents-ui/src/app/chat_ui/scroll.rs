@@ -1748,6 +1748,20 @@ impl Context {
             .filter(|(rest, top)| (rest.top - top).abs() <= 1.0)
             .map(|(rest, _)| rest)
     }
+
+    /// Which way a reader who moves from `from` to `to` goes on from where
+    /// they were left. Like one who leaves the end, they read on their own
+    /// from there, and the window has to stay with what they read.
+    fn leaves_rest(&self, from: Option<f32>, to: f32) -> Option<view::Page> {
+        let (rest, from) = self.rested.as_ref().zip(from)?;
+        let there = |top: f32| (rest.top - top).abs() <= 1.0;
+        (there(from) && !there(to)).then_some(if to < from {
+            view::Page::Earlier
+        } else {
+            view::Page::Newer
+        })
+    }
+
     /// Has the viewport begin under the first `covered` pixels of the pane,
     /// at the rows that are there.
     fn cover(&mut self, covered: f32) {
@@ -3514,7 +3528,8 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                         wheel,
                         false,
                         self.history.pages,
-                    );
+                    )
+                    .or_else(|| anchor.contexts[index].leaves_rest(Some(saved_top), top));
                     // Keep the direction for the same window's measured
                     // viewport. The saved pixels can place the reader but
                     // cannot decide which page to request.
@@ -3675,8 +3690,14 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                 child_captured,
                 self.history.pages,
             );
+            let leaves_rest = anchor
+                .contexts
+                .iter()
+                .find(|context| context.subagent.as_deref() == self.subagent_str())
+                .and_then(|context| context.leaves_rest(before.0, top));
             let direction = anchor
                 .ahead_once(direction, wheel.is_some(), scroll, self.pivot_id())
+                .or(leaves_rest)
                 .or(anchor.pending_input)
                 .or(deferred_wheel);
             if changed || direction.is_some() {
