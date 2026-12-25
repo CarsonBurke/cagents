@@ -540,7 +540,7 @@ fn typing_waits_until_a_daemon_answers_it() {
     mock.resume();
     mock.attach();
     assert_eq!(taken(&mut mock, 1).len(), 1);
-    settle(&mut mock, 1);
+    settle(&mut mock, 2);
     assert!(!surface.typing_waiting());
 
     let paste = surface.reserve_input().unwrap();
@@ -553,6 +553,7 @@ fn typing_waits_until_a_daemon_answers_it() {
 
     surface.input("three").unwrap();
     mock.request();
+    let _paste = surface.reserve_input().unwrap();
     assert!(surface.typing_waiting());
     mock.stop();
     assert!(!surface.typing_waiting(), "nothing can come of it any more");

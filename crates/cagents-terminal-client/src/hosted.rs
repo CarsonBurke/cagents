@@ -1505,7 +1505,7 @@ impl HostedTerminalHandle {
     /// Whether something typed or pasted here waits for a daemon to take it, or
     /// to say that it did. Only this handle knows of it, so it's lost with it.
     pub fn typing_waiting(&self) -> bool {
-        !self.inner.stop.is_requested()
+        self.attachment_expected()
             && self
                 .inner
                 .published
