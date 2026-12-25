@@ -34,6 +34,9 @@ thread_local! {
     /// Whether the pointer was over a resize handle at the motion before
     /// the latest, and at the latest; see [`mark_on_resize_handle`].
     static ON_RESIZE_HANDLE: Cell<(bool, bool)> = const { Cell::new((false, false)) };
+    /// Whether a resize handle took the press being delivered; see
+    /// [`mark_press_on_resize_handle`].
+    static RESIZE_PRESS: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Called by a resize handle that the latest pointer motion is over, so hover
@@ -43,6 +46,20 @@ pub fn mark_on_resize_handle() {
         let (previous, _) = cell.get();
         cell.set((previous, true));
     });
+}
+
+/// Called by a resize handle as a frame finds that it moved away from under a
+/// pointer that stayed still, so the next press there is for what took its
+/// place.
+pub fn unmark_on_resize_handle() {
+    ON_RESIZE_HANDLE.with(|cell| cell.set((cell.get().0, false)));
+}
+
+/// Called by a resize handle that takes a press. Resizing chooses nothing, so
+/// [`observe`] then leaves the keyboard with the control that had it, which
+/// lets go of it on any press elsewhere.
+pub fn mark_press_on_resize_handle() {
+    RESIZE_PRESS.set(true);
 }
 
 /// Whether the latest pointer motion was over a resize handle. Complete once
@@ -191,6 +208,28 @@ impl Operation for FindKeyboard {
     fn custom(&mut self, _id: Option<&Id>, _bounds: Rectangle, state: &mut dyn std::any::Any) {
         if state.is::<EditorMarker>() {
             self.field();
+        }
+    }
+}
+
+/// Finds the control that has the keyboard, if it has an [`Id`] to give the
+/// keyboard back by.
+#[derive(Default)]
+struct Held(Option<Id>);
+
+impl Operation for Held {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+
+    fn focusable(
+        &mut self,
+        id: Option<&Id>,
+        _bounds: Rectangle,
+        state: &mut dyn operation::Focusable,
+    ) {
+        if self.0.is_none() && state.is_focused() {
+            self.0 = id.cloned();
         }
     }
 }
@@ -440,6 +479,20 @@ impl<Message> Widget<Message, Theme, Renderer> for Observed<'_, Message> {
             let in_overlay = self.trace.0.get().in_overlay;
             self.trace.set_keyboard(in_overlay.unwrap_or(find.place));
         }
+        let pressed = matches!(
+            event,
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+        );
+        let mut held = Held::default();
+        if pressed && on_resize_handle() {
+            self.content.as_widget_mut().operate(
+                &mut tree.children[0],
+                layout,
+                renderer,
+                &mut held,
+            );
+        }
+        RESIZE_PRESS.set(false);
         self.content.as_widget_mut().update(
             &mut tree.children[0],
             event,
@@ -450,6 +503,14 @@ impl<Message> Widget<Message, Theme, Renderer> for Observed<'_, Message> {
             shell,
             viewport,
         );
+        if let Some(id) = held.0.filter(|_| RESIZE_PRESS.take()) {
+            self.content.as_widget_mut().operate(
+                &mut tree.children[0],
+                layout,
+                renderer,
+                &mut operation::focusable::focus::<()>(id),
+            );
+        }
     }
 
     fn mouse_interaction(

@@ -214,6 +214,7 @@ impl<'a, Message: 'a> Splitter<'a, Message> {
                 // arrow keys here while letters still went to the composer.
                 state.is_focused = false;
                 if let Some(position) = cursor.position_over(bounds) {
+                    crate::input_trace::mark_press_on_resize_handle();
                     let now = std::time::Instant::now();
                     if state.last_click.take().is_some_and(|previous| {
                         now.duration_since(previous) <= std::time::Duration::from_millis(400)
@@ -471,7 +472,9 @@ impl<'view, Message: 'view> Widget<Message, Theme, Renderer> for Splitter<'view,
             // is then repainted when the pointer leaves it.
             Event::Window(window::Event::RedrawRequested(now)) => {
                 if !hovered {
-                    state.hovered_since = None;
+                    if state.hovered_since.take().is_some() {
+                        crate::input_trace::unmark_on_resize_handle();
+                    }
                     state.hover_shown = false;
                 } else if let Some(since) = state.hovered_since {
                     let due = since + HIGHLIGHT_DWELL;

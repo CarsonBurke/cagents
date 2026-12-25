@@ -1207,12 +1207,6 @@ impl Cagents {
                 let minimum = limits.minimum;
                 let width = width.clamp(minimum, maximum);
                 let fraction = self.workspace.preferred_width_for_resize(card, width) / viewport;
-                if self.workspace.focused() != Some(card)
-                    && let Err(error) = self.workspace.focus(card)
-                {
-                    self.report_strip_error(StripAttempt::Resize, Some(card), &error);
-                    return Task::none();
-                }
                 match self
                     .workspace
                     .set_card_width(card, CardWidth::Fraction(fraction))

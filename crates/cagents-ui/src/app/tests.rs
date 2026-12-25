@@ -16146,16 +16146,47 @@ impl<'a> Keyboard<'a> {
         (messages, heard)
     }
 
-    /// Clicks `control`.
-    pub(super) fn click(&mut self, control: &widget::Id) {
-        use cosmic::iced::mouse;
+    fn center_of(&mut self, control: &widget::Id) -> iced::Point {
         let mut bounds = FocusableBounds(HashMap::new());
         self.window(|ui, renderer| ui.operate(renderer, &mut bounds));
-        let at = bounds
+        bounds
             .0
             .get(&control.to_string())
             .unwrap_or_else(|| panic!("{control} is in the window"))
-            .center();
+            .center()
+    }
+
+    /// Drags `control` right by `by`, doing `held` before letting go.
+    pub(super) fn drag(&mut self, control: &widget::Id, by: f32, held: impl FnOnce(&mut Self)) {
+        use cosmic::iced::mouse;
+        let at = self.center_of(control);
+        let to = iced::Point::new(at.x + by, at.y);
+        for (event, at) in [
+            (mouse::Event::CursorMoved { position: at }, at),
+            (mouse::Event::ButtonPressed(mouse::Button::Left), at),
+            (mouse::Event::CursorMoved { position: to }, to),
+        ] {
+            self.point(event, at);
+        }
+        held(self);
+        self.point(mouse::Event::ButtonReleased(mouse::Button::Left), to);
+    }
+
+    /// Delivers `event` with the pointer at `at`, and applies what comes of it.
+    fn point(&mut self, event: iced::mouse::Event, at: iced::Point) {
+        let (messages, _) = self.events(
+            &[iced::Event::Mouse(event)],
+            iced::mouse::Cursor::Available(at),
+        );
+        for message in messages {
+            self.update(message);
+        }
+    }
+
+    /// Clicks `control`.
+    pub(super) fn click(&mut self, control: &widget::Id) {
+        use cosmic::iced::mouse;
+        let at = self.center_of(control);
         let landing = self.app.has_landing();
         let (messages, _) = self.events(
             &[

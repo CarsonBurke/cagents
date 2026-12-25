@@ -1226,7 +1226,7 @@ impl Workspace {
             return ViewportUpdate::unchanged();
         }
         self.rebuild_geometry();
-        self.reveal_focused();
+        self.reveal(id);
         self.refresh_visibility(false)
     }
 
@@ -2608,9 +2608,15 @@ impl Workspace {
     }
 
     fn reveal_focused(&mut self) {
-        let Some(focused) = self.focused else {
-            return;
-        };
+        // A pane being resized is the one looked at, whichever has the
+        // keyboard: the strip follows its edge.
+        let resizing = self.resize_limits.map(|(id, _)| id);
+        if let Some(id) = resizing.or(self.focused) {
+            self.reveal(id);
+        }
+    }
+
+    fn reveal(&mut self, id: CardId) {
         // While a splitter is dragged the strip stays under the pointer:
         // a width that happens to tile the viewport must not swing the
         // camera to a tidier offset mid-drag. The drag's end reveals again.
@@ -2621,7 +2627,7 @@ impl Workspace {
         };
         if let Some(target) = offset(
             &self.geometry,
-            focused,
+            id,
             self.viewport_width,
             self.camera.target(),
         ) {
