@@ -10425,21 +10425,34 @@ async fn a_pane_name_the_registry_changed_is_saved_so_the_next_start_admits_its_
     // Unsaved, the next start reads the old name back and migrates the
     // view again (#3032).
     let mut stream = iced::runtime::task::into_stream(task).expect("projection saves");
-    let saved = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while let Some(action) = stream.next().await {
-            if let iced::runtime::Action::Output(cosmic::Action::App(Message::SettingsSaved {
-                result,
-                ..
-            })) = action
+    // The two are written side by side, so either can be told of first.
+    let (mut settings_saved, mut view_saved) = (false, false);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !(settings_saved && view_saved) {
+            match stream
+                .next()
+                .await
+                .expect("the projection saves the settings and the view")
             {
-                return result;
+                iced::runtime::Action::Output(cosmic::Action::App(Message::SettingsSaved {
+                    result,
+                    ..
+                })) => {
+                    result.unwrap();
+                    settings_saved = true;
+                }
+                iced::runtime::Action::Output(cosmic::Action::App(Message::WindowViewSaved(
+                    result,
+                ))) => {
+                    result.unwrap();
+                    view_saved = true;
+                }
+                _ => {}
             }
         }
-        Err("projection did not save the window's settings".into())
     })
     .await
-    .expect("the settings save finishes");
-    saved.unwrap();
+    .expect("both saves finish");
     let view: WindowView =
         serde_json::from_str(&store.load_window_view().unwrap().unwrap()).unwrap();
     assert_eq!(
