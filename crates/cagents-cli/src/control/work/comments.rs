@@ -2,9 +2,12 @@
 //! requests and keeps for later; see [`cagents::candidates::items`].
 
 use super::*;
-use cagents::candidates::{
-    MAX_TEXT_BYTES,
-    items::{Comment, ItemRecord, ItemRef, ItemRequest, Place},
+use cagents::{
+    candidates::{
+        MAX_TEXT_BYTES,
+        items::{Comment, ItemRecord, ItemRef, ItemRequest, Place},
+    },
+    model::id_prefix,
 };
 use std::fmt::Write as _;
 use uuid::Uuid;
@@ -226,16 +229,20 @@ pub(super) fn named<'a>(items: &'a [Item], name: &str) -> Result<&'a Item, AppEr
 
 /// The comment whose ID starts with `id`, and the item it is filed under.
 fn one(records: Vec<ItemRecord>, id: &str) -> Result<(ItemRef, Comment), AppError> {
-    let wanted = id.to_ascii_lowercase();
+    let prefix = id_prefix(id);
     let found = records.into_iter().flat_map(|record| {
         let ItemRecord { item, comments, .. } = record;
         comments
             .into_iter()
             .filter_map(move |comment| Some((item.clone()?, comment)))
     });
-    let mut matching = found.filter(|(_, comment)| comment.id.to_string().starts_with(&wanted));
+    let mut matching = found.filter(|(_, comment)| {
+        prefix
+            .as_deref()
+            .is_some_and(|prefix| comment.id.to_string().starts_with(prefix))
+    });
     match (matching.next(), matching.next()) {
-        (Some(comment), None) if !wanted.is_empty() => Ok(comment),
+        (Some(comment), None) => Ok(comment),
         (None, _) => Err(AppError::new(
             "work",
             format!("No comment that waits has the ID {id}. `cagents work comments` lists them."),
@@ -414,14 +421,15 @@ mod tests {
     #[test]
     fn a_comment_is_found_by_the_start_of_its_id() {
         let found = |id: &str| one(records(), id).map(|(item, comment)| (item.key, comment.text));
-        let (key, text) = found("01").unwrap();
+        let (key, text) = found("0100").unwrap();
         assert_eq!(key, ItemKey::Branch("fix".into()));
         assert_eq!(text, "Why?\n    if  quota {");
-        assert!(found("02").is_err(), "two start with it");
+        assert!(found("0200").is_err(), "two start with it");
         let whole = Uuid::from_u128((2 << 120) + 1).to_string();
         assert_eq!(found(&whole.to_uppercase()).unwrap().1, "Later");
-        assert!(found("03").is_err());
-        assert!(found("").is_err());
+        for missing in ["0300", "", "01", "010"] {
+            assert!(found(missing).is_err(), "{missing:?}");
+        }
     }
 
     #[test]

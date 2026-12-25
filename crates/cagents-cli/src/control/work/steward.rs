@@ -2,7 +2,7 @@
 //! work through; see [`cagents::candidates::steward`].
 
 use super::{
-    super::format::{abbreviation, hint, plain, prefix, program, relative_time},
+    super::format::{MIN_ABBREVIATION, abbreviation, hint, plain, prefix, program, relative_time},
     comments::{item_name, named},
     *,
 };
@@ -11,6 +11,7 @@ use cagents::{
         items::ItemRef,
         steward::{Entry, Mode, Queue, Request as QueueRequest, State, same_pull_request},
     },
+    model::id_prefix,
     work::{branch_display, branch_name},
 };
 use std::fmt::Write as _;
@@ -96,7 +97,8 @@ impl Daemon {
 }
 
 /// The one entry `name` stands for: by its branch, its worktree's path, its
-/// pull request's number or address, or the start of its ID.
+/// pull request's number or address, or its ID as the listing
+/// shortens it.
 fn entry<'a>(queue: &'a Queue, name: &str) -> Result<&'a Entry, AppError> {
     let is_named = |entry: &&Entry| {
         let its_own = match &entry.item.key {
@@ -110,14 +112,17 @@ fn entry<'a>(queue: &'a Queue, name: &str) -> Result<&'a Entry, AppError> {
         });
         its_own || its_pull_request
     };
-    // An ID is only looked at when nothing is called that.
+    // An ID is only looked at when nothing is called that, and only by as much
+    // of it as the listing prints: a pull request that has left the queue can
+    // have a number of four digits or more.
     let mut found: Vec<_> = queue.entries.iter().filter(is_named).collect();
-    if found.is_empty() && !name.is_empty() {
-        let id = name.to_ascii_lowercase();
+    if found.is_empty()
+        && let Some(prefix) = id_prefix(name).filter(|id| id.len() >= MIN_ABBREVIATION)
+    {
         found = queue
             .entries
             .iter()
-            .filter(|entry| entry.id.to_string().starts_with(&id))
+            .filter(|entry| entry.id.to_string().starts_with(&prefix))
             .collect();
     }
     match found[..] {
@@ -250,7 +255,11 @@ mod tests {
         let found = |name: &str| entry(&queue, name).map(|entry| entry.id.as_u128() >> 120);
         assert_eq!(found("fix").unwrap(), 1);
         assert_eq!(found("https://github.com/Me/app/pull/7/").unwrap(), 1);
-        assert_eq!(found("02").unwrap(), 2);
+        assert_eq!(found("02000000").unwrap(), 2);
+        // The start of an entry's ID, but as likely a pull request that left.
+        for number in ["1", "02", "0200", "#0200"] {
+            assert!(found(number).is_err(), "{number}");
+        }
         assert!(found("7").is_err(), "two projects have a 7");
         assert!(found("other").is_err());
         assert!(found("").is_err());

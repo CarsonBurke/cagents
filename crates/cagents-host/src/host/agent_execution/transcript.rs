@@ -21,7 +21,7 @@ use crate::{
         self, Item, ItemContent, Launch, Phase, Role,
         protocol::codex::rollout::{Batch, CursorHints, Ending, IdHint, IdHints, Rollout},
     },
-    model::TerminalId,
+    model::{MIN_ID_PREFIX, TerminalId},
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -33,8 +33,6 @@ mod antigravity;
 mod json_lines;
 mod muse;
 
-/// The shortest handle accepted, as for messages.
-const MIN_HANDLE: usize = 4;
 /// Provider history pages read for one reply before it stops with a cursor.
 const MAX_PAGES: usize = 4_096;
 
@@ -302,9 +300,9 @@ fn resolve(
         };
     }
     let handle = handle.to_ascii_lowercase();
-    if handle.len() < MIN_HANDLE {
+    if handle.len() < MIN_ID_PREFIX {
         return Err(format!(
-            "Name the session by at least {MIN_HANDLE} characters of its ID"
+            "Name the session by at least {MIN_ID_PREFIX} characters of its ID"
         ));
     }
     let matches = |id: &dyn std::fmt::Display| id.to_string().starts_with(&handle);
@@ -386,7 +384,7 @@ fn add_saved_consoles(
 ) -> Result<HashSet<TerminalId>, String> {
     let mut durable_consoles = HashSet::new();
     let prefix = handle.to_ascii_lowercase();
-    if handle == "parent" || prefix.len() < MIN_HANDLE {
+    if handle == "parent" || prefix.len() < MIN_ID_PREFIX {
         return Ok(durable_consoles);
     }
     let (origin, _) = match super::checked_caller(host, authority) {

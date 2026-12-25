@@ -10,7 +10,7 @@ use crate::{
         AcceptanceError, Lineage,
         mailbox::{Inbox, MAX_PENDING, Message, Party, Receipt, State},
     },
-    model::{MessageId, TerminalId},
+    model::{MIN_ID_PREFIX, MessageId, TerminalId, id_prefix},
 };
 use rusqlite::{
     Connection, Row, TransactionBehavior, params,
@@ -826,10 +826,12 @@ impl Registry {
         session: Option<TerminalId>,
         handle: &str,
     ) -> Result<Message, AcceptanceError> {
-        let handle = handle.to_ascii_lowercase();
-        if !handle.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
-            return Err(format!("No message {handle} was left for you").into());
-        }
+        let Some(handle) = id_prefix(handle) else {
+            return Err(format!(
+                "No message {handle} was left for you; name one by at least {MIN_ID_PREFIX} characters of its ID"
+            )
+            .into());
+        };
         let mut statement = self
             .db
             .prepare_cached(&format!(
@@ -2958,7 +2960,10 @@ mod tests {
         // Another lineage, the user, and a pattern are refused.
         assert!(registry.received_message(Some(a), prefix).is_err());
         assert!(registry.received_message(None, prefix).is_err());
-        assert!(registry.received_message(Some(b), "%").is_err());
+        // So is too little of the ID to mean that message.
+        for handle in ["%", "", &prefix[..1], &prefix[..3]] {
+            assert!(registry.received_message(Some(b), handle).is_err());
+        }
     }
 
     #[test]

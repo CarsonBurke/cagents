@@ -4,7 +4,7 @@
 use super::*;
 use cagents::{
     browser_agent::{BrowserControl, BrowserPane, Reply, Request},
-    model::BrowserId,
+    model::{BrowserId, id_prefix},
 };
 
 pub(super) fn execute(
@@ -145,10 +145,17 @@ fn resolve(client: &mut ControlClient, id: &str) -> Result<BrowserId, AppError> 
     if id.is_empty() {
         return Err(AppError::new("not_found", "The browser ID is empty"));
     }
-    let panes = list(client)?;
-    let mut matches = panes
-        .iter()
-        .filter(|pane| pane.browser.to_string().starts_with(&id));
+    find(&list(client)?, &id)
+}
+
+/// The one of `panes` whose ID starts with `id`.
+fn find(panes: &[BrowserPane], id: &str) -> Result<BrowserId, AppError> {
+    let prefix = id_prefix(id);
+    let mut matches = panes.iter().filter(|pane| {
+        prefix
+            .as_deref()
+            .is_some_and(|prefix| pane.browser.to_string().starts_with(prefix))
+    });
     match (matches.next(), matches.next()) {
         (Some(pane), None) => Ok(pane.browser),
         (Some(_), Some(_)) => Err(AppError::new(
@@ -157,9 +164,7 @@ fn resolve(client: &mut ControlClient, id: &str) -> Result<BrowserId, AppError> 
         )),
         (None, _) => Err(AppError::new(
             "not_found",
-            format!(
-                "No browser pane of yours starts with {id:?}. `cagents browser list` lists them"
-            ),
+            format!("No browser pane of yours goes by {id:?}. `cagents browser list` lists them"),
         )),
     }
 }
@@ -287,6 +292,23 @@ mod tests {
             address_from("./missing.html", here).unwrap_err().kind,
             "not_found"
         );
+    }
+
+    #[test]
+    fn a_pane_is_found_by_four_or_more_characters_of_its_id() {
+        let mut first = pane(BrowserControl::Agent);
+        first.browser = "1a2b3c4d-0000-4000-8000-000000000001".parse().unwrap();
+        let mut second = pane(BrowserControl::Agent);
+        second.browser = "1a2b9999-0000-4000-8000-000000000002".parse().unwrap();
+        let panes = [first, second];
+        for id in ["1a2b3", short(panes[0].browser).as_str()] {
+            assert_eq!(find(&panes, id).unwrap(), panes[0].browser, "{id}");
+        }
+        assert_eq!(find(&panes, "1a2b").unwrap_err().kind, "ambiguous");
+        // One pane's ID starts with it, but it is too little to mean that pane.
+        for id in ["1", "1a2"] {
+            assert_eq!(find(&panes[..1], id).unwrap_err().kind, "not_found");
+        }
     }
 
     #[test]

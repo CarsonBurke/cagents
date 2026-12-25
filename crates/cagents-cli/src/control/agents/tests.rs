@@ -3034,8 +3034,9 @@ fn handles_resolve_by_unique_prefix_and_name_their_rivals() {
         None,
         "a whole ID outside the list is left to the command"
     );
-    assert!(resolve(&summaries, "zzzz").is_err());
-    assert!(resolve(&summaries, "").is_err());
+    for missing in ["zzzz", "", "9", "9f8"] {
+        assert!(resolve(&summaries, missing).is_err(), "{missing:?}");
+    }
 }
 
 #[test]

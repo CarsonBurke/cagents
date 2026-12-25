@@ -23,7 +23,7 @@ use crate::{
     },
     chat::{self, Session},
     host::model::RESUMED_SIGN_IN_KEY,
-    model::{AgentId, BootId, ChannelId, RunId, TerminalId},
+    model::{AgentId, BootId, ChannelId, MIN_ID_PREFIX, RunId, TerminalId},
     terminal_ipc::{ClientRequest, ProtocolError, ServerResponse},
     upgrade::floor,
 };
@@ -1600,10 +1600,9 @@ pub(super) fn resolve<'a>(
     mine: impl Fn(TerminalId) -> bool,
 ) -> Result<Resolved<'a>, String> {
     let handle = handle.trim().to_ascii_lowercase();
-    if handle.len() < mailbox::MIN_HANDLE {
+    if handle.len() < MIN_ID_PREFIX {
         return Err(format!(
-            "Name the session by at least {} characters of its ID",
-            mailbox::MIN_HANDLE
+            "Name the session by at least {MIN_ID_PREFIX} characters of its ID"
         ));
     }
     let matches = |id: &dyn std::fmt::Display| id.to_string().starts_with(&handle);

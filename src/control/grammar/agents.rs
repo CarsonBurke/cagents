@@ -4,7 +4,7 @@ use super::{FIELDS_HELP, PathBuf, Subcommand, parse_positive_seconds};
 use crate::{
     account::reference::AccountRef,
     agent::Provider,
-    model::{AgentId, ChannelId},
+    model::{AgentId, ChannelId, id_prefix},
 };
 
 // Parsed once per CLI invocation and dispatched at once, so boxing `Spawn` would only add indirection.
@@ -309,15 +309,7 @@ pub struct ShowArgs {
 
 /// A run ID, whole or shortened to at least four characters.
 fn parse_run_prefix(value: &str) -> Result<String, String> {
-    let prefix = value.to_ascii_lowercase();
-    let whole = "00000000-0000-0000-0000-000000000000";
-    let fits = prefix.len() >= 4
-        && prefix.len() <= whole.len()
-        && prefix.chars().zip(whole.chars()).all(|(given, place)| {
-            (place == '-') == (given == '-') && (given == '-' || given.is_ascii_hexdigit())
-        });
-    fits.then_some(prefix)
-        .ok_or_else(|| "give the run's ID, or at least four characters of it".into())
+    id_prefix(value).ok_or_else(|| "give the run's ID, or at least four characters of it".into())
 }
 
 pub fn parse_provider(value: &str) -> Result<Provider, String> {
