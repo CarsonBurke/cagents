@@ -2528,6 +2528,14 @@ impl LocalHandle {
         Ok(messages)
     }
 
+    pub(super) fn clear_exited_recovery_queue(&self) {
+        *self
+            .0
+            .exited_recovery_queue
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
     pub(super) fn stopped_mode_settled(&self) -> bool {
         // Read last, and here rather than as the actor ends: a mode can be
         // refused until the chat is started again.

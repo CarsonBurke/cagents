@@ -127,9 +127,21 @@ impl CarriedLimitQueue {
     }
 
     /// Releases whatever remainder is currently fsynced in
-    /// `exited_queue_archive` for the person to recover, and notifies any live
-    /// subscribers attached to `announce_on`.
-    pub(in crate::host) fn release_for_person(self, host: &SharedHost, announce_on: &Session) {
+    /// `exited_queue_archive` for the person to recover, clearing any
+    /// remaining retired source copy first so no duplicate survives, and
+    /// notifies any live subscribers attached to `announce_on`.
+    pub(in crate::host) fn release_for_person(mut self, host: &SharedHost, announce_on: &Session) {
+        if !self.retired_source_cleared {
+            match self.handle.clear_retired_recovery_queue() {
+                Ok(()) => self.retired_source_cleared = true,
+                Err(error) => tracing::warn!(
+                    chat = %self.original.id,
+                    execution = %self.execution,
+                    %error,
+                    "could not clear retired recovery queue copy before releasing archived remainder"
+                ),
+            }
+        }
         host.exited_queue_archive()
             .release_from_move(self.execution);
         super::announce_archived_queue(host, announce_on, self.execution);
@@ -803,6 +815,18 @@ pub(in crate::host) fn recover_account(
                 ));
             }
         };
+        // For local actors, the receipt is already fsynced in
+        // `exited_queue_archive`; clear the stale RAM copy on `original` now
+        // so later `ChatClose` or archive calls can never resurrect sent
+        // prompts or collide with `retain_beside`. For retained actors, keep
+        // `.final-queue` untouched on disk until `successor` is ready (or
+        // `release_for_person` runs).
+        let retired_source_cleared = if moving.original.handle.actor_identity().is_none() {
+            let _ = moving.original.handle.clear_retired_recovery_queue();
+            true
+        } else {
+            false
+        };
         #[cfg(test)]
         after_carried_queue_archived(&moving.original.handle, &source, moving.original.instance);
         Some(CarriedLimitQueue {
@@ -814,7 +838,7 @@ pub(in crate::host) fn recover_account(
             account_scope,
             preserved_earlier,
             messages,
-            retired_source_cleared: false,
+            retired_source_cleared,
         })
     } else {
         None

@@ -1422,11 +1422,15 @@ impl Handle {
             Owner::Remote(remote) => remote.read_exited_recovery_queue_strict(),
         }
     }
-    /// Clears the retired retained actor's `.final-queue` receipt once custody
-    /// has durably moved off the retired actor. A no-op for local actors.
+    /// Clears the retired actor's recovery queue copy once custody has durably
+    /// moved into `exited_queue_archive`: clears the in-memory copy for local
+    /// actors and clears `.final-queue` / receipt metadata for retained actors.
     pub fn clear_retired_recovery_queue(&self) -> Result<(), String> {
         match &self.0 {
-            Owner::Local(_) => Ok(()),
+            Owner::Local(local) => {
+                local.clear_exited_recovery_queue();
+                Ok(())
+            }
             Owner::Remote(remote) => remote.clear_retired_recovery_queue(),
         }
     }

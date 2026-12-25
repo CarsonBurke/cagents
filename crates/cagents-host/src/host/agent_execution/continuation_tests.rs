@@ -13629,13 +13629,10 @@ fn a_failed_account_move_keeps_the_limit_held_claude_queue_recoverable() {
 
     chat.assert_refused(&chat.accounts.other, "didn't move to that account");
     assert!(original.is_completed());
-    let recovered: Vec<_> = original
-        .exited_recovery_queue()
-        .expect("original keeps recovery queue after failed move")
-        .into_iter()
-        .map(|message| message.text)
-        .collect();
-    assert_eq!(recovered, ["P1", "P2"]);
+    assert!(
+        original.exited_recovery_queue().is_none(),
+        "local handle clears its stale RAM copy once archived durably"
+    );
     let archived = chat
         .read_exited_queue(&original_session)
         .expect("archive keeps exited queue after failed move");
@@ -13645,6 +13642,28 @@ fn a_failed_account_move_keeps_the_limit_held_claude_queue_recoverable() {
         .map(|message| message.text)
         .collect();
     assert_eq!(archived_texts, ["P1", "P2"]);
+    // Closing the closed original while the archived receipt is uncommitted
+    // must succeed without failing `retain_beside` or losing `[P1, P2]`.
+    assert!(matches!(
+        process_request(
+            &chat.host,
+            WINDOW,
+            ClientRequest::ChatClose {
+                chat_id: original_session.id,
+            },
+        )
+        .unwrap(),
+        (ServerResponse::ChatClosed { .. }, _, _)
+    ));
+    let after_close = chat
+        .read_exited_queue(&original_session)
+        .expect("archive still holds [P1, P2] after ChatClose on original");
+    let after_close_texts: Vec<_> = after_close
+        .messages
+        .into_iter()
+        .map(|message| message.text)
+        .collect();
+    assert_eq!(after_close_texts, ["P1", "P2"]);
     assert_eq!(chat.prompt_texts(), ["USAGE_LIMIT LIMIT_ONCE_RELEASED"]);
 }
 
@@ -13740,9 +13759,19 @@ fn assert_carried_queue_archived_before_successor_ready(retained: bool) {
     );
     chat.settled();
 
+    let retained_queue_path = retained.then(|| {
+        let record = original.actor_identity().expect("retained actor").record;
+        crate::daemon::holder_registry::directory(crate::daemon::holder_registry::Kind::Native)
+            .unwrap()
+            .join(format!(
+                "{}-{}-{}.final-queue",
+                record.terminal, record.holder.pid, record.holder.start
+            ))
+    });
     let boot = chat.host.lock().unwrap().proof().boot_id.clone();
     let archive_root = chat.root.clone();
     let other_account = chat.accounts.other.clone();
+    let original_for_hook = original_session.clone();
     let observed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let observed_hook = Arc::clone(&observed);
     *crate::host::chat::AFTER_CARRIED_QUEUE_ARCHIVED
@@ -13750,7 +13779,7 @@ fn assert_carried_queue_archived_before_successor_ready(retained: bool) {
         .unwrap() = Some(Box::new(move |handle, source, _execution| {
         let fresh = crate::host::chat::queue_transfer::Archive::new(&archive_root, boot);
         let from_original = fresh
-            .read_for_test(&original_session, None)
+            .read_for_test(&original_for_hook, None)
             .unwrap()
             .expect("fresh archive must load [P1, P2, P3] for original before successor ready");
         let original_texts: Vec<_> = from_original
@@ -13807,6 +13836,21 @@ fn assert_carried_queue_archived_before_successor_ready(retained: bool) {
         observed.load(std::sync::atomic::Ordering::Acquire),
         "expected archival hook to run before start_successor"
     );
+    if let Some(queue_path) = retained_queue_path {
+        assert!(
+            !queue_path.exists(),
+            "release_for_person must clear .final-queue so no duplicate durable copy remains"
+        );
+    }
+    let released = chat
+        .read_exited_queue(&original_session)
+        .expect("exited_queue_archive holds the single durable copy after release_for_person");
+    let released_texts: Vec<_> = released
+        .messages
+        .into_iter()
+        .map(|message| message.text)
+        .collect();
+    assert_eq!(released_texts, ["P1", "P2", "P3"]);
     assert_eq!(chat.prompt_texts(), ["USAGE_LIMIT LIMIT_ONCE_RELEASED"]);
 }
 
@@ -13986,6 +14030,29 @@ fn assert_mid_queue_failure_surfaces_remainder(forced_error: runtime::Rejection)
         .into_iter()
         .map(|message| message.id)
         .collect();
+
+    // Closing the closed original while `[P2, P3]` is uncommitted must succeed
+    // without failing `retain_beside` or resurrecting already-sent `P1`.
+    assert!(matches!(
+        process_request(
+            &chat.host,
+            WINDOW,
+            ClientRequest::ChatClose {
+                chat_id: original_session.id,
+            },
+        )
+        .unwrap(),
+        (ServerResponse::ChatClosed { .. }, _, _)
+    ));
+    let still_remainder = chat
+        .read_exited_queue(&successor_session)
+        .expect("archive must still hold only [P2, P3] after ChatClose on original");
+    let still_texts: Vec<_> = still_remainder
+        .messages
+        .into_iter()
+        .map(|message| message.text)
+        .collect();
+    assert_eq!(still_texts, ["P2", "P3"]);
 
     chat.commit_exited_queue(&successor_session, ids);
     assert!(chat.read_exited_queue(&successor_session).is_none());
@@ -14440,5 +14507,131 @@ fn earlier_unreturned_archived_prompt_survives_carried_limit_move() {
 
     chat.commit_exited_queue(&successor_session, vec!["earlier-e1".into()]);
     assert!(chat.read_exited_queue(&successor_session).is_none());
+    assert!(chat.read_exited_queue(&original_session).is_none());
+}
+
+/// When a move falls back to the closed original after merging an earlier
+/// unreturned prompt `[E1]` ahead of `[P1, P2]` in `exited_queue_archive`,
+/// reading by explicit `execution: Some(original_execution)` must return the
+/// merged `[E1, P1, P2]` from the archive, and committing stale `[P1, P2]`
+/// IDs must not mark the execution returned or hide `[E1]`.
+#[test]
+fn failed_move_fallback_with_earlier_archived_prompt_returns_merged_queue_by_execution() {
+    if isolated(
+        "host::agent_execution::continuation::tests::failed_move_fallback_with_earlier_archived_prompt_returns_merged_queue_by_execution",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let chat = Limited::held("0", |accounts, root| {
+        std::fs::write(root.join("takes-steers"), "").unwrap();
+        let home = accounts.other.resolved_home().unwrap();
+        std::fs::write(home.join("refuse-start"), "").unwrap();
+    });
+    chat.install_exited_queue_archive();
+    let (original, original_session) = chat.open_claude_limit_turn_with_queue(&["P1", "P2"]);
+    let original_execution = chat
+        .host
+        .lock()
+        .unwrap()
+        .chats
+        .get(&chat.chat.id)
+        .unwrap()
+        .execution_instance();
+
+    let earlier_execution = uuid::Uuid::new_v4();
+    let earlier_queue = chat::ExitedQueue {
+        messages: vec![chat::QueuedMessage {
+            id: "earlier-e1".into(),
+            text: "E1".into(),
+            editable: true,
+            delivery: Default::default(),
+            attachments: Vec::new(),
+        }],
+        confirmed_session: original_session.launch.session_id.clone(),
+        account_scope: None,
+    };
+    chat.host
+        .exited_queue_archive()
+        .retain_for_test(
+            original_session.clone(),
+            original_session.clone(),
+            earlier_execution,
+            earlier_queue,
+        )
+        .unwrap();
+
+    std::fs::write(chat.root.join("limit-release"), "").unwrap();
+    eventually(
+        "Account A hitting the usage limit with [P1, P2] held",
+        || ran_out(&original) && original.limit_held_queue(),
+    );
+    chat.settled();
+
+    let subscriber = 9_105;
+    let announcements = chat.watch_queue_ended(subscriber);
+    chat.host
+        .lock()
+        .unwrap()
+        .chats
+        .get(&chat.chat.id)
+        .unwrap()
+        .stream()
+        .subscribers
+        .insert(subscriber, true);
+
+    chat.assert_refused(&chat.accounts.other, "didn't move to that account");
+    let (announced_source, announced_exec, current) = announcements
+        .recv_timeout(Duration::from_secs(5))
+        .expect("subscriber on completed original must receive ChatQueueEnded");
+    assert_eq!(announced_source.id, original_session.id);
+    assert_eq!(announced_exec, original_execution);
+    assert!(
+        current,
+        "announcement on completed original must carry current: true"
+    );
+
+    let read_by_exec = || {
+        let (ServerResponse::ChatExitedQueue { queued, .. }, _, _) = process_request(
+            &chat.host,
+            WINDOW,
+            ClientRequest::ChatReadExitedQueue {
+                source: original_session.clone(),
+                execution: Some(original_execution),
+            },
+        )
+        .unwrap() else {
+            panic!("expected ChatExitedQueue response");
+        };
+        queued.map(|page| postcard::from_bytes::<chat::ExitedQueue>(&page.bytes).unwrap())
+    };
+    let merged = read_by_exec().expect("explicit execution read must return merged archive");
+    let texts: Vec<_> = merged
+        .messages
+        .iter()
+        .map(|message| message.text.clone())
+        .collect();
+    assert_eq!(texts, ["E1", "P1", "P2"]);
+    let all_ids: Vec<_> = merged
+        .messages
+        .iter()
+        .map(|message| message.id.clone())
+        .collect();
+    let stale_only_carried_ids = all_ids[1..].to_vec();
+
+    // Committing only `[P1, P2]` must NOT mark `original_execution` returned or hide `[E1]`.
+    chat.commit_exited_queue(&original_session, stale_only_carried_ids);
+    let still_merged = read_by_exec().expect("mismatched commit must leave merged archive intact");
+    let still_texts: Vec<_> = still_merged
+        .messages
+        .into_iter()
+        .map(|message| message.text)
+        .collect();
+    assert_eq!(still_texts, ["E1", "P1", "P2"]);
+
+    // Committing the exact merged `[E1, P1, P2]` IDs clears it everywhere.
+    chat.commit_exited_queue(&original_session, all_ids);
+    assert!(read_by_exec().is_none());
     assert!(chat.read_exited_queue(&original_session).is_none());
 }

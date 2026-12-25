@@ -1118,6 +1118,30 @@ impl Archive {
         })
     }
 
+    pub(super) fn has_execution_receipt(&self, execution: Uuid) -> bool {
+        self.execution_receipt_identity(execution).is_some()
+    }
+
+    pub(super) fn execution_receipt_identity(&self, execution: Uuid) -> Option<[u8; 32]> {
+        if !self.is_loaded() {
+            let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(error) = self.load() {
+                tracing::warn!(%error, "could not inspect archived queued input");
+                return None;
+            }
+        }
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.returned.contains(&execution) {
+            return None;
+        }
+        state
+            .entries
+            .iter()
+            .rev()
+            .find(|entry| entry.receipt.execution == execution)
+            .map(|entry| entry.receipt.queue_identity)
+    }
+
     /// Atomically replaces the durable receipt for `execution` with the
     /// remaining unsent `queue`, syncing both the file and directory before
     /// updating in-memory state.
@@ -1247,7 +1271,8 @@ impl Archive {
         let matched = {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.entries.iter().position(|entry| {
-                entry.receipt.queue_identity == queue_identity
+                !state.held_for_move.contains(&entry.receipt.execution)
+                    && entry.receipt.queue_identity == queue_identity
                     && (execution == Some(entry.receipt.execution) || entry.receipt.names(source))
             })
         };
