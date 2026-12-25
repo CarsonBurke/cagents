@@ -55,6 +55,42 @@ pub(super) async fn deleted(
     .unwrap_or_else(|error| Err(Failure::retry(error.to_string())))
 }
 
+/// Removes Git's record of a worktree whose folder is gone, in its turn.
+pub(super) async fn record_removed(subject: Subject) -> Result<Box<Done>, String> {
+    in_turn(&DELETIONS, move || {
+        remove_record(review(&subject), |consent| delete(&subject, consent))
+    })
+    .await
+    .unwrap_or_else(|error| Err(error.to_string()))
+}
+
+/// Has `delete` remove what `answer` reviewed only if that is a record alone:
+/// nobody was shown what else would go.
+fn remove_record(
+    answer: Answer,
+    delete: impl FnOnce(&Consent) -> Result<Done, Failure>,
+) -> Result<Box<Done>, String> {
+    if let Some(reason) = answer.refusal() {
+        return Err(reason);
+    }
+    let Some(review) = answer.review() else {
+        return Err("Update cagents on that device, then try again.".into());
+    };
+    if !matches!(review.content, Content::Missing { .. }) {
+        return Err("Its folder is there again.".into());
+    }
+    if !review.sessions.is_empty() {
+        return Err("Chats or terminals are still open in it. Close them, then try again.".into());
+    }
+    let consent = Consent::Review {
+        review: Arc::new(review.clone()),
+        delete_branch: false,
+    };
+    delete(&consent)
+        .map(Box::new)
+        .map_err(|failure| failure.reason)
+}
+
 /// Names listed in one line before "and N more".
 const NAMED: usize = 3;
 

@@ -726,6 +726,14 @@ pub enum Message {
     TrustWorktreeSetup,
     /// Opens the worktree that has the dialog's branch already.
     OpenExistingWorktree(PathBuf),
+    /// Clears Git's record of the worktree that has the dialog's branch and
+    /// whose folder is gone.
+    RemoveDeadWorktree,
+    DeadWorktreeRemoved {
+        dialog: uuid::Uuid,
+        path: PathBuf,
+        result: Result<Box<worktree_deletion::Done>, String>,
+    },
     WorktreeSetupTrusted {
         dialog: uuid::Uuid,
         fingerprint: String,

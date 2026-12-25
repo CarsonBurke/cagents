@@ -91,16 +91,46 @@ pub fn worktree_locked(repository: &Path, path: &Path, reason: Option<&str>) -> 
     }
 }
 
+/// What is known of a worktree that Git still counts and whose folder can't be
+/// found.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeadRecord {
+    /// The folder may be on a disk that isn't connected.
+    #[default]
+    Unsure,
+    /// Others are where it was, so it was deleted or moved.
+    Gone,
+    /// Git's lock, with its reason, keeps the record.
+    Locked(Option<String>),
+}
+
+impl DeadRecord {
+    /// Whether cagents can be asked to clear it. One that cagents locked is
+    /// asked for to finish what locked it; it isn't removed while it is locked.
+    pub fn clearable(&self) -> bool {
+        match self {
+            Self::Gone => true,
+            Self::Unsure => false,
+            Self::Locked(reason) => lock_reason(reason.as_deref()).is_some_and(|reason| {
+                reason.starts_with(REMOVAL_LOCK) || reason.starts_with(RESTORE_LOCK)
+            }),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
 pub enum ValidationError {
     #[error("branch name is invalid: {0}")]
     InvalidBranch(String),
-    #[error("{}", Self::branch_checked_out(.branch, &.path.to_string_lossy(), .path, *.missing))]
+    #[error("{}", Self::branch_checked_out(.branch, &.path.to_string_lossy(), .path, *.missing, .record))]
     BranchCheckedOut {
         branch: String,
         path: PathBuf,
         /// Git still counts the worktree, whose folder is gone.
         missing: bool,
+        /// What is known of it then. A device from before this doesn't say.
+        #[serde(default)]
+        record: DeadRecord,
     },
     #[error("base revision is invalid: {0}")]
     InvalidBase(String),
@@ -145,18 +175,49 @@ pub enum ValidationError {
 impl ValidationError {
     /// What [`Self::BranchCheckedOut`] says, with the worktree at `path` written
     /// as `shown`. A command to run names it in full.
-    pub fn branch_checked_out(branch: &str, shown: &str, path: &Path, missing: bool) -> String {
+    pub fn branch_checked_out(
+        branch: &str,
+        shown: &str,
+        path: &Path,
+        missing: bool,
+        record: &DeadRecord,
+    ) -> String {
         let place = format!("{branch} is already checked out at {shown}");
         if !missing {
             return place;
         }
+        let path = shell_word(&path.to_string_lossy());
         // Names the one worktree: `git worktree prune` would also forget others
         // whose folders are missing, such as those on a drive that isn't
         // mounted.
-        format!(
-            "{place}, but that folder is gone. `git worktree remove {}` frees the branch",
-            shell_word(&path.to_string_lossy())
-        )
+        match record {
+            DeadRecord::Gone => format!(
+                "{place}, but that folder is gone. `git worktree remove {path}` frees the \
+                 branch, and drops whatever was staged there"
+            ),
+            DeadRecord::Unsure => format!(
+                "{place}, but that folder can't be found. If it is on a disk that isn't \
+                 connected, connect it. If it is gone for good, `git worktree remove {path}` \
+                 frees the branch, and drops whatever was staged there"
+            ),
+            DeadRecord::Locked(_) if record.clearable() => format!(
+                "{place}, but that folder can't be found, and cagents hasn't finished deleting \
+                 or restoring that worktree"
+            ),
+            DeadRecord::Locked(reason) => {
+                let why: String = match lock_reason(reason.as_deref()) {
+                    None => "that worktree is locked".into(),
+                    Some(reason) if reason.starts_with(CREATION_LOCK) => {
+                        "cagents locked that worktree while creating it".into()
+                    }
+                    Some(reason) => format!("that worktree is locked: {reason}"),
+                };
+                format!(
+                    "{place}, but that folder can't be found, and {why}. If it no longer has to \
+                     be locked, run `git worktree unlock {path}`, then try again"
+                )
+            }
+        }
     }
 }
 
@@ -240,6 +301,54 @@ mod tests {
         let creating = told(Some("cagents:6f1c1f0e-3a53-4d0c-9d5e-0d6c3f1b2a47"));
         assert!(creating.contains("while creating it"), "{creating}");
         assert!(!creating.contains("6f1c1f0e"), "{creating}");
+    }
+
+    #[test]
+    fn a_branch_held_by_a_dead_record_is_told_with_what_is_known_of_it() {
+        let told = |record: DeadRecord| {
+            let clearable = record.clearable();
+            let error = ValidationError::BranchCheckedOut {
+                branch: "topic".into(),
+                path: "/my work".into(),
+                missing: true,
+                record,
+            };
+            (error.to_string(), clearable)
+        };
+        let remove = "`git worktree remove '/my work'`";
+        let (gone, clearable) = told(DeadRecord::Gone);
+        assert!(clearable);
+        assert!(
+            gone.contains("folder is gone") && gone.contains(remove),
+            "{gone}"
+        );
+
+        let (unsure, clearable) = told(DeadRecord::Unsure);
+        assert!(!clearable);
+        assert!(unsure.contains("a disk that isn't connected"), "{unsure}");
+
+        let (locked, clearable) = told(DeadRecord::Locked(Some("on the blue disk".into())));
+        assert!(!clearable);
+        assert!(locked.contains("locked: on the blue disk."), "{locked}");
+        assert!(
+            locked.contains("`git worktree unlock '/my work'`"),
+            "{locked}"
+        );
+        assert!(!locked.contains(remove), "{locked}");
+
+        let (own, clearable) = told(DeadRecord::Locked(Some(format!("{RESTORE_LOCK} (6f1c)"))));
+        assert!(clearable);
+        assert!(!own.contains("unlock") && !own.contains("6f1c"), "{own}");
+
+        // As a device from before the record was told says it.
+        let older = r#"{"BranchCheckedOut":{"branch":"topic","path":"/x","missing":true}}"#;
+        assert!(matches!(
+            serde_json::from_str::<ValidationError>(older).unwrap(),
+            ValidationError::BranchCheckedOut {
+                record: DeadRecord::Unsure,
+                ..
+            }
+        ));
     }
 
     #[test]

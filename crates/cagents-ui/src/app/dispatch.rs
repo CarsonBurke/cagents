@@ -2615,6 +2615,12 @@ impl Cagents {
             }
             Message::TrustWorktreeSetup => self.trust_worktree_setup(),
             Message::OpenExistingWorktree(path) => self.open_existing_worktree(path),
+            Message::RemoveDeadWorktree => self.remove_dead_worktree(),
+            Message::DeadWorktreeRemoved {
+                dialog,
+                path,
+                result,
+            } => self.finish_dead_worktree(dialog, path, result),
             Message::WorktreeSetupTrusted {
                 dialog,
                 fingerprint,

@@ -507,6 +507,52 @@ fn the_deletion_sends_what_was_shown() {
     assert_eq!(changed, Err(Failure::reconfirm("It changed.")));
 }
 
+/// Clearing the way for a branch takes a record nothing else hangs on, and
+/// never a folder or a session nobody was asked about.
+#[test]
+fn only_a_record_is_removed_to_free_its_branch() {
+    let record = |sessions| {
+        Answer::Reviewed(Arc::new(Review {
+            content: Content::Missing {
+                branch: Some("refs/heads/feature".into()),
+                token: "missing".into(),
+            },
+            merged_pull_request: None,
+            unpushed: None,
+            sessions,
+        }))
+    };
+    let removed = remove_record(record(Vec::new()), |consent| {
+        assert!(matches!(
+            consent,
+            Consent::Review { review, delete_branch: false } if review.token() == Some("missing")
+        ));
+        Ok(Done::default())
+    });
+    assert_eq!(removed, Ok(Box::default()));
+    assert_eq!(
+        remove_record(record(Vec::new()), |_| Err(Failure::reconfirm(
+            "It changed."
+        ))),
+        Err("It changed.".into())
+    );
+
+    let open = Session {
+        id: TerminalId::new(),
+        kind: SessionKind::Terminal,
+        working: false,
+    };
+    for answer in [
+        record(vec![open]),
+        Answer::clean(),
+        Answer::Refused("Git still keeps staged changes for it.".into()),
+        Answer::DeviceRemovable(None),
+    ] {
+        let kept = remove_record(answer, |_| panic!("nothing may be deleted"));
+        assert!(kept.is_err(), "{kept:?}");
+    }
+}
+
 /// A lost answer is a deletion only when Git no longer lists the worktree,
 /// and then the notice still says to look for the snapshot.
 #[test]

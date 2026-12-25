@@ -791,7 +791,11 @@ remote one, as a new branch does by default, starts from what the remote has at
 that moment, if your repository fetches that branch. If the remote can't be
 reached within ten seconds or would need you to sign in, it starts from the last
 fetch and the notice says so. If the branch has a worktree already, the dialog
-says where, and **Open worktree** takes you there.
+says where, and **Open worktree** takes you there. If that worktree's folder is
+gone, **Remove its record** frees the branch, unless Git's record still holds
+staged changes or something else that would be lost; the dialog then says what. A
+folder that may be on a disk that isn't connected, and a worktree you locked, are
+left alone, and the dialog says what to do.
 
 What the new branch started from is also what its changes are compared with
 afterwards. Once another branch shares a later commit with it, such as `main`

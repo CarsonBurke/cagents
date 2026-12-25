@@ -426,11 +426,31 @@ fn a_worktree_deleted_without_git_can_be_created_again_where_it_was() {
         .with_file_name("foo-elsewhere")
         .display()
         .to_string();
-    let error = fixture
+    let record = || match fixture
         .service
         .resolve_worktree_request(&elsewhere, &CancellationToken::new())
-        .unwrap_err();
-    assert!(error.to_string().contains("already checked out"), "{error}");
+    {
+        Err(RepositoryError::Validation(ValidationError::BranchCheckedOut {
+            path,
+            missing: true,
+            record,
+            ..
+        })) if path == destination => record,
+        other => panic!("{other:?}"),
+    };
+    // Nothing is left beside it, as where a disk isn't mounted.
+    assert_eq!(record(), DeadRecord::Unsure);
+    let sibling = destination.with_file_name("sibling");
+    fs::create_dir(&sibling).unwrap();
+    assert_eq!(record(), DeadRecord::Gone);
+    let shown = destination.to_str().unwrap();
+    fixture.git(&["worktree", "lock", "--reason", "on the blue disk", shown]);
+    assert_eq!(
+        record(),
+        DeadRecord::Locked(Some("on the blue disk".into()))
+    );
+    fixture.git(&["worktree", "unlock", shown]);
+    fs::remove_dir(&sibling).unwrap();
 
     let mut again = fixture.input("foo");
     again.destination = destination.display().to_string();
@@ -1524,7 +1544,7 @@ fn intelligent_creation_accepts_linear_and_safe_managed_path_overrides() {
             .service
             .resolve_worktree_request(&input, &CancellationToken::new()),
         Err(RepositoryError::Validation(
-            ValidationError::BranchCheckedOut { branch, path, missing: false }
+            ValidationError::BranchCheckedOut { branch, path, missing: false, .. }
         )) if branch == "APP-43" && path == fixture.request.destination
     ));
     let mut input = fixture.input("APP-44");

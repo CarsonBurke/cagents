@@ -1274,10 +1274,18 @@ fn recreate_worktree_command(
     if let Some(elsewhere) = listed.iter().find(|worktree| {
         worktree.path != path && worktree.branch.as_deref() == Some(reference.as_str())
     }) {
-        return Err(format!(
-            "{branch} is already checked out at {}; use that worktree or switch its branch first.",
-            elsewhere.path.display()
-        ));
+        let place = elsewhere.path.display();
+        return Err(if elsewhere.path.exists() {
+            format!(
+                "{branch} is already checked out at {place}; use that worktree or switch its \
+                 branch first."
+            )
+        } else {
+            format!(
+                "{branch} is already checked out at {place}, but that folder can't be found. If \
+                 it is gone for good, delete that worktree first."
+            )
+        });
     }
     // The worktree's own missing record goes first, so the add needs no
     // --force, which would also pass over Git's own checks of the branch,

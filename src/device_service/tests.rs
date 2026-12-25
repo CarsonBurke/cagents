@@ -1132,11 +1132,9 @@ fn a_removed_worktree_is_recreated_on_its_own_branch_where_it_was() {
     // A branch another worktree's missing record holds stays its own.
     git(&["worktree", "add", "-q", "-b", "held", ".worktrees/held"]);
     std::fs::remove_dir_all(root.join(".worktrees/held")).unwrap();
-    assert!(
-        recreate(&root.join(".worktrees/fresh"), Some("held"))
-            .unwrap_err()
-            .starts_with("held is already checked out at")
-    );
+    let held = recreate(&root.join(".worktrees/fresh"), Some("held")).unwrap_err();
+    assert!(held.starts_with("held is already checked out at"), "{held}");
+    assert!(held.ends_with("delete that worktree first."), "{held}");
 
     // A locked record is kept as Git keeps it.
     git(&[

@@ -133,8 +133,8 @@ use crate::model::{OperationId, WorktreeId};
 #[cfg(all(test, feature = "ui"))]
 use crate::persistence::StateStore;
 pub use cagents_repository::git::{
-    CREATION_LOCK, RemoteRecord, ValidatedBranchName, ValidationError, lock_label, unlock_command,
-    worktree_locked,
+    CREATION_LOCK, DeadRecord, RemoteRecord, ValidatedBranchName, ValidationError, lock_label,
+    unlock_command, worktree_locked,
 };
 #[doc(hidden)]
 pub use cagents_repository::git_read;
@@ -2594,6 +2594,33 @@ fn missing_registration(worktree: &WorktreeRecord, destination: &Path) -> bool {
             fs::symlink_metadata(&worktree.path),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound
         )
+}
+
+/// The refusal of `branch`, which `worktree` has checked out.
+fn branch_checked_out(branch: &ValidatedBranchName, worktree: &WorktreeRecord) -> ValidationError {
+    let path = &worktree.path;
+    let record = if worktree.lock.locked {
+        DeadRecord::Locked(worktree.lock.reason.clone())
+    } else if matches!(
+        fs::symlink_metadata(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
+    // A disk that isn't mounted leaves an empty folder, or none.
+    && path
+        .parent()
+        .and_then(|parent| fs::read_dir(parent).ok()?.next())
+        .is_some_and(|entry| entry.is_ok())
+    {
+        DeadRecord::Gone
+    } else {
+        DeadRecord::Unsure
+    };
+    ValidationError::BranchCheckedOut {
+        branch: branch.as_str().to_owned(),
+        path: path.clone(),
+        missing: !path.exists(),
+        record,
+    }
 }
 
 /// User intent, resolved without creating directories or changing Git refs.
