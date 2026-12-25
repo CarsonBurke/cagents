@@ -2068,6 +2068,7 @@ mod tests {
             }],
             unchecked: Vec::new(),
             settled: Vec::new(),
+            waiting: Vec::new(),
         });
         let mut frames = serde_json::Map::new();
         frames.insert("feature".into(), ChatUnfinished::CAPABILITY.name().into());
