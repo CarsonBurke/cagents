@@ -4,12 +4,15 @@
 //! do, locked for as long as the save goes on. A record nobody holds is of a
 //! save nobody finishes any more. Opening a file or a folder looks for those
 //! where a save would have put them, unless nothing changed there, and
-//! either undoes the save or clears away what it had no time to. A file is
-//! only ever put back where there is none, and only the version the save
-//! started from or its own replacement is ever removed.
+//! either undoes the save or clears away what it had no time to.
+//!
+//! A file is only ever put back where there is none, or in exchange for the
+//! save's own replacement. Only what the save started from or wrote itself is
+//! ever removed, told by its content, and only while the file has a version
+//! at its name. Whatever isn't certain stays where it is.
 
 use std::{
-    sync::{Mutex, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
@@ -21,61 +24,56 @@ const RECORD: &str = "save.json";
 const MAX_RECORD_BYTES: u64 = 256 * 1024;
 /// How many directories above a file a save looks for a place in, at most.
 const MAX_PARENTS: usize = 256;
-/// How many entries a private directory is searched for. A save makes three.
-const MAX_ENTRIES: usize = 16;
 /// How old a private directory without a readable record is before it is
 /// taken for an abandoned one rather than one about to get its record.
 const SETTLED_AFTER: Duration = Duration::from_secs(60 * 60);
+/// The same for one that has taken a file, which a save going on has only for
+/// a moment.
+const TAKEN_FOR: Duration = Duration::from_secs(10);
 
-/// The directories this process has already looked in, by device and inode,
-/// each with when it had last changed then.
-static LOOKED_IN: Mutex<BTreeMap<(u64, u64), (i64, i64)>> = Mutex::new(BTreeMap::new());
+/// When a directory had last changed when this process looked in it. Locked
+/// while it looks, so that a file opened meanwhile waits to be put back.
+type LookedIn = Arc<Mutex<Option<(i64, i64)>>>;
 
+/// The directories this process has looked in, by device and inode. Each has
+/// its own lock, so that one that hangs holds up nothing elsewhere.
+static LOOKED_IN: Mutex<BTreeMap<(u64, u64), LookedIn>> = Mutex::new(BTreeMap::new());
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What a save is about to do. Not every filesystem gives a file or directory
+/// the same inode after it is mounted again, so contents tell versions apart.
 #[derive(Serialize, Deserialize)]
 struct Record {
-    /// The directory of the file, as opened then. The inode tells whether it
-    /// still is that one.
+    /// The directory of the file, as opened then.
     parent: OsString,
-    parent_inode: u64,
     name: OsString,
-    original: Version,
-    replacement: Version,
+    /// The hash of the version the save started from.
+    original: String,
+    original_inode: u64,
+    /// The hash of what the save puts there.
+    replacement: String,
     /// What the replacement is called in the private directory. Once the two
     /// were swapped it is the name of the original.
     replacement_name: OsString,
 }
 
-#[derive(Serialize, Deserialize)]
-struct Version {
-    inode: u64,
-    hash: String,
-}
-
-impl Version {
-    fn of(baseline: &SaveBaseline) -> Self {
-        Self {
-            inode: baseline.metadata.ino(),
-            hash: baseline.hash.to_hex().to_string(),
-        }
+/// Whether `name` has the content `hash`, or `None` if nothing is there.
+fn has_content(directory: &Root, name: &OsStr, hash: &str) -> Result<Option<bool>, FileIoError> {
+    let metadata = match fs_safety::metadata_beneath(directory, Path::new(name)) {
+        Ok(metadata) => metadata,
+        Err(error) if error.is_not_found() => return Ok(None),
+        Err(error) => return Err(resolve_error(error)),
+    };
+    // No save reads or writes one that large.
+    if !metadata.is_file() || metadata.len() > MAX_EDITABLE_FILE_BYTES {
+        return Ok(Some(false));
     }
-
-    /// Whether `name` is this version, or `None` if nothing is there.
-    fn is_at(&self, directory: &Root, name: &OsStr) -> Result<Option<bool>, FileIoError> {
-        let metadata = match fs_safety::metadata_beneath(directory, Path::new(name)) {
-            Ok(metadata) => metadata,
-            Err(error) if error.is_not_found() => return Ok(None),
-            Err(error) => return Err(resolve_error(error)),
-        };
-        if !metadata.is_file() || metadata.ino() != self.inode {
-            return Ok(Some(false));
-        }
-        let file = fs_safety::open_beneath(directory, Path::new(name)).map_err(resolve_error)?;
-        if file.metadata().map_err(io_error)?.ino() != self.inode {
-            return Ok(Some(false));
-        }
-        let hash = hash_file(&file, MAX_EDITABLE_FILE_BYTES)?;
-        Ok(Some(hash.to_hex().as_str() == self.hash))
-    }
+    let file = fs_safety::open_beneath(directory, Path::new(name)).map_err(resolve_error)?;
+    let found = hash_file(&file, MAX_EDITABLE_FILE_BYTES)?;
+    Ok(Some(found.to_hex().as_str() == hash))
 }
 
 /// Starts the record of a save in its private `directory` and says that the
@@ -100,17 +98,27 @@ pub(super) fn write(
     replacement: &SaveBaseline,
     replacement_name: &OsStr,
 ) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_RECORD.with(|flag| flag.replace(false)) {
+        file.write_all(b"{")?;
+        return Err(io::Error::other("injected full disk"));
+    }
     let record = serde_json::to_vec(&Record {
         parent: parent.path().as_os_str().to_owned(),
-        parent_inode: parent.metadata()?.ino(),
         name: name.as_os_str().to_owned(),
-        original: Version::of(original),
-        replacement: Version::of(replacement),
+        original: original.hash.to_hex().to_string(),
+        original_inode: original.metadata.ino(),
+        replacement: replacement.hash.to_hex().to_string(),
         replacement_name: replacement_name.to_owned(),
     })
     .map_err(io::Error::other)?;
     file.write_all(&record)?;
     file.sync_all()
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static FAIL_RECORD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Removes the record once it is all there is left of the save.
@@ -149,24 +157,26 @@ pub(crate) fn bring_back(root: &Root, relative: &Path, base: Option<blake3::Hash
 /// Looks in every place a save of a file in `directory` could have used, or
 /// in those that changed since this process last did.
 fn look(root: &Root, directory: &Path, again: bool) {
-    // Held throughout, so that a file opened meanwhile waits to be put back.
-    let mut looked_in = LOOKED_IN.lock().unwrap_or_else(PoisonError::into_inner);
     for place in places(root, directory) {
         let Ok(metadata) = place.metadata() else {
             return;
         };
-        let place_id = (metadata.dev(), metadata.ino());
+        let looked_in = looked_in(&metadata);
+        let mut looked_in = lock(&looked_in);
         let changed = (metadata.mtime(), metadata.mtime_nsec());
-        if !again && looked_in.get(&place_id) == Some(&changed) {
+        if !again && *looked_in == Some(changed) {
             continue;
         }
         // The end of a save still going on would not change the place.
-        if finish_in(&place) {
-            looked_in.insert(place_id, changed);
-        } else {
-            looked_in.remove(&place_id);
-        }
+        *looked_in = finish_in(&place).then_some(changed);
     }
+}
+
+fn looked_in(place: &fs::Metadata) -> LookedIn {
+    lock(&LOOKED_IN)
+        .entry((place.dev(), place.ino()))
+        .or_default()
+        .clone()
 }
 
 /// `directory` beneath `root`, or what is left of it, and every directory
@@ -189,13 +199,13 @@ fn places(root: &Root, directory: &Path) -> impl Iterator<Item = Root> {
 
 /// Finishes the abandoned saves whose private directories are in `place`.
 /// Whether no save has one there any more.
-fn finish_in(place: &Root) -> bool {
+pub(super) fn finish_in(place: &Root) -> bool {
     let mut none_left = true;
     for (within, name, directory) in private_directories(place) {
         let finished = finish_one(&directory).and_then(|finished| {
             if finished {
                 fs_safety::remove_directory_within(&within, &name).map_err(resolve_error)?;
-                fs_safety::sync_directory(&within).map_err(io_error)?;
+                sync(&within)?;
             }
             Ok(finished)
         });
@@ -269,11 +279,11 @@ fn open_private(within: &Root, name: &OsStr) -> Option<Root> {
     (own && metadata.mode() & 0o7777 == 0o700).then_some(directory)
 }
 
-fn settled(directory: &Root) -> bool {
+fn unchanged_for(directory: &Root, time: Duration) -> bool {
     directory
         .metadata()
         .and_then(|metadata| metadata.modified())
-        .is_ok_and(|changed| changed.elapsed().is_ok_and(|age| age >= SETTLED_AFTER))
+        .is_ok_and(|changed| changed.elapsed().is_ok_and(|age| age >= time))
 }
 
 /// Finishes the save `directory` belongs to, if nobody else does. Whether it
@@ -284,7 +294,7 @@ fn finish_one(directory: &Root) -> Result<bool, FileIoError> {
         Err(error) if error.is_not_found() => {
             let (names, _) =
                 fs_safety::first_entries_within(directory, 1).map_err(resolve_error)?;
-            return Ok(names.is_empty() && settled(directory));
+            return Ok(names.is_empty() && unchanged_for(directory, SETTLED_AFTER));
         }
         Err(error) => return Err(resolve_error(error)),
     };
@@ -293,80 +303,97 @@ fn finish_one(directory: &Root) -> Result<bool, FileIoError> {
         Ok(()) => {}
         Err(fs::TryLockError::WouldBlock) => return Ok(false),
         // Without locks only its age tells an abandoned save.
-        Err(fs::TryLockError::Error(_)) if settled(directory) => {}
+        Err(fs::TryLockError::Error(_)) if unchanged_for(directory, SETTLED_AFTER) => {}
         Err(fs::TryLockError::Error(_)) => return Ok(false),
     }
-    let bytes = fs_safety::read_bounded(&mut file, MAX_RECORD_BYTES).map_err(io_error)?;
-    match serde_json::from_slice::<Record>(&bytes) {
-        Ok(record) => {
-            if !undo_or_clear(directory, &record)? {
+    match read(&mut file)? {
+        Some(record) => {
+            if !settle(directory, &record)? {
                 return Ok(false);
             }
         }
-        // Nothing was taken yet if the record wasn't written.
-        Err(_) if settled(directory) => clear_replacements(directory)?,
-        Err(_) => return Ok(false),
+        // Without it nothing says what else is here, so all of that stays.
+        None if unchanged_for(directory, SETTLED_AFTER) => {}
+        None => return Ok(false),
     }
     remove_record(directory).map_err(resolve_error)?;
     let (names, _) = fs_safety::first_entries_within(directory, 1).map_err(resolve_error)?;
     Ok(names.is_empty())
 }
 
+/// The record in `file`, unless it was never written in full.
+fn read(file: &mut File) -> Result<Option<Record>, FileIoError> {
+    let bytes = fs_safety::read_bounded(file, MAX_RECORD_BYTES).map_err(io_error)?;
+    Ok(serde_json::from_slice(&bytes).ok())
+}
+
+/// Settles what this process's own save left in `directory`, whose record it
+/// still holds.
+pub(super) fn settle_again(directory: &Root) -> Result<(), FileIoError> {
+    let mut file = fs_safety::open_beneath(directory, Path::new(RECORD)).map_err(resolve_error)?;
+    if let Some(record) = read(&mut file)? {
+        settle(directory, &record)?;
+    }
+    Ok(())
+}
+
 /// Puts back what the save took and removes what it no longer needs. False if
 /// something is left that may be the only copy of somebody's work.
-fn undo_or_clear(directory: &Root, record: &Record) -> Result<bool, FileIoError> {
+fn settle(directory: &Root, record: &Record) -> Result<bool, FileIoError> {
     let parent = Root::open(Path::new(&record.parent)).map_err(io_error)?;
-    let metadata = parent.metadata().map_err(io_error)?;
-    if metadata.ino() != record.parent_inode
-        || metadata.dev() != directory.metadata().map_err(io_error)?.dev()
-    {
-        return Ok(false);
-    }
     let name = record.name.as_os_str();
     let kept = record.replacement_name.as_os_str();
     let taken = OsStr::new(TAKEN);
 
-    let waiting = record.replacement.is_at(directory, kept)?;
+    let is_replacement = has_content(directory, kept, &record.replacement)?;
     // This also brings the file back if it was removed after its replacement
     // got there, as that can't be told from a replacement lost in a power cut.
-    if let Some(is_original) = record.original.is_at(directory, taken)? {
+    if let Some(is_original) = has_content(directory, taken, &record.original)? {
         match fs_safety::rename_new_between(directory, taken, &parent, name) {
-            Ok(()) => {}
+            Ok(()) => sync(&parent)?,
             // The replacement got there, whatever was made of it since.
-            Err(error) if error.is_already_exists() && is_original && waiting.is_none() => {
-                fs_safety::sync_directory(&parent).map_err(io_error)?;
+            Err(error) if error.is_already_exists() && is_original && is_replacement.is_none() => {
+                sync(&parent)?;
                 fs_safety::unlink_within(directory, taken).map_err(resolve_error)?;
             }
             Err(error) if error.is_already_exists() => return Ok(false),
             Err(error) => return Err(resolve_error(error)),
         }
     }
-    let Some(is_replacement) = waiting else {
-        fs_safety::sync_directory(&parent).map_err(io_error)?;
+    let Some(is_replacement) = is_replacement else {
         return Ok(true);
     };
-    // Anything else is somebody's change to the file from about when it was
-    // swapped. Nothing tells whether the replacement is the newer one.
-    if !is_replacement && record.original.is_at(directory, kept)? != Some(true) {
-        return Ok(false);
+    let published = match fs_safety::metadata_beneath(&parent, Path::new(name)) {
+        Ok(metadata) => metadata,
+        Err(error) if error.is_not_found() => return Ok(false),
+        Err(error) => return Err(resolve_error(error)),
+    };
+    if is_replacement || has_content(directory, kept, &record.original)? == Some(true) {
+        sync(&parent)?;
+        fs_safety::unlink_within(directory, kept).map_err(resolve_error)?;
+        return Ok(true);
     }
-    fs_safety::sync_directory(&parent).map_err(io_error)?;
-    fs_safety::unlink_within(directory, kept).map_err(resolve_error)?;
-    Ok(true)
+    // Somebody else's version. Another file is one they had put at the name
+    // before the swap, and the save would have given it back. The same file
+    // may have been written to after the save was over, so it is left here.
+    let is_another = fs_safety::metadata_beneath(directory, Path::new(kept))
+        .map_err(resolve_error)?
+        .ino()
+        != record.original_inode;
+    if is_another && has_content(&parent, name, &record.replacement)? == Some(true) {
+        swap_back(directory, kept, &parent, name, &published)?;
+        sync(&parent)?;
+        // Without a record the text of the save stays here for good.
+        fs_safety::unlink_within(directory, OsStr::new(RECORD)).map_err(resolve_error)?;
+    }
+    Ok(false)
 }
 
-/// Removes replacements that never replaced anything.
-fn clear_replacements(directory: &Root) -> Result<(), FileIoError> {
-    let (names, more) =
-        fs_safety::first_entries_within(directory, MAX_ENTRIES).map_err(resolve_error)?;
-    let known = |name: &OsString| name == RECORD || fs_safety::is_temporary_name(name);
-    if more || !names.iter().all(known) {
-        return Ok(());
+fn sync(directory: &Root) -> Result<(), FileIoError> {
+    match fs_safety::sync_directory(directory) {
+        Err(error) if !cannot_sync_directories(&error) => Err(io_error(error)),
+        _ => Ok(()),
     }
-    for name in names.iter().filter(|name| *name != RECORD) {
-        fs_safety::unlink_within(directory, name).map_err(resolve_error)?;
-    }
-    Ok(())
 }
 
 /// Brings `name` back from a save of a version that kept no records. Its
@@ -376,7 +403,9 @@ fn bring_back_unrecorded(place: &Root, parent: &Root, name: &OsStr, base: blake3
     private_directories(place)
         .into_iter()
         .any(|(within, private, directory)| {
-            if fs_safety::metadata_beneath(&directory, Path::new(RECORD)).is_ok() {
+            if fs_safety::metadata_beneath(&directory, Path::new(RECORD)).is_ok()
+                || !unchanged_for(&directory, TAKEN_FOR)
+            {
                 return false;
             }
             let is_base = fs_safety::open_beneath(&directory, Path::new(TAKEN))
@@ -389,12 +418,10 @@ fn bring_back_unrecorded(place: &Root, parent: &Root, name: &OsStr, base: blake3
             {
                 return false;
             }
-            let cleared = fs_safety::sync_directory(parent)
-                .map_err(io_error)
-                .and_then(|()| clear_replacements(&directory))
-                .and_then(|()| {
-                    fs_safety::remove_directory_within(&within, &private).map_err(resolve_error)
-                });
+            // Its replacement, if it is still there, is kept.
+            let cleared = sync(parent).and_then(|()| {
+                fs_safety::remove_directory_within(&within, &private).map_err(resolve_error)
+            });
             if let Err(error) = cleared {
                 tracing::debug!(%error, "could not clear away an interrupted save");
             }
@@ -473,6 +500,53 @@ mod tests {
             .collect()
     }
 
+    /// Makes the private directory at `path` look abandoned long ago.
+    fn age(path: &Path) {
+        let long_ago = std::time::SystemTime::now() - 2 * SETTLED_AFTER;
+        File::open(path).unwrap().set_modified(long_ago).unwrap();
+    }
+
+    fn contents(private: &Path) -> Vec<String> {
+        let mut contents = fs::read_dir(private)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.file_name() != RECORD)
+            .map(|entry| fs::read_to_string(entry.path()).unwrap())
+            .collect::<Vec<_>>();
+        contents.sort();
+        contents
+    }
+
+    /// Kills a save right after another program's "theirs" was swapped out.
+    fn kill_with_theirs(
+        root: &Root,
+        context: &FilesystemRecoveryContext,
+        put: impl Fn(&Path),
+    ) -> PathBuf {
+        let ended = catch_unwind(AssertUnwindSafe(|| {
+            save(root, context, |step, private| {
+                if step == Killed::Taken {
+                    let entry = fs::read_dir(private.unwrap().path())
+                        .unwrap()
+                        .map(|entry| entry.unwrap())
+                        .find(|entry| entry.file_name() != RECORD)
+                        .unwrap();
+                    put(&entry.path());
+                    panic!("the process ends here");
+                }
+            });
+        }));
+        assert!(ended.is_err());
+        left(context).remove(0)
+    }
+
+    /// A file of their own, as an editor or Git puts in place of the old one.
+    fn replace_with_theirs(path: &Path) {
+        let theirs = path.with_extension("theirs");
+        fs::write(&theirs, "theirs").unwrap();
+        fs::rename(&theirs, path).unwrap();
+    }
+
     fn finish_after(context: &FilesystemRecoveryContext) {
         finish_in(context.placement().directory());
     }
@@ -531,33 +605,108 @@ mod tests {
         assert!(left(&context).is_empty());
     }
 
-    /// It may be newer than the save or older.
     #[test]
-    fn somebody_elses_change_swapped_out_by_a_killed_save_is_kept() {
+    fn a_version_put_there_just_before_a_killed_swap_is_given_back() {
         let (directory, root, context) = fixture();
         let file = directory.path().join("file");
-        let ended = catch_unwind(AssertUnwindSafe(|| {
-            save(&root, &context, |step, private| {
-                if step == Killed::Taken {
-                    let private = private.unwrap().path();
-                    for entry in fs::read_dir(private).unwrap() {
-                        let entry = entry.unwrap();
-                        if entry.file_name() != RECORD {
-                            fs::write(entry.path(), "theirs").unwrap();
-                        }
-                    }
-                    panic!("the process ends here");
-                }
-            });
-        }));
-        assert!(ended.is_err());
+        let private = kill_with_theirs(&root, &context, replace_with_theirs);
         assert_eq!(fs::read_to_string(&file).unwrap(), "mine");
+        for _ in 0..2 {
+            finish_after(&context);
+            assert_eq!(fs::read_to_string(&file).unwrap(), "theirs");
+            assert_eq!(contents(&private), ["mine"]);
+            age(&private);
+        }
+    }
+
+    /// The save may have been over by then, and its text the newer one.
+    #[test]
+    fn a_change_to_the_file_that_was_swapped_out_is_kept() {
+        let (directory, root, context) = fixture();
+        let file = directory.path().join("file");
+        let private = kill_with_theirs(&root, &context, |path| fs::write(path, "theirs").unwrap());
         finish_after(&context);
         assert_eq!(fs::read_to_string(&file).unwrap(), "mine");
-        let kept = fs::read_dir(&left(&context)[0])
+        assert_eq!(contents(&private), ["theirs"]);
+    }
+
+    #[test]
+    fn nothing_is_removed_when_the_record_cannot_be_read() {
+        let (directory, root, context) = fixture();
+        let file = directory.path().join("file");
+        let private = kill_with_theirs(&root, &context, replace_with_theirs);
+        fs::write(private.join(RECORD), "{").unwrap();
+        age(&private);
+        finish_after(&context);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "mine");
+        assert_eq!(contents(&private), ["theirs"]);
+    }
+
+    #[test]
+    fn a_save_that_cannot_be_recorded_leaves_the_file_alone() {
+        for swaps in [true, false] {
+            let (directory, root, context) = fixture();
+            let _fault = (!swaps).then(fs_safety::fixture_no_exchange);
+            FAIL_RECORD.with(|flag| flag.set(true));
+            let refused = save_file_at(
+                &root,
+                Path::new("file"),
+                "mine",
+                blake3::hash(b"base"),
+                false,
+                &context,
+            );
+            assert!(refused.is_err());
+            let file = directory.path().join("file");
+            assert_eq!(fs::read_to_string(file).unwrap(), "base");
+            assert!(left(&context).is_empty());
+        }
+    }
+
+    /// As on exFAT, which numbers a directory anew at every mount.
+    #[test]
+    fn a_taken_file_comes_back_to_a_directory_with_another_inode() {
+        let (directory, root, context) = fixture();
+        {
+            let _fault = fs_safety::fixture_no_exchange();
+            kill(&root, &context, Killed::Taken);
+        }
+        let elsewhere = tempfile::tempdir().unwrap();
+        fs::rename(directory.path(), elsewhere.path().join("before")).unwrap();
+        fs::create_dir(directory.path()).unwrap();
+        finish_after(&context);
+        let file = directory.path().join("file");
+        assert_eq!(fs::read_to_string(file).unwrap(), "base");
+        assert!(left(&context).is_empty());
+    }
+
+    #[test]
+    fn a_taken_file_comes_back_however_large_it_has_become() {
+        let (directory, root, context) = fixture();
+        {
+            let _fault = fs_safety::fixture_no_exchange();
+            kill(&root, &context, Killed::Taken);
+        }
+        let grown = MAX_EDITABLE_FILE_BYTES + 1;
+        File::options()
+            .write(true)
+            .open(left(&context)[0].join(TAKEN))
             .unwrap()
-            .any(|entry| fs::read_to_string(entry.unwrap().path()).unwrap() == "theirs");
-        assert!(kept);
+            .set_len(grown)
+            .unwrap();
+        finish_after(&context);
+        let file = directory.path().join("file");
+        assert_eq!(fs::metadata(file).unwrap().len(), grown);
+        assert!(left(&context).is_empty());
+    }
+
+    #[test]
+    fn a_directory_that_hangs_does_not_hold_up_another() {
+        let (_hangs, hanging, _context) = fixture();
+        let (_works, working, _other) = fixture();
+        let hanging = looked_in(&hanging.metadata().unwrap());
+        let _looking = lock(&hanging);
+        finish(&working, Path::new(""));
     }
 
     #[test]
@@ -603,12 +752,14 @@ mod tests {
         fs::create_dir(&private_above).unwrap();
         fs::set_permissions(&private_above, Permissions::from_mode(0o700)).unwrap();
         fs::rename(worktree.join("file"), private_above.join(TAKEN)).unwrap();
-        fs_safety::create_temporary_in(&Root::open(&private_above).unwrap(), 0o600).unwrap();
         let file = Path::new("file");
+        let base = Some(blake3::hash(b"base"));
+        assert!(!bring_back(&root, file, base), "it may be going on");
+        age(&private_above);
         assert!(!bring_back(&root, file, None));
         assert!(!bring_back(&root, file, Some(blake3::hash(b"other"))));
         assert!(private_above.join(TAKEN).exists());
-        assert!(bring_back(&root, file, Some(blake3::hash(b"base"))));
+        assert!(bring_back(&root, file, base));
         assert_eq!(fs::read_to_string(worktree.join("file")).unwrap(), "base");
         assert!(!private_above.exists());
     }

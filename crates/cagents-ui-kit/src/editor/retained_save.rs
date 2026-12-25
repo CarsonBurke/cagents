@@ -585,6 +585,9 @@ struct Holding {
     files: Vec<File>,
     /// Its lock says that this save is still going on.
     record: io::Result<File>,
+    /// Whether what is left is for `interrupted::finish` to clear away once
+    /// this save lets go of it, rather than for the person to resolve.
+    left_for_later: bool,
     context: FilesystemRecoveryContext,
     // Native owners above close before their creation/private charge releases.
     slot: Option<RecoverySlot>,
@@ -634,6 +637,7 @@ impl Holding {
             slot: Some(slot),
             files: vec![source],
             record,
+            left_for_later: false,
             directory_warnings,
         })
     }
@@ -731,6 +735,9 @@ impl Holding {
                 .resolve_recovery()
                 .map_err(|error| error.to_string())?;
             // Unknown private contents remain retained for explicit resolution.
+            if let Err(error) = interrupted::settle_again(self.root()) {
+                tracing::debug!(%error, "an unfinished save can't be settled yet");
+            }
             interrupted::remove_record(self.root()).map_err(|error| error.to_string())?;
             self.publication
                 .cleanup_empty()
@@ -784,6 +791,11 @@ std::thread_local! {
     static FAIL_CLEANUP_PARENT_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Whether a directory failed to sync only because its filesystem never does.
+fn cannot_sync_directories(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOTSUP))
+}
+
 fn sync_entries(directory: &Root) -> io::Result<()> {
     #[cfg(test)]
     if FAIL_ENTRIES_SYNC.with(|flag| flag.replace(false)) {
@@ -831,7 +843,7 @@ fn publish_with_hooks(
         &mut published_revision,
     );
     let result = with_directory_warnings(result, std::mem::take(&mut holding.directory_warnings));
-    if holding.publication.is_removed() {
+    if holding.publication.is_removed() || holding.left_for_later {
         return result.map(|durability| (durability, published_revision));
     }
     // Publication cleanup may have acquired an unexpected entry. Preserve the
@@ -950,21 +962,19 @@ fn publish_in_holding(
         prepared.hash_limit = bytes.len() as u64;
         prepared.verify(readable, false)?;
         let prepared = temporary_baseline.insert(prepared);
-        let recorded = match &mut holding.record {
-            Ok(record) => {
-                interrupted::write(record, parent, name, baseline, prepared, &temporary_name)
-            }
-            Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
-        };
+        // Without it nobody could tell later what is in the private directory.
+        let record = holding.record.as_mut().map_err(io_error)?;
+        interrupted::write(record, parent, name, baseline, prepared, &temporary_name)
+            .map_err(io_error)?;
         holding.confirm_entries();
         before_publish().map_err(io_error)?;
         // This coherency check is supplementary: the atomic acquisition below,
         // followed by verification of what it ACTUALLY moved, owns the name.
         baseline.verify(destination, false)?;
-        Ok((lost, recorded))
+        Ok(lost)
     })();
-    let (lost, recorded) = match prepare {
-        Ok(prepared) => prepared,
+    let lost = match prepare {
+        Ok(lost) => lost,
         Err(error) => {
             return Err(clean_before_acquire(
                 parent,
@@ -1026,8 +1036,6 @@ fn publish_in_holding(
             {
                 return Ok(true);
             }
-            // Only the record would bring the file back from here.
-            recorded.map_err(io_error)?;
             fs_safety::rename_new_between(
                 parent,
                 name.as_os_str(),
@@ -1166,10 +1174,22 @@ fn publish_in_holding(
         warnings.push(error.to_string());
     }
     // The replaced version goes only once its replacement is there to stay.
-    if let Err(error) = sync_parent(parent) {
+    let synced = sync_parent(parent);
+    if let Err(error) = &synced {
         warnings.push(format!("replacement durability unconfirmed: {error}"));
     }
     let cleanup = (|| {
+        if synced.is_err_and(|error| !cannot_sync_directories(&error)) {
+            // It may still be the one a power cut leaves at the name. The
+            // record and it are all there should be.
+            let (names, more) =
+                fs_safety::first_entries_within(holding.root(), 2).map_err(resolve_error)?;
+            holding.left_for_later = !more && names.len() == 2;
+            if holding.left_for_later {
+                return Ok(());
+            }
+            return Err(io_error("The replaced version was kept"));
+        }
         let named = fs_safety::metadata_beneath(holding.root(), Path::new(previous))
             .map_err(resolve_error)?;
         if !same_file(&acquired_version, &named)
@@ -1766,7 +1786,7 @@ mod tests {
         }
     }
     #[test]
-    fn source_parent_sync_failure_is_saved_unconfirmed_without_live_artifacts() {
+    fn a_failed_source_parent_sync_leaves_the_replaced_version_for_later() {
         let (directory, root) = fixture();
         let released = Arc::new(AtomicBool::new(false));
         let context = fixture_context_with_guard(&root, Closed(released.clone())).unwrap();
@@ -1782,10 +1802,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fs::read(directory.path().join("file")).unwrap(), b"mine");
-        assert!(result.recovery_authority().is_none());
         assert!(
             matches!(result.outcome(), SaveOutcome::Saved { durability: super::super::SaveDurability::Unconfirmed { error }, .. } if error.contains("source parent sync refused"))
         );
+        let private = fs::read_dir(context.placement().directory().path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert!(
+            fs::read_dir(private)
+                .unwrap()
+                .any(|entry| fs::read(entry.unwrap().path()).unwrap() == b"base")
+        );
+        assert!(result.recovery_authority().is_none());
+        interrupted::finish_in(context.placement().directory());
+        assert_eq!(fs::read(directory.path().join("file")).unwrap(), b"mine");
         assert!(
             fs::read_dir(context.placement().directory().path())
                 .unwrap()
