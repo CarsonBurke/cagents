@@ -874,7 +874,7 @@ pub(in crate::host) fn standings_of(
         .services()
         .unfinished()
         .map(|unfinished| unfinished.known());
-    let without_a_turn = without_a_turn(&live);
+    let without_a_turn = without_a_turn(live);
     let saved_limits = match registry(host) {
         Ok(registry) if !without_a_turn.is_empty() => {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
