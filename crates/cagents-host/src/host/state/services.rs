@@ -1,9 +1,10 @@
 //! Lock-independent handles for daemon background services and runtime
-//! subsystems (`work`, `candidates`, `unfinished`, `schedules`, `automations`,
+//! subsystems (`work`, `candidates`, `next_version`, `unfinished`, `schedules`, `automations`,
 //! `prompt_answering`, `merge_automations`, `browser_cdp`, `mobile_relay`, `prompt_cache`,
 //! `owed_modes`, `chat_deliveries`, `background_chat_closes`, `delivered_frames`,
 //! `channel_titles`, `workspace_registry`, `execution_registry`, `mailbox`,
-//! `mailbox_seal`, `notifications`, and `worktree_creations`).
+//! `mailbox_seal`, `notifications`, `worktree_creations`, `checkout_watches`,
+//! `update_board`, `network` and `supervisor`).
 //!
 //! # Lock order
 //!
@@ -22,6 +23,7 @@ pub(in crate::host) struct ServiceHandles(Arc<RwLock<Inner>>);
 struct Inner {
     work: Option<super::super::work::Handle>,
     candidates: Option<super::super::candidates::Handle>,
+    next_version: Option<super::super::next_version::Handle>,
     unfinished: Option<super::super::unfinished::Handle>,
     schedules: Option<super::super::schedules::Handle>,
     schedules_failed: Option<String>,
@@ -46,6 +48,10 @@ struct Inner {
     notifications: Option<super::super::notifications::Handle>,
     sandbox_approvals: Arc<super::super::sandbox_approvals::SandboxApprovals>,
     worktree_creations: Arc<super::super::worktree_creation::Creations>,
+    checkout_watches: Arc<super::super::checkout_watch::CheckoutWatches>,
+    update_board: Arc<super::super::update_board::UpdateBoard>,
+    network: super::super::network::Access,
+    supervisor: Arc<crate::supervisor::Line>,
 }
 
 impl Default for Inner {
@@ -53,6 +59,7 @@ impl Default for Inner {
         Self {
             work: None,
             candidates: None,
+            next_version: None,
             unfinished: None,
             schedules: None,
             schedules_failed: None,
@@ -81,11 +88,26 @@ impl Default for Inner {
                 super::super::sandbox_approvals::SandboxApprovals::default(),
             ),
             worktree_creations: Arc::default(),
+            checkout_watches: Arc::default(),
+            update_board: Arc::default(),
+            network: Default::default(),
+            supervisor: Arc::default(),
         }
     }
 }
 
 impl ServiceHandles {
+    /// What this daemon says to its supervisor.
+    pub(in crate::host) fn supervisor(&self) -> Arc<crate::supervisor::Line> {
+        Arc::clone(
+            &self
+                .0
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .supervisor,
+        )
+    }
+
     pub(in crate::host) fn work(&self) -> Option<super::super::work::Handle> {
         self.0
             .read()
@@ -111,6 +133,26 @@ impl ServiceHandles {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .candidates = handle;
+    }
+
+    /// Keeps the next version ready; `None` where cagents does not update
+    /// itself.
+    pub(in crate::host) fn next_version(&self) -> Option<super::super::next_version::Handle> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .next_version
+            .clone()
+    }
+
+    pub(in crate::host) fn set_next_version(
+        &self,
+        handle: Option<super::super::next_version::Handle>,
+    ) {
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .next_version = handle;
     }
 
     /// What each chat left unfinished; `None` when it could not be opened,
@@ -167,6 +209,45 @@ impl ServiceHandles {
                 .unwrap_or_else(PoisonError::into_inner)
                 .worktree_creations,
         )
+    }
+
+    pub(in crate::host) fn checkout_watches(
+        &self,
+    ) -> Arc<super::super::checkout_watch::CheckoutWatches> {
+        Arc::clone(
+            &self
+                .0
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .checkout_watches,
+        )
+    }
+
+    pub(in crate::host) fn update_board(&self) -> Arc<super::super::update_board::UpdateBoard> {
+        Arc::clone(
+            &self
+                .0
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .update_board,
+        )
+    }
+
+    /// Brings this computer and the linked ones to new versions. It leads
+    /// nowhere where cagents doesn't update itself.
+    pub(in crate::host) fn network(&self) -> super::super::network::Access {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .network
+            .clone()
+    }
+
+    pub(in crate::host) fn set_network(&self, network: super::super::network::Access) {
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .network = network;
     }
 
     pub(in crate::host) fn clear_schedules_if(

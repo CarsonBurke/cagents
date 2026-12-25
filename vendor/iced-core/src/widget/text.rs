@@ -68,6 +68,7 @@ where
     format: Format<Renderer::Font>,
     class: Theme::Class<'a>,
     selectable: bool,
+    focus_stop: bool,
     #[cfg(feature = "a11y")]
     live: Option<iced_accessibility::accesskit::Live>,
 }
@@ -85,6 +86,7 @@ where
             format: Format::default(),
             class: Theme::default(),
             selectable: false,
+            focus_stop: false,
             #[cfg(feature = "a11y")]
             live: None,
         }
@@ -218,6 +220,13 @@ where
         self
     }
 
+    /// Sets whether keyboard traversal stops on the [`Text`] while it is
+    /// selectable. It does not by default: a click focuses it.
+    pub fn focus_stop(mut self, focus_stop: bool) -> Self {
+        self.focus_stop = focus_stop;
+        self
+    }
+
     /// Sets the style class of the [`Text`].
     #[cfg(feature = "advanced")]
     #[must_use]
@@ -235,6 +244,8 @@ pub struct State<P: Paragraph> {
     selection: Option<Box<SelectionState>>,
     focused: bool,
     keyboard_focused: bool,
+    /// Whether keyboard traversal stops here: see [`Text::focus_stop`].
+    focus_stop: bool,
     context_menu_position: Option<Point>,
 }
 
@@ -245,6 +256,7 @@ impl<P: Paragraph> Default for State<P> {
             selection: None,
             focused: false,
             keyboard_focused: false,
+            focus_stop: false,
             context_menu_position: None,
         }
     }
@@ -335,6 +347,14 @@ impl<P: Paragraph> crate::widget::operation::Focusable for State<P> {
     fn unfocus(&mut self) {
         self.clear_focus();
     }
+
+    fn is_focus_stop(&self) -> bool {
+        self.focus_stop
+    }
+
+    fn is_control(&self) -> bool {
+        false
+    }
 }
 
 impl<Message, Theme, Renderer> Widget<Message, Theme, Renderer>
@@ -404,11 +424,19 @@ where
                     paragraph.align_y(),
                 );
 
-                let rects = paragraph.highlight(
-                    0,
-                    (lo_byte, text::Affinity::After),
-                    (hi_byte, text::Affinity::Before),
-                );
+                let rects = lines(content)
+                    .enumerate()
+                    .skip_while(|(_, line)| line.end < lo_byte)
+                    .take_while(|(_, line)| line.start < hi_byte)
+                    .flat_map(|(index, line)| {
+                        let lo = lo_byte.max(line.start) - line.start;
+                        let hi = hi_byte.min(line.end) - line.start;
+                        paragraph.highlight(
+                            index,
+                            (lo, text::Affinity::After),
+                            (hi, text::Affinity::Before),
+                        )
+                    });
 
                 for r in rects {
                     renderer.fill_quad(
@@ -730,7 +758,8 @@ where
 
         if self.selectable {
             let state = tree.state.downcast_mut::<State<Renderer::Paragraph>>();
-            operation.focusable(None, layout.bounds(), state);
+            state.focus_stop = self.focus_stop;
+            operation.focusable(Some(&self.id), layout.bounds(), state);
         }
     }
 
@@ -1144,6 +1173,29 @@ const DEFAULT_SELECTION_COLOR: Color = Color {
     a: 0.3,
 };
 
+/// The byte range of each line of `content`, without its ending, split as a
+/// [`Paragraph`] splits it: at `\n`, `\r`, `\r\n` and `\n\r`.
+fn lines(content: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    let mut next = Some(0);
+    std::iter::from_fn(move || {
+        let start = next?;
+        let rest = &content[start..];
+        let Some(end) = rest.find(['\r', '\n']) else {
+            next = None;
+            return Some(start..content.len());
+        };
+        let ending = &rest[end..];
+        let length = if ending.starts_with("\r\n") || ending.starts_with("\n\r")
+        {
+            2
+        } else {
+            1
+        };
+        next = Some(start + end + length);
+        Some(start..start + end)
+    })
+}
+
 fn grapheme_to_byte(content: &str, grapheme_index: usize) -> usize {
     content
         .graphemes(true)
@@ -1159,7 +1211,7 @@ fn hit_to_grapheme<P: Paragraph>(
 ) -> usize {
     match paragraph.hit_test(point) {
         Some(hit) => {
-            let byte_offset = hit.cursor().min(content.len());
+            let byte_offset = content.floor_char_boundary(hit.cursor());
             content[..byte_offset].graphemes(true).count()
         }
         None => content.graphemes(true).count(),

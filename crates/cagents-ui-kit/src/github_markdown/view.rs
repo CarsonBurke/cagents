@@ -289,9 +289,10 @@ impl<'a> Page<'a> {
                 .zip(columns)
                 .enumerate()
                 .map(|(index, (items, column))| {
+                    let said = markdown::view_with(items, self.settings, self);
                     widths.cell(
                         index,
-                        widget::container(markdown::view_with(items, self.settings, self))
+                        widget::container(markdown_blocks::table_cell(index, said))
                             .width(Length::Fill)
                             .align_x(match column.alignment {
                                 ColumnAlignment::Center => Horizontal::Center,
@@ -371,6 +372,19 @@ impl<'a> markdown::Viewer<'a, Action, cosmic::Theme, cosmic::Renderer> for Page<
         markdown_blocks::task(settings, done)
     }
 
+    fn list_item(
+        &self,
+        number: Option<u64>,
+        bullet: &'a markdown::Bullet,
+        contents: Element<'a, Action>,
+    ) -> Element<'a, Action> {
+        markdown_blocks::list_item(number, bullet, contents)
+    }
+
+    fn table_cell(&self, column: usize, contents: Element<'a, Action>) -> Element<'a, Action> {
+        markdown_blocks::table_cell(column, contents)
+    }
+
     fn code_block(
         &self,
         settings: Settings,
@@ -396,7 +410,7 @@ impl<'a> markdown::Viewer<'a, Action, cosmic::Theme, cosmic::Renderer> for Page<
     ) -> Element<'a, Action> {
         let address = columns.as_ptr() as usize;
         let Some(table) = self.article.outline.tables.get(&address) else {
-            return markdown::table(self, settings, columns, rows);
+            return markdown_blocks::table(markdown::table(self, settings, columns, rows));
         };
         let widths = Columns::new(
             &table.measures,
@@ -416,10 +430,12 @@ impl<'a> markdown::Viewer<'a, Action, cosmic::Theme, cosmic::Renderer> for Page<
         let body = widths.body(widget::column::with_children(
             header.into_iter().chain(rows).collect::<Vec<_>>(),
         ));
-        widths.fitted(
-            widget::scrollable(body)
-                .direction(scrollable::Direction::Horizontal(design::scrollbar()))
-                .spacing(settings.spacing.0 / 2.0),
+        markdown_blocks::table(
+            widths.fitted(
+                widget::scrollable(body)
+                    .direction(scrollable::Direction::Horizontal(design::scrollbar()))
+                    .spacing(settings.spacing.0 / 2.0),
+            ),
         )
     }
 }

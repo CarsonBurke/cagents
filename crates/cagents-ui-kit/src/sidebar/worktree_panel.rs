@@ -1,5 +1,10 @@
-use super::*;
-use crate::interaction::{Passing, RowKind, RowMark, focus_row, passing_control};
+use super::{
+    context_menus::{ChangeEntry, ChangeKey, change_context_controls, file_commands},
+    *,
+};
+use crate::interaction::{
+    Passing, RowKind, RowMark, focus_row, mark_hash, marked_control, passing_control,
+};
 
 /// The selected worktree's Git surface, independent of the focused card kind.
 ///
@@ -218,8 +223,9 @@ impl WorktreePanel {
         }
     }
 
-    pub(super) fn description(self) -> &'static str {
+    pub(super) fn description(self, folder: bool) -> &'static str {
         match self {
+            Self::Files if folder => "Files in this folder",
             Self::Files => "Files in this worktree",
             Self::Changes => "Uncommitted changes in this worktree",
             Self::PullRequests => "Pull requests for this repository",
@@ -383,13 +389,13 @@ fn unbound_placeholder<'a>(
             design::heading(match (loading, folder) {
                 (true, true) => "Loading folder",
                 (true, false) => "Loading worktree",
-                (false, _) => "No worktree selected",
+                (false, _) => "No project selected",
             })
             .into(),
             design::caption(match (loading, folder) {
                 (true, true) => "Reading its files.",
                 (true, false) => "Reading files, working-tree changes, and branch history.",
-                (false, _) => "Choose a worktree in Projects, or open a repository.",
+                (false, _) => "Choose a folder or worktree in Projects, or open a folder.",
             })
             .wrapping(cosmic::iced::widget::text::Wrapping::Word)
             .width(Length::Fill)
@@ -454,6 +460,20 @@ pub(super) fn source_control_header_parts<'a>(
         view,
         dense,
         PanelScope::Standalone,
+    )
+}
+
+/// Glyph and label for the files-list filter toggle. Uses [`Icon::Filter`]
+/// so it stays distinct from the full-text search tab's [`Icon::Search`] on
+/// the same toolbar row.
+pub(super) const fn files_filter_toggle_look(open: bool) -> (Icon, &'static str) {
+    (
+        Icon::Filter,
+        if open {
+            "Hide file filter"
+        } else {
+            "Filter files"
+        },
     )
 }
 
@@ -529,26 +549,20 @@ fn source_control_header_parts_scoped<'a>(
         });
     match view {
         PanelView::Files => {
+            let (icon, label) = files_filter_toggle_look(state.files_filter_open);
             controls.push(
-                scale(crate::ui_controls::icon_button(
-                    Icon::Search,
-                    if state.files_filter_open {
-                        "Hide file filter"
-                    } else {
-                        "Filter files"
-                    },
-                ))
-                .selected(state.files_filter_open)
-                .on_press_maybe(gated(
-                    SidebarAction::ToggleFilesFilter { key: key.clone() },
-                    modal_open,
-                ))
-                .id(scope.id(
-                    &chrome.files_filter_id,
-                    "panel.files.filter",
-                    key.worktree_id,
-                ))
-                .into(),
+                scale(crate::ui_controls::icon_button(icon, label))
+                    .selected(state.files_filter_open)
+                    .on_press_maybe(gated(
+                        SidebarAction::ToggleFilesFilter { key: key.clone() },
+                        modal_open,
+                    ))
+                    .id(scope.id(
+                        &chrome.files_filter_id,
+                        "panel.files.filter",
+                        key.worktree_id,
+                    ))
+                    .into(),
             );
         }
         // File browsing is always a tree, so only a list of changed files
@@ -760,16 +774,22 @@ fn discard_undo_offer<'a>(
     scope: PanelScope,
 ) -> Element<'a, SidebarAction> {
     let key = &source.key;
+    let (done, undoes) = if undo.conflict {
+        ("Resolved", "Undo resolving the conflict")
+    } else {
+        ("Discarded", "Undo discard")
+    };
     let said = match undo.paths.as_slice() {
+        [] if undo.conflict => "A file in conflict was replaced.".to_owned(),
         [] => "Some files were discarded.".to_owned(),
         [path] => format!(
-            "Discarded {}.",
+            "{done} {}.",
             path.as_path()
                 .file_name()
                 .unwrap_or(path.as_os_str())
                 .to_string_lossy()
         ),
-        paths => format!("Discarded {} files.", paths.len()),
+        paths => format!("{done} {} files.", paths.len()),
     };
     // Each offer has controls of its own, though they share their IDs, so the
     // keyboard doesn't go on to the offer behind this one.
@@ -782,7 +802,7 @@ fn discard_undo_offer<'a>(
         passing_control(
             crate::ui_controls::button::secondary("Undo")
                 .compact()
-                .name("Undo discard")
+                .name(undoes)
                 .id(discard_undo_id(scope, key))
                 .focus_stop(!modal_open)
                 .on_press_maybe(
@@ -877,14 +897,7 @@ fn running_mutation<'a>(
                         SidebarAction::CancelMutation { key: key.clone() },
                         modal_open || cancelling,
                     ));
-                passing_control(
-                    cancel,
-                    Passing {
-                        about: mark_hash(key),
-                        scope: mark_hash(key),
-                        wanted: Vec::new(),
-                    },
-                )
+                passing_to_rows(key, cancel)
             }))
             .into(),
     )
@@ -914,6 +927,8 @@ fn mutation_problem<'a>(
     if !problem.cause.is_empty() {
         column = column.push(
             widget::selectable_text(&*problem.cause)
+                // With more output than this, Copy takes all of it.
+                .focus_stop(problem.output.is_none())
                 .size(design::TEXT_CAPTION)
                 .wrapping(Wrapping::WordOrGlyph)
                 .width(Length::Fill),
@@ -1050,7 +1065,7 @@ fn panel_parts<'a>(
         }
         (SidebarDataState::Ready, PanelView::Git(tab)) => {
             let body = match tab {
-                ChangesTab::Changes => changes_section(state, source, modal_open, scope),
+                ChangesTab::Changes => changes_section(state, source, menus, modal_open, scope),
                 ChangesTab::Branch => branch_changes_section(state, source, modal_open),
                 ChangesTab::History => history_section_scoped(state, source, modal_open, scope),
             };
@@ -1241,7 +1256,27 @@ pub fn git_inspector_panel_for<'a>(
         scope,
         modal_open,
         WorktreePanel::Changes,
-        true,
+        Rows::Listed,
+    )
+}
+
+/// [`git_inspector_panel_for`] beneath a [`changes_summary`](super::changes_summary),
+/// which already counts the uncommitted files, so their pill doesn't.
+pub fn summarized_git_inspector_panel_for<'a>(
+    model: &'a SidebarModel,
+    state: &'a SidebarState,
+    source: Option<&'a SourceControlModel>,
+    scope: PanelScope,
+    modal_open: bool,
+) -> InspectorPanel<'a> {
+    inspector_panel(
+        model,
+        state,
+        source,
+        scope,
+        modal_open,
+        WorktreePanel::Changes,
+        Rows::Summarized,
     )
 }
 
@@ -1277,7 +1312,7 @@ pub fn folded_git_inspector_panel_for<'a>(
         scope,
         modal_open,
         WorktreePanel::Changes,
-        false,
+        Rows::Folded,
     )
 }
 
@@ -1312,8 +1347,18 @@ pub fn files_inspector_panel_for<'a>(
         scope,
         modal_open,
         WorktreePanel::Files,
-        true,
+        Rows::Listed,
     )
+}
+
+/// How an inspector section shows its rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rows {
+    /// Not at all: they aren't even built.
+    Folded,
+    Listed,
+    /// Listed under a summary that counts the uncommitted ones.
+    Summarized,
 }
 
 fn inspector_panel<'a>(
@@ -1323,7 +1368,7 @@ fn inspector_panel<'a>(
     scope: PanelScope,
     modal_open: bool,
     panel: WorktreePanel,
-    rows: bool,
+    rows: Rows,
 ) -> InspectorPanel<'a> {
     let Some(source) = source else {
         let loading = state.active_worktree().is_some();
@@ -1357,7 +1402,7 @@ fn inspector_panel<'a>(
         FileMenus::of(model),
         modal_open,
         view,
-        rows,
+        rows != Rows::Folded,
         scope,
     );
     // The notices stand apart from the body, so a summary that folds the
@@ -1368,10 +1413,18 @@ fn inspector_panel<'a>(
             .width(Length::Fill)
             .into()
     });
-    let body = if rows {
-        inspector_body(source, parts.content, parts.footer, modal_open, view, scope)
-    } else {
+    let body = if rows == Rows::Folded {
         widget::Space::new().into()
+    } else {
+        inspector_body(
+            source,
+            parts.content,
+            parts.footer,
+            modal_open,
+            view,
+            scope,
+            rows == Rows::Summarized,
+        )
     };
     InspectorPanel {
         title: Some((header.title.to_owned(), header.tooltip.to_owned())),
@@ -1393,11 +1446,12 @@ fn inspector_body<'a>(
     modal_open: bool,
     view: PanelView,
     scope: PanelScope,
+    summarized: bool,
 ) -> Element<'a, SidebarAction> {
     let mut body = widget::column::with_capacity(3);
     if let PanelView::Git(_) = view {
         body = body.push(crate::ui_controls::pill_tabs(git_view_tabs(
-            source, modal_open, view, scope,
+            source, modal_open, view, scope, summarized,
         )));
     }
     // The commit box heads what it commits, so a long list of changes never
@@ -1421,12 +1475,14 @@ fn inspector_body<'a>(
 }
 
 /// The Git panel's Uncommitted, Branch and History views as tabs, each
-/// counting the files it lists.
+/// counting the files it lists. While they are `summarized` just above, the
+/// uncommitted count is only in that tab's description.
 fn git_view_tabs<'a>(
     source: &'a SourceControlModel,
     modal_open: bool,
     view: PanelView,
     scope: PanelScope,
+    summarized: bool,
 ) -> Vec<crate::ui_controls::ViewTab<'a, SidebarAction>> {
     ChangesTab::ALL
         .into_iter()
@@ -1435,8 +1491,14 @@ fn git_view_tabs<'a>(
         })
         .map(|tab| crate::ui_controls::ViewTab {
             label: Cow::Borrowed(tab.label()),
-            description: Cow::Borrowed(tab.description()),
+            description: match source.change_count_label.as_deref() {
+                Some(count) if summarized && tab == ChangesTab::Changes => {
+                    format!("{}: {count}", tab.description()).into()
+                }
+                _ => Cow::Borrowed(tab.description()),
+            },
             count: match tab {
+                ChangesTab::Changes if summarized => None,
                 ChangesTab::Changes => source
                     .change_count_label
                     .as_deref()
@@ -1500,7 +1562,7 @@ fn panel_navigation<'a>(
     let tabs = match navigation {
         PanelNavigation::None => return None,
         PanelNavigation::GitViews => {
-            git_view_tabs(source, modal_open, view, PanelScope::Standalone)
+            git_view_tabs(source, modal_open, view, PanelScope::Standalone, false)
         }
         // The host said this is a Git worktree; see `worktree_sidebar`.
         PanelNavigation::Panels => {
@@ -1509,7 +1571,7 @@ fn panel_navigation<'a>(
                 .into_iter()
                 .map(|panel| crate::ui_controls::ViewTab {
                     label: Cow::Borrowed(panel.label(narrow)),
-                    description: Cow::Borrowed(panel.description()),
+                    description: Cow::Borrowed(panel.description(source.folder)),
                     count: match panel {
                         WorktreePanel::Changes => {
                             source.change_count_label.as_deref().map(|count| {
@@ -1605,8 +1667,8 @@ struct SectionHeader {
     title: &'static str,
     /// Drawn as a badge after the title.
     count: Option<RowCount>,
-    /// The accessible name and the tooltip. Both name the action rather than
-    /// the section, because the row is a control.
+    /// The tooltip, which names what a press does. The accessible name is the
+    /// title: the row says whether the section is open itself.
     action_name: String,
     /// `None` while a dialog is on screen; see [`gated`].
     toggle: Option<SidebarAction>,
@@ -1681,13 +1743,18 @@ fn panel_section<'a>(
     )
     .class(sidebar_button_style(false))
     .id(id)
-    .name(parts.action_name.clone())
+    .name(parts.title)
     .padding([0.0, space::XS])
     .height(Length::Fixed(PANEL_ROW_HEIGHT))
     .width(Length::Fill)
     .on_press_maybe(parts.toggle);
     let header = RowInteraction::listed(
-        crate::interaction::keyboard_list_row(crate::interaction::tooltip(row, parts.action_name)),
+        // Its name and whether it is open say what the tip does.
+        crate::interaction::keyboard_list_row(crate::interaction::tooltip_described(
+            crate::interaction::expanded(row, expanded),
+            parts.action_name,
+            "",
+        )),
         change_row_mark(key, section, RowKind::Heading, ()),
         None,
     );
@@ -1743,6 +1810,14 @@ fn files_section_parts<'a>(
             query,
         });
     }
+    let filter = crate::ui_controls::field::clearable(
+        filter,
+        state.files_query(),
+        (!modal_open).then(|| SidebarAction::FilesQueryChanged {
+            key: key.clone(),
+            query: String::new(),
+        }),
+    );
     let folded = fold(state.files_query().trim());
     // File browsing is always a tree: the flat list exists only for
     // diff/change review. A text filter still flattens to matching files.
@@ -1872,7 +1947,13 @@ fn files_section_parts<'a>(
             Some(action),
             selected,
             modal_open,
+            None,
         );
+        let row_button = if row.directory {
+            crate::interaction::expanded(row_button, expanded)
+        } else {
+            row_button
+        };
         let identity = if menus.file_management {
             file_row_target(key.worktree_id, row.path.clone(), row_button)
         } else {
@@ -1912,7 +1993,7 @@ fn files_section_parts<'a>(
         })),
     ]);
     FilesParts {
-        filter: state.files_filter_open.then(|| filter.into()),
+        filter: state.files_filter_open.then_some(filter),
         notice: notice.map(|notice| {
             design::caption(notice)
                 .wrapping(cosmic::iced::widget::text::Wrapping::Word)
@@ -2435,6 +2516,7 @@ fn operation_banner<'a>(
     source: &'a SourceControlModel,
     operation: &'a InProgressOperation,
     modal_open: bool,
+    scope: PanelScope,
 ) -> Element<'a, SidebarAction> {
     let key = &source.key;
     // A rebase of a detached HEAD has no branch to name.
@@ -2443,13 +2525,10 @@ fn operation_banner<'a>(
         .as_deref()
         .filter(|subject| *subject != "detached HEAD");
     let mut title = match (operation.kind, subject) {
-        (OperationKind::Merge, _) => "Merge in progress".to_owned(),
         (OperationKind::Rebase, Some(subject)) => format!("Rebasing {subject}"),
-        (OperationKind::Rebase, None) => "Rebase in progress".to_owned(),
         (OperationKind::CherryPick, Some(subject)) => format!("Cherry-picking “{subject}”"),
-        (OperationKind::CherryPick, None) => "Cherry-pick in progress".to_owned(),
         (OperationKind::Revert, Some(subject)) => format!("Reverting “{subject}”"),
-        (OperationKind::Revert, None) => "Revert in progress".to_owned(),
+        (kind, _) => kind.in_progress().to_owned(),
     };
     if let Some((step, steps)) = operation.progress {
         title.push_str(&format!(" · step {step} of {steps}"));
@@ -2482,8 +2561,10 @@ fn operation_banner<'a>(
         format!("Continue to apply the rest of the {noun}.")
     };
     let gate = modal_open || source.busy();
+    let id = |kind| scope.entity(kind, key.worktree_id);
     let abort = crate::ui_controls::button::secondary("Abort")
         .name(format!("Abort the {noun}"))
+        .id(id("panel.operation.abort"))
         .on_press_maybe(gated(
             SidebarAction::RequestAbortOperation {
                 key: key.clone(),
@@ -2495,10 +2576,11 @@ fn operation_banner<'a>(
         .spacing(space::S)
         .align_y(Alignment::Center)
         .push(widget::Space::new().width(Length::Fill))
-        .push(abort);
+        .push(passing_step(key, "abort", abort));
     if skips {
         let skip = crate::ui_controls::button::secondary("Skip")
             .name(format!("Skip this {noun} step"))
+            .id(id("panel.operation.skip"))
             .on_press_maybe(gated(
                 SidebarAction::SkipOperation {
                     key: key.clone(),
@@ -2506,20 +2588,20 @@ fn operation_banner<'a>(
                 },
                 gate,
             ));
-        actions = actions.push(skip);
+        actions = actions.push(passing_step(key, "skip", skip));
     }
     if continues {
-        actions = actions.push(
-            crate::ui_controls::button::primary("Continue")
-                .name(format!("Continue the {noun}"))
-                .on_press_maybe(gated(
-                    SidebarAction::ContinueOperation {
-                        key: key.clone(),
-                        kind: operation.kind,
-                    },
-                    gate || conflicts > 0,
-                )),
-        );
+        let proceed = crate::ui_controls::button::primary("Continue")
+            .name(format!("Continue the {noun}"))
+            .id(id("panel.operation.continue"))
+            .on_press_maybe(gated(
+                SidebarAction::ContinueOperation {
+                    key: key.clone(),
+                    kind: operation.kind,
+                },
+                gate || conflicts > 0,
+            ));
+        actions = actions.push(passing_step(key, "continue", proceed));
     }
     widget::container(
         widget::column::with_children(vec![
@@ -2561,6 +2643,7 @@ fn operation_banner<'a>(
 fn changes_section<'a>(
     state: &'a SidebarState,
     source: &'a SourceControlModel,
+    menus: FileMenus<'a>,
     modal_open: bool,
     scope: PanelScope,
 ) -> Element<'a, SidebarAction> {
@@ -2568,7 +2651,7 @@ fn changes_section<'a>(
         .spacing(space::XS)
         // A slot, so the banner coming and going moves no row's state.
         .push(slot(source.operation.as_ref().map(|operation| {
-            operation_banner(source, operation, modal_open)
+            operation_banner(source, operation, modal_open, scope)
         })));
     if source.groups().iter().all(ChangeGroup::is_empty) {
         column = column.push(design::caption(
@@ -2604,6 +2687,7 @@ fn changes_section<'a>(
             );
         }
     }
+    let picked = state.count_picked_changes(source);
     for group in source.groups() {
         // A collapsed untracked group remains discoverable because its
         // snapshot omits the walk. Hide a measured empty group instead of
@@ -2661,7 +2745,7 @@ fn changes_section<'a>(
                     };
                     design::caption(format!("No {noun}.")).into()
                 } else {
-                    change_group_view(state, source, group, modal_open, scope)
+                    change_group_view(state, source, group, picked, menus, modal_open, scope)
                 }
             },
         ));
@@ -2703,10 +2787,17 @@ fn stashes_view<'a>(
     let (ours, others): (Vec<_>, Vec<_>) = stashes
         .iter()
         .partition(|stash| here.is_some() && stash.branch.as_deref() == here);
-    let rows = ours
+    let listed: Vec<_> = ours.into_iter().chain(others).collect();
+    let marks: Vec<_> = listed
+        .iter()
+        .map(|stash| stash_mark(&source.key, stash))
+        .collect();
+    let rows = listed
         .into_iter()
-        .chain(others)
-        .map(|stash| -> Element<'a, SidebarAction> {
+        .enumerate()
+        .map(|(at, stash)| -> Element<'a, SidebarAction> {
+            let command =
+                |control, button| passing_to_stashes(&source.key, &marks, at, control, button);
             let when = jiff::Timestamp::from_second(stash.unix_seconds)
                 .map(|at| calendar.recent(at).text)
                 .unwrap_or_default();
@@ -2726,29 +2817,35 @@ fn stashes_view<'a>(
                 ])
                 .width(Length::Fill)
                 .into(),
-                panel_icon_action(
-                    Icon::Undo,
-                    format!("Restore {}", stash.message),
-                    gated(
-                        SidebarAction::RestoreStash {
-                            key: source.key.clone(),
-                            stash: stash.oid.clone(),
-                        },
-                        modal_open || !source.can_stash(),
+                command(
+                    STASH_RESTORE,
+                    panel_icon_action(
+                        Icon::Undo,
+                        format!("Restore {}", stash.message),
+                        gated(
+                            SidebarAction::RestoreStash {
+                                key: source.key.clone(),
+                                stash: stash.oid.clone(),
+                            },
+                            modal_open || !source.can_stash(),
+                        ),
+                        scope.entity("panel.stash.restore", &suffix),
                     ),
-                    scope.entity("panel.stash.restore", &suffix),
                 ),
-                panel_icon_action(
-                    Icon::Delete,
-                    format!("Delete {}…", stash.message),
-                    gated(
-                        SidebarAction::RequestDropStash {
-                            key: source.key.clone(),
-                            stash: stash.clone(),
-                        },
-                        modal_open || source.busy(),
+                command(
+                    STASH_DELETE,
+                    panel_icon_action(
+                        Icon::Delete,
+                        format!("Delete {}…", stash.message),
+                        gated(
+                            SidebarAction::RequestDropStash {
+                                key: source.key.clone(),
+                                stash: stash.clone(),
+                            },
+                            modal_open || source.busy(),
+                        ),
+                        scope.entity("panel.stash.delete", &suffix),
                     ),
-                    scope.entity("panel.stash.delete", &suffix),
                 ),
             ])
             .spacing(space::XS)
@@ -2833,12 +2930,8 @@ fn branch_changes_section<'a>(
                 depth: file.depth,
                 directory: true,
                 element: RowInteraction::listed(
-                    panel_row(
-                        format!(
-                            "{} folder {}",
-                            if folded { "Expand" } else { "Collapse" },
-                            file.innermost.display()
-                        ),
+                    panel_folder_row(
+                        format!("Folder {}", file.innermost.display()),
                         file.depth,
                         widget::row::with_children(vec![
                             crate::file_icon::folder(!folded).into(),
@@ -2848,14 +2941,15 @@ fn branch_changes_section<'a>(
                         ])
                         .spacing(space::XS)
                         .align_y(Alignment::Center),
-                        Some(SidebarAction::ToggleChangeDirectory {
+                        SidebarAction::ToggleChangeDirectory {
                             key: source.key.clone(),
                             scope,
                             path: file.path.clone(),
                             innermost: file.innermost.clone(),
-                        }),
-                        false,
+                        },
+                        !folded,
                         modal_open,
+                        file.innermost.display(),
                     ),
                     review_row_mark(
                         &source.key,
@@ -2916,6 +3010,7 @@ fn branch_changes_section<'a>(
                     && head == &branch.head && merge_base == &branch.merge_base
             ),
             modal_open,
+            Some(Cow::Borrowed(&*row.label)),
         );
         rows.push(crate::sticky_tree::Row {
             depth: file.depth,
@@ -2942,6 +3037,8 @@ fn change_group_view<'a>(
     state: &'a SidebarState,
     source: &'a SourceControlModel,
     group: &'a ChangeGroup,
+    picked: PickedChanges,
+    menus: FileMenus<'a>,
     modal_open: bool,
     panel_scope: PanelScope,
 ) -> Element<'a, SidebarAction> {
@@ -2965,12 +3062,8 @@ fn change_group_view<'a>(
                 depth: file.depth,
                 directory: true,
                 element: RowInteraction::listed(
-                    panel_row(
-                        format!(
-                            "{} folder {}",
-                            if folded { "Expand" } else { "Collapse" },
-                            file.innermost.display()
-                        ),
+                    panel_folder_row(
+                        format!("Folder {}", file.innermost.display()),
                         file.depth,
                         widget::row::with_children(vec![
                             crate::file_icon::folder(!folded).into(),
@@ -2980,14 +3073,15 @@ fn change_group_view<'a>(
                         ])
                         .spacing(space::XS)
                         .align_y(Alignment::Center),
-                        Some(SidebarAction::ToggleChangeDirectory {
+                        SidebarAction::ToggleChangeDirectory {
                             key: source.key.clone(),
                             scope,
                             path: file.path.clone(),
                             innermost: file.innermost.clone(),
-                        }),
-                        false,
+                        },
+                        !folded,
                         modal_open,
+                        file.innermost.display(),
                     ),
                     change_row_mark(
                         &source.key,
@@ -3007,6 +3101,8 @@ fn change_group_view<'a>(
                     source,
                     group.area,
                     row,
+                    picked,
+                    menus,
                     modal_open,
                     if flat { 0 } else { file.depth },
                     !flat,
@@ -3026,21 +3122,19 @@ fn change_row_view<'a>(
     source: &'a SourceControlModel,
     area: ChangeArea,
     row: &'a ChangeRow,
+    picked: PickedChanges,
+    menus: FileMenus<'a>,
     modal_open: bool,
     depth: usize,
     tree: bool,
     scope: PanelScope,
 ) -> Element<'a, SidebarAction> {
     let chrome = &row.chrome;
-    let selected = matches!(
-        state.panel_selection.as_ref(),
-        Some(PanelSelection { path, basis: Some(basis) })
-            if *path == row.entry.path && match basis {
-                DiffBasis::HeadToIndex => area == ChangeArea::Staged,
-                DiffBasis::IndexToWorktree => area != ChangeArea::Staged,
-                _ => false,
-            }
-    );
+    // Among picked files the one that is open would look picked too.
+    let open = state
+        .open_change(area)
+        .filter(|_| picked == PickedChanges::default());
+    let selected = open == Some(&row.entry.path);
     let tone = if row.entry.conflict.is_some() {
         BadgeTone::Danger
     } else {
@@ -3095,6 +3189,13 @@ fn change_row_view<'a>(
             ));
         }
     }
+    let is_picked = state.change_is_picked(&source.key, area, row);
+    // On a row that isn't picked, a command is about that row alone.
+    let picked = if is_picked {
+        picked
+    } else {
+        PickedChanges::default()
+    };
     let identity = panel_row(
         &*chrome.accessible_name,
         depth,
@@ -3127,8 +3228,16 @@ fn change_row_view<'a>(
         }),
         selected,
         modal_open,
+        Some(Cow::Borrowed(&*chrome.label)),
     );
-    let commands = row_commands_scoped(source, area, row, modal_open, scope);
+    let identity = if modal_open {
+        identity
+    } else {
+        change_context_controls(identity, move || {
+            change_menu(source, area, row, is_picked, picked, menus)
+        })
+    };
+    let commands = row_commands_scoped(source, area, row, picked, modal_open, scope);
     let on_key = |key| {
         commands
             .iter()
@@ -3136,6 +3245,17 @@ fn change_row_view<'a>(
             .and_then(|command| command.action.clone())
     };
     let (toggle, discard) = (on_key(TOGGLE_STAGED_KEY), on_key(DISCARD_KEY));
+    let clear = (!modal_open && state.has_picked_changes(&source.key)).then(|| {
+        SidebarAction::ClearPickedChanges {
+            key: source.key.clone(),
+        }
+    });
+    let undo =
+        (!modal_open && !source.busy() && state.discard_undo(&source.key).is_some()).then(|| {
+            SidebarAction::UndoDiscard {
+                key: source.key.clone(),
+            }
+        });
     let mark = change_row_mark(
         &source.key,
         PanelSection::for_area(area),
@@ -3148,13 +3268,31 @@ fn change_row_view<'a>(
         Some(RowKeys {
             space: toggle.clone(),
             delete: discard.clone(),
-            described: match (area, &toggle, &discard) {
-                (_, None, _) => None,
-                (ChangeArea::Staged, ..) => Some("Space unstages it"),
-                (ChangeArea::Conflict, ..) => Some("Space marks it resolved"),
-                (_, _, None) => Some("Space stages it"),
-                (_, _, Some(_)) => Some("Space stages it, Delete discards its changes"),
-            },
+            escape: clear.clone(),
+            undo: undo.clone(),
+            select: (!modal_open).then(|| RowSelect {
+                key: source.key.clone(),
+                area,
+                path: row.entry.path.clone(),
+                offered: area != ChangeArea::Conflict,
+                picked: is_picked,
+                open: open.cloned(),
+            }),
+            described: toggle.is_some().then(|| {
+                let toggles = match picked.index {
+                    0 | 1 => "it".to_owned(),
+                    count => format!("the {count} selected files"),
+                };
+                let whose = if picked.discard > 1 { "their" } else { "its" };
+                Cow::Owned(match (area, &discard) {
+                    (ChangeArea::Staged, _) => format!("Space unstages {toggles}"),
+                    (ChangeArea::Conflict, _) => "Space marks it resolved".to_owned(),
+                    (_, None) => format!("Space stages {toggles}"),
+                    (_, Some(_)) => {
+                        format!("Space stages {toggles}, Delete discards {whose} changes")
+                    }
+                })
+            }),
         }),
     );
     if commands.is_empty() {
@@ -3174,7 +3312,9 @@ fn change_row_view<'a>(
             Some(RowKeys {
                 space,
                 delete: discard.clone(),
-                described: None,
+                escape: clear.clone(),
+                undo: undo.clone(),
+                ..RowKeys::default()
             }),
         )
     });
@@ -3185,7 +3325,7 @@ fn change_row_view<'a>(
         .align_y(Alignment::Center)
         .class(theme::Container::Custom(Box::new(move |theme| {
             let base: cosmic::iced::Color = theme.current_container().base.into();
-            let fill = opaque_row_fill(theme, base, HOVERED_ROW_ALPHA, selected);
+            let fill = opaque_row_fill(theme, base, HOVERED_ROW_ALPHA, selected || is_picked);
             let radius = theme.cosmic().corner_radii.radius_s;
             cosmic::iced::widget::container::Style {
                 background: Some(cosmic::iced::Background::Color(fill)),
@@ -3201,6 +3341,97 @@ fn change_row_view<'a>(
         widget::container(actions).align_right(Length::Fill).into(),
         0.0,
     )
+}
+
+/// What a changed file's menu offers: what its row's click, keys and buttons
+/// do, with those keys, and its path. On a picked file it is about all of them.
+pub(super) fn change_menu(
+    source: &SourceControlModel,
+    area: ChangeArea,
+    row: &ChangeRow,
+    is_picked: bool,
+    picked: PickedChanges,
+    menus: FileMenus<'_>,
+) -> Vec<ChangeEntry> {
+    let key = &source.key;
+    let path = &row.entry.path;
+    let several = picked.index.max(picked.discard) > 1;
+    let mut entries = Vec::with_capacity(10);
+    if !several {
+        let open = SidebarAction::OpenChange {
+            key: key.clone(),
+            path: path.clone(),
+            area,
+        };
+        entries.push(Some(("Open".to_owned(), Icon::OpenFile, Some(open), None)));
+        entries.push(None);
+    }
+    for command in row_commands_scoped(source, area, row, picked, false, PanelScope::Standalone) {
+        let (label, shown) = match (command.key, area) {
+            (Some(DISCARD_KEY), _) if picked.discard > 1 => {
+                (format!("{}…", command.name), ChangeKey::Delete)
+            }
+            (Some(DISCARD_KEY), _) => ("Discard changes…".to_owned(), ChangeKey::Delete),
+            _ if picked.index > 1 => (command.name.into_owned(), ChangeKey::Space),
+            (_, ChangeArea::Staged) => ("Unstage".to_owned(), ChangeKey::Space),
+            (_, ChangeArea::Conflict) => ("Mark resolved".to_owned(), ChangeKey::Space),
+            _ => ("Stage".to_owned(), ChangeKey::Space),
+        };
+        entries.push(Some((label, command.icon, command.action, Some(shown))));
+    }
+    if area != ChangeArea::Conflict {
+        let gesture = |label: &str, gesture, shown| {
+            let select = SidebarAction::SelectChanges {
+                key: key.clone(),
+                area,
+                path: path.clone(),
+                gesture,
+                open: None,
+            };
+            Some((label.to_owned(), Icon::Check, Some(select), Some(shown)))
+        };
+        if entries.last().is_some_and(Option::is_some) {
+            entries.push(None);
+        }
+        entries.push(gesture(
+            if is_picked { "Deselect" } else { "Select" },
+            ChangeGesture::Toggle,
+            ChangeKey::Select,
+        ));
+        if !several {
+            entries.push(gesture(
+                "Select all",
+                ChangeGesture::Group,
+                ChangeKey::SelectAll,
+            ));
+        } else {
+            let clear = SidebarAction::ClearPickedChanges { key: key.clone() };
+            entries.push(Some((
+                "Clear selection".to_owned(),
+                Icon::Close,
+                Some(clear),
+                Some(ChangeKey::Escape),
+            )));
+        }
+    }
+    if !several {
+        entries.push(None);
+        let paths = file_commands(false, menus).filter(|(_, _, command)| match command {
+            FileCommand::CopyPath | FileCommand::CopyRelativePath => true,
+            // A deleted file is nowhere to show.
+            FileCommand::RevealInFileManager => row.entry.kind != ChangeKind::Deleted,
+            FileCommand::Rename | FileCommand::CopyFile | FileCommand::Delete => false,
+        });
+        entries.extend(paths.map(|(label, icon, command)| {
+            let action = SidebarAction::FileCommand {
+                key: key.clone(),
+                path: path.clone(),
+                command,
+            };
+            Some((label, icon, Some(action), None))
+        }));
+    }
+    entries
 }
 
 const CHANGE_STATUS_WIDTH: f32 = 100.0;
@@ -3251,9 +3482,90 @@ fn restored_rows(key: &ActiveWorktreeKey, path: &RepoPath) -> Vec<RowMark> {
     rows
 }
 
-fn mark_hash(value: impl std::hash::Hash) -> u64 {
-    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
-    BuildHasherDefault::<DefaultHasher>::default().hash_one(value)
+/// Marks one of the panel's controls that goes away once it has been used,
+/// such as the commit box after the last commit, so that the keyboard goes on
+/// to the rows, or to what stands in for them.
+fn passing_to_rows<'a>(
+    key: &ActiveWorktreeKey,
+    control: impl Into<Element<'a, SidebarAction>>,
+) -> Element<'a, SidebarAction> {
+    passing_control(
+        control,
+        Passing {
+            about: mark_hash(key),
+            scope: mark_hash(key),
+            wanted: Vec::new(),
+        },
+    )
+}
+
+/// [`passing_to_rows`] for a button of the operation's banner. The next step
+/// may offer another in its place, which the same key pressed again must not
+/// press.
+fn passing_step<'a>(
+    key: &ActiveWorktreeKey,
+    step: &str,
+    control: impl Into<Element<'a, SidebarAction>>,
+) -> Element<'a, SidebarAction> {
+    passing_control(
+        control,
+        Passing {
+            about: mark_hash((key, step)),
+            scope: mark_hash(key),
+            wanted: Vec::new(),
+        },
+    )
+}
+
+/// The controls of a stash's row.
+const STASH_RESTORE: u8 = 0;
+const STASH_DELETE: u8 = 1;
+
+/// Names a stash's Restore, the first control of its row. The scope is the
+/// stashes' own, so that no file's row hands the keyboard to one.
+fn stash_mark(key: &ActiveWorktreeKey, stash: &Stash) -> RowMark {
+    let list = PanelSection::Stashes as u8;
+    RowMark {
+        scope: mark_hash((key, list)),
+        list,
+        group: list,
+        kind: RowKind::Item,
+        key: mark_hash(stash.oid.as_str()),
+        control: STASH_RESTORE,
+    }
+}
+
+/// Marks `button`, control `control` of the stash `at` in `stashes`, so that
+/// the keyboard stays with that stash as others come and go. Once it has gone,
+/// Delete hands on to the next one's, or to that of the one before it, and from
+/// the last to the files. Restore goes to the files it brought back at once,
+/// where the same key pressed again restores no other stash over them.
+fn passing_to_stashes<'a>(
+    key: &ActiveWorktreeKey,
+    stashes: &[RowMark],
+    at: usize,
+    control: u8,
+    button: Element<'a, SidebarAction>,
+) -> Element<'a, SidebarAction> {
+    let own = stashes[at].control(control);
+    let mut wanted = vec![own];
+    if control == STASH_DELETE {
+        let next = stashes.get(at + 1);
+        let before = at.checked_sub(1).map(|before| &stashes[before]);
+        wanted.extend(
+            next.into_iter()
+                .chain(before)
+                .map(|mark| mark.control(control)),
+        );
+    }
+    passing_control(
+        marked_control(button, own),
+        Passing {
+            about: mark_hash((own.key, control)),
+            scope: mark_hash(key),
+            wanted,
+        },
+    )
 }
 
 /// [`change_row_mark`] for a row of any list a diff steps through.
@@ -3303,7 +3615,19 @@ pub fn focus_review_row<T: Send + 'static>(
         .chain(folders)
         .chain([review_row_mark(key, scope, RowKind::Heading, ())])
         .collect();
-    focus_row(within, wanted)
+    focus_row(Some(within), wanted)
+}
+
+/// Gives the keyboard to the row of `path` in `area`, in the panel whose
+/// scrollable is `within` or else the first that draws it.
+pub(super) fn focus_change_row<T: Send + 'static>(
+    within: Option<Id>,
+    key: &ActiveWorktreeKey,
+    area: ChangeArea,
+    path: &RepoPath,
+) -> cosmic::iced::Task<T> {
+    let row = change_row_mark(key, PanelSection::for_area(area), RowKind::Item, path);
+    focus_row(within, vec![row])
 }
 
 /// The keys a changed file's row answers, as its commands' tips name them.
@@ -3341,7 +3665,7 @@ fn semantic_caption<'a>(
 /// same path-scoping and modal gating rules.
 pub(super) struct IconCommand<'a> {
     pub(super) icon: Icon,
-    pub(super) name: &'a str,
+    pub(super) name: Cow<'a, str>,
     /// `None` while a dialog is on screen; see [`gated`].
     pub(super) action: Option<SidebarAction>,
     /// The key that does the same while the row has the keyboard.
@@ -3395,7 +3719,7 @@ fn group_commands_scoped<'a>(
     if group.area == ChangeArea::Staged {
         commands.push(IconCommand {
             icon: Icon::Minus,
-            name: &chrome.unstage_all_name,
+            name: (&*chrome.unstage_all_name).into(),
             action: gated(
                 SidebarAction::ChangeGroup {
                     key: key.clone(),
@@ -3410,7 +3734,7 @@ fn group_commands_scoped<'a>(
     } else {
         commands.push(IconCommand {
             icon: Icon::Plus,
-            name: &chrome.stage_all_name,
+            name: (&*chrome.stage_all_name).into(),
             action: gated(
                 SidebarAction::ChangeGroup {
                     key: key.clone(),
@@ -3426,7 +3750,7 @@ fn group_commands_scoped<'a>(
     if matches!(group.area, ChangeArea::Unstaged | ChangeArea::Untracked) {
         commands.push(IconCommand {
             icon: Icon::Undo,
-            name: &chrome.discard_all_name,
+            name: (&*chrome.discard_all_name).into(),
             action: gated(
                 SidebarAction::ChangeGroup {
                     key: key.clone(),
@@ -3448,7 +3772,7 @@ fn group_commands_scoped<'a>(
 /// second time, and the rest with them. A discard would lose the work the
 /// person had just asked to stage, or what they unstaged and can't see in
 /// this group yet.
-fn takes_group_command(
+pub(super) fn takes_group_command(
     source: &SourceControlModel,
     area: ChangeArea,
     command: ChangeGroupCommand,
@@ -3461,10 +3785,13 @@ fn takes_group_command(
 /// Resolve against the current fenced model, rather than cloning every path
 /// into every redraw's button message.
 pub fn resolve_group_command(
+    state: &SidebarState,
     source: &SourceControlModel,
     action: &SidebarAction,
 ) -> Option<SidebarAction> {
-    let SidebarAction::ChangeGroup { key, area, command } = action else {
+    let (SidebarAction::ChangeGroup { key, command, .. }
+    | SidebarAction::ChangePicked { key, command }) = action
+    else {
         return None;
     };
     let refused = match command {
@@ -3474,6 +3801,9 @@ pub fn resolve_group_command(
     if key != &source.key || refused {
         return None;
     }
+    let SidebarAction::ChangeGroup { area, .. } = action else {
+        return picked_command(state, source, *command);
+    };
     let group = source.group(*area)?;
     if group.is_empty() {
         return None;
@@ -3510,6 +3840,46 @@ pub fn resolve_group_command(
     }
 }
 
+/// `command` on the picked files the list shows, in one request.
+fn picked_command(
+    state: &SidebarState,
+    source: &SourceControlModel,
+    command: ChangeGroupCommand,
+) -> Option<SidebarAction> {
+    let (untracked, tracked): (Vec<_>, Vec<_>) = state
+        .picked_changes(source)
+        .into_iter()
+        .filter(|(area, row)| {
+            command.applies_to(*area) && takes_group_command(source, *area, command, row)
+        })
+        .partition(|(area, _)| *area == ChangeArea::Untracked);
+    if tracked.is_empty() && untracked.is_empty() {
+        return None;
+    }
+    let key = source.key.clone();
+    let tracked = tracked.into_iter().map(|(_, row)| row.selection());
+    let untracked = untracked.into_iter().map(|(_, row)| row);
+    Some(match command {
+        ChangeGroupCommand::Stage => SidebarAction::Stage {
+            key,
+            selection: tracked.chain(untracked.map(ChangeRow::selection)).collect(),
+        },
+        ChangeGroupCommand::Unstage => SidebarAction::Unstage {
+            key,
+            selection: tracked.collect(),
+        },
+        ChangeGroupCommand::Discard => SidebarAction::RequestDiscard {
+            request: DiscardRequest {
+                worktree: key.canonical_path.clone(),
+                tracked: tracked.collect(),
+                untracked: untracked.map(|row| row.entry.path.clone()).collect(),
+                confirmed: false,
+            },
+            key,
+        },
+    })
+}
+
 /// The same three commands for one row, against that row alone.
 #[cfg(test)]
 pub(super) fn row_commands<'a>(
@@ -3518,13 +3888,23 @@ pub(super) fn row_commands<'a>(
     row: &'a ChangeRow,
     modal_open: bool,
 ) -> Vec<IconCommand<'a>> {
-    row_commands_scoped(source, area, row, modal_open, PanelScope::Standalone)
+    row_commands_scoped(
+        source,
+        area,
+        row,
+        PickedChanges::default(),
+        modal_open,
+        PanelScope::Standalone,
+    )
 }
 
+/// One row's commands. Where it is one of several `picked`, they are about all
+/// of those.
 fn row_commands_scoped<'a>(
     source: &'a SourceControlModel,
     area: ChangeArea,
     row: &'a ChangeRow,
+    picked: PickedChanges,
     modal_open: bool,
     scope: PanelScope,
 ) -> Vec<IconCommand<'a>> {
@@ -3534,50 +3914,81 @@ fn row_commands_scoped<'a>(
         "{}.{:?}.{}",
         key.worktree_id,
         area,
-        row.entry.path.as_path().display()
+        path_key(&row.entry.path)
     );
     if source.pending_index_change(area, &row.entry.path).is_some() {
         return Vec::new();
     }
+    let on_picked = |command| SidebarAction::ChangePicked {
+        key: key.clone(),
+        command,
+    };
     let mut commands = Vec::with_capacity(2);
     if area == ChangeArea::Staged {
-        commands.push(IconCommand {
-            icon: Icon::Minus,
-            name: &chrome.unstage_name,
-            action: gated(
+        let (name, action) = if picked.index > 1 {
+            (
+                format!("Unstage {} files", picked.index).into(),
+                on_picked(ChangeGroupCommand::Unstage),
+            )
+        } else {
+            (
+                (&*chrome.unstage_name).into(),
                 SidebarAction::Unstage {
                     key: key.clone(),
                     selection: vec![row.selection()],
                 },
-                modal_open || !source.accepts_index_changes(),
-            ),
+            )
+        };
+        commands.push(IconCommand {
+            icon: Icon::Minus,
+            name,
+            action: gated(action, modal_open || !source.accepts_index_changes()),
             key: Some(TOGGLE_STAGED_KEY),
             id: scope.id(&chrome.unstage_id, "panel.change.unstage", &suffix),
         });
     } else {
-        commands.push(IconCommand {
-            icon: Icon::Plus,
-            name: &chrome.stage_name,
-            action: gated(
+        let (name, action) = if picked.index > 1 {
+            (
+                format!("Stage {} files", picked.index).into(),
+                on_picked(ChangeGroupCommand::Stage),
+            )
+        } else {
+            (
+                (&*chrome.stage_name).into(),
                 SidebarAction::Stage {
                     key: key.clone(),
                     selection: vec![row.selection()],
                 },
-                modal_open || !source.accepts_index_changes(),
-            ),
+            )
+        };
+        commands.push(IconCommand {
+            icon: Icon::Plus,
+            name,
+            action: gated(action, modal_open || !source.accepts_index_changes()),
             key: Some(TOGGLE_STAGED_KEY),
             id: scope.id(&chrome.stage_id, "panel.change.stage", &suffix),
         });
     }
     if matches!(area, ChangeArea::Unstaged | ChangeArea::Untracked) {
-        commands.push(IconCommand {
-            icon: Icon::Undo,
-            name: &chrome.discard_name,
-            action: gated(
+        let (name, action) = if picked.discard > 1 {
+            (
+                format!("Discard {} files", picked.discard).into(),
+                on_picked(ChangeGroupCommand::Discard),
+            )
+        } else {
+            (
+                (&*chrome.discard_name).into(),
                 SidebarAction::RequestDiscard {
                     key: key.clone(),
                     request: single_discard_request(key, area, row),
                 },
+            )
+        };
+        commands.push(IconCommand {
+            icon: Icon::Undo,
+            name,
+            action: gated(
+                action,
                 // Work being unstaged comes back to this row, unseen as yet.
                 modal_open
                     || source.busy()
@@ -3773,15 +4184,17 @@ fn upload_control_scoped<'a>(
                 }),
             )
             .id(push_id);
+            // Pushing leaves nothing to push.
+            let push = passing_to_rows(key, push);
             if let Some(counts) = counts {
                 Some(
-                    widget::row::with_children(vec![push.into(), design::caption(counts).into()])
+                    widget::row::with_children(vec![push, design::caption(counts).into()])
                         .spacing(space::XXS)
                         .align_y(cosmic::iced::Alignment::Center)
                         .into(),
                 )
             } else {
-                Some(push.into())
+                Some(push)
             }
         }
         // A repository with no remote has nowhere to publish to.
@@ -3895,8 +4308,9 @@ fn pull_choice<'a>(
     if source.operation.is_some() {
         return None;
     }
-    let caption =
-        |text: String| design::caption(text).wrapping(cosmic::iced::widget::text::Wrapping::Word);
+    let caption = |text: String| {
+        design::caption(text).wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+    };
     let Some(target) = source.upstream.as_ref() else {
         // It was being published, to a name the remote already has.
         return refused.then(|| {
@@ -3906,40 +4320,10 @@ fn pull_choice<'a>(
             .into()
         });
     };
-    let destination = digest::destination(target);
     if source.upstream_replaced > 0 {
-        let new = match source.tracking {
-            TrackingState::Compared { behind, .. } => {
-                behind.saturating_sub(source.upstream_replaced)
-            }
-            _ => 0,
-        };
-        return refused.then(|| {
-            let advice = if new > 0 {
-                // Still counted once cherry-picked, as copies of them.
-                format!(
-                    "It also has {} from elsewhere. In a terminal, cherry-pick {} onto {} unless you have already, then run “git push --force-with-lease”.",
-                    digest::commits(new),
-                    if new == 1 { "it" } else { "them" },
-                    branch.as_str()
-                )
-            } else {
-                // The lease alone is no protection once a fetch has read
-                // what someone else pushed. Nor do these tell whose commits
-                // they were: a pull that was reset away counts too.
-                format!(
-                    "In a terminal, “git push --force-with-lease --force-if-includes” deletes {} there too, whoever made {}.",
-                    digest::commits(source.upstream_replaced),
-                    if source.upstream_replaced == 1 { "it" } else { "them" },
-                )
-            };
-            caption(format!(
-                "{} dropped commits that {destination} still has, as amending, rebasing or resetting does, and pulling would bring them back. {advice}",
-                branch.as_str()
-            ))
-            .into()
-        });
+        return refused.then(|| replace_upstream(source, branch, target, modal_open, scope));
     }
+    let destination = digest::destination(target);
     let standing = match source.tracking {
         _ if refused => None,
         TrackingState::Compared { ahead, behind, .. } if ahead > 0 && behind > 0 => Some(format!(
@@ -3978,15 +4362,21 @@ fn pull_choice<'a>(
     let choices = widget::row::with_capacity(4)
         .spacing(space::XS)
         .align_y(Alignment::Center)
-        .push(choice(
-            "Rebase",
-            format!("Rebase this branch’s commits onto {destination}"),
-            PullHow::Rebase,
+        .push(passing_to_rows(
+            key,
+            choice(
+                "Rebase",
+                format!("Rebase this branch’s commits onto {destination}"),
+                PullHow::Rebase,
+            ),
         ))
-        .push(choice(
-            "Merge",
-            format!("Merge {destination} into this branch"),
-            PullHow::Merge,
+        .push(passing_to_rows(
+            key,
+            choice(
+                "Merge",
+                format!("Merge {destination} into this branch"),
+                PullHow::Merge,
+            ),
         ))
         .push_maybe((!refused).then(|| widget::Space::new().width(Length::Fill)))
         .push_maybe((!refused).then(|| {
@@ -4005,6 +4395,148 @@ fn pull_choice<'a>(
             .push(choices)
             .into(),
     )
+}
+
+/// How to replace what the upstream has with a branch that dropped commits of
+/// it, by a command to copy into a terminal. While commits from elsewhere have
+/// to be brought over, the push is given only as the end of that: on its own
+/// it would delete them after a copy that failed.
+fn replace_upstream<'a>(
+    source: &'a SourceControlModel,
+    branch: &ValidatedBranchName,
+    target: &PushTarget,
+    modal_open: bool,
+    scope: PanelScope,
+) -> Element<'a, SidebarAction> {
+    let key = &source.key;
+    let name = branch.as_str();
+    let destination = digest::destination(target);
+    let replaced = source.upstream_replaced;
+    let behind = match source.tracking {
+        TrackingState::Compared { behind, .. } => behind.max(replaced),
+        _ => replaced,
+    };
+    let new = behind - replaced;
+    let them = |count: u64| if count == 1 { "it" } else { "them" };
+    let caption = |text: String| {
+        design::caption(text).wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+    };
+    let command_row = |command: String, control: &str| -> Element<'a, SidebarAction> {
+        let copy = crate::ui_controls::icon_button(Icon::Copy, "Copy command")
+            .dense()
+            .name(format!("Copy the command {command}"))
+            .id(scope.entity(control, key.worktree_id))
+            .on_press_maybe(gated(
+                SidebarAction::CopyCommand {
+                    key: key.clone(),
+                    command: command.clone(),
+                },
+                modal_open,
+            ));
+        crate::command_text::command_row(command, copy.into(), design::base)
+    };
+    let elsewhere = || {
+        format!(
+            "{destination} also has {} from elsewhere.",
+            digest::commits(new)
+        )
+    };
+    // It doesn't tell whose they were: a pull that was reset away counts too.
+    let dropped = || {
+        format!(
+            "{name} dropped {} of {destination}. Pulling would bring {} back.",
+            digest::commits(replaced),
+            them(replaced)
+        )
+    };
+    let column = widget::column::with_capacity(3).spacing(space::XS);
+    let others = source.upstream_others.as_ref();
+    let commands = source.upstream_oid.as_ref().and_then(|seen| {
+        let command = match others {
+            Some(others) if new > 0 && !others.missing.is_empty() => {
+                bring_over_command(branch, &others.missing, target, seen)
+            }
+            _ => force_push_command(branch, target, seen),
+        };
+        command.ok().map(|command| (seen, command))
+    });
+    let Some((seen, command)) = commands else {
+        let advice = if new > 0 {
+            format!(
+                "{} Bring {} over to {name} in a terminal before you replace {destination} with it.",
+                elsewhere(),
+                them(new)
+            )
+        } else {
+            format!(
+                "{} Replacing {destination} in a terminal deletes {}, whoever made {}.",
+                dropped(),
+                them(replaced),
+                them(replaced)
+            )
+        };
+        return caption(advice).into();
+    };
+    match others {
+        _ if new == 0 => column
+            .push(caption(format!(
+                "{} In a terminal, this deletes {}, whoever made {}:",
+                dropped(),
+                them(replaced),
+                them(replaced)
+            )))
+            .push(command_row(command, "panel.replace.copy")),
+        Some(others) if others.missing.is_empty() && others.noted => column
+            .push(caption(format!(
+                "{name} dropped {} of {destination} and has commits marked as copies of the rest. Check those first: a marked copy can lack changes. In a terminal, this replaces them all:",
+                digest::commits(replaced)
+            )))
+            .push(command_row(command, "panel.replace.copy")),
+        Some(others) if others.missing.is_empty() => column
+            .push(caption(format!(
+                "{name} dropped {} of {destination} and has the changes of the rest. In a terminal, this replaces them all:",
+                digest::commits(replaced)
+            )))
+            .push(command_row(command, "panel.replace.copy")),
+        Some(others) => {
+            let count = others.missing.len() as u64;
+            let drop = if count == 1 {
+                "To drop the commit instead, take the cherry-pick out of the command."
+            } else {
+                "To drop one of them instead, take its number out of the command."
+            };
+            let check = if others.noted {
+                format!(" {name} has commits marked as copies of others there. Check those first.")
+            } else {
+                String::new()
+            };
+            column
+                .push(caption(format!(
+                    "{destination} also has {} from elsewhere. In a terminal, this copies {} to {name}, then replaces {destination}:",
+                    digest::commits(count),
+                    them(count)
+                )))
+                .push(command_row(command, "panel.replace.copy"))
+                .push(caption(format!(
+                    "If Git stops, nothing was pushed. Finish the cherry-pick and copy the new command here. {drop}{check}"
+                )))
+        }
+        // No push to copy: it would read as the next step, and nothing here
+        // can tell whether what the list shows was brought over.
+        None => column
+            .push(caption(format!(
+                "{} In a terminal, this lists what {name} doesn’t have:",
+                elsewhere()
+            )))
+            .push(command_row(
+                upstream_log_command(branch, seen),
+                "panel.log.copy",
+            ))
+            .push(caption(format!(
+                "Bring over what should stay. A force push of {name} deletes the rest of the list from {destination}, whoever made it."
+            ))),
+    }
+    .into()
 }
 
 /// What the push control says it does, in the reader's terms: how many
@@ -4146,7 +4678,7 @@ fn changes_footer<'a>(
     }
     let mut column = widget::column::with_capacity(5)
         .spacing(space::S)
-        .push(subject_input);
+        .push(passing_to_rows(key, subject_input));
     let has_subject = !draft.subject.trim().is_empty();
 
     let mut commit_input =
@@ -4259,25 +4791,31 @@ fn changes_footer<'a>(
         "{}+Enter",
         cagents::settings::ModifierNames::CURRENT.primary
     ));
-    let commit = crate::interaction::tooltip(
-        // Ticking Amend relabels Commit in place, as a rebase does.
-        crate::ui_controls::button::primary(if continuing {
-            "Continue rebase"
-        } else {
-            "Commit"
-        })
-        .instead("Amend commit", amending)
-        .instead(commit_all_label, commits_all)
-        .icon(Icon::Commit)
-        .name(commit_label.clone())
-        .description(format!("Shortcut: {commit_chord}"))
-        .id(scope.id(&chrome.commit_id, "panel.commit", key.worktree_id))
-        .on_press_maybe(can_commit.then_some(commit_action)),
-        crate::interaction::RichTip::new(commit_hint).shortcut(commit_chord),
-    );
+    // Ticking Amend relabels Commit in place, as a rebase does.
+    let commit = crate::ui_controls::button::primary(if continuing {
+        "Continue rebase"
+    } else {
+        "Commit"
+    })
+    .instead("Amend commit", amending)
+    .instead(commit_all_label, commits_all)
+    .icon(Icon::Commit)
+    .name(commit_label.clone())
+    .id(scope.id(&chrome.commit_id, "panel.commit", key.worktree_id))
+    .on_press_maybe(can_commit.then_some(commit_action));
+    // Greyed out, it says what it waits for, except beneath a dialog, which
+    // greys out everything.
+    let commit = if can_commit || modal_open {
+        crate::interaction::tooltip(
+            commit,
+            crate::interaction::RichTip::new(commit_hint).shortcut(commit_chord),
+        )
+    } else {
+        crate::interaction::disabled_tooltip(commit, commit_hint)
+    };
 
     if has_subject {
-        column = column.push(commit_input);
+        column = column.push(passing_to_rows(key, commit_input));
     }
     let warning = if amends_another {
         Some(
@@ -4302,6 +4840,7 @@ fn changes_footer<'a>(
         crate::ui_controls::field::checkbox(draft.amend)
             .label("Amend")
             .caption()
+            .id(scope.entity("panel.commit.amend", key.worktree_id))
             .on_toggle_maybe((!modal_open && !source.busy()).then(|| {
                 let key = key.clone();
                 move |amend| SidebarAction::AmendChanged {
@@ -4313,12 +4852,13 @@ fn changes_footer<'a>(
     let buttons = widget::row::with_capacity(3)
         .spacing(space::S)
         .align_y(cosmic::iced::Alignment::Center)
-        .push(commit);
+        .push(passing_to_rows(key, commit));
     let mut buttons = buttons.push(widget::Space::new().width(Length::Fill));
     if let Some(amend) = amend {
-        buttons = buttons.push(crate::interaction::tooltip(
-            amend,
-            "Replace the last commit instead of adding one",
+        // With nothing to commit, unticking it takes the commit box away.
+        buttons = buttons.push(passing_to_rows(
+            key,
+            crate::interaction::tooltip(amend, "Replace the last commit instead of adding one"),
         ));
     }
     column = column.push(buttons);
@@ -4356,12 +4896,13 @@ fn publish_picker<'a>(
             .publish_remote_names
             .get(index)
             .map_or(remote.as_str(), |name| name);
-        remotes = remotes.push(
+        let chosen = publish.remote == *remote;
+        remotes = remotes.push(crate::interaction::radio(
             button::custom(design::caption(remote.as_str()))
-                .class(sidebar_button_style(publish.remote == *remote))
+                .class(sidebar_button_style(chosen))
                 .id(id)
                 .name(name)
-                .selected(publish.remote == *remote)
+                .selected(chosen)
                 .on_press_maybe(gated(
                     SidebarAction::PublishRemoteChanged {
                         key: key.clone(),
@@ -4369,7 +4910,8 @@ fn publish_picker<'a>(
                     },
                     modal_open,
                 )),
-        );
+            chosen,
+        ));
     }
     let branch_key = key.clone();
     let mut branch_input = crate::ui_controls::field::text("Remote branch", &publish.remote_branch)
@@ -4397,7 +4939,7 @@ fn publish_picker<'a>(
     widget::column::with_children(vec![
         design::caption("Publish to").into(),
         remotes.into(),
-        branch_input.into(),
+        passing_to_rows(key, branch_input),
         // A permanent slot: the reason comes and goes as the picker is filled
         // in, and the named controls below it must not move when it does.
         slot(blocked.map(|reason| {
@@ -4412,9 +4954,12 @@ fn publish_picker<'a>(
                     "panel.publish.cancel",
                     key.worktree_id,
                 ))
-                .on_press_maybe(gated(SidebarAction::CancelPublish, modal_open))
+                .on_press_maybe(gated(
+                    SidebarAction::CancelPublish { key: key.clone() },
+                    modal_open,
+                ))
                 .into(),
-            confirm.into(),
+            passing_to_rows(key, confirm),
         ])
         .spacing(space::S)
         .into(),
@@ -4487,7 +5032,7 @@ fn commit_changes_section<'a>(
                     0,
                     widget::row::with_children(vec![
                         crate::file_icon::icon(entry.path.as_path()).into(),
-                        crate::ui_controls::file_label(label)
+                        crate::ui_controls::file_label(label.clone())
                             .width(Length::Fill)
                             .into(),
                         semantic_caption(change_kind_label(entry.kind), tone),
@@ -4506,6 +5051,7 @@ fn commit_changes_section<'a>(
                     }),
                     matches!(&state.panel_selection, Some(PanelSelection { path, basis: Some(DiffBasis::CommitToParent { oid, .. }) }) if oid == &commit.oid && path == &entry.path),
                     modal_open,
+                    Some(Cow::Owned(label)),
                 );
                 column = column.push(RowInteraction::listed(
                     button,
@@ -4669,31 +5215,101 @@ fn panel_row<'a>(
     name: impl Into<Cow<'a, str>>,
     depth: usize,
     content: impl Into<Element<'a, SidebarAction>>,
-    // `None` renders an inert hierarchy label.
     action: Option<SidebarAction>,
     selected: bool,
     modal_open: bool,
+    tooltip: Option<Cow<'a, str>>,
+) -> Element<'a, SidebarAction> {
+    styled_panel_row(
+        name,
+        depth,
+        content,
+        action,
+        sidebar_button_style(selected),
+        selected,
+        modal_open,
+        tooltip,
+    )
+}
+
+/// A folder's [`panel_row`] in a tree that pins the folders it is scrolled
+/// into to its top, saying whether it is `open`.
+fn panel_folder_row<'a>(
+    name: impl Into<Cow<'a, str>>,
+    depth: usize,
+    content: impl Into<Element<'a, SidebarAction>>,
+    action: SidebarAction,
+    open: bool,
+    modal_open: bool,
+    tooltip: impl Into<Cow<'a, str>>,
+) -> Element<'a, SidebarAction> {
+    let row = styled_panel_row(
+        name,
+        depth,
+        content,
+        Some(action),
+        pinning_row_style(false),
+        false,
+        modal_open,
+        Some(tooltip.into()),
+    );
+    crate::interaction::expanded(row, open)
+}
+
+fn styled_panel_row<'a>(
+    name: impl Into<Cow<'a, str>>,
+    depth: usize,
+    content: impl Into<Element<'a, SidebarAction>>,
+    // `None` renders an inert hierarchy label.
+    action: Option<SidebarAction>,
+    style: theme::Button,
+    selected: bool,
+    modal_open: bool,
+    tooltip: Option<Cow<'a, str>>,
 ) -> Element<'a, SidebarAction> {
     let indent = u16::try_from(depth).unwrap_or(u16::MAX).saturating_mul(12);
-    crate::interaction::keyboard_list_row(
-        button::custom(
-            widget::row::with_children(vec![
-                cosmic::iced::widget::Space::new()
-                    .width(Length::Fixed(f32::from(indent)))
-                    .into(),
-                content.into(),
-            ])
-            .align_y(Alignment::Center)
-            .height(Length::Fill),
-        )
-        .class(sidebar_button_style(selected))
-        .name(name)
-        .selected(selected)
-        .padding([0.0, space::XS])
-        .height(Length::Fixed(PANEL_ROW_HEIGHT))
-        .width(Length::Fill)
-        .on_press_maybe(action.and_then(|action| gated(action, modal_open))),
+    let row: Element<'a, SidebarAction> = button::custom(
+        widget::row::with_children(vec![
+            cosmic::iced::widget::Space::new()
+                .width(Length::Fixed(f32::from(indent)))
+                .into(),
+            content.into(),
+        ])
+        .align_y(Alignment::Center)
+        .height(Length::Fill),
     )
+    .class(style)
+    .name(name)
+    .selected(selected)
+    .current(selected)
+    .padding([0.0, space::XS])
+    .height(Length::Fixed(PANEL_ROW_HEIGHT))
+    .width(Length::Fill)
+    .on_press_maybe(action.and_then(|action| gated(action, modal_open)))
+    .into();
+    // Each row's accessible name already states the path, so the tooltip's
+    // spoken description stays empty instead of reading it twice.
+    let row = match tooltip {
+        Some(tip) => crate::interaction::tooltip_described(row, tip, ""),
+        None => row,
+    };
+    crate::interaction::keyboard_list_row(row)
+}
+
+/// Names the first few of `paths` and counts the rest.
+fn name_files<'a>(paths: impl ExactSizeIterator<Item = &'a RepoPath>) -> String {
+    const NAMED: usize = 5;
+    let more = paths.len().saturating_sub(NAMED);
+    let named = paths
+        .take(NAMED)
+        .map(|path| path.display().into_owned())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if more > 0 {
+        format!("{named} and {more} more")
+    } else {
+        named
+    }
 }
 
 /// The confirmation the application mounts before any discard runs.
@@ -4708,8 +5324,8 @@ pub fn discard_confirmation_dialog(
     let tracked = pending.tracked_count();
     let untracked = pending.untracked_count();
     let mut detail = Vec::with_capacity(2);
-    // One file is named: from the keyboard, the row that was focused may be
-    // hard to tell behind the dialog.
+    // The files are named: they may be hard to tell behind the dialog, or
+    // scrolled out of view.
     if let ([file], []) = (&*pending.request.tracked, &*pending.request.untracked) {
         detail.push(format!(
             "{} will be restored from the index",
@@ -4717,8 +5333,9 @@ pub fn discard_confirmation_dialog(
         ));
     } else if tracked > 0 {
         detail.push(format!(
-            "{tracked} tracked {} will be restored from the index",
-            if tracked == 1 { "path" } else { "paths" }
+            "{tracked} tracked {} will be restored from the index: {}",
+            if tracked == 1 { "path" } else { "paths" },
+            name_files(pending.request.tracked.iter().map(|file| &file.path)),
         ));
     }
     if let ([], [file]) = (&*pending.request.tracked, &*pending.request.untracked) {
@@ -4728,8 +5345,9 @@ pub fn discard_confirmation_dialog(
         ));
     } else if untracked > 0 {
         detail.push(format!(
-            "{untracked} untracked {} will be removed from the worktree",
-            if untracked == 1 { "file" } else { "files" }
+            "{untracked} untracked {} will be removed from the worktree: {}",
+            if untracked == 1 { "file" } else { "files" },
+            name_files(pending.request.untracked.iter()),
         ));
     }
     crate::dialog_ui::confirmation_surface(
@@ -4788,20 +5406,9 @@ pub fn git_confirmation_dialog<'a>(
                         "{named} in {worktree} still contains conflict markers (<<<<<<< and >>>>>>>)."
                     )
                 } else {
-                    let list = paths
-                        .iter()
-                        .take(5)
-                        .map(|path| path.display().into_owned())
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let more = paths.len().saturating_sub(5);
-                    let more = if more > 0 {
-                        format!(" and {more} more")
-                    } else {
-                        String::new()
-                    };
+                    let list = name_files(paths.iter());
                     format!(
-                        "{list}{more} in {worktree} still contain conflict markers (<<<<<<< and >>>>>>>)."
+                        "{list} in {worktree} still contain conflict markers (<<<<<<< and >>>>>>>)."
                     )
                 },
                 if paths.len() == 1 {
@@ -4817,8 +5424,8 @@ pub fn git_confirmation_dialog<'a>(
             (
                 format!("Abort the {noun} in {worktree}?"),
                 format!(
-                    "{worktree} returns to where it was before the {noun} began. \
-                     Conflicts you resolved and changes you staged for it are lost."
+                    "The {noun} ends unfinished. Conflicts you resolved and changes \
+                     you staged for it can be lost."
                 ),
                 "There is no undo for this.",
                 "Abort",

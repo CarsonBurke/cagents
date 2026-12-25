@@ -238,6 +238,7 @@ pub struct WireCellSnapshot {
     pub foreground: WireRgb,
     pub background: WireRgb,
     pub style: WireCellStyle,
+    /// Always false: each view draws its own selection. Kept for the encoding.
     pub selected: bool,
 }
 
@@ -248,7 +249,7 @@ impl From<&CellSnapshot> for WireCellSnapshot {
             foreground: value.foreground.into(),
             background: value.background.into(),
             style: value.style.into(),
-            selected: value.selected,
+            selected: false,
         }
     }
 }
@@ -260,7 +261,6 @@ impl From<WireCellSnapshot> for CellSnapshot {
             foreground: value.foreground.into(),
             background: value.background.into(),
             style: value.style.into(),
-            selected: value.selected,
         }
     }
 }

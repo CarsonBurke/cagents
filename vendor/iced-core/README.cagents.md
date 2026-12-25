@@ -81,6 +81,19 @@ control disabled while it held focus. `focus` by id is unchanged. libcosmic's
 button uses this (`vendor/libcosmic/PATCH.md`); the app regression is
 `ui_controls::button::tests::disabled_buttons_are_not_focus_stops`.
 
+Selectable `Text` is no stop: Tab stopped on every paragraph of a dialog or
+card, which nothing on it answers. A click still focuses it, for Ctrl+A and
+Ctrl+C, and Tab then moves on from there. `Text::focus_stop(true)` makes one a
+stop where nothing else copies it. It is reported to operations with its ID, so
+the window can tell assistive technology what has focus; it was reported
+without one, which read as the window itself. `Focusable::is_control`, true by
+default, is false for it, so a caller that acts on the focused control can pass
+over text. The app regressions are
+`a_questions_words_are_no_stop_and_are_named_once_clicked` and
+`escape_over_text_selected_in_a_card_refuses_nothing` in
+`crates/cagents-ui/src/app/chat_ui/request_keys.rs`. Remove when upstream keeps
+selectable text out of traversal and names it.
+
 ## Relative span size
 
 `Span::relative_size` scales a span's own `size`, or the paragraph's size
@@ -211,9 +224,14 @@ widget with the same name used to replace the first one's state silently. The
 widget left without state then panicked later, far from the cause, such as
 cosmic's `Button::draw` reporting "Downcast on stateless state". Debug builds
 now assert when extraction meets a name it has already taken, naming the ID,
-wherever the two widgets sit in the tree. Release builds keep the upstream
-behavior. `extracting_named_state_reports_duplicates_across_branches` in
-`tests/support/iced_tree.rs` covers it.
+wherever the two widgets sit in the tree. In a release build `Tree::diff` gives
+the widget left without state its initial state and children again, so repeated
+IDs lose what that widget remembered instead of ending the application. That
+covers widgets of one type which are diffed: one of another type, or in a
+subtree that skips `diff`, still needs its ID to be unique.
+`extracting_named_state_reports_duplicates_across_branches` and
+`a_widget_whose_state_another_took_starts_afresh` in
+`tests/support/iced_tree.rs` cover both.
 
 ## Reduced motion and smooth wheel animation hooks (#3501)
 
@@ -254,3 +272,21 @@ whole window, which said nothing about which. `iced_runtime` carries it in
 `user_interface::State`, the shell names it in its warning about repeated
 invalidation, and the application's UI trace counts relayouts by it. Remove this
 when the pinned dependency reports the same.
+
+## Selecting text over several lines
+
+`Paragraph::hit_test` answers with a byte of the whole text; the pinned
+renderer answered with a byte of the line hit, so pressing a later line of a
+selectable `Text` selected on the first, and panicked where that byte fell
+inside a character. `Text` also asks `Paragraph::highlight` for each selected
+line instead of the first alone. Covered by
+`plain_text_is_selected_on_the_line_that_was_pressed` in cagents-ui-kit.
+Remove both when upstream selects across lines.
+
+## Window state change notification
+
+`window::Event::StateChanged` notifies subscriptions when the window manager
+changes a window's fill state (maximized or full screen) on a platform whose
+toolkit does not report state changes directly, such as X11 `_NET_WM_STATE`
+in `vendor/iced-winit`. Remove this when upstream emits window state changes
+on X11.

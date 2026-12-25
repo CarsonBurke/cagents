@@ -205,14 +205,6 @@ impl Failure {
     pub(super) fn remote(activity: Activity) -> String {
         activity.refusal(true, true)
     }
-
-    pub(super) fn into_notice(self, raised: Raised) -> TransientNotice {
-        let notice = TransientNotice::error(raised, self.message);
-        match self.details {
-            Some(details) => notice.with_details(details),
-            None => notice,
-        }
-    }
 }
 
 /// [`Failure::control`] for a surface that holds a single message, as
@@ -363,10 +355,8 @@ mod tests {
             assert_eq!(failure.message, expected);
             assert!(!failure.message.contains("PermissionDenied"));
             assert!(!failure.message.contains("Invalid agent session authority"));
-            let notice = failure.into_notice(Raised::Asked);
-            assert_eq!(notice.message, expected);
             assert!(
-                notice
+                failure
                     .details
                     .unwrap()
                     .contains("Invalid agent session authority")
@@ -491,7 +481,7 @@ mod tests {
     /// arrives the same way, but a one-message surface still shows them.
     #[test]
     fn guidance_the_daemon_wrote_stays_visible_beneath_the_sentence() {
-        let guidance = "Confirm unattended execution before enabling this automation";
+        let guidance = crate::automations::CONFIRM_ENABLING;
         let text = message(
             ControlError::Remote {
                 code: ProtocolErrorCode::InvalidRequest,

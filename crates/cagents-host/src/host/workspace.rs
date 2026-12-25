@@ -2,7 +2,8 @@
 //! for resident admission, subscription and publication, never for layout SQL.
 use super::{
     model::{ChatSourceEdit, DeltaApplied, EditError, Registry, shows_resumed},
-    state::{ClientId, SharedHost},
+    state::{ClientId, SharedHost, TerminalAgent},
+    torture_fault,
 };
 use crate::{
     model::{CardId, CardKind, HostSessionProof, TerminalId, TerminalSession},
@@ -306,13 +307,17 @@ pub(super) fn reopen_observed_project(
     let writer = writer(host)?;
     let mut registry = writer.lock().unwrap_or_else(|p| p.into_inner());
     let applied = registry
-        .apply_observed_project_reopen(&edit, observed, withdrawn)
+        .apply_observed_project_reopen(&edit, observed, origin != 0, withdrawn)
         .map_err(|error| match error {
             EditError::ProjectCloseChanged => invalid_close(),
             EditError::ProjectOpenWithdrawn => withdrawn_open(),
             error => unavailable(error.to_string()),
         })?;
     announce_applied_edit(host, origin, &edit, &applied);
+    torture_fault::hit_if(
+        origin != 0 && applied.changed,
+        torture_fault::WORKSPACE_EDIT_AFTER_COMMIT_BEFORE_REPLY,
+    );
     Ok(applied.receipt)
 }
 
@@ -356,11 +361,19 @@ pub(super) fn checkout_channel(
         },
         None => {
             let serving = host.proof().clone();
-            let applied =
-                apply_delta_guarded(&mut registry, &edit, Some(&serving), creator, |_, _| {
-                    Ok(((), None))
-                })?;
+            let applied = apply_delta_for_origin(
+                origin,
+                &mut registry,
+                &edit,
+                Some(&serving),
+                creator,
+                |_, _| Ok(((), None)),
+            )?;
             announce_applied_edit(host, origin, &edit, &applied);
+            torture_fault::hit_if(
+                origin != 0 && applied.changed,
+                torture_fault::WORKSPACE_EDIT_AFTER_COMMIT_BEFORE_REPLY,
+            );
             CheckoutChannelReply {
                 channel: *id,
                 created: applied.changed,
@@ -495,7 +508,7 @@ fn commit_then_guarded<T, G>(
         super::chat::pane_start::validate_edit(host, &registry, admission)?;
     }
     let applied = if matches!(&edit, ModelEdit::SuggestConversationTitle { .. }) {
-        apply_title(host, &mut registry, &edit)?
+        apply_title(host, &mut registry, &edit, false, origin != 0)?
     } else if matches!(
         &edit,
         ModelEdit::ChangeView {
@@ -503,58 +516,73 @@ fn commit_then_guarded<T, G>(
             ..
         }
     ) {
-        apply_delta_guarded(&mut registry, &edit, Some(&serving), None, |seen, sql| {
-            if seen {
-                return Ok((None, None));
-            }
-            let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            state.validate_view_removal(&edit)?;
-            let recovery = state.try_absent_removal_lease(&edit)?;
-            if let ModelEdit::ChangeView {
-                change: Change::RemoveSource { before, .. },
-                ..
-            } = &edit
-            {
-                super::chat::pane_start::guard_predecessor_removal(sql, &state, before)?;
-            }
-            if Registry::unbound_terminal_update(sql, &edit)? {
-                let ModelEdit::ChangeView {
-                    change: Change::UpdateTerminalSource { before, worker, .. },
+        apply_delta_for_origin(
+            origin,
+            &mut registry,
+            &edit,
+            Some(&serving),
+            None,
+            |seen, sql| {
+                if seen {
+                    return Ok((None, None));
+                }
+                let state = host.lock().unwrap_or_else(|p| p.into_inner());
+                state.validate_view_removal(&edit)?;
+                let recovery = state.try_absent_removal_lease(&edit)?;
+                if let ModelEdit::ChangeView {
+                    change: Change::RemoveSource { before, .. },
                     ..
                 } = &edit
-                else {
-                    unreachable!()
-                };
-                let CardKind::Terminal(source) = &before.kind else {
-                    return Err(EditError::RemovalConflict);
-                };
-                if !state.current_metadata_worker(source.id, worker) {
-                    return Err(EditError::RemovalConflict);
+                {
+                    super::chat::pane_start::guard_predecessor_removal(sql, &state, before)?;
                 }
-            }
-            Ok((Some((state, recovery)), None))
-        })?
+                if Registry::unbound_terminal_update(sql, &edit)? {
+                    let ModelEdit::ChangeView {
+                        change: Change::UpdateTerminalSource { before, worker, .. },
+                        ..
+                    } = &edit
+                    else {
+                        unreachable!()
+                    };
+                    let CardKind::Terminal(source) = &before.kind else {
+                        return Err(EditError::RemovalConflict);
+                    };
+                    if !state.current_metadata_worker(source.id, worker) {
+                        return Err(EditError::RemovalConflict);
+                    }
+                }
+                Ok((Some((state, recovery)), None))
+            },
+        )?
     } else if let Some((source, successor)) = resume {
-        apply_delta_guarded(&mut registry, &edit, Some(&serving), None, |seen, sql| {
-            let extra = guard(seen, sql)?;
-            if seen {
-                return Ok(((extra, None), None));
-            }
-            // The proof identifies our daemon. Only the hosted actor can
-            // establish the exact descriptor it gave the window after start.
-            let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            let source = state
-                .chats
-                .get(&successor.id)
-                .is_some_and(|record| record.current_session() == *successor)
-                .then_some(ChatSourceEdit::Resumed {
-                    previous: source,
-                    started: successor,
-                });
-            Ok(((extra, source.is_some().then_some(state)), source))
-        })?
+        apply_delta_for_origin(
+            origin,
+            &mut registry,
+            &edit,
+            Some(&serving),
+            None,
+            |seen, sql| {
+                let extra = guard(seen, sql)?;
+                if seen {
+                    return Ok(((extra, None), None));
+                }
+                // The proof identifies our daemon. Only the hosted actor can
+                // establish the exact descriptor it gave the window after start.
+                let state = host.lock().unwrap_or_else(|p| p.into_inner());
+                let source = state
+                    .chats
+                    .get(&successor.id)
+                    .is_some_and(|record| record.current_session() == *successor)
+                    .then_some(ChatSourceEdit::Resumed {
+                        previous: source,
+                        started: successor,
+                    });
+                Ok(((extra, source.is_some().then_some(state)), source))
+            },
+        )?
     } else {
-        apply_delta_guarded(
+        apply_delta_for_origin(
+            origin,
             &mut registry,
             &edit,
             Some(&serving),
@@ -573,7 +601,12 @@ fn commit_then_guarded<T, G>(
     let then = then(&mut registry, &applied);
     // Neither the host nor the registry waits for the disk, only the reply.
     registry.settle().map_err(unavailable)?;
-    Ok((applied, then?))
+    let value = then?;
+    torture_fault::hit_if(
+        origin != 0 && applied.changed,
+        torture_fault::WORKSPACE_EDIT_AFTER_COMMIT_BEFORE_REPLY,
+    );
+    Ok((applied, value))
 }
 
 /// Publish while the caller still holds the workspace writer so observers
@@ -637,10 +670,16 @@ fn resume_update(edit: &ModelEdit) -> Option<(&crate::chat::Session, &crate::cha
     .then_some((source, successor))
 }
 
+/// Names a channel from its first chat, unless an agent in a terminal left of
+/// that chat names it. With `replaces`, the name shown is a terminal agent's
+/// that no longer leads, which the chat's takes the place of whatever its
+/// source.
 fn apply_title(
     host: &SharedHost,
     registry: &mut Registry,
     edit: &ModelEdit,
+    replaces: bool,
+    fire_before_commit: bool,
 ) -> Result<DeltaApplied, ProtocolError> {
     let ModelEdit::SuggestConversationTitle {
         id,
@@ -655,14 +694,32 @@ fn apply_title(
     // Get SQLite writer admission before borrowing HostState. The same guard
     // keeps resident identity stable through commit, for window and daemon edits.
     registry
-        .apply_title_delta(edit, |sql| {
+        .apply_title_delta(edit, fire_before_commit, |sql| {
             let expected = Registry::title_conversation_at(sql, *id, *card, *expected_revision)
                 .map_err(TitleAdmission::from)?;
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            let agent_leads = expected.leading.iter().any(|terminal| {
+                match state.terminal_agent(&terminal.session) {
+                    TerminalAgent::Named(..) | TerminalAgent::Busy => true,
+                    TerminalAgent::Unknown => expected.titled || terminal.console_named,
+                    TerminalAgent::Unnamed => terminal.console_named,
+                    TerminalAgent::Absent => false,
+                }
+            });
+            if agent_leads {
+                return Err(TitleAdmission(ProtocolError::new(
+                    ProtocolErrorCode::InvalidRequest,
+                    "An agent in a terminal left of this chat names the channel",
+                    false,
+                )));
+            }
             let provider_title_cleared = state
-                .validate_title_conversation(expected, title, *source)
+                .validate_title_conversation(expected.chat, title, *source)
                 .map_err(TitleAdmission)?;
-            Ok::<_, TitleAdmission>((state, provider_title_cleared))
+            Ok::<_, TitleAdmission>((
+                state,
+                provider_title_cleared || (replaces && !title.is_empty()),
+            ))
         })
         .map_err(|error| error.0)
 }
@@ -699,6 +756,20 @@ pub(super) fn apply_first_send_delta(
 }
 
 fn apply_delta_guarded<'edit, G>(
+    registry: &mut Registry,
+    edit: &ModelEdit,
+    serving: Option<&HostSessionProof>,
+    creator: Option<crate::agent_execution::Lineage>,
+    guard: impl FnOnce(
+        bool,
+        &rusqlite::Connection,
+    ) -> Result<(G, Option<ChatSourceEdit<'edit>>), EditError>,
+) -> Result<DeltaApplied, ProtocolError> {
+    apply_delta_for_origin(0, registry, edit, serving, creator, guard)
+}
+
+fn apply_delta_for_origin<'edit, G>(
+    origin: ClientId,
     registry: &mut Registry,
     edit: &ModelEdit,
     serving: Option<&HostSessionProof>,
@@ -748,7 +819,7 @@ fn apply_delta_guarded<'edit, G>(
         }
     }
     registry
-        .apply_chat_source_delta(edit, serving, creator, guard)
+        .apply_chat_source_delta(edit, serving, creator, origin != 0, guard)
         .map_err(|error| {
             match error {
                 EditError::ProjectCloseChanged

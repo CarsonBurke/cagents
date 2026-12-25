@@ -18,6 +18,7 @@
 //! Generation 1, up to 0.2.3, reads `release-metadata.json` and accepts one
 //! signature; 0.2.4 begins generation 2.
 use super::*;
+use crate::install::signature::{self, Purpose};
 use std::{collections::BTreeMap, os::unix::net::UnixStream};
 
 pub(super) struct VerifiedAssets {
@@ -75,6 +76,54 @@ pub(super) struct Feed {
     keys: Vec<signature::TrustedKey>,
 }
 
+/// Where this build's updates come from and whose signatures it trusts, for
+/// the service, which reads the feed in its own way.
+pub struct Source {
+    /// An `https://` address or a `file:///` folder with the public layout.
+    pub base: String,
+    /// The name of the signed metadata this build reads.
+    pub metadata: &'static str,
+    pub repository: &'static str,
+    pub target: &'static str,
+    pub keys: Vec<signature::TrustedKey>,
+}
+
+/// # Errors
+///
+/// Why this build cannot update itself, as a sentence for a person.
+pub fn source() -> Result<Source, String> {
+    Ok(Source {
+        keys: trusted_keys()?,
+        base: base()?,
+        metadata: GENERATIONS[GENERATION - 1].0,
+        repository: REPOSITORY,
+        target: NATIVE.target,
+    })
+}
+
+fn trusted_keys() -> Result<Vec<signature::TrustedKey>, String> {
+    let keys = signature::trusted_keys().map_err(|error| error.to_string())?;
+    if keys.is_empty() {
+        return Err("This build cannot verify releases, so it does not offer updates.".into());
+    }
+    Ok(keys)
+}
+
+fn base() -> Result<String, String> {
+    let base = match std::env::var(FEED_OVERRIDE) {
+        Ok(base) if cfg!(feature = "development") || signature::rehearsal_build() => base,
+        _ => PUBLIC_FEED.to_owned(),
+    };
+    let base = base.trim_end_matches('/');
+    if base.starts_with("file:///") || base.starts_with("https://") {
+        Ok(base.to_owned())
+    } else {
+        Err(format!(
+            "{FEED_OVERRIDE} must be an https:// or file:/// URL."
+        ))
+    }
+}
+
 #[derive(Deserialize)]
 struct Metadata {
     schema_version: u32,
@@ -111,24 +160,12 @@ impl Feed {
     /// The feed this build reads, or why it cannot update itself: a plain
     /// sentence for the About page rather than a failure to retry.
     pub(super) fn configured() -> Result<Self, String> {
-        let keys = signature::trusted_keys().map_err(|error| error.to_string())?;
-        if keys.is_empty() {
-            return Err("This build cannot verify releases, so it does not offer updates.".into());
-        }
+        let keys = trusted_keys()?;
         if !curl_available() {
             return Err("Install curl to receive updates.".into());
         }
-        let base = match std::env::var(FEED_OVERRIDE) {
-            Ok(base) if cfg!(feature = "development") || signature::rehearsal_build() => base,
-            _ => PUBLIC_FEED.to_owned(),
-        };
-        let base = base.trim_end_matches('/').to_owned();
+        let base = base()?;
         let local = base.starts_with("file:///");
-        if !local && !base.starts_with("https://") {
-            return Err(format!(
-                "{FEED_OVERRIDE} must be an https:// or file:/// URL."
-            ));
-        }
         Ok(Self { base, local, keys })
     }
 
@@ -209,7 +246,7 @@ impl Feed {
         };
         let signature = String::from_utf8(signature)
             .map_err(|_| invalid("the release signature is malformed"))?;
-        signature::verify(&metadata, &signature, &self.keys)?;
+        signature::verify(Purpose::Release, &metadata, &signature, &self.keys)?;
         let release = self.parse_for(&metadata, platform, required_protocol)?;
         if release.version != version {
             return Err(invalid(
@@ -367,12 +404,24 @@ impl Feed {
         asset: &Asset,
         cancellation: &CancellationToken,
     ) -> Result<File, UpdateError> {
-        let mut file = self.fetch(
-            &format!("download/v{}/{}", release.version, asset.name),
-            "downloading the release",
+        let path = format!("download/v{}/{}", release.version, asset.name);
+        let operation = "downloading the release";
+        let mut file = keep_receiving(
             asset.size,
             download_time(asset.size),
+            RECONNECT,
             cancellation,
+            |received, timeout, file| {
+                self.fetch_into(
+                    &mut self.request(&path, asset.size, received),
+                    &path,
+                    operation,
+                    asset.size - received,
+                    timeout,
+                    cancellation,
+                    file,
+                )
+            },
         )?;
         if file.metadata()?.len() != asset.size {
             return Err(invalid(format!("download size differs for {}", asset.name)));
@@ -389,6 +438,18 @@ impl Feed {
         timeout: Duration,
         cancellation: &CancellationToken,
     ) -> Result<File, UpdateError> {
+        self.fetch_command(
+            &mut self.request(path, limit, 0),
+            path,
+            operation,
+            limit,
+            timeout,
+            cancellation,
+        )
+    }
+
+    /// Asks for `path`, of at most `limit` bytes, without its first `received`.
+    fn request(&self, path: &str, limit: u64, received: u64) -> Command {
         let mut command = Command::new("curl");
         // `--disable` must come first: it keeps a ~/.curlrc out of the request.
         command
@@ -417,11 +478,15 @@ impl Feed {
                 "cagents-updater",
                 "--max-filesize",
             ])
-            .arg(limit.to_string())
+            .arg(limit.to_string());
+        if received > 0 {
+            command.arg("--continue-at").arg(received.to_string());
+        }
+        command
             .arg("--")
             .arg(format!("{}/{path}", self.base))
             .env_remove("CURL_HOME");
-        self.fetch_command(&mut command, path, operation, limit, timeout, cancellation)
+        command
     }
 
     fn fetch_command(
@@ -433,17 +498,33 @@ impl Feed {
         timeout: Duration,
         cancellation: &CancellationToken,
     ) -> Result<File, UpdateError> {
+        let file = anonymous_file()?;
+        self.fetch_into(command, path, operation, limit, timeout, cancellation, file)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_into(
+        &self,
+        command: &mut Command,
+        path: &str,
+        operation: &'static str,
+        limit: u64,
+        timeout: Duration,
+        cancellation: &CancellationToken,
+        file: File,
+    ) -> Result<File, UpdateError> {
         // Curl remains silent except for its three-digit write-out. Keep it
         // off the streamed body, and bound the read after the child exits.
         let (read_status, write_status) = UnixStream::pair()?;
         read_status.set_nonblocking(true)?;
-        let outcome = bounded_command_with_stderr(
+        let outcome = bounded_command_into(
             command,
             operation,
             limit,
             timeout,
             cancellation,
             Stdio::from(OwnedFd::from(write_status)),
+            file,
         );
         // Command retains its stderr descriptor for possible reuse.
         command.stderr(Stdio::null());
@@ -478,6 +559,57 @@ impl Feed {
     }
 }
 
+/// How long a download goes on without a single byte, as while Wi-Fi changes
+/// networks, before it is given up.
+const OFFLINE: Duration = Duration::from_secs(2 * 60);
+const RECONNECT: Duration = Duration::from_secs(5);
+
+/// Receives `size` bytes with as many calls to `fetch` as it takes, waiting
+/// `pause` after a lost connection. Each is told how much is here already, the
+/// time left, and the file to add the rest to.
+fn keep_receiving(
+    size: u64,
+    timeout: Duration,
+    pause: Duration,
+    cancellation: &CancellationToken,
+    mut fetch: impl FnMut(u64, Duration, File) -> Result<File, UpdateError>,
+) -> Result<File, UpdateError> {
+    let started = Instant::now();
+    let file = anonymous_file()?;
+    let mut received = 0;
+    let mut moved = started;
+    loop {
+        let left = timeout.saturating_sub(started.elapsed());
+        // A duplicate shares its position, so the next bytes follow these.
+        let error = match fetch(received, left, file.try_clone()?) {
+            Ok(whole) => return Ok(whole),
+            Err(error @ (UpdateError::Disconnected(_) | UpdateError::Timeout(_))) => error,
+            Err(error) => return Err(error),
+        };
+        let now = file.metadata()?.len();
+        if now > received {
+            received = now;
+            moved = Instant::now();
+        }
+        if received >= size {
+            // The connection broke after the last byte.
+            let mut whole = seal_file(file)?;
+            whole.seek(SeekFrom::Start(0))?;
+            return Ok(whole);
+        }
+        if moved.elapsed() >= OFFLINE || started.elapsed() >= timeout {
+            return Err(error);
+        }
+        let again = Instant::now() + pause;
+        while Instant::now() < again {
+            if cancellation.cancelled() {
+                return Err(UpdateError::Cancelled);
+            }
+            thread::sleep(Duration::from_millis(100).min(pause));
+        }
+    }
+}
+
 fn read_http_status(status: UnixStream) -> Option<u16> {
     let mut response = Vec::new();
     match status.take(4).read_to_end(&mut response) {
@@ -501,18 +633,21 @@ fn curl_failure(
     host: &str,
 ) -> UpdateError {
     match (status.code(), http_status) {
-        (Some(5..=7), _) => invalid(format!(
+        (Some(5..=7), _) => UpdateError::Disconnected(format!(
             "{host} is unreachable. Check your network connection."
         )),
         (Some(22), Some(code)) => {
             invalid(format!("{host} returned HTTP {code} while {operation}."))
         }
         (Some(28), _) => UpdateError::Timeout(operation),
-        (Some(35 | 51 | 53 | 54 | 58 | 59 | 60 | 77 | 80 | 83 | 90 | 91), _) => invalid(format!(
+        (Some(35), _) => UpdateError::Disconnected(format!(
             "A secure connection to {host} could not be established."
         )),
-        (Some(56 | 52 | 18), _) => {
-            invalid(format!("The connection to {host} broke off. Try again."))
+        (Some(51 | 53 | 54 | 58 | 59 | 60 | 77 | 80 | 83 | 90 | 91), _) => invalid(format!(
+            "A secure connection to {host} could not be established."
+        )),
+        (Some(18 | 52 | 55 | 56 | 92), _) => {
+            UpdateError::Disconnected(format!("The connection to {host} broke off. Try again."))
         }
         (Some(63), _) => invalid(format!("{operation} exceeds its size limit")),
         _ => UpdateError::Exited { operation, status },
@@ -565,6 +700,11 @@ fn download_time(size: u64) -> Duration {
 mod tests {
     use super::*;
     use crate::digest::sha256_hex;
+
+    #[test]
+    fn other_computers_are_told_the_platform_that_releases_are_named_for() {
+        assert_eq!(NATIVE.target, crate::install::network::TARGET);
+    }
 
     #[test]
     fn a_large_release_gets_time_for_a_slow_connection() {
@@ -781,7 +921,7 @@ mod tests {
         }
         let bytes = serde_json::to_vec(&value).unwrap();
         let signer = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
-        let (key, signature) = signature::sign_for_test(&signer, &bytes);
+        let (key, signature) = signature::sign_for_test(Purpose::Release, &signer, &bytes);
         for directory in [&release_dir, &latest_dir] {
             fs::write(directory.join(METADATA), &bytes).unwrap();
             fs::write(directory.join(SIGNATURE), &signature).unwrap();
@@ -869,7 +1009,12 @@ mod tests {
         );
         let untrusted = Feed {
             keys: vec![
-                signature::sign_for_test(&ed25519_dalek::SigningKey::from_bytes(&[8; 32]), b"").0,
+                signature::sign_for_test(
+                    Purpose::Release,
+                    &ed25519_dalek::SigningKey::from_bytes(&[8; 32]),
+                    b"",
+                )
+                .0,
             ],
             ..feed
         };
@@ -902,7 +1047,7 @@ mod tests {
         let bytes = serde_json::to_vec(&value).unwrap();
         let signature: String = signers
             .iter()
-            .map(|signer| signature::sign_for_test(signer, &bytes).1)
+            .map(|signer| signature::sign_for_test(Purpose::Release, signer, &bytes).1)
             .collect();
         for (metadata, sig) in names {
             fs::write(directory.join(metadata), &bytes).unwrap();
@@ -915,7 +1060,7 @@ mod tests {
         Feed {
             base: format!("file://{}", root.display()),
             local: true,
-            keys: vec![signature::sign_for_test(signer, b"").0],
+            keys: vec![signature::sign_for_test(Purpose::Release, signer, b"").0],
         }
     }
 
@@ -963,9 +1108,10 @@ mod tests {
         assert_eq!(announced["version"], "0.2.4");
         let tagged = root.path().join("download/v0.2.4");
         signature::verify(
+            Purpose::Release,
             &fs::read(tagged.join(GENERATIONS[0].0)).unwrap(),
             &fs::read_to_string(tagged.join(GENERATIONS[0].1)).unwrap(),
-            &[signature::sign_for_test(&old, b"").0],
+            &[signature::sign_for_test(Purpose::Release, &old, b"").0],
         )
         .unwrap();
 
@@ -1140,6 +1286,72 @@ mod tests {
         assert_eq!(
             curl_failure(operation, status(60), None, host).to_string(),
             "A secure connection to updates.example.test could not be established."
+        );
+    }
+
+    #[test]
+    fn a_download_goes_on_where_its_connection_broke_off() {
+        let feed = Feed {
+            base: "https://updates.example.test/releases".into(),
+            ..feed()
+        };
+        let cancellation = CancellationToken::new();
+        let receive = |scripts: &[&str]| {
+            let mut asked = Vec::new();
+            let result = keep_receiving(
+                10,
+                Duration::from_secs(30),
+                Duration::from_millis(1),
+                &cancellation,
+                |received, timeout, file| {
+                    let script = scripts[asked.len()];
+                    asked.push(received);
+                    feed.fetch_into(
+                        Command::new("sh").args(["-c", script]),
+                        "asset",
+                        "downloading the release",
+                        10 - received,
+                        timeout,
+                        &cancellation,
+                        file,
+                    )
+                },
+            );
+            (result.map(|file| read_all(file).unwrap()), asked)
+        };
+        let (whole, asked) = receive(&[
+            "printf 0123; exit 18",
+            "exit 6",
+            "printf 456; exit 28",
+            "printf 789",
+        ]);
+        assert_eq!(whole.unwrap(), b"0123456789");
+        assert_eq!(asked, [0, 4, 4, 7]);
+
+        let (whole, asked) = receive(&["printf 0123456789; exit 56"]);
+        assert_eq!(whole.unwrap(), b"0123456789");
+        assert_eq!(asked, [0]);
+
+        // Asking again wouldn't change these.
+        let (refused, asked) = receive(&["printf 0123; exit 60"]);
+        assert!(refused.unwrap_err().to_string().contains("secure"));
+        assert_eq!(asked, [0]);
+        let (longer, _) = receive(&["printf 0123; exit 18", "printf 456789x"]);
+        assert!(longer.unwrap_err().to_string().contains("size limit"));
+    }
+
+    #[test]
+    fn a_resumed_request_asks_for_what_is_missing() {
+        let command = feed().request("download/v1.0.0/asset", 10, 4);
+        let args: Vec<_> = command.get_args().collect();
+        let at = args.iter().position(|arg| *arg == "--continue-at").unwrap();
+        assert_eq!(args[at + 1], "4");
+        assert_eq!(args[at + 2], "--");
+        assert!(
+            !feed()
+                .request("asset", 10, 0)
+                .get_args()
+                .any(|arg| arg == "--continue-at")
         );
     }
 

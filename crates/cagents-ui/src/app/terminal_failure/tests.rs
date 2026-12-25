@@ -157,7 +157,7 @@ fn a_terminal_the_daemon_lost_does_not_promise_reconnecting() {
     let details = app.terminal_details(card).unwrap();
     assert_eq!(details.code, "terminal_not_hosted");
     assert_eq!(details.message, "This terminal is no longer running.");
-    assert_eq!(details.consequence, RETRY_FRESH);
+    assert_eq!(details.consequence, RETRY_SHELL);
 }
 #[test]
 fn a_lost_terminal_names_what_retry_will_actually_do() {
@@ -485,8 +485,8 @@ fn a_pane_refused_while_its_daemon_restores_says_so_and_when_retry_helps() {
         "Terminals are still being restored after Cagents restarted."
     );
     // Without a live proof Retry starts a new terminal; it has nothing
-    // to reconnect. This one runs a saved command.
-    assert_eq!(details.consequence, RETRY_AFTER_RESTORING_FRESH);
+    // to reconnect. This one is a plain shell.
+    assert_eq!(details.consequence, RETRY_AFTER_RESTORING_SHELL);
     // Until then a press can't say what it will start.
     assert_eq!(details.attempt_title(), "Checking terminal…");
     assert_eq!(
@@ -505,6 +505,9 @@ fn a_pane_refused_while_its_daemon_restores_says_so_and_when_retry_helps() {
         host_incarnation: crate::model::HostIncarnation::new("old"),
     };
     assert_eq!(restoring_consequence(&live), RETRY_AFTER_RESTORING);
+    let mut command = session.clone();
+    command.launch.arguments = vec!["-c".into(), "make".into()];
+    assert_eq!(restoring_consequence(&command), RETRY_AFTER_RESTORING_FRESH);
     let mut agent = session;
     agent.launch.program = "/usr/bin/codex".into();
     agent.launch.arguments = vec![
@@ -556,6 +559,43 @@ fn a_retry_refused_because_terminals_are_still_restoring_says_so() {
             format!("{pane}: Retry didn't start anything. {}", details.message)
         );
     }
+}
+/// The folder a terminal ran in can be gone by the time it is started again,
+/// which neither a reconnect nor another press alone gets past.
+#[test]
+fn a_retry_refused_because_the_folder_is_gone_says_so() {
+    let (mut app, card, _) = app_and_session();
+    let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
+        unreachable!()
+    };
+    session.continuity = TerminalContinuity::Live {
+        host_session_id: crate::model::HostSessionId::new("old-host"),
+        boot_id: crate::model::BootId::new("old-boot"),
+        host_incarnation: crate::model::HostIncarnation::new("old"),
+    };
+    let terminal = session.id;
+    app.fail_runtime(card, TERMINAL_NOT_HOSTED.into());
+    drop(app.retry_card(card));
+    let operation = app.terminal_failure.attempts[&card].operation;
+    drop(app.update_terminal_failure(Action::RetryFinished {
+        card,
+        operation,
+        terminal,
+        result: Err("terminal worker failed to start: pin terminal launch directory /repo: No such file or directory (os error 2)".into()),
+    }));
+    let details = app.terminal_details(card).unwrap();
+    assert_eq!(details.code, "terminal_directory_missing");
+    assert_eq!(details.message, "This terminal's folder is missing.");
+    assert_eq!(details.consequence, RESTORE_FOLDER);
+    assert_eq!(
+        details.retry_refusal,
+        Some(format!("Retry didn't start anything. {RESTORE_FOLDER}"))
+    );
+    let pane = app.notice_pane_name(card).unwrap();
+    assert_eq!(
+        app.status.as_ref().unwrap().message,
+        format!("{pane}: Retry didn't start anything. This terminal's folder is missing.")
+    );
 }
 /// Once restoring has finished, a press can be refused for another reason.
 /// The pane then says that, not that terminals are still being restored.
@@ -656,11 +696,24 @@ fn a_pane_that_says_to_open_a_new_terminal_offers_one() {
         let (app, card, _) = app_and_session();
         (app, card)
     };
-    for ((mut app, card), message, consequence, offered) in [
-        (shell(), TERMINAL_RETIRED, RETRY_BLOCKED_RETIRED, true),
-        (refused(), TERMINAL_SUPERSEDED, RETRY_BLOCKED_REFUSED, true),
-        (shell(), TERMINAL_SUPERSEDED, RETRY_BLOCKED_FRESH, false),
-    ] {
+    let command = || {
+        let (mut app, card) = shell();
+        let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
+            unreachable!()
+        };
+        session.launch.arguments = vec!["-c".into(), "make".into()];
+        (app, card)
+    };
+    // Made one at a time: four windows are more than a test's stack holds.
+    type Window<'a> = &'a dyn Fn() -> (Cagents, CardId);
+    let cases: [(Window<'_>, &str, &str, bool); 4] = [
+        (&shell, TERMINAL_RETIRED, RETRY_BLOCKED_RETIRED, true),
+        (&refused, TERMINAL_SUPERSEDED, RETRY_BLOCKED_REFUSED, true),
+        (&shell, TERMINAL_SUPERSEDED, RETRY_BLOCKED_SHELL, false),
+        (&command, TERMINAL_SUPERSEDED, RETRY_BLOCKED_FRESH, false),
+    ];
+    for (window, message, consequence, offered) in cases {
+        let (mut app, card) = window();
         app.fail_runtime(card, message.into());
         assert_eq!(app.terminal_details(card).unwrap().consequence, consequence);
         assert_eq!(
@@ -1219,6 +1272,10 @@ fn a_refused_retry_says_why_on_the_pane_and_a_raw_error_does_not() {
         ("secret failed start", false),
     ] {
         let (mut app, card, _) = app_and_session();
+        // The window's own start, as after an update, says the same.
+        app.fail_runtime(card, error.into());
+        let copied = app.terminal_details(card).unwrap().copy_text();
+        assert_eq!(copied.contains(error), shown, "{copied}");
         drop(app.retry_card(card));
         let attempt = app.terminal_failure.attempts[&card].clone();
         let CardKind::Terminal(session) = &app.card_state(card).unwrap().kind else {
@@ -1336,6 +1393,7 @@ fn terminal_diagnostic_actions_reject_another_incident_or_launch() {
             saved_context: None,
             available: true,
             unreachable: false,
+            unanswered: false,
             pending: false,
             retry_at: Instant::now(),
             failures: 0,
@@ -1386,6 +1444,7 @@ fn old_reveal_reply_cannot_release_a_new_activation() {
             saved_context: None,
             available: true,
             unreachable: false,
+            unanswered: false,
             pending: false,
             retry_at: Instant::now(),
             failures: 0,
@@ -1417,6 +1476,7 @@ fn transcript_probe_is_fenced_by_operation_and_exact_current_launch() {
             saved_context: None,
             available: false,
             unreachable: false,
+            unanswered: false,
             pending: true,
             retry_at: Instant::now(),
             failures: 0,
@@ -1464,6 +1524,7 @@ fn probing(app: &mut Cagents, card: CardId, session: &TerminalSession) -> uuid::
             saved_context: None,
             available: false,
             unreachable: false,
+            unanswered: false,
             pending: true,
             retry_at: Instant::now(),
             failures,
@@ -1566,6 +1627,7 @@ fn retries_back_off_then_wait_for_other_updates_and_never_arm_remotely() {
         saved_context: None,
         available: false,
         unreachable: false,
+        unanswered: false,
         pending: true,
         retry_at: now,
         failures: 0,
@@ -1649,6 +1711,105 @@ fn a_device_transcript_is_found_where_its_saved_path_names_it() {
         Err(crate::control::ControlError::ConnectionClosed),
         &name
     ));
+}
+
+/// A device that takes the request and never answers, as over a link that
+/// hangs, is given up on once the check's time is up, and may be tried again.
+#[test]
+fn a_transcript_check_gives_up_on_a_device_that_never_answers() {
+    use crate::{
+        model::{BootId, HostIncarnation, HostSessionId, HostSessionProof},
+        terminal_ipc::{
+            ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ServerEnvelope, ServerMessage,
+            ServerResponse, read_frame, write_frame,
+        },
+    };
+    let (mut app, card, mut session) = app_and_session();
+    session.transcript_path =
+        Some(PathBuf::from("/device/data/cagents/transcripts").join(format!("{}.log", session.id)));
+    let directory = tempfile::tempdir().unwrap();
+    let socket = directory.path().join("daemon.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let device = std::thread::spawn(move || {
+        let (mut peer, _) = listener.accept().unwrap();
+        let hello: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+        let proof = HostSessionProof {
+            host_session_id: HostSessionId::new("silent-device"),
+            boot_id: BootId::new("fixture-boot"),
+            host_incarnation: HostIncarnation::new("fixture-incarnation"),
+        };
+        write_frame(
+            &mut peer,
+            &ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: Some(hello.request_id),
+                proof: proof.clone(),
+                message: ServerMessage::Response {
+                    response: ServerResponse::Connected {
+                        proof,
+                        resumed: Vec::new(),
+                    },
+                },
+            },
+        )
+        .unwrap();
+        let asked: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+        // Holds the connection without a word until the check hangs up.
+        let _ = read_frame::<ClientEnvelope>(&mut peer);
+        asked.request
+    });
+
+    let started = Instant::now();
+    let result = device_transcript_folder(
+        crate::device::DeviceEndpoint::LOCAL,
+        &session,
+        Some(&socket),
+        started + Duration::from_secs(1),
+    );
+    assert!(started.elapsed() < Duration::from_secs(30));
+    assert!(matches!(
+        device.join().unwrap(),
+        ClientRequest::DeviceOperation { .. }
+    ));
+    let silent = transcript_location::Unavailable::DeviceSilent;
+    assert_eq!(result, Err(silent));
+
+    // The pane stops saying that it's checking, and says why.
+    app.fail_runtime(card, TERMINAL_NOT_HOSTED.into());
+    let _ = app.workspace.resize_viewport(1200.0);
+    let operation = probing(&mut app, card, &session);
+    drop(app.update_terminal_failure(Action::Probed {
+        card,
+        operation,
+        result: Err(silent),
+    }));
+    let props = app.terminal_diagnostics_props(card);
+    assert!(props.unanswered && !props.unreachable && !props.probe_pending);
+    assert!(props.transcript.is_some(), "the folder can still be opened");
+
+    // Asking again on its own doesn't take the button away.
+    app.terminal_failure.probes.get_mut(&card).unwrap().retry_at = Instant::now();
+    drop(app.terminal_transcript_probes());
+    assert!(app.terminal_failure.probes[&card].pending);
+    let props = app.terminal_diagnostics_props(card);
+    assert!(props.unanswered && !props.probe_pending);
+    let try_again = props.transcript.expect("the folder can still be opened");
+
+    // Pressed, it asks again, and says the same where the person looks.
+    drop(app.update_terminal_failure(Action::Reveal(Box::new(try_again))));
+    assert!(app.terminal_diagnostics_props(card).probe_pending);
+    let operation = app.terminal_failure.probes[&card].operation;
+    drop(app.update_terminal_failure(Action::Prepared {
+        card,
+        operation,
+        result: Err(silent),
+    }));
+    assert_eq!(
+        app.status.as_ref().map(|notice| notice.message.as_str()),
+        Some("The device didn't answer in time, so its transcript folder didn't open. Try again")
+    );
+    let props = app.terminal_diagnostics_props(card);
+    assert!(props.unanswered && props.transcript.is_some());
 }
 
 /// A transcript among more than one listing holds is asked for by its own
@@ -1864,4 +2025,70 @@ fn a_disconnected_console_says_its_agent_still_runs_and_why() {
     drop(app.update(told("the second reason")));
     let shown = labels(&app);
     assert!(says(&shown, "the second reason"), "{shown:?}");
+}
+
+#[test]
+fn agent_terminal_refused_for_closed_project_offers_reopen_project() {
+    let (mut app, card, session) = app_and_session();
+    let directory = session.launch.working_directory.clone();
+    let repository = directory.join(".git");
+    app.workspace_model.identity = uuid::Uuid::new_v4();
+    app.workspace_model
+        .agents
+        .push(crate::agent_execution::Agent {
+            name: Some("shop-agent".into()),
+            id: crate::model::AgentId::from_uuid(card.as_uuid()),
+            origin: crate::agent_execution::Origin::User,
+            spec: crate::agent_execution::Spec {
+                provider: crate::agent::Provider::Claude,
+                account: None,
+                model: None,
+                permission_mode: None,
+                reasoning_effort: None,
+                surface: crate::agent_execution::Surface::Terminal,
+                target: crate::agent_execution::Target {
+                    repository: repository.clone(),
+                    directory: directory.clone(),
+                    placement: None,
+                },
+            },
+            placement: crate::agent_execution::Placement::Worktree {
+                repository: PathBuf::from("/code/other/.git"),
+                path: PathBuf::from("/code/other"),
+            },
+            session: Some(crate::agent_execution::HostedSession::Terminal(
+                session.clone(),
+            )),
+            console: None,
+            created_ms: 0,
+            closed: false,
+        });
+
+    let refusal = "The target project is not open. `cagents project open /code/shop` opens it";
+
+    // While the project is NOT closed, the refusal keeps its ordinary code.
+    app.fail_terminal_creation(card, refusal, true);
+    assert!(!app.terminal_closed_project(card));
+    assert_ne!(app.failed_pane_lead(card), FailedPaneLead::ReopenProject);
+
+    // Once the project is closed, creation failure offers Reopen project.
+    app.workspace_model.closed_projects.push(repository.clone());
+    app.fail_terminal_creation(card, refusal, true);
+    assert!(app.terminal_closed_project(card));
+    assert_eq!(app.failed_pane_lead(card), FailedPaneLead::ReopenProject);
+    assert_eq!(
+        rendered_button(&app, card, "Reopen project"),
+        Some((true, None))
+    );
+    assert_eq!(rendered_button(&app, card, "Retry"), None);
+
+    // Runtime failure refusal also classifies as PROJECT_CLOSED and offers Reopen project.
+    app.fail_runtime(card, refusal.into());
+    assert!(app.terminal_closed_project(card));
+    assert_eq!(app.terminal_details(card).unwrap().code, PROJECT_CLOSED);
+    assert_eq!(app.failed_pane_lead(card), FailedPaneLead::ReopenProject);
+    assert_eq!(
+        rendered_button(&app, card, "Reopen project"),
+        Some((true, None))
+    );
 }

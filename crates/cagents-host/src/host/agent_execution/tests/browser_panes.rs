@@ -291,14 +291,20 @@ fn an_agent_opens_and_closes_its_own_browser_panes_until_the_person_takes_one_ov
         "{message}"
     );
 
-    // Another lineage neither lists nor closes it.
+    // Another lineage doesn't list it, and closes it only with Full
+    // approvals, as the person could.
     assert!(list_as(&host, OTHER).is_empty());
     assert!(list_as(&host, LIMITED).is_empty());
-    let message = refusal(
-        close_as(&host, OTHER, opened.browser),
+    refusal(
+        close_as(&host, LIMITED, opened.browser),
         ProtocolErrorCode::PermissionDenied,
     );
-    assert!(message.contains("belongs to another session"), "{message}");
+    let extra = open_as(&host, AGENT, "https://example.com/extra").unwrap();
+    assert_eq!(
+        close_as(&host, OTHER, extra.browser).unwrap().pane,
+        extra.pane
+    );
+    assert_eq!(list_as(&host, AGENT), vec![opened.browser]);
     // An agent never hands a pane over or opens a popup.
     for request in [
         Request::SetControl {
@@ -353,9 +359,8 @@ fn an_agent_opens_and_closes_its_own_browser_panes_until_the_person_takes_one_ov
     );
     close_as(&host, AGENT, third.browser).unwrap();
 
-    // The person takes the first over: the agent still lists it, can't close
-    // it until it is returned, and gets no message, which would start a
-    // chat agent's turn.
+    // The person takes the first over: the agent still lists it, and gets no
+    // message, which would start a chat agent's turn.
     let taken = control_as(&host, PERSON, opened.browser, BrowserControl::Person).unwrap();
     assert_eq!(taken.control, BrowserControl::Person);
     assert_eq!(
@@ -386,11 +391,6 @@ fn an_agent_opens_and_closes_its_own_browser_panes_until_the_person_takes_one_ov
     assert_eq!(listed[0].title, "");
     assert_eq!(listed[1].url.as_str(), "https://example.com/login");
     let message = refusal(
-        close_as(&host, AGENT, opened.browser),
-        ProtocolErrorCode::PermissionDenied,
-    );
-    assert!(message.contains("The person took over"), "{message}");
-    let message = refusal(
         control_as(&host, PERSON, opened.browser, BrowserControl::Ended),
         ProtocolErrorCode::InvalidRequest,
     );
@@ -400,19 +400,31 @@ fn an_agent_opens_and_closes_its_own_browser_panes_until_the_person_takes_one_ov
     );
     control_as(&host, PERSON, opened.browser, BrowserControl::Agent).unwrap();
 
+    // Taking it over detaches the agent even when the pane can't be read
+    // back, and so does taking it over again.
+    let bridge = crate::host::browser_cdp::bridge(&host);
+    let before = bridge.take_overs();
+    let workspace = host.services().workspace_registry();
+    host.services().set_workspace_registry(None);
+    let failed = control_as(&host, PERSON, opened.browser, BrowserControl::Person);
+    host.services().set_workspace_registry(workspace);
+    assert!(failed.is_err(), "{failed:?}");
+    assert_eq!(
+        control_of(&host, opened.browser),
+        Some(BrowserControl::Person)
+    );
+    assert_eq!(bridge.take_overs(), before + 1);
+    control_as(&host, PERSON, opened.browser, BrowserControl::Person).unwrap();
+    assert_eq!(bridge.take_overs(), before + 2);
+    control_as(&host, PERSON, opened.browser, BrowserControl::Agent).unwrap();
+    assert_eq!(bridge.take_overs(), before + 2);
+
     // Returned, the agent closes it, and its record goes with the pane.
     let closed = close_as(&host, AGENT, opened.browser).unwrap();
     assert_eq!(closed.pane, opened.pane);
-    // A retry reports the same pane, to that session only.
+    // A retry reports the same pane, to whoever could have closed it.
     assert_eq!(close_as(&host, AGENT, opened.browser).unwrap(), closed);
-    let message = refusal(
-        close_as(&host, OTHER, opened.browser),
-        ProtocolErrorCode::InvalidRequest,
-    );
-    assert!(
-        message.contains("it closed, or no agent opened it"),
-        "{message}"
-    );
+    assert_eq!(close_as(&host, OTHER, opened.browser).unwrap(), closed);
     assert_eq!(
         strip(&host, &scope),
         vec![own.id, popup.pane, others.id, limiteds.id]
@@ -454,9 +466,10 @@ fn an_agent_opens_and_closes_its_own_browser_panes_until_the_person_takes_one_ov
     assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
     assert!(error.message.contains("The person took over"), "{error:?}");
     assert_eq!(strip(&host, &Scope::Channel(elsewhere)), vec![popup.pane]);
-    // Nor does an edit to the workspace move or close it, though an agent
-    // with Full approvals arranges and closes other panes and channels: not
-    // for the lineage that opened it, nor for another.
+    // Nor does an edit to the workspace move it, though an agent with Full
+    // approvals arranges other panes: not for the lineage that opened it, nor
+    // for another. Closing it, by itself or with its channel or project, is
+    // open to both, as it is to the person.
     let away = Scope::Channel(elsewhere);
     let change =
         |change: crate::workspace_model::views::Change| ClientRequest::EditWorkspaceModel {
@@ -474,11 +487,20 @@ fn an_agent_opens_and_closes_its_own_browser_panes_until_the_person_takes_one_ov
             destination: scope.clone(),
             before: None,
         }),
-        change(Change::Remove { id: popup.pane }),
         change(Change::Move {
             id: popup.pane,
             before: None,
         }),
+    ] {
+        let error = request_as(&host, AGENT, request.clone()).unwrap_err();
+        assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
+        assert!(error.message.contains("The person took over"), "{error:?}");
+        let error = request_as(&host, OTHER, request).unwrap_err();
+        assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
+        assert!(error.message.contains("is a browser pane"), "{error:?}");
+    }
+    for request in [
+        change(Change::Remove { id: popup.pane }),
         ClientRequest::ApplyWorkspaceEdit {
             edit: ModelEdit::DeleteChannel { id: elsewhere },
         },
@@ -487,13 +509,18 @@ fn an_agent_opens_and_closes_its_own_browser_panes_until_the_person_takes_one_ov
                 repository: project.clone(),
             },
         },
+        ClientRequest::ApplyWorkspaceEdit {
+            edit: ModelEdit::CloseConfirmedProject {
+                repository: project.clone(),
+                channels: [home, elsewhere].into(),
+            },
+        },
     ] {
-        let error = request_as(&host, AGENT, request.clone()).unwrap_err();
+        for client in [AGENT, OTHER] {
+            super::terminals::admit(&host, client, &request).unwrap();
+        }
+        let error = super::terminals::admit(&host, LIMITED, &request).unwrap_err();
         assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
-        assert!(error.message.contains("The person took over"), "{error:?}");
-        let error = request_as(&host, OTHER, request).unwrap_err();
-        assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
-        assert!(error.message.contains("is a browser pane"), "{error:?}");
     }
     assert_eq!(strip(&host, &away), vec![popup.pane]);
     // A popup from a page the person took over is theirs to use as well.
@@ -517,7 +544,9 @@ fn an_agent_opens_and_closes_its_own_browser_panes_until_the_person_takes_one_ov
         control_of(&host, taken.browser),
         Some(BrowserControl::Person)
     );
-    close_as(&host, PERSON, taken.browser).unwrap();
+    // Another session's agent with Full approvals closes that one too.
+    close_as(&host, OTHER, taken.browser).unwrap();
+    assert_eq!(control_of(&host, taken.browser), None);
     // Closing the session's own pane ends its panes: no session of its
     // lineage remains.
     let ServerResponse::WorkspaceModel { model: current } =
@@ -571,12 +600,12 @@ fn a_parent_controls_its_delegates_panes_and_a_closed_agents_panes_become_the_pe
         return;
     }
     let (host, request, _) = fixture();
-    let start = |authority: &Authority, key: &str| {
+    let start = |authority: &Authority, key: &str, mode: &str| {
         let mut request = request.clone();
         let Destination::New(spec) = &mut request.destination else {
             unreachable!()
         };
-        spec.permission_mode = Some("bypassPermissions".into());
+        spec.permission_mode = Some(mode.into());
         request.idempotency_key = key.into();
         let accepted = submit(&host, authority, request).unwrap();
         assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
@@ -587,10 +616,12 @@ fn a_parent_controls_its_delegates_panes_and_a_closed_agents_panes_become_the_pe
             .agent(accepted.agent.id)
             .unwrap()
     };
-    let parent = start(&Authority::default(), "parent");
+    let parent = start(&Authority::default(), "parent", "bypassPermissions");
     let parent_session = parent.session.as_ref().unwrap().id();
     let parents = agent_authority(&host, parent.id);
-    let child = start(&parents, "child");
+    let child = start(&parents, "child", "bypassPermissions");
+    // One whose approvals are limited.
+    let limited = start(&Authority::default(), "limited", "default");
     let child_session = child.session.as_ref().unwrap().id();
     assert_eq!(
         child.origin,
@@ -602,8 +633,10 @@ fn a_parent_controls_its_delegates_panes_and_a_closed_agents_panes_become_the_pe
     host.lock().unwrap().register_client(PERSON);
     const PARENT: u64 = 2;
     const CHILD: u64 = 3;
+    const LIMITED: u64 = 4;
     authenticate(&host, PARENT, parent_session);
     authenticate(&host, CHILD, child_session);
+    authenticate(&host, LIMITED, limited.session.as_ref().unwrap().id());
     let chat = |agent: &crate::agent_execution::Agent, title: &str| {
         let HostedSession::Chat(session) = agent.session.as_ref().unwrap() else {
             unreachable!()
@@ -612,13 +645,18 @@ fn a_parent_controls_its_delegates_panes_and_a_closed_agents_panes_become_the_pe
     };
     let scope = Scope::Channel(parent.channel().unwrap());
     let (parents_pane, childs_pane) = (chat(&parent, "Lead"), chat(&child, "Helper"));
+    let limiteds_pane = chat(&limited, "Limited");
     request_as(
         &host,
         PERSON,
         ClientRequest::EditWorkspaceModel {
             edit: ModelEdit::SeedView {
                 scope: scope.clone(),
-                panes: vec![parents_pane.clone(), childs_pane.clone()],
+                panes: vec![
+                    parents_pane.clone(),
+                    childs_pane.clone(),
+                    limiteds_pane.clone(),
+                ],
                 closed: vec![],
             },
         },
@@ -634,22 +672,31 @@ fn a_parent_controls_its_delegates_panes_and_a_closed_agents_panes_become_the_pe
             parents_pane.id,
             parents_page.pane,
             childs_pane.id,
-            childs_page.pane
+            childs_page.pane,
+            limiteds_pane.id
         ]
     );
 
     // The parent controls its delegate's pane; the delegate never its
-    // parent's.
+    // parent's. Limited approvals close no other session's, nor one of
+    // their own that the person took over.
     assert_eq!(
         list_as(&host, PARENT),
         vec![parents_page.browser, childs_page.browser]
     );
     assert_eq!(list_as(&host, CHILD), vec![childs_page.browser]);
     let message = refusal(
-        close_as(&host, CHILD, parents_page.browser),
+        close_as(&host, LIMITED, parents_page.browser),
         ProtocolErrorCode::PermissionDenied,
     );
     assert!(message.contains("belongs to another session"), "{message}");
+    let limiteds_page = open_as(&host, LIMITED, "https://example.net/").unwrap();
+    control_as(&host, PERSON, limiteds_page.browser, BrowserControl::Person).unwrap();
+    let message = refusal(
+        close_as(&host, LIMITED, limiteds_page.browser),
+        ProtocolErrorCode::PermissionDenied,
+    );
+    assert!(message.contains("The person took over"), "{message}");
 
     // Closing the delegate ends its pane: it stays open and the person's,
     // and no one hands it back to an agent.
@@ -681,8 +728,8 @@ fn a_parent_controls_its_delegates_panes_and_a_closed_agents_panes_become_the_pe
     )
     .unwrap_err();
     assert!(error.message.contains("is no agent's"), "{}", error.message);
-    // The person still closes it.
-    close_as(&host, PERSON, childs_page.browser).unwrap();
+    // An agent with Full approvals still closes it, as the person may.
+    close_as(&host, PARENT, childs_page.browser).unwrap();
     assert_eq!(control_of(&host, childs_page.browser), None);
 }
 
@@ -845,13 +892,6 @@ fn an_agent_controls_the_panes_of_the_terminals_it_started_within_the_limits() {
         vec![helpers.browser, grandchilds_page.browser]
     );
     assert_eq!(list_as(&host, GRANDCHILD), vec![grandchilds_page.browser]);
-    for (client, browser) in [(AGENT, grandchilds_page.browser), (STARTED, first.browser)] {
-        let message = refusal(
-            close_as(&host, client, browser),
-            ProtocolErrorCode::PermissionDenied,
-        );
-        assert!(message.contains("belongs to another session"), "{message}");
-    }
     assert_eq!(
         close_as(&host, AGENT, helpers.browser).unwrap().pane,
         helpers.pane

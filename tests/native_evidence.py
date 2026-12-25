@@ -1774,6 +1774,12 @@ class Evidence(EvidenceFixture):
             self.assertNotIn(f"{name}=caller", env)
         self.run_tool("stop")
 
+    def test_a_caller_can_ask_for_window_keepers(self) -> None:
+        self.built()
+        self.run_tool("start", "after", extra={"CAGENTS_KEEPER": "1"})
+        self.assertIn("CAGENTS_KEEPER=1", (self.logs / "runner-env").read_text().splitlines())
+        self.run_tool("stop")
+
     def test_a_tilde_left_by_fish_means_home(self) -> None:
         home = self.root / "h"
         home.mkdir()
@@ -1951,6 +1957,23 @@ class Evidence(EvidenceFixture):
         (fixture / "device-stats").write_text("cpu=1,memory=2,disk=3\n")
         self.assertEqual(self.run_tool("env", str(fixture / "bin/cagentsd"), "-Ic", name).stdout,
                          "workstation False cpu=1,memory=2,disk=3\n")
+
+    def test_only_the_app_believes_the_computer_slept(self) -> None:
+        self.built()
+        self.run_tool("start", "after")
+        fixture = self.task / "fixture"
+        gap = ("import time; "
+               "print(time.clock_gettime(time.CLOCK_BOOTTIME) - time.clock_gettime(time.CLOCK_MONOTONIC))")
+        for name in ("cagents-ui", "cagentsd"):
+            (fixture / "bin" / name).symlink_to("/usr/bin/python3")
+
+        def slept(name: str) -> float:
+            return float(self.run_tool("env", str(fixture / "bin" / name), "-Ic", gap).stdout)
+
+        before = slept("cagents-ui")
+        (fixture / "slept-seconds").write_text("3600\n")
+        self.assertAlmostEqual(slept("cagents-ui") - before, 3600, delta=1)
+        self.assertAlmostEqual(slept("cagentsd"), before, delta=1)
 
     def test_account_alias_key_is_private_and_matches_across_sides(self) -> None:
         self.built("before")
@@ -2593,6 +2616,17 @@ class Evidence(EvidenceFixture):
         self.run_tool("drive", "click", "Undo")
         self.assertFalse(failed.exists())
 
+    def test_text_found_before_the_whole_window_is_read_counts_as_found(self) -> None:
+        self.built()
+        self.run_tool("start", "after")
+        (self.logs / "observe-large").touch()
+        # Like `grep -q`, this stops reading long before the end.
+        looked = subprocess.run(["bash", "-o", "pipefail", "-c", '"$@" drive observe | head -c 9', "look",
+                                 str(SCRIPT), "--task", str(self.task)],
+                                env=self.env, capture_output=True, text=True, timeout=HANG_GUARD)
+        self.assertEqual((looked.returncode, looked.stdout, looked.stderr), (0, '{"window"', ""))
+        self.run_tool("stop")
+
     def test_start_names_every_busy_slot(self) -> None:
         self.built()
         second = Path(f"{self.native_lock}.1")
@@ -2658,6 +2692,7 @@ class Evidence(EvidenceFixture):
         self.assertEqual(self.run_tool("shot", "bad/name", check=False).returncode, 2)
         self.run_tool("shot", "empty-state")
         self.assertEqual(len((self.task / "shots" / "manifest.tsv").read_text().splitlines()), 1)
+        self.assertEqual((self.task / "session" / "taken").read_text(), "after-empty-state.webp\n" * 2)
         self.assertIn("-quality 92", (self.logs / "magick").read_text().splitlines()[-1])
         self.run_tool("shot", "edges", "--lossless")
         self.assertIn("-define webp:lossless=true",
@@ -2762,6 +2797,27 @@ class Evidence(EvidenceFixture):
         self.assertTrue((fixture / "home" / "seeded").exists())
         self.assertFalse((fixture / "home" / "changed-during-after").exists())
 
+    def test_a_seed_that_cannot_be_copied_leaves_the_last_one(self) -> None:
+        self.built("before")
+        self.run_tool("start", "before")
+        (self.task / "fixture" / "home" / "seeded").write_text("data")
+        self.run_tool("stop")
+        self.run_tool("save-seed")
+        # A disk that fills up partway.
+        write_executable(self.bin / "cp", """
+            #!/bin/sh
+            for destination; do :; done
+            mkdir -p "$destination"
+            echo "cp: No space left on device" >&2
+            exit 1
+        """, self.logs)
+        failed = self.run_tool("save-seed", check=False)
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        self.assertIn("any seed saved before is still there", failed.stderr)
+        self.assertEqual((self.task / "fixture-seed" / "home" / "seeded").read_text(), "data")
+        self.assertTrue((self.task / "fixture-seed.home").read_text().strip())
+        self.assertFalse((self.task / "fixture-seed.new").exists())
+
     def test_seed_device_gives_one_device_a_workspace_and_keeps_the_rest(self) -> None:
         checkout = self.checkout("after")
         # The generator's arguments, and a history where the device's home is.
@@ -2785,10 +2841,14 @@ class Evidence(EvidenceFixture):
         refused = self.run_tool("seed-device", "../x", "--profile", "small", check=False)
         self.assertEqual(refused.returncode, 2)
 
-        self.run_tool("seed-device", "fixture-device", "--profile", "website", "--seed", "3")
+        refused = self.run_tool("seed-device", "fixture-device", "--profile", "small", "--epoch", "now", check=False)
+        self.assertEqual(refused.returncode, 2)
+
+        self.run_tool("seed-device", "fixture-device", "--profile", "website", "--seed", "3", "--epoch", "1790000000")
         device = fixture / "devices" / "fixture-device"
         self.assertEqual((self.logs / "fixture-workspace").read_text().split(),
-                         ["generate", "--profile", "website", "--seed", "3", "--root", str(device)])
+                         ["generate", "--profile", "website", "--seed", "3", "--epoch", "1790000000",
+                          "--root", str(device)])
         self.assertTrue((device / "home" / ".claude" / "projects" / "p" / "s.jsonl").exists())
         self.assertFalse((device / "home" / "stale").exists())
         self.assertTrue((fixture / "home" / "kept").exists())
@@ -3444,6 +3504,44 @@ exec(compile(code, "native-evidence copy helper", "exec"))
             "-f owner=Octo-Org -f name=app -F number=7").stdout)["data"]["repository"]["pullRequest"]
         self.assertEqual([event["createdAt"] for event in history["timelineItems"]["nodes"]],
                          ["2026-11-01T00:00:00Z", "2026-11-02T00:00:00Z"])
+        # On-demand PR status (`cagents gh pr-status`): seeded open and merged
+        # PRs answer with their head commit rollup, and a missing PR answers
+        # with GitHub's NOT_FOUND GraphQL error.
+        pr_status_query = ("query CagentsPrStatus($owner:String!,$name:String!,$number:Int!)"
+                           "{rateLimit{cost} repository(owner:$owner,name:$name){pullRequest(number:$number){number}}}")
+        status_open = self.fixture_shell(
+            f"gh api graphql --include --hostname github.com -f 'query={pr_status_query}' "
+            "-f owner=Octo-Org -f name=app -F number=7")
+        status_head, status_body = status_open.stdout.split("\n\n", 1)
+        self.assertTrue(status_head.startswith("HTTP/2.0 200 OK\n"))
+        status_data = json.loads(status_body)["data"]
+        self.assertEqual(status_data["rateLimit"], {"cost": 1})
+        status_pr = status_data["repository"]["pullRequest"]
+        self.assertEqual((status_pr["number"], status_pr["state"], status_pr["isDraft"],
+                          status_pr["mergeable"], status_pr["mergeStateStatus"], status_pr["reviewDecision"]),
+                         (7, "OPEN", False, "MERGEABLE", "CLEAN", None))
+        status_commit = status_pr["commits"]["nodes"][0]["commit"]
+        self.assertEqual(status_commit["oid"], status_pr["headRefOid"])
+        self.assertEqual(status_commit["statusCheckRollup"]["state"], "SUCCESS")
+        self.assertEqual(status_commit["statusCheckRollup"]["contexts"],
+                         {"pageInfo": {"hasNextPage": False, "endCursor": None},
+                          "nodes": [{"__typename": "CheckRun", "name": "test", "status": "COMPLETED",
+                                     "conclusion": "SUCCESS",
+                                     "checkSuite": {"workflowRun": {"workflow": {"name": "CI"}}}}]})
+        status_merged = json.loads(self.fixture_shell(
+            f"gh api graphql --hostname github.com -f 'query={pr_status_query}' "
+            "-f owner=Octo-Org -f name=app -F number=8").stdout)["data"]["repository"]["pullRequest"]
+        self.assertEqual((status_merged["number"], status_merged["state"], status_merged["mergeable"],
+                          status_merged["mergeStateStatus"],
+                          status_merged["commits"]["nodes"][0]["commit"]["statusCheckRollup"]),
+                         (8, "MERGED", "UNKNOWN", "UNKNOWN", None))
+        status_missing = self.fixture_shell(
+            f"gh api graphql --include --hostname github.com -f 'query={pr_status_query}' "
+            "-f owner=Octo-Org -f name=app -F number=99", check=False)
+        self.assertEqual(status_missing.returncode, 1)
+        self.assertIn("Could not resolve to a PullRequest with the number of 99.", status_missing.stderr)
+        _, missing_body = status_missing.stdout.split("\n\n", 1)
+        self.assertEqual(json.loads(missing_body)["errors"][0]["type"], "NOT_FOUND")
         # Its probe: the viewer's latest changes, free to ask again while unchanged,
         # dated by the forge's clock as GitHub dates its answers.
         probe = "gh api --include --hostname github.com --method GET " \
@@ -3715,7 +3813,9 @@ REMOTE_TOOL = """
                 sleep 0.2; echo "native slots: 3 free of 3" ;;
         shot) printf '%s\\n' "$*" > "$task/shot-arguments"
               printf 'webp' > "$task/shots/$(cat "$task/side")-$2.webp"
-              printf '%s\\tREV\\n' "$(cat "$task/side")-$2.webp" >> "$task/shots/manifest.tsv" ;;
+              printf '%s\\tREV\\n' "$(cat "$task/side")-$2.webp" >> "$task/shots/manifest.tsv"
+              mkdir -p "$task/session"
+              printf '%s\\n' "$(cat "$task/side")-$2.webp" >> "$task/session/taken" ;;
         build) [ ! -e "$task/build-fails" ] || exit 1
                if [ "$2" = before ] && [ -p "$STUB_LOG/hold-before" ]; then
                    echo 'before build ready'
@@ -4647,8 +4747,10 @@ class RemoteEvidence(unittest.TestCase):
         self.run_tool("build", "after", str(checkout))
         name = "CAGENTS_EVIDENCE_NATIVE_SLOTS"
         for command in (("start", "after"), ("status",)):
-            self.run_tool(*command, extra={name: "4"})
-            self.assertIn(f"{name}=4", (self.logs / "remote-env").read_text().splitlines())
+            self.run_tool(*command, extra={name: "4", "CAGENTS_KEEPER": "1"})
+            env = (self.logs / "remote-env").read_text().splitlines()
+            self.assertIn(f"{name}=4", env)
+            self.assertIn("CAGENTS_KEEPER=1", env)
             self.run_tool(*command)
             self.assertNotIn(name, (self.logs / "remote-env").read_text())
         refused = self.run_tool("status", extra={name: "9"}, check=False)
@@ -4718,6 +4820,27 @@ class RemoteEvidence(unittest.TestCase):
         self.assertEqual(local.read_text(), "masked")
         self.assertEqual((self.task / "shots" / "before-home.webp").read_text(), "webp")
 
+    def test_a_pair_says_which_pictures_it_did_not_take(self) -> None:
+        checkout = self.checkout("after", {"src.rs": "\n"})
+        steps = self.root / "steps.sh"
+        shots = self.task / "shots"
+        arguments = ("pair", "--before", str(checkout), "--after", str(checkout), "--steps", str(steps))
+        steps.write_text("evidence shot menu\nevidence shot list\n")
+        self.assertIn(f"shots in {shots}; taken by this run: after-list.webp, after-menu.webp, before-list.webp, "
+                      "before-menu.webp\n", self.run_tool(*arguments).stdout)
+        # The same picture taken again is this run's; one edited since is not.
+        (shots / "before-list.webp").write_text("masked")
+        steps.write_text("evidence shot list\n")
+        self.assertIn(f"shots in {shots}; taken by this run: after-list.webp; from before it: after-menu.webp, "
+                      "before-list.webp, before-menu.webp\n", self.run_tool(*arguments).stdout)
+        self.assertEqual((shots / "before-list.webp").read_text(), "masked")
+        self.assertTrue((shots / "after-menu.webp").exists(), "another steps file's shots stay")
+        steps.write_text("exit 3\n")
+        failed = self.run_tool(*arguments, check=False)
+        self.assertEqual(failed.returncode, 3)
+        self.assertIn(f"shots in {shots}; taken by this run: none; from before it: after-list.webp, after-menu.webp, "
+                      "before-list.webp, before-menu.webp\n", failed.stderr)
+
     def test_cli_arguments_name_the_fixture_on_the_host(self) -> None:
         checkout = self.checkout("after", {"src.rs": "\n"})
         self.run_tool("build", "after", str(checkout))
@@ -4773,9 +4896,20 @@ class RemoteEvidence(unittest.TestCase):
                          {"after-first.webp", "after-steps-stopped.webp", "before-first.webp", "before-last.webp"})
         self.assertEqual((self.task / "shots" / "steps.tsv").read_text(),
                          "after\t1\tclick missing button\nbefore\t0\t\n")
-        # The next run reports only its own shots.
+        # The next run reports only its own shots, and keeps one edited here,
+        # which it says it didn't take.
+        shots = self.task / "shots"
+        (shots / "before-first.webp").write_text("masked")
         steps.write_text("evidence shot last\n")
-        self.run_tool(*arguments)
+        self.assertIn(f"shots in {shots}; taken by this run: after-last.webp, before-last.webp; "
+                      "from before it: before-first.webp\n", self.run_tool(*arguments).stdout)
+        self.assertEqual({path.name for path in shots.glob("*.webp")},
+                         {"after-last.webp", "before-first.webp", "before-last.webp"})
+        self.assertEqual((shots / "before-first.webp").read_text(), "masked")
+        earlier, = (self.task / "earlier").iterdir()
+        self.assertEqual({path.name for path in (earlier / "shots").glob("*.webp")},
+                         {"after-first.webp", "after-steps-stopped.webp", "before-last.webp"})
+        self.assertEqual((earlier / "raw" / "before-first.webp").read_text(), "webp")
         self.assertEqual((self.task / "shots" / "steps.tsv").read_text(), "after\t0\t\nbefore\t0\t\n")
         self.assertEqual((self.task / "shots" / "manifest.tsv").read_text(),
                          "after-last.webp\tREV\nbefore-last.webp\tREV\n")
@@ -5017,6 +5151,28 @@ class RemoteEvidence(unittest.TestCase):
         self.assertEqual(self.git(self.remote_repository, "for-each-ref", "refs/native-evidence/"), "")
         self.assertTrue((self.task / "shots" / "after-home.webp").exists())
 
+    def test_only_the_tasks_own_records_of_missing_checkouts_are_dropped(self) -> None:
+        repository = self.remote_repository
+        # Somebody's worktree whose folder is gone, with staged work: its
+        # record holds the only trace of it.
+        folder = repository / ".worktrees/theirs"
+        self.git(repository, "worktree", "add", "-q", "--detach", str(folder))
+        (folder / "staged").touch()
+        self.git(folder, "add", "staged")
+        shutil.rmtree(folder)
+        theirs = repository / ".git/worktrees/theirs/index"
+        checkout = self.checkout("after", {"src.rs": "\n"})
+        self.run_tool("build", "after", str(checkout))
+        ours = repository / ".worktrees/cev-mytask-after"
+        shutil.rmtree(ours)
+        self.run_tool("build", "after", str(checkout))
+        self.assertTrue((ours / "src.rs").exists())
+        self.assertTrue(theirs.exists())
+        shutil.rmtree(ours)
+        self.run_tool("clean")
+        self.assertNotIn("cev-mytask", self.git(repository, "worktree", "list"))
+        self.assertTrue(theirs.exists())
+
     def test_clean_if_idle_leaves_a_running_session_and_cleans_once_it_stops(self) -> None:
         checkout = self.checkout("after", {"src.rs": "\n"})
         self.run_tool("build", "after", str(checkout))
@@ -5195,6 +5351,9 @@ class RemoteEvidence(unittest.TestCase):
         refused = self.run_tool(*arguments, check=False)
         self.assertIn("another pair is running", refused.stderr)
         source.write_text("old\n")
+        # And the same pair compiled otherwise.
+        refused = self.run_tool(*arguments, check=False, extra={"RUSTFLAGS": "-C force-frame-pointers=yes"})
+        self.assertIn("another pair is running", refused.stderr)
         again = subprocess.Popen(
             [str(SCRIPT), "--remote", "buildhost", "--task", str(self.task), *arguments],
             env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)

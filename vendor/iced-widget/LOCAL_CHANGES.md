@@ -100,6 +100,15 @@ draws its tasks' marks too, after their numbers; upstream leaves them out, so
 nothing says which are done. The regression is in
 crates/cagents-ui-kit/src/code_fence.rs.
 
+## A Markdown viewer sees its list items and table cells (cagents #7088)
+
+`markdown::Viewer` gains `list_item(number, bullet, contents)` and
+`table_cell(column, contents)`, which the default viewer returns as they are.
+The app's viewers mark there which item or cell the text belongs to, so that
+copying a selection keeps list markers and table rows
+(`text_selection::markdown_blocks` in crates/cagents-ui-kit, whose
+`text_selection/structure/tests.rs` holds the regressions).
+
 Local change: image viewer zoom (src/image/viewer.rs)
 
 `viewer::State` adds `scale()` and `zoomed(factor, min, max, fitted, bounds)`.
@@ -158,9 +167,20 @@ Why: the review of an automation and the notice about an unhealthy daemon are
 keyed columns, so a screen reader found neither their words nor their buttons.
 The text of the inspector's values, of highlighted setting names and of finished
 plan steps was silent. `Rich` does not report its links as controls; nothing in
-the app gives this one links.
+the app gives this one links. Rendered Markdown draws its own text, with links
+that Tab stops at (`text_selection::links` in crates/cagents-ui-kit).
 Coverage: `ui_controls::accessible_bounds::tests` in crates/cagents-ui-kit.
 Remove this when upstream reports them.
+
+## Accessibility through tables (cagents #3424)
+
+`Table` reports its cells' accessibility nodes (`a11y_nodes`), as `Grid` does.
+Upstream it kept the trait's empty default.
+
+Why: Markdown's tables are drawn with it, so a screen reader found neither the
+words nor the links of a table in a plan, a review comment or a previewed file.
+Coverage: `text_selection::link_tests` in crates/cagents-ui-kit. Remove this
+when upstream's `Table` forwards them.
 
 ## A scrollable's content may draw past its edges (cagents #8824)
 
@@ -239,3 +259,27 @@ content with itself and never does. `iced-core`'s text and libcosmic's flex row
 do the same. Coverage:
 `ui_controls::accessible_bounds::tests` in `crates/cagents-ui-kit`. Remove this
 when the pinned dependency does it.
+
+## A click after a right click in `TextEditor`
+
+A right click records where libcosmic's wrapper opens its menu. Upstream the
+next left click only cleared that and did nothing else. The message box and the
+form editors use the widget without that menu, so their first click after a
+right click was lost. The click now clears it and still places the caret.
+Coverage: `ui_controls::editable::tests` in `crates/cagents-ui-kit`. Remove this
+when upstream's click does both.
+
+## Shift and a click in `TextEditor`
+
+A press with Shift held moves the selection's end there, from the caret when
+nothing is selected, and goes on as a drag, as in other text fields. Upstream it
+dropped the selection. Coverage: `ui_controls::editable::tests` in
+`crates/cagents-ui-kit`. Remove this when upstream's `TextEditor` extends it.
+
+## A key press says whether it repeats and whether text is being composed
+
+`text_editor::KeyPress` also has `repeat`, for a key still held down, and
+`composing`, for an input method with text under way. A key binding can then
+leave alone an Enter that was held or that ends a composition, as the message
+box does before Enter sends what is queued. Coverage: `request_keys::tests` in
+`crates/cagents-ui`. Remove this when upstream passes both.

@@ -4,7 +4,7 @@
 //! in between the mailbox tells whether it was sent.
 use std::collections::{BTreeMap, BTreeSet};
 
-use rusqlite::{params, params_from_iter};
+use rusqlite::{TransactionBehavior, params, params_from_iter};
 
 use super::{Store, failed, millis, placeholders, stored};
 use crate::model::{AgentId, MessageId};
@@ -145,7 +145,10 @@ impl Store {
     /// written, when the pull request's agent was told of any of its causes
     /// at that commit already.
     pub(in crate::host::work) fn begin_send(&mut self, send: &Sending) -> Result<bool, String> {
-        let tx = self.0.transaction().map_err(failed)?;
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(failed)?;
         let written = tx
             .execute(
                 "INSERT OR IGNORE INTO sent_back
@@ -217,7 +220,10 @@ impl Store {
 
     /// `message` was never posted: its agent was told of nothing.
     pub(in crate::host::work) fn withdraw(&mut self, message: MessageId) -> Result<(), String> {
-        let tx = self.0.transaction().map_err(failed)?;
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(failed)?;
         for table in ["sent_back", "sent_back_causes"] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE message = ?1"),
@@ -235,7 +241,10 @@ impl Store {
         pull_request: &str,
         causes: &BTreeSet<String>,
     ) -> Result<(), String> {
-        let tx = self.0.transaction().map_err(failed)?;
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(failed)?;
         for cause in causes {
             tx.execute(
                 "UPDATE sent_back_causes SET settled = 1
@@ -271,7 +280,10 @@ impl Store {
         &mut self,
         before_unix_ms: u64,
     ) -> Result<(), String> {
-        let tx = self.0.transaction().map_err(failed)?;
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(failed)?;
         let before = [stored(before_unix_ms)];
         tx.execute(
             "DELETE FROM sent_back_causes WHERE message IN

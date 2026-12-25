@@ -72,6 +72,12 @@ pub const OPTIONS: pulldown_cmark::Options =
         .union(pulldown_cmark::Options::ENABLE_STRIKETHROUGH)
         .union(pulldown_cmark::Options::ENABLE_TASKLISTS);
 
+/// The extensions that read front matter, for a whole file.
+pub const FRONT_MATTER: pulldown_cmark::Options =
+    pulldown_cmark::Options::ENABLE_YAML_STYLE_METADATA_BLOCKS.union(
+        pulldown_cmark::Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS,
+    );
+
 /// A [`String`] representing a [URI] in a Markdown document
 ///
 /// [URI]: https://en.wikipedia.org/wiki/Uniform_Resource_Identifier
@@ -651,8 +657,7 @@ fn parse_with<'a>(
         markdown,
         OPTIONS
             | if front_matter {
-                pulldown_cmark::Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
-                    | pulldown_cmark::Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS
+                FRONT_MATTER
             } else {
                 pulldown_cmark::Options::empty()
             },
@@ -1489,13 +1494,17 @@ where
                     task_mark(viewer, settings, *done)
                 }
             },
-            view_with(
-                bullet.items(),
-                Settings {
-                    spacing: settings.spacing * 0.6,
-                    ..settings
-                },
-                viewer,
+            viewer.list_item(
+                None,
+                bullet,
+                view_with(
+                    bullet.items(),
+                    Settings {
+                        spacing: settings.spacing * 0.6,
+                        ..settings
+                    },
+                    viewer,
+                ),
             )
         ]
         .spacing(settings.spacing)
@@ -1552,13 +1561,17 @@ where
                 Some(task_mark(viewer, settings, *done))
             }
         })
-        .push(view_with(
-            bullet.items(),
-            Settings {
-                spacing: settings.spacing * 0.6,
-                ..settings
-            },
-            viewer,
+        .push(viewer.list_item(
+            Some(i as u64 + start),
+            bullet,
+            view_with(
+                bullet.items(),
+                Settings {
+                    spacing: settings.spacing * 0.6,
+                    ..settings
+                },
+                viewer,
+            ),
         ))
         .spacing(settings.spacing)
         .into()
@@ -1655,13 +1668,15 @@ where
     let table = table(
         columns.iter().enumerate().map(move |(i, column)| {
             table::column(
-                items(viewer, settings, &column.header),
+                viewer.table_cell(i, items(viewer, settings, &column.header)),
                 move |row: &Row| {
-                    if let Some(cells) = row.cells.get(i) {
+                    let contents = if let Some(cells) = row.cells.get(i) {
                         items(viewer, settings, cells)
                     } else {
                         text("").into()
-                    }
+                    };
+
+                    viewer.table_cell(i, contents)
                 },
             )
             .align_x(match column.alignment {
@@ -1794,6 +1809,36 @@ where
         done: bool,
     ) -> Element<'a, Message, Theme, Renderer> {
         checkbox(done).size(settings.text_size).into()
+    }
+
+    /// Displays the contents of a list's item, beside its mark: its `number`
+    /// in an ordered list, or else a bullet.
+    ///
+    /// By default, it shows them as they are.
+    fn list_item(
+        &self,
+        number: Option<u64>,
+        bullet: &'a Bullet,
+        contents: Element<'a, Message, Theme, Renderer>,
+    ) -> Element<'a, Message, Theme, Renderer> {
+        let _number = number;
+        let _bullet = bullet;
+
+        contents
+    }
+
+    /// Displays the contents of a cell of a table that [`table`] draws, in
+    /// the given `column`.
+    ///
+    /// By default, it shows them as they are.
+    fn table_cell(
+        &self,
+        column: usize,
+        contents: Element<'a, Message, Theme, Renderer>,
+    ) -> Element<'a, Message, Theme, Renderer> {
+        let _column = column;
+
+        contents
     }
 
     /// Displays an unordered list.

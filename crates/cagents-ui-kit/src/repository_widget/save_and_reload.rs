@@ -1,6 +1,7 @@
 //! Auto-save scheduling, file/device save writers, disk comparison, and in-place reload for [`RepositoryRuntime`].
 
 use super::*;
+use crate::editor::unsaved::{Edits, Place, Saving, UnsavedCopy, Unwritten};
 
 impl RepositoryRuntime {
     /// Whether typing an opening bracket or quote also puts in its closer.
@@ -103,25 +104,74 @@ impl RepositoryRuntime {
         }
     }
 
-    /// Keeps a copy of edits no save is writing yet, on this computer. A
-    /// save waits for typing to pause, so its being due is no reason to go
-    /// without. A device's text never touches this one's disk.
+    /// Keeps a copy of the edits no file holds yet, on this computer, also of
+    /// a device's file. A save waits for typing to pause and can take long
+    /// over a bad connection, or fail, so one that is due or running is no
+    /// reason to go without. A saved text the disk didn't confirm is kept as
+    /// well.
     fn unsaved_copy_task(&self) -> Option<Task<RepositoryAction>> {
+        let writes = self.unsaved_copy()?.write_soon()?;
+        Some(Task::future(writes).discard())
+    }
+
+    /// Whatever of the unsaved text isn't in its copy yet, for a process
+    /// about to be replaced. None without unsaved text.
+    pub fn unwritten_edits(&self) -> Option<Unwritten> {
+        self.unsaved_copy().map(UnsavedCopy::unwritten)
+    }
+
+    /// Which file the copy of `document`'s unsaved text belongs to, unless
+    /// none can be kept.
+    fn copy_place(&self, document: &EditorDocument) -> Option<Place> {
+        self.host
+            .place(self.descriptor.worktree.join(&document.source))
+    }
+
+    /// Whether unsaved text would not be there again in another process: no
+    /// copy of it can be kept, or opening its file again wouldn't find it, as
+    /// that goes by the file that is read then.
+    pub(super) fn edits_end_with_process(&self) -> bool {
+        let DocumentState::Editable(document) = &self.document else {
+            return false;
+        };
+        let found_again = match &document.disk_problem {
+            // Opening the link again leads elsewhere, or nowhere.
+            None => !document.left_link,
+            Some(DiskProblem::Deleted) => document.source == document.path,
+            Some(DiskProblem::Unreadable { .. }) => {
+                !self.host.is_local() && document.source == document.path
+            }
+            Some(DiskProblem::Relinked { .. } | DiskProblem::NotText { .. }) => false,
+        };
+        document.dirty && !(found_again && self.copy_place(document).is_some())
+    }
+
+    /// The copy of the unsaved text, which has been given all of it. None
+    /// without unsaved text, or where it can't be kept.
+    fn unsaved_copy(&self) -> Option<&UnsavedCopy> {
         let DocumentState::Editable(document) = &self.document else {
             return None;
         };
-        if !document.dirty || document.active_save.is_some() || !self.host.is_local() {
+        if !document.dirty && document.durability_warning().is_none() {
             return None;
         }
+        let place = self.copy_place(document)?;
         document
             .unsaved_copy
-            .keep(
-                &self.descriptor.worktree.join(&document.source),
-                document.edited_version(),
-                document.revision,
-                || document.content.text_snapshot(),
-            )
-            .map(|writes| Task::future(writes).discard())
+            .take(place, document.edited_version(), document.revision, || {
+                Edits {
+                    text: document.content.text_snapshot().into(),
+                    saving: match &document.active_save {
+                        Some(save) => Some(Saving::Text(save.snapshot_source.clone().into())),
+                        // One whose answer was lost may still have landed.
+                        None => document
+                            .device_unconfirmed
+                            .last()
+                            .map(|(_, text)| Saving::Version(*text)),
+                    },
+                }
+            });
+        Some(&document.unsaved_copy)
     }
 
     fn timed_save_task(&mut self, card: CardId) -> Task<RepositoryAction> {
@@ -287,9 +337,6 @@ impl RepositoryRuntime {
         if self.has_editor_recovery() {
             return Task::none();
         }
-        if let FileHost::Device(device) = &self.host {
-            return self.request_device_save(card, overwrite, device.clone());
-        }
         if !overwrite
             && let DocumentState::Editable(document) = &mut self.document
             && document.older_than_file() == Some(DiskVersionOrigin::Recovered)
@@ -297,9 +344,15 @@ impl RepositoryRuntime {
         {
             // The edits were made to an older file, so writing them takes a
             // choice, as for a file that changed while it was open.
-            document.error = Some(SAVE_CONFLICT.into());
+            document.error = Some(match &document.disk_problem {
+                Some(DiskProblem::Unreadable { cause }) => cause.clone(),
+                _ => SAVE_CONFLICT.into(),
+            });
             document.error_from_document_watch = false;
             return Task::none();
+        }
+        if let FileHost::Device(device) = &self.host {
+            return self.request_device_save(card, overwrite, device.clone());
         }
         // A file created again replaces nothing, so it needs no attested
         // read of what is there, which a Reload that found nothing can't give.
@@ -406,7 +459,10 @@ impl RepositoryRuntime {
         }
         let saved_text = text.clone();
         cosmic::task::future(async move {
+            // Another file of this worktree may still be being written.
+            let turn = operation.turn().await;
             let result = tokio::task::spawn_blocking(move || {
+                turn.map_err(crate::editor::retained_save::RetainedSaveError::Io)?;
                 operation.start();
                 // The file may be there after all: come back, or never gone,
                 // where only a link to it broke. An ordinary save takes it,
@@ -519,8 +575,8 @@ impl RepositoryRuntime {
 
     /// Saves a device pane's buffer on its device. The device holds the
     /// save to the file the buffer was read from, as a save here is held to
-    /// this computer's; there is no crash-recovery copy on this computer to
-    /// take custody of, because the bytes never touch its disk.
+    /// this computer's; there is no crash-recovery copy to take custody of,
+    /// because the file it replaces is on the device's disk.
     pub(super) fn request_device_save(
         &mut self,
         card: CardId,
@@ -542,6 +598,7 @@ impl RepositoryRuntime {
             disk_revision,
             overwrite,
             unconfirmed,
+            ask_if_read_only,
             revision,
             history_revision,
             basis,
@@ -571,6 +628,7 @@ impl RepositoryRuntime {
                     disk_revision,
                     overwrite_current,
                     document.device_unconfirmed.clone(),
+                    document.write_protection != WriteProtection::Allowed,
                     document.revision,
                     document.history.revision(),
                     document.history.basis().cloned(),
@@ -591,6 +649,9 @@ impl RepositoryRuntime {
             snapshot: text.clone(),
         };
         if let DocumentState::Editable(document) = &mut self.document {
+            if document.write_protection == WriteProtection::Refused {
+                document.write_protection = WriteProtection::Unasked;
+            }
             document.active_save = Some(ticket.clone());
             document.error = None;
             document.error_from_document_watch = false;
@@ -603,6 +664,7 @@ impl RepositoryRuntime {
             disk_revision,
             unconfirmed,
             overwrite,
+            ask_if_read_only,
         };
         cosmic::task::future(async move {
             let saved =
@@ -628,12 +690,16 @@ impl RepositoryRuntime {
 
     /// The shell owns this subscription for every open buffer, including
     /// background tabs. Its identity is the document lifetime, not its path.
+    ///
+    /// The first change is told at once and later ones at most every 200 ms,
+    /// so a file written without pause starts a bounded number of reads. The
+    /// channel holds one change, which stands for all that came meanwhile.
     pub fn document_subscription(&self, card: CardId) -> iced::Subscription<RepositoryAction> {
         let Some(watch) = &self.document_watch else {
             return iced::Subscription::none();
         };
         #[derive(Clone)]
-        struct Source(CardId, DocumentWatch);
+        struct Source(CardId, FileWatch);
         impl std::hash::Hash for Source {
             fn hash<H: std::hash::Hasher>(&self, hasher: &mut H) {
                 std::hash::Hash::hash(&self.0, hasher);
@@ -644,9 +710,13 @@ impl RepositoryRuntime {
             let card = source.0;
             let watch = source.1.id();
             let receiver = source.1.receiver();
-            iced::futures::stream::unfold(receiver, move |receiver| async move {
+            iced::futures::stream::unfold((receiver, false), move |(receiver, told)| async move {
+                if told {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
                 receiver.recv().await.ok()?;
-                Some((RepositoryAction::DocumentChanged { card, watch }, receiver))
+                let changed = RepositoryAction::DocumentChanged { card, watch };
+                Some((changed, (receiver, true)))
             })
         })
     }
@@ -758,6 +828,53 @@ impl RepositoryRuntime {
         })
     }
 
+    pub(super) fn document_read_starts(&mut self) {
+        self.document_reading = true;
+        self.document_read_outrun = false;
+        self.document_read_began = (!self.host.is_local()).then(Instant::now);
+    }
+
+    /// Notes that a read of the open file is over. After one that `arrived`,
+    /// a large file that keeps changing leaves its device's link to others
+    /// for twice as long as that took. A lost device has a wait of its own.
+    pub(super) fn document_read_ends(&mut self, arrived: bool) {
+        self.document_reading = false;
+        let now = Instant::now();
+        self.document_rests_until = self
+            .document_read_began
+            .take()
+            .filter(|_| arrived)
+            .map(|began| now + now.saturating_duration_since(began) * 2);
+    }
+
+    /// Someone asked for the file, so it is read without waiting further.
+    pub(super) fn end_document_rest(&mut self) {
+        self.document_rests_until = None;
+        self.document_rest = None;
+    }
+
+    /// Waits until the open file may be read again, once: what the wait ends
+    /// with is the watch's word that the file changed.
+    fn rest_document(&mut self, card: CardId, watch: uuid::Uuid) -> Option<Task<RepositoryAction>> {
+        let left = self
+            .document_rests_until?
+            .saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            self.end_document_rest();
+            return None;
+        }
+        if self.document_rest.is_some() {
+            return Some(Task::none());
+        }
+        let (rest, handle) = cosmic::task::future(async move {
+            tokio::time::sleep(left).await;
+            RepositoryAction::DocumentChanged { card, watch }
+        })
+        .abortable();
+        self.document_rest = Some(handle.abort_on_drop());
+        Some(rest)
+    }
+
     pub(super) fn reload_changed_document(&mut self, card: CardId) -> Task<RepositoryAction> {
         if !self.document_reload_pending
             || self.document_reading
@@ -766,16 +883,22 @@ impl RepositoryRuntime {
         {
             return Task::none();
         }
-        let Some(selected) = &self.selected else {
-            return Task::none();
-        };
         let watch = self.document_watch.clone();
         if watch.is_none() && self.host.is_local() {
             return Task::none();
         }
+        if let Some(watch) = watch.as_ref().map(FileWatch::id)
+            && let Some(rest) = self.rest_document(card, watch)
+        {
+            return rest;
+        }
+        let Some(selected) = &self.selected else {
+            return Task::none();
+        };
+        let path = selected.path.clone();
         self.document_reload_pending = false;
-        self.document_reading = true;
-        let identity = self.current_identity(card, selected.path.clone());
+        self.document_read_starts();
+        let identity = self.current_identity(card, path);
         let retained_source = match &self.document {
             DocumentState::Editable(document)
             | DocumentState::Loading {

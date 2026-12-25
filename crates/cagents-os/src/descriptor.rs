@@ -468,6 +468,21 @@ pub fn accept(listener: &UnixListener) -> io::Result<(UnixStream, SocketAddr)> {
     Ok((stream, address))
 }
 
+/// Whether the process or system is out of descriptors or memory for the
+/// moment, which says nothing about what was asked for.
+pub fn is_shortage(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+    )
+}
+
+/// Accept errors that pass on their own: a shortage, or a client that gave up
+/// while queued. The listener can stay readable, so pause before trying again.
+pub fn transient_accept_error(error: &io::Error) -> bool {
+    is_shortage(error) || error.raw_os_error() == Some(libc::ECONNABORTED)
+}
+
 /// Darwin refuses every socket option, timeouts included, with `EINVAL` once
 /// both directions of a stream are shut down, even while the peer's last
 /// reply is still buffered. A daemon that answers and then closes would make

@@ -369,20 +369,11 @@ mod tests {
     fn a_reading_that_never_finishes_is_ended() {
         let directory = tempfile::tempdir().unwrap();
         let omp = directory.path().join("omp");
-        // A parallel test's fork can hold this process's writer open while
-        // the script runs, which fails with ETXTBSY; a short-lived shell owns
-        // the only one.
-        let installed = Command::new("/bin/sh")
-            .args([
-                "-c",
-                r#"umask 022; printf '%s' "$2" > "$1" && chmod 755 "$1""#,
-                "install",
-            ])
-            .arg(&omp)
-            .arg("#!/bin/sh\nsleep 600 &\necho $! >\"$0.pid\"\nexit 0\n")
-            .status()
-            .unwrap();
-        assert!(installed.success());
+        crate::test_fixture::write_script(
+            &omp,
+            "#!/bin/sh\nsleep 600 &\necho $! >\"$0.pid\"\nexit 0\n",
+        )
+        .unwrap();
         let launch = LaunchRecipe {
             program: omp.to_string_lossy().into_owned(),
             arguments: Vec::new(),

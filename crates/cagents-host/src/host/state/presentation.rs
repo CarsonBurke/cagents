@@ -2,6 +2,16 @@
 use super::*;
 use crate::terminal::{LastAgentHint, ViewportAnchor};
 
+/// A terminal's directory, its conversation's name, its own title, and who
+/// runs it.
+type HostedTerminal = (
+    TerminalId,
+    PathBuf,
+    Option<String>,
+    Option<String>,
+    TerminalHandle,
+);
+
 #[derive(Default)]
 pub(super) struct Viewport {
     pub epoch: u64,
@@ -80,6 +90,8 @@ pub(in crate::host) struct PresentationWorker {
     /// Whether this terminal is a managed agent's console, excluded from
     /// directory listings to avoid presenting the same conversation twice.
     pub(in crate::host) is_console_agent: bool,
+    /// What agents typed in that console, which isn't the person's.
+    typing: crate::host::agent_execution::console_operator::Typing,
     /// Whether explicit closure has fenced attention alerts for this worker.
     /// Lives on the worker record so fence storage follows record lifetime.
     pub(in crate::host) notification_closed: bool,
@@ -197,10 +209,38 @@ impl SharedPresentation {
                 display_title: record.display_title.clone(),
                 is_console_agent: crate::agent_execution::console_agent(&record.session.launch)
                     .is_some(),
+                typing: crate::host::agent_execution::console_operator::Typing::starting(
+                    record.handle.was_adopted(),
+                ),
                 notification_closed: false,
                 watermark: 0,
             },
         );
+    }
+
+    /// Whether the terminal `id` is an agent's console.
+    pub(in crate::host) fn is_console(&self, id: TerminalId) -> bool {
+        self.lock()
+            .workers
+            .get(&id)
+            .is_some_and(|worker| worker.is_console_agent)
+    }
+
+    /// Runs `with` on the agent's console `id`, if it is one, and what agents
+    /// typed there.
+    pub(in crate::host) fn with_console<R>(
+        &self,
+        id: TerminalId,
+        with: impl FnOnce(
+            &TerminalHandle,
+            &mut crate::host::agent_execution::console_operator::Typing,
+        ) -> R,
+    ) -> Option<R> {
+        self.lock()
+            .workers
+            .get_mut(&id)
+            .filter(|worker| worker.is_console_agent)
+            .map(|worker| with(&worker.handle, &mut worker.typing))
     }
 
     /// Mirrors the terminal's changed resume hint. `None` says that no agent
@@ -362,18 +402,24 @@ impl SharedPresentation {
     pub(in crate::host) fn hosted_terminals(
         &self,
         exclude_chats: &std::collections::HashSet<TerminalId>,
-    ) -> Vec<(
-        TerminalId,
-        PathBuf,
-        Option<String>,
-        Option<String>,
-        TerminalHandle,
-    )> {
-        let inner = self.lock();
-        inner
+    ) -> Vec<HostedTerminal> {
+        self.terminals_where(|id, worker| !exclude_chats.contains(id) && !worker.is_console_agent)
+    }
+
+    /// Captures the metadata of every terminal, also of one that shows a chat
+    /// or is an agent's console, which the directory leaves out.
+    pub(in crate::host) fn every_terminal(&self) -> Vec<HostedTerminal> {
+        self.terminals_where(|_, _| true)
+    }
+
+    fn terminals_where(
+        &self,
+        wanted: impl Fn(&TerminalId, &PresentationWorker) -> bool,
+    ) -> Vec<HostedTerminal> {
+        self.lock()
             .workers
             .iter()
-            .filter(|(id, worker)| !exclude_chats.contains(id) && !worker.is_console_agent)
+            .filter(|(id, worker)| wanted(id, worker))
             .map(|(&id, worker)| {
                 (
                     id,
@@ -687,6 +733,12 @@ impl SharedPresentation {
     ) -> Result<(), ProtocolError> {
         self.lock()
             .scroll_client(&self.proof, &self.watchers, client, id, scroll)
+    }
+
+    /// Brings `client`'s view back to the bottom, where its paste went.
+    pub(in crate::host) fn return_to_bottom(&self, client: ClientId, id: TerminalId) {
+        self.lock()
+            .return_to_bottom(&self.proof, &self.watchers, client, id);
     }
 
     pub(in crate::host) fn resize_client(
@@ -1122,6 +1174,26 @@ impl PresentationState {
         self.viewport_changed(client, id, generation);
         self.notify_viewport(proof, watchers, client, id);
         Ok(())
+    }
+
+    fn return_to_bottom(
+        &mut self,
+        proof: &Arc<HostSessionProof>,
+        watchers: &watchers::SharedWatchers,
+        client: ClientId,
+        id: TerminalId,
+    ) {
+        if self
+            .subscriptions
+            .viewports
+            .get(&(client, id))
+            .is_some_and(|view| view.scrolled().is_some())
+        {
+            let bottom = crate::terminal::ipc::TerminalScroll::Bottom;
+            // Only a terminal that ended meanwhile refuses this, and it has no
+            // view left to move.
+            let _ = self.scroll_client(proof, watchers, client, id, bottom);
+        }
     }
 
     fn resize_client(
@@ -1896,6 +1968,45 @@ mod tests {
         assert_eq!(unchanged, bottom);
         handle.shutdown().unwrap();
     }
+    /// A paste goes to the prompt, so a view left up in the history would hide
+    /// it, and the person pastes again.
+    #[test]
+    fn a_paste_returns_only_the_pasting_client_to_the_prompt() {
+        use crate::terminal::{
+            PasteOrigin,
+            ipc::{ClientRequest, TerminalScroll},
+        };
+
+        let (host, handle, id, _dir) = fixture();
+        let paste = |text: &str| {
+            crate::host::client::process_request(
+                &host,
+                1,
+                ClientRequest::Paste {
+                    terminal_id: id,
+                    text: text.into(),
+                    origin: PasteOrigin::Clipboard,
+                },
+            )
+            .unwrap();
+        };
+        for client in [1, 2] {
+            host.lock()
+                .unwrap()
+                .scroll_client(client, id, TerminalScroll::Top)
+                .unwrap();
+        }
+        let scroll = |client| snapshot(&host, client, id, 0).unwrap().unwrap().scroll;
+
+        paste("");
+        assert_eq!(scroll(1).offset, 0, "nothing was pasted");
+        paste("typed for me");
+        let pasted = scroll(1);
+        assert!(pasted.max_offset() > 0);
+        assert_eq!(pasted.offset, pasted.max_offset());
+        assert_eq!(scroll(2).offset, 0, "another window keeps its place");
+        handle.shutdown().unwrap();
+    }
     #[test]
     fn scrolling_back_down_to_the_bottom_resumes_following_output() {
         use crate::terminal::ipc::TerminalScroll;
@@ -1985,13 +2096,18 @@ mod tests {
         handle.input(b"more\n".to_vec()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            if handle.snapshot().lines.iter().any(|row| {
-                row.cells
-                    .iter()
-                    .map(|cell| cell.text.as_str())
-                    .collect::<String>()
-                    .contains("ROW-105")
-            }) {
+            let shown = handle.snapshot();
+            // The worker stores a screen just before its generation, which is
+            // what a client's read goes by.
+            if handle.generation() >= shown.generation
+                && shown.lines.iter().any(|row| {
+                    row.cells
+                        .iter()
+                        .map(|cell| cell.text.as_str())
+                        .collect::<String>()
+                        .contains("ROW-105")
+                })
+            {
                 break;
             }
             assert!(Instant::now() < deadline, "the shell never replied");

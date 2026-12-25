@@ -19,6 +19,9 @@ import androidx.navigation3.runtime.NavBackStack
 import androidx.navigation3.runtime.NavKey
 import androidx.navigation3.runtime.rememberNavBackStack
 import dev.cagents.mobile.client.ChannelPlace
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.serialization.Serializable
 
 /** The app's four places, in the order the navigation bar lists them. */
@@ -124,7 +127,14 @@ data class WorkItemRoute(
     override val computer: String = "",
     val item: String,
     val from: Destination = Destination.Work,
-) : ComputerKey
+    /** Opened from a list, whose other items are a swipe away; see [AppViewModel.reading]. */
+    val listed: Boolean = false,
+) : ComputerKey {
+    val place: WorkPlace get() = WorkPlace(computer, item)
+}
+
+/** One branch or pull request, by the computer it is read on. */
+data class WorkPlace(val computer: String, val item: String)
 
 /**
  * Pairing with a computer: scanning its code, or confirming one another app
@@ -154,10 +164,16 @@ class Navigator(
 
     val top: NavKey get() = stacks.getValue(destination).last()
 
-    /** Shows [destination]; choosing the one already showing goes back to its top. */
+    private val _topAsked = MutableSharedFlow<Destination>(extraBufferCapacity = 1)
+
+    /** Each destination chosen while its list already showed alone, which is asked to scroll to its start. */
+    val topAsked: SharedFlow<Destination> = _topAsked.asSharedFlow()
+
+    /** Shows [destination]; choosing the one already showing goes back to its list, and from there to the list's start. */
     fun select(destination: Destination) {
         if (destination == current.value) {
             val stack = stacks.getValue(destination)
+            if (stack.size == 1) _topAsked.tryEmit(destination)
             while (stack.size > 1) stack.removeAt(stack.lastIndex)
         }
         current.value = destination
@@ -209,16 +225,23 @@ class Navigator(
 
     /**
      * Opens the work [item] on [computer]: from the list, in place of another item; from a
-     * conversation that made it, over it, so Back returns to the conversation.
+     * conversation that made it, over it, so Back returns to the conversation. [listed], the
+     * rest of the list is a swipe away.
      */
-    fun openWork(computer: String, item: String) {
+    fun openWork(computer: String, item: String, listed: Boolean = false) {
         val stack = stacks.getValue(destination)
-        val route = WorkItemRoute(computer, item, destination)
+        val route = WorkItemRoute(computer, item, destination, listed)
         if (stack.last() == route) return
         // Opened again from the conversation it leads to, it is gone back to.
-        val already = stack.indexOf(route)
+        val already = stack.indexOfFirst { it is WorkItemRoute && it.place == route.place && (it.listed || !listed) }
+        // The list has one page, which shows another of it: also from the chat of an agent on the last one.
+        val page = if (listed) stack.indexOfFirst { it is WorkItemRoute && it.listed } else -1
         when {
             already >= 0 -> while (stack.lastIndex > already) stack.removeAt(stack.lastIndex)
+            page >= 0 -> {
+                while (stack.lastIndex > page) stack.removeAt(stack.lastIndex)
+                stack[page] = route
+            }
             stack.last() is WorkItemRoute -> stack[stack.lastIndex] = route
             else -> stack.add(route)
         }
@@ -243,6 +266,14 @@ class Navigator(
         val index = stack.indexOfLast { it is ChannelRoute && it.computer == computer && it.place == place }
         val route = stack.getOrNull(index) as? ChannelRoute ?: return
         if (route.shown != session) stack[index] = route.copy(shown = session)
+    }
+
+    /** Notes that the page opened from [from]'s list now shows [place], swiped to. Not an ask, as [showTab]. */
+    fun showWork(from: Destination, place: WorkPlace) {
+        val stack = stacks.getValue(from)
+        val index = stack.indexOfLast { it is WorkItemRoute && it.listed }
+        val route = stack.getOrNull(index) as? WorkItemRoute ?: return
+        if (route.place != place) stack[index] = route.copy(computer = place.computer, item = place.item)
     }
 
     fun back() {

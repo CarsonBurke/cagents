@@ -338,7 +338,7 @@ fn existing_checkout_offered(meanwhile: impl FnOnce(&mut Cagents, CardId)) -> Op
 }
 
 /// The existing-checkout offer's dismissal and committing action in
-/// `card`, and Check out pull request, which asks it.
+/// `card`, and the header's menu, whose Check out pull request asks it.
 fn existing_checkout_ids(app: &Cagents, card: CardId) -> (widget::Id, widget::Id, widget::Id) {
     let Some(CardRuntime::PullRequests(pane)) = app.cards.get(&card) else {
         panic!("a pull request pane");
@@ -350,6 +350,18 @@ fn stop_working_chat() -> Opened {
     let mut app = tests::context_inspector_test_app(false);
     let card = chat_ui::tests::working_chat(&mut app, "working");
     let opening = app.update(Message::EndCard(card));
+    opened(
+        app,
+        opening,
+        id("dialog.chat-close.cancel"),
+        id("dialog.chat-close.confirm"),
+    )
+}
+
+fn switch_working_chat() -> Opened {
+    let mut app = tests::context_inspector_test_app(false);
+    let card = chat_ui::tests::working_chat(&mut app, "working");
+    let opening = app.update(Message::ChatUi(chat_ui::Action::Switch(card)));
     opened(
         app,
         opening,
@@ -573,6 +585,7 @@ fn paste_multiple_lines() -> Opened {
 fn open(question: Question) -> Opened {
     match question {
         Question::StopWorkingChat => stop_working_chat(),
+        Question::SwitchWorkingChat => switch_working_chat(),
         Question::StopSendingFirstMessage => stop_first_message(),
         Question::DiscardUnsentMessage => discard_unsent_message(),
         Question::CloseActiveTerminal => terminal_close(terminal_close::CloseOutcome::Active),
@@ -1117,7 +1130,7 @@ fn takes_nothing(task: Task<Message>) -> bool {
 }
 
 /// Preparing goes to GitHub and Git before the offer arrives, so it takes
-/// the keyboard only from Check out pull request, which asked, or from
+/// the keyboard only from the menu Check out pull request is in, or from
 /// nowhere: a control the person moved to in the meantime keeps it.
 #[test]
 fn an_existing_checkout_offer_leaves_a_control_the_person_moved_to() {
@@ -1140,7 +1153,7 @@ fn an_existing_checkout_offer_leaves_a_control_the_person_moved_to() {
     assert_eq!(
         tests::focused(&app, focus(&checkout)),
         Some(checkout.clone()),
-        "Check out pull request is drawn beside the offer"
+        "the menu that asked is drawn beside the offer"
     );
     assert_eq!(
         tests::focused(&app, focus(&checkout).chain(opening)),

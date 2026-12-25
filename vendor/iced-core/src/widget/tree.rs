@@ -396,6 +396,16 @@ impl Tree {
             }
         }
         if tag_match {
+            // Another widget with the same custom ID can have taken this
+            // one's state, as repeated IDs do in a release build. Start it
+            // afresh: diffing it without state would end the application.
+            if matches!(self.state, State::None)
+                && self.tag != Tag::stateless()
+                && let state @ State::Some(_) = borrowed.state()
+            {
+                self.state = state;
+                self.children = borrowed.children();
+            }
             borrowed.diff(self);
         } else {
             *self = Self::new(borrowed);

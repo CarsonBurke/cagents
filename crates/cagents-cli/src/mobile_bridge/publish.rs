@@ -23,7 +23,7 @@ use cagents::{
     control::{ControlClient, ControlError},
     digest::hex,
     github::{
-        CreatePullRequestRequest, GitHubAvailability, PullRequestCreationOutcome,
+        CreatePullRequestRequest, CreationRefusal, GitHubAvailability, PullRequestCreationOutcome,
         remote_repository_key,
     },
     repository::{
@@ -1106,8 +1106,15 @@ impl<R: Repository + Change> Steps<'_, R> {
                 text: format!("Opened pull request #{}.", key.number),
                 url: Some(url.into()),
             }),
-            PullRequestCreationOutcome::NotCreated { failure } => {
-                Err(refused(failure.reported_detail()))
+            PullRequestCreationOutcome::NotCreated { failure, .. } => {
+                Err(refused(match CreationRefusal::of(&failure) {
+                    // gh puts the link on a line of its own, which the detail
+                    // leaves out.
+                    Some(CreationRefusal::AlreadyOpen { url: Some(url) }) => {
+                        format!("This branch already has an open pull request: {url}")
+                    }
+                    _ => failure.reported_detail(),
+                }))
             }
             PullRequestCreationOutcome::OutcomeUnknown { failure } => {
                 Err(unsure(OPENED, &failure.reported_detail()))

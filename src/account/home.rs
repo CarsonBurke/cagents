@@ -15,13 +15,17 @@
 //! authors is therefore linked from the system home into each new managed
 //! home ([`shared_entries`]); everything else - the login above all, but also
 //! history, caches and per-account state - stays the account's own. Claude
-//! settings and user MCP definitions are seeded as independent copies.
+//! settings and user MCP definitions are seeded as independent copies, the
+//! settings without what would charge the account's work elsewhere
+//! ([`super::claude_settings`]).
 //!
 //! An entry is only on the list once the CLI has been seen to keep the link:
 //!
 //! - Codex writes `config.toml` through a link (verified with `codex features
 //!   enable` on codex-cli 0.155.1: the link stayed and its target changed),
-//!   so an account's configuration edits land in the reader's one file.
+//!   so an account's configuration edits land in the reader's one file. Where
+//!   that file names another model provider or address, a new account gets a
+//!   copy without it instead ([`super::codex_settings`]).
 //! - Claude Code 2.1.280 refuses to write its settings through a link (its
 //!   atomic writer opens the destination with `O_NOFOLLOW` and does not fall
 //!   back), so `settings.json` is *not* linked: a linked copy would make every
@@ -61,6 +65,8 @@ pub use creation::NewHomeCreationReceipt;
 #[cfg(any(test, feature = "test-support"))]
 pub const REMOVING_PREFIX: &str = ".removing-";
 const CONFIG_LIMIT: u64 = 8 * 1024 * 1024;
+/// Claude's own file of user-scoped state, MCP servers among it.
+const CLAUDE_GLOBAL_FILE: &str = ".claude.json";
 
 /// The daemon declined to enroll a new home before anything was written
 /// into it. Creation withdraws the empty directory it just made and returns
@@ -181,7 +187,27 @@ impl Homes {
     pub fn mark_released(&self, provider: Provider, key: Uuid) -> io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
 
-        crate::secure_file::prepare_private_directory(&self.provider_directory(provider))?;
+        self.mark_released_with_sync(provider, key, |file, directory| {
+            file.sync_all()?;
+            fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(directory)?
+                .sync_all()
+        })
+    }
+
+    #[cfg(any(feature = "host", test))]
+    fn mark_released_with_sync(
+        &self,
+        provider: Provider,
+        key: Uuid,
+        sync: impl FnOnce(&fs::File, &Path) -> io::Result<()>,
+    ) -> io::Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let directory = self.provider_directory(provider);
+        crate::secure_file::prepare_private_directory(&directory)?;
         let marker = self.released_marker(provider, key);
         match fs::OpenOptions::new()
             .write(true)
@@ -190,16 +216,25 @@ impl Homes {
             .mode(0o600)
             .open(&marker)
         {
-            Ok(_) => Ok(()),
+            Ok(file) => sync(&file, &directory),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                if fs::symlink_metadata(&marker)?.is_file() {
-                    Ok(())
-                } else {
-                    Err(io::Error::new(
+                if !fs::symlink_metadata(&marker)?.is_file() {
+                    return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "expected a regular released-home marker",
-                    ))
+                    ));
                 }
+                let file = fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+                    .open(&marker)?;
+                if !file.metadata()?.is_file() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "expected a regular released-home marker",
+                    ));
+                }
+                sync(&file, &directory)
             }
             Err(error) => Err(error),
         }
@@ -261,7 +296,8 @@ impl Homes {
     /// logins and histories. Only directories named exactly by a key are
     /// candidates: a parked removal (`.removing-<key>`) is on its way out,
     /// and anything else in the directory is not a home cagents made. A home
-    /// with a released-sign-in marker (`.released-<key>`) is not offered.
+    /// whose sign-in was released (in `registry` or by a `.released-<key>`
+    /// marker) is not offered.
     #[cfg(any(feature = "host", test))]
     pub fn unregistered(
         &self,
@@ -289,8 +325,7 @@ impl Homes {
                 // `parse_str` also accepts braced, simple and URN spellings,
                 // which are not the name cagents gives a home.
                 if entry.path() != self.path(provider, key)
-                    || self.is_released(provider, key)
-                    || !self.is_unregistered(registry, provider, key)
+                    || !self.is_restorable(registry, provider, key)
                 {
                     continue;
                 }
@@ -361,6 +396,9 @@ impl Homes {
         codex_config: CodexConfig,
         initialize: impl FnOnce(&NewHomeCreationReceipt) -> io::Result<()>,
     ) -> io::Result<(Uuid, PathBuf)> {
+        // Settings that can't be copied refuse the account before it has a
+        // home, so trying again doesn't leave one behind each time.
+        let seed = Seed::read(provider, system_home, codex_config)?;
         let parent = self.provider_directory(provider);
         crate::secure_file::prepare_private_directory(&self.root)?;
         crate::secure_file::prepare_private_directory(&parent)?;
@@ -383,20 +421,13 @@ impl Homes {
             ));
         }
         if let Some(system_home) = system_home {
-            let seeded = match provider {
-                Provider::Claude => seed_claude(system_home, &path),
-                Provider::Codex if codex_config == CodexConfig::Copy => {
-                    copy_configuration(&system_home.join("config.toml"), &path.join("config.toml"))
-                }
-                _ => Ok(()),
-            };
-            if let Err(error) = seeded {
-                return Err(io::Error::other(format!(
+            seed.write(&path).map_err(|error| {
+                io::Error::other(format!(
                     "{error}; the new home was retained at {} for recovery",
                     path.display()
-                )));
-            }
-            link_shared(provider, system_home, &path, codex_config);
+                ))
+            })?;
+            link_shared(provider, system_home, &path, seed.codex_config);
         }
         created.revalidate()?;
         #[cfg(feature = "host")]
@@ -498,7 +529,7 @@ fn open_configuration(path: &Path) -> io::Result<Option<fs::File>> {
     Ok(Some(file))
 }
 
-fn read_configuration(path: &Path) -> io::Result<Option<Vec<u8>>> {
+pub(super) fn read_configuration(path: &Path) -> io::Result<Option<Vec<u8>>> {
     let Some(file) = open_configuration(path)? else {
         return Ok(None);
     };
@@ -523,37 +554,163 @@ fn write_configuration(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)
 }
 
-fn copy_configuration(source: &Path, destination: &Path) -> io::Result<()> {
-    if let Some(bytes) = read_configuration(source)? {
-        write_configuration(destination, &bytes)?;
-    }
-    Ok(())
+/// The settings a new home starts with, read and checked before it is made.
+struct Seed {
+    /// Each file's name in the home, with what it holds.
+    files: Vec<(&'static str, Vec<u8>)>,
+    /// Whether a Codex home links the reader's own settings.
+    codex_config: CodexConfig,
 }
 
-fn seed_claude(system_home: &Path, home: &Path) -> io::Result<()> {
-    copy_configuration(
-        &system_home.join("settings.json"),
-        &home.join("settings.json"),
-    )?;
+impl Seed {
+    fn read(
+        provider: Provider,
+        system_home: Option<&Path>,
+        codex_config: CodexConfig,
+    ) -> io::Result<Self> {
+        match (provider, system_home) {
+            (Provider::Claude, Some(system)) => Ok(Self {
+                files: claude_files(system)?,
+                codex_config,
+            }),
+            (Provider::Codex, Some(system)) => Self::codex(system, codex_config),
+            _ => Ok(Self {
+                files: Vec::new(),
+                codex_config,
+            }),
+        }
+    }
+
+    /// A new Codex home has its own settings where the reader asked for that,
+    /// or where the shared ones would take its work off its login.
+    fn codex(system_home: &Path, codex_config: CodexConfig) -> io::Result<Self> {
+        use super::codex_settings::{FILE, for_new_account, redirects};
+        let settings = read_settings(&system_home.join(FILE), "Codex's config.toml")?;
+        let shared = codex_config == CodexConfig::Shared
+            && match &settings {
+                Some(bytes) => !redirects(bytes)?,
+                None => true,
+            };
+        if shared {
+            return Ok(Self {
+                files: Vec::new(),
+                codex_config: CodexConfig::Shared,
+            });
+        }
+        Ok(Self {
+            files: match settings {
+                Some(bytes) => vec![(FILE, for_new_account(bytes)?)],
+                None => Vec::new(),
+            },
+            codex_config: CodexConfig::Copy,
+        })
+    }
+
+    fn write(&self, home: &Path) -> io::Result<()> {
+        for (name, bytes) in &self.files {
+            write_configuration(&home.join(name), bytes)?;
+        }
+        Ok(())
+    }
+}
+
+/// [`read_configuration`], with an error that says which file it is about.
+fn read_settings(path: &Path, file: &str) -> io::Result<Option<Vec<u8>>> {
+    read_configuration(path).map_err(unreadable(file))
+}
+
+fn unreadable(file: &str) -> impl Fn(io::Error) -> io::Error {
+    move |error| io::Error::new(error.kind(), format!("{file} can't be read: {error}"))
+}
+
+/// The settings file that kept an account from being added and that the reader
+/// has to correct first, told from the `error` of that, which a device sends as
+/// text alone.
+pub fn settings_to_correct(error: &str) -> Option<&'static str> {
+    [
+        ("Claude's settings.json", "settings.json"),
+        ("Claude's .claude.json", CLAUDE_GLOBAL_FILE),
+        ("Codex's config.toml", "config.toml"),
+    ]
+    .into_iter()
+    .find(|(named, _)| {
+        ["can't be read", "is not valid"]
+            .iter()
+            .any(|fault| error.contains(&format!("{named} {fault}")))
+    })
+    .map(|(_, file)| file)
+}
+
+/// The names of the settings that decide who pays or where requests go, which
+/// `system_home` has and the new account at `home` was made without. Reads
+/// their files, so never on the interface thread.
+pub fn left_out(provider: Provider, system_home: Option<&Path>, home: &Path) -> Vec<&'static str> {
+    match (provider, system_home) {
+        (Provider::Claude, Some(system)) => super::claude_settings::left_out(system, home),
+        (Provider::Codex, Some(system)) => super::codex_settings::left_out(system, home),
+        _ => Vec::new(),
+    }
+}
+
+/// What kinds of setting `names`, from [`left_out`], are, as they read in a
+/// sentence: "an API key and a gateway address".
+pub fn kinds_left_out(names: &[String]) -> String {
+    let mut kinds: Vec<&str> = Vec::new();
+    for name in names {
+        let kind = match name.as_str() {
+            "ANTHROPIC_API_KEY" | "apiKeyHelper" => "an API key",
+            "ANTHROPIC_AUTH_TOKEN" => "an access token",
+            "ANTHROPIC_BASE_URL"
+            | "openai_base_url"
+            | "chatgpt_base_url"
+            | "forceLoginGatewayUrl" => "a gateway address",
+            "forceLoginMethod" | "forced_login_method" => "a required sign-in method",
+            "forceLoginOrgUUID" => "a required organization",
+            "ANTHROPIC_CUSTOM_HEADERS" | "customHeadersHelper" => "request headers",
+            "model_provider" | "model_providers" => "another model provider",
+            name if name.starts_with("CLAUDE_CODE_USE_") => "a cloud provider",
+            _ => "another sign-in",
+        };
+        if !kinds.contains(&kind) {
+            kinds.push(kind);
+        }
+    }
+    match kinds.as_slice() {
+        [] => String::new(),
+        [only] => (*only).to_owned(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    }
+}
+
+fn claude_files(system_home: &Path) -> io::Result<Vec<(&'static str, Vec<u8>)>> {
+    use super::claude_settings::{FILE, for_new_account};
+    let mut files = Vec::new();
+    if let Some(bytes) = read_settings(&system_home.join(FILE), "Claude's settings.json")? {
+        files.push((FILE, for_new_account(bytes)?));
+    }
     let global = claude_global_path(
         system_home,
         std::env::var_os("CLAUDE_CONFIG_DIR").is_some_and(|value| !value.is_empty()),
     );
-    seed_claude_mcp(&global, home)
+    if let Some(bytes) = claude_mcp(&global)? {
+        files.push((CLAUDE_GLOBAL_FILE, bytes));
+    }
+    Ok(files)
 }
 
 fn claude_global_path(system_home: &Path, overridden: bool) -> PathBuf {
     if overridden {
-        system_home.join(".claude.json")
+        system_home.join(CLAUDE_GLOBAL_FILE)
     } else {
         system_home
             .parent()
             .unwrap_or(system_home)
-            .join(".claude.json")
+            .join(CLAUDE_GLOBAL_FILE)
     }
 }
 
-fn seed_claude_mcp(source: &Path, home: &Path) -> io::Result<()> {
+/// The file of MCP servers a new home starts with, if `source` has any.
+fn claude_mcp(source: &Path) -> io::Result<Option<Vec<u8>>> {
     // Deserialize only user-scoped server definitions. Serde skips every
     // other field, including login and project trust state; none is copied.
     #[derive(serde::Deserialize, serde::Serialize)]
@@ -561,21 +718,23 @@ fn seed_claude_mcp(source: &Path, home: &Path) -> io::Result<()> {
         #[serde(rename = "mcpServers", default)]
         servers: serde_json::Map<String, serde_json::Value>,
     }
-    let Some(file) = open_configuration(source)? else {
-        return Ok(());
+    let Some(file) = open_configuration(source).map_err(unreadable("Claude's .claude.json"))?
+    else {
+        return Ok(None);
     };
     let servers: UserServers =
         serde_json::from_reader(io::BufReader::new(file.take(CONFIG_LIMIT + 1))).map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                "Claude user configuration is not valid JSON with an MCP server map",
+                "Claude's .claude.json is not valid JSON with an MCP server map",
             )
         })?;
-    if !servers.servers.is_empty() {
-        let bytes = serde_json::to_vec(&servers).map_err(io::Error::other)?;
-        write_configuration(&home.join(".claude.json"), &bytes)?;
+    if servers.servers.is_empty() {
+        return Ok(None);
     }
-    Ok(())
+    serde_json::to_vec(&servers)
+        .map(Some)
+        .map_err(io::Error::other)
 }
 
 /// Deletes a home that has been renamed aside, after checking it is still a
@@ -679,7 +838,11 @@ mod tests {
             include_str!("../../tests/fixtures/claude-user-config.json"),
         )
         .unwrap();
-        seed_claude_mcp(&source, &home).unwrap();
+        let seed = Seed {
+            files: vec![(CLAUDE_GLOBAL_FILE, claude_mcp(&source).unwrap().unwrap())],
+            codex_config: CodexConfig::Shared,
+        };
+        seed.write(&home).unwrap();
         let copied = fs::read_to_string(home.join(".claude.json")).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&copied).unwrap();
         assert_eq!(parsed.as_object().unwrap().len(), 1);
@@ -694,7 +857,7 @@ mod tests {
             0o600
         );
         assert!(
-            seed_claude_mcp(&source, &home).is_err(),
+            seed.write(&home).is_err(),
             "never overwrite an existing provider file"
         );
     }
@@ -812,9 +975,11 @@ mod tests {
             let source = system.join("config.toml");
             let destination = copied.join("config.toml");
             if remove_copy {
-                fs::write(&source, b"fixture original").unwrap();
+                fs::write(&source, b"model = \"original\"").unwrap();
             }
-            copy_configuration(&source, &destination).unwrap();
+            let seed = Seed::codex(&system, CodexConfig::Copy).unwrap();
+            assert_eq!(seed.codex_config, CodexConfig::Copy);
+            seed.write(&copied).unwrap();
             if remove_copy {
                 fs::remove_file(&destination).unwrap();
             } else {
@@ -832,12 +997,40 @@ mod tests {
     }
 
     #[test]
-    fn codex_copy_of_a_source_symlink_preserves_private_opaque_bytes() {
+    fn what_was_left_out_is_named_by_kind_once() {
+        let kinds = |names: &[&str]| {
+            kinds_left_out(
+                &names
+                    .iter()
+                    .map(|name| (*name).to_owned())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(kinds(&[]), "");
+        assert_eq!(kinds(&["ANTHROPIC_API_KEY", "apiKeyHelper"]), "an API key");
+        assert_eq!(
+            kinds(&[
+                "CLAUDE_CODE_USE_VERTEX",
+                "ANTHROPIC_PROFILE",
+                "ANTHROPIC_BASE_URL",
+                "forceLoginGatewayUrl"
+            ]),
+            "a cloud provider, another sign-in and a gateway address"
+        );
+        assert_eq!(kinds(&["forced_login_method"]), "a required sign-in method");
+        assert_eq!(
+            kinds(&["ANTHROPIC_CUSTOM_HEADERS", "customHeadersHelper"]),
+            "request headers"
+        );
+    }
+
+    #[test]
+    fn codex_copy_of_a_source_symlink_preserves_its_bytes_privately() {
         let directory = tempfile::tempdir().unwrap();
         let system = directory.path().join("system");
         fs::create_dir(&system).unwrap();
         let target = directory.path().join("source-config.toml");
-        let original = b"# opaque fixture\n\xff\x00\r\n";
+        let original = b"# why  \r\n\tmodel   =   'fixture'\r\n\r\n";
         fs::write(&target, original).unwrap();
         symlink(&target, system.join("config.toml")).unwrap();
         let homes = Homes::at(directory.path().join("accounts"));
@@ -855,28 +1048,61 @@ mod tests {
     }
 
     #[test]
-    fn invalid_mcp_source_does_not_write_partial_or_leak_its_contents() {
+    fn an_invalid_mcp_source_does_not_leak_its_contents() {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("source.json");
         fs::write(&source, r#"{"mcpServers":"private-fixture"}"#).unwrap();
-        let error = seed_claude_mcp(&source, directory.path()).unwrap_err();
+        let error = claude_mcp(&source).unwrap_err();
         assert!(!error.to_string().contains("private-fixture"));
-        assert!(!directory.path().join(".claude.json").exists());
+        assert_eq!(
+            settings_to_correct(&error.to_string()),
+            Some(".claude.json")
+        );
+        assert_eq!(settings_to_correct("disk full"), None);
     }
 
     #[test]
-    fn a_failed_seed_retains_the_unregistered_home_for_proved_recovery() {
+    fn settings_that_cannot_be_copied_leave_no_home() {
         let directory = tempfile::tempdir().unwrap();
         let system = directory.path().join("system");
         fs::create_dir_all(system.join("settings.json")).unwrap();
         let homes = Homes::at(directory.path().join("accounts"));
-        assert!(homes.create(Provider::Claude, Some(&system)).is_err());
-        assert_eq!(
-            fs::read_dir(directory.path().join("accounts/claude"))
-                .unwrap()
-                .count(),
-            1
-        );
+        for _ in 0..2 {
+            let error = homes.create(Provider::Claude, Some(&system)).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("Claude's settings.json can't be read"),
+                "{error}"
+            );
+            assert_eq!(
+                settings_to_correct(&error.to_string()),
+                Some("settings.json")
+            );
+        }
+        assert!(!directory.path().join("accounts").exists());
+    }
+
+    #[test]
+    fn a_seed_that_cannot_be_written_retains_the_home_for_proved_recovery() {
+        let directory = tempfile::tempdir().unwrap();
+        let system = directory.path().join("system");
+        fs::create_dir(&system).unwrap();
+        fs::write(system.join("settings.json"), "{}").unwrap();
+        let homes = Homes::at(directory.path().join("accounts"));
+        let key = Uuid::new_v4();
+        let home = homes.path(Provider::Claude, key);
+        let error = homes
+            .create_planned_with_config_initialized(
+                Provider::Claude,
+                key,
+                Some(&system),
+                CodexConfig::Shared,
+                |_| fs::write(home.join("settings.json"), "present"),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("retained at"), "{error}");
+        assert_eq!(fs::read(home.join("settings.json")).unwrap(), b"present");
     }
 
     #[test]
@@ -966,5 +1192,67 @@ mod tests {
         assert_eq!(fs::metadata(&unknown_home).unwrap().uid(), unsafe {
             libc::geteuid()
         });
+    }
+
+    #[test]
+    fn mark_released_syncs_marker_and_parent_directory_before_returning() {
+        let directory = tempfile::tempdir().unwrap();
+        let homes = Homes::at(directory.path().join("accounts"));
+        let key = Uuid::new_v4();
+        let mut synced_parent = None;
+        homes
+            .mark_released_with_sync(Provider::Claude, key, |file, parent| {
+                file.sync_all()?;
+                fs::File::open(parent)?.sync_all()?;
+                synced_parent = Some(parent.to_path_buf());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            synced_parent,
+            Some(directory.path().join("accounts/claude"))
+        );
+        assert!(homes.is_released(Provider::Claude, key));
+
+        let direct_key = Uuid::new_v4();
+        homes.mark_released(Provider::Codex, direct_key).unwrap();
+        homes.mark_released(Provider::Codex, direct_key).unwrap();
+        assert!(homes.is_released(Provider::Codex, direct_key));
+
+        let failed_key = Uuid::new_v4();
+        let error = homes
+            .mark_released_with_sync(Provider::Claude, failed_key, |_, _| {
+                Err(io::Error::other("injected sync failure"))
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("injected sync failure"));
+
+        // Retrying after a sync failure hits AlreadyExists, reopens the regular
+        // marker, and must still invoke sync and propagate errors.
+        let retry_error = homes
+            .mark_released_with_sync(Provider::Claude, failed_key, |_, _| {
+                Err(io::Error::other("injected retry sync failure"))
+            })
+            .unwrap_err();
+        assert!(
+            retry_error
+                .to_string()
+                .contains("injected retry sync failure")
+        );
+
+        let mut retried_parent = None;
+        homes
+            .mark_released_with_sync(Provider::Claude, failed_key, |file, parent| {
+                file.sync_all()?;
+                fs::File::open(parent)?.sync_all()?;
+                retried_parent = Some(parent.to_path_buf());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            retried_parent,
+            Some(directory.path().join("accounts/claude"))
+        );
+        assert!(homes.is_released(Provider::Claude, failed_key));
     }
 }

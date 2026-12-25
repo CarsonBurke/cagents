@@ -709,6 +709,7 @@ pub(super) fn record_event_from(
             host.presentation()
                 .set_display_title(terminal_id, &record.handle, Some(clamped));
             agent_renamed = record.agent_terminal_title() != before.as_deref();
+            record.agent_titled = record.agent_provider.is_some();
         }
         if let WireTerminalEvent::ConversationTitleChanged { title } = &wire_event {
             if title.is_empty() {
@@ -741,9 +742,24 @@ pub(super) fn record_event_from(
             }
             _ => false,
         };
+        if matches!(
+            wire_event,
+            WireTerminalEvent::AgentActivityChanged { activity: Some(_) }
+        ) {
+            let process = record
+                .handle
+                .cached_agent_process()
+                .map(|process| process.identity());
+            // The same agent may be back from the background or a missed look.
+            if process.map_or(provider_changed, |_| process != record.last_agent) {
+                record.agent_titled = false;
+            }
+            record.last_agent = process.or(record.last_agent);
+        }
+        let agent_left = provider_changed && record.agent_provider.is_none();
         // Not an agent's arrival, nor a name withdrawn, as its arrival does
-        // to the last one's: the title still there may be the shell's. Nor a
-        // title under a name that stands, which could be read once it is gone.
+        // to the last one's: neither names anything. Nor a title under a name
+        // that stands, which could be read once it is gone.
         let named = match &wire_event {
             WireTerminalEvent::ConversationTitleChanged { title } => !title.is_empty(),
             _ => agent_renamed && record.conversation_title.is_none(),
@@ -753,16 +769,24 @@ pub(super) fn record_event_from(
             exit_code, signal, ..
         } = &wire_event
         {
+            let code = signal
+                .is_none()
+                .then(|| i32::try_from(*exit_code).ok())
+                .flatten();
+            let occurred_at_unix_ms = record
+                .handle
+                .completed_exit()
+                .filter(|completed| completed.code == code && completed.signal == *signal)
+                .map_or_else(unix_time_ms, |completed| completed.occurred_at_unix_ms);
             Some(TerminalExit {
-                code: signal
-                    .is_none()
-                    .then(|| i32::try_from(*exit_code).ok())
-                    .flatten(),
+                code,
                 signal: signal.clone(),
-                occurred_at_unix_ms: unix_time_ms(),
+                occurred_at_unix_ms,
             })
         } else if completed_without_status {
             record.handle.completed_without_status().cloned()
+        } else if completed && record.last_exit.is_none() {
+            record.handle.completed_exit().cloned()
         } else {
             None
         };
@@ -815,7 +839,10 @@ pub(super) fn record_event_from(
                 work.activity_changed(terminal_id);
             }
         }
-        if names_channel && let Some(titles) = state.services.channel_titles() {
+        // Another agent may name the channel once this one is gone.
+        if (names_channel || agent_left || root_ended)
+            && let Some(titles) = state.services.channel_titles()
+        {
             titles.offer(crate::host::workspace::titles::Target::Terminal(
                 terminal_id,
             ));

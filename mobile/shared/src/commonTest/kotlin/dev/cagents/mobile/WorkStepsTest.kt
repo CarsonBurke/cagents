@@ -4,16 +4,12 @@ import dev.cagents.mobile.client.ConnectionLost
 import dev.cagents.mobile.client.StepProblem
 import dev.cagents.mobile.client.WorkStep
 import dev.cagents.mobile.client.WorkSteps
-import dev.cagents.mobile.client.byNextStep
 import dev.cagents.mobile.client.steps
 import dev.cagents.mobile.client.takeStep
 import dev.cagents.mobile.protocol.BranchPush
 import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.CommitOffer
-import dev.cagents.mobile.protocol.NextStep
-import dev.cagents.mobile.protocol.NextStepGroup
 import dev.cagents.mobile.protocol.WorkDone
-import dev.cagents.mobile.protocol.WorkItem
 import dev.cagents.mobile.protocol.WorkNext
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
@@ -49,30 +45,5 @@ class WorkStepsTest {
         val lost: suspend () -> Nothing = { throw ConnectionLost("Lost.") }
         assertNull(take(lost, lost))
         assertEquals(WorkSteps(next = null, problem = problem("Lost.")), shown.last())
-    }
-
-    @Test
-    fun workIsShownByWhatComesNextAndWhatTheComputerDoesNotSayLast() {
-        fun item(id: String, group: NextStepGroup?) = WorkItem(id, nextStep = group?.let { NextStep(it) })
-        val grouped = byNextStep(
-            listOf(
-                item("draft", null),
-                item("going", NextStepGroup.UnderWay),
-                item("ready", NextStepGroup.ReadyToMerge),
-                item("later word", NextStepGroup.Unknown),
-                item("asks", NextStepGroup.NeedsYou),
-                item("fails", NextStepGroup.NeedsYou),
-            ),
-            { it },
-        )
-        assertEquals(
-            listOf(
-                NextStepGroup.NeedsYou to listOf("asks", "fails"),
-                NextStepGroup.ReadyToMerge to listOf("ready"),
-                NextStepGroup.UnderWay to listOf("going"),
-                NextStepGroup.Unknown to listOf("draft", "later word"),
-            ),
-            grouped.map { (group, items) -> group to items.map { it.id } },
-        )
     }
 }

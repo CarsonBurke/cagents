@@ -1009,7 +1009,10 @@ mod tests {
         assert_eq!(settled.phase, UpdatePhase::Complete);
         assert_eq!(
             settled.message,
-            "Update installed; saved windows reopened\nCurrent turns interrupted:\n  Interrupted conversation\n"
+            format!(
+                "Updated to cagents {}\nCurrent turns interrupted:\n  Interrupted conversation\n",
+                settled.version
+            )
         );
         assert_eq!(settled.in_flight[0].fate, Fate::Restarted);
         assert!(settled.in_flight[0].resumable());

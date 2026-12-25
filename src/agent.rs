@@ -18,11 +18,15 @@ pub use claude::transcript_exists as claude_transcript_exists;
 pub use claude::{
     TranscriptError as ClaudeTranscriptError, transcript_for_start as claude_transcript_for_start,
 };
-mod codex;
-#[cfg(feature = "host")]
-pub use codex::archived_rollout as codex_archived_rollout;
+pub mod codex;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub use codex::rollout as codex_rollout;
+#[cfg(feature = "host")]
+pub use codex::{
+    HistoryBase as CodexHistoryBase, RolloutHead as CodexRolloutHead,
+    archived_rollout as codex_archived_rollout, base_rollout as codex_base_rollout,
+    rollout_files as codex_rollout_files,
+};
 pub mod antigravity;
 #[cfg(feature = "host")]
 pub use antigravity::MODES as ANTIGRAVITY_MODES;
@@ -338,6 +342,9 @@ struct ProviderAdapter {
     /// Other executable names that run this provider, such as the launcher a
     /// wrapper script named `executable` execs.
     aliases: &'static [&'static str],
+    /// Whether this path is where a package keeps the provider's executable
+    /// under a name too general to go by alone.
+    packaged_program: fn(&Path) -> bool,
     label: &'static str,
     recognizes_script: fn(&Path) -> bool,
     /// Whether a launch whose first argument is this runs something other
@@ -582,19 +589,40 @@ impl Provider {
         }
     }
 
+    /// A variable that every command a session of this provider runs has, and
+    /// that the provider itself never has, whichever version of cagents
+    /// started it. That needs one that every version drops where it starts a
+    /// provider (see [`is_session_variable`]).
+    pub fn marks_its_commands_with(self) -> Option<&'static str> {
+        match self {
+            Self::Antigravity => Some("ANTIGRAVITY_CONVERSATION_ID"),
+            Self::Omp | Self::Claude | Self::Codex | Self::Muse => None,
+        }
+    }
+
     /// Every executable name this provider is recognised by, its own first.
     pub fn programs(self) -> impl Iterator<Item = &'static str> {
         let adapter = self.adapter();
         std::iter::once(adapter.executable).chain(adapter.aliases.iter().copied())
     }
 
-    /// Recognize an exact executable basename, not a shell command or JS wrapper.
+    /// Recognize an exact executable basename or a package's own executable,
+    /// not a shell command or JS wrapper.
     pub fn from_program(program: &str) -> Option<Self> {
-        let name = Path::new(program).file_name()?.to_str()?;
+        Self::from_executable(Path::new(program))
+    }
+
+    /// [`Self::from_program`] for a path the kernel names, which need not be
+    /// UTF-8 beyond its last part.
+    pub(crate) fn from_executable(path: &Path) -> Option<Self> {
+        let name = path.file_name()?.to_str()?;
         ADAPTERS
             .iter()
+            .find(|adapter| {
+                adapter.provider.programs().any(|program| program == name)
+                    || (adapter.packaged_program)(path)
+            })
             .map(|adapter| adapter.provider)
-            .find(|provider| provider.programs().any(|program| program == name))
     }
 
     /// The executable that runs one of this provider's subcommands, such as
@@ -731,7 +759,14 @@ impl Provider {
     /// Recognize only known foreground executable/JavaScript entrypoints.
     /// Options and identity still require recovery's separate exact validation.
     pub fn recognize_launch(launch: &LaunchRecipe) -> Option<Self> {
-        let (provider, arguments) = Self::launched(launch)?;
+        let (provider, mut arguments) = Self::launched(launch)?;
+        // cagents puts what a Codex server is told of a project first.
+        while provider == Self::Codex
+            && let [flag, _, rest @ ..] = arguments
+            && flag == "-c"
+        {
+            arguments = rest;
+        }
         if arguments
             .first()
             .is_some_and(|arg| (provider.adapter().background_command)(arg))
@@ -1400,6 +1435,13 @@ mod tests {
                 None
             );
         }
+        // A Codex server is told of a project before its command.
+        let told = ["-c", "projects={}", "app-server"];
+        assert_eq!(Provider::recognize_launch(&launch("codex", &told)), None);
+        assert_eq!(
+            Provider::recognize_launch(&launch("codex", &told[..2])),
+            Some(Provider::Codex)
+        );
         for recipe in [
             launch("sh", &["-c", "omp"]),
             launch("node", &["/tmp/cli.js", "claude"]),
@@ -1407,12 +1449,25 @@ mod tests {
             launch("omp", &["__omp_worker"]),
             launch("codex", &["exec"]),
             launch("claude", &["auth", "login"]),
+            launch("claude.exe", &[]),
+            launch("/opt/claude-code/bin/claude.exe", &[]),
+            launch(
+                "/opt/node_modules/@anthropic-ai/claude-code/bin/claude.exe",
+                &["auth", "login"],
+            ),
             launch("codex", &["login"]),
             launch("/usr/bin/codex", &["logout"]),
         ] {
             assert_eq!(Provider::recognize_launch(&recipe), None);
         }
         for (recipe, provider) in [
+            (
+                launch(
+                    "/opt/node_modules/@anthropic-ai/claude-code/bin/claude.exe",
+                    &["--resume", "id"],
+                ),
+                Provider::Claude,
+            ),
             (launch("agy", &[]), Provider::Antigravity),
             (
                 launch("/usr/local/bin/agy", &["--model", "x"]),

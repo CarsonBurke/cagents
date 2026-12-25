@@ -140,7 +140,7 @@ data class AttentionInbox(
          */
         fun stillDismissed(dismissed: Set<String>, sessions: List<Session>): Set<String> {
             val reported = problems(sessions)
-            val quiet = sessions.filter { it.activity != Activity.Working }.mapTo(HashSet()) { quietKey(it.id) }
+            val quiet = sessions.filterNot { it.atWork }.mapTo(HashSet()) { quietKey(it.id) }
             return dismissed.filterTo(HashSet()) { it in reported || it in quiet }
         }
 
@@ -226,7 +226,7 @@ data class AttentionInbox(
             val reported = outcomes.mapNotNullTo(HashSet()) { it.session?.id }
             // A problem the provider reported, such as a usage limit, with no notice for it.
             val problems = sessions
-                .filter { !it.failure.isNullOrBlank() && !it.exited && it.activity != Activity.Working }
+                .filter { !it.failure.isNullOrBlank() && !it.exited && !it.atWork }
                 .filter { it.id !in asking && it.id !in reported }
                 .mapNotNull { session ->
                     if (quietKey(session.id) in dismissed) return@mapNotNull null

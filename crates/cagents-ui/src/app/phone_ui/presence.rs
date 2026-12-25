@@ -91,6 +91,9 @@ pub(super) fn watch(source: &Source) -> impl Stream<Item = Action> + use<> {
     })
 }
 
+/// How long to wait before another try when nothing will say that one is due.
+const RETRY: Duration = Duration::from_secs(2);
+
 struct Stop {
     closed: AtomicBool,
     hangup: Mutex<Option<Hangup>>,
@@ -151,18 +154,28 @@ fn run(stop: &Stop, mut canceled: &UnixStream, counts: &watch::Sender<usize>) {
         publish(counts, 0);
         return;
     };
+    follow(&paths, stop, canceled, counts);
+}
 
+/// Publishes the count of whichever daemon serves `paths` until stopped.
+fn follow(paths: &RuntimePaths, stop: &Stop, canceled: &UnixStream, counts: &watch::Sender<usize>) {
     while !stop.is_closed() {
         let (mut client, count) = match connect(&paths.socket, stop) {
             Ok(client) => client,
             Err(_) => {
                 publish(counts, 0);
-                match wait_for_daemon(&paths, stop, canceled) {
+                match wait_for_daemon(paths, stop, canceled) {
                     Ok(Some(client)) => client,
                     Ok(None) => return,
                     Err(error) => {
+                        // The runtime directory may not exist yet, or the
+                        // system may be out of watches for now.
                         tracing::debug!(%error, "could not watch for the local background service socket");
-                        return;
+                        let canceled = [canceled.as_raw_fd(), -1, -1];
+                        if wait_for_socket_edge(canceled, Some(RETRY)).is_err() {
+                            return;
+                        }
+                        continue;
                     }
                 }
             }
@@ -236,7 +249,6 @@ fn wait_for_daemon(
 }
 
 fn reconnect_delay(error: &ControlError, paths: &RuntimePaths) -> Option<Duration> {
-    const RETRY: Duration = Duration::from_secs(2);
     match error {
         // bind publishes the path before listen, which emits no edge.
         // A starting daemon holds the lease even if it pauses there.
@@ -375,6 +387,127 @@ mod tests {
         }
     }
 
+    /// Without a runtime directory there is nothing to watch, as before the
+    /// first background service since a restart.
+    #[test]
+    fn a_runtime_directory_made_later_is_still_followed() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = root.path().join("run");
+        let directory = runtime.join("instance");
+        let paths = RuntimePaths {
+            socket: directory.join("daemon.sock"),
+            lock: runtime.join("daemon.lock"),
+            directory: directory.clone(),
+        };
+        let socket = paths.socket.clone();
+        let (wake, canceled) = UnixStream::pair().unwrap();
+        let stop = Arc::new(Stop {
+            closed: AtomicBool::new(false),
+            hangup: Mutex::new(None),
+        });
+        let cancel = CancelOnDrop {
+            stop: stop.clone(),
+            wake,
+        };
+        let (counts, mut shown) = watch::channel(1);
+        let worker = thread::spawn(move || follow(&paths, &stop, &canceled, &counts));
+        let budget = Duration::from_secs(5);
+        let until = |shown: &mut watch::Receiver<usize>, count| {
+            let deadline = std::time::Instant::now() + budget;
+            while *shown.borrow_and_update() != count {
+                assert!(std::time::Instant::now() < deadline, "no count of {count}");
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        until(&mut shown, 0);
+        // Past the watch that finds no directory.
+        thread::sleep(Duration::from_millis(200));
+        assert!(!worker.is_finished());
+
+        std::fs::create_dir_all(&directory).unwrap();
+        let daemon = UnixListener::bind(&socket).unwrap();
+        let mut wire = accept_within(&daemon, budget);
+        serve_count(&mut wire, 2);
+        until(&mut shown, 2);
+        drop(cancel);
+        worker.join().unwrap();
+    }
+
+    fn accept_within(daemon: &UnixListener, budget: Duration) -> UnixStream {
+        daemon.set_nonblocking(true).unwrap();
+        wait_for_socket_edge([daemon.as_raw_fd(), -1, -1], Some(budget)).unwrap();
+        let (stream, _) = daemon.accept().unwrap();
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(budget)).unwrap();
+        stream.set_write_timeout(Some(budget)).unwrap();
+        stream
+    }
+
+    fn proof() -> HostSessionProof {
+        HostSessionProof {
+            host_session_id: HostSessionId::new("session"),
+            boot_id: BootId::new("boot"),
+            host_incarnation: HostIncarnation::new("incarnation"),
+        }
+    }
+
+    fn reply(wire: &mut UnixStream, request_id: Option<u64>, message: ServerMessage) {
+        write_frame(
+            wire,
+            &ServerEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id,
+                proof: proof(),
+                message,
+            },
+        )
+        .unwrap();
+    }
+
+    fn request(wire: &mut UnixStream) -> ClientEnvelope {
+        read_frame(wire).unwrap().unwrap()
+    }
+
+    /// Answers a new connection up to the first count.
+    fn serve_count(wire: &mut UnixStream, count: usize) {
+        let respond = |wire: &mut UnixStream, id, response| {
+            reply(wire, Some(id), ServerMessage::Response { response });
+        };
+        let hello = request(wire);
+        assert!(matches!(hello.request, ClientRequest::Connect { .. }));
+        respond(
+            wire,
+            hello.request_id,
+            ServerResponse::Connected {
+                proof: proof(),
+                resumed: Vec::new(),
+            },
+        );
+        let watch = request(wire);
+        assert!(matches!(
+            watch.request,
+            ClientRequest::WatchMobile {
+                topic: MobileWatch::BridgePresence
+            }
+        ));
+        respond(wire, watch.request_id, ServerResponse::Accepted);
+        let snapshot = request(wire);
+        assert!(matches!(
+            snapshot.request,
+            ClientRequest::ReadMobileBridges {
+                include_endpoints: false
+            }
+        ));
+        respond(
+            wire,
+            snapshot.request_id,
+            ServerResponse::MobileBridges {
+                count,
+                endpoints: Vec::new(),
+            },
+        );
+    }
+
     fn reconnect_after_admission_refusal(send_refusal: bool) {
         let root = tempfile::tempdir().unwrap();
         let directory = root.path().join("instance");
@@ -385,21 +518,7 @@ mod tests {
             directory,
         };
         let daemon = UnixListener::bind(&paths.socket).unwrap();
-        daemon.set_nonblocking(true).unwrap();
         let budget = Duration::from_secs(5);
-        let accept = || {
-            wait_for_socket_edge([daemon.as_raw_fd(), -1, -1], Some(budget)).unwrap();
-            let (stream, _) = daemon.accept().unwrap();
-            stream.set_nonblocking(false).unwrap();
-            stream.set_read_timeout(Some(budget)).unwrap();
-            stream.set_write_timeout(Some(budget)).unwrap();
-            stream
-        };
-        let proof = HostSessionProof {
-            host_session_id: HostSessionId::new("session"),
-            boot_id: BootId::new("boot"),
-            host_incarnation: HostIncarnation::new("incarnation"),
-        };
         let (wake, canceled) = UnixStream::pair().unwrap();
         let stop = Arc::new(Stop {
             closed: AtomicBool::new(false),
@@ -416,20 +535,7 @@ mod tests {
             let _ = finished.send(outcome);
         });
 
-        let reply = |wire: &mut UnixStream, request_id, message| {
-            write_frame(
-                wire,
-                &ServerEnvelope {
-                    version: PROTOCOL_VERSION,
-                    request_id,
-                    proof: proof.clone(),
-                    message,
-                },
-            )
-            .unwrap();
-        };
-        let request = |wire: &mut UnixStream| read_frame::<ClientEnvelope>(wire).unwrap().unwrap();
-        let mut first = accept();
+        let mut first = accept_within(&daemon, budget);
         if send_refusal {
             reply(
                 &mut first,
@@ -451,43 +557,8 @@ mod tests {
         drop(first);
 
         // Keep the listener and directory in place while the observer retries.
-        let mut second = accept();
-        let hello = request(&mut second);
-        assert!(matches!(hello.request, ClientRequest::Connect { .. }));
-        let respond = |wire: &mut UnixStream, id, response| {
-            reply(wire, Some(id), ServerMessage::Response { response });
-        };
-        respond(
-            &mut second,
-            hello.request_id,
-            ServerResponse::Connected {
-                proof: proof.clone(),
-                resumed: Vec::new(),
-            },
-        );
-        let watch = request(&mut second);
-        assert!(matches!(
-            watch.request,
-            ClientRequest::WatchMobile {
-                topic: MobileWatch::BridgePresence
-            }
-        ));
-        respond(&mut second, watch.request_id, ServerResponse::Accepted);
-        let snapshot = request(&mut second);
-        assert!(matches!(
-            snapshot.request,
-            ClientRequest::ReadMobileBridges {
-                include_endpoints: false
-            }
-        ));
-        respond(
-            &mut second,
-            snapshot.request_id,
-            ServerResponse::MobileBridges {
-                count: 2,
-                endpoints: Vec::new(),
-            },
-        );
+        let mut second = accept_within(&daemon, budget);
+        serve_count(&mut second, 2);
         assert_eq!(result.recv_timeout(budget).unwrap().unwrap(), Some(2));
         worker.join().unwrap();
     }

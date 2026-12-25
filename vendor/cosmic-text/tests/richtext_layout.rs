@@ -269,6 +269,58 @@ fn inline_padding_of_ltr_code_in_an_rtl_paragraph() {
     assert!((padded_w - plain_w - 2.0 * room).abs() < 0.01);
 }
 
+// A name too long for a line breaks after a separator rather than two letters
+// from its end, and inside a part of it only where the part is too long too.
+#[test]
+fn a_long_name_in_code_breaks_after_its_separators() {
+    let mut font_system = FontSystem::new();
+    let attrs = Attrs::new();
+    // The lines of `text` where there is room for `fits` and a pixel more.
+    let mut lines = |text: &str, padding: f32, fits: &str| {
+        let mut buffer = Buffer::new(&mut font_system, Metrics::new(20.0, 28.0));
+        buffer.set_text(fits, &attrs, Shaping::Advanced, None);
+        buffer.set_size(None, None);
+        buffer.shape_until_scroll(&mut font_system, false);
+        let room = buffer.layout_runs().next().expect("one line").line_w + padding * 20.0 + 1.0;
+        let code = if padding > 0.0 {
+            attrs.clone().inline_padding(padding)
+        } else {
+            attrs.clone()
+        };
+        buffer.set_rich_text([(text, code)], &attrs, Shaping::Advanced, None);
+        buffer.set_size(Some(room), None);
+        buffer.shape_until_scroll(&mut font_system, false);
+        buffer
+            .layout_runs()
+            .map(|run| {
+                assert!(run.line_w <= room);
+                let (first, last) = (run.glyphs.first().unwrap(), run.glyphs.last().unwrap());
+                text[first.start..last.end].to_owned()
+            })
+            .collect::<Vec<_>>()
+    };
+    let name = "receipts_account_created_idx";
+    assert_eq!(
+        lines(name, 0.25, "receipts_account_created_i"),
+        ["receipts_account_created_", "idx"]
+    );
+    assert_eq!(
+        lines(name, 0.25, "receipts_acc"),
+        ["receipts_", "account_", "created_idx"]
+    );
+    assert_eq!(
+        lines("ledger::receipts::Index", 0.25, "ledger::receipts::I"),
+        ["ledger::receipts::", "Index"]
+    );
+    // Without a separator on the line it is broken where the line ends, and
+    // text that isn't code always is.
+    assert_eq!(lines("receipts_idx", 0.25, "rece")[0], "rece");
+    assert_eq!(
+        lines(name, 0.0, "receipts_account_created_i")[0],
+        "receipts_account_created_i"
+    );
+}
+
 /// Lays out `before`, a box over `boxed` `width` EM wide, and `after` at 20px
 /// in `wrap_width`, returning each glyph's line, metadata, start, x and width.
 fn boxed_layout(
@@ -400,4 +452,55 @@ fn inline_box_keeps_its_room_in_a_right_to_left_paragraph() {
     starts.sort_unstable();
     let start = "שלום ".len();
     assert_eq!(starts, vec![start, start + 1, start + 2]);
+}
+
+// The offset of a line in rich text is what the lines before it and their
+// endings add up to, whatever character ended each paragraph.
+#[test]
+fn rich_text_lines_and_endings_add_up_to_the_text() {
+    let mut font_system = FontSystem::new();
+    let mut buffer = Buffer::new(&mut font_system, Metrics::new(20.0, 25.0));
+    for (text, expected) in [
+        (
+            "a\u{2029}日本\u{85}b\rc\nd\u{1c}e",
+            &["a", "日本", "b", "c", "d", "e"][..],
+        ),
+        // Text that is all ASCII is split another way.
+        ("a\r\n\r\nb\nc", &["a", "", "b", "c"][..]),
+    ] {
+        buffer.set_rich_text(
+            [(text, Attrs::new())],
+            &Attrs::new(),
+            Shaping::Advanced,
+            None,
+        );
+        let mut start = 0;
+        let mut lines = Vec::new();
+        for line in &buffer.lines {
+            lines.push(line.text());
+            assert_eq!(
+                text.get(start..start + line.text().len()),
+                Some(line.text())
+            );
+            start += line.text().len() + line.ending().as_str().len();
+        }
+        assert_eq!(lines, expected);
+    }
+}
+
+// Plain text ends a line only at CR and LF, so one line can hold paragraphs
+// that run opposite ways. It is laid out in the direction of the first.
+#[test]
+fn paragraphs_of_both_directions_share_a_line() {
+    let mut font_system = FontSystem::new();
+    let mut buffer = Buffer::new(&mut font_system, Metrics::new(20.0, 25.0));
+    for (text, rtl) in [
+        ("left\u{2029}שלום\u{85}left", false),
+        ("שלום\u{2029}left", true),
+    ] {
+        buffer.set_text(text, &Attrs::new(), Shaping::Advanced, None);
+        buffer.shape_until_scroll(&mut font_system, false);
+        let runs: Vec<_> = buffer.layout_runs().map(|run| run.rtl).collect();
+        assert_eq!(runs, [rtl], "{text:?}");
+    }
 }

@@ -24,8 +24,9 @@ pub fn run_isolated_with_worker_environment(
     })
 }
 
-/// Let the supervisor own the worker's scratch directory. Keep it if the
-/// test fails or if the supervisor cannot prove the family has been reaped.
+/// Let the supervisor own the worker's scratch directory. Keep it, among a
+/// bounded number of others, if the test fails or if the supervisor cannot
+/// prove the family has been reaped.
 #[cfg(all(feature = "host", target_os = "linux"))]
 pub fn run_isolated_with_scratch(parent: &std::path::Path, variable: &str, prefix: &str) -> bool {
     let mut scratch = None;
@@ -33,24 +34,34 @@ pub fn run_isolated_with_scratch(parent: &std::path::Path, variable: &str, prefi
         let directory = tempfile::Builder::new()
             .prefix(prefix)
             .tempdir_in(parent)
-            .expect("create private fixture scratch directory")
-            .keep();
+            .expect("create private fixture scratch directory");
         eprintln!(
             "retained fixture scratch directory: {}",
-            directory.display()
+            directory.path().display()
         );
-        command.env(variable, &directory);
-        scratch = Some(directory);
+        command.env(variable, directory.path());
+        scratch = Some(crate::test_fixture::KeptOnFailure::new(directory));
     });
     if let Some(directory) = scratch {
         // Only the supervisor configured the worker. A successful return
         // here follows both the worker's pass and Family::finish's cleanup.
-        std::fs::remove_dir_all(&directory).unwrap_or_else(|error| {
+        let path = directory.path().to_owned();
+        directory.close().unwrap_or_else(|error| {
             panic!(
                 "could not remove settled fixture {}: {error}",
-                directory.display()
+                path.display()
             )
         });
     }
     isolated
+}
+
+/// Darwin has no subreaper to run the fixture under, so this fails closed.
+#[cfg(all(feature = "host", target_os = "macos"))]
+pub fn run_isolated_with_scratch(
+    _parent: &std::path::Path,
+    _variable: &str,
+    _prefix: &str,
+) -> bool {
+    supervisor::run_isolated()
 }

@@ -19,7 +19,9 @@ agent, waits, and gets their results, an agent's message and a compaction, each
 worded for the model as Oh My Pi words it.
 `full-child-history` fills its live buffer before sending the saved transcript.
 `late-child-end` sends a saved reply before the live end of that same reply.
-`hold-for-update` keeps a turn active until the client aborts it.
+`hold-for-update` keeps a turn active until the client aborts it, or until
+`.config/fixture-omp-release-hold` exists in the fixture home, which the peer
+then removes.
 `yield-until-stop` emits a legacy nonterminal agent end, then acknowledges Stop
 without emitting a terminal event or prompt result.
 `refuse-while-working` starts an extension turn before refusing the prompt.
@@ -42,11 +44,16 @@ then sends the matching local-only `prompt_result`.
 each finish an independent turn while a legacy slash result stays pending.
 With `.config/fixture-omp-history-retry`, branching publishes a partial page
 whose cursor is refused as busy and then stale before the replacement loads.
+With `.config/fixture-omp-compacted`, the conversation was compacted: only its
+summary and last messages are paged, and its session file holds the rest.
 `--resume ID` reopens the conversation as ID; otherwise each process starts a
 new one.
 
 Run it through tests/fixtures/fixture-omp.sh, which checks that HOME is a
-marked fixture home. It writes nothing.
+marked fixture home. It writes nothing but the compacted conversation's session
+file, under that home's `.omp`, and, where `.config/fixture-omp-frames.log`
+exists there, that log: each process adds its arguments to it, and every
+request it receives, as one JSON line each.
 """
 
 import json
@@ -55,6 +62,7 @@ import sys
 import threading
 import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -62,7 +70,7 @@ for _fixture_parent in Path(__file__).resolve().parents:
     if (_fixture_parent / "scripts/fixture_home.py").is_file():
         sys.path.insert(0, str(_fixture_parent / "scripts"))
         break
-from fixture_home import require_fixture_home
+from fixture_home import open_fixture_write, require_fixture_home, unlink_fixture_file
 
 # The daemon keeps a child item's original when it exceeds the 64 KiB child
 # history budget, up to 1 MiB per original (crates/cagents-chat-host/src/chat/runtime/child_diagnostics.rs).
@@ -81,6 +89,8 @@ ROSTER_TASK = "Check the saved records."
 DELEGATED = {"Parser": "Check the parser", "Index": "Check the index"}
 EXTENSION_COMMAND = "wait-for-extension"
 EXTENSION_RELEASE = ".config/fixture-omp-release-extension"
+HOLD_RELEASE = ".config/fixture-omp-release-hold"
+FRAMES_LOG = ".config/fixture-omp-frames.log"
 ASYNC_COMMANDS = {"offline-custom": "custom", "offline-mcp": "mcp_prompt"}
 
 
@@ -116,6 +126,12 @@ def message(role, timestamp, text=None, error=None):
     return value
 
 
+def written(milliseconds):
+    """A time as Oh My Pi's session file has it."""
+    at = datetime.fromtimestamp(milliseconds / 1000, timezone.utc)
+    return at.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
 def same_timestamp_messages(timestamp):
     return [
         message("user", timestamp, "Please keep the first queued message."),
@@ -124,7 +140,7 @@ def same_timestamp_messages(timestamp):
 
 
 class Peer:
-    def __init__(self, session, large_history, stale_roster, saved_same_timestamp, history_retry, home):
+    def __init__(self, session, large_history, stale_roster, saved_same_timestamp, history_retry, compacted, home):
         self.session = session
         self.home = home
         self.output = threading.RLock()
@@ -162,6 +178,35 @@ class Peer:
             self.history.append(message("user", self.clock - 1, "same-timestamp"))
             self.history.extend(same_timestamp_messages(self.clock))
             self.history.append(message("assistant", self.clock + 1, "The queued messages were delivered."))
+        self.session_file = None
+        if compacted:
+            self.compacted_history()
+
+    def compacted_history(self):
+        """A long conversation reopened from the summary that replaced most of it."""
+        saved = [message("user", 1, "Survey the lighthouse before anything else."),
+                 message("assistant", 2, "The lighthouse is surveyed.")]
+        for step in range(2, 125):
+            saved.append(message("user", step * 2 - 1, f"Check part {step} of the harbour."))
+            saved.append(message("assistant", step * 2, f"Part {step} of the harbour is sound."))
+        self.clock = 1000
+        summary = "The lighthouse and the harbour were checked part by part."
+        lines = [{"type": "session", "id": self.session, "cwd": str(self.home / "project")}]
+        parent = None
+        for number, item in enumerate(saved):
+            entry = f"entry-{number}"
+            lines.append({"type": "message", "id": entry, "parentId": parent,
+                          "timestamp": written(item["timestamp"]), "message": item})
+            parent = entry
+        lines.append({"type": "compaction", "id": "compacted", "parentId": parent,
+                      "timestamp": written(self.clock), "summary": summary,
+                      "firstKeptEntryId": f"entry-{len(saved) - 6}", "tokensBefore": 100000})
+        sessions = self.home / ".omp/agent/sessions/fixture"
+        sessions.mkdir(parents=True, exist_ok=True)
+        self.session_file = sessions / f"{self.session}.jsonl"
+        self.session_file.write_text("".join(json.dumps(line) + "\n" for line in lines))
+        self.history = [{"role": "compactionSummary", "timestamp": self.clock, "summary": summary},
+                        *saved[-6:]]
 
     def send(self, frame):
         with self.output:
@@ -213,6 +258,8 @@ class Peer:
         }
         if self.switched:
             state["sessionName"] = "OMP switched conversation"
+        if self.session_file is not None:
+            state["sessionFile"] = str(self.session_file)
         if self.modern:
             state["isSettled"] = self.held_turn is None and not self.busy_state
         return state
@@ -297,6 +344,8 @@ class Peer:
                 self.answer(request)
                 self.send({"type": "prompt_result", "id": request["id"], "status": "error",
                            "agentInvoked": False, "error": {"message": reason}})
+            else:
+                threading.Thread(target=self.release_hold, args=(user,), daemon=True).start()
             return
         if prompt == "yield-until-stop":
             self.yielded = True
@@ -496,12 +545,28 @@ class Peer:
     def abort(self, request):
         self.yielded = False
         self.answer(request)
-        if self.held_turn is None:
-            return
-        user, self.held_turn = self.held_turn, None
-        reply = message("assistant", self.clock, "The fixture turn was interrupted.")
-        reply["stopReason"] = "aborted"
-        self.finish(user, reply)
+        with self.output:
+            if self.held_turn is None:
+                return
+            user, self.held_turn = self.held_turn, None
+            reply = message("assistant", self.clock, "The fixture turn was interrupted.")
+            reply["stopReason"] = "aborted"
+            self.finish(user, reply)
+
+    def release_hold(self, user):
+        """Finish the held turn once it is released, unless it ended before."""
+        release = self.home / HOLD_RELEASE
+        while not release.exists():
+            time.sleep(0.1)
+            if self.held_turn is not user:
+                return
+        with self.output:
+            if self.held_turn is not user:
+                return
+            self.held_turn = None
+            self.finish(user, message("assistant", self.clock, "The held turn finished."))
+        # A release ends this turn only: the next one waits for another.
+        unlink_fixture_file("HOME", release)
 
     def retry_worker(self):
         return {"id": RETRY_CHILD, "agent": "task", "description": "Retry worker",
@@ -682,12 +747,23 @@ def main(arguments):
     peer = Peer(session, (config / "fixture-omp-large-history").is_file(),
                 (config / "fixture-omp-stale-roster").is_file(),
                 (config / "fixture-omp-same-timestamp").is_file(),
-                (config / "fixture-omp-history-retry").is_file(), home)
+                (config / "fixture-omp-history-retry").is_file(),
+                (config / "fixture-omp-compacted").is_file(), home)
+    log = home / FRAMES_LOG
+    log = log if log.is_file() else None
+
+    def record(line):
+        if log is not None:
+            with open_fixture_write("HOME", log, "a") as frames:
+                frames.write(line + "\n")
+
+    record(json.dumps({"arguments": arguments}))
     peer.send({"type": "ready"})
     for line in sys.stdin:
         line = line.strip()
         if not line:
             continue
+        record(line)
         try:
             request = json.loads(line)
         except json.JSONDecodeError:

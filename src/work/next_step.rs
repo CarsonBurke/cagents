@@ -5,7 +5,7 @@
 //! and the phone say the same of it.
 
 use super::{
-    CheckOutcome, Checks, Item, PullRequest, PullRequestState, Review, checks_may_start,
+    CheckOutcome, Checks, Item, PullRequest, PullRequestState, Review, Session, checks_may_start,
     holders::{Contributor, SendBack, Standing},
 };
 use crate::agent_execution::directory::UsageLimit;
@@ -13,8 +13,9 @@ use crate::agent_execution::directory::UsageLimit;
 /// How long what GitHub said of a pull request's checks stands. While someone
 /// looks at the work, the daemon reads the checks of their own pull requests
 /// again every five minutes, at its next poll, and may take two more to say that
-/// nothing else changed. An older read of them failed or was never repeated. It
-/// asks after someone else's more rarely, and those are unread in between.
+/// nothing else changed. It reads those of someone else's again before they are
+/// this old where [`turns_on_checks`]. An older read failed or was never
+/// repeated.
 pub const FRESH_FOR_MS: u64 = 8 * 60 * 1000;
 
 /// What comes next for a piece of work, in the order it is shown.
@@ -90,17 +91,16 @@ pub fn next_step(
         item.sessions
             .iter()
             .filter(|session| session.provider.is_some())
-            .map(|session| session.state)
     };
     // One that moved on to another conversation says nothing of this work.
     let holder = holder.filter(|holder| !holder.moved_on);
     let holder_is = |standing| holder.is_some_and(|holder| holder.state == standing);
-    if agents().any(|state| state.waits_on_user()) || holder_is(Standing::Waiting) {
+    if agents().any(|session| session.state.waits_on_user()) || holder_is(Standing::Waiting) {
         return Some(NextStep::NeedsYou(Need::Answer));
     }
     // Something an agent left running, such as a server, holds nothing up.
-    if agents().any(|state| state.goes_on())
-        || holder_is(Standing::Working)
+    if agents().any(Session::at_work)
+        || holder.is_some_and(|holder| holder.state.at_work())
         || holder_is(Standing::Background)
     {
         return Some(NextStep::UnderWay(Going::AtWork));
@@ -112,8 +112,11 @@ pub fn next_step(
     if let Some(problem) = sent_back.filter(|problem| problem.needs_you()) {
         return Some(NextStep::NeedsYou(Need::Problem(problem.clone())));
     }
-    if holder_is(Standing::Limited) {
-        let limit = holder.and_then(|holder| holder.limit.clone());
+    // An agent on it that isn't its holder can be stopped with work under way.
+    if holder_is(Standing::Limited) || agents().any(Session::halted_by_limit) {
+        let limit = holder
+            .filter(|holder| holder.state == Standing::Limited)
+            .and_then(|holder| holder.limit.clone());
         return Some(NextStep::UnderWay(Going::Limited(limit)));
     }
     if sent_back == Some(&SendBack::Sent) {
@@ -128,6 +131,12 @@ pub fn next_step(
                 checked: pull_request.checks.and_then(Checks::outcome).is_some(),
             })),
     )
+}
+
+/// Whether the next step for `pull_request`, once no agent is on it, depends
+/// on having read its checks lately: nothing else already stands against it.
+pub fn turns_on_checks(pull_request: &PullRequest) -> bool {
+    pull_request.ready() && against(pull_request, None).is_none()
 }
 
 /// What GitHub last said stands against an open `pull_request` that no agent
@@ -278,7 +287,7 @@ mod tests {
         agent::{ActivityState, Provider},
         agent_execution::Lineage,
         model::TerminalId,
-        work::{Head, HeadComparison, ItemKey, Read, Relation, Session},
+        work::{Head, HeadComparison, ItemKey, Read, Relation},
     };
 
     const NOW: u64 = 1_800_000_000_000;
@@ -357,6 +366,7 @@ mod tests {
             title: None,
             state,
             background: None,
+            standing: None,
         }
     }
 
@@ -528,7 +538,9 @@ mod tests {
 
         // Its holder can work elsewhere than in its checkout.
         let held = |state| next_step(&ready(), Some(&holder(state)), None, NOW);
-        assert_eq!(held(Standing::Working), at_work);
+        for state in [Standing::Working, Standing::Stopping] {
+            assert_eq!(held(state), at_work, "{state:?}");
+        }
         assert_eq!(held(Standing::Waiting), answer);
         assert_eq!(
             held(Standing::Limited),
@@ -542,6 +554,25 @@ mod tests {
             ..holder(Standing::Waiting)
         };
         assert_eq!(next_step(&ready(), Some(&moved_on), None, NOW), READY);
+
+        // One a usage limit stopped goes on once there is usage again, though
+        // subagents of its still work.
+        let mut limited = ready();
+        limited.sessions = vec![Session {
+            standing: Some(crate::agent::standing::Standing::Limited),
+            ..agent(ActivityState::Working)
+        }];
+        assert_eq!(
+            next_step(&limited, Some(&holder(Standing::Limited)), None, NOW),
+            Some(NextStep::UnderWay(Going::Limited(None)))
+        );
+        // Whether or not the daemon counts it as the one that holds the work.
+        assert_eq!(
+            alone(&limited),
+            Some(NextStep::UnderWay(Going::Limited(None)))
+        );
+        limited.sessions[0].state = ActivityState::Approval;
+        assert_eq!(alone(&limited), answer);
 
         // A shell says nothing of the work.
         let mut shell = ready();

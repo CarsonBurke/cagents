@@ -192,8 +192,8 @@ pub struct PublishedReplacement {
     pub durability_error: Option<String>,
 }
 
-/// Replaces the regular file at `path` beneath `root` with `content`,
-/// keeping its owner, mode, access ACL and extended attributes.
+/// Replaces the regular file at `path` beneath `root` with what `content`
+/// reads, keeping its owner, mode, access ACL and extended attributes.
 ///
 /// The replacement is written and synced privately beside the file, then
 /// `unchanged` is asked whether the file still holds what the caller
@@ -204,11 +204,10 @@ pub struct PublishedReplacement {
 pub fn publish_replacement(
     root: &Root,
     path: &Path,
-    content: &[u8],
+    mut content: impl std::io::Read,
     unchanged: impl FnOnce() -> Result<(), String>,
     sync_parent: impl FnOnce(&Root) -> std::io::Result<()>,
 ) -> Result<PublishedReplacement, String> {
-    use std::io::Write;
     let original = fs_safety::open_beneath(root, path).map_err(|error| error.to_string())?;
     let metadata = original.metadata().map_err(|error| error.to_string())?;
     let (parent, target) =
@@ -220,7 +219,7 @@ pub fn publish_replacement(
         // are installed, before writing any sensitive content.
         fs_safety::copy_ownership(&original, &file).map_err(|error| error.to_string())?;
         fs_safety::copy_access_acl(&original, &file).map_err(|error| error.to_string())?;
-        file.write_all(content).map_err(|error| error.to_string())?;
+        std::io::copy(&mut content, &mut file).map_err(|error| error.to_string())?;
         // Creation applies the umask and writing can clear set-ID bits.
         // Restore the exact source mode after writing, then its ACL because
         // chmod rewrites the ACL mask.
@@ -306,6 +305,10 @@ pub enum FileReadReply {
         /// Save authority from the same descriptor as the returned bytes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         revision: Option<FileRevision>,
+        /// The file's own permissions let nobody write it. A device from
+        /// before this was said leaves it out.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        read_only: bool,
         total: u64,
         #[serde(with = "base64_bytes")]
         bytes: Vec<u8>,
@@ -340,6 +343,11 @@ pub struct FileWriteRequest {
     /// The file the buffer was read from, relative to the worktree.
     pub path: PathBuf,
     pub expected: SaveExpectation,
+    /// Answer [`FileWriteOutcome::ReadOnly`] rather than replace a file whose
+    /// permissions let nobody write it. A device from before this was asked
+    /// saves over it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unless_read_only: bool,
     pub content: String,
 }
 
@@ -355,6 +363,9 @@ pub enum FileWriteOutcome {
     /// The file holds other content than the save expected, with this
     /// BLAKE3 hash; nothing was written.
     Conflict { disk_hash: [u8; 32] },
+    /// The file's permissions let nobody write it, and the save asked to be
+    /// told; nothing was written.
+    ReadOnly,
     /// An observed save published its exact replacement descriptor. If its
     /// revision could not be read, the client must verify before saving again.
     SavedObserved {
@@ -365,7 +376,7 @@ pub enum FileWriteOutcome {
 
 /// File bytes as base64 text in JSON, a third larger rather than the four
 /// times an array of numbers takes.
-mod base64_bytes {
+pub(super) mod base64_bytes {
     use base64::Engine;
     use serde::{Deserialize, Deserializer, Serializer};
 
@@ -397,6 +408,7 @@ mod tests {
                 changed: 5,
             },
             revision: None,
+            read_only: false,
             total: 3,
             bytes: vec![0, 255, b'"'],
         };
@@ -405,6 +417,38 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<FileReadReply>(&encoded).unwrap(),
             reply
+        );
+    }
+
+    /// Another version may be at either end of a save, so what it adds is left
+    /// out unless asked for, and passed over where it isn't known.
+    #[test]
+    fn asking_about_a_read_only_file_is_understood_by_versions_before_it() {
+        #[derive(Deserialize)]
+        struct Before {
+            path: PathBuf,
+            expected: SaveExpectation,
+            content: String,
+        }
+        let mut request = FileWriteRequest {
+            worktree: "/worktree".into(),
+            path: "a".into(),
+            expected: SaveExpectation::Any,
+            unless_read_only: true,
+            content: "text".into(),
+        };
+        let asking = serde_json::to_string(&request).unwrap();
+        let before: Before = serde_json::from_str(&asking).unwrap();
+        assert_eq!(before.path, request.path);
+        assert_eq!(before.expected, request.expected);
+        assert_eq!(before.content, request.content);
+
+        request.unless_read_only = false;
+        let plain = serde_json::to_string(&request).unwrap();
+        assert!(!plain.contains("read_only"), "{plain}");
+        assert_eq!(
+            serde_json::from_str::<FileWriteRequest>(&plain).unwrap(),
+            request
         );
     }
 
@@ -420,6 +464,7 @@ mod tests {
                 changed: i64::MIN,
             },
             revision: None,
+            read_only: true,
             total: u64::MAX,
             bytes: vec![0xff; FILE_PART_BYTES],
         };

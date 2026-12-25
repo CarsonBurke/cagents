@@ -240,6 +240,7 @@ impl RestoredWorkspace {
                         existence: Existence::Open,
                     },
                     repository: None,
+                    primary: None,
                     worktrees: vec![],
                     canonical_paths: HashMap::new(),
                     github: GitHubAvailability::NotAssociated,

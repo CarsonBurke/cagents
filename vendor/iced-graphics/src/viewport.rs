@@ -41,6 +41,36 @@ impl Viewport {
         }
     }
 
+    /// cagents: `size`, or the largest size of nearly the same shape whose
+    /// sides a GPU that takes textures of at most `limit` pixels can draw.
+    pub fn size_within(size: Size<u32>, limit: u32) -> Size<u32> {
+        let longest = size.width.max(size.height);
+        if longest <= limit {
+            return size;
+        }
+        let side = |pixels: u32| {
+            let scaled =
+                u64::from(pixels) * u64::from(limit) / u64::from(longest);
+            // No longer than `limit`, so it fits.
+            scaled.max(1) as u32
+        };
+        Size::new(side(size.width), side(size.height))
+    }
+
+    /// cagents: the same view drawn in [`Self::size_within`] `limit`, with
+    /// fewer pixels for each logical one, or `None` if it fits as it is.
+    pub fn within(&self, limit: u32) -> Option<Viewport> {
+        let size = Self::size_within(self.physical_size, limit);
+        (size != self.physical_size).then(|| {
+            let longest =
+                |size: Size<u32>| f64::from(size.width.max(size.height));
+            Viewport::with_physical_size(
+                size,
+                self.scale_factor * longest(size) / longest(self.physical_size),
+            )
+        })
+    }
+
     /// Returns the physical size of the [`Viewport`].
     pub fn physical_size(&self) -> Size<u32> {
         self.physical_size

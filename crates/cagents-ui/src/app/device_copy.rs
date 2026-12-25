@@ -1,10 +1,10 @@
 //! Device files opened in this computer's app whose saves go back to the
 //! device: the window watches each writable copy, sends what settles there
-//! through the device editor's fenced save, and asks the person which
+//! over the version of the file it was taken from, and asks the person which
 //! version to keep when the device file changed meanwhile. See
 //! `device_service::copy_edits` for the copy's record and its lifetime.
 use super::*;
-use crate::device_service::copy_edits::{self, Base, Gone, Record, Sent};
+use crate::device_service::copy_edits::{self, Base, Content, Gone, Record, Sent};
 use notify::Watcher as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,6 +17,10 @@ pub(super) use dialog::{Comparison, banner_choice_id, comparison_focus};
 /// saved: an editor saves in several steps, by writing in place, by
 /// truncating and writing, or by renaming a finished file into place.
 const QUIET: Duration = Duration::from_millis(400);
+/// How long one that is still open for writing must: its app may work for a
+/// while between two writes, or after emptying it. One that keeps the file
+/// open after a save is taken at its word then.
+const QUIET_WHILE_OPEN: Duration = Duration::from_secs(10);
 /// How long a copy whose watch couldn't be armed waits to try again.
 const WATCH_RETRY: Duration = Duration::from_secs(10);
 /// A lock release produces no file notification, even with a directory watch.
@@ -29,12 +33,16 @@ const MAX_RESENDS: u8 = 3;
 /// events, such as a rescan after its queue overflowed, whatever the mask.
 const WATCHED: notify::EventKindMask = notify::EventKindMask::CREATE
     .union(notify::EventKindMask::MODIFY_DATA)
-    .union(notify::EventKindMask::MODIFY_NAME);
+    .union(notify::EventKindMask::MODIFY_NAME)
+    .union(notify::EventKindMask::ACCESS_CLOSE);
 
 /// A copy whose saves go back to the device.
 pub(super) struct EditedCopy {
     pub(super) copy: PathBuf,
     record: Record,
+    /// The save under way added the last digest `record` holds as submitted,
+    /// which is taken off again if the device certainly didn't take it.
+    newly_submitted: bool,
     name: String,
     /// Opened from the device dialog's Files, whose notices it reports to
     /// while the dialog is open.
@@ -44,19 +52,55 @@ pub(super) struct EditedCopy {
     dialog_said: Option<String>,
     /// What the copy held when it last settled.
     local: Change,
-    /// `local` is the text the person discarded for the device's version,
+    /// `local` is what the person discarded for the device's version,
     /// as [`Record::set_aside`] says, worked out as it settles.
     local_discarded: bool,
     state: State,
     /// The copy settled while a save or a replacement was under way: read
     /// it again once that ends, since only then is what it holds next.
     dirty: bool,
+    /// How many times a save went again by itself since one was saved or the
+    /// person last acted: see [`MAX_RESENDS`].
     resends: u8,
+    /// How far the notice of a large save under way last said it had come,
+    /// in tenths.
+    tenths: u64,
     /// The watch is down, and the window's notices say so.
     unwatched: bool,
     /// Keeps other windows off the copy while this one watches it.
     /// Mutating workers keep their own reference if the window closes.
     hold: Arc<std::fs::File>,
+}
+
+impl EditedCopy {
+    /// The copy holds what it was taken from again, while the device may hold
+    /// an edit whose save went unanswered.
+    fn undone(&self) -> bool {
+        !self.record.submitted.is_empty() && self.local.content() == Some(&self.record.base.content)
+    }
+
+    /// Forgets the submission of a save the device certainly didn't take. An
+    /// earlier one of the same content that went unanswered stays.
+    fn withdraw_submission(&mut self) {
+        if std::mem::take(&mut self.newly_submitted) {
+            self.record.submitted.pop();
+        }
+    }
+
+    /// The device's version and this computer's of a copy in conflict, when
+    /// both are text, which is all that compares.
+    fn versions(&self) -> Option<(&str, &str)> {
+        match (&self.state, self.local.text()) {
+            (
+                State::Conflict(Base {
+                    content: Content::Text(device),
+                    ..
+                }),
+                Some(local),
+            ) => Some((device, local)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,6 +129,8 @@ enum State {
 enum Failure {
     /// Refused or unanswered, for this reason.
     Refused(String),
+    /// The device's cagents saves only text, which the copy isn't.
+    Outdated,
     /// The device file is no longer where the copy was taken from.
     Gone(Gone),
 }
@@ -92,24 +138,25 @@ enum Failure {
 /// What a copy's watch saw settle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Change {
-    Text(String),
-    /// Content the device's editor can't save: why, and the content's
-    /// digest.
-    NotText {
-        reason: String,
-        digest: blake3::Hash,
-    },
+    Holds(Content),
     /// The copy couldn't be watched, and why.
     Unwatched(String),
 }
 
 impl Change {
-    /// What the copy held, as its digest.
-    fn digest(&self) -> Option<blake3::Hash> {
+    /// What the copy held, if it could be read.
+    fn content(&self) -> Option<&Content> {
         match self {
-            Self::Text(text) => Some(blake3::hash(text.as_bytes())),
-            Self::NotText { digest, .. } => Some(*digest),
+            Self::Holds(content) => Some(content),
             Self::Unwatched(_) => None,
+        }
+    }
+
+    /// The text the copy held, if it was text.
+    fn text(&self) -> Option<&str> {
+        match self {
+            Self::Holds(Content::Text(text)) => Some(text),
+            _ => None,
         }
     }
 }
@@ -117,7 +164,8 @@ impl Change {
 /// What putting the device's version in place of the copy's came to.
 #[derive(Clone, Debug)]
 pub enum Replaced {
-    Done,
+    /// The copy holds this, the device's version as it is now.
+    Done(Base),
     /// The copy changed since the choice was offered, to this, and keeps it.
     Changed(Change),
     Failed(String),
@@ -132,9 +180,15 @@ pub enum Event {
         change: Option<Change>,
         asked: bool,
     },
+    /// The device holds this many bytes of a save under way, of how many.
+    Sending {
+        id: uuid::Uuid,
+        received: u64,
+        total: u64,
+    },
     Sent {
         id: uuid::Uuid,
-        content: String,
+        content: Content,
         sent: Sent,
     },
     KeepDevice(uuid::Uuid),
@@ -187,7 +241,7 @@ pub struct Writable {
     pub(crate) hold: Arc<std::fs::File>,
 }
 
-fn folder(copy: &Path) -> &Path {
+pub(super) fn folder(copy: &Path) -> &Path {
     copy.parent().unwrap_or(copy)
 }
 
@@ -220,12 +274,19 @@ pub(super) fn signal(event: &notify::Result<notify::Event>, copy: &Path) -> Sign
     }
 }
 
-/// What `bytes`, read from a copy, hold.
-fn change_of(bytes: Vec<u8>) -> Change {
-    let digest = blake3::hash(&bytes);
-    match crate::device_service::decode_editor_text(bytes) {
-        Ok(text) => Change::Text(text),
-        Err(reason) => Change::NotText { reason, digest },
+/// Whether an app has `copy` open for writing after `event`, or `None` when
+/// the event doesn't say. Only Linux says when one closes it.
+fn left_open(event: &notify::Event) -> Option<bool> {
+    use notify::event::{AccessKind, AccessMode, EventKind, ModifyKind};
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    match event.kind {
+        EventKind::Create(_) | EventKind::Modify(ModifyKind::Data(_)) => Some(true),
+        // A finished file took its place.
+        EventKind::Modify(ModifyKind::Name(_))
+        | EventKind::Access(AccessKind::Close(AccessMode::Write)) => Some(false),
+        _ => None,
     }
 }
 
@@ -242,25 +303,14 @@ fn read_settled(copy: &Path) -> Option<Change> {
         )
     };
     let before = std::fs::metadata(copy).ok()?;
-    let change = if before.len() > crate::device_service::MAX_TEXT_BYTES {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update_reader(std::fs::File::open(copy).ok()?).ok()?;
-        Change::NotText {
-            reason: format!(
-                "it's larger than {} KiB",
-                crate::device_service::MAX_TEXT_BYTES / 1024
-            ),
-            digest: hasher.finalize(),
-        }
-    } else {
-        change_of(std::fs::read(copy).ok()?)
-    };
+    let content = Content::read(copy).ok()?;
     let after = std::fs::metadata(copy).ok()?;
-    (stamp(&before) == stamp(&after)).then_some(change)
+    (stamp(&before) == stamp(&after)).then_some(Change::Holds(content))
 }
 
 /// What settles in `copy` after each change, `quiet` after the last event
-/// that may have changed it, starting with what it holds once watched. A
+/// that may have changed it, or [`QUIET_WHILE_OPEN`] while an app has it open
+/// for writing, starting with what it holds once watched. A
 /// watch that can't be armed says so once, and tries again `retry` later.
 pub(super) fn changes(
     copy: PathBuf,
@@ -273,14 +323,19 @@ pub(super) fn changes(
         loop {
             let (look, receiver) = async_channel::bounded(1);
             let rearm = Arc::new(AtomicBool::new(false));
+            let open = Arc::new(AtomicBool::new(false));
             let watcher = {
                 let look = look.clone();
                 let rearm = rearm.clone();
+                let open = open.clone();
                 let target = copy.clone();
                 cagents::path_watch::PathWatcher::new(
                     move |event: notify::Result<notify::Event>| match signal(&event, &target) {
                         Signal::None => {}
                         Signal::Look => {
+                            if let Some(left) = event.as_ref().ok().and_then(left_open) {
+                                open.store(left, Ordering::Relaxed);
+                            }
                             let _ = look.try_send(());
                         }
                         Signal::Rearm => {
@@ -319,9 +374,14 @@ pub(super) fn changes(
                 if receiver.recv().await.is_err() {
                     return;
                 }
-                // Until the copy has gone `quiet` without a change.
+                // Until the copy has gone long enough without a change.
                 loop {
-                    match tokio::time::timeout(quiet, receiver.recv()).await {
+                    let wait = if open.load(Ordering::Relaxed) {
+                        quiet.max(QUIET_WHILE_OPEN)
+                    } else {
+                        quiet
+                    };
+                    match tokio::time::timeout(wait, receiver.recv()).await {
                         Ok(Ok(())) => {}
                         Ok(Err(_)) => return,
                         Err(_) => break,
@@ -401,10 +461,13 @@ fn watch_left(&device: &&'static str) -> cosmic::iced::futures::stream::BoxStrea
 
 /// Sends `content` from `record`'s base, and, when the device refuses it or
 /// doesn't answer, judges what happened by what the device file now holds.
-/// Bind the copy's write-back to the window's selected device.
-fn send(copy: &Path, record: &Record, content: &str) -> Sent {
+/// Bind the copy's write-back to the window's selected device. `progress`
+/// hears how many bytes of a file sent whole the device holds, of how many.
+fn send(copy: &Path, record: &Record, content: &Content, progress: impl FnMut(u64, u64)) -> Sent {
+    use crate::device_service::copy_edits::{Save, SaveFailure};
     use crate::device_service::{
-        Operation, ReadConnection, ReadFailure, Reply, request_editor_read, request_editor_write,
+        Operation, ReadConnection, ReadFailure, Reply, file_replace, request_editor_write,
+        request_observed,
     };
 
     // Asked only when a failed save's file can't be read back, on one
@@ -438,30 +501,104 @@ fn send(copy: &Path, record: &Record, content: &str) -> Sent {
         copy,
         record,
         content,
-        |request| request_editor_write(request).map_err(|failure| failure.message),
-        request_editor_read,
+        |save| match save {
+            Save::Text(request) => request_editor_write(request).map_err(SaveFailure::from),
+            Save::File {
+                root,
+                path,
+                expected,
+                sha256,
+            } => file_replace::request_replace(copy, root, path, expected, sha256, progress)
+                .map_err(|failure| match failure {
+                    file_replace::Failure::Outdated => SaveFailure::Outdated,
+                    file_replace::Failure::Failed(message) => SaveFailure::Failed(message),
+                    file_replace::Failure::Unanswered(message) => SaveFailure::Unanswered(message),
+                }),
+        },
+        request_observed,
         listed,
     )
 }
 
-/// Puts `device`'s text in place of the copy while the copy still holds
-/// what had the digest `chosen_against`, then records it as the copy's
-/// base. The copy is replaced first: a record ahead of its copy would send
-/// the edit it still holds over the version the person chose to keep.
-fn keep_device(copy: &Path, record: Record, chosen_against: Option<blake3::Hash>) -> Replaced {
-    match copy_edits::replace_holding(copy, record.base.text.as_bytes(), |held| {
-        Some(blake3::hash(held)) == chosen_against
-    }) {
+/// Puts the device's version, `record`'s base, in place of the copy while the
+/// copy still holds `chosen_against`, then records it as the copy's base. The
+/// copy is replaced first: a record ahead of its copy would send the edit it
+/// still holds over the version the person chose to keep.
+///
+/// `cancel` ends reading a version that isn't text, and leaves the copy as
+/// it is.
+fn keep_device(
+    copy: &Path,
+    mut record: Record,
+    chosen_against: Option<&Content>,
+    cancel: &CancellationToken,
+) -> Replaced {
+    let holds = |held: &Content| Some(held) == chosen_against;
+    let replaced = match &record.base.content {
+        Content::Text(text) => copy_edits::replace_holding(copy, text.as_bytes(), holds)
+            .map_err(|error| error.to_string()),
+        Content::File(_) => match fetch_device_version(&record, cancel) {
+            Ok((fetched, base)) => {
+                record.base = base;
+                let replaced = copy_edits::replace_holding_with(copy, &fetched, holds)
+                    .map_err(|error| error.to_string());
+                // Its folder is its own, and holds it still if the copy
+                // couldn't take it.
+                let _ = std::fs::remove_dir_all(folder(&fetched));
+                replaced
+            }
+            Err(error) => Err(error),
+        },
+    };
+    match replaced {
         Ok(Ok(())) => {
             if let Err(error) = copy_edits::save_record(folder(copy), &record) {
-                // The copy holds the device's text, which a later window
+                // The copy holds the device's version, which a later window
                 // sends from the earlier base and finds saved.
                 tracing::warn!(%error, "could not record a device file copy's new base");
             }
-            Replaced::Done
+            Replaced::Done(record.base)
         }
-        Ok(Err(held)) => Replaced::Changed(change_of(held)),
-        Err(error) => Replaced::Failed(error.to_string()),
+        Ok(Err(held)) => Replaced::Changed(Change::Holds(held)),
+        Err(error) => Replaced::Failed(error),
+    }
+}
+
+/// Fetches the device file `record` names, which only its digest is known of,
+/// and the version that is: what the device holds now, which may be newer
+/// than the one the person chose to keep.
+fn fetch_device_version(
+    record: &Record,
+    cancel: &CancellationToken,
+) -> Result<(PathBuf, Base), String> {
+    use crate::device_service::{copy_edits::Observed, file_download, request_observed_unless};
+    let fetched = file_download::fetch(&record.root, &record.path, cancel, |_, _| {})?;
+    let base = match (
+        Content::read(&fetched),
+        request_observed_unless(&record.root, &record.path, cancel),
+    ) {
+        (
+            Ok(held),
+            Ok(Observed {
+                content,
+                revision: Some(revision),
+            }),
+        ) if content == held => Ok(Base { content, revision }),
+        (Err(error), _) => Err(error.to_string()),
+        (_, Err(copy_edits::ReadOnly::Unreadable(error) | copy_edits::ReadOnly::Local(error))) => {
+            Err(error)
+        }
+        _ => Err(format!(
+            "{} changed while its version was fetched",
+            record.device
+        )),
+    };
+    match base {
+        Ok(base) => Ok((fetched, base)),
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(folder(&fetched));
+            Err(error)
+        }
     }
 }
 
@@ -482,12 +619,14 @@ impl Cagents {
                 name,
                 in_dialog,
                 dialog_said: None,
-                local: Change::Text(writable.record.base.text.clone()),
+                local: Change::Holds(writable.record.base.content.clone()),
                 local_discarded: false,
                 record: writable.record,
+                newly_submitted: false,
                 state: State::Idle,
                 dirty: false,
                 resends: 0,
+                tenths: 0,
                 unwatched: false,
                 hold: writable.hold,
             },
@@ -521,6 +660,9 @@ impl Cagents {
                 let text = notice.into_text();
                 copy.dialog_said = Some(text.clone());
                 self.device_ui.notice = Some(text);
+                // What the window's notices said of it before the dialog
+                // opened, such as how far the save had come, is over.
+                self.resolve_notice(NoticeKey::DeviceCopy(id));
                 return;
             }
             // The banner says what the copy waits on, which what the dialog
@@ -582,7 +724,7 @@ impl Cagents {
                     "Discard your edits to {name}? They're only in this computer's copy, which \
                      will be deleted."
                 ),
-                Failure::Refused(_) => format!(
+                Failure::Refused(_) | Failure::Outdated => format!(
                     "Discard your edits to {name}? This computer's copy will be deleted; {name} \
                      on {device} stays as it is."
                 ),
@@ -590,16 +732,17 @@ impl Cagents {
             .with_details(location),
             (
                 State::Failed {
-                    failure: Failure::Refused(reason),
+                    failure: Failure::Outdated,
                     ..
                 },
-                Change::NotText { .. },
+                _,
             ) => TransientNotice::error(Raised::Asked, format!(
-                "Couldn't save {name} to {device}: only UTF-8 text up to {} KiB saves back to \
-                 {device}. {kept}",
+                "Couldn't save {name} to {device}, which runs an older cagents that takes back \
+                 only UTF-8 text up to {} KiB. Update it from the device banner, then try again. \
+                 {kept}",
                 crate::device_service::MAX_TEXT_BYTES / 1024
             ))
-            .with_details(format!("{reason}\n{location}")),
+            .with_details(location),
             (
                 State::Failed {
                     failure: Failure::Gone(Gone::File),
@@ -628,8 +771,18 @@ impl Cagents {
                     ..
                 },
                 _,
-            ) => TransientNotice::error(Raised::Asked, format!("Couldn't save {name} to {device}. {kept}"))
-                .with_details(format!("{reason}\n{location}")),
+            ) => {
+                let left = if copy.undone() {
+                    format!("The edit you undid may still be on {device}.")
+                } else {
+                    kept.to_owned()
+                };
+                TransientNotice::error(
+                    Raised::Asked,
+                    format!("Couldn't save {name} to {device}. {left}"),
+                )
+                .with_details(format!("{reason}\n{location}"))
+            }
             _ => return None,
         })
     }
@@ -663,6 +816,14 @@ impl Cagents {
                 Some(change) => self.device_copy_changed(id, change),
                 None => self.device_copy_unread(id, asked),
             },
+            Event::Sending {
+                id,
+                received,
+                total,
+            } => {
+                self.device_copy_sending(id, received, total);
+                Task::none()
+            }
             Event::Sent { id, content, sent } => self.device_copy_sent(id, content, sent),
             Event::KeepDevice(id) => {
                 self.chose_in_device_dialog(id);
@@ -878,6 +1039,14 @@ impl Cagents {
             );
             return Task::none();
         }
+        // A new save, rather than what is read again after one failed. One
+        // after a failure the person was told of goes with a single retry, so
+        // an app that keeps saving doesn't keep the failure from them.
+        copy.resends = match copy.state {
+            State::Idle => 0,
+            State::Failed { .. } => copy.resends.min(MAX_RESENDS - 1),
+            _ => copy.resends,
+        };
         if std::mem::take(&mut copy.unwatched) {
             self.resolve_notice(NoticeKey::DeviceCopyWatch(id));
         }
@@ -888,23 +1057,20 @@ impl Cagents {
         let Some(copy) = self.external_opens.device_copies.get_mut(&id) else {
             return Task::none();
         };
-        let other = copy.local.digest() != change.digest();
+        let other = copy.local != change;
         copy.local = change.clone();
-        copy.local_discarded = match &change {
-            Change::Text(text) => copy
-                .record
-                .set_aside
-                .as_ref()
-                .is_some_and(|digest| *digest == copy_edits::digest(text)),
-            Change::NotText { .. } | Change::Unwatched(_) => false,
-        };
+        copy.local_discarded = copy.record.set_aside.as_ref().is_some_and(|set_aside| {
+            change
+                .content()
+                .is_some_and(|content| content.digest() == *set_aside)
+        });
         match (copy.state.clone(), change) {
             (State::Sending | State::Replacing { .. }, _) => {
                 copy.dirty = true;
                 Task::none()
             }
             // Settled on the device's version: nothing is left to choose.
-            (State::Conflict(device), Change::Text(text)) if text == device.text => {
+            (State::Conflict(device), Change::Holds(content)) if content == device.content => {
                 copy.record.base = device;
                 copy.record.submitted.clear();
                 copy.state = State::Idle;
@@ -923,10 +1089,13 @@ impl Cagents {
                 }
                 Task::none()
             }
-            (state @ (State::Idle | State::Failed { .. }), Change::Text(text))
-                if text == copy.record.base.text =>
+            // Nothing to send, unless an earlier save went unanswered: the
+            // device may hold what it sent, so the original goes over it.
+            (state @ (State::Idle | State::Failed { .. }), Change::Holds(content))
+                if content == copy.record.base.content && copy.record.submitted.is_empty() =>
             {
                 copy.state = State::Idle;
+                copy.resends = 0;
                 if matches!(state, State::Failed { .. }) {
                     self.resolve_notice(NoticeKey::DeviceCopy(id));
                 }
@@ -935,7 +1104,7 @@ impl Cagents {
             // The edits the person discarded for the device's version, saved
             // back by an app that still held them: asked again rather than
             // sent over the version they kept.
-            (state @ (State::Idle | State::Failed { .. }), Change::Text(_))
+            (state @ (State::Idle | State::Failed { .. }), Change::Holds(_))
                 if copy.local_discarded =>
             {
                 copy.state = State::Conflict(copy.record.base.clone());
@@ -946,65 +1115,129 @@ impl Cagents {
                 }
                 Task::none()
             }
-            (state @ (State::Idle | State::Failed { .. }), Change::Text(text)) => {
-                copy.resends = 0;
+            (state @ (State::Idle | State::Failed { .. }), Change::Holds(content)) => {
                 if matches!(state, State::Failed { .. }) {
                     // Its choices, and a question about discarding, are
                     // moot while this save goes, as with Try again.
                     self.resolve_notice(NoticeKey::DeviceCopy(id));
-                    let sending = self.send_device_copy(id, text);
+                    let sending = self.send_device_copy(id, content);
                     return Task::batch([sending, self.refocus_notices()]);
                 }
-                self.send_device_copy(id, text)
-            }
-            (State::Idle | State::Failed { .. }, Change::NotText { reason, .. }) => {
-                self.device_copy_failed(id, Failure::Refused(reason))
+                self.send_device_copy(id, content)
             }
             (State::Idle | State::Failed { .. }, Change::Unwatched(_)) => Task::none(),
         }
     }
 
-    fn send_device_copy(&mut self, id: uuid::Uuid, content: String) -> Task<Message> {
+    fn send_device_copy(&mut self, id: uuid::Uuid, content: Content) -> Task<Message> {
         let Some(copy) = self.external_opens.device_copies.get_mut(&id) else {
             return Task::none();
         };
         copy.state = State::Sending;
+        copy.tenths = 0;
         // Something else goes now, so an app saving the discarded edits
         // again saves what the person chose to send.
         copy.record.set_aside = None;
         copy.local_discarded = false;
-        let digest = copy_edits::digest(&content);
-        if !copy.record.submitted.contains(&digest) {
+        let record = copy.record.clone();
+        let digest = content.digest();
+        copy.newly_submitted = !copy.record.submitted.contains(&digest);
+        if copy.newly_submitted {
             copy.record.submitted.push(digest);
         }
         let path = copy.copy.clone();
-        let record = copy.record.clone();
         let hold = Arc::clone(&copy.hold);
-        Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    let _hold = hold;
-                    let sent = send(&path, &record, &content);
-                    (content, sent)
-                })
-                .await
-                .map_err(|error| error.to_string())
-            },
-            move |result| {
-                let event = match result {
-                    Ok((content, sent)) => Event::Sent { id, content, sent },
-                    Err(error) => Event::Sent {
-                        id,
-                        content: String::new(),
-                        sent: Sent::Failed(error),
-                    },
+        use cosmic::iced::futures::SinkExt;
+        cosmic::task::stream(cosmic::iced::stream::channel(
+            2,
+            async move |mut output: cosmic::iced::futures::channel::mpsc::Sender<Message>| {
+                let (sender, receiver) = async_channel::bounded(2);
+                let work = async {
+                    let sent = tokio::task::spawn_blocking(move || {
+                        let _hold = hold;
+                        let sent = send(&path, &record, &content, |received, total| {
+                            let _ = sender.try_send((received, total));
+                        });
+                        (content, sent)
+                    })
+                    .await
+                    .unwrap_or_else(|error| {
+                        (String::new().into(), Sent::Unconfirmed(error.to_string()))
+                    });
+                    receiver.close();
+                    sent
                 };
-                cosmic::Action::App(Message::DeviceCopy(event))
+                let mut reports = output.clone();
+                let forward = async {
+                    while let Ok((received, total)) = receiver.recv().await {
+                        let _ = reports
+                            .send(Message::DeviceCopy(Event::Sending {
+                                id,
+                                received,
+                                total,
+                            }))
+                            .await;
+                    }
+                };
+                let ((content, sent), ()) =
+                    cosmic::iced::futures::future::join(work, forward).await;
+                let _ = output
+                    .send(Message::DeviceCopy(Event::Sent { id, content, sent }))
+                    .await;
             },
-        )
+        ))
     }
 
-    fn device_copy_sent(&mut self, id: uuid::Uuid, content: String, sent: Sent) -> Task<Message> {
+    /// Says how far a save has come, in tenths, for one large enough to take
+    /// a while.
+    fn device_copy_sending(&mut self, id: uuid::Uuid, received: u64, total: u64) {
+        let Some(copy) = self
+            .external_opens
+            .device_copies
+            .get_mut(&id)
+            .filter(|copy| copy.state == State::Sending)
+        else {
+            return;
+        };
+        let tenths = received.saturating_mul(10) / total.max(1);
+        if total <= crate::device_service::file_upload::PART_BYTES as u64
+            || received >= total
+            || tenths <= copy.tenths
+        {
+            return;
+        }
+        copy.tenths = tenths;
+        let notice = TransientNotice::progress(
+            Raised::Asked,
+            NoticeKey::DeviceCopy(id),
+            format!(
+                "Saving {} to {}… {}%",
+                copy.name,
+                copy.record.device,
+                tenths * 10
+            ),
+        );
+        self.report_device_copy(id, notice, false);
+    }
+
+    /// Withdraws what [`Self::device_copy_sending`] said of a save that ended
+    /// with nothing else to say.
+    fn device_copy_not_sending(&mut self, id: uuid::Uuid) {
+        let Some(copy) = self.external_opens.device_copies.get_mut(&id) else {
+            return;
+        };
+        if std::mem::take(&mut copy.tenths) == 0 {
+            return;
+        }
+        if let Some(said) = copy.dialog_said.take()
+            && self.device_ui.notice.as_ref() == Some(&said)
+        {
+            self.device_ui.notice = None;
+        }
+        self.resolve_notice(NoticeKey::DeviceCopy(id));
+    }
+
+    fn device_copy_sent(&mut self, id: uuid::Uuid, content: Content, sent: Sent) -> Task<Message> {
         let Some(copy) = self.external_opens.device_copies.get_mut(&id) else {
             return Task::none();
         };
@@ -1012,6 +1245,9 @@ impl Cagents {
             return Task::none();
         }
         let device = copy.record.device.clone();
+        if matches!(sent, Sent::Failed(_) | Sent::Outdated) {
+            copy.withdraw_submission();
+        }
         match sent {
             Sent::Saved { base, durability } => {
                 copy.record.base = base;
@@ -1041,21 +1277,48 @@ impl Cagents {
                 copy.resends += 1;
                 if copy.dirty {
                     copy.state = State::Idle;
+                    self.device_copy_not_sending(id);
                     self.settle_device_copy(id)
                 } else {
+                    self.device_copy_not_sending(id);
                     self.send_device_copy(id, content)
                 }
             }
+            // Past the limit the person is told, and what the copy holds
+            // waits for its next save or Try again: read again now, it would
+            // go again and take the failure back.
             Sent::Resend(_) => {
+                copy.dirty = false;
                 let reason = format!("{device} kept changing the file while it was saved");
-                let failed = self.device_copy_failed(id, Failure::Refused(reason));
+                self.device_copy_failed(id, Failure::Refused(reason))
+            }
+            // The app saved again meanwhile, so what was sent is no longer
+            // what the copy holds, which the device refuses: that goes next.
+            Sent::Failed(_) | Sent::Unconfirmed(_) if copy.dirty && copy.resends < MAX_RESENDS => {
+                copy.resends += 1;
+                copy.state = State::Idle;
+                self.device_copy_not_sending(id);
+                self.settle_device_copy(id)
+            }
+            Sent::Outdated => {
+                let failed = self.device_copy_failed(id, Failure::Outdated);
                 Task::batch([failed, self.settle_device_copy(id)])
             }
-            Sent::Failed(reason) => {
-                let failed = self.device_copy_failed(id, Failure::Refused(reason));
-                Task::batch([failed, self.settle_device_copy(id)])
+            Sent::Failed(reason) | Sent::Unconfirmed(reason) => {
+                copy.dirty = false;
+                self.device_copy_failed(id, Failure::Refused(reason))
+            }
+            // The original, sent only to take back an edit the device turns
+            // out not to have: nothing is left to save or choose.
+            Sent::Gone(_) | Sent::Conflict(_) if content == copy.record.base.content => {
+                copy.record.submitted.clear();
+                copy.resends = 0;
+                copy.state = State::Idle;
+                self.device_copy_not_sending(id);
+                self.settle_device_copy(id)
             }
             Sent::Gone(gone) => {
+                copy.record.submitted.clear();
                 let failed = self.device_copy_failed(id, Failure::Gone(gone));
                 Task::batch([failed, self.settle_device_copy(id)])
             }
@@ -1164,10 +1427,7 @@ impl Cagents {
         let State::Conflict(device) = &copy.state else {
             return Task::none();
         };
-        let set_aside = match &copy.local {
-            Change::Text(text) => Some(copy_edits::digest(text)),
-            Change::NotText { .. } | Change::Unwatched(_) => None,
-        };
+        let set_aside = copy.local.content().map(Content::digest);
         let record = Record {
             base: device.clone(),
             submitted: Vec::new(),
@@ -1179,14 +1439,15 @@ impl Cagents {
             set_aside,
         };
         // The copy as the person chose against it: a save since stays.
-        let chosen_against = copy.local.digest();
+        let chosen_against = copy.local.content().cloned();
         let path = copy.copy.clone();
         let hold = Arc::clone(&copy.hold);
+        let cancel = self.external_opens.copy_refreshes.token();
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || {
                     let _hold = hold;
-                    keep_device(&path, record, chosen_against)
+                    keep_device(&path, record, chosen_against.as_ref(), &cancel)
                 })
                 .await
                 .unwrap_or_else(|error| Replaced::Failed(error.to_string()))
@@ -1205,8 +1466,8 @@ impl Cagents {
         let name = copy.name.clone();
         let device_name = copy.record.device.clone();
         match replaced {
-            Replaced::Done => {
-                copy.local = Change::Text(device.text.clone());
+            Replaced::Done(device) => {
+                copy.local = Change::Holds(device.content.clone());
                 copy.local_discarded = false;
                 copy.record.base = device;
                 copy.record.submitted.clear();
@@ -1285,11 +1546,10 @@ impl Cagents {
             return Vec::new();
         };
         let device = &copy.record.device;
-        match copy.state {
+        match &copy.state {
             State::Conflict(_) => {
                 let mut choices = Vec::with_capacity(3);
-                // Only text compares.
-                if matches!(copy.local, Change::Text(_)) {
+                if copy.versions().is_some() {
                     choices.push((
                         "Compare versions".to_owned(),
                         format!(
@@ -1429,11 +1689,12 @@ pub(super) mod tests {
                 root: root.into(),
                 path: path.into(),
                 base: Base {
-                    text: text.into(),
+                    content: text.into(),
                     revision,
                 },
                 submitted: Vec::new(),
                 set_aside: None,
+                unedited: None,
             },
             hold: Arc::new(copy_edits::hold(&folder).unwrap()),
         };
@@ -1477,7 +1738,7 @@ pub(super) mod tests {
         drop(app.update(Message::DeviceCopy(event)));
         let recovered = app.external_opens.device_copies.values().next().unwrap();
         assert_eq!(recovered.copy, test.copy);
-        assert_eq!(recovered.record.base.text, "original");
+        assert_eq!(recovered.record.base.content, "original".into());
         assert!(copy_edits::hold(folder).is_err(), "the new window owns it");
     }
 
@@ -1502,15 +1763,14 @@ pub(super) mod tests {
     fn changed(app: &mut Cagents, id: uuid::Uuid, text: &str) {
         drop(app.update(Message::DeviceCopy(Event::Changed(
             id,
-            Change::Text(text.into()),
+            Change::Holds(text.into()),
         ))));
     }
 
     fn not_text(content: &[u8]) -> Change {
-        Change::NotText {
-            reason: "it isn't UTF-8 text".into(),
-            digest: blake3::hash(content),
-        }
+        let content = Content::of(content.to_vec());
+        assert!(matches!(content, Content::File(_)));
+        Change::Holds(content)
     }
 
     fn sent(app: &mut Cagents, id: uuid::Uuid, content: &str, sent: Sent) {
@@ -1561,7 +1821,7 @@ pub(super) mod tests {
     #[test]
     fn only_changes_to_the_copy_itself_count() {
         use notify::event::{
-            AccessKind, CreateKind, DataChange, EventKind, Flag, ModifyKind, RenameMode,
+            AccessKind, AccessMode, CreateKind, DataChange, EventKind, Flag, ModifyKind, RenameMode,
         };
         let copy = Path::new("/cache/device-files/abc/notes.md");
         let swap = Path::new("/cache/device-files/abc/.notes.md.swp");
@@ -1586,10 +1846,10 @@ pub(super) mod tests {
             assert_eq!(look(event(write, &[other])), Signal::None);
             assert_eq!(look(event(create, &[other])), Signal::None);
         }
-        assert_eq!(
-            look(event(EventKind::Access(AccessKind::Any), &[copy])),
-            Signal::None
-        );
+        let closed = EventKind::Access(AccessKind::Close(AccessMode::Write));
+        assert_eq!(look(event(closed, &[copy])), Signal::Look, "closed");
+        let read = EventKind::Access(AccessKind::Close(AccessMode::Read));
+        assert_eq!(look(event(read, &[copy])), Signal::None);
         // A watch that lost events or its folder looks again, and is armed
         // anew when it reports an error.
         let rescan = notify::Event::new(EventKind::Other).set_flag(Flag::Rescan);
@@ -1623,7 +1883,7 @@ pub(super) mod tests {
         let mut settled = Box::pin(changes(copy.clone(), quiet, WATCH_RETRY));
         assert_eq!(
             next(&mut settled).await,
-            Some(Change::Text("saved before the watch".into()))
+            Some(Change::Holds("saved before the watch".into()))
         );
 
         let mut file = std::fs::OpenOptions::new()
@@ -1632,12 +1892,14 @@ pub(super) mod tests {
             .open(&copy)
             .unwrap();
         file.write_all(b"in place, ").unwrap();
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        // Longer than a closed copy takes to settle.
+        #[cfg(target_os = "linux")]
+        tokio::time::sleep(quiet * 3).await;
         file.write_all(b"in two steps").unwrap();
         drop(file);
         assert_eq!(
             next(&mut settled).await,
-            Some(Change::Text("in place, in two steps".into()))
+            Some(Change::Holds("in place, in two steps".into()))
         );
 
         let swap = directory.path().join(".notes.md.swp");
@@ -1647,7 +1909,7 @@ pub(super) mod tests {
         std::fs::rename(&staged, &copy).unwrap();
         assert_eq!(
             next(&mut settled).await,
-            Some(Change::Text("renamed into place".into()))
+            Some(Change::Holds("renamed into place".into()))
         );
 
         std::fs::write(&swap, "swap again").unwrap();
@@ -1659,10 +1921,7 @@ pub(super) mod tests {
         );
 
         std::fs::write(&copy, b"\0binary").unwrap();
-        assert_eq!(
-            next(&mut settled).await.unwrap().digest(),
-            Some(blake3::hash(b"\0binary"))
-        );
+        assert_eq!(next(&mut settled).await, Some(not_text(b"\0binary")));
     }
 
     /// A copy that can't be watched says so once however often its watch
@@ -1683,7 +1942,7 @@ pub(super) mod tests {
         std::fs::write(&copy, "saved while unwatched").unwrap();
         assert_eq!(
             next(&mut settled).await,
-            Some(Change::Text("saved while unwatched".into())),
+            Some(Change::Holds("saved while unwatched".into())),
             "the failures in between said nothing more"
         );
     }
@@ -1716,7 +1975,7 @@ pub(super) mod tests {
         );
 
         let saved = Base {
-            text: "edited".into(),
+            content: "edited".into(),
             revision: other_revision(),
         };
         sent(
@@ -1746,7 +2005,7 @@ pub(super) mod tests {
             "edited again",
             Sent::Saved {
                 base: Base {
-                    text: "edited again".into(),
+                    content: "edited again".into(),
                     revision: other_revision(),
                 },
                 durability: None,
@@ -1774,7 +2033,7 @@ pub(super) mod tests {
                 "edited",
                 Sent::Saved {
                     base: Base {
-                        text: "edited".into(),
+                        content: "edited".into(),
                         revision: other_revision(),
                     },
                     durability,
@@ -1805,7 +2064,7 @@ pub(super) mod tests {
         let id = app.watch_device_copy(test.copy.clone(), test.writable.clone(), false);
         changed(&mut app, id, "mine");
         let theirs = Base {
-            text: "theirs".into(),
+            content: "theirs".into(),
             revision: other_revision(),
         };
         sent(&mut app, id, "mine", Sent::Conflict(theirs.clone()));
@@ -1874,10 +2133,10 @@ pub(super) mod tests {
         assert!(in_window(&app, id).is_none(), "the choice is made");
     }
 
-    /// Keeping this computer's version of a copy that no longer holds text
-    /// sends nothing, and says why.
+    /// A copy that no longer holds text goes to the device like any other,
+    /// but doesn't compare; a device that saves only text says to update it.
     #[tokio::test]
-    async fn keeping_a_copy_that_is_not_text_sends_nothing() {
+    async fn a_copy_that_is_not_text_goes_too_and_an_older_device_says_so() {
         let test = writable("/remote/project", "first", "original");
         let mut app = app();
         let id = app.watch_device_copy(test.copy.clone(), test.writable.clone(), false);
@@ -1887,7 +2146,7 @@ pub(super) mod tests {
         drop(app.update(Message::DeviceCopy(Event::Changed(id, not_text(b"\0")))));
         assert!(app.external_opens.device_copies[&id].dirty);
         let theirs = Base {
-            text: "theirs".into(),
+            content: "theirs".into(),
             revision: other_revision(),
         };
         std::fs::write(&test.copy, b"\0binary").unwrap();
@@ -1901,15 +2160,114 @@ pub(super) mod tests {
         )
         .await;
         assert_eq!(state(&app, id), State::Conflict(theirs.clone()));
+        assert!(
+            app.device_copy_choices(id)[0].0.starts_with("Keep"),
+            "only text compares"
+        );
         round(&mut app, Message::DeviceCopy(Event::KeepLocal(id))).await;
-        assert!(matches!(state(&app, id), State::Failed { .. }));
+        assert_eq!(state(&app, id), State::Sending);
+        let binary = Content::of(b"\0binary".to_vec());
+        let copy = &app.external_opens.device_copies[&id];
+        assert!(copy.record.submitted.contains(&binary.digest()));
+
+        drop(app.update(Message::DeviceCopy(Event::Sent {
+            id,
+            content: binary,
+            sent: Sent::Outdated,
+        })));
         let notice = in_window(&app, id).unwrap();
         assert!(
-            notice.message.contains("only UTF-8 text up to 512 KiB"),
+            notice.message.contains("only UTF-8 text up to 512 KiB")
+                && notice.message.contains("Update it from the device banner"),
             "{}",
             notice.message
         );
         assert_eq!(app.device_copy_choices(id)[0].0, "Try again");
+    }
+
+    /// A large save says how far it has come, and one the app has saved over
+    /// since goes again instead of reporting a failure.
+    #[tokio::test]
+    async fn a_large_save_says_how_far_it_is_and_gives_way_to_a_newer_one() {
+        let test = writable("/remote/project", "first", "original");
+        let mut app = app();
+        let id = app.watch_device_copy(test.copy.clone(), test.writable.clone(), false);
+        std::fs::write(&test.copy, b"\0one").unwrap();
+        drop(app.update(Message::DeviceCopy(Event::Changed(id, not_text(b"\0one")))));
+        let total = 10 * crate::device_service::file_upload::PART_BYTES as u64;
+        let sending = |received| {
+            Message::DeviceCopy(Event::Sending {
+                id,
+                received,
+                total,
+            })
+        };
+        drop(app.update(sending(total * 3 / 10)));
+        assert_eq!(
+            in_window(&app, id).unwrap().message,
+            "Saving first to the device… 30%"
+        );
+
+        std::fs::write(&test.copy, b"\0two").unwrap();
+        drop(app.update(Message::DeviceCopy(Event::Changed(id, not_text(b"\0two")))));
+        round(
+            &mut app,
+            Message::DeviceCopy(Event::Sent {
+                id,
+                content: Content::of(b"\0one".to_vec()),
+                sent: Sent::Failed("this computer's copy changed while it was sent".into()),
+            }),
+        )
+        .await;
+        assert_eq!(state(&app, id), State::Sending);
+        assert!(in_window(&app, id).is_none(), "nothing failed");
+        let two = Content::of(b"\0two".to_vec()).digest();
+        let copy = &app.external_opens.device_copies[&id];
+        assert!(copy.record.submitted.contains(&two));
+
+        // Once it ended, a late report says nothing.
+        sent(&mut app, id, "x", Sent::Failed("refused".into()));
+        drop(app.update(sending(total * 9 / 10)));
+        assert!(matches!(state(&app, id), State::Failed { .. }));
+        assert!(!in_window(&app, id).unwrap().message.contains("90%"));
+    }
+
+    /// An app that saves again faster than each save fails can't keep the
+    /// failure from the person, nor have it go round forever.
+    #[tokio::test]
+    async fn a_save_the_app_keeps_overtaking_is_said_to_fail() {
+        let test = writable("/remote/project", "first", "original");
+        let mut app = app();
+        let id = app.watch_device_copy(test.copy.clone(), test.writable.clone(), false);
+        changed(&mut app, id, "draft 0");
+        for draft in 1..=MAX_RESENDS + 1 {
+            assert_eq!(state(&app, id), State::Sending, "draft {draft}");
+            let text = format!("draft {draft}");
+            std::fs::write(&test.copy, &text).unwrap();
+            changed(&mut app, id, &text);
+            round(
+                &mut app,
+                Message::DeviceCopy(Event::Sent {
+                    id,
+                    content: "earlier".into(),
+                    sent: Sent::Failed("Lost the connection to the device".into()),
+                }),
+            )
+            .await;
+        }
+        assert!(matches!(state(&app, id), State::Failed { .. }));
+        assert!(
+            in_window(&app, id)
+                .unwrap()
+                .message
+                .contains("Couldn't save")
+        );
+
+        // Its next save goes again, and is told of too.
+        changed(&mut app, id, "later");
+        assert_eq!(state(&app, id), State::Sending);
+        sent(&mut app, id, "later", Sent::Failed("still".into()));
+        assert!(matches!(state(&app, id), State::Failed { .. }));
     }
 
     /// The device's version, written over the copy, really replaces it only
@@ -1924,7 +2282,7 @@ pub(super) mod tests {
         std::fs::write(&test.copy, "mine").unwrap();
         changed(&mut app, id, "mine");
         let theirs = Base {
-            text: "theirs".into(),
+            content: "theirs".into(),
             revision: other_revision(),
         };
         sent(&mut app, id, "mine", Sent::Conflict(theirs.clone()));
@@ -1936,7 +2294,7 @@ pub(super) mod tests {
         assert_eq!(state(&app, id), State::Conflict(theirs.clone()));
         assert_eq!(
             app.external_opens.device_copies[&id].local,
-            Change::Text("mine, since".into())
+            Change::Holds("mine, since".into())
         );
         assert!(in_window(&app, id).is_some());
         let record = folder.join(".cagents-device-file.json");
@@ -1984,7 +2342,7 @@ pub(super) mod tests {
         std::fs::write(&test.copy, "mine").unwrap();
         changed(&mut app, id, "mine");
         let theirs = Base {
-            text: "theirs".into(),
+            content: "theirs".into(),
             revision: other_revision(),
         };
         sent(&mut app, id, "mine", Sent::Conflict(theirs.clone()));
@@ -2084,8 +2442,8 @@ pub(super) mod tests {
                 .contains(&test.copy.display().to_string())
         );
         assert_eq!(
-            app.external_opens.device_copies[&id].record.base.text,
-            "original"
+            app.external_opens.device_copies[&id].record.base.content,
+            "original".into()
         );
         let choices: Vec<_> = app
             .device_copy_choices(id)
@@ -2135,6 +2493,99 @@ pub(super) mod tests {
         // Saving it again in the app sends it again.
         changed(&mut app, id, "mine");
         assert_eq!(state(&app, id), State::Sending);
+    }
+
+    /// Undoing an edit whose save went unanswered sends the original, since
+    /// the device may hold the edit; the failure isn't taken back before that
+    /// is settled. An edit the device refused has nothing to take back.
+    #[test]
+    fn undoing_an_edit_whose_save_went_unanswered_takes_it_back_from_the_device() {
+        let test = writable("/remote/project", "first", "original");
+        let mut app = app();
+        let id = app.watch_device_copy(test.copy.clone(), test.writable.clone(), false);
+        let unanswered = || Sent::Unconfirmed("Lost the connection to the device".into());
+        let submitted = |app: &Cagents| {
+            app.external_opens.device_copies[&id]
+                .record
+                .submitted
+                .clone()
+        };
+
+        changed(&mut app, id, "mine");
+        sent(&mut app, id, "mine", Sent::Failed("refused".into()));
+        assert!(submitted(&app).is_empty());
+        changed(&mut app, id, "original");
+        assert_eq!(state(&app, id), State::Idle);
+        assert!(in_window(&app, id).is_none());
+
+        changed(&mut app, id, "mine");
+        sent(&mut app, id, "mine", unanswered());
+        assert!(
+            in_window(&app, id)
+                .unwrap()
+                .message
+                .ends_with("Your edits are kept in this computer's copy.")
+        );
+        // Refused when tried again, it may still be there from before.
+        drop(app.update(Message::DeviceCopy(Event::Retry(id))));
+        changed(&mut app, id, "mine");
+        assert_eq!(state(&app, id), State::Sending);
+        sent(&mut app, id, "mine", Sent::Failed("away".into()));
+        assert_eq!(submitted(&app), [copy_edits::digest("mine")]);
+
+        changed(&mut app, id, "original");
+        assert_eq!(state(&app, id), State::Sending);
+        sent(&mut app, id, "original", Sent::Failed("away".into()));
+        assert_eq!(
+            in_window(&app, id).unwrap().message,
+            "Couldn't save first to the device. The edit you undid may still be on the device."
+        );
+        assert_eq!(submitted(&app), [copy_edits::digest("mine")]);
+
+        // Saved once the device answers again.
+        changed(&mut app, id, "original");
+        assert_eq!(state(&app, id), State::Sending);
+        let base = Base {
+            content: "original".into(),
+            revision: other_revision(),
+        };
+        sent(
+            &mut app,
+            id,
+            "original",
+            Sent::Saved {
+                base,
+                durability: None,
+            },
+        );
+        assert_eq!(state(&app, id), State::Idle);
+        assert!(submitted(&app).is_empty());
+        changed(&mut app, id, "original");
+        assert_eq!(state(&app, id), State::Idle, "sent once");
+    }
+
+    /// The original, sent to take back an edit, asks nothing when the device
+    /// turns out to hold something else, or nothing at all.
+    #[test]
+    fn an_undone_edit_the_device_does_not_have_leaves_nothing_to_choose() {
+        let theirs = Base {
+            content: "theirs".into(),
+            revision: other_revision(),
+        };
+        for answer in [Sent::Conflict(theirs), Sent::Gone(Gone::File)] {
+            let test = writable("/remote/project", "first", "original");
+            let mut app = app();
+            let id = app.watch_device_copy(test.copy.clone(), test.writable.clone(), false);
+            changed(&mut app, id, "mine");
+            sent(&mut app, id, "mine", Sent::Unconfirmed("lost".into()));
+            changed(&mut app, id, "original");
+            assert_eq!(state(&app, id), State::Sending);
+            sent(&mut app, id, "original", answer);
+            assert_eq!(state(&app, id), State::Idle);
+            assert!(in_window(&app, id).is_none());
+            let copy = &app.external_opens.device_copies[&id];
+            assert!(copy.record.submitted.is_empty());
+        }
     }
 
     /// A save whose device file was deleted or renamed says so, rather than
@@ -2317,7 +2768,7 @@ pub(super) mod tests {
             "edited",
             Sent::Saved {
                 base: Base {
-                    text: "edited".into(),
+                    content: "edited".into(),
                     revision: other_revision(),
                 },
                 durability: None,
@@ -2334,7 +2785,7 @@ pub(super) mod tests {
         app.device_ui.open = true;
         drop(app.update(Message::DeviceCopy(Event::Read {
             id,
-            change: Some(Change::Text("edited".into())),
+            change: Some(Change::Holds("edited".into())),
             asked: false,
         })));
         assert!(app.notice_stands(key.clone()), "the watch is still down");
@@ -2355,7 +2806,7 @@ pub(super) mod tests {
         changed(&mut app, id, "mine");
         for _ in 0..MAX_RESENDS {
             let touched = Base {
-                text: "original".into(),
+                content: "original".into(),
                 revision: other_revision(),
             };
             sent(&mut app, id, "mine", Sent::Resend(touched.clone()));
@@ -2367,7 +2818,7 @@ pub(super) mod tests {
             id,
             "mine",
             Sent::Resend(Base {
-                text: "original".into(),
+                content: "original".into(),
                 revision: other_revision(),
             }),
         );

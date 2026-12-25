@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -33,9 +34,10 @@ def diagnostic(package_id, level, text, file_name="src/lib.rs", line=3):
 
 
 # The stand-in gate prints the messages in $LANE_MESSAGES as Cargo's standard
-# output, records its arguments, and exits with $LANE_STATUS.
+# output, records its arguments, and exits with $LANE_STATUS. It can end with a line of
+# Cargo's own, and leave a process running whose ID it writes to $LANE_LEAVES.
 GATE = """#!/usr/bin/python3
-import json, os, signal, sys, time
+import json, os, signal, subprocess, sys, time
 with open(os.environ["LANE_CALLS"], "a") as calls:
     calls.write(json.dumps(sys.argv[1:]) + "\\n")
 print("    Checking cagents", file=sys.stderr, flush=True)
@@ -54,6 +56,10 @@ if os.environ.get("LANE_WAIT"):
     # Ended by the signal; longer than the test's hang guard, this bounds
     # only a test that never sends it.
     time.sleep(300)
+if os.environ.get("LANE_LEAVES"):
+    with open(os.environ["LANE_LEAVES"], "w") as left:
+        left.write(str(subprocess.Popen(["sleep", "300"]).pid))
+sys.stderr.write(os.environ.get("LANE_LAST", ""))
 sys.exit(int(os.environ.get("LANE_STATUS", "0")))
 """
 
@@ -76,6 +82,21 @@ class Classification(unittest.TestCase):
         self.assertEqual(self.warnings.locations(), ["src/lib.rs:3", "crates/cagents-ui/src/a.rs:9"])
         self.assertEqual(self.warnings.rendered(),
                          "warning: unused import: `Lane`\nwarning: function `probe` is never used\n")
+
+    def test_a_warning_inside_a_library_macro_is_placed_at_its_call(self):
+        def span(file_name, line, expansion=None):
+            return {"file_name": file_name, "line_start": line, "is_primary": True,
+                    "expansion": expansion and {"span": expansion, "macro_decl_name": "assert_eq!"}}
+        library = "/rustc/254b/library/core/src/macros/mod.rs"
+        call = span("src/lib.rs", 12)
+        for spans, place in (
+                ([span(library, 44, call)], "src/lib.rs:12"),
+                ([span(library, 44, span(library, 90, call))], "src/lib.rs:12"),
+                # The workspace's own macro is where the warning can be repaired.
+                ([span("src/macros.rs", 7, call)], "src/macros.rs:7"),
+                ([span(library, 44)], f"{library}:44")):
+            with self.subTest(place=place):
+                self.assertEqual(cargo_warnings.location({"spans": spans}), place)
 
     def test_errors_and_notes_from_every_crate_are_diagnostics(self):
         for package_id in (OWN_LIB, VENDORED):
@@ -132,6 +153,14 @@ class Classification(unittest.TestCase):
             (root / "crates/ui/Cargo.toml").write_text('[package]\nname = "cagents-ui"\n')
             (root / "crates/empty").mkdir()
             self.assertEqual(cargo_warnings.workspace_packages(root), {"cagents", "cagents-ui"})
+            # A vendored member is there for its tests; its warnings stay upstream's.
+            (root / "Cargo.toml").write_text('[workspace]\nmembers = [".", "crates/*", "vendor/renderer"]\n'
+                                             '[package]\nname = "cagents"\n')
+            (root / "vendor/renderer").mkdir(parents=True)
+            (root / "vendor/renderer/Cargo.toml").write_text('[package]\nname = "renderer"\n')
+            self.assertEqual(cargo_warnings.workspace_packages(root), {"cagents", "cagents-ui"})
+            self.assertEqual(cargo_warnings.workspace_packages(root, vendored=True),
+                             {"cagents", "cagents-ui", "renderer"})
             self.assertEqual(cargo_warnings.workspace_root(root / "crates/ui"), root.resolve())
             self.assertEqual(cargo_warnings.workspace_root(root / "crates/empty"), root.resolve())
             (root / "Cargo.toml").write_text("[workspace\n")
@@ -149,7 +178,7 @@ class Lane(unittest.TestCase):
         self.root = Path(temporary.name)
         scripts = self.root / "scripts"
         scripts.mkdir()
-        for name in ("cargo-lane", "cargo_warnings.py"):
+        for name in ("cargo-lane", "cargo_tests.py", "cargo_warnings.py"):
             shutil.copy(ROOT / "scripts" / name, scripts / name)
         (scripts / "cargo-gate").write_text(GATE)
         (scripts / "cargo-gate").chmod(0o755)
@@ -339,6 +368,76 @@ class Lane(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stdout, output)
 
+    def test_what_cargo_says_can_stay_in_its_place_among_what_programs_print(self):
+        # More than a pipe holds, so that a line on another stream would overtake some of it.
+        output = "".join(f"line {number}\n" for number in range(20_000))
+        result = self.lane("--in-order", "test", status=101, messages=[output], LANE_LAST="error: test failed\n")
+        self.assertEqual(result.returncode, 101)
+        self.assertEqual(result.stdout, f"    Checking cagents\n{output}error: test failed\n")
+        self.assertEqual(self.recorded(), [["test", "--message-format=json"]])
+
+    def test_what_a_test_left_running_is_not_waited_for(self):
+        left = self.root / "left"
+        self.addCleanup(lambda: os.kill(int(left.read_text()), signal.SIGKILL))
+        result = self.lane("--in-order", "test", messages=["it ran\n"], LANE_LEAVES=str(left), LANE_LAST="as it should\n")
+        self.assertEqual(result.stdout, "    Checking cagents\nit ran\nas it should\n")
+
+    def ran(self, *tests, filtered=0):
+        """What a test program prints that ran TESTS, `!` marking an ignored one."""
+        ignored = sum(test.startswith("!") for test in tests)
+        lines = [f"test {test.strip('!')} ... {'ignored, slow' if test.startswith('!') else 'ok'}\n" for test in tests]
+        return ["\n", f"running {len(tests)} tests\n", *lines,
+                f"\ntest result: ok. {len(tests) - ignored} passed; 0 failed; {ignored} ignored; 0 measured; "
+                f"{filtered} filtered out; finished in 0.01s\n"]
+
+    def test_a_test_command_ends_with_how_many_ran(self):
+        result = self.lane("test", "--lib", messages=self.ran("a::one", "a::two", "!a::slow") + self.ran("b::one"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr.splitlines()[-1],
+                         "cargo-lane: 3 tests ran: 3 passed, 0 failed (1 ignored, 0 filtered out)")
+        failed = self.lane("test", "nothing", status=101, messages=["test result: FAILED. 1 passed; 2 failed; "
+                           "0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"])
+        self.assertEqual(failed.returncode, 101)
+        self.assertEqual(failed.stderr.splitlines()[-1],
+                         "cargo-lane: 3 tests ran: 1 passed, 2 failed (0 ignored, 0 filtered out)")
+
+    def test_a_name_that_matches_no_test_fails_the_command_and_is_named(self):
+        none, some = self.ran(filtered=9), self.ran("a::one", "a::two", "!a::slow", filtered=6)
+        for arguments, messages, why in (
+            (("--lib", "wrong::"), none + none, "no test ran: wrong:: matches none"),
+            (("--lib", "--", "wrong::"), none, "no test ran: wrong:: matches none"),
+            (("--lib", "--", "--exact", "a::on"), none, "no test ran: a::on matches none"),
+            (("--test", "gated"), self.ran(), "no test ran: what was chosen has no tests"),
+            (("--lib", "slow"), self.ran("!a::slow", filtered=8), "no test ran: slow matches only ignored tests"),
+            (("--lib", "--", "a::", "wrong::", "slow"), some, "no test ran for wrong::, slow"),
+            (("--lib", "--", "a::one", "--exact", "a::"), some, "no test ran for a::"),
+        ):
+            with self.subTest(arguments=arguments):
+                result = self.lane("test", *arguments, messages=messages)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                last = result.stderr.splitlines()[-1]
+                self.assertTrue(last.startswith(f"cargo-lane: FAILED, {why}"), last)
+                self.assertIn(" ran: ", last)
+
+    def test_what_only_looks_like_a_name_or_a_miss_passes(self):
+        some = self.ran("a::one", "a::two - should panic", filtered=6)
+        quiet = [line for line in some if not line.startswith("test a::")]
+        for arguments, messages in (
+            (("-p", "cagents", "--features", "ui", "--test", "cli", "a::"), some),
+            (("--lib", "--", "--skip", "b::", "--test-threads", "1", "a::two"), some),
+            (("--lib", "--", "--quiet", "a::", "wrong::"), quiet),
+            # What a test prints first can follow its name, and look like a verdict.
+            (("--lib", "--", "--nocapture", "a::one"),
+             ["test a::one ... ignored the first try\n", *self.ran("a::one")[-1:]]),
+            (("--no-run", "wrong::"), []),
+            (("--lib", "--", "--list", "wrong::"), ["0 tests, 0 benchmarks\n"]),
+        ):
+            with self.subTest(arguments=arguments):
+                result = self.lane("test", *arguments, messages=messages)
+                self.assertEqual(result.returncode, 0, result.stderr)
+        # Only `cargo test` is judged by its tests.
+        self.assertEqual(self.lane("run", "wrong::", messages=self.ran()).returncode, 0)
+
     def test_the_closing_line_locates_ten_warnings_and_counts_the_rest(self):
         result = self.lane("check", messages=[diagnostic(OWN_LIB, "warning", f"unused {n}", "src/lib.rs", n)
                                               for n in range(12)])
@@ -349,7 +448,6 @@ class Lane(unittest.TestCase):
         self.assertNotIn("src/lib.rs:10", last)
 
     def test_a_signal_reaches_the_gate_whose_status_and_output_are_kept(self):
-        import signal
         for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
             with self.subTest(signal=number.name):
                 ready = self.root / f"ready-{number}"

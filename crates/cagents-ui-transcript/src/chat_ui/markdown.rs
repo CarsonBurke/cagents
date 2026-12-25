@@ -24,7 +24,9 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 */
+use super::table_layout::{Face, Measure};
 use super::{image_preview, math, pull_request_links};
+use crate::document_link::{EXTENSIONLESS_FILES, file_extension, names_host, written_position};
 use crate::ui_controls::ReferenceState;
 use cosmic::iced::widget::{span, text};
 use cosmic::iced::{Font, font};
@@ -619,6 +621,14 @@ impl Content {
     /// Returns the URLs of the Markdown images present in the [`Content`].
     pub fn images(&self) -> &HashSet<Uri> {
         &self.state.images
+    }
+
+    /// Each image the [`Content`] shows and how it came to, in reading order.
+    /// One shown twice is here twice.
+    pub fn pictures(&self) -> Vec<(&Uri, Place)> {
+        let mut pictures = Vec::new();
+        each_image(self.iter(), &mut |url, place| pictures.push((url, place)));
+        pictures
     }
 }
 
@@ -1512,6 +1522,17 @@ impl Text {
         read(&self.spans.text)
     }
 
+    /// How much room this text wants as a table's cell.
+    pub fn measure(&self) -> Measure {
+        Measure::of_runs(
+            &self.spans.text,
+            self.spans.runs.iter().map(|run| {
+                let Attributes { code, strong, .. } = run.attributes;
+                (run.end, Face { code, strong })
+            }),
+        )
+    }
+
     /// Feeds `state` everything this text draws or copies as: its text, how
     /// each run is set and where it links, its pull request labels and its
     /// formulas. Two texts that feed the same draw the same, so a block kept
@@ -1869,24 +1890,33 @@ pub fn shows_image(item: &Item) -> bool {
 }
 
 fn collect_images<'a>(items: impl IntoIterator<Item = &'a Item>, images: &mut HashSet<Uri>) {
+    each_image(items, &mut |url, _| {
+        images.insert(url.clone());
+    });
+}
+
+/// Visits the images `items` show, within quotes, lists and tables too, in
+/// reading order.
+fn each_image<'a>(
+    items: impl IntoIterator<Item = &'a Item>,
+    visit: &mut dyn FnMut(&'a Uri, Place),
+) {
     for item in items {
         match item {
-            Item::Image { url, .. } => {
-                images.insert(url.clone());
-            }
-            Item::Quote(items) => collect_images(items, images),
+            Item::Image { url, place, .. } => visit(url, *place),
+            Item::Quote(items) => each_image(items, visit),
             Item::List { bullets, .. } => {
                 for bullet in bullets {
-                    collect_images(bullet.items(), images);
+                    each_image(bullet.items(), visit);
                 }
             }
             Item::Table { columns, rows } => {
                 for column in columns {
-                    collect_images(&column.header, images);
+                    each_image(&column.header, visit);
                 }
                 for row in rows {
                     for cell in &row.cells {
-                        collect_images(cell, images);
+                        each_image(cell, visit);
                     }
                 }
             }
@@ -2456,6 +2486,11 @@ impl Relabelled {
     }
 }
 
+/// How deep lists and quotes nest before what is inside is shown as it was
+/// typed. Drawing, measuring and dropping an item recurse into what it holds,
+/// and a message can nest as deep as it is long.
+const MAX_NESTING: usize = 32;
+
 fn parse_with<'a>(
     mut state: impl BorrowMut<State> + 'a,
     markdown: &'a str,
@@ -2501,6 +2536,9 @@ fn parse_with<'a>(
     // there, such as a `<br>` opening the item, would leave the bullet or the
     // quote bar beside an empty line, so it is dropped.
     let mut opening_line = false;
+    // How many blocks and spans are open within a list or quote past
+    // `MAX_NESTING`, which was shown whole when it opened.
+    let mut past_nesting = 0usize;
 
     let inherited: Arc<HashMap<ReferenceLabel, Reference>> = match origin {
         Some(origin) => Arc::new(
@@ -2599,6 +2637,40 @@ fn parse_with<'a>(
     let parser = parser.into_offset_iter();
 
     parser.filter_map(move |(event, source)| {
+        if past_nesting > 0 {
+            match event {
+                pulldown_cmark::Event::Start(_) => past_nesting += 1,
+                pulldown_cmark::Event::End(_) => past_nesting -= 1,
+                _ => {}
+            }
+            return None;
+        }
+        if stack.len() >= MAX_NESTING
+            && matches!(
+                event,
+                pulldown_cmark::Event::Start(
+                    pulldown_cmark::Tag::List(_) | pulldown_cmark::Tag::BlockQuote(_)
+                )
+            )
+        {
+            past_nesting = 1;
+            opening_line = false;
+            if !spans.is_empty() {
+                let _ = produce(
+                    state.borrow_mut(),
+                    &mut stack,
+                    Item::Paragraph(spans.finish(true)),
+                    source.clone(),
+                );
+            }
+            let typed = math_source(markdown[source.clone()].trim_end()).into_owned();
+            return produce(
+                state.borrow_mut(),
+                &mut stack,
+                Item::Paragraph(Text::literal(typed)),
+                source,
+            );
+        }
         // Anything else drawn or opened on the first line, or the end of the
         // item, quote or paragraph, leaves no empty line to avoid.
         if !matches!(
@@ -3188,7 +3260,7 @@ fn push_formula(
     }
 }
 
-/// `tex` as it was written, from math as [`super::markdown_source`] hands
+/// `tex` as it was written, from source as [`super::markdown_source`] hands
 /// it over: with the line ends of display math it put on one line back,
 /// and without the backslash it escapes each `<` outside code with, which
 /// math, read verbatim, would otherwise keep.
@@ -3364,27 +3436,6 @@ fn references(text: &str) -> impl Iterator<Item = (usize, usize, Uri)> + '_ {
         })
 }
 
-/// Domain suffixes that end a host name far more often than a file name.
-const HOST_SUFFIXES: [&str; 17] = [
-    "com",
-    "net",
-    "org",
-    "io",
-    "co",
-    "dev",
-    "app",
-    "ai",
-    "edu",
-    "gov",
-    "test",
-    "localhost",
-    "internal",
-    "local",
-    "lan",
-    "cloud",
-    "svc",
-];
-
 /// Dotfiles common enough to link by name in a code span, where `.items` and
 /// `.env` as often read a field.
 const KNOWN_DOTFILES: [&str; 17] = [
@@ -3405,22 +3456,6 @@ const KNOWN_DOTFILES: [&str; 17] = [
     ".prettierrc.json",
     ".python-version",
     ".travis.yml",
-];
-
-/// File names that are conventionally written without an extension.
-const EXTENSIONLESS_FILES: [&str; 12] = [
-    "Makefile",
-    "GNUmakefile",
-    "makefile",
-    "Dockerfile",
-    "Containerfile",
-    "Justfile",
-    "justfile",
-    "Rakefile",
-    "Gemfile",
-    "Procfile",
-    "Vagrantfile",
-    "Jenkinsfile",
 ];
 
 /// Extensions a file name in a code span, with no directory or line, is
@@ -3504,8 +3539,9 @@ const KNOWN_FILE_NAMES: [&str; 31] = [
 /// A file needs a name that reads as one: an alphanumeric extension that
 /// starts with a letter, a dotfile, or a conventional extensionless name in a
 /// directory, such as `docker/Dockerfile`. It also needs one of:
-/// - a line, as in `src/lib.rs:12`, so a time such as `12:30`, `issue:42`,
-///   and an image tag such as `bitnami/redis:7` stay text;
+/// - a line or a range of them, as in `src/lib.rs:12-18` or
+///   `src/lib.rs#L12`, so a time such as `12:30`, `issue:42`, and an image tag
+///   such as `bitnami/redis:7` stay text;
 /// - a directory, as in `docs/report.html` or `/tmp/out.pdf`, so `and/or`
 ///   and `I/O` stay text. A first directory that reads as a host, such as
 ///   `localhost` or `docs.rs`, a web route, as in `/api/users.json`, and in
@@ -3539,19 +3575,10 @@ fn destination(reference: &str, code: bool) -> Option<Uri> {
     if reference.contains("://") {
         return None;
     }
-    let (path, position) = crate::document_link::file_position(reference);
+    let (path, position) = written_position(reference);
     // `api.example.com:5432` and `ghcr.io/org/app:2` name a host's port or an
     // image's tag, not a line of a file.
-    // No host starts with a dot, and dotfiles such as `.env.local` end in one.
-    let first = path.split('/').next().unwrap_or(path);
-    if first.starts_with(['@', '$']) {
-        return None;
-    }
-    if !first.starts_with('.')
-        && first.rsplit_once('.').is_some_and(|(_, suffix)| {
-            HOST_SUFFIXES.contains(&suffix.to_ascii_lowercase().as_str())
-        })
-    {
+    if path.starts_with(['@', '$']) || names_host(path) {
         return None;
     }
     if path.contains(':')
@@ -3562,11 +3589,7 @@ fn destination(reference: &str, code: bool) -> Option<Uri> {
         return None;
     }
     let name = path.rsplit('/').next().unwrap_or(path);
-    // `application/vnd.api+json` names a media type.
-    let extension = name.rsplit_once('.').filter(|(_, extension)| {
-        extension.starts_with(|ch: char| ch.is_ascii_alphabetic())
-            && extension.chars().all(|ch| ch.is_ascii_alphanumeric())
-    });
+    let extension = file_extension(name);
     let file = EXTENSIONLESS_FILES.contains(&name) || extension.is_some();
     let directory = !name.is_empty()
         && path.split_once('/').is_some_and(|(first, rest)| {

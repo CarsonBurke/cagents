@@ -100,6 +100,47 @@ class ChatDraftTest {
     }
 
     @Test
+    fun twoScreensOfOneChatWriteOneDraft() = runTest {
+        val drafts = drafts()
+        val screens = CoroutineScope(coroutineContext + Job())
+        val open = OpenChatDrafts(screens) { computer, session, scope -> ChatDraft(outgoing, drafts, computer, session, scope) }
+        val settle = {
+            Snapshot.sendApplyNotifications()
+            advanceUntilIdle()
+        }
+        val chat = open.open(DESK, S)
+        settle()
+        val sheet = open.open(DESK, S)
+        sheet.input = TextFieldValue("Half a comment")
+        settle()
+        open.close(DESK, S)
+        settle()
+        assertEquals("Half a comment", chat.text)
+        chat.input = TextFieldValue("Half a comment, and the rest")
+
+        // Dismissed while a photo is read, the last screen leaves it in the draft.
+        val photo = ImageAttachment("photo.png", "photo")
+        val ready = CompletableDeferred<ImageAttachment>()
+        chat.attached.addPhotos(listOf(photo), limit = 1, done = {}) { ready.await() }
+        settle()
+        open.close(DESK, S)
+        settle()
+        assertEquals(Draft("Half a comment, and the rest"), kept())
+        ready.complete(photo)
+        settle()
+        // It became ready in the settling, which is heard of next.
+        settle()
+        assertEquals("Half a comment, and the rest", kept()?.text)
+        assertEquals(listOf(photo), kept()?.images)
+
+        // Opened again, it is read back rather than the one closed.
+        val again = open.open(DESK, S)
+        settle()
+        assertEquals("Half a comment, and the rest", again.text)
+        screens.cancel()
+    }
+
+    @Test
     fun aPhotoThatCameBackIsNotReplacedByTheOneBeingMadeReady() = runTest {
         val sent = ImageAttachment("sent.png", "sent")
         val next = ImageAttachment("next.png", "next")

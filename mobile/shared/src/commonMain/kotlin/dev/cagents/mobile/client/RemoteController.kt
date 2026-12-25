@@ -121,6 +121,11 @@ data class RemoteState(
     /** The conversations the app follows, by session ID. They are watched again after a reconnect. */
     val conversations: Map<String, Conversation> = emptyMap(),
     /**
+     * The conversations left most recently, the last of them last, as they
+     * were then. One opened again shows at once while it is sent afresh.
+     */
+    internal val left: Map<String, Conversation> = emptyMap(),
+    /**
      * Whether [sessions] came over the connection that is up now. False
      * from when a connection ends until the next one sends the list again.
      */
@@ -233,6 +238,11 @@ class RemoteController(
     private val timeSource: TimeSource = TimeSource.Monotonic,
     /** The phone's own clock, in Unix milliseconds. */
     private val phoneClock: () -> Long = { Clock.System.now().toEpochMilliseconds() },
+    /**
+     * What the ages people are told count by, such as [RemoteState.lastHeard]:
+     * it goes on while the phone sleeps, when [timeSource] may stop.
+     */
+    private val ages: TimeSource = timeSource,
 ) : StartRemote {
     private val _state = MutableStateFlow(RemoteState())
     val state: StateFlow<RemoteState> = _state.asStateFlow()
@@ -249,6 +259,9 @@ class RemoteController(
 
     /** Held while the computer reads a page of a transcript detail. */
     private val readingDetail = Mutex()
+
+    /** Conversations opened that haven't been watched since: their next watch starts at the newest items. Guarded by [locked]. */
+    private val newlyOpened = HashSet<String>()
 
     /** Restarts under way, each of which starts the loop once done. Guarded by [locked]. */
     private var restarts = 0
@@ -475,20 +488,48 @@ class RemoteController(
         _state.update { state ->
             if (session in state.conversations) return@update state
             added = true
-            state.copy(conversations = state.conversations + (session to Conversation(session)))
+            val held = state.left[session]?.askingOnly(state.sessions?.firstOrNull { it.id == session }?.request?.id)
+            state.copy(
+                conversations = state.conversations + (session to (held ?: Conversation(session))),
+                left = state.left - session,
+            )
         }
-        if (added) sync(session, SyncKind.Watch)
+        if (!added) return
+        locked { newlyOpened += session }
+        sync(session, SyncKind.Watch)
     }
 
     /** Stops following a conversation. */
     fun close(session: String) {
-        _state.update { it.copy(conversations = it.conversations - session) }
+        _state.update { state ->
+            val held = state.conversations[session] ?: return@update state
+            state.copy(conversations = state.conversations - session, left = leaving(state, held))
+        }
         locked {
             resyncing -= session
             recoveries -= session
+            newlyOpened -= session
         }
         sync(session, SyncKind.Settle)
     }
+
+    /**
+     * [RemoteState.left] with [held] in it, unless there is nothing of it to
+     * show. Its checkpoint isn't kept: only what the next watch shows is read.
+     */
+    private fun leaving(state: RemoteState, held: Conversation): Map<String, Conversation> {
+        if (!held.loaded || held.ended != null) return state.left
+        val kept = held.markedStale(lastCurrent()).copy(readCheckpoint = null)
+        val left = state.left + (held.session to kept)
+        return if (left.size > KEPT_CONVERSATIONS) left - left.keys.first() else left
+    }
+
+    /**
+     * This without its requests but [request], the one the list names: the
+     * list is newer, and any other may have been answered since.
+     */
+    private fun Conversation.askingOnly(request: String?) =
+        copy(state = state.copy(requests = state.requests.filter { it.id == request }))
 
     /** Asks for an ended conversation again. */
     fun rewatch(session: String) {
@@ -735,6 +776,7 @@ class RemoteController(
     suspend fun setFastMode(session: String, enabled: Boolean) = call(Call.SetFastMode(session, enabled))
     suspend fun compact(session: String) = call(Call.Compact(session))
     suspend fun loadEarlier(session: String) = call(Call.LoadEarlier(session))
+    suspend fun showLatest(session: String, following: Boolean = false) = call(Call.ShowLatest(session, following))
     suspend fun answer(session: String, request: String, action: String, answers: List<FieldAnswer>, note: String = "") =
         call(Call.Answer(session, request, action, answers, note))
 
@@ -1012,7 +1054,7 @@ class RemoteController(
                     "Is it awake, and is this phone on its network or on Tailscale?",
             )
         }
-        val bridge = BridgeSession(channel, config.clientName, config.clientVersion, timeSource)
+        val bridge = BridgeSession(channel, config.clientName, config.clientVersion, timeSource, ages)
         var queue: Channel<Sync>? = null
         try {
             val welcome = withTimeoutOrNull(config.handshakeTimeout) { bridge.handshake() }
@@ -1210,7 +1252,8 @@ class RemoteController(
             val call = when {
                 wanted && (force || session !in watched) -> {
                     watched += session
-                    Call.WatchConversation(session)
+                    // Only one just opened starts at its newest items.
+                    Call.WatchConversation(session, returning = !locked { newlyOpened.remove(session) })
                 }
                 !wanted && watched.remove(session) -> {
                     // Let go, it no longer hears what changes there.
@@ -1373,17 +1416,18 @@ class RemoteController(
      * sessions and every conversation held are as of its last word.
      */
     private fun lost(bridge: BridgeSession) = _state.update { state ->
+        val at = lastHeardAfter(state, bridge)
         state.copy(
             caughtUp = false,
-            lastHeard = lastHeardAfter(state, bridge),
-            conversations = state.conversations.mapValues { (_, held) -> held.markedStale() },
+            lastHeard = at,
+            conversations = state.conversations.mapValues { (_, held) -> held.markedStale(at) },
         )
     }
 
     /** What [bridge] shows has stopped being current, while the connection itself goes on. */
     private fun outOfDate(bridge: BridgeSession) = _state.update { state ->
         // Current until now, when it stops hearing.
-        if (bridge.isClosed || !state.caughtUp) state else state.copy(caughtUp = false, lastHeard = state.lastHeard ?: timeSource.markNow())
+        if (bridge.isClosed || !state.caughtUp) state else state.copy(caughtUp = false, lastHeard = state.lastHeard ?: ages.markNow())
     }
 
     /** What [bridge] shows is current, as long as it is still the connection. */
@@ -1394,11 +1438,11 @@ class RemoteController(
 
     /** When what is shown dates from as [bridge] stops being live: now's last word, or an earlier one already out of date. */
     private fun lastHeardAfter(state: RemoteState, bridge: BridgeSession): TimeMark =
-        if (state.live) bridge.lastHeard else state.lastHeard ?: bridge.lastHeard
+        if (state.live) bridge.heardAt else state.lastHeard ?: bridge.heardAt
 
     private fun markStale(session: String) = _state.update { state ->
         val held = state.conversations[session] ?: return@update state
-        val marked = held.markedStale()
+        val marked = held.markedStale(lastCurrent())
         if (marked === held) state else state.copy(conversations = state.conversations + (session to marked))
     }
 
@@ -1406,12 +1450,15 @@ class RemoteController(
      * Out of date until watched again, unless it has ended: then there is
      * nothing more to hear, and the notice saying so is what it shows.
      */
-    private fun Conversation.markedStale() = if (stale || ended != null) this else copy(stale = true)
+    private fun Conversation.markedStale(since: TimeMark) = if (stale || ended != null) this else copy(staleSince = since)
+
+    /** When a conversation that isn't stale was last current, as it stops being followed. */
+    private fun lastCurrent(): TimeMark = current?.heardAt ?: ages.markNow()
 
     private fun markEnded(session: String, message: String) {
         _state.update { state ->
             val held = state.conversations[session] ?: return@update state
-            state.copy(conversations = state.conversations + (session to held.copy(ended = message, stale = false)))
+            state.copy(conversations = state.conversations + (session to held.copy(ended = message, staleSince = null)))
         }
     }
 
@@ -1503,6 +1550,9 @@ class RemoteController(
         }
 
         const val MAX_RECOVERIES = 3
+
+        /** How many conversations left are kept to show at once when opened again. */
+        const val KEPT_CONVERSATIONS = 8
 
         /** How far apart two readings of the clocks may be and still say the same. */
         val CLOCKS_AGREE = 10.seconds

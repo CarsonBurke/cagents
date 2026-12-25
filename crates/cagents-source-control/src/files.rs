@@ -59,7 +59,7 @@ fn open_root(worktree: &Path) -> Result<Root, RepositoryError> {
 pub(crate) fn read(request: &FileReadRequest) -> Result<FileReadReply, RepositoryError> {
     validated(&request.path)?;
     let root = open_root(&request.worktree)?;
-    let source = match resolve_editor_source(&root, &request.path)
+    let (source, read_only) = match resolve_editor_source(&root, &request.path)
         .map_err(|error| resolve_failure(&request.path, &error))?
     {
         EditorSource::Refused {
@@ -79,7 +79,7 @@ pub(crate) fn read(request: &FileReadRequest) -> Result<FileReadReply, Repositor
         EditorSource::Found { source, metadata } if !metadata.is_file() => {
             return Ok(FileReadReply::NotRegular { source });
         }
-        EditorSource::Found { source, .. } => source,
+        EditorSource::Found { source, metadata } => (source, metadata.permissions().readonly()),
     };
     let reader =
         Reader::open_beneath(&root, &source).map_err(|error| resolve_failure(&source, &error))?;
@@ -110,6 +110,7 @@ pub(crate) fn read(request: &FileReadRequest) -> Result<FileReadReply, Repositor
         source,
         fingerprint,
         revision: Some(revision),
+        read_only,
         total,
         bytes,
     })
@@ -170,7 +171,12 @@ pub(crate) fn write(
         .map_err(|error| resolve_failure(&request.path, &error))?
     {
         EditorSource::Found { source, metadata }
-            if source == request.path && metadata.is_file() => {}
+            if source == request.path && metadata.is_file() =>
+        {
+            if request.unless_read_only && metadata.permissions().readonly() {
+                return Ok(FileWriteOutcome::ReadOnly);
+            }
+        }
         _ => {
             return Err(failure(format!(
                 "{} is no longer the file this tab opened. Reload it before saving.",

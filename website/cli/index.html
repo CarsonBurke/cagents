@@ -48,14 +48,14 @@
         <header class="section-head">
           <h2 id="delegate-title">Agents that start agents, within limits</h2>
           <p class="section-lede">
-            cagents installs a skill into Claude Code, Codex and Oh My Pi, so
-            an agent can hand work to another, even one from a different
-            provider, and wait for its result.
+            cagents installs a skill into Claude Code, Codex, Antigravity, Muse
+            and Oh My Pi, so an agent can hand work to another, even one from a
+            different provider, and wait for its result.
           </p>
         </header>
         <ul class="points">
           <li><h3>No more permission than its parent</h3><p>An agent can't start a child that may do more without asking than it may itself.</p></li>
-          <li><h3>Concurrency limits</h3><p>By default, 8 runs per caller and 32 in total. Only you can raise them, from the CLI.</p></li>
+          <li><h3>Concurrency limits</h3><p>At least 32 agents can work at once, more with more memory. What you start past that waits its turn.</p></li>
           <li><h3>Messages between sessions</h3><p><code>cagents send</code>, <code>ask</code> and <code>reply</code> pass notes between agents, delivered when the chat is idle.</p></li>
         </ul>
       </section>
@@ -82,7 +82,7 @@
         </header>
         <dl class="specs">
           <div><dt>Agents</dt><dd>Claude Code, Codex, Antigravity, Muse and Oh My Pi</dd></div>
-          <div><dt>Commands</dt><dd><code>spawn</code>, <code>list</code>, <code>status</code>, <code>wait</code>, <code>send</code>, <code>requests</code>, <code>answer</code>, <code>interrupt</code>, <code>close</code></dd></div>
+          <div><dt>Commands</dt><dd><code>spawn</code>, <code>list</code>, <code>status</code>, <code>wait</code>, <code>send</code>, <code>requests</code>, <code>answer</code>, <code>interrupt</code>, <code>set</code>, <code>close</code></dd></div>
           <div><dt>Sessions</dt><dd><code>cagents ls</code>, <code>whoami</code> and <code>transcript</code> inspect what's running</dd></div>
           <div><dt>Completions</dt><dd>bash, zsh, fish, elvish and PowerShell</dd></div>
         </dl>

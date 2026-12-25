@@ -23,7 +23,7 @@ use crate::{
     chat,
     host::{
         agent_execution,
-        model::automation_prompts::{Legacy, Settled},
+        model::automation_prompts::{Legacy, Settled, SettledRequest},
         state::{DeliberateClose, SharedHost},
     },
     model::{AgentId, TerminalId},
@@ -95,7 +95,7 @@ fn seed_one(host: &SharedHost, key: &str, legacy_file: Option<&Path>) -> Result<
     if let Some(minutes) = kept.reuse_minutes {
         definition.reuse_minutes = Some(minutes);
     }
-    let (definition, identity) = service::prepare_builtin(host, definition)?;
+    let (definition, identity) = service::prepare_builtin(host, definition, None)?;
     // Its old ID, which its sessions and decisions from before carry, unless
     // a downgrade left a removed one with it.
     let id = if key == PERMISSION_REVIEWER && !first_id_used {
@@ -251,9 +251,11 @@ fn read_legacy_from(db: &Connection, now_ms: u64) -> Result<Kept, String> {
         .map_err(sql)?
         .into_iter()
         .filter_map(|(session, at_ms, record)| {
+            let request = serde_json::from_str::<chat::Request>(&record).ok()?;
             Some(Settled {
                 session: session.parse().ok()?,
-                request: serde_json::from_str::<chat::Request>(&record).ok()?,
+                request_id: request.id.clone(),
+                request: SettledRequest::Whole(Box::new(request)),
                 at_ms: u64::try_from(at_ms).ok().filter(|at| *at > oldest)?,
             })
         })
@@ -300,7 +302,7 @@ fn close_legacy_agents(host: &SharedHost, agents: &[AgentId]) {
 fn record_legacy_chat(
     host: &SharedHost,
     agent: AgentId,
-) -> Result<Option<DeliberateClose<'_>>, String> {
+) -> Result<Option<DeliberateClose>, String> {
     let registry = agent_execution::registry(host)?;
     let agent = match registry
         .lock()

@@ -98,6 +98,11 @@ impl Handle {
         self.0.send_back.signal.notify();
     }
 
+    /// Every agent a person gave its task, or `None` when that can't be read.
+    pub(in crate::host) fn agents_handed_over(&self) -> Option<BTreeSet<AgentId>> {
+        self.store(|store| store.handed_over())
+    }
+
     /// What became of the problems of the pull requests in `scope`.
     pub(in crate::host) fn sent_back(
         &self,
@@ -629,8 +634,15 @@ impl<E: ProcessExecutor> Watcher<E> {
                 || standing == Standing::Closed
                 || matches!(
                     standing,
-                    Standing::Idle | Standing::Scheduled | Standing::Exited
-                ) && !waiting.contains(lineage)
+                    Standing::Idle
+                        | Standing::Scheduled
+                        | Standing::Exited
+                        // What it is told is its next try.
+                        | Standing::Failed
+                        | Standing::Crashed
+                        | Standing::CutOff
+                ) && !sessions.is_silent(*lineage)
+                    && !waiting.contains(lineage)
                     && !agent.session.as_ref().is_some_and(held)
                     && registry.unfinished_agent_runs(agent.id)?.is_empty();
             if rests {
@@ -852,7 +864,7 @@ fn post(
     registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .keep_relayed_message(message)
+        .keep_message_once(message)
         .map_err(|error| error.to_string())?;
     work.store(|store| store.posted(message.id));
     mailbox::wake(host);

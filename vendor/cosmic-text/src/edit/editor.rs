@@ -231,6 +231,7 @@ impl<'buffer> Edit<'buffer> for Editor<'buffer> {
     fn delete_range(&mut self, start: Cursor, end: Cursor) {
         let record = self.change.is_some();
         let change_item = self.with_buffer_mut(|buffer| {
+            buffer.text_edited();
             let first = &mut buffer.lines[start.line];
             if start.line == end.line && first.has_uniform_attrs() {
                 let range = start.index..end.index;
@@ -332,6 +333,7 @@ impl<'buffer> Edit<'buffer> for Editor<'buffer> {
 
         let record = self.change.is_some();
         let (cursor, change_item) = self.with_buffer_mut(|buffer| {
+            buffer.text_edited();
             // Save cursor for change tracking
             let start = cursor;
 
