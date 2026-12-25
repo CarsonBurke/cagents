@@ -1679,7 +1679,9 @@ impl Cagents {
         let navigation = &mut runtime.find_navigation;
         if navigation.moved.load(Ordering::Acquire) {
             navigation.forget_presses();
-            navigation.whole.stay_put();
+            if navigation.whole.stay_put() {
+                navigation.arrive_at_row();
+            }
             return Task::none();
         }
         let awaited = navigation.whole.awaits();

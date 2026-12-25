@@ -2601,3 +2601,47 @@ fn a_chat_shown_again_goes_on_to_the_match_it_was_going_to() {
         assert_eq!(lands_on_for_test(runtime, "item-19"), !scrolled);
     }
 }
+
+/// If the match a scrolled reader left disappears and gives way to its
+/// neighbour, resuming Find still steps cleanly through the neighbour's
+/// matches instead of staying on the vanished row.
+#[test]
+fn a_vanished_match_while_scrolled_keeps_stepping_through_its_neighbour() {
+    let (mut app, target, handle) =
+        asked_before(&["Is a needle this needle?"], "A needle and a needle.");
+    drop(find_for_test(&mut app, target, "needle".into()));
+    assert_eq!(
+        come_to(&mut app, target),
+        place("source", 2, Some("1 of 2"))
+    );
+
+    wheel_away(&mut app, target);
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    for item in &mut snapshot.items {
+        if item.id == "source" {
+            let mut updated = (**item).clone();
+            if let ItemContent::Text { text, .. } = &mut updated.content {
+                *text = "No match here.".into();
+            }
+            *item = Arc::new(updated);
+        }
+    }
+    handle.publish_snapshot_for_test(snapshot);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.refresh();
+    preparation::drain_fixture(runtime);
+    drop(settle_current_find_for_test(&mut app, target));
+    assert!(!app.chat_runtime(target).unwrap().find_navigation.pending());
+
+    drop(app.handle_chat_ui(Action::FindEnter(target)));
+    assert_eq!(
+        come_to(&mut app, target),
+        place("question-0", 5, Some("1 of 2"))
+    );
+    press(&mut app, target, &[false]);
+    assert_eq!(
+        come_to(&mut app, target),
+        place("question-0", 17, Some("2 of 2"))
+    );
+}

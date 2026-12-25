@@ -616,11 +616,15 @@ impl Whole {
         }
     }
     /// Keeps the count and the current match up to date for a reader who moved
-    /// on by themselves, and takes them nowhere.
-    pub(super) fn stay_put(&mut self) {
+    /// on by themselves, and takes them nowhere. Returns whether the current
+    /// match changed.
+    pub(super) fn stay_put(&mut self) -> bool {
         self.stay();
         if self.go().is_some() {
             self.origin = None;
+            true
+        } else {
+            false
         }
     }
     /// Takes the place of the item the reader was at before the search first
