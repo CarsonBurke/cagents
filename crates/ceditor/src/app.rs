@@ -15,7 +15,7 @@ use cagents_source_control::{CommitAll, HistoryMutations, Index, commit_all, ups
 use cagents_ui_kit::settings_widgets::{Setting, field as settings_field, group as settings_group};
 use cagents_ui_kit::{
     design,
-    editor::language::DocumentLanguage,
+    editor::{Written, language::DocumentLanguage},
     editor_assistance::{
         self, AttachmentState, OpenDocument, RoutedEvent, RuntimeEventOutcome, RuntimeEventPolicy,
     },
@@ -432,6 +432,17 @@ pub struct SavedNote {
     view: crate::preferences::TabView,
     /// How many times opening waited for a write of the note to finish.
     waits: u8,
+    /// Whether the disk didn't confirm the file.
+    unconfirmed: bool,
+}
+
+/// A file saved as another, whose edits go once the copy is on screen.
+struct SavedCopy {
+    original: CardId,
+    /// The file `original` showed when it was saved.
+    file: PathBuf,
+    copy: CardId,
+    path: PathBuf,
 }
 
 impl SavedNote {
@@ -439,7 +450,7 @@ impl SavedNote {
     /// since the note was saved there. Answers as [`replace_version`] does.
     ///
     /// [`replace_version`]: cagents_ui_kit::editor::replace_version
-    fn write_since(&self, text: &str) -> Result<Option<String>, ReplaceRefusal> {
+    fn write_since(&self, text: &str) -> Result<Written, ReplaceRefusal> {
         // Taken first, so that a write after the read makes it another version.
         let version = file_version(&self.path).ok_or(ReplaceRefusal::Changed)?;
         let on_disk = std::fs::read(&self.path).map_err(|error| error.to_string())?;
@@ -677,6 +688,8 @@ pub enum Message {
     CloseTab(CardId),
     CloseWindow,
     SaveClose,
+    /// Closes the tab once its text is saved as another file.
+    SaveCloseAs,
     /// As `SaveClose`, over a file its prompt showed to be newer.
     OverwriteClose,
     DiscardClose,
@@ -1284,6 +1297,7 @@ pub struct Editor {
     /// Why saving the tab being closed somewhere else failed, for its prompt
     /// to say until the next try.
     close_save_error: Option<(CardId, String)>,
+    saved_copies: Vec<SavedCopy>,
     exiting: bool,
     window_focused: bool,
     lsp: LspManager,
@@ -1782,7 +1796,17 @@ fn kept_version_notice(path: &Path, kept: &str) -> String {
 
 /// Writes `text` to a file made at `path`. Answers whether it did, or something
 /// is there already.
-fn create_new_file(path: &Path, text: &str) -> Result<bool, String> {
+fn create_new_file(path: &Path, text: &str) -> Result<Option<Written>, String> {
+    create_new_file_syncing(path, text, |parent| {
+        std::fs::File::open(parent).and_then(|directory| directory.sync_all())
+    })
+}
+
+fn create_new_file_syncing(
+    path: &Path,
+    text: &str,
+    sync_parent: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<Option<Written>, String> {
     let parent = path.parent().ok_or("File has no parent directory")?;
     let _protection =
         cagents::worktree_cleanup::protect(parent).map_err(|error| error.to_string())?;
@@ -1791,7 +1815,7 @@ fn create_new_file(path: &Path, text: &str) -> Result<bool, String> {
         .create_new(true)
         .open(path)
     {
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
         file => file.map_err(|error| error.to_string())?,
     };
     if let Err(error) =
@@ -1801,10 +1825,14 @@ fn create_new_file(path: &Path, text: &str) -> Result<bool, String> {
         let _ = std::fs::remove_file(path);
         return Err(error.to_string());
     }
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::File::open(parent).and_then(|directory| directory.sync_all());
+    let synced = sync_parent(parent);
+    if let Err(error) = &synced {
+        tracing::warn!(path = %path.display(), %error, "the disk did not confirm a new file");
     }
-    Ok(true)
+    Ok(Some(Written {
+        kept: None,
+        unconfirmed: synced.is_err(),
+    }))
 }
 
 /// The Pull requests panel body: the open pull requests of the reviewed

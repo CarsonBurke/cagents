@@ -1868,6 +1868,7 @@ the moment an alert is sent can lose or repeat it.
 - The editor opens UTF-8 text files up to 8 MiB. For a larger file, one in
   another encoding or one that isn't text, it says why and offers **Open in** your
   external editor, or **Show in file manager** when none is set or in ceditor.
+  For a file on another device it only says why.
 - **Wrap long lines** is off by default. Markdown and plain text wrap anyway unless
   you turn off **Wrap Markdown and text**. Editor and terminal text default to 14
   logical pixels; a terminal font size you already saved is kept.
@@ -2781,8 +2782,10 @@ scripts/run-ceditor-development /path/to/project   # isolated development identi
   next to the editor settings; **Ctrl+S** then chooses where it lives.
 - **Ctrl+Shift+S** saves the active file as another file and opens it in a tab
   of its own, unsaved edits included. A file that can't be saved offers the same
-  beside the reason. The first file goes back to its saved text only once the
-  new one holds your edits, and undoing there brings them back.
+  beside the reason and in the prompt when you close the tab. The first file
+  goes back to its saved text only once the new one is open in front of you with
+  your edits, and undoing there brings them back. Otherwise it keeps them, and a
+  notice says where the new file is.
 - Its settings, including file-list mode, are stored separately from cagents.
 - Right-click a file to rename, duplicate, or copy its absolute or relative
   path. Rename and duplicate never overwrite an existing file. Unsaved changes

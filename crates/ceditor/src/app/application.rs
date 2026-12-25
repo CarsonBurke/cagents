@@ -176,6 +176,7 @@ impl Application for Editor {
             closing: None,
             close_confirmed: false,
             close_save_error: None,
+            saved_copies: Vec::new(),
             exiting: false,
             window_focused: false,
             lsp,
@@ -834,6 +835,7 @@ impl Application for Editor {
                         overwrite: matches!(action, Message::OverwriteClose),
                     }))
                 }
+                Message::SaveCloseAs => self.closing.map_or_else(Task::none, |id| self.save_as(id)),
                 Message::DiscardClose => {
                     if let Some(id) = self.closing {
                         let untitled = self.tab(id).is_some_and(|tab| self.tab_is_untitled(tab));
@@ -2530,6 +2532,7 @@ impl Application for Editor {
                 }
             }
         })();
+        let settled_copies = self.settle_saved_copies();
         // A tab switch dismisses the outgoing strip without moving either
         // buffer's caret or carrying the query into another file.
         let find_closed = previous_tabs.0 != self.active
@@ -2603,6 +2606,7 @@ impl Application for Editor {
         }
         Task::batch([
             task,
+            settled_copies,
             restored_view,
             self.keep_focus_in_emptied_notices(had_notices),
             self.notification_focus(),
@@ -3103,6 +3107,15 @@ impl Application for Editor {
                         widget::button::destructive("Discard and close")
                             .id(widget::Id::new("ceditor.close.discard"))
                             .on_press(Message::DiscardClose)
+                            .into(),
+                    );
+                }
+                // The same save would fail again.
+                if tab.runtime.save_error().is_some() && !untitled_note && !deleted {
+                    controls.push(
+                        widget::button::standard("Save as…")
+                            .id(widget::Id::new("ceditor.close.save_as"))
+                            .on_press(Message::SaveCloseAs)
                             .into(),
                     );
                 }

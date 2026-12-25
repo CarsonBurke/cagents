@@ -1,4 +1,11 @@
 use super::*;
+use cagents::repository::editor_file::names_kept_version;
+
+/// Says after a copy was saved that `original` still has its edits.
+fn still_in(original: &Path) -> String {
+    let name = original.file_name().unwrap_or_default().to_string_lossy();
+    format!(" Your unsaved edits are still in {name} too.")
+}
 
 impl Editor {
     pub(super) fn pending_discard(&self) -> Option<&sidebar::DiscardConfirmation> {
@@ -817,6 +824,8 @@ impl Editor {
             replaces: None,
         };
         self.pending_save_as.insert(id, pending);
+        self.set_notice(NoticeSource::SaveAs, None);
+        self.close_save_error = None;
         Self::choose_place(id, file.is_some(), folder, file_name)
     }
 
@@ -848,18 +857,40 @@ impl Editor {
         id: CardId,
         result: Result<Option<PathBuf>, String>,
     ) -> Task<Message> {
-        let Some(mut pending) = self.pending_save_as.remove(&id) else {
+        let Some(pending) = self.pending_save_as.remove(&id) else {
             return Task::none();
+        };
+        // Closing the chooser is what the person did last.
+        self.typed_since_asking = false;
+        let asked_again = self
+            .sourced_notices
+            .get(&NoticeSource::SaveAs)
+            .is_some_and(|notice| !notice.dismissed);
+        let Some(result) = result.transpose() else {
+            // Why it asked again is still all there is to know.
+            return if asked_again {
+                self.show_answer()
+            } else {
+                Task::none()
+            };
+        };
+        // The list that opened to say so would keep the file behind it.
+        let resumed = if asked_again && self.notices_answer {
+            self.close_notices()
+        } else {
+            Task::none()
         };
         self.set_notice(NoticeSource::SaveAs, None);
         self.close_save_error = None;
-        // Closing the chooser is what the person did last.
-        self.typed_since_asking = false;
-        let path = match result {
-            Ok(Some(path)) => path,
-            Ok(None) => return Task::none(),
-            Err(error) => return self.refuse_save_as(id, error),
+        let saved = match result {
+            Ok(path) => self.save_at(id, pending, path),
+            Err(error) => self.refuse_save_as(id, error),
         };
+        Task::batch([resumed, saved])
+    }
+
+    /// Writes the text of tab `id` to the chosen `path` and opens it there.
+    fn save_at(&mut self, id: CardId, mut pending: PendingSaveAs, path: PathBuf) -> Task<Message> {
         if self.untitled_root().is_some_and(|directory| {
             path.parent()
                 .is_some_and(|parent| paths_equal(parent, &directory))
@@ -886,6 +917,7 @@ impl Editor {
                 .as_deref()
                 .is_some_and(|original| paths_equal(&path, original))
         {
+            self.close_confirmed |= self.closing == Some(id);
             return self.update(Message::Repository(RepositoryAction::Save {
                 card: id,
                 overwrite: false,
@@ -903,10 +935,10 @@ impl Editor {
             Some(version) => cagents_ui_kit::editor::replace_version(&path, version, &text),
             None => create_new_file(&path, &text)
                 .map_err(ReplaceRefusal::Failed)
-                .and_then(|made| made.then_some(None).ok_or(ReplaceRefusal::Changed)),
+                .and_then(|made| made.ok_or(ReplaceRefusal::Changed)),
         };
-        let kept = match written {
-            Ok(kept) => kept,
+        let Written { kept, unconfirmed } = match written {
+            Ok(written) => written,
             // Not the file the reader agreed to replace, so the chooser asks
             // about the one there now.
             Err(ReplaceRefusal::Changed) => {
@@ -920,11 +952,13 @@ impl Editor {
                 let again = format!(
                     "\u{201c}{name}\u{201d} {why}, so nothing was saved. Choose again where to save."
                 );
-                if self.closing == Some(id) {
+                let said = if self.closing == Some(id) {
                     self.close_save_error = Some((id, again));
+                    Task::none()
                 } else {
                     self.set_notice(NoticeSource::SaveAs, Some(again));
-                }
+                    self.show_answer()
+                };
                 let named =
                     pending.original.is_some() || self.tab(id).is_some_and(|tab| tab.deleted);
                 let folder = path.parent().map(Path::to_path_buf);
@@ -937,11 +971,16 @@ impl Editor {
                         ..pending
                     },
                 );
-                return place;
+                return Task::batch([said, place]);
             }
             Err(ReplaceRefusal::Failed(error)) => {
                 let file = path.canonicalize().unwrap_or(path);
-                let reason = format!("Couldn’t save {}: {error}.", file.display());
+                let next = if self.closing == Some(id) {
+                    "Choose another place."
+                } else {
+                    "Choose another place with Save as."
+                };
+                let reason = format!("Couldn’t save {}: {error}. {next}", file.display());
                 return self.refuse_save_as(id, reason);
             }
         };
@@ -954,19 +993,36 @@ impl Editor {
                 stayed = self.cancel_exit();
             }
         }
+        if let Some(original) = pending.original.as_deref().filter(|_| open)
+            && self.closing == Some(id)
+        {
+            // Its edits are in the copy, which answers the prompt about them.
+            if !unconfirmed && self.edits_are_in(id, &path) {
+                return Task::batch([stayed, self.update(Message::DiscardClose)]);
+            }
+            let name = |path: &Path| {
+                let name = path.file_name().unwrap_or_default();
+                name.to_string_lossy().into_owned()
+            };
+            let reason = format!(
+                "Saved {}{} {} still has its unsaved edits: discard them, or cancel and choose.",
+                name(&path),
+                if unconfirmed {
+                    ", but the disk didn\u{2019}t confirm it."
+                } else {
+                    "."
+                },
+                name(original)
+            );
+            self.close_save_error = Some((id, reason));
+            return stayed;
+        }
         if self.exiting {
+            // The prompt that is up is about another tab.
             if pending.original.is_some() {
-                // Its edits are in the copy, so the prompt about them is
-                // answered. One about another tab waits for its own answer.
-                if self.closing != Some(id) || !open || !self.edits_are_in(id, &path) {
-                    return Task::none();
-                }
-                if let Some(tab) = self.tab_mut(id) {
-                    tab.discard_on_exit = true;
-                }
-                self.closing = None;
-                self.close_confirmed = false;
-            } else if open {
+                return Task::none();
+            }
+            if open {
                 self.remove_tab(id);
             }
             return self.continue_exit();
@@ -992,6 +1048,7 @@ impl Editor {
             text,
             view,
             waits: 0,
+            unconfirmed,
         };
         let opening = cosmic::task::future(async move {
             // The saved note reads as the reader chose, unless its new name
@@ -1033,11 +1090,8 @@ impl Editor {
 
     /// Opens the file that `note.original` was saved as, in a tab beside it.
     ///
-    /// The original keeps its edits until the copy on disk is seen to hold
-    /// them. Only then does it go back to its saved text, as one step that
-    /// undo takes back, and its recovery copy goes with the edits. When
-    /// anything stands in the way it keeps them: a copy that can't be opened,
-    /// a save still running, or another program writing the copy.
+    /// The original keeps its edits until the copy is on screen with them:
+    /// see [`Self::settle_saved_copies`].
     fn open_saved_copy(
         &mut self,
         note: SavedNote,
@@ -1048,26 +1102,33 @@ impl Editor {
         let opened = match result {
             Ok(opened) => opened,
             Err(error) => {
-                let reason = format!(
-                    "Saved {}, but couldn\u{2019}t open it: {error}. Your edits are still in {first} too.",
+                let mut reason = format!(
+                    "Saved {}, but couldn\u{2019}t open it: {error}.",
                     note.path.display()
                 );
+                if self.holds_edits(note.card, original) {
+                    reason.push_str(&still_in(original));
+                }
                 return self.refuse_save_as(note.card, reason);
             }
         };
-        let shown = self.still_shows(note.card, original);
-        // Typed while the copy was being opened. Text that is no longer
-        // unsaved was saved to the original, or undone there.
-        let since = self
+        // Text that is no longer unsaved was saved to the original, or
+        // undone there.
+        let edits = self
             .tab(note.card)
-            .filter(|tab| shown && tab.runtime.is_dirty())
-            .and_then(|tab| tab.runtime.written_text())
-            .filter(|text| *text != note.text);
+            .filter(|_| self.holds_edits(note.card, original))
+            .and_then(|tab| tab.runtime.written_text());
+        let mut unconfirmed = note.unconfirmed;
         let mut refused = None;
-        if let Some(text) = since {
-            match note.write_since(&text) {
-                Ok(None) => {}
-                Ok(Some(kept)) => self.push_notice(kept_version_notice(&note.path, &kept)),
+        // Typed while the copy was being opened.
+        if let Some(text) = edits.as_deref().filter(|text| *text != note.text) {
+            match note.write_since(text) {
+                Ok(written) => {
+                    unconfirmed |= written.unconfirmed;
+                    if let Some(kept) = written.kept {
+                        self.push_notice(kept_version_notice(&note.path, &kept));
+                    }
+                }
                 Err(refusal) => {
                     let reason = match refusal {
                         ReplaceRefusal::Changed => {
@@ -1084,9 +1145,16 @@ impl Editor {
                 }
             }
         }
-        let drops = shown && self.edits_are_in(note.card, &note.path);
+        if unconfirmed && refused.is_none() && edits.is_some() {
+            refused = Some(format!(
+                "Saved {}, but the disk didn\u{2019}t confirm it.{}",
+                note.path.display(),
+                still_in(original)
+            ));
+        }
         let focus = note.selection_epoch == self.selection_epoch;
         let count = self.tabs.len();
+        let file = opened.file.as_ref().map(|file| opened.root.join(file));
         let mut tasks = vec![self.add_at(opened, focus, note.view.editor)];
         if self.tabs.len() > count {
             let mut tab = self.tabs.pop().expect("a tab was just added");
@@ -1102,16 +1170,88 @@ impl Editor {
                 .map_or(self.tabs.len(), |index| index + 1);
             self.tabs.insert(beside, tab);
         }
-        if drops
-            && self
-                .tab_mut(note.card)
-                .is_some_and(|tab| tab.runtime.abandon_unsaved_changes())
+        let copy = file.and_then(|file| self.file_owner(&file));
+        // A tab that had the file open still shows what was there before.
+        if let Some(card) = copy
+            && self.tabs.len() == count
+            && self.tab(card).is_some_and(|tab| {
+                tab.pending_file.is_none()
+                    && !tab.runtime.blocks_navigation()
+                    && tab.runtime.written_text() != edits
+            })
         {
-            tasks.push(self.drain(note.card));
+            tasks.push(self.update(Message::Repository(RepositoryAction::Reload { card })));
         }
         // Last, since the open list would keep the copy in the background.
         if let Some(refused) = refused {
             tasks.push(self.refuse_save_as(note.card, refused));
+        } else if let Some(copy) = copy.filter(|_| edits.is_some()) {
+            self.saved_copies.push(SavedCopy {
+                original: note.card,
+                file: original.to_path_buf(),
+                copy,
+                path: note.path,
+            });
+        }
+        Task::batch(tasks)
+    }
+
+    /// Whether tab `id` still shows `original` with edits that aren't in it.
+    fn holds_edits(&self, id: CardId, original: &Path) -> bool {
+        self.still_shows(id, original) && self.tab(id).is_some_and(|tab| tab.runtime.is_dirty())
+    }
+
+    /// Lets each file that was saved as another go back to its saved text
+    /// once the copy is in front, as editable text with the same edits. It is
+    /// one step that undo takes back, and the recovery copy goes with the
+    /// edits. When the copy can't be shown, or the person went elsewhere, the
+    /// edits stay and the answer says where the copy is.
+    pub(super) fn settle_saved_copies(&mut self) -> Task<Message> {
+        if self.saved_copies.is_empty() {
+            return Task::none();
+        }
+        let mut tasks = Vec::new();
+        for saved in std::mem::take(&mut self.saved_copies) {
+            if !self.holds_edits(saved.original, &saved.file) {
+                continue;
+            }
+            let in_front = self.active == Some(saved.copy);
+            let opening = self
+                .tab(saved.copy)
+                .is_some_and(|tab| tab.pending_file.is_some() || tab.runtime.document_opening());
+            let saving = self
+                .tab(saved.original)
+                .is_some_and(|tab| tab.runtime.is_saving());
+            if in_front && (opening || saving) {
+                self.saved_copies.push(saved);
+                continue;
+            }
+            let text = |id| self.tab(id).and_then(|tab| tab.runtime.written_text());
+            let shown = text(saved.copy);
+            let same = shown == text(saved.original);
+            let but = if !in_front {
+                ""
+            } else if shown.is_none() {
+                ", but the editor can\u{2019}t show it"
+            } else if !same {
+                ", but its tab has other text"
+            } else if self.edits_are_in(saved.original, &saved.path) {
+                if self
+                    .tab_mut(saved.original)
+                    .is_some_and(|tab| tab.runtime.abandon_unsaved_changes())
+                {
+                    tasks.push(self.drain(saved.original));
+                }
+                continue;
+            } else {
+                ""
+            };
+            let answer = format!(
+                "Saved {}{but}.{}",
+                saved.path.display(),
+                still_in(&saved.file)
+            );
+            tasks.push(self.refuse_save_as(saved.original, answer));
         }
         Task::batch(tasks)
     }
@@ -1185,8 +1325,11 @@ impl Editor {
         let text = self.untitled_text(note.card);
         if text != note.text {
             match note.write_since(&text) {
-                Ok(None) => {}
-                Ok(Some(kept)) => self.push_notice(kept_version_notice(&note.path, &kept)),
+                Ok(written) => {
+                    if let Some(kept) = written.kept {
+                        self.push_notice(kept_version_notice(&note.path, &kept));
+                    }
+                }
                 Err(refusal) => {
                     let reason = match refusal {
                         ReplaceRefusal::Changed => {
@@ -1880,6 +2023,11 @@ impl Editor {
     /// as an answer when there is none.
     fn refuse_save_as(&mut self, id: CardId, reason: String) -> Task<Message> {
         if self.closing == Some(id) {
+            // Nothing else says where that version is, so it outlasts the
+            // prompt.
+            if names_kept_version(&reason) {
+                self.push_notice(reason.clone());
+            }
             self.close_save_error = Some((id, reason));
             return Task::none();
         }

@@ -1499,6 +1499,7 @@ fn editor() -> Editor {
         closing: None,
         close_confirmed: false,
         close_save_error: None,
+        saved_copies: Vec::new(),
         exiting: false,
         window_focused: false,
         lsp: LspManager::new(Vec::new()),
@@ -9810,6 +9811,7 @@ fn a_note_saved_as_keeps_what_was_typed_while_its_file_opened() {
         text: "first\n".into(),
         view: crate::preferences::TabView::default(),
         waits: 0,
+        unconfirmed: false,
     };
     drop(app.open_saved_note(note, Editor::resolve_open(destination.clone())));
     assert_eq!(
@@ -11171,10 +11173,8 @@ fn edits_stay_in_the_file_when_the_copy_does_not_hold_them() {
             "typed alpha"
         };
         assert_eq!(text_in(&app, id).as_deref(), Some(expected));
-        let said = app
-            .notices_text()
-            .is_some_and(|notices| notices.contains("still in a.txt"));
-        assert_eq!(said, typed);
+        let notices = app.notices_text().unwrap();
+        assert!(notices.contains("still in a.txt"), "{notices}");
     }
 
     // The copy is gone before it opens.
@@ -11204,6 +11204,7 @@ fn a_cancelled_or_failed_save_as_leaves_the_file_as_it_was() {
     let notices = app.notices_text().unwrap();
     assert!(notices.contains("no chooser"), "{notices}");
     assert!(notices.contains("copy.txt"), "{notices}");
+    assert!(notices.contains("another place with Save as."), "{notices}");
 }
 
 #[test]
@@ -11226,6 +11227,7 @@ fn a_save_still_running_keeps_the_edits_in_the_file() {
         view: crate::preferences::TabView::default(),
         // It has waited for that save as long as it does.
         waits: 100,
+        unconfirmed: false,
     };
     drop(app.open_saved_note(note, Editor::resolve_open(copy)));
     assert_eq!(app.tabs.len(), 2);
@@ -11284,11 +11286,151 @@ fn edits_stay_while_the_chosen_file_has_edits_of_its_own() {
         text: "typed alpha".into(),
         view: crate::preferences::TabView::default(),
         waits: 0,
+        unconfirmed: false,
     };
-    drop(app.open_saved_note(note, Editor::resolve_open(copy)));
+    let resolved = Editor::resolve_open(copy);
+    drop(app.update(Message::NoteSaved(Box::new(note), resolved)));
     assert_eq!(app.tabs.len(), 2);
     assert!(app.tab(id).unwrap().runtime.is_dirty());
     assert_eq!(text_in(&app, other).as_deref(), Some("unsaved theirs"));
+    let notices = app.notices_text().unwrap();
+    assert!(notices.contains("its tab has other text"), "{notices}");
+}
+
+/// The edits go only once the person has the copy in front of them, as text.
+#[test]
+fn edits_stay_when_the_copy_is_not_shown() {
+    for behind in [false, true] {
+        let (_parent, copy, mut app, id, opening) = saved_as_copy();
+        if behind {
+            app.settings_open = true;
+        } else {
+            let file = std::fs::OpenOptions::new().write(true).open(&copy).unwrap();
+            file.set_len(9 * 1024 * 1024).unwrap();
+        }
+        run_tasks(&mut app, opening);
+        assert_eq!(app.tabs.len(), 2);
+        assert!(app.tab(id).unwrap().runtime.is_dirty(), "behind: {behind}");
+        assert_eq!(text_in(&app, id).as_deref(), Some("typed alpha"));
+        assert!(app.saved_copies.is_empty());
+        let notices = app.notices_text().unwrap();
+        assert!(notices.contains("copy.txt"), "{notices}");
+        assert!(notices.contains("still in a.txt"), "{notices}");
+        assert_eq!(notices.contains("show it"), !behind, "{notices}");
+    }
+}
+
+/// A crash could still take the copy, so the edits keep their recovery.
+#[test]
+fn edits_stay_when_the_disk_did_not_confirm_the_copy() {
+    let (_parent, root, mut app, id) = dirty_tab(false);
+    let copy = root.with_file_name("copy.txt");
+    let written = create_new_file_syncing(&copy, "typed alpha", |_| {
+        Err(std::io::Error::other("the disk is gone"))
+    });
+    let written = written.unwrap().expect("a new file");
+    assert!(written.unconfirmed);
+    let note = SavedNote {
+        original: Some(root.join("a.txt")),
+        card: id,
+        selection_epoch: app.selection_epoch,
+        scratch: None,
+        path: copy.clone(),
+        text: "typed alpha".into(),
+        view: crate::preferences::TabView::default(),
+        waits: 0,
+        unconfirmed: written.unconfirmed,
+    };
+    let opening = app.update(Message::NoteSaved(
+        Box::new(note),
+        Editor::resolve_open(copy),
+    ));
+    run_tasks(&mut app, opening);
+    assert_eq!(app.tabs.len(), 2);
+    assert!(app.tab(id).unwrap().runtime.is_dirty());
+    let notices = app.notices_text().unwrap();
+    assert!(notices.contains("confirm it"), "{notices}");
+}
+
+/// The prompt would otherwise go on asking as if nothing had been saved.
+#[test]
+fn a_copy_that_leaves_the_edits_is_named_in_the_close_prompt() {
+    let (_parent, root, mut app, id) = dirty_tab(false);
+    let copy = root.with_file_name("copy.txt");
+    std::fs::write(&copy, "theirs").unwrap();
+    let open = app.add(Editor::resolve_open(copy.clone()).unwrap(), true);
+    run_tasks(&mut app, open);
+    // Its own edits could still replace the copy on disk.
+    let other = app.active.unwrap();
+    paste(&mut app, other, "unsaved ");
+    drop(app.update(Message::CloseTab(id)));
+    assert_eq!(app.closing, Some(id));
+    drop(app.update(Message::SaveCloseAs));
+    let agreed = file_version(&copy);
+    drop(app.update(Message::SavedAs(id, Ok(Some(copy.clone())), agreed)));
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), "typed alpha");
+    assert_eq!(app.closing, Some(id));
+    let tab = app.tab(id).unwrap();
+    assert!(tab.runtime.is_dirty());
+    assert_eq!(
+        app.close_notice(tab).as_deref(),
+        Some(
+            "Saved copy.txt. a.txt still has its unsaved edits: discard them, or cancel and choose."
+        )
+    );
+}
+
+#[test]
+fn a_close_whose_save_failed_can_save_as_another_file() {
+    let (_parent, root, mut app, id) = dirty_tab(false);
+    let offered = |app: &Editor| dialog_names(app).iter().any(|name| name == "Save as…");
+    drop(app.update(Message::CloseTab(id)));
+    assert!(!offered(&app), "nothing has failed yet");
+    let file = root.join("a.txt");
+    let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&file, permissions).unwrap();
+    let save = app.update(Message::SaveClose);
+    run_tasks(&mut app, save);
+    assert_eq!(app.closing, Some(id));
+    assert!(offered(&app));
+
+    drop(app.update(Message::SaveCloseAs));
+    let copy = root.with_file_name("copy.txt");
+    let close = app.update(Message::SavedAs(id, Ok(Some(copy.clone())), None));
+    run_tasks(&mut app, close);
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), "typed alpha");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "alpha");
+    assert!(app.tab(id).is_none());
+    assert_eq!(app.closing, None);
+}
+
+/// Why the chooser is back is an answer, which cancelling it doesn't take
+/// away, and which doesn't keep the copy behind it.
+#[test]
+fn a_chooser_that_asks_again_says_why_until_it_is_answered() {
+    for cancelled in [true, false] {
+        let (_parent, root, mut app, id) = dirty_tab(false);
+        drop(app.save_as(id));
+        let copy = root.with_file_name("copy.txt");
+        std::fs::write(&copy, "theirs").unwrap();
+        drop(app.update(Message::SavedAs(id, Ok(Some(copy.clone())), None)));
+        assert!(app.notices_open);
+        let agreed = file_version(&copy);
+        let chosen = (!cancelled).then(|| copy.clone());
+        let task = app.update(Message::SavedAs(id, Ok(chosen), agreed));
+        run_tasks(&mut app, task);
+        assert_eq!(app.notices_open, cancelled);
+        assert_eq!(app.tab(id).unwrap().runtime.is_dirty(), cancelled);
+        if cancelled {
+            let notices = app.notices_text().unwrap();
+            assert!(notices.contains("changed after you chose it"), "{notices}");
+        } else {
+            assert_eq!(app.notices_text(), None);
+            let shown = app.current().unwrap().shown_file();
+            assert_eq!(shown, Some(copy.as_path()));
+        }
+    }
 }
 
 /// A chooser answered after the tab went on to another file saves the text

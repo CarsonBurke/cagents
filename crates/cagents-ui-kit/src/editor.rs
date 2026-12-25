@@ -1244,13 +1244,31 @@ fn check_svg_layers(
 /// `text`, if it is still at `version`; see [`publish_replacement`]. Another
 /// file, or none, is left as it is, and refused as [`ReplaceRefusal::Changed`].
 ///
-/// Answers what to tell the person when the save went through and another
-/// version was kept beside the file. A failure names one kept there itself.
+/// A failure names another version kept beside the file itself.
 pub fn replace_version(
     path: &Path,
     version: fs_safety::FileRevision,
     text: &str,
-) -> Result<Option<String>, ReplaceRefusal> {
+) -> Result<Written, ReplaceRefusal> {
+    replace_version_syncing(path, version, text, fs_safety::sync_directory)
+}
+
+/// What there is to know of a file that was written.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Written {
+    /// What to tell the person when another version was kept beside the file.
+    pub kept: Option<String>,
+    /// Whether the disk didn't confirm the file, so that a crash could still
+    /// lose it.
+    pub unconfirmed: bool,
+}
+
+fn replace_version_syncing(
+    path: &Path,
+    version: fs_safety::FileRevision,
+    text: &str,
+    sync_parent: impl FnOnce(&Root) -> io::Result<()>,
+) -> Result<Written, ReplaceRefusal> {
     let path = match fs::canonicalize(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Err(ReplaceRefusal::Changed);
@@ -1283,6 +1301,7 @@ pub fn replace_version(
             "the path names no regular file".into(),
         ));
     }
+    let mut unconfirmed = false;
     let published = publish_replacement(
         &parent,
         name,
@@ -1291,18 +1310,23 @@ pub fn replace_version(
         // Its version alone, which is compared anyway: the person agreed to
         // replace the file whatever it holds, and it can be of any size.
         |_, _| true,
-        fs_safety::sync_directory,
+        |parent| {
+            let synced = sync_parent(parent);
+            unconfirmed = synced.is_err();
+            synced
+        },
     );
     match published {
         Ok(published) => {
-            let Some(warning) = published.durability_error else {
-                return Ok(None);
-            };
-            if kept_another_version(&warning) {
-                return Ok(Some(warning));
+            let warning = published.durability_error;
+            if unconfirmed {
+                let warning = warning.as_deref();
+                tracing::warn!(path = %path.display(), warning, "the disk did not confirm a save");
             }
-            tracing::warn!(path = %path.display(), %warning, "the disk did not confirm a save");
-            Ok(None)
+            Ok(Written {
+                kept: warning.filter(|warning| kept_another_version(warning)),
+                unconfirmed,
+            })
         }
         // Deleted, say, in the last moment.
         Err(ReplaceRefusal::Failed(error))

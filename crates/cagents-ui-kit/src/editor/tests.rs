@@ -942,7 +942,7 @@ fn a_replaced_file_keeps_its_shared_ownership_and_access_mode() {
     let before = file.metadata().unwrap();
     assert_eq!(
         replace_version(&path, version_of(&path), "after\n"),
-        Ok(None)
+        Ok(Written::default())
     );
     let after = fs::metadata(&path).unwrap();
     assert_eq!((after.uid(), after.gid()), (before.uid(), group));
@@ -975,7 +975,7 @@ fn only_the_version_agreed_on_is_replaced() {
 
     assert_eq!(
         replace_version(&link, version_of(&path), "mine\n"),
-        Ok(None)
+        Ok(Written::default())
     );
     assert_eq!(fs::read_to_string(&path).unwrap(), "mine\n");
     assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
@@ -987,6 +987,23 @@ fn only_the_version_agreed_on_is_replaced() {
         Err(ReplaceRefusal::Changed)
     );
     assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+}
+
+/// A caller that gives up its only other copy of the text has to know.
+#[test]
+fn a_replacement_the_disk_did_not_confirm_says_so() {
+    let root = tempdir().unwrap();
+    let path = root.path().join("notes.md");
+    fs::write(&path, "before\n").unwrap();
+    let written = replace_version_syncing(&path, version_of(&path), "mine\n", |_| {
+        Err(io::Error::other("the disk is gone"))
+    });
+    let expected = Written {
+        kept: None,
+        unconfirmed: true,
+    };
+    assert_eq!(written, Ok(expected));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "mine\n");
 }
 
 /// Another program can write, replace or delete the file after the last look
@@ -1103,7 +1120,7 @@ fn a_replaced_file_keeps_its_set_id_bits_and_extended_attributes() {
 
     assert_eq!(
         replace_version(&path, version_of(&path), "after\n"),
-        Ok(None)
+        Ok(Written::default())
     );
     assert_eq!(fs::read_to_string(&path).unwrap(), "after\n");
     assert_eq!(
