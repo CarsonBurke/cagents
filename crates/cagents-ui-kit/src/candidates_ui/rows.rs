@@ -37,6 +37,8 @@ pub struct Row {
     pub pull_request: bool,
     /// Untouched for so long that the list folds it away.
     pub old: bool,
+    /// An agent is at work on it, or waits there for the person.
+    pub worked_on: bool,
     /// When it last changed, or zero when nothing says.
     pub touched_ms: u64,
     /// How much there is to read. Work that is not committed yet has only
@@ -61,7 +63,7 @@ pub fn card(candidate: &Candidate) -> CardRef {
     }
 }
 
-/// What a row's work is about, in a few sentences: a pull request's description
+/// What a row's work is about, in a sentence: a pull request's description
 /// was written last, and for others to read, then comes what was `filed`,
 /// then what the first commit says beneath its subject.
 pub fn summary<'a>(item: Option<&'a Item>, filed: Option<&'a str>) -> Option<&'a str> {
@@ -81,8 +83,8 @@ pub fn is_open(state: &CandidateState) -> bool {
 /// Every piece of work to go through: the board's candidates, with what was
 /// filed about them, and the filed ones the board has no card for.
 ///
-/// `summaries` holds what each filed candidate's description opens with, by its
-/// position in `candidates`.
+/// `summaries` holds the first sentence of each filed candidate's
+/// description, by its position in `candidates`.
 pub fn rows(board: &Board, candidates: &[Candidate], summaries: &[Option<String>]) -> Vec<Row> {
     let filed = filed(candidates);
     let projects: HashMap<&Path, _> = board
@@ -222,6 +224,7 @@ fn of_item(
         namesake: false,
         pull_request,
         old: item.column == Column::Stale,
+        worked_on: item.has_live_agent(),
         touched_ms: item.touched_at_unix_ms().unwrap_or_default(),
         size,
         search,
@@ -244,6 +247,7 @@ fn of_candidate(
         namesake: false,
         pull_request: false,
         old: candidate.updated_ms < old_before,
+        worked_on: false,
         touched_ms: candidate.updated_ms,
         size: Size::default(),
         search: [
@@ -346,6 +350,8 @@ pub struct Filter {
     /// One project, by its repository, or all of them.
     pub project: Option<PathBuf>,
     pub pull_requests: PullRequestFilter,
+    /// Only what an agent is on.
+    pub worked_on: bool,
     /// What is typed in the filter field.
     pub query: String,
 }
@@ -353,7 +359,9 @@ pub struct Filter {
 impl Filter {
     /// Whether anything but the project narrows the list.
     pub fn narrows(&self) -> bool {
-        self.pull_requests != PullRequestFilter::Any || !self.query.trim().is_empty()
+        self.worked_on
+            || self.pull_requests != PullRequestFilter::Any
+            || !self.query.trim().is_empty()
     }
 
     /// How many of these rows it lets through: the old ones, which no count
@@ -386,6 +394,7 @@ impl Filter {
             .map(|row| {
                 self.has_project(row)
                     && self.pull_requests.admits(row.pull_request)
+                    && (row.worked_on || !self.worked_on)
                     && words.iter().all(|word| row.search.contains(word))
             })
             .collect()
@@ -539,10 +548,12 @@ pub fn lines(listing: &Listing, unfolded: bool) -> Vec<Line> {
     lines
 }
 
-/// How many rows each of the header's tabs has, within the project chosen,
-/// before what is typed narrows them.
+/// How many rows each of the header's choices would show, within the project
+/// chosen, before the others narrow them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Counts {
+    pub all: usize,
+    pub worked_on: usize,
     pub local: usize,
     pub pull_requests: usize,
 }
@@ -554,6 +565,8 @@ impl Counts {
             .iter()
             .filter(|row| !row.old && filter.has_project(row))
         {
+            counts.all += 1;
+            counts.worked_on += usize::from(row.worked_on);
             if row.pull_request {
                 counts.pull_requests += 1;
             } else {
@@ -1060,6 +1073,12 @@ pub(super) mod tests {
         assert_eq!(found(&query("rounding")), ["Close the seam"]);
         assert!(found(&query("map seam")).is_empty());
         assert!(!query("  ").narrows());
+        let working = Filter {
+            worked_on: true,
+            ..Filter::default()
+        };
+        assert_eq!(found(&working), ["Close the seam"]);
+        assert!(working.narrows());
         let local = Filter {
             pull_requests: PullRequestFilter::Without,
             query: "labels".to_owned(),
@@ -1071,6 +1090,8 @@ pub(super) mod tests {
         assert_eq!(
             Counts::of(&rows, &local),
             Counts {
+                all: 2,
+                worked_on: 1,
                 local: 1,
                 pull_requests: 1
             }

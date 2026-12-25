@@ -47,8 +47,8 @@ class PublisherGitEnvironment(unittest.TestCase):
         self.publisher = scripts / "publish-release"
         self.publisher.write_bytes(PUBLISHER.read_bytes())
         self.publisher.chmod(0o755)
-        helper = "release-github-tags.sh"
-        (scripts / helper).write_bytes((ROOT / "scripts" / helper).read_bytes())
+        for helper in ("release-github-tags.sh", "release-signatures.sh"):
+            (scripts / helper).write_bytes((ROOT / "scripts" / helper).read_bytes())
         self.guarded = self.directory / "unexpected-command"
         tools = self.directory / "tools"
         tools.mkdir()

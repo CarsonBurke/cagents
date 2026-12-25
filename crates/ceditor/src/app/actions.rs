@@ -1690,6 +1690,20 @@ impl Editor {
         if let Some(task) = self.block_close_if_carrying_edits(None) {
             return task;
         }
+        // A save that began since the close was asked for counts as a file
+        // change below. It only has to land, and settling it comes back here.
+        let saving: Vec<CardId> = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.runtime.is_saving())
+            .map(|tab| tab.id)
+            .collect();
+        for id in saving {
+            if let Some(save) = self.close_after_save(id) {
+                self.decline_pending_launches();
+                return save;
+            }
+        }
         if self.note_operation_recovery_close_blocked() {
             self.push_notice(
                 "A file change hasn’t finished, so this window stays open. What it needs is at the top of the window.".into(),

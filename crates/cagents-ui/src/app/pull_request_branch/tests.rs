@@ -122,6 +122,7 @@ fn head_missing() -> Result<PullRequestCreationOutcome, PullRequestNotSent> {
             stderr: said.into(),
             ..pull_request_test_failure(1)
         },
+        existing: None,
     })
 }
 
@@ -459,7 +460,10 @@ fn a_branch_that_was_published_is_said_to_be_when_creating_fails() {
             format!("{created}GitHub didn't find the branch yet. Wait a moment, then try again."),
         ),
         (
-            Ok(PullRequestCreationOutcome::NotCreated { failure: failure() }),
+            Ok(PullRequestCreationOutcome::NotCreated {
+                failure: failure(),
+                existing: None,
+            }),
             format!("{created}Your title and description are kept, so you can try again."),
         ),
         (

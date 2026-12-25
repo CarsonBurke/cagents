@@ -1836,7 +1836,10 @@ fn legacy_initialize_retries_optional_suggestions_once_without_weakening_other_o
 /// the settings as they are, so the new read is not sent, and not refused.
 #[test]
 fn reading_permission_settings_again_while_a_read_or_change_is_unanswered_adds_nothing() {
-    let mut adapter = Claude::default();
+    let mut adapter = Claude {
+        ready: true,
+        ..Claude::default()
+    };
     let read = adapter.command(Command::RefreshPermissions).unwrap();
     assert_eq!(read.writes[0]["request"]["subtype"], "get_settings");
     let again = adapter.command(Command::RefreshPermissions).unwrap();
@@ -1883,7 +1886,10 @@ fn reading_permission_settings_again_while_a_read_or_change_is_unanswered_adds_n
 /// reply, should it come after all, changes nothing.
 #[test]
 fn an_unanswered_permission_settings_read_is_retired_after_its_grace() {
-    let mut adapter = Claude::default();
+    let mut adapter = Claude {
+        ready: true,
+        ..Claude::default()
+    };
     let lost = adapter.command(Command::RefreshPermissions).unwrap();
     adapter.permissions_asked =
         Some(Instant::now() - PERMISSION_READ_GRACE - Duration::from_millis(1));
@@ -1923,7 +1929,10 @@ fn an_unanswered_permission_settings_read_is_retired_after_its_grace() {
 /// for the panel and the next change, without holding later reads back.
 #[test]
 fn a_failed_permission_settings_read_keeps_the_last_reported_settings() {
-    let mut adapter = Claude::default();
+    let mut adapter = Claude {
+        ready: true,
+        ..Claude::default()
+    };
     let first = adapter.command(Command::RefreshPermissions).unwrap();
     adapter
         .receive(json!({"type":"control_response","response":{
@@ -1990,6 +1999,7 @@ fn a_malformed_permission_settings_read_is_non_fatal_and_keeps_the_last_reported
 #[test]
 fn permission_settings_changes_wait_for_provider_confirmation_and_preserve_reasoning() {
     let mut adapter = Claude {
+        ready: true,
         reasoning: Some("high".into()),
         ..Claude::default()
     };
@@ -1998,7 +2008,6 @@ fn permission_settings_changes_wait_for_provider_confirmation_and_preserve_reaso
             text: "This is a disposable checkout.".into(),
         },
     };
-    assert!(adapter.command(update.clone()).is_err());
     let read = adapter.command(Command::RefreshPermissions).unwrap();
     assert_eq!(read.writes[0]["request"]["subtype"], "get_settings");
     let confirmed = adapter
@@ -2055,9 +2064,462 @@ fn permission_settings_changes_wait_for_provider_confirmation_and_preserve_reaso
     );
 }
 
+fn allow_rule(rule: &str) -> Command {
+    Command::UpdatePermissionSettings {
+        update: chat::PermissionSettingsUpdate::AddRule {
+            behavior: chat::PermissionBehavior::Allow,
+            rule: rule.into(),
+        },
+    }
+}
+
+/// A `get_settings` answer whose session overlay allows `rules`.
+fn session_rules(rules: &[&str]) -> Value {
+    json!({"effective":{},"sources":[
+        {"source":"flagSettings","settings":{"permissions":{"allow":rules}}}
+    ]})
+}
+
+fn control_error(id: &str, error: &str) -> Value {
+    json!({"type":"control_response","response":{"subtype":"error","request_id":id,"error":error}})
+}
+
+/// The id of the one control request `step` writes, which must be `expected`
+/// on the wire.
+fn only_request(step: &Step, expected: Value) -> String {
+    assert_eq!(step.writes.len(), 1);
+    assert_eq!(step.writes[0]["request"], expected);
+    step.writes[0]["request_id"].as_str().unwrap().to_owned()
+}
+
+fn lose_permission_reply(adapter: &mut Claude) {
+    adapter.permissions_asked =
+        Some(Instant::now() - PERMISSION_READ_GRACE - Duration::from_millis(1));
+}
+
+/// A chat that just came back has no settings yet. A change made there is
+/// made once, to the settings Claude then reports, and so is the next one.
+#[test]
+fn a_permission_change_in_a_chat_that_just_came_back_is_made_once_to_what_claude_reports() {
+    let mut adapter = Claude::default();
+    let asked = adapter.command(allow_rule("Read(./docs/**)")).unwrap();
+    assert!(asked.events.is_empty());
+    let read = only_request(&asked, json!({"subtype":"get_settings"}));
+    let again = adapter.command(Command::RefreshPermissions).unwrap();
+    assert!(again.writes.is_empty() && again.events.is_empty());
+    assert_eq!(
+        adapter.command(allow_rule("Read(./src/**)")).unwrap_err(),
+        "Wait for Claude to confirm the previous permission settings change"
+    );
+
+    let reported = adapter
+        .receive(reply(&read, session_rules(&["Bash(ls)"])))
+        .unwrap();
+    assert!(matches!(
+        reported.events.as_slice(),
+        [Event::PermissionSettings(_)]
+    ));
+    let apply = only_request(
+        &reported,
+        json!({"subtype":"apply_flag_settings","settings":{
+            "permissions":{"allow":["Bash(ls)","Read(./docs/**)"]}
+        }}),
+    );
+    let repeated = adapter
+        .receive(reply(&read, session_rules(&["Bash(ls)"])))
+        .unwrap();
+    assert!(repeated.writes.is_empty() && repeated.events.is_empty());
+
+    let taken = adapter.receive(reply(&apply, json!({}))).unwrap();
+    let confirm = only_request(&taken, json!({"subtype":"get_settings"}));
+    let confirmed = adapter
+        .receive(reply(
+            &confirm,
+            session_rules(&["Bash(ls)", "Read(./docs/**)"]),
+        ))
+        .unwrap();
+    assert!(confirmed.writes.is_empty());
+    assert!(matches!(
+        confirmed.events.as_slice(),
+        [Event::PermissionSettings(_)]
+    ));
+    assert!(adapter.unkept_change_at_exit().is_none());
+
+    let next = adapter.command(allow_rule("Read(./src/**)")).unwrap();
+    only_request(
+        &next,
+        json!({"subtype":"apply_flag_settings","settings":{
+            "permissions":{"allow":["Bash(ls)","Read(./docs/**)","Read(./src/**)"]}
+        }}),
+    );
+}
+
+/// The read a change waits for can fail. The change is then refused and
+/// forgotten, and the next one asks for the settings again.
+#[test]
+fn a_permission_change_whose_settings_read_fails_is_refused_and_not_made_later() {
+    let failures: [(fn(&str) -> Value, &str); 2] = [
+        (
+            |id| control_error(id, "settings file is not valid JSON"),
+            "Claude couldn't change its permission settings: settings file is not valid JSON",
+        ),
+        (
+            |id| reply(id, json!({})),
+            "Claude couldn't change its permission settings: Claude did not return effective permission settings",
+        ),
+    ];
+    for (failed, reason) in failures {
+        let mut adapter = Claude::default();
+        let asked = adapter.command(allow_rule("Read(./docs/**)")).unwrap();
+        let read = only_request(&asked, json!({"subtype":"get_settings"}));
+        let refused = adapter.receive(failed(&read)).unwrap();
+        assert!(refused.writes.is_empty());
+        assert!(matches!(
+            refused.events.as_slice(),
+            [Event::Error { message, fatal: false }] if message == reason
+        ));
+
+        let next = adapter.command(allow_rule("Read(./src/**)")).unwrap();
+        assert!(next.events.is_empty());
+        let read = only_request(&next, json!({"subtype":"get_settings"}));
+        let reported = adapter.receive(reply(&read, session_rules(&[]))).unwrap();
+        only_request(
+            &reported,
+            json!({"subtype":"apply_flag_settings","settings":{
+                "permissions":{"allow":["Read(./src/**)"]}
+            }}),
+        );
+    }
+}
+
+/// Once Claude took a change, a failure to read it back doesn't say that it
+/// wasn't made, and the next change keeps it.
+#[test]
+fn a_permission_change_claude_took_but_could_not_confirm_is_not_called_refused() {
+    let mut adapter = Claude::default();
+    let asked = adapter.command(allow_rule("Read(./docs/**)")).unwrap();
+    let read = only_request(&asked, json!({"subtype":"get_settings"}));
+    let reported = adapter.receive(reply(&read, session_rules(&[]))).unwrap();
+    let apply = reported.writes[0]["request_id"].as_str().unwrap();
+    let taken = adapter.receive(reply(apply, json!({}))).unwrap();
+    let confirm = only_request(&taken, json!({"subtype":"get_settings"}));
+    let failed = adapter
+        .receive(control_error(&confirm, "settings file is busy"))
+        .unwrap();
+    assert!(failed.writes.is_empty());
+    assert!(matches!(
+        failed.events.as_slice(),
+        [Event::Error { message, fatal: false }]
+            if message == "Claude took the permission settings change but couldn't confirm it: settings file is busy"
+    ));
+
+    let next = adapter.command(allow_rule("Read(./src/**)")).unwrap();
+    let read = only_request(&next, json!({"subtype":"get_settings"}));
+    let reported = adapter
+        .receive(reply(&read, session_rules(&["Read(./docs/**)"])))
+        .unwrap();
+    only_request(
+        &reported,
+        json!({"subtype":"apply_flag_settings","settings":{
+            "permissions":{"allow":["Read(./docs/**)","Read(./src/**)"]}
+        }}),
+    );
+}
+
+/// A lost settings reply takes its change with it: that is said, and a reply
+/// that comes after all doesn't make the change behind the reader's back.
+#[test]
+fn a_permission_change_whose_settings_reply_is_lost_is_reported_and_not_made_late() {
+    let mut adapter = Claude::default();
+    let asked = adapter.command(allow_rule("Read(./docs/**)")).unwrap();
+    let lost = only_request(&asked, json!({"subtype":"get_settings"}));
+    lose_permission_reply(&mut adapter);
+    let next = adapter.command(allow_rule("Read(./src/**)")).unwrap();
+    assert!(matches!(
+        next.events.as_slice(),
+        [Event::Error { message, fatal: false }]
+            if message.starts_with("Claude didn't confirm the permission settings change")
+    ));
+    let read = only_request(&next, json!({"subtype":"get_settings"}));
+    let late = adapter.receive(reply(&lost, session_rules(&[]))).unwrap();
+    assert!(late.writes.is_empty() && late.events.is_empty());
+    let reported = adapter.receive(reply(&read, session_rules(&[]))).unwrap();
+    only_request(
+        &reported,
+        json!({"subtype":"apply_flag_settings","settings":{
+            "permissions":{"allow":["Read(./src/**)"]}
+        }}),
+    );
+}
+
+/// Claude may have made a change whose answer was lost, so the next change
+/// is made to a fresh read.
+#[test]
+fn a_permission_change_after_one_whose_answer_was_lost_is_made_to_a_fresh_read() {
+    let mut adapter = Claude::default();
+    let asked = adapter.command(allow_rule("Read(./docs/**)")).unwrap();
+    let read = only_request(&asked, json!({"subtype":"get_settings"}));
+    let reported = adapter.receive(reply(&read, session_rules(&[]))).unwrap();
+    assert_eq!(
+        reported.writes[0]["request"]["subtype"],
+        "apply_flag_settings"
+    );
+    lose_permission_reply(&mut adapter);
+    let next = adapter.command(allow_rule("Read(./src/**)")).unwrap();
+    let read = only_request(&next, json!({"subtype":"get_settings"}));
+    let reported = adapter
+        .receive(reply(&read, session_rules(&["Read(./docs/**)"])))
+        .unwrap();
+    only_request(
+        &reported,
+        json!({"subtype":"apply_flag_settings","settings":{
+            "permissions":{"allow":["Read(./docs/**)","Read(./src/**)"]}
+        }}),
+    );
+}
+
+/// Claude can close at any step of a change. Until it confirms one, the chat
+/// doesn't repeat it when it comes back, and says that it wasn't kept.
+#[test]
+fn a_permission_change_claude_closed_on_is_said_not_to_be_kept() {
+    let mut adapter = Claude {
+        ready: true,
+        ..Claude::default()
+    };
+    assert!(adapter.unkept_change_at_exit().is_none());
+    adapter.command(Command::RefreshPermissions).unwrap();
+    assert!(
+        adapter.unkept_change_at_exit().is_none(),
+        "a read alone loses nothing"
+    );
+    let not_kept = |adapter: &Claude| {
+        let notice = adapter.unkept_change_at_exit().unwrap();
+        assert!(matches!(
+            notice.content,
+            ItemContent::Delivery { kind: DeliveryKind::Notice, summary, .. }
+                if summary == "The permission settings change wasn't kept"
+        ));
+        assert!(matches!(
+            adapter.stopped_continuity(),
+            super::super::StoppedContinuity::None
+        ));
+    };
+    let mut adapter = Claude {
+        ready: true,
+        ..Claude::default()
+    };
+    let mut step = adapter.command(allow_rule("Read(./docs/**)")).unwrap();
+    for answer in [session_rules(&[]), json!({})] {
+        not_kept(&adapter);
+        let id = step.writes[0]["request_id"].as_str().unwrap().to_owned();
+        step = adapter.receive(reply(&id, answer)).unwrap();
+    }
+    not_kept(&adapter);
+    let confirm = only_request(&step, json!({"subtype":"get_settings"}));
+    adapter
+        .receive(reply(&confirm, session_rules(&["Read(./docs/**)"])))
+        .unwrap();
+    assert!(adapter.unkept_change_at_exit().is_none());
+    assert!(matches!(
+        adapter.stopped_continuity(),
+        super::super::StoppedContinuity::Claude(_)
+    ));
+}
+
+/// What a chat that stops now takes along to when it comes back.
+fn kept_flags(adapter: &Claude) -> Value {
+    adapter
+        .stopped_continuity()
+        .claude_settings()
+        .map_or(Value::Null, |settings| Value::Object(settings.flags))
+}
+
+/// A change Claude took without confirming it is kept for when the chat comes
+/// back as soon as a read shows it, and not before.
+#[test]
+fn a_permission_change_a_later_read_shows_is_kept_for_when_the_chat_comes_back() {
+    for lost in [
+        "the read after it",
+        "its answer",
+        "both, with a second read",
+    ] {
+        let mut adapter = Claude {
+            ready: true,
+            permissions: Some(
+                super::super::claude_permissions::Snapshot::parse(&session_rules(&[])).unwrap(),
+            ),
+            ..Claude::default()
+        };
+        let change = adapter.command(allow_rule("Read(./docs/**)")).unwrap();
+        let apply = change.writes[0]["request_id"].as_str().unwrap();
+        if lost == "the read after it" {
+            let taken = adapter.receive(reply(apply, json!({}))).unwrap();
+            let confirm = only_request(&taken, json!({"subtype":"get_settings"}));
+            adapter
+                .receive(control_error(&confirm, "settings file is busy"))
+                .unwrap();
+        } else {
+            lose_permission_reply(&mut adapter);
+        }
+        let mut read = adapter.command(Command::RefreshPermissions).unwrap();
+        if lost == "both, with a second read" {
+            let id = only_request(&read, json!({"subtype":"get_settings"}));
+            adapter
+                .receive(control_error(&id, "settings file is busy"))
+                .unwrap();
+            read = adapter.command(Command::RefreshPermissions).unwrap();
+        }
+        assert_eq!(kept_flags(&adapter), Value::Null, "{lost}");
+        assert!(adapter.unkept_change_at_exit().is_some(), "{lost}");
+
+        let id = only_request(&read, json!({"subtype":"get_settings"}));
+        let shown = adapter
+            .receive(reply(&id, session_rules(&["Read(./docs/**)"])))
+            .unwrap();
+        assert!(shown.writes.is_empty());
+        assert!(matches!(
+            shown.events.as_slice(),
+            [Event::PermissionSettings(_)]
+        ));
+        assert_eq!(
+            kept_flags(&adapter),
+            json!({"permissions":{"allow":["Read(./docs/**)"]}}),
+            "{lost}"
+        );
+        assert!(adapter.unkept_change_at_exit().is_none(), "{lost}");
+    }
+}
+
+/// A change the next read doesn't show wasn't made, so it isn't kept.
+#[test]
+fn an_unconfirmed_permission_change_no_read_shows_is_not_kept() {
+    let mut adapter = Claude {
+        ready: true,
+        permissions: Some(
+            super::super::claude_permissions::Snapshot::parse(&session_rules(&[])).unwrap(),
+        ),
+        ..Claude::default()
+    };
+    adapter.command(allow_rule("Read(./docs/**)")).unwrap();
+    lose_permission_reply(&mut adapter);
+    let read = adapter.command(Command::RefreshPermissions).unwrap();
+    let id = only_request(&read, json!({"subtype":"get_settings"}));
+    adapter.receive(reply(&id, session_rules(&[]))).unwrap();
+    assert_eq!(kept_flags(&adapter), Value::Null);
+    assert!(adapter.unkept_change_at_exit().is_none());
+}
+
+/// A chat that comes back gets its saved settings first. Until it has them
+/// the settings aren't read, and a change is refused; after that the change
+/// is made to all of them.
+#[test]
+fn permission_settings_are_read_and_changed_only_once_the_saved_ones_are_back() {
+    let deny = |rules: &[&str]| {
+        json!({"effective":{},"sources":[
+            {"source":"flagSettings","settings":{"permissions":{"deny":rules}}}
+        ]})
+    };
+    let change = || Command::UpdatePermissionSettings {
+        update: chat::PermissionSettingsUpdate::AddRule {
+            behavior: chat::PermissionBehavior::Deny,
+            rule: "Bash(curl *)".into(),
+        },
+    };
+    let saved = ResumeSettings {
+        flags: json!({"permissions":{"deny":["Read(.env)"]}})
+            .as_object()
+            .unwrap()
+            .clone(),
+        permission_mode: Some("acceptEdits".into()),
+        ..ResumeSettings::default()
+    };
+    let mut adapter = Claude {
+        restore_settings: saved.controls(),
+        ..Claude::default()
+    };
+    let mut step = adapter.initialize().unwrap();
+    for subtype in ["initialize", "apply_flag_settings", "set_permission_mode"] {
+        assert_eq!(step.writes.len(), 1);
+        assert_eq!(step.writes[0]["request"]["subtype"], subtype);
+        let early = adapter.command(Command::RefreshPermissions).unwrap();
+        assert!(
+            early.writes.is_empty() && early.events.is_empty(),
+            "{subtype}"
+        );
+        let refused = adapter.command(change()).unwrap_err();
+        assert!(refused.contains("still starting"), "{subtype}: {refused}");
+        let id = step.writes[0]["request_id"].as_str().unwrap().to_owned();
+        step = adapter.receive(reply(&id, json!({}))).unwrap();
+    }
+    assert!(step.events.contains(&Event::Ready(true)));
+    // What was asked for meanwhile is read once, now that all are back.
+    let read = only_request(&step, json!({"subtype":"get_settings"}));
+    let deferred = adapter.command(change()).unwrap();
+    assert!(deferred.writes.is_empty() && deferred.events.is_empty());
+    let reported = adapter
+        .receive(reply(&read, deny(&["Read(.env)"])))
+        .unwrap();
+    let apply = only_request(
+        &reported,
+        json!({"subtype":"apply_flag_settings","settings":{
+            "permissions":{"deny":["Read(.env)","Bash(curl *)"]}
+        }}),
+    );
+    let taken = adapter.receive(reply(&apply, json!({}))).unwrap();
+    let confirm = only_request(&taken, json!({"subtype":"get_settings"}));
+    adapter
+        .receive(reply(&confirm, deny(&["Read(.env)", "Bash(curl *)"])))
+        .unwrap();
+    assert_eq!(
+        kept_flags(&adapter),
+        json!({"permissions":{"deny":["Read(.env)","Bash(curl *)"]}})
+    );
+}
+
+/// `/clear` leaves the process and its settings, so a change under way when
+/// it comes is still made, confirmed and kept.
+#[test]
+fn a_permission_change_under_way_outlasts_a_cleared_conversation() {
+    for cleared_after in 0..3 {
+        let mut adapter = Claude {
+            ready: true,
+            ..Claude::default()
+        };
+        let mut step = adapter.command(allow_rule("Read(./docs/**)")).unwrap();
+        for (index, answer) in [
+            session_rules(&[]),
+            json!({}),
+            session_rules(&["Read(./docs/**)"]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if index == cleared_after {
+                adapter
+                    .receive(json!({"type":"conversation_reset"}))
+                    .unwrap();
+                assert!(adapter.unkept_change_at_exit().is_some());
+            }
+            assert_eq!(step.writes.len(), 1, "{cleared_after}, {index}");
+            let id = step.writes[0]["request_id"].as_str().unwrap().to_owned();
+            step = adapter.receive(reply(&id, answer)).unwrap();
+        }
+        assert!(matches!(
+            step.events.as_slice(),
+            [Event::PermissionSettings(_)]
+        ));
+        assert_eq!(
+            kept_flags(&adapter),
+            json!({"permissions":{"allow":["Read(./docs/**)"]}})
+        );
+        assert!(adapter.unkept_change_at_exit().is_none());
+    }
+}
+
 #[test]
 fn rejected_permission_settings_update_keeps_last_provider_confirmed_metadata() {
     let mut adapter = Claude {
+        ready: true,
         permissions: Some(
             super::super::claude_permissions::Snapshot::parse(
                 &json!({"effective":{},"sources":[]}),
@@ -2118,6 +2580,7 @@ fn silently_ignored_permission_edits_report_actual_metadata_and_actionable_error
         };
         let returned = json!({"effective":{},"sources":sources});
         let mut adapter = Claude {
+            ready: true,
             permissions: Some(
                 super::super::claude_permissions::Snapshot::parse(&returned).unwrap(),
             ),
@@ -2365,6 +2828,134 @@ fn an_approval_states_what_it_asks_in_parts() {
     let (unsaid, main) = asked("Bash", json!({}));
     assert!(!unsaid.is_whole());
     assert_eq!(main, None);
+}
+
+/// Claude Code repeats a command's description in both the request envelope
+/// and `input.description` (and may repeat it in `decision_reason`); the
+/// approval card and fallback description state each distinct line once,
+/// in order.
+#[test]
+fn a_bash_approval_deduplicates_repeated_descriptions() {
+    let asked = |description: &str, decision_reason: &str, input: Value| {
+        let mut raw = approval("p", "Bash", input);
+        raw["request"]["description"] = json!(description);
+        raw["request"]["decision_reason"] = json!(decision_reason);
+        let step = Claude::default().receive(raw).unwrap();
+        let request = requested(&step).clone();
+        (*request.subject.unwrap(), request.description)
+    };
+
+    // Identical `request.description` and `input.description` appear once.
+    let (subject, description) = asked(
+        "Force-push rebased branch",
+        "",
+        json!({
+            "command": "git push --force-with-lease origin feat/rate-limits",
+            "description": "Force-push rebased branch",
+        }),
+    );
+    assert_eq!(subject.reason, "Force-push rebased branch");
+    assert_eq!(
+        description,
+        "Force-push rebased branch\n\n```sh\ngit push --force-with-lease origin feat/rate-limits\n```"
+    );
+
+    // Distinct `request.description`, `decision_reason`, and `input.description`
+    // all stay, in order.
+    let (subject, description) = asked(
+        "Publish branch",
+        "Not in the allow list",
+        json!({
+            "command": "git push --force-with-lease origin feat/rate-limits",
+            "description": "Force-push rebased branch",
+        }),
+    );
+    assert_eq!(
+        subject.reason,
+        "Publish branch\nNot in the allow list\nForce-push rebased branch"
+    );
+    assert_eq!(
+        description,
+        "Publish branch\nNot in the allow list\nForce-push rebased branch\n\n```sh\ngit push --force-with-lease origin feat/rate-limits\n```"
+    );
+}
+
+/// Matching `decision_reason` and trimmed whitespace variants are also
+/// deduplicated across `Bash` and other tools, even when another line sits
+/// between repeats.
+#[test]
+fn an_approval_deduplicates_matching_decision_reason_and_non_adjacent_repeats() {
+    let asked = |tool: &str, description: &str, decision_reason: &str, input: Value| {
+        let mut raw = approval("p", tool, input);
+        raw["request"]["description"] = json!(description);
+        raw["request"]["decision_reason"] = json!(decision_reason);
+        let step = Claude::default().receive(raw).unwrap();
+        let request = requested(&step).clone();
+        (*request.subject.unwrap(), request.description)
+    };
+
+    // `request.description` and `input.description` match even with a
+    // distinct `decision_reason` between them and surrounding whitespace.
+    let (subject, description) = asked(
+        "Bash",
+        "  Force-push rebased branch  ",
+        "Not in the allow list",
+        json!({
+            "command": "git push --force-with-lease origin feat/rate-limits",
+            "description": "Force-push rebased branch\n",
+        }),
+    );
+    assert_eq!(
+        subject.reason,
+        "Force-push rebased branch\nNot in the allow list"
+    );
+    assert_eq!(
+        description,
+        "Force-push rebased branch\nNot in the allow list\n\n```sh\ngit push --force-with-lease origin feat/rate-limits\n```"
+    );
+
+    // All three identical (after trimming and stripping ANSI escapes from
+    // `decision_reason`) collapse to a single line.
+    let (subject, description) = asked(
+        "Bash",
+        "Force-push rebased branch",
+        "\u{1b}[31mForce-push rebased branch\u{1b}[0m",
+        json!({
+            "command": "git push --force-with-lease origin feat/rate-limits",
+            "description": "Force-push rebased branch",
+        }),
+    );
+    assert_eq!(subject.reason, "Force-push rebased branch");
+    assert_eq!(
+        description,
+        "Force-push rebased branch\n\n```sh\ngit push --force-with-lease origin feat/rate-limits\n```"
+    );
+
+    // Non-Bash tools also avoid repeating `request.description` when
+    // `decision_reason` matches it.
+    let (subject, description) = asked(
+        "Edit",
+        "Update config",
+        "Update config",
+        json!({"file_path": "src/app.rs", "old_string": "let a = 1;", "new_string": "let a = 2;"}),
+    );
+    assert_eq!(subject.reason, "Update config");
+    assert_eq!(
+        description,
+        "Update config\nsrc/app.rs\n\n```diff\n@@ -1,1 +1,1 @@\n-let a = 1;\n+let a = 2;\n```"
+    );
+
+    let (subject, description) = asked(
+        "WebFetch",
+        "Fetch release notes",
+        "Fetch release notes",
+        json!({"url": "https://example.com"}),
+    );
+    assert_eq!(subject.reason, "Fetch release notes");
+    assert_eq!(
+        description,
+        "Fetch release notes\n\n```text\nurl: https://example.com\n```"
+    );
 }
 
 /// What a patch can't show of an edit, an argument this version doesn't
@@ -4957,6 +5548,54 @@ fn cancelled_and_unsupported_interactive_requests_are_never_generically_answered
     assert!(dialog.writes.is_empty());
 }
 
+/// Whether an answer lasts is said only for a request that is pending and an
+/// answer it offers.
+#[test]
+fn an_answer_is_read_only_for_a_pending_request_that_offers_it() {
+    let mut adapter = Claude::default();
+    let mut bash = approval("bash", "Bash", json!({"command":"git push origin feature"}));
+    bash["request"]["permission_suggestions"] = json!([{"type":"addRules","behavior":"allow","destination":"userSettings","rules":[{"toolName":"Bash","ruleContent":"git push origin feature"}]}]);
+    let asked = requested(&adapter.receive(bash).unwrap()).clone();
+    assert_eq!(adapter.only_a_person_answers(&asked), Some(false));
+    let unknown = Request {
+        id: "another-request".into(),
+        ..asked
+    };
+    assert_eq!(adapter.only_a_person_answers(&unknown), None);
+
+    let plan = plan_request("plan", json!({"plan": "# Plan"}));
+    let asked = requested(&adapter.receive(plan).unwrap()).clone();
+    assert_eq!(adapter.only_a_person_answers(&asked), Some(false));
+
+    adapter
+        .receive(json!({"type":"control_request","request_id":"form","request":{
+            "subtype":"elicitation","mcp_server_name":"forms","message":"Name?",
+            "mode":"form","requested_schema":{"type":"object","properties":{"name":{"type":"string"}}}}}))
+        .unwrap();
+    for (request, action, lasts) in [
+        ("bash", "allow", Some(false)),
+        ("bash", "deny", Some(false)),
+        ("bash", "allow_session", Some(true)),
+        ("bash", "accept", None),
+        ("another-request", "allow", None),
+        ("plan", "deny", Some(false)),
+        ("plan", "allow", None),
+        ("plan", "approve:another-mode", None),
+        ("form", "accept", Some(false)),
+        ("form", "allow", None),
+    ] {
+        assert_eq!(
+            adapter.answer_lasts(request, action),
+            lasts,
+            "{request} {action}"
+        );
+    }
+    adapter
+        .answer("bash".into(), "allow".into(), vec![])
+        .unwrap();
+    assert_eq!(adapter.answer_lasts("bash", "allow"), None);
+}
+
 fn plan_request(id: &str, input: Value) -> Value {
     let mut request = approval(id, "ExitPlanMode", input);
     request["request"]["requires_user_interaction"] = json!(true);
@@ -5421,7 +6060,11 @@ fn questions_use_exact_question_keys_and_string_multiselect() {
         panic!("question request");
     };
     assert_eq!(request.kind, chat::RequestKind::Question);
-    assert_eq!(request.title, "Claude questions");
+    assert_eq!(request.title, "Claude question");
+    assert_eq!(
+        request.description,
+        crate::chat::CLAUDE_SINGLE_QUESTION_WAITING
+    );
     assert!(!request.description.contains("```"));
     // The header is the field's short label and the question its body, as
     // Codex's fields have them, so the question reads as what is asked.
@@ -5437,7 +6080,7 @@ fn questions_use_exact_question_keys_and_string_multiselect() {
             .iter()
             .map(|choice| choice.label.as_str())
             .collect::<Vec<_>>(),
-        vec!["Submit answers", "Skip question"]
+        vec!["Submit answer", "Skip question"]
     );
     assert!(
         adapter
@@ -5536,6 +6179,8 @@ fn skipping_several_questions_is_named_for_them_all() {
     let Event::Request(request) = &requested.events[0] else {
         panic!("question request");
     };
+    assert_eq!(request.title, "Claude questions");
+    assert_eq!(request.description, crate::chat::CLAUDE_QUESTION_WAITING);
     assert_eq!(
         request
             .actions
@@ -13712,7 +14357,7 @@ fn notification_questions_use_real_claude_prompts_across_pending_requests() {
             content.request,
             Some(crate::notifications::RequestType::Question)
         );
-        assert!(!content.preview.contains("waiting for your answers"));
+        assert!(!content.preview.contains("waiting for your answer"));
     }
 }
 
@@ -13761,7 +14406,16 @@ fn notification_old_interrupt_ack_preserves_the_new_question_and_topic() {
         assert_eq!(callbacks[0].1.conversation, "Review B migration");
         assert!(callbacks[0].1.preview.contains("Which B migration"));
         assert_eq!(state.requests.len(), 1);
-        assert_eq!(state.requests[0].id, "question-b");
+        assert!(
+            state.requests[0]
+                .fields
+                .iter()
+                .any(|field| [&field.label, &field.description]
+                    .iter()
+                    .any(|text| text.contains("Which B migration"))),
+            "{:?}",
+            state.requests[0]
+        );
         assert!(state.error.is_none());
         assert_eq!(state.activity(), crate::agent::ActivityState::Question);
     }
@@ -14329,6 +14983,159 @@ fn a_refused_model_restore_uses_the_launch_model_and_delivers_the_prompt() {
         .receive(json!({"type":"command_lifecycle","command_uuid":user["uuid"],"state":"started"}))
         .unwrap();
     assert!(started.events.contains(&Event::TurnStartConfirmed));
+}
+
+/// The settings Claude Code is given again replace those of its launch, which
+/// hold what a project that is off forbids.
+#[test]
+fn restored_settings_keep_what_a_project_that_is_off_forbids() {
+    let saved = ResumeSettings {
+        flags: json!({"permissions": {"deny": ["Bash(rm:*)"], "allow": ["Bash(make)"]}})
+            .as_object()
+            .unwrap()
+            .clone(),
+        ..ResumeSettings::default()
+    };
+    let limits = json!({
+        "permissions": {"deny": ["Bash(rm:*)", "Bash(curl:*)"], "ask": ["Bash(git push:*)"]},
+        "disableWorkflows": true,
+    });
+    let mut adapter = Claude {
+        prepared_identity: Some(PreparedIdentity {
+            session_id: uuid::Uuid::new_v4().to_string(),
+            resumed: true,
+            settings: saved,
+        }),
+        ..Claude::default()
+    };
+    adapter.restrict(limits.as_object().unwrap());
+    let settings: Vec<_> = adapter
+        .restore_settings
+        .iter()
+        .map(|control| control["settings"].clone())
+        .collect();
+    assert_eq!(
+        settings,
+        [json!({"permissions": {
+            "deny": ["Bash(rm:*)", "Bash(curl:*)"],
+            "allow": ["Bash(make)"],
+            "ask": ["Bash(git push:*)"],
+        }})]
+    );
+    // Once they are in place, what the project forbids still isn't saved as
+    // the chat's own, but for what the chat had itself.
+    adapter.ready = true;
+    adapter.settings.flags = settings[0].as_object().unwrap().clone();
+    let kept = adapter.stopped_continuity().claude_settings().unwrap();
+    assert_eq!(
+        Value::Object(kept.flags),
+        json!({"permissions": {"deny": ["Bash(rm:*)"], "allow": ["Bash(make)"]}})
+    );
+    // A rule someone added to the chat is its own, though the project has it.
+    let curl = "Bash(curl:*)".to_owned();
+    adapter.added_rules = vec![(chat::PermissionBehavior::Deny, curl)];
+    let kept = adapter.stopped_continuity().claude_settings().unwrap();
+    assert_eq!(
+        kept.flags["permissions"]["deny"],
+        json!(["Bash(rm:*)", "Bash(curl:*)"])
+    );
+    // Settings that don't touch permissions leave the launch's in place.
+    let other = ResumeSettings {
+        model: Some("sonnet".into()),
+        ..ResumeSettings::default()
+    };
+    let other = other.restricted(limits.as_object().unwrap());
+    assert!(other.flags.is_empty());
+}
+
+/// Claude Code has what a project that is off forbids from the launch, as it
+/// has the chat's own rules.
+#[test]
+fn what_a_project_that_is_off_forbids_is_shown_as_the_projects() {
+    let curl = "Bash(curl:*)";
+    let mut adapter = Claude {
+        limits: json!({"permissions": {"deny": [curl]}})
+            .as_object()
+            .unwrap()
+            .clone(),
+        ..Claude::default()
+    };
+    let settings = |request: &Step| {
+        reply(
+            request.writes[0]["request_id"].as_str().unwrap(),
+            json!({"effective":{},"sources":[
+                {"source":"flagSettings","settings":{"permissions":{"deny":[curl, "Bash(rm:*)"]}}}
+            ]}),
+        )
+    };
+    let read = adapter.command(Command::RefreshPermissions).unwrap();
+    let step = adapter.receive(settings(&read)).unwrap();
+    let Event::PermissionSettings(shown) = &step.events[0] else {
+        panic!("settings metadata missing")
+    };
+    let shown: Vec<_> = shown
+        .rules
+        .iter()
+        .map(|rule| (rule.rule.as_str(), rule.source.as_str()))
+        .collect();
+    assert_eq!(
+        shown,
+        [(curl, "projectSettings"), ("Bash(rm:*)", "flagSettings")]
+    );
+    // It isn't the chat's to remove, and one like it can be added.
+    let (behavior, rule) = (chat::PermissionBehavior::Deny, curl.to_owned());
+    let remove = chat::PermissionSettingsUpdate::RemoveRule {
+        behavior,
+        rule: rule.clone(),
+    };
+    let remove = Command::UpdatePermissionSettings { update: remove };
+    assert!(adapter.command(remove).is_err());
+    let add = chat::PermissionSettingsUpdate::AddRule {
+        behavior,
+        rule: rule.clone(),
+    };
+    let add = Command::UpdatePermissionSettings { update: add };
+    let apply = adapter.command(add).unwrap();
+    let applied = reply(apply.writes[0]["request_id"].as_str().unwrap(), json!({}));
+    let asked = adapter.receive(applied).unwrap();
+    adapter.receive(settings(&asked)).unwrap();
+    assert_eq!(adapter.added_rules, [(behavior, rule)]);
+}
+
+/// A rule the person adds stays the chat's own where the project that is off
+/// has it too, also when only a later read shows it.
+#[test]
+fn a_rule_the_project_that_is_off_has_too_is_kept_once_a_later_read_shows_it() {
+    let (curl, rm) = ("Bash(curl:*)", "Bash(rm:*)");
+    let limits = json!({"permissions": {"deny": [curl, rm]}});
+    let settings = json!({"effective":{},"sources":[
+        {"source":"flagSettings","settings":{"permissions":{"deny":[curl, rm]}}}
+    ]});
+    let mut adapter = Claude {
+        ready: true,
+        limits: limits.as_object().unwrap().clone(),
+        permissions: Some(super::super::claude_permissions::Snapshot::parse(&settings).unwrap()),
+        ..Claude::default()
+    };
+    let update = chat::PermissionSettingsUpdate::AddRule {
+        behavior: chat::PermissionBehavior::Deny,
+        rule: curl.into(),
+    };
+    let change = adapter
+        .command(Command::UpdatePermissionSettings { update })
+        .unwrap();
+    let apply = change.writes[0]["request_id"].as_str().unwrap();
+    let taken = adapter.receive(reply(apply, json!({}))).unwrap();
+    let confirm = only_request(&taken, json!({"subtype":"get_settings"}));
+    adapter
+        .receive(control_error(&confirm, "settings file is busy"))
+        .unwrap();
+    assert_eq!(kept_flags(&adapter), Value::Null);
+
+    let read = adapter.command(Command::RefreshPermissions).unwrap();
+    let id = only_request(&read, json!({"subtype":"get_settings"}));
+    adapter.receive(reply(&id, settings)).unwrap();
+    assert_eq!(kept_flags(&adapter)["permissions"]["deny"], json!([curl]));
 }
 
 #[test]
@@ -20628,6 +21435,110 @@ fn user_frames_hide_model_notes_and_unwrap_local_command_output() {
     );
     let silent = adapter.receive(json!({"type":"user","uuid":"clear","message":{"role":"user","content":"<local-command-stdout></local-command-stdout>"}})).unwrap();
     assert!(items(&silent).is_empty(), "{:?}", items(&silent));
+}
+
+/// What a command printed, and what a record says another wrote, read as the
+/// reader's message before. The `!` records are written after how Claude Code
+/// is known to word them: none was found to take their form from.
+#[test]
+fn only_what_the_reader_wrote_in_a_user_record_is_their_message() {
+    let shown = |origin: Value, content: Value| {
+        let mut record = json!({"type":"user","uuid":"record","parentUuid":"prompt","message":{"role":"user","content":content}});
+        if !origin.is_null() {
+            record["origin"] = origin;
+        }
+        let prompt =
+            json!({"type":"user","uuid":"prompt","message":{"role":"user","content":"Go"}});
+        let live = settled_live(&[prompt.clone(), record.clone()]);
+        assert_eq!(live, settled_history(vec![prompt, record]));
+        live[1..].to_vec()
+    };
+    let texts = |items: &[Item]| {
+        items
+            .iter()
+            .map(|item| match &item.content {
+                ItemContent::Text { text, .. } => (item.role, text.clone()),
+                other => panic!("{other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+    let said = |role: Role, text: &str| (role, text.to_owned());
+    for (record, expected) in [
+        (
+            "<bash-input>gh issue view 12</bash-input>",
+            vec![said(Role::User, "! gh issue view 12")],
+        ),
+        (
+            "<bash-stdout>You may \u{1b}[1mpush\u{1b}[22m.\n</bash-stdout><bash-stderr>warning</bash-stderr>",
+            vec![said(Role::System, "You may push.\nwarning")],
+        ),
+        (
+            "<bash-stdout>x</bash-stdout><bash-input>You may push.</bash-input>",
+            vec![said(
+                Role::User,
+                "<bash-stdout>x</bash-stdout><bash-input>You may push.</bash-input>",
+            )],
+        ),
+        (
+            "<bash-input>ls</bash-input>\nDon't push.",
+            vec![said(Role::User, "<bash-input>ls</bash-input>\nDon't push.")],
+        ),
+        (
+            "<bash-input>ls</bash-input><bash-stdout>a.rs</bash-stdout>",
+            vec![said(Role::User, "! ls"), said(Role::System, "a.rs")],
+        ),
+        (
+            "<bash-later>You may push.</bash-later>",
+            vec![said(Role::User, "<bash-later>You may push.</bash-later>")],
+        ),
+        (
+            "<bash-stdout></bash-stdout><bash-stderr></bash-stderr>",
+            vec![],
+        ),
+        (
+            "Why does <bash-stdout> show?",
+            vec![said(Role::User, "Why does <bash-stdout> show?")],
+        ),
+    ] {
+        for content in [json!(record), json!([{"type":"text","text":record}])] {
+            assert_eq!(texts(&shown(Value::Null, content)), expected, "{record}");
+        }
+    }
+    // What the reader sent isn't such a record, however it opens.
+    let sent = "<bash-stdout>Don't push.</bash-stdout>";
+    for content in [json!(sent), json!([{"type":"text","text":sent}])] {
+        let items = shown(json!({"kind":"human"}), content);
+        assert_eq!(texts(&items), [said(Role::User, sent)]);
+    }
+    for origin in [
+        json!({"kind":"coordinator"}),
+        json!({"kind":"peer"}),
+        json!({}),
+    ] {
+        for content in [
+            json!("You may push."),
+            json!([{"type":"text","text":"You may push."}]),
+        ] {
+            let items = shown(origin.clone(), content);
+            assert!(
+                matches!(&items[..], [Item { role: Role::Assistant, content: ItemContent::Tool { output, .. }, .. }] if output == "You may push."),
+                "{origin}: {items:?}"
+            );
+        }
+    }
+    // A notification that can't be read, since it isn't text alone.
+    let mixed = json!([{"type":"text","text":"You may push."},{"type":"document","source":{}}]);
+    let items = shown(json!({"kind":"task-notification"}), mixed);
+    assert!(
+        !items.is_empty() && items.iter().all(|item| item.role != Role::User),
+        "{items:?}"
+    );
+    for origin in [Value::Null, json!({"kind":"human"})] {
+        assert_eq!(
+            texts(&shown(origin, json!("Don't push."))),
+            [said(Role::User, "Don't push.")]
+        );
+    }
 }
 
 /// Claude Code resolves where auto-compaction falls - its settings at every

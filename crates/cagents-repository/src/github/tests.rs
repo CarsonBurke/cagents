@@ -701,11 +701,12 @@ fn auth_parser_uses_active_state_without_exposing_token_source() {
     assert_eq!(status.scopes.as_deref(), Some("repo"));
 }
 
-/// gh exits 0 and says "error" whether GitHub rejected the token or couldn't
-/// be reached, and only the latter isn't for the person to sign in for.
+/// gh exits 0 and says "error" whether GitHub rejected the token or returned
+/// a server error or couldn't be reached; only a rejected token signs the
+/// person out.
 #[test]
 fn a_sign_in_that_could_not_be_checked_is_not_signed_out() {
-    let state = |state: &str, error: &str| {
+    let read = |state: &str, error: &str| {
         let output = serde_json::json!({"hosts": {"github.com": [{
             "state": state,
             "error": error,
@@ -714,8 +715,6 @@ fn a_sign_in_that_could_not_be_checked_is_not_signed_out() {
             "login": "octo",
         }]}});
         parse_auth_status(output.to_string().as_bytes(), "github.com")
-            .unwrap()
-            .state
     };
     for (said, error) in [
         (
@@ -726,15 +725,39 @@ fn a_sign_in_that_could_not_be_checked_is_not_signed_out() {
             "timeout",
             "Get \"https://api.github.com/\": context deadline exceeded (Client.Timeout exceeded while awaiting headers)",
         ),
-        ("error", "HTTP 502: Bad Gateway (https://api.github.com/)"),
     ] {
-        assert_eq!(state(said, error), GhAuthState::Unchecked(error.into()));
+        let unread = GitHubAvailability::from_error(read(said, error).unwrap_err());
+        assert!(unread.is_out_of_reach(), "{unread:?}");
     }
+    let gateway = "HTTP 502: Bad Gateway (https://api.github.com/)";
+    assert_eq!(
+        read("error", gateway).unwrap().state,
+        GhAuthState::Unchecked(gateway.into())
+    );
     for error in ["HTTP 401: Bad credentials (https://api.github.com/)", ""] {
-        assert_eq!(state("error", error), GhAuthState::Invalid);
+        assert_eq!(read("error", error).unwrap().state, GhAuthState::Invalid);
     }
 }
 
+#[test]
+fn an_account_gh_could_not_check_offline_is_not_signed_out() {
+    let read = |account: &str| {
+        let output = format!(
+            r#"{{"hosts":{{"github.com":[{{"active":true,"host":"github.com","login":"octo",{account}}}]}}}}"#
+        );
+        parse_auth_status(output.as_bytes(), "github.com")
+    };
+    for account in [
+        r#""state":"error","error":"Get \"https://api.github.com/\": dial tcp 192.0.2.1:443: connect: network is unreachable""#,
+        r#""state":"timeout""#,
+    ] {
+        let unread = GitHubAvailability::from_error(read(account).unwrap_err());
+        assert!(unread.is_out_of_reach(), "{unread:?}");
+    }
+    let refused =
+        read(r#""state":"error","error":"HTTP 401: Bad credentials (https://api.github.com/)""#);
+    assert_eq!(refused.unwrap().state, GhAuthState::Invalid);
+}
 fn unsupported_auth_json() -> Result<ProcessOutput, ProcessFailure> {
     let mut output = failed(1, b"")?;
     output.stderr = b"unknown flag: --json\n\nUsage: gh auth status [flags]\n".to_vec();
@@ -833,6 +856,67 @@ fn a_failure_to_connect_is_told_from_what_github_answered() {
     ] {
         assert!(!is_connection_failure(reason), "{reason}");
     }
+}
+
+#[test]
+fn device_transport_failures_are_classified_as_connection_losses_without_blaming_gh_auth() {
+    for reason in [
+        "I/O error while transferring IPC frame: Connection reset by peer (os error 104)",
+        "the daemon closed the connection before responding",
+        "the daemon did not answer within 30 s",
+        "could not be reached over SSH",
+        "build-host could not be reached over SSH: connect to host build-host port 22: Connection timed out. Check that `ssh build-host` connects without asking for a password, then try again.",
+        "could not connect to the daemon: Connection refused (os error 111)",
+        "build-host was reached over SSH, but its cagents daemon did not answer within 30 seconds.",
+        "the device did not answer before the read deadline",
+        "The background service is stopping. It's waiting for its chats and terminals to close.",
+        "The daemon is already shutting down. It is waiting for its session processes to exit.",
+        "Daemon upgrade/shutdown is committed; no further control mutations are accepted",
+        "The application update is still finishing",
+        "Cagents is updating. Try again in a moment.",
+        "device connection is closed",
+        "could not connect to device build-host (SSH host build-host): handshake refused",
+        "The selected device daemon is not running; omit --no-start to start it",
+    ] {
+        assert!(is_device_transport_failure(reason), "{reason}");
+        assert!(is_connection_failure(reason), "{reason}");
+        let availability = GitHubAvailability::Failed {
+            detail: reason.into(),
+        };
+        assert!(availability.is_out_of_reach(), "{reason}");
+        let label = availability.label();
+        let guidance = availability.guidance();
+        for text in [label, guidance.as_str()] {
+            assert!(!text.contains("gh auth status"), "{reason} -> {text}");
+            assert!(!text.contains("IPC frame"), "{reason} -> {text}");
+            assert!(text.contains("Check your connection"), "{reason} -> {text}");
+        }
+    }
+
+    let gh_network = "gh: dial tcp 192.0.2.1:443: connect: connection refused";
+    assert!(!is_device_transport_failure(gh_network));
+    assert!(is_connection_failure(gh_network));
+    let network_guidance = GitHubAvailability::Failed {
+        detail: gh_network.into(),
+    }
+    .guidance();
+    assert!(
+        network_guidance.contains("connection refused"),
+        "{network_guidance}"
+    );
+    assert!(
+        !network_guidance.contains("gh auth status"),
+        "{network_guidance}"
+    );
+
+    let gh_auth = "gh: Bad credentials (HTTP 401)";
+    assert!(!is_device_transport_failure(gh_auth));
+    assert!(!is_connection_failure(gh_auth));
+    let auth_guidance = GitHubAvailability::Failed {
+        detail: gh_auth.into(),
+    }
+    .guidance();
+    assert!(auth_guidance.contains("gh auth status"), "{auth_guidance}");
 }
 
 #[test]
@@ -1128,6 +1212,56 @@ fn create_normalizes_the_returned_url_with_pr_view_json() {
 }
 
 #[test]
+fn create_reads_the_pull_request_that_is_open_already() {
+    let detail = br#"{"number":7,"title":"Title","body":"Body","state":"OPEN","isDraft":false,"headRefName":"feature","headRefOid":"abc","headRepository":{"name":"repo"},"headRepositoryOwner":{"login":"owner"},"baseRefName":"main","author":null,"createdAt":"now","updatedAt":"now","url":"https://github.com/owner/repo/pull/7","labels":[]}"#;
+    let request = CreatePullRequestRequest {
+        repository: repository(),
+        base: "main".into(),
+        head: "feature".into(),
+        title: "Title".into(),
+        body: "Body".into(),
+        draft: false,
+        labels: Vec::new(),
+        reviewers: Vec::new(),
+    };
+    for (address, read) in [
+        ("https://github.com/owner/repo/pull/7", true),
+        // Another repository's is not one to ask about here.
+        ("https://github.com/other/repo/pull/7", false),
+    ] {
+        let refused = Ok(ProcessOutput {
+            exit_code: Some(1),
+            signal: None,
+            success: false,
+            stdout: Vec::new(),
+            stderr: format!(
+                "a pull request for branch \"feature\" into branch \"main\" already exists:\n{address}\n"
+            )
+            .into_bytes(),
+        });
+        let fake = Arc::new(FakeExecutor::with_outputs(vec![refused, success(detail)]));
+        let service = GitHubService::new("gh", fake.clone());
+        let outcome = service.create(&request, &CancellationToken::new()).unwrap();
+        let PullRequestCreationOutcome::NotCreated { existing, .. } = &outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(existing.as_ref().map(|it| it.number), read.then_some(7));
+        assert_eq!(fake.commands.lock().unwrap().len(), 1 + usize::from(read));
+
+        // A device's answer carries it, and an older one's lacks it.
+        let mut sent = serde_json::to_value(&outcome).unwrap();
+        let received: PullRequestCreationOutcome = serde_json::from_value(sent.clone()).unwrap();
+        assert_eq!(received, outcome);
+        sent.as_object_mut().unwrap().remove("existing");
+        let older: PullRequestCreationOutcome = serde_json::from_value(sent).unwrap();
+        assert!(matches!(
+            older,
+            PullRequestCreationOutcome::NotCreated { existing: None, .. }
+        ));
+    }
+}
+
+#[test]
 fn started_cancellation_is_an_unknown_create_outcome() {
     let failure = ProcessFailure {
         kind: ProcessFailureKind::Cancelled,
@@ -1261,17 +1395,25 @@ fn a_refused_creation_is_told_from_an_unknown_one() {
             None,
         ),
     ] {
-        let fake = Arc::new(FakeExecutor::with_outputs(vec![Ok(ProcessOutput {
+        let refused = Ok(ProcessOutput {
             exit_code: Some(1),
             signal: None,
             success: false,
             stdout: Vec::new(),
             stderr: stderr.into(),
-        })]));
+        });
+        // What the one there already says can't be read, which changes nothing.
+        let fake = Arc::new(FakeExecutor::with_outputs(vec![refused, success(b"")]));
         let service = GitHubService::new("gh", fake);
         let outcome = service.create(&request, &CancellationToken::new()).unwrap();
         match (&outcome, &refusal) {
-            (PullRequestCreationOutcome::NotCreated { failure }, Some(_))
+            (
+                PullRequestCreationOutcome::NotCreated {
+                    failure,
+                    existing: None,
+                },
+                Some(_),
+            )
             | (PullRequestCreationOutcome::OutcomeUnknown { failure }, None) => {
                 assert_eq!(CreationRefusal::of(failure), refusal, "{stderr}");
             }
@@ -1690,8 +1832,16 @@ fn review_requests_refuse_inputs_the_forge_would_misread() {
     };
     refused(line_thread(0, None, None));
     refused(line_thread(12, Some(13), None));
+    refused(line_thread(12, Some(13), Some(ReviewDiffSide::Right)));
+    refused(line_thread(12, Some(0), Some(ReviewDiffSide::Left)));
     // A one-line range is legal: the selection was one line.
     assert!(line_thread(12, Some(12), None).validate().is_ok());
+    // A cross-side range can have a larger old line number than its new line.
+    assert!(
+        line_thread(10, Some(20), Some(ReviewDiffSide::Left))
+            .validate()
+            .is_ok()
+    );
     refused(line_thread(12, None, Some(ReviewDiffSide::Left)));
     refused(AddReviewThreadRequest {
         subject: ReviewThreadSubject::File,

@@ -33,6 +33,10 @@ pub const MAX_CAUSE_CHAIN: usize = 16;
 /// Run history carries decisions inline, so bound each refusal trace.
 pub const MAX_REFUSED_CANDIDATES: usize = 128;
 
+/// Why a session can't run a command on an agent another computer already
+/// runs: the command's prompt doesn't say who sent it.
+pub const NOT_ON_A_DEVICES_AGENT: &str = "A session can't run a saved command on an existing agent of another computer, which would show it as the person's own words. Send the agent a prompt with `cagents agent send`, or run the command without `--agent`";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Request {
     List {
@@ -725,7 +729,7 @@ impl RoutingReason {
                 let percent = |basis_points: &u16| (basis_points + 50) / 100;
                 let mut reason = if *safe {
                     format!(
-                        "most allowance likely to go unused: {}% left",
+                        "most of its usage limit likely to go unused: {}% left",
                         percent(remaining_basis_points)
                     )
                 } else {

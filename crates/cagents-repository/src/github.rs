@@ -272,12 +272,12 @@ pub struct GitHubBranchName {
 
 /// Source identity is never inferred from the PR's base repository or author.
 impl PullRequest {
-    /// Keeps only what its description opens with. A listing is held
+    /// Keeps only the first sentence of its description. A listing is held
     /// in memory, on disk and in caches other processes read, and shows no
     /// more of it than that.
     pub fn summarize(&mut self) {
         if let Some(body) = self.body.take() {
-            self.summary = crate::work::opening(&body);
+            self.summary = crate::work::first_sentence(&body);
         }
     }
 
@@ -316,7 +316,8 @@ pub struct PullRequest {
     pub title: String,
     #[serde(default)]
     pub body: Option<String>,
-    /// What its description opens with, in a listing that kept no more of it.
+    /// The first sentence of its description, in a listing that kept no more
+    /// of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
     pub state: RemoteValue,
@@ -925,6 +926,10 @@ pub enum PullRequestCreationOutcome {
     },
     NotCreated {
         failure: ProcessFailure,
+        /// The open pull request that was there already, where it could be
+        /// read. An older device never says.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        existing: Option<Box<PullRequest>>,
     },
     OutcomeUnknown {
         failure: ProcessFailure,
@@ -1127,9 +1132,9 @@ impl AddReviewThreadRequest {
         validate_comment_body(&self.body)?;
         let ReviewThreadSubject::Lines {
             line,
+            side,
             start_line,
             start_side,
-            ..
         } = self.subject
         else {
             return Ok(());
@@ -1141,9 +1146,10 @@ impl AddReviewThreadRequest {
             });
         }
         // A one-line range (`start_line == line`) is legal; only an inverted
-        // range is not.
+        // same-side range is not. Cross-side ranges compare line numbers from
+        // two versions of the file, where `start > line` can be valid.
         if let Some(start) = start_line
-            && (start == 0 || start > line)
+            && (start == 0 || (start_side.unwrap_or(side) == side && start > line))
         {
             return Err(GitHubValidationError::InvalidField {
                 field: "start_line",
@@ -1600,9 +1606,52 @@ pub enum GitHubError {
     Inspection(String),
 }
 
-/// Whether what `gh` or `git` said about a read of GitHub, as
-/// [`GitHubError::reported_detail`] gives it, is that this computer couldn't
-/// connect, rather than what GitHub answered.
+const DEVICE_TRANSPORT_UNAVAILABLE: &str =
+    "Lost the connection while reading GitHub. Check your connection and try again.";
+
+fn is_device_transport_failure_lower(reason: &str) -> bool {
+    const SAID: &[&str] = &[
+        "i/o error while transferring ipc frame",
+        "the daemon closed the connection before responding",
+        "the daemon did not answer within",
+        "timed out waiting for the daemon response",
+        "could not connect to the daemon",
+        "could not configure the daemon connection",
+        "the device did not answer before the read deadline",
+        "the device did not answer within",
+        "daemon disconnected",
+        "the background service closed the connection",
+        "the background service is stopping",
+        "the background service is still stopping",
+        "the daemon is already shutting down",
+        "daemon upgrade/shutdown is committed",
+        "the application update is still finishing",
+        "cagents is updating",
+        "cagents couldn't connect to its background service",
+        "device connection is closed",
+        "could not connect to device ",
+        "the selected device daemon is not running",
+        "could not be reached over ssh",
+        "can't be reached over ssh",
+        "was reached over ssh, but ",
+        "its cagents daemon did not answer within",
+        "nothing came back from cagents there within",
+        "cagents there did not answer within",
+        "check that the device is online",
+        "lost the connection to ",
+    ];
+    SAID.iter().any(|said| reason.contains(said))
+}
+
+/// Whether `reason` describes a lost connection to the daemon or remote
+/// device rather than anything GitHub or `gh` answered.
+pub fn is_device_transport_failure(reason: &str) -> bool {
+    is_device_transport_failure_lower(&reason.to_ascii_lowercase())
+}
+
+/// Whether what `gh`, `git`, or a device connection said about a read of
+/// GitHub, as [`GitHubError::reported_detail`] or a device transport error
+/// gives it, is that the connection failed before GitHub answered.
 pub fn is_connection_failure(reason: &str) -> bool {
     const SAID: &[&str] = &[
         // gh, of a name it couldn't look up.
@@ -1617,7 +1666,7 @@ pub fn is_connection_failure(reason: &str) -> bool {
         "failed to connect to ",
     ];
     let reason = reason.to_ascii_lowercase();
-    SAID.iter().any(|said| reason.contains(said))
+    is_device_transport_failure_lower(&reason) || SAID.iter().any(|said| reason.contains(said))
 }
 
 /// Whether `reason` is that GitHub doesn't accept the token it was sent.
@@ -1691,6 +1740,9 @@ impl GitHubError {
 /// completed successful refresh. It therefore survives an in-flight refresh,
 /// which `Loading` carries forward, and is revoked only by a completed refresh
 /// that reports the repository unauthenticated, unassociated or unreadable.
+/// An unreadable one names no repository, so it opens no new mutation, but a
+/// pull request form already open may still create in the one it was opened
+/// for, as long as that is the last one known.
 /// Cached presentation rows deliberately live outside this value and cannot
 /// supply a repository to a mutation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1721,6 +1773,12 @@ impl GitHubAvailability {
         !matches!(self, Self::Failed { .. } | Self::RateLimited { .. })
     }
 
+    /// Whether the read failed for want of a connection, before GitHub was
+    /// asked anything.
+    pub fn is_out_of_reach(&self) -> bool {
+        matches!(self, Self::Failed { detail } if is_connection_failure(detail))
+    }
+
     /// Whether nothing can be read from GitHub until gh is installed,
     /// upgraded or signed in.
     pub fn needs_setup(&self) -> bool {
@@ -1746,6 +1804,9 @@ impl GitHubAvailability {
             }
             Self::Loading { .. } => "Connecting to GitHub…".into(),
             Self::RateLimited { limit } => limit.to_string(),
+            Self::Failed { detail } if is_device_transport_failure(detail) => {
+                DEVICE_TRANSPORT_UNAVAILABLE.into()
+            }
             Self::Failed { detail } if is_connection_failure(detail) => {
                 format!("Could not connect to GitHub: {detail}. Check your connection and try again.")
             }
@@ -1778,6 +1839,9 @@ impl GitHubAvailability {
             }
             Self::Ready { .. } => "GitHub is up to date.",
             Self::RateLimited { .. } => "GitHub rate limit reached. Waiting until reset.",
+            Self::Failed { detail } if is_device_transport_failure(detail) => {
+                DEVICE_TRANSPORT_UNAVAILABLE
+            }
             Self::Failed { detail } if is_connection_failure(detail) => {
                 "Could not connect to GitHub. Check your connection and try again."
             }
@@ -2081,13 +2145,13 @@ struct GhAuthAccount {
     host: String,
     #[serde(default)]
     login: Option<String>,
-    /// Why the token isn't known to hold, in gh's words.
-    #[serde(default)]
-    error: Option<String>,
     #[serde(default)]
     scopes: Option<String>,
     #[serde(default)]
     git_protocol: Option<String>,
+    /// Why gh couldn't check the account, where it couldn't.
+    #[serde(default)]
+    error: Option<String>,
 }
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2594,15 +2658,23 @@ impl<E: ProcessExecutor> GitHubService<E> {
                     return Ok(PullRequestCreationOutcome::OutcomeUnknown { failure });
                 }
                 Err(failure) => {
-                    return Ok(PullRequestCreationOutcome::NotCreated { failure });
+                    return Ok(PullRequestCreationOutcome::NotCreated {
+                        failure,
+                        existing: None,
+                    });
                 }
             };
             if !output.success {
                 let failure = output.require_success(&self.gh).unwrap_err();
-                let refused =
-                    failure.exit_code == Some(4) || CreationRefusal::of(&failure).is_some();
-                return Ok(if refused {
-                    PullRequestCreationOutcome::NotCreated { failure }
+                let refusal = CreationRefusal::of(&failure);
+                return Ok(if failure.exit_code == Some(4) || refusal.is_some() {
+                    let existing = match refusal {
+                        Some(CreationRefusal::AlreadyOpen { url: Some(url) }) => {
+                            self.view_existing(&url, &request.repository)
+                        }
+                        _ => None,
+                    };
+                    PullRequestCreationOutcome::NotCreated { failure, existing }
                 } else {
                     PullRequestCreationOutcome::OutcomeUnknown { failure }
                 });
@@ -2662,6 +2734,16 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 normalization_warning: normalization_warning.map(Box::new),
             })
         })
+    }
+
+    /// The pull request gh said is at `url` already. Reading it is best-effort,
+    /// with a fresh token as the answer it adds to is known.
+    fn view_existing(&self, url: &Url, repository: &GitHubRepoKey) -> Option<Box<PullRequest>> {
+        let number = pull_request_number(url, repository).ok()?;
+        let key = PullRequestKey::new(repository.clone(), number).ok()?;
+        self.view(&key, &CancellationToken::new())
+            .ok()
+            .map(Box::new)
     }
 
     /// Every `gh` process goes through here so the concurrency bound holds for
@@ -2895,6 +2977,10 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 .filter(|value| !value.is_null())
                 .cloned();
             if let Some(value) = applied {
+                polling::observed(&repository.authority(), headers);
+                if limit.is_none() {
+                    polling::succeeded(&repository.authority());
+                }
                 return Ok(ReviewMutationOutcome::Applied(value));
             }
             let errors: Vec<&serde_json::Value> = body
@@ -3098,7 +3184,7 @@ impl<E: ProcessExecutor + Send + Sync> GitHubReviewApi for GitHubService<E> {
         head: &str,
         cancellation: &CancellationToken,
     ) -> Result<String, GitHubError> {
-        key.validate()?;
+        key.validate_plain()?;
         validate_review_oid(base)?;
         validate_review_oid(head)?;
         let endpoint = format!(
@@ -3583,23 +3669,29 @@ pub fn parse_auth_status(output: &[u8], host: &str) -> Result<GhAuthStatus, GitH
         .iter()
         .find(|account| account.active)
         .ok_or_else(|| GitHubError::NoActiveAccount(host.into()))?;
+    // Offline, gh reports the account as one it couldn't check. That says
+    // nothing about whether it is signed in.
+    let unreached = match (account.state.as_str(), account.error.as_deref()) {
+        ("timeout", _) => Some("the check of its account timed out"),
+        ("error", Some(error)) if is_connection_failure(error) => Some(error),
+        _ => None,
+    };
+    if let Some(why) = unreached {
+        return Err(GitHubError::Inspection(format!(
+            "error connecting to {host}: {why}"
+        )));
+    }
     let state = match account.state.as_str() {
         "success" => GhAuthState::Authenticated,
         "none" | "unauthenticated" => GhAuthState::Unauthenticated,
         // gh says "error" of a token GitHub rejected and of a GitHub it
-        // couldn't reach alike.
+        // couldn't reach or that returned a server error alike.
         "error" | "failed" => match &account.error {
             Some(error) if !error.trim().is_empty() && !is_token_rejection(error) => {
                 GhAuthState::Unchecked(error.clone())
             }
             _ => GhAuthState::Invalid,
         },
-        "timeout" => GhAuthState::Unchecked(
-            account
-                .error
-                .clone()
-                .unwrap_or_else(|| "GitHub took too long to answer".into()),
-        ),
         value => GhAuthState::Unknown(value.into()),
     };
     Ok(GhAuthStatus {

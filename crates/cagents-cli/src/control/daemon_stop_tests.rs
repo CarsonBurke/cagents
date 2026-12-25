@@ -223,6 +223,7 @@ fn stop_timeout_reports_accepted_shutdown_without_claiming_completion() {
     .err()
     .unwrap();
     assert_eq!(error.kind, "shutdown_timeout");
+    assert_eq!(error_exit_code(&error), ExitCode::from(3));
     assert_eq!(error.details.as_ref().unwrap()["outcome"], "accepted");
     assert_eq!(error.details.as_ref().unwrap()["stopped"], false);
     assert!(error.message.contains("may still be draining"));

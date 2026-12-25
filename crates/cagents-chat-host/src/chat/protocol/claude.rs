@@ -99,25 +99,28 @@ const STOP_REPLY_GRACE: Duration = Duration::from_secs(5);
 /// the settings again sends a fresh read rather than waiting on it.
 const PERMISSION_READ_GRACE: Duration = Duration::from_secs(30);
 const IDLE_RESULT_GRACE: Duration = Duration::from_secs(5);
+/// How long Claude Code may leave a Send now unanswered before the person can
+/// ask again. It answers within a moment, unless it hangs.
+const SEND_NOW_ANSWER_GRACE: Duration = Duration::from_secs(30);
 /// How long an agent waiting on its own background work may go without any
 /// of that work left in Claude Code's level before it counts as ended. Claude
 /// Code resumes an agent within a level or two of its last task ending; one it
 /// doesn't resume by then won't report again.
 const STRANDED_AGENT_GRACE: Duration = Duration::from_secs(120);
+/// How long a conversation whose background work just ended stays with its
+/// process before it moves to another: Claude Code starts a turn of its own on
+/// the work's report, which would be lost with the process.
+const BACKGROUND_REPORT_GRACE: Duration = Duration::from_secs(2);
 const TRANSCRIPT_WRITE_GRACE: Duration = Duration::from_secs(5);
 const TRANSCRIPT_RETRY_MAX: Duration = Duration::from_secs(300);
 /// How much of each recorded background task's summary a restored history
 /// keeps; a summary quotes a command that has no description.
 const RECORDED_SUMMARY_BYTES: usize = 4 * 1024;
 const MAX_TEXT: usize = 1024 * 1024;
-const MODES: &[&str] = &[
-    "manual",
-    "acceptEdits",
-    "auto",
-    "plan",
-    "dontAsk",
-    "bypassPermissions",
-];
+const MODES: &[&str] = &["manual", "acceptEdits", "auto", "plan", "dontAsk", BYPASS];
+/// The mode in which nothing asks. Claude Code goes over to it only in a
+/// process launched for it; see [`restart`].
+const BYPASS: &str = "bypassPermissions";
 
 pub fn create(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
     create_for_start(launch).map_err(|error| error.to_string())
@@ -156,12 +159,31 @@ pub(super) fn create_history_ending(
     create_inner(launch, None, true, Reading::Ending(bytes))
 }
 
+pub(super) fn transcript_length(launch: &Launch) -> u64 {
+    let id = launch.session_id.as_deref().unwrap_or_default();
+    History::locate(launch, id)
+        .ok()
+        .and_then(|(config, cwd)| History::length(&config, &cwd, id))
+        .unwrap_or_default()
+}
+
+/// [`create_history_ending`], whose reader reads the rest of the conversation
+/// once it is asked for a page before that end.
+pub(super) fn create_history_page(
+    launch: &Launch,
+    bytes: u64,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
+    create_inner(launch, None, true, Reading::EndingFirst(bytes))
+}
+
 /// How much of a resumed conversation's transcript to read.
 #[derive(Clone, Copy)]
 enum Reading {
     Whole,
     /// About this many of its last bytes.
     Ending(u64),
+    /// The same, and the rest once it is asked for.
+    EndingFirst(u64),
     /// None of it, once it is known to be there, when a provider resumes it.
     None,
 }
@@ -292,6 +314,81 @@ impl ResumeSettings {
         self.model.is_none() && self.permission_mode.is_none() && self.flags.is_empty()
     }
 
+    /// These with `limits` added to the lists they replace, which would
+    /// otherwise go without them.
+    fn restricted(&self, limits: &serde_json::Map<String, Value>) -> Self {
+        let mut settings = self.clone();
+        for (group, limits) in limits {
+            let (Some(Value::Object(own)), Value::Object(limits)) =
+                (settings.flags.get_mut(group), limits)
+            else {
+                continue;
+            };
+            for (name, limit) in limits {
+                match (own.get_mut(name), limit) {
+                    (Some(Value::Array(own)), Value::Array(limit)) => {
+                        let missing: Vec<_> = limit
+                            .iter()
+                            .filter(|rule| !own.contains(rule))
+                            .cloned()
+                            .collect();
+                        own.extend(missing);
+                    }
+                    (Some(_), _) => {}
+                    (None, limit) => {
+                        own.insert(name.clone(), limit.clone());
+                    }
+                }
+            }
+        }
+        settings
+    }
+
+    /// These without the `limits` a project that is off added, but for those
+    /// the chat was `saved` with itself and the rules someone `added` to it.
+    /// The project may be on when it is resumed.
+    fn without(
+        &self,
+        limits: &serde_json::Map<String, Value>,
+        saved: Option<&Self>,
+        added: &[(chat::PermissionBehavior, String)],
+    ) -> Self {
+        let mut settings = self.clone();
+        for (group, limits) in limits {
+            let (Some(Value::Object(own)), Value::Object(limits)) =
+                (settings.flags.get_mut(group), limits)
+            else {
+                continue;
+            };
+            for (name, limit) in limits {
+                let saved = saved.and_then(|saved| saved.flags.get(group)?.get(name));
+                let handed = match (own.get_mut(name), limit) {
+                    (Some(Value::Array(own)), Value::Array(limit)) => {
+                        let saved = saved.and_then(Value::as_array);
+                        own.retain(|rule| {
+                            !limit.contains(rule)
+                                || saved.is_some_and(|saved| saved.contains(rule))
+                                || group == "permissions"
+                                    && added.iter().any(|(behavior, added)| {
+                                        behavior.as_str() == name && rule == added.as_str()
+                                    })
+                        });
+                        own.is_empty()
+                    }
+                    (Some(own), limit) => own == limit && saved != Some(limit),
+                    (None, _) => false,
+                };
+                if handed {
+                    own.remove(name);
+                }
+            }
+            if own.is_empty() {
+                settings.flags.remove(group);
+            }
+        }
+        settings
+    }
+
     fn controls(&self) -> VecDeque<Value> {
         let mut requests = VecDeque::new();
         if let Some(model) = &self.model {
@@ -370,13 +467,14 @@ fn create_inner(
         settings: ResumeSettings::default(),
     });
     let session_id = identity.session_id.clone();
-    let saved_source = saved_root.as_ref().and_then(|_| {
-        let (config, cwd) = match &transcript {
-            Some(((config, cwd), _)) => (config.clone(), cwd.clone()),
-            None => History::locate(launch, &session_id).ok()?,
-        };
-        Some(saved::Source::claude(config, cwd))
-    });
+    let transcripts = match &transcript {
+        Some((place, _)) => Some(place.clone()),
+        None => History::locate(launch, &session_id).ok(),
+    };
+    let saved_source = saved_root
+        .as_ref()
+        .and(transcripts.clone())
+        .map(|(config, cwd)| saved::Source::claude(config, cwd));
     let (history, history_error) = match transcript
         .map(|((config, cwd), id)| {
             let saved_root = saved_root.as_deref();
@@ -386,9 +484,13 @@ fn create_inner(
                 }
                 // A reader with no provider is all that will show it.
                 Reading::Whole | Reading::None => None,
-                Reading::Ending(bytes) => Some(bytes),
+                Reading::Ending(bytes) | Reading::EndingFirst(bytes) => Some(bytes),
             };
-            History::open(&config, &cwd, id, saved_root, ending).map(Some)
+            let mut history = History::open(&config, &cwd, id, saved_root, ending)?;
+            if let (Reading::EndingFirst(_), Some(ending)) = (reading, &mut history.ending) {
+                ending.goes_on = true;
+            }
+            Ok(Some(history))
         })
         .transpose()
     {
@@ -410,8 +512,18 @@ fn create_inner(
         spec.transport = super::TransportSpec::History;
     }
     let owned_schedule = !history_only && schedule_tools(&mut spec.arguments);
+    // A process takes this mode only from its launch, so a conversation left
+    // in it opens in it. The recipe stays as issued, and the request that
+    // follows says why where Claude Code won't have it.
+    if !history_only
+        && identity.settings.permission_mode.as_deref() == Some(BYPASS)
+        && !restart::refused_as_root(&launch.recipe)
+    {
+        spec.arguments.extend(restart::bypass_arguments());
+    }
     if launch.session_id.is_none() {
-        spec.arguments.push(format!("--session-id={session_id}"));
+        spec.arguments
+            .push(restart::session_argument(false, &session_id));
     }
     // Until a turn reports what runs, what the launch asked for is what the
     // conversation is on.
@@ -428,7 +540,11 @@ fn create_inner(
             resumed: launch.session_id.is_some(),
             restore_durable_schedule: !owned_schedule
                 && identity_resumes_schedule(launch, history_only),
+            own_schedule_allowed: !history_only && schedule_allowed(launch),
             owned_schedule,
+            transcripts,
+            bypass_refused_as_root: restart::refused_as_root(&launch.recipe),
+            launch_mode: launch_option("--permission-mode"),
             history_only,
             forced_history,
             turn_unsupported_content: false,
@@ -482,22 +598,25 @@ fn schedule_tool_arguments(cli: &Path) -> Vec<String> {
 }
 
 fn identity_resumes_schedule(launch: &Launch, history_only: bool) -> bool {
-    !history_only
-        && launch.session_id.is_some()
-        && (launch
+    !history_only && launch.session_id.is_some() && schedule_allowed(launch)
+}
+
+/// Whether the launch leaves Claude Code's own schedule on.
+fn schedule_allowed(launch: &Launch) -> bool {
+    launch
+        .recipe
+        .unset_environment
+        .contains("CLAUDE_CODE_DISABLE_CRON")
+        || launch
             .recipe
-            .unset_environment
-            .contains("CLAUDE_CODE_DISABLE_CRON")
-            || launch
-                .recipe
-                .environment
-                .get("CLAUDE_CODE_DISABLE_CRON")
-                .is_none_or(|value| {
-                    !matches!(
-                        value.to_ascii_lowercase().as_str(),
-                        "1" | "true" | "yes" | "on"
-                    )
-                }))
+            .environment
+            .get("CLAUDE_CODE_DISABLE_CRON")
+            .is_none_or(|value| {
+                !matches!(
+                    value.to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
 }
 
 /// The Claude Code configuration directory a launch runs with, which holds
@@ -793,7 +912,7 @@ fn arguments(launch: &Launch) -> Result<Vec<String>, String> {
         .map(str::to_owned),
     );
     if let Some(id) = &launch.session_id {
-        result.push(format!("--resume={id}"));
+        result.push(restart::session_argument(true, id));
     }
     Ok(result)
 }
@@ -931,22 +1050,26 @@ struct Submission {
     /// the conversation busy, though it is still shown should Claude Code
     /// say it started.
     released: bool,
-    /// A Stop is taking this message out of Claude Code's queue, which would
-    /// otherwise start it once the turn ends. It is then [held](Held) here.
+    /// A Stop, or a restart that waits, is taking this message out of Claude
+    /// Code's queue, which would otherwise start it once the turn ends. It is
+    /// then [held](Held) here.
     hold: Option<Hold>,
 }
 
-/// What becomes of a message a Stop is taking out of Claude Code's queue.
+/// What becomes of a message being taken out of Claude Code's queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hold {
     /// It waits for the reader.
     ForReader,
     /// The reader has written since, so it goes again.
     Released,
+    /// It goes to the process this one makes way for.
+    ForRestart,
 }
 
-/// A message a Stop took out of Claude Code's queue. It stays
-/// listed, and goes only once the reader sends something or says so.
+/// A message taken out of Claude Code's queue. It stays listed. One a Stop
+/// took goes only once the reader sends something or says so, and one a
+/// restart took once that is over.
 struct Held {
     input: QueuedInput,
     bytes: usize,
@@ -1211,7 +1334,8 @@ impl<'a> PreparedMessage<'a> {
                     "isVisibleInTranscriptOnly",
                 ]
                 .iter()
-                .any(|key| frame[*key].as_bool() == Some(true)));
+                .any(|key| frame[*key].as_bool() == Some(true))
+                || from_another(frame));
         let value = &frame["message"]["content"];
         if context && frame["isCompactSummary"].as_bool() != Some(true) {
             match injected(value) {
@@ -1335,6 +1459,11 @@ struct Claude {
     session_id: Option<String>,
     prepared_identity: Option<PreparedIdentity>,
     settings: ResumeSettings,
+    /// What a project that is off forbids, which is among `settings` once the
+    /// chat runs and isn't the chat's own.
+    limits: serde_json::Map<String, Value>,
+    /// The rules among those that someone added to the chat as well.
+    added_rules: Vec<(chat::PermissionBehavior, String)>,
     restore_settings: VecDeque<Value>,
     reported_permission_mode: Option<String>,
     titles: Option<super::claude_titles::ClaudeTitles>,
@@ -1359,15 +1488,40 @@ struct Claude {
     send_now: Option<chat::SendNow>,
     /// What was written for the current request. Until every queued message
     /// has been admitted the request is held back, and this stays empty.
+    ///
+    /// It outlives its state when Claude Code is slow to answer, so that a
+    /// late answer still says what became of the messages.
     send_now_request: Option<SendNowRequest>,
+    /// When a Send now still only asked for can be asked for again.
+    send_now_ask_again: Option<Instant>,
     /// The notification key of a turn that made way for a Send now, while
     /// the messages it made way for have yet to start. Their turn carries on
     /// its run and settles it; should none start, this one settles then.
     hand_over: Option<String>,
     submissions: HashMap<String, Submission>,
     queued: Vec<chat::QueuedMessage>,
-    /// What a Stop took out of `queued`, in the order it waited.
+    /// What a Stop or a restart took out of `queued`, in the order it waited.
     held: Vec<Held>,
+    /// Whether `held` waits for the restart rather than for the reader.
+    held_for_restart: bool,
+    /// The person chose [`BYPASS`] and this process, launched in another mode,
+    /// refused it: the conversation goes on in a new one once it is at rest.
+    /// Only their own choice sets it; what the session reports never does.
+    bypass_awaited: bool,
+    /// The person allowed something for the session, which this process alone
+    /// remembers.
+    allowed_for_session: bool,
+    /// They gave it a folder with `/add-dir`, which it remembers likewise.
+    folder_added: bool,
+    /// The notice that says the restart waits for background work.
+    restart_notice: Option<String>,
+    /// When the restart may go ahead after background work ended; see
+    /// [`BACKGROUND_REPORT_GRACE`].
+    background_reported: Option<Instant>,
+    /// Claude Code won't start in [`BYPASS`] as the user this runs as.
+    bypass_refused_as_root: bool,
+    /// The mode the launch recipe names.
+    launch_mode: Option<String>,
     /// What became of the courier's last steer, once Claude Code said:
     /// taken as it starts the message, refused as it drops it.
     courier_steer: Option<Result<(), crate::chat::runtime::Rejection>>,
@@ -1425,6 +1579,9 @@ struct Claude {
     deferred_attention: HashMap<u64, DeferredAttention>,
     saved_root: Option<PathBuf>,
     saved_source: Option<saved::Source>,
+    /// The configuration and working directories the conversation's
+    /// transcript is found by.
+    transcripts: Option<(PathBuf, PathBuf)>,
     turn_carriers: stop_markers::Carriers,
     execution: Option<crate::model::RunId>,
     pending: HashMap<String, Value>,
@@ -1503,6 +1660,13 @@ struct Claude {
     /// When the permission settings read or change still unanswered was
     /// sent; a reply this late is taken as lost.
     permissions_asked: Option<Instant>,
+    /// The settings were asked for while the chat was starting. They are read
+    /// once its saved settings are back.
+    permissions_wanted: bool,
+    /// Changes to the permission settings that Claude may have made without
+    /// confirming them. The next read tells, and only then are they kept for
+    /// when the chat comes back.
+    unconfirmed_permissions: Vec<chat::PermissionSettingsUpdate>,
     /// The account's plans directory, the only place a proposed plan's file
     /// is read from; unknown when the launch names no configuration.
     plans: Option<PathBuf>,
@@ -1644,6 +1808,8 @@ struct Claude {
     /// What Claude Code will run in this conversation by itself.
     schedule: schedule::Tracker,
     restore_durable_schedule: bool,
+    /// Whether the launch leaves Claude Code's own schedule on.
+    own_schedule_allowed: bool,
     /// Whether cagents keeps the conversation's schedule: Claude Code was
     /// launched with cagents' scheduling tools in place of its own.
     owned_schedule: bool,
@@ -1694,6 +1860,7 @@ struct Claude {
     context_result_window: Option<u64>,
     context_usage_stale: bool,
     history: Option<History>,
+    history_rest: history_rest::HistoryRest,
     /// Why a resumed conversation's saved history could not be read. The
     /// provider still resumes it; the transcript says what is missing.
     history_error: Option<String>,
@@ -1822,6 +1989,25 @@ fn session_permission_suggestions(request: &Value) -> Option<Value> {
     Some(Value::Array(scoped))
 }
 
+/// Appends `sentence` (trimmed) to `lines` when it is non-empty and not
+/// already present, keeping the first-seen order.
+fn push_unique_sentence<'a>(lines: &mut Vec<&'a str>, sentence: &'a str) {
+    let sentence = sentence.trim();
+    if !sentence.is_empty() && !lines.contains(&sentence) {
+        lines.push(sentence);
+    }
+}
+
+/// Non-empty trimmed sentences from `sentences`, without repeats and in
+/// first-seen order.
+fn unique_sentences<'a>(sentences: &[&'a str]) -> Vec<&'a str> {
+    let mut lines = Vec::new();
+    for &sentence in sentences {
+        push_unique_sentence(&mut lines, sentence);
+    }
+    lines
+}
+
 /// SDK permission reasons can carry ANSI escapes. Keep them plain on every surface.
 /// What a permission request asks, as the surface sets it: the sentences
 /// Claude Code gave, then what would be done as a fenced block.
@@ -1839,11 +2025,7 @@ fn permission_description(
     sentences: &[&str],
     place: Option<&str>,
 ) -> String {
-    let mut question: Vec<&str> = sentences
-        .iter()
-        .map(|sentence| sentence.trim())
-        .filter(|sentence| !sentence.is_empty())
-        .collect();
+    let mut question = unique_sentences(sentences);
     let changes = super::claude_edits::changes(name, input);
     let notes = if changes.is_some() {
         let mut notes = edit_notes(name, input);
@@ -1875,7 +2057,7 @@ fn permission_description(
         (None, "Bash") if !string(input, "command").is_empty() => {
             // Claude's own account of the command, where it gave one, then
             // what else the command is asked with.
-            question.push(string(input, "description").trim());
+            push_unique_sentence(&mut question, string(input, "description"));
             question.extend(notes.iter().map(String::as_str));
             question.retain(|sentence| !sentence.is_empty());
             ("sh", string(input, "command").to_owned())
@@ -1915,11 +2097,7 @@ fn permission_subject(
     } else {
         "A Claude subagent"
     };
-    let mut reason: Vec<&str> = sentences
-        .iter()
-        .map(|sentence| sentence.trim())
-        .filter(|sentence| !sentence.is_empty())
-        .collect();
+    let mut reason = unique_sentences(sentences);
     let mut subject = chat::Subject {
         allows: Some("allow".into()),
         refuses: Some(chat::DENY.into()),
@@ -1938,8 +2116,7 @@ fn permission_subject(
         subject.literal = string(input, "command").to_owned();
         subject.notes = bash_notes(input);
         subject.notes.extend(place.map(str::to_owned));
-        reason.push(string(input, "description").trim());
-        reason.retain(|sentence| !sentence.is_empty());
+        push_unique_sentence(&mut reason, string(input, "description"));
     } else {
         subject.heading = format!("{agent} wants to use {name}");
         if !crate::chat::readable::is_empty(&input.to_string()) {
@@ -2615,6 +2792,22 @@ fn route_subagent_events(events: &mut Vec<Event>, start: usize, parent: &str) {
         .collect();
     events.extend(child);
 }
+
+/// How `prompt` reads in the conversation it was sent to, where that isn't as
+/// it was sent: a record of a command is shown as what one types to run it, and
+/// Claude Code's own record of one has a single space after its name.
+pub fn shown_prompt(prompt: &str) -> Option<String> {
+    if let Some((command, ..)) = terminal_record(prompt) {
+        return command;
+    }
+    slash_command_prompt(prompt).or_else(|| {
+        let prompt = prompt.trim();
+        let (name, arguments) = prompt.split_once(char::is_whitespace)?;
+        name.starts_with('/')
+            .then(|| format!("{name} {}", arguments.trim_start()))
+    })
+}
+
 fn slash_command_prompt(content: &str) -> Option<String> {
     let (name, args, trailing) = crate::chat::claude_command_parts(content)?;
     if !trailing.trim().is_empty() {
@@ -2627,14 +2820,16 @@ fn slash_command_prompt(content: &str) -> Option<String> {
     })
 }
 
+/// Whether a user record says that someone other than the reader wrote it.
+/// Where that is one [`delivery`] can't read, the record is still not theirs.
+fn from_another(frame: &Value) -> bool {
+    let origin = &frame["origin"];
+    !origin.is_null() && origin["kind"] != "human"
+}
+
 /// Only a person's new prompt advances the scope of recent failures.
 fn actual_user_prompt(frame: &Value) -> bool {
-    if string(frame, "type") != "user"
-        || model_only(frame)
-        || frame["origin"]["kind"]
-            .as_str()
-            .is_some_and(|kind| kind != "human")
-    {
+    if string(frame, "type") != "user" || model_only(frame) || from_another(frame) {
         return false;
     }
     let content = &frame["message"]["content"];
@@ -2709,6 +2904,7 @@ fn opening_title(frame: &Value) -> Option<crate::chat::OpeningTitle> {
         if model_only_note(text)
             || text.starts_with(SKILL_DIRECTORY)
             || text.starts_with("<local-command-")
+            || text.starts_with("<bash-")
             || hook_feedback(text)
         {
             return None;
@@ -2907,6 +3103,55 @@ fn local_command_output(text: &str) -> Option<String> {
                 .strip_suffix(&format!("</{tag}>"))
         })?;
     Some(clean_permission_text(inner).trim().to_owned())
+}
+
+/// What the reader ran with `!` in Claude Code's own terminal, when `text`,
+/// whose sender `origin` names, is wholly a record of it: the command as their
+/// message, and what it printed as a note. Whatever else opens so stays as it
+/// was sent, since words of the reader's may stand in it.
+fn terminal_command(id: String, origin: &Value, text: &str) -> Option<Vec<Item>> {
+    if string(origin, "kind") == "human" {
+        return None;
+    }
+    let (command, output, errors) = terminal_record(text)?;
+    let printed = format!("{output}\n{errors}");
+    let printed = clean_permission_text(&printed).trim().to_owned();
+    let mut items = Vec::new();
+    if !printed.is_empty() {
+        let id = if command.is_none() {
+            id.clone()
+        } else {
+            format!("{id}:output")
+        };
+        items.push(text_item(id, Role::System, printed, false));
+    }
+    if let Some(command) = command {
+        items.insert(0, text_item(id, Role::User, command, false));
+    }
+    Some(items)
+}
+
+/// The command, as one types it, and what it printed and reported as errors,
+/// when `text` is wholly a record of one run with `!`.
+fn terminal_record(text: &str) -> Option<(Option<String>, &str, &str)> {
+    let mut rest = text.trim();
+    let mut taken = false;
+    let mut element = |tag: &str| {
+        let (held, after) = rest
+            .strip_prefix(&format!("<bash-{tag}>"))?
+            .split_once(&format!("</bash-{tag}>"))?;
+        rest = after.trim_start();
+        taken = true;
+        Some(held)
+    };
+    let command = element("input").unwrap_or_default().trim();
+    let output = element("stdout").unwrap_or_default().trim_end();
+    let errors = element("stderr").unwrap_or_default().trim_end();
+    if !taken || !rest.is_empty() {
+        return None;
+    }
+    let command = (!command.is_empty()).then(|| format!("! {command}"));
+    Some((command, output, errors))
 }
 
 /// The name Claude Code's context steps carry, as a call to no tool of the
@@ -3846,6 +4091,15 @@ impl Claude {
     }
 }
 
+/// Clears the fields named to `forget`. Both lists together name every field,
+/// so one added later has to say which it belongs to.
+macro_rules! reset {
+    ($this:expr, keep: [$($kept:ident),* $(,)?], forget: [$($forgotten:ident),* $(,)?] $(,)?) => {
+        let Claude { $($kept: _,)* $($forgotten,)* } = $this;
+        $(*$forgotten = Default::default();)*
+    };
+}
+
 mod history_index;
 mod notifications;
 mod tools;
@@ -3857,6 +4111,7 @@ mod blocked_calls;
 mod events;
 mod history;
 mod history_branches;
+mod history_rest;
 mod history_scan;
 #[cfg(test)]
 mod history_tests;
@@ -3864,6 +4119,7 @@ mod login;
 mod narration;
 mod oversized_result;
 mod plan;
+mod restart;
 mod saved_output;
 mod session;
 mod session_messages;
@@ -3882,6 +4138,8 @@ mod tests;
 
 #[cfg(test)]
 mod held_tests;
+#[cfg(test)]
+mod restart_tests;
 #[cfg(test)]
 mod send_now_tests;
 

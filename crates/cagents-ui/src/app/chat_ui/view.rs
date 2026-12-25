@@ -16,7 +16,7 @@ mod runtime_view;
 mod schedule;
 mod transcript_memo;
 mod turn_view;
-use composer_view::send_changes_control;
+use composer_view::{SessionControls, send_changes_control};
 use model_picker::*;
 pub(super) use model_picker::{
     MODEL_LIST, advertised_default, default_display_parts, effort_label, model_choice_label,
@@ -188,10 +188,25 @@ pub(super) fn capture_document_link(
 }
 
 pub(super) fn body<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a, Message> {
+    body_text(text).into()
+}
+
+/// The room a scroll area leaves around its content for the focus ring of a
+/// [`copied_body`], which it would cut off otherwise: the ring stands 3 pixels
+/// off the text.
+pub(super) const FOCUS_RING_ROOM: f32 = space::XS;
+
+/// [`body`] that nothing else copies, such as a path or a rule: Tab stops on
+/// it, for Ctrl+A and Ctrl+C. At the edge of a scroll area it needs
+/// [`FOCUS_RING_ROOM`].
+pub(super) fn copied_body<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a, Message> {
+    body_text(text).focus_stop(true).into()
+}
+
+fn body_text<'a>(text: impl Into<Cow<'a, str>> + 'a) -> widget::SelectableText<'a> {
     widget::selectable_text(text)
         .size(design::TEXT_BODY)
         .width(Length::Fill)
-        .into()
 }
 
 fn transcript_body(text: impl Into<String>, target: Target) -> Element<'static, Message> {
@@ -812,12 +827,18 @@ const MESSAGE_ACTION_HEIGHT: f32 = 24.0;
 const FOOTER_LABEL: usize = 32;
 /// The same, in a split pane.
 const NARROW_FOOTER_LABEL: usize = 20;
-/// The same where the model is named only on hover, for the text drawn in
-/// its place while the session switches.
-const TIGHT_FOOTER_LABEL: usize = 14;
-/// The least room a split pane's footer draws the account's name in: about
-/// four characters of a caption, enough to tell one account from another.
-const ACCOUNT_NAME_LEAST: f32 = 28.0;
+/// The least room a narrow footer draws a name in: about four characters of
+/// a caption, enough to tell one account or model from another.
+const FOOTER_NAME_LEAST: f32 = 28.0;
+/// What the tightest footer keeps for the group at its start: the glyphs of
+/// the account, a blocked permission and the schedule, and what they leave of
+/// the name of the project a pane works in.
+const TIGHT_LEADING_LEAST: f32 = 120.0;
+/// What it keeps for the model: the provider's icon and the chevron.
+const TIGHT_MODEL_LEAST: f32 =
+    2.0 * (design::COMPACT_ICON_SIZE as f32 + CONTROL_PADDING[1]) + step::GAP_XS;
+/// What it keeps for the permission mode, enough to tell it by.
+const TIGHT_PERMISSIONS_LEAST: f32 = 88.0;
 const MESSAGE_ACTION_FOOTER: f32 = 0.0;
 /// What one row of the timeline draws: its line box and the padding above
 /// and below it. Rows are [`step::GAP_XS`] apart, so this plus that gap is
@@ -1128,6 +1149,7 @@ struct MainTranscriptShell {
     catalog: Option<Arc<selection::Catalog>>,
     request_context: Option<selection::RequestContext>,
     bookmark: std::rc::Rc<std::cell::RefCell<selection::Bookmark>>,
+    menu_link: selection::MenuLink,
 }
 
 impl MainTranscriptShell {
@@ -1162,9 +1184,11 @@ impl MainTranscriptShell {
                     self.catalog.clone(),
                     self.request_context,
                     self.bookmark.clone(),
+                    self.menu_link.clone(),
                 ),
                 self.target,
                 self.bookmark.clone(),
+                self.menu_link.clone(),
             ),
         ))
     }
@@ -1478,9 +1502,9 @@ enum FooterFit {
     /// A split pane: the account's name is cut first, before the model or
     /// the permission mode, as the pane narrows.
     Narrow,
-    /// Narrower still: the account shows as its ring or avatar alone, the
-    /// model as its provider's icon, and the context ring stands without its
-    /// figure, which joins the cost in the ring's tooltip.
+    /// Narrower still: the account shows as its ring or avatar alone, and the
+    /// context ring stands without its figure, which joins the cost in the
+    /// ring's tooltip. The model's name takes the room that leaves.
     Tight,
 }
 
@@ -1498,9 +1522,10 @@ impl FooterFit {
     /// The most characters a footer name shows before it is cut.
     fn label_limit(self) -> usize {
         match self {
-            Self::Wide => FOOTER_LABEL,
+            // The tightest footer names only the model, which is held to the
+            // room the rest leave it rather than to a count.
+            Self::Wide | Self::Tight => FOOTER_LABEL,
             Self::Narrow => NARROW_FOOTER_LABEL,
-            Self::Tight => TIGHT_FOOTER_LABEL,
         }
     }
 }
@@ -1600,6 +1625,15 @@ fn composer_hint(
     }
 }
 
+/// The key that sends what the composer holds, as `enter_sends` binds it.
+fn send_chord(enter_sends: bool) -> String {
+    if enter_sends {
+        "Enter".to_owned()
+    } else {
+        format!("{}+Enter", crate::settings::ModifierNames::CURRENT.primary)
+    }
+}
+
 /// A submit control's icon and its tooltip, whose title is also its name.
 ///
 /// The tooltip shows the chord that presses it, as `enter_sends` binds it,
@@ -1615,11 +1649,7 @@ fn submit_control(
     refusal: Option<String>,
 ) -> (Icon, crate::interaction::RichTip<'static>) {
     let command = crate::settings::ModifierNames::CURRENT.primary;
-    let primary = if enter_sends {
-        "Enter".to_owned()
-    } else {
-        format!("{command}+Enter")
-    };
+    let primary = send_chord(enter_sends);
     let alternate_chord = format!("{command}+Shift+Enter");
     let verb = match mode {
         PromptMode::Send => "Send message",
@@ -1693,6 +1723,9 @@ fn history_key(
 const TASK_CHARS: usize = 160;
 /// How much of a child's name its row and its tooltip say.
 pub(super) const CHILD_LABEL_CHARS: usize = 80;
+/// How much of a failed child's task, and of its error, a screen reader is
+/// told on the control that counts the failures.
+const FAILURE_SPOKEN_CHARS: usize = 160;
 
 /// How much of a waiting message is handed to its row to be laid out. One
 /// line never shows more, and a hundred entries of sixteen kibibytes each
@@ -1718,6 +1751,12 @@ enum QueueTiming {
     AfterUpdate,
     /// Held here until the conversation is on an account with usage.
     WithUsage,
+    /// Another's, which the daemon holds until an agent slot is free.
+    ForSlot,
+    /// Another's, held until the agent's account or model takes work again.
+    ForAccess,
+    /// Another's, which lets what the reader has queued go first.
+    AfterReader,
     /// Held here until the conversation's provider, which stopped, runs
     /// again.
     OnceRunning,
@@ -1793,6 +1832,15 @@ impl QueueTiming {
                 Some(Icon::Pending),
                 "Sent once this chat's account has usage, or it moves to one that has",
             ),
+            Self::ForSlot => (Some(Icon::Pending), "Sent once an agent slot is free"),
+            Self::ForAccess => (
+                Some(Icon::Pending),
+                "The agent can't take work now. Sent once it can",
+            ),
+            Self::AfterReader => (
+                Some(Icon::Pending),
+                "Sent once the messages you queued have gone",
+            ),
             Self::OnceRunning => (
                 Some(Icon::Pending),
                 "Sent once this chat's agent is running again",
@@ -1829,6 +1877,9 @@ impl QueueTiming {
             Self::NextTurn => "Next turn",
             Self::AfterUpdate => "After the update",
             Self::WithUsage => "Waiting for usage",
+            Self::ForSlot => "Waiting for an agent slot",
+            Self::ForAccess => "Waiting",
+            Self::AfterReader => "After your messages",
             Self::OnceRunning => "Once the agent runs again",
             Self::Held | Self::Check => "Waiting for you",
             Self::AfterStop => "Goes after the stop",
@@ -1853,6 +1904,9 @@ impl QueueTiming {
             Self::NextTurn
             | Self::AfterUpdate
             | Self::WithUsage
+            | Self::ForSlot
+            | Self::ForAccess
+            | Self::AfterReader
             | Self::OnceRunning
             | Self::Held
             | Self::AfterStop
@@ -1868,6 +1922,14 @@ impl QueueTiming {
 enum LocalStatus {
     /// Still on its way, for the reason given.
     Waiting(String),
+    /// Held back longer than a load takes, for this reason, with the button
+    /// that does something about it.
+    Held {
+        why: String,
+        /// Whether it can end without the reader doing anything.
+        passes: bool,
+        control: Option<Element<'static, Message>>,
+    },
     /// Taken by the agent, which has yet to show it.
     Sent,
     /// Sent without the agent confirming it got it, under this key.
@@ -2673,6 +2735,7 @@ fn turn_state_row<'a>(
     glyph: TurnStateGlyph,
     label: String,
     tooltip: Option<String>,
+    elapsed: Option<disclosure::Elapsed>,
     failure: Option<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     let ink = if glyph == TurnStateGlyph::Icon(Icon::Error) {
@@ -2702,6 +2765,16 @@ fn turn_state_row<'a>(
         }
         parts.push(failure);
     }
+    if let Some(elapsed) = elapsed {
+        parts.push(
+            widget::tooltip(
+                widget::container(elapsed.view()).padding(iced::Padding::ZERO.left(step::GAP_S)),
+                design::caption("Since the message this work began with"),
+                widget::tooltip::Position::Top,
+            )
+            .into(),
+        );
+    }
     let status = widget::scrollable(widget::row::with_children(parts).align_y(Alignment::Center))
         .width(Length::Fill)
         .direction(iced::widget::scrollable::Direction::Horizontal(
@@ -2727,9 +2800,10 @@ fn turn_state_row<'a>(
 fn activity_row<'a>(
     glyph: TurnStateGlyph,
     label: String,
+    elapsed: Option<disclosure::Elapsed>,
     failure: Option<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    turn_state_row(glyph, label, None, failure)
+    turn_state_row(glyph, label, None, elapsed, failure)
 }
 
 /// What leads a [`menu_row`]: nothing, in a list without icons, or the list
@@ -2747,10 +2821,10 @@ enum RowCurrent {
     /// it types in the draft: the row the arrow keys are on is filled.
     Highlighted(bool),
     /// A row of the `+` menu, which the keyboard moves through: filled
-    /// where the keyboard or the pointer is, as every menu's row is. `enter`
-    /// shows the key on the row Enter in the menu's search takes, as the
-    /// model and account pickers do, so the search's answer is not drawn as
-    /// a second current row.
+    /// where the keyboard or the pointer is, as every menu's row is. While
+    /// the keyboard is in the menu's search instead, `enter` is the row the
+    /// arrows marked for Enter to take: it is filled as the command palette's
+    /// is, and shows the key.
     Menu { enter: bool },
 }
 
@@ -2804,7 +2878,8 @@ fn menu_row<'a>(
         RowCurrent::Highlighted(highlighted) => {
             crate::ui_controls::control_style(highlighted, None)
         }
-        RowCurrent::Menu { .. } => crate::sidebar::menu_row_style(),
+        RowCurrent::Menu { enter: true } => crate::sidebar::highlighted_row_style(true),
+        RowCurrent::Menu { enter: false } => crate::sidebar::menu_row_style(),
     })
     .padding(iced::Padding::from([0.0, design::list::INSET]))
     .height(Length::Fixed(COMPLETION_ROW))
@@ -2833,6 +2908,17 @@ pub(super) fn completion_scroll(target: Target, offset: f32) -> Task<Message> {
         },
     )
 }
+
+/// Scrolls the `+` menu's list so its `row` is in view.
+pub(super) fn reveal_composer_row(target: Target, row: usize) -> Task<Message> {
+    crate::interaction::reveal_list_selection(
+        card_control_id(target.card, COMPOSER_ROWS),
+        row,
+        COMPLETION_ROW,
+        0.0,
+    )
+}
+
 /// Which end of the loaded window a history request is extending.
 ///
 /// A conversation is paged in both directions - earlier, and back to the
@@ -3408,6 +3494,47 @@ fn submit_answer(request: &chat::Request) -> Option<&chat::Choice> {
     primary_answer(request)
 }
 
+/// Whether `request` asks questions that its provider rejects with any blank
+/// answer (Claude's `AskUserQuestion` and Codex's `requestUserInput`). Other
+/// question forms, such as ACP elicitations, can have optional fields that are
+/// valid to leave blank.
+fn requires_all_answers(request: &chat::Request) -> bool {
+    request.kind == chat::RequestKind::Question
+        && !request.fields.is_empty()
+        && chat::QUESTION_WAITING.contains(&request.description.as_str())
+}
+
+/// Whether a question's current answers satisfy its provider's required fields
+/// so submitting will not immediately fail with an empty-answer error.
+fn question_submittable(request: &chat::Request, answers: &Answers) -> bool {
+    !requires_all_answers(request)
+        || request.fields.iter().all(|field| {
+            answers
+                .get(&(request.id.clone(), field.id.clone()))
+                .is_some_and(|value| {
+                    let sent = value.sent(field);
+                    !sent.is_empty() && sent.iter().all(|entry| !entry.trim().is_empty())
+                })
+        })
+}
+
+/// Why a question's submit button cannot be pressed before every required
+/// field has an answer.
+fn incomplete_answer_reason(request: &chat::Request) -> &'static str {
+    if request.fields.len() == 1 {
+        let field = &request.fields[0];
+        if field.choices.is_empty() {
+            "Type an answer first"
+        } else if !field_value::takes_typed(field) {
+            "Choose an answer first"
+        } else {
+            "Choose or type an answer first"
+        }
+    } else {
+        "Answer every question first"
+    }
+}
+
 /// The models `query` names, in the order the provider offered them.
 ///
 /// The match is a case-insensitive substring of the whole identifier,
@@ -3492,6 +3619,16 @@ impl Cagents {
         } else {
             self.chat_view_transition(card)
         }
+    }
+
+    /// What the rows of `card`'s `+` menu can be pressed by, as its pane draws
+    /// them: whether the chat is in the middle of a change, and whether its
+    /// projects are still loading.
+    pub(super) fn composer_menu_waits(&self, card: CardId) -> (bool, bool) {
+        (
+            !matches!(self.chat_pane_transition(card), ViewTransition::Idle),
+            self.workspace_holds_chat_start(card),
+        )
     }
 
     /// Whether `card`'s composer is drawn read-only now.
@@ -3664,7 +3801,7 @@ impl Cagents {
 
     /// Whether the composer of the chat in `card` is sure to name its
     /// account. A split pane's draws the name only in the room its other
-    /// controls leave (see [`ACCOUNT_NAME_LEAST`]), so it doesn't count.
+    /// controls leave (see [`FOOTER_NAME_LEAST`]), so it doesn't count.
     pub(in crate::app) fn composer_names_account(&self, card: CardId) -> bool {
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
             return false;
@@ -3738,8 +3875,18 @@ impl Cagents {
                 runtime
                     .continuing
                     .set(self.chat_ui.continuing_on.contains_key(&card));
-                runtime.has_keyboard.set(self.card_holds_keyboard(card));
-                runtime.left_unfinished(self.left_unfinished(&runtime.session));
+                let in_use = self.card_holds_keyboard(card);
+                runtime.has_keyboard.set(in_use);
+                runtime.called.replace(
+                    self.card_state(card)
+                        .filter(|_| !in_use)
+                        .map(|state| self.card_display_title(state).to_owned()),
+                );
+                runtime.unalerted.set(self.unalerted_ends(card));
+                runtime.left_unfinished(
+                    self.left_unfinished(&runtime.session),
+                    self.waits_after_cut(&runtime.session),
+                );
                 let reset_controls = self.chat_reset_controls(
                     runtime.session.launch.provider,
                     &runtime.session.launch.recipe,
@@ -3773,6 +3920,7 @@ impl Cagents {
                     reset_controls,
                     self.chat_offers_fresh_conversation(card),
                     self.draft_provider_note(card),
+                    self.missing_cli_action(current),
                     self.antigravity_account_recovery_required(card),
                     self.workspace_holds_chat_start(card),
                     self.composer_send_refusal(runtime.target),
@@ -4304,6 +4452,8 @@ struct SelectionBuild {
     job: u64,
     key: SelectionKey,
     copy: Option<selection::CopyRequest>,
+    /// What a middle click is to paste, which displaces no copy.
+    primary: Option<selection::CopyRequest>,
 }
 
 impl SelectionDocument {
@@ -4488,6 +4638,7 @@ fn field_view<'a>(
                 .into(),
         );
     }
+    let mut offers: Vec<Element<'a, Message>> = Vec::with_capacity(field.choices.len());
     for (offered, choice) in field.choices.iter().enumerate() {
         let selected = answer.is_some_and(|answer| answer.chosen.contains(&choice.id));
         let mut label: Vec<Element<'a, Message>> = vec![
@@ -4507,18 +4658,10 @@ fn field_view<'a>(
         }
         let mut control = widget::button::custom(
             widget::row::with_children(vec![
-                // The mark keeps its column whether or not this row
-                // carries it, so a list of answers reads as a list
-                // rather than stepping in and out at its left edge.
-                if selected {
-                    widget::icon(Icon::Check.handle())
-                        .size(design::COMPACT_ICON_SIZE)
-                        .into()
-                } else {
-                    iced::widget::Space::new()
-                        .width(f32::from(design::COMPACT_ICON_SIZE))
-                        .into()
-                },
+                // A mark on every answer, chosen or not: it says that the
+                // row is an answer, and by its shape whether one or
+                // several can be chosen.
+                crate::ui_controls::option_mark(selected, field.multiple),
                 widget::column::with_children(label)
                     .spacing(step::GAP_XS)
                     .width(Length::Fill)
@@ -4546,10 +4689,34 @@ fn field_view<'a>(
         if with_keys {
             control = control.id(question_choice_id(target, request, index, offered));
         }
-        rows.push(if field.multiple {
+        offers.push(if field.multiple {
             crate::interaction::pressed(control, selected)
         } else {
             crate::interaction::radio(control, selected)
+        });
+    }
+    if !offers.is_empty() {
+        // The question isn't a stop for Tab, so its answers say it.
+        let question = if field.description.is_empty() {
+            field.label.as_str()
+        } else {
+            field.description.as_str()
+        };
+        let offers = widget::column::with_children(offers)
+            .spacing(step::GAP_S)
+            .width(Length::Fill);
+        rows.push(if question.is_empty() {
+            offers.into()
+        } else {
+            crate::ui_controls::named_group(
+                offers,
+                question,
+                if field.multiple {
+                    crate::ui_controls::Answers::Several
+                } else {
+                    crate::ui_controls::Answers::One
+                },
+            )
         });
     }
     if field_value::takes_typed(field) {
@@ -4559,7 +4726,7 @@ fn field_view<'a>(
         // Claude uses the whole question as the field ID and the label as a
         // short heading. Name its answer box after the question.
         let claude_prompt =
-            request.description == chat::CLAUDE_QUESTION_WAITING && field.description == field.id;
+            chat::is_claude_question_waiting(&request.description) && field.description == field.id;
         let name = if field.label.is_empty() || claude_prompt {
             field.description.as_str()
         } else {
@@ -4588,18 +4755,22 @@ fn field_view<'a>(
                     value,
                 ))
             }))
-            // Enter submits an available question form; permissions and
-            // consent require an explicit choice.
-            .on_submit_maybe(submit_answer(request).filter(|_| available).map(|choice| {
-                let answer = action(Action::Answer(Box::new(AnswerSubmission {
-                    target,
-                    host: context.host.clone(),
-                    session: context.session,
-                    request: Arc::new(request.clone()),
-                    action: choice.id.clone(),
-                })));
-                move |_: String| answer.clone()
-            }))
+            // Enter submits an available question form once required answers
+            // are filled; permissions and consent require an explicit choice.
+            .on_submit_maybe(
+                submit_answer(request)
+                    .filter(|_| available && question_submittable(request, answers))
+                    .map(|choice| {
+                        let answer = action(Action::Answer(Box::new(AnswerSubmission {
+                            target,
+                            host: context.host.clone(),
+                            session: context.session,
+                            request: Arc::new(request.clone()),
+                            action: choice.id.clone(),
+                        })));
+                        move |_: String| answer.clone()
+                    }),
+            )
             .into(),
         );
     }
@@ -4614,12 +4785,12 @@ fn fast_mode_tooltip(mode: &crate::chat::FastMode) -> String {
         return reason;
     }
     if mode.disabled_reason.is_some() {
-        "Enable faster responses for subsequent turns. This can use more allowance or cost more."
+        "Enable faster responses for subsequent turns. This can use more of your usage limit or cost more."
             .into()
     } else if mode.state == crate::chat::FastModeState::Cooldown {
         "Fast mode is temporarily cooling down. The agent will resume it when available; click to turn it off.".into()
     } else {
-        "Use the agent's faster mode for subsequent turns. It can use more allowance or cost more."
+        "Use the agent's faster mode for subsequent turns. It can use more of your usage limit or cost more."
             .into()
     }
 }

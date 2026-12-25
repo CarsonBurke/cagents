@@ -685,7 +685,8 @@ impl Cagents {
     /// Whether what the window draws covers pane `card`'s content: an
     /// inspector over the pane, or a dialog, the workspace switcher, the
     /// palette, a rename or a chrome popup drawn in the window rather than
-    /// as a surface above it.
+    /// as a surface above it, or an inspector's menu, which reaches past its
+    /// own pane.
     /// A browser page's native surface would draw over any of them, so it
     /// is hidden while one is open.
     #[cfg(target_os = "linux")]
@@ -699,6 +700,7 @@ impl Cagents {
             || overlay_in_window
             || popup_in_window
             || self.quick_chat.is_shown()
+            || self.pane_inspectors.menu().is_some()
             || self.pane_inspector_layout(card) == Some(InspectorLayout::Overlay)
     }
 
@@ -810,6 +812,7 @@ impl Cagents {
     pub(super) fn request_window_close(&mut self, window: window::Id) -> Task<Message> {
         let _ = crate::operation_recovery::note_close_blocked_shared(&self.operation_recovery);
         self.dialogs.close_save_error = None;
+        self.dialogs.awaited_close = None;
         if self.window_close_transient_blocker().is_some()
             || self.unsent_changes_at_close().is_some()
         {
@@ -817,6 +820,11 @@ impl Cagents {
                 self.dialogs.automation_close_generation.wrapping_add(1);
             self.dialogs.update_losing_changes = None;
             self.dialogs.transient_work_close = Some(window);
+            self.dialogs.awaited_close = Some(overlay_stack::AwaitedClose {
+                asked: Instant::now(),
+                chats: HashSet::new(),
+                other: false,
+            });
             return dialog_ui::Question::CloseWithUnsavedWork.focus(
                 widget::Id::new(TRANSIENT_CLOSE_CANCEL),
                 widget::Id::new(TRANSIENT_CLOSE_DISCARD),
@@ -825,6 +833,59 @@ impl Cagents {
         self.dialogs.transient_work_close = None;
         let dirty = self.dirty_window_editors().collect();
         self.begin_dirty_close(DirtyCloseIntent::Application(window), dirty)
+    }
+
+    /// Closes the window once the chats its open question waited for have
+    /// settled: the person asked for the close and hasn't taken it back. If
+    /// one of them failed, or anything else did meanwhile, the question goes
+    /// and the window stays, with the failure in sight.
+    pub(super) fn finish_awaited_window_close(&mut self) -> Option<Task<Message>> {
+        let window = self.dialogs.transient_work_close?;
+        let mut awaited = self.dialogs.awaited_close.take()?;
+        awaited.chats.extend(self.chat_ui.close_holds());
+        awaited.other |= self.unsaved_close_blocker().is_some()
+            || self.unsent_changes_at_close().is_some()
+            || self.pane_close_blocker(&awaited.chats).is_some();
+        if awaited.other
+            || awaited.chats.is_empty()
+            || self.window_close_transient_blocker().is_some()
+            || self.core.main_window_id() != Some(window)
+        {
+            self.dialogs.awaited_close = Some(awaited);
+            return None;
+        }
+        self.dialogs.transient_work_close = None;
+        Some(if self.awaited_close_failed(&awaited) {
+            self.focus_after_closing(ModalLayer::TransientWorkClose)
+        } else {
+            self.request_window_close(window)
+        })
+    }
+
+    /// Whether a chat the close waited for has settled badly, or anything has
+    /// failed since the close was asked for.
+    fn awaited_close_failed(&self, awaited: &overlay_stack::AwaitedClose) -> bool {
+        let holding: HashSet<CardId> = self.chat_ui.close_holds().collect();
+        awaited
+            .chats
+            .difference(&holding)
+            .any(|card| self.chat_settled_badly(*card))
+            || self
+                .status
+                .as_ref()
+                .is_some_and(|notice| notice.severity == NoticeSeverity::Error)
+            || self.notices.recent().any(|entry| {
+                entry.notice.severity == NoticeSeverity::Error && entry.raised_at >= awaited.asked
+            })
+    }
+
+    /// Whether the window goes, with nothing more to answer, once the chats
+    /// its open question waits for have settled well.
+    pub(super) fn closes_once_chats_settle(&self) -> bool {
+        self.dialogs.awaited_close.as_ref().is_some_and(|awaited| {
+            !awaited.other && !awaited.chats.is_empty() && !self.awaited_close_failed(awaited)
+        }) && self.session.is_some()
+            && self.dirty_window_editors().next().is_none()
     }
 
     /// Asks whether `update`, which closes this window, may lose changes the
@@ -838,6 +899,7 @@ impl Cagents {
             self.dialogs.automation_close_generation.wrapping_add(1);
         self.dialogs.transient_work_close = Some(self.core.main_window_id()?);
         self.dialogs.close_save_error = None;
+        self.dialogs.awaited_close = None;
         self.dialogs.update_losing_changes = Some(update);
         Some(dialog_ui::Question::CloseWithUnsavedWork.focus(
             widget::Id::new(TRANSIENT_CLOSE_CANCEL),
@@ -1235,6 +1297,17 @@ impl Cagents {
     }
 
     pub(super) fn window_close_transient_blocker(&self) -> Option<&'static str> {
+        self.unsaved_close_blocker()
+            .or_else(|| {
+                self.chat_ui
+                    .holds_window_close()
+                    .then_some("Wait for the chat to finish starting or changing views.")
+            })
+            .or_else(|| self.pane_close_blocker(&HashSet::new()))
+    }
+
+    /// What outside the panes a close would lose or cut short.
+    fn unsaved_close_blocker(&self) -> Option<&'static str> {
         if self.operation_recovery_pending() {
             return Some(
                 "A file change didn't finish. Wait for it, or choose Retry file recovery.",
@@ -1255,12 +1328,19 @@ impl Cagents {
         if self.device_ui.busy() {
             return Some("Wait for the device operation to finish.");
         }
-        if self.chat_ui.transition_pending() {
-            return Some("Wait for the chat to finish starting or changing views.");
-        }
+        None
+    }
+
+    /// What in a pane a close would lose or cut short, but for a message on
+    /// its way from one of the `awaited` chats, which settles by itself.
+    fn pane_close_blocker(&self, awaited: &HashSet<CardId>) -> Option<&'static str> {
         self.cards
-            .values()
-            .find_map(CardRuntime::restart_blocker)
+            .iter()
+            .filter(|(card, runtime)| {
+                !(awaited.contains(*card)
+                    && matches!(runtime, CardRuntime::Chat(chat) if chat.message_on_its_way()))
+            })
+            .find_map(|(_, runtime)| runtime.restart_blocker())
             .or_else(|| self.parked_chat_restart_blocker())
     }
 
@@ -1278,21 +1358,69 @@ impl Cagents {
                 DirtyCloseIntent::SelectedChannels => self.resume_sidebar_group_delete(),
             };
         };
-        // Keep a stable workspace fallback even when another modal is
-        // currently underneath. That modal may finish its own close animation
-        // while dirty-close is topmost; Cancel re-checks the live modal tree
-        // and uses this only when none remains.
-        let restore_card = self.workspace.focused();
-        let focused = DirtyCloseControl::Cancel;
-        self.dialogs.dirty_repository_close = Some(DirtyRepositoryClose {
+        self.ask_dirty_close(DirtyRepositoryClose {
             card,
             remaining: cards,
             intent,
-            focused,
-            restore_card,
+        })
+    }
+
+    /// Asks about `close.card`, with the keyboard on Cancel unless a dialog
+    /// drawn above the question has it.
+    fn ask_dirty_close(&mut self, close: DirtyRepositoryClose) -> Task<Message> {
+        let cancel = dirty_close_control_id(close.card, DirtyCloseControl::Cancel);
+        self.dialogs.dirty_repository_close = Some(close);
+        if self.modal_covers(ModalLayer::DirtyRepositoryClose) {
+            return Task::none();
+        }
+        iced::widget::operation::focus(cancel).map(cosmic::Action::App)
+    }
+
+    /// Whether the question about an editor's unsaved changes can be drawn:
+    /// it is about a file, so it goes when the file's pane does.
+    pub(super) fn dirty_close_dialog_visible(&self) -> bool {
+        self.dialogs
+            .dirty_repository_close
+            .as_ref()
+            .is_some_and(|close| {
+                matches!(
+                    self.cards.get(&close.card),
+                    Some(CardRuntime::Repository(_))
+                )
+            })
+    }
+
+    /// Goes on from a question whose pane has gone, as when another window
+    /// closed it once its file was saved elsewhere, so no modal state
+    /// outlives the dialog it belonged to: to the next editor with unsaved
+    /// changes, or with none left to an end, as Cancel ends it. The person
+    /// never answered, so nothing is saved or discarded, and what the
+    /// question held back does not go ahead.
+    pub(super) fn settle_dirty_close(&mut self) -> Option<Task<Message>> {
+        if self.dirty_close_dialog_visible() {
+            return None;
+        }
+        let mut close = self.dialogs.dirty_repository_close.take()?;
+        let next = close.next_unresolved(|card| {
+            self.cards
+                .get(&card)
+                .is_some_and(CardRuntime::blocks_navigation)
         });
-        iced::widget::operation::focus(dirty_close_control_id(card, focused))
-            .map(cosmic::Action::App)
+        Some(match next {
+            Some(_) => self.ask_dirty_close(close),
+            None => self.end_dirty_close(close.intent),
+        })
+    }
+
+    /// Lets go of what the question held back, and of the keyboard.
+    fn end_dirty_close(&mut self, intent: DirtyCloseIntent) -> Task<Message> {
+        match intent {
+            DirtyCloseIntent::PaneGroup => self.chrome_ui.closing_group.clear(),
+            DirtyCloseIntent::Channel(channel) => self.cancel_channel_deletion(channel),
+            DirtyCloseIntent::SelectedChannels => self.sidebar_selection_ui.resolving = None,
+            DirtyCloseIntent::Card(_) | DirtyCloseIntent::Application(_) => {}
+        }
+        self.focus_after_closing(ModalLayer::DirtyRepositoryClose)
     }
 
     pub(super) fn commit_requested_close(&mut self, id: CardId) -> Task<Message> {
@@ -1407,23 +1535,15 @@ impl Cagents {
             .get(&close.card)
             .is_some_and(CardRuntime::blocks_navigation)
         {
-            let card = close.card;
-            let focused = DirtyCloseControl::Cancel;
-            close.focused = focused;
-            self.dialogs.dirty_repository_close = Some(close);
-            return iced::widget::operation::focus(dirty_close_control_id(card, focused))
-                .map(cosmic::Action::App);
+            return self.ask_dirty_close(close);
         }
-        if let Some(card) = close.next_unresolved(|card| {
+        let next = close.next_unresolved(|card| {
             self.cards
                 .get(&card)
                 .is_some_and(CardRuntime::blocks_navigation)
-        }) {
-            let focused = DirtyCloseControl::Cancel;
-            close.focused = focused;
-            self.dialogs.dirty_repository_close = Some(close);
-            return iced::widget::operation::focus(dirty_close_control_id(card, focused))
-                .map(cosmic::Action::App);
+        });
+        if next.is_some() {
+            return self.ask_dirty_close(close);
         }
         match close.intent {
             DirtyCloseIntent::PaneGroup => self.close_pane_group(),
@@ -1452,32 +1572,78 @@ impl Cagents {
         let Some(close) = self.dialogs.dirty_repository_close.take() else {
             return Task::none();
         };
-        match close.intent {
-            DirtyCloseIntent::PaneGroup => self.chrome_ui.closing_group.clear(),
-            DirtyCloseIntent::Channel(channel) => self.cancel_channel_deletion(channel),
-            DirtyCloseIntent::SelectedChannels => self.sidebar_selection_ui.resolving = None,
-            DirtyCloseIntent::Card(_) | DirtyCloseIntent::Application(_) => {}
-        }
-        let restore_focus = self.nested_modal_focus_target().unwrap_or_else(|| {
-            resolve_restore_card(close.restore_card, self.workspace.focused(), |card| {
-                self.workspace.order().any(|candidate| candidate == card)
-            })
-            .map(|card| self.card_keyboard_focus(card))
-            .unwrap_or_else(|| widget::Id::new(TOOLBAR_FOCUS_ID))
-        });
-        iced::widget::operation::focus(restore_focus).map(cosmic::Action::App)
+        self.end_dirty_close(close.intent)
     }
 
     pub(super) fn pull_request_submission_allowed(&self) -> bool {
         self.dialogs.pull_request.as_ref().is_some_and(|dialog| {
-            dialog.can_submit()
-                && self
-                    .repository_load
-                    .github_availability
-                    .get(&dialog.project_id)
-                    .and_then(GitHubAvailability::repository_key)
-                    == Some(&dialog.repository)
+            dialog.can_submit() && self.pull_request_refusal(dialog).is_none()
         })
+    }
+
+    /// Why nothing can be created from `dialog` now, however complete it is:
+    /// its project may no longer be the repository it was opened for, or gh
+    /// can't ask GitHub.
+    pub(super) fn pull_request_refusal(&self, dialog: &PullRequestDialog) -> Option<String> {
+        let project = dialog.project_id;
+        let availability = self.repository_load.github_availability.get(&project);
+        let repository = match availability {
+            // A read that failed says nothing against the repository known
+            // before it. The request names that one, and gh answers for
+            // whether it can be created there.
+            Some(GitHubAvailability::Failed { .. } | GitHubAvailability::RateLimited { .. }) => {
+                self.repository_load.read_repository(project)
+            }
+            Some(availability) => availability.repository_key(),
+            None => None,
+        };
+        if repository == Some(&dialog.repository) {
+            return None;
+        }
+        Some(match availability {
+            Some(GitHubAvailability::Ready { repository_key, .. }) => format!(
+                "This project is now {} on GitHub. Cancel, then open Create pull request again. What you wrote is kept.",
+                repository_key.gh_selector()
+            ),
+            Some(availability) => availability.label().to_owned(),
+            None if self.sidebar_model.project(project).is_none() => {
+                device_github::PROJECT_CLOSED.to_owned()
+            }
+            None => self.github_missing(project),
+        })
+    }
+
+    /// The project whose GitHub the open pull request dialog needs read again
+    /// before it can create anything.
+    pub(super) fn pull_request_unread_project(&self) -> Option<&SidebarProject> {
+        let dialog = self.dialogs.pull_request.as_ref()?;
+        self.pull_request_refusal(dialog)?;
+        if let Some(GitHubAvailability::Ready { .. } | GitHubAvailability::Loading { .. }) = self
+            .repository_load
+            .github_availability
+            .get(&dialog.project_id)
+        {
+            return None;
+        }
+        self.sidebar_model.project(dialog.project_id)
+    }
+
+    /// Reads that project again, unless it is being read already.
+    pub(super) fn read_pull_request_project(&mut self) -> Task<Message> {
+        let Some(id) = self.pull_request_unread_project().map(|project| project.id) else {
+            return Task::none();
+        };
+        let Some(project) = self
+            .sidebar_model
+            .projects
+            .iter_mut()
+            .find(|project| project.id == id && !project.reloading)
+        else {
+            return Task::none();
+        };
+        project.reloading = true;
+        let repository = project.repository.clone();
+        self.repository_load_task(repository, Some(id), false)
     }
 
     pub(super) fn restore_pull_request_dialog(
@@ -1507,26 +1673,6 @@ impl Cagents {
         let focus =
             iced::widget::operation::focus(pull_request_dialog_focus_id()).map(cosmic::Action::App);
         Task::batch([close_chrome.chain(focus), read])
-    }
-
-    pub(super) fn cycle_dirty_close_focus(&mut self, backwards: bool) -> Task<Message> {
-        let Some(close) = self.dialogs.dirty_repository_close.as_mut() else {
-            return Task::none();
-        };
-        let saving = self
-            .cards
-            .get(&close.card)
-            .is_some_and(CardRuntime::is_saving);
-        if saving {
-            return Task::none();
-        }
-        let discardable = self
-            .cards
-            .get(&close.card)
-            .is_some_and(CardRuntime::can_abandon_unsaved_changes);
-        close.focused = next_dirty_close_control(close.focused, backwards, saving, discardable);
-        iced::widget::operation::focus(dirty_close_control_id(close.card, close.focused))
-            .map(cosmic::Action::App)
     }
 }
 

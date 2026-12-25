@@ -1484,6 +1484,17 @@ impl OperationKind {
             Self::Revert => "revert",
         }
     }
+
+    /// The short status phrase naming this in-progress operation, such as
+    /// `"Merge in progress"`.
+    pub const fn in_progress(self) -> &'static str {
+        match self {
+            Self::Merge => "Merge in progress",
+            Self::Rebase => "Rebase in progress",
+            Self::CherryPick => "Cherry-pick in progress",
+            Self::Revert => "Revert in progress",
+        }
+    }
 }
 
 /// The operation a worktree is in the middle of, read from the state files
@@ -3039,6 +3050,11 @@ pub struct WorktreeHeadLock(GitFileLock);
 impl WorktreeHeadLock {
     pub fn check(&self) -> Result<(), String> {
         self.0.check()
+    }
+
+    #[cfg(feature = "host")]
+    pub(crate) fn file(&self) -> &GitFileLock {
+        &self.0
     }
 
     /// Successful removal already took the containing directory.
