@@ -18534,13 +18534,15 @@ fn a_device_window_stages_any_dropped_or_chosen_file() {
             "the drop ends the hover"
         );
     };
+    app.status = None;
+    app.notices.clear();
     for loading in 1..=2 {
         dropped(&mut app, "file:///fixture/local.txt\r\n");
         let runtime = chat_runtime(&app, card);
         assert_eq!(runtime.attachment_inserts.count(), loading);
         assert_eq!(runtime.composer_note(), None);
         assert!(runtime.composer.text().is_empty());
-        assert!(app.status.is_none());
+        assert_eq!(crate::app::tests::last_notice(&app), None);
     }
     // One past the two that load at once goes in only as far as the device
     // can use it: its link, and no path on this computer.

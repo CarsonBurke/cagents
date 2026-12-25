@@ -4370,12 +4370,17 @@ fn a_failure_keeps_the_raw_cause_out_of_its_headline() {
     );
 }
 
-/// The newest notice the app raised, whether or not it has been reported yet.
-fn latest_notice(app: &Cagents) -> &TransientNotice {
+/// The newest notice the app raised, whether or not it has been reported yet:
+/// an update files what its handler said among the notices as it ends. A test
+/// that expects none clears both places first.
+pub(super) fn last_notice(app: &Cagents) -> Option<&TransientNotice> {
     app.status
         .as_ref()
         .or_else(|| app.notices.recent().map(|entry| &entry.notice).next())
-        .expect("a notice was raised")
+}
+
+fn latest_notice(app: &Cagents) -> &TransientNotice {
+    last_notice(app).expect("a notice was raised")
 }
 
 /// Failures reported from the app's own handlers lead with what happened,

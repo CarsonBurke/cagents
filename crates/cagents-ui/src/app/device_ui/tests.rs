@@ -734,11 +734,9 @@ fn saved_device_reload_failure_keeps_selection_and_allows_retry() {
     );
 }
 
-/// What the window last reported. An update files its report among the
-/// notices as it ends.
+/// What the window last reported.
 fn last_notice(app: &Cagents) -> Option<&str> {
-    let entry = app.notices.recent().next()?;
-    Some(entry.notice.message.as_str())
+    super::super::tests::last_notice(app).map(|notice| notice.message.as_str())
 }
 
 /// A device window's Files lists the device's checkout with its Git
@@ -3286,6 +3284,7 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
     // The project menu's New channel asks for `NewChannel`, which the
     // test delivers itself, since it doesn't run the returned task.
     let channels = app.durable.channels.len();
+    app.notices.clear();
     drop(app.update(Message::Sidebar(SidebarAction::ProjectCommand {
         project_id,
         worktree_id: None,
@@ -3295,7 +3294,7 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
         !app.device_ui.open,
         "New channel must not open the device tools"
     );
-    assert!(app.status.is_none());
+    assert_eq!(last_notice(&app), None);
     drop(app.update(Message::Sidebar(SidebarAction::NewChannel { project_id })));
     assert!(
         !app.device_ui.open,
@@ -3581,8 +3580,9 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
     })));
     assert!(app.project_ui.modal_open());
     app.status = None;
+    app.notices.clear();
     drop(app.update(Message::ProjectUi(project_ui::Action::ConfirmDelete)));
-    assert!(app.status.is_none(), "{:?}", app.status);
+    assert_eq!(last_notice(&app), None);
     assert!(
         format!("{:?}", app.project_ui).contains("cagents can't save right now"),
         "{:?}",
@@ -3593,13 +3593,14 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
     // Remove project asks first, as locally, and says the files stay
     // on the device; nothing opens the device tools.
     app.status = None;
+    app.notices.clear();
     drop(app.update(Message::Sidebar(SidebarAction::ProjectCommand {
         project_id,
         worktree_id: None,
         command: sidebar::ProjectCommand::Remove,
     })));
     assert!(!app.device_ui.open);
-    assert!(app.status.is_none(), "{:?}", app.status);
+    assert_eq!(last_notice(&app), None);
     assert!(app.project_ui.modal_open());
     assert_eq!(
         project_ui::files_stay(),
@@ -3609,7 +3610,7 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
     // Its buttons answer it here rather than being refused as local work.
     drop(app.update(Message::ProjectUi(project_ui::Action::Dismiss)));
     assert!(!app.project_ui.modal_open());
-    assert!(app.status.is_none(), "{:?}", app.status);
+    assert_eq!(last_notice(&app), None);
     // So does Delete on a selected project row.
     drop(app.update(Message::Sidebar(SidebarAction::DeleteRow(
         sidebar::SelectionRow::Project(project_id),
@@ -3628,7 +3629,7 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
     })));
     drop(app.update(Message::ProjectUi(project_ui::Action::ConfirmRemove)));
     assert!(!app.project_ui.modal_open());
-    assert!(app.status.is_none(), "{:?}", app.status);
+    assert_eq!(last_notice(&app), None);
     assert!(app.project_ui.removing.contains_key(&main.join(".git")));
 
     // Removing it compares the device's paths as the device reported
@@ -6582,6 +6583,7 @@ fn a_lost_project_waits_on_the_outage_and_recovers_by_itself() {
     // Lost before the window notices the outage: as far as it knows, the
     // device answers, so the failure is the project's.
     app.status = None;
+    app.notices.clear();
     lose(&mut app, website, 3);
     assert_eq!(
         stand_in(&app, website).as_deref(),
@@ -6592,12 +6594,12 @@ fn a_lost_project_waits_on_the_outage_and_recovers_by_itself() {
     // notice saying the same is withdrawn.
     drop(app.update(away()));
     assert_eq!(stand_in(&app, website).as_deref(), Some("waiting: studio"));
-    assert!(app.status.is_none(), "{:?}", app.status);
+    assert_eq!(last_notice(&app), None);
     // A read lost during the outage waits from the start, and raises no
     // notice beside the banner; the probe losing it again changes nothing.
     lose(&mut app, notes, 3);
     assert_eq!(stand_in(&app, notes).as_deref(), Some("waiting: studio"));
-    assert!(app.status.is_none(), "{:?}", app.status);
+    assert_eq!(last_notice(&app), None);
     lose(&mut app, notes, 4);
     assert_eq!(stand_in(&app, notes).as_deref(), Some("waiting: studio"));
     // One project had been failing on its own before the outage.
