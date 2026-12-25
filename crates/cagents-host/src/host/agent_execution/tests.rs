@@ -459,9 +459,9 @@ while IFS= read -r frame; do
           continue
           ;;
       esac
-      # Refuses the turn as a provider does for a sign-in that ended, or
-      # a model with no capacity.
-      for refusal in 'SIGNED_OUT Invalid API key · Please run /login' 'NO_CAPACITY Selected model is at capacity. Please try a different model.'; do
+      # Refuses the turn as a provider does for a sign-in that ended, a
+      # model with no capacity, or a network it can't get through.
+      for refusal in 'SIGNED_OUT Invalid API key · Please run /login' 'NO_CAPACITY Selected model is at capacity. Please try a different model.' 'NO_NETWORK API Error: Unable to connect to API (ConnectionRefused)'; do
         name=${refusal%% *}
         case "$frame" in
           *"$name"*) ;;
@@ -10097,7 +10097,7 @@ fn cagents_says(host: &SharedHost, agent: AgentId) -> crate::model::MessageId {
         state: Delivery::Pending,
         created_ms: now(),
     };
-    registry.keep_relayed_message(&message).unwrap();
+    registry.keep_message_once(&message).unwrap();
     message.id
 }
 
@@ -10347,6 +10347,49 @@ fn busy_agent(host: &SharedHost, mut request: Submit, root: &Path) -> Accepted {
         "the provider never began its held turn",
     );
     accepted
+}
+
+/// The daemon went away before its answer arrived, so the sender asks again.
+#[test]
+fn a_message_sent_again_under_its_id_starts_one_run() {
+    use crate::agent_execution::mailbox::{Handoff, Outgoing, To};
+    if isolated("a_message_sent_again_under_its_id_starts_one_run").is_some() {
+        return;
+    }
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    let first = submit(&host, &Authority::default(), request).unwrap();
+    settled(&host, first.run.id);
+    let before = prompts(root);
+
+    let id = crate::model::MessageId::new();
+    let send = |body: &str| {
+        mailbox::hand_once(
+            &host,
+            &Authority::default(),
+            id,
+            Outgoing {
+                to: To::Session(first.agent.id.to_string()),
+                body: body.into(),
+                wait_ms: None,
+            },
+        )
+    };
+    let sent = send("Also check the docs").unwrap();
+    assert_eq!(sent.delivery.sent.message.id, id);
+    let Some(Handoff::Run { run, .. }) = sent.agent else {
+        panic!("a settled agent takes the message as a run: {sent:?}");
+    };
+    assert_eq!(settled(&host, run).state, State::Succeeded);
+
+    let again = send("Also check the docs").unwrap();
+    assert_eq!(again.delivery.sent.message.id, id);
+    assert!(
+        matches!(again.agent, Some(Handoff::Run { run: same, .. }) if same == run),
+        "{again:?}"
+    );
+    assert!(send("Something else").is_err(), "one ID names one message");
+    assert_eq!(prompts(root), before + 1);
 }
 
 #[test]
@@ -10802,14 +10845,12 @@ fn a_prompt_for_a_busy_agent_waits_unsent_and_runs_when_the_run_settles() {
     drop(courier);
 }
 
-/// A follow-up for an idle agent is not lost to its caller because every
-/// agent slot is taken: it starts by itself once another agent's run ends.
+/// Neither a follow-up for an idle agent nor a new agent is lost to its caller
+/// because every agent slot is taken: each starts by itself once another run
+/// ends.
 #[test]
 fn a_prompt_past_the_agent_limit_waits_unsent_and_runs_when_a_slot_frees() {
-    use crate::agent_execution::{
-        AcceptanceError, WAITS_FOR_SLOT,
-        concurrency::{Limits, Setting},
-    };
+    use crate::agent_execution::{WAITS_FOR_SLOT, concurrency::Setting};
     if isolated("a_prompt_past_the_agent_limit_waits_unsent_and_runs_when_a_slot_frees").is_some() {
         return;
     }
@@ -10821,10 +10862,7 @@ fn a_prompt_past_the_agent_limit_waits_unsent_and_runs_when_a_slot_frees() {
         .unwrap()
         .lock()
         .unwrap()
-        .use_concurrency(Setting::fixed(Limits {
-            per_caller: 1,
-            total: 1,
-        }));
+        .use_concurrency(Setting::fixed(1));
     let other = Submit {
         idempotency_key: "takes-the-slot".into(),
         ..request.clone()
@@ -10854,19 +10892,19 @@ fn a_prompt_past_the_agent_limit_waits_unsent_and_runs_when_a_slot_frees() {
         idempotency_key: "new-agent".into(),
         ..request
     };
-    assert!(matches!(
-        submit(&host, &Authority::default(), new),
-        Err(AcceptanceError::LimitReached(_))
-    ));
+    let new = submit(&host, &Authority::default(), new).unwrap();
+    assert_eq!(new.run.result.diagnostic.as_deref(), Some(WAITS_FOR_SLOT));
     courier.wake_and_wait_for_scan();
     assert_eq!(prompts(root), sent, "it was sent without a slot");
 
     std::fs::write(root.join("cleanup-release"), "").unwrap();
     assert_eq!(settled(&host, busy.run.id).state, State::Succeeded);
-    let ran = settled(&host, waiting.run.id);
-    assert_eq!(ran.state, State::Succeeded, "{ran:?}");
-    assert_eq!(ran.result.diagnostic, None);
-    assert_eq!(prompts(root), sent + 1);
+    for waited in [waiting.run.id, new.run.id] {
+        let ran = settled(&host, waited);
+        assert_eq!(ran.state, State::Succeeded, "{ran:?}");
+        assert_eq!(ran.result.diagnostic, None);
+    }
+    assert_eq!(prompts(root), sent + 2);
     drop(courier);
 }
 
@@ -10876,7 +10914,7 @@ fn take_the_only_slot(host: &SharedHost, request: &Submit) -> Accepted {
     use crate::agent_execution::concurrency::Setting;
     let registry = registry(host).unwrap();
     let mut registry = registry.lock().unwrap();
-    registry.use_concurrency(Setting::fixed(slots(1)));
+    registry.use_concurrency(Setting::fixed(1));
     registry
         .submit_agent(
             &Origin::User,
@@ -10889,17 +10927,51 @@ fn take_the_only_slot(host: &SharedHost, request: &Submit) -> Accepted {
         .unwrap()
 }
 
-fn slots(total: usize) -> crate::agent_execution::concurrency::Limits {
-    crate::agent_execution::concurrency::Limits {
-        per_caller: total,
-        total,
-    }
-}
-
 fn waits_for_slot(host: &SharedHost, run: RunId) -> bool {
     let registry = registry(host).unwrap();
     let registry = registry.lock().unwrap();
     registry.agent_run_waits_for_slot(run).unwrap()
+}
+
+/// A new agent whose channel is deleted while it waits for a slot has nowhere
+/// to start, and says so rather than wait for good.
+#[test]
+fn a_new_agent_that_waits_for_a_slot_ends_with_its_channel() {
+    if isolated("a_new_agent_that_waits_for_a_slot_ends_with_its_channel").is_some() {
+        return;
+    }
+    let (host, request, _path) = fixture();
+    take_the_only_slot(&host, &request);
+    let waiting = submit(
+        &host,
+        &Authority::default(),
+        Submit {
+            idempotency_key: "new-agent".into(),
+            ..request
+        },
+    )
+    .unwrap();
+    assert!(waits_for_slot(&host, waiting.run.id));
+    let others = |accepted: &Accepted| accepted.agent.id != waiting.agent.id;
+    assert!(super::start_queued(&host, others).unwrap());
+    assert!(waits_for_slot(&host, waiting.run.id));
+
+    let crate::agent_execution::Placement::Channel(channel) = waiting.agent.placement else {
+        panic!("a new agent goes in a channel");
+    };
+    registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .apply(&crate::workspace_model::ModelEdit::DeleteChannel { id: channel })
+        .unwrap();
+    super::start_queued(&host, others).unwrap();
+    let ended = settled(&host, waiting.run.id);
+    assert_eq!(ended.state, State::Failed);
+    assert_eq!(
+        ended.result.diagnostic.as_deref(),
+        Some("Not started: The channel is no longer open")
+    );
 }
 
 /// Raising the limit changes no run, so the courier has to look by itself.
@@ -10931,9 +11003,11 @@ fn a_raised_agent_limit_starts_what_waits_for_a_slot() {
     );
     assert!(waits_for_slot(&host, waiting.run.id));
 
-    registry(&host).unwrap().lock().unwrap().use_concurrency(
-        crate::agent_execution::concurrency::Setting::fixed(slots(2)),
-    );
+    registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .use_concurrency(crate::agent_execution::concurrency::Setting::fixed(2));
     assert!(!super::start_queued(&host, other_agents).unwrap());
     let ran = settled(&host, waiting.run.id);
     assert_eq!(ran.state, State::Succeeded, "{ran:?}");

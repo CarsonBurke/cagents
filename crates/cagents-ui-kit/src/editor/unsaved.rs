@@ -448,9 +448,14 @@ mod tests {
         assert_eq!(write_next(store, &copy.0), Turn::Done);
     }
 
-    /// Ends the process `store` stands for, which lets its lock go.
+    /// Ends the process `store` stands for, which lets its lock go. A child
+    /// another test is starting holds every open file until it runs its
+    /// program, so closing the lock file alone could leave it held.
     fn end(store: &Store) {
-        *lock(&store.session) = None;
+        let ended = lock(&store.session).take();
+        if let Some(Session { _lock: held, .. }) = ended {
+            held.unlock().unwrap();
+        }
     }
 
     #[test]

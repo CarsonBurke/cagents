@@ -52,22 +52,13 @@ struct SlotFixture {
 impl SlotFixture {
     fn new() -> Self {
         use crate::{
-            agent_execution::{
-                Origin,
-                concurrency::{Limits, Setting},
-            },
+            agent_execution::{Origin, concurrency::Setting},
             host::agent_execution::{self, tests::fixture},
         };
         let (host, request, path) = fixture();
         let registry = agent_execution::registry(&host).unwrap();
         let handle = by_hand(&host, path.parent().unwrap());
-        registry
-            .lock()
-            .unwrap()
-            .use_concurrency(Setting::fixed(Limits {
-                per_caller: 1,
-                total: 1,
-            }));
+        registry.lock().unwrap().use_concurrency(Setting::fixed(1));
         let holder = registry
             .lock()
             .unwrap()
@@ -321,12 +312,19 @@ fn scheduler_ends_a_wait_for_a_slot_on_the_wake_after_a_pause_or_a_cancel() {
 
     // Pausing voids the run asked for before it: the next wake ends the wait,
     // with the slot still held and the timer not yet due.
-    fixture
-        .registry
-        .lock()
-        .unwrap()
-        .set_automation_enabled(paused.id, paused.revision, None, false, now)
-        .unwrap();
+    {
+        let next = crate::automations::Occurrence {
+            due_ms: now + 86_400_000,
+            local: "tomorrow".into(),
+        };
+        let mut registry = fixture.registry.lock().unwrap();
+        let enabled = registry
+            .set_automation_enabled(paused.id, paused.revision, Some(next), true, now)
+            .unwrap();
+        registry
+            .set_automation_enabled(paused.id, enabled.revision, None, false, now)
+            .unwrap();
+    }
     tick();
     let saved = fixture.saved(&skipped);
     assert_eq!(
@@ -477,10 +475,7 @@ fn an_update_defers_manual_and_scheduled_automation_admission() {
 #[test]
 fn an_update_drain_holds_new_automation_turns_until_it_ends() {
     use crate::{
-        agent_execution::{
-            Authority,
-            concurrency::{Limits, Setting},
-        },
+        agent_execution::{Authority, concurrency::Setting},
         automations::{Request, Response, SchedulePattern},
         host::{agent_execution::tests::isolated, client::process_request},
         terminal_ipc::{ClientRequest, ProtocolErrorCode, ServerResponse},
@@ -507,10 +502,7 @@ fn an_update_drain_holds_new_automation_turns_until_it_ends() {
         .registry
         .lock()
         .unwrap()
-        .use_concurrency(Setting::fixed(Limits {
-            per_caller: 2,
-            total: 2,
-        }));
+        .use_concurrency(Setting::fixed(2));
     let claimed = fixture
         .claim(&fixture.create("Claimed before a drain"), now)
         .firing;

@@ -1009,6 +1009,7 @@ impl Cagents {
         // launcher waits for this process to release the window lease and
         // starts a fresh window.
         self.activation_rx.close();
+        self.external_opens.end_fetches();
         let reaped = self.lsp_ui.manager.begin_shutdown();
         let reap = cosmic::task::future(async move {
             reaped.await;
@@ -1429,7 +1430,7 @@ impl Cagents {
 
     pub(super) fn restore_pull_request_dialog(
         &mut self,
-        dialog: PullRequestDialog,
+        dialog: Box<PullRequestDialog>,
         generation: u64,
     ) -> Task<Message> {
         if generation != self.dialogs.pull_request_generation || self.dialogs.pull_request.is_some()
@@ -1445,7 +1446,7 @@ impl Cagents {
         }
         let covered = self.pull_request_restore_covered();
         let close_chrome = self.update_chrome(chrome_ui::Action::Close);
-        self.dialogs.pull_request = Some(dialog);
+        self.dialogs.pull_request = Some(*dialog);
         if covered {
             return close_chrome;
         }

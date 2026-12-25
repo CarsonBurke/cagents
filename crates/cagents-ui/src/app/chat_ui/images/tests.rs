@@ -353,7 +353,10 @@ fn an_image_in_a_worktree_being_deleted_opens_in_no_other_app() {
     app.project_ui.begin_deleting(worktree.clone());
 
     let file = Url::from_file_path(worktree.join("chart.png")).unwrap();
-    assert_eq!(app.open_image_externally(External::Url(file)).units(), 0);
+    assert_eq!(
+        app.open_image_externally(External::Url(file), None).units(),
+        0
+    );
     assert_eq!(
         app.status.take().map(|notice| notice.message).as_deref(),
         Some("That worktree is being deleted.")
@@ -363,7 +366,10 @@ fn an_image_in_a_worktree_being_deleted_opens_in_no_other_app() {
     let beside = Url::from_file_path("/repo/other/chart.png").unwrap();
     let web = Url::parse("https://example.com/chart.png").unwrap();
     for url in [beside, web] {
-        assert_ne!(app.open_image_externally(External::Url(url)).units(), 0);
+        assert_ne!(
+            app.open_image_externally(External::Url(url), None).units(),
+            0
+        );
         assert!(app.status.is_none());
     }
 }
@@ -755,6 +761,8 @@ fn gallery_navigation_wraps_and_resets_pan_and_zoom() {
         reading: None,
         reload: None,
         suspended: false,
+        keyboard: None,
+        opener: None,
     };
     gallery.entries[1].id = gallery.entries[0].id.clone();
     drop(gallery.next(ViewerHost::Dialog, false));
@@ -923,6 +931,8 @@ fn a_stored_copy_that_could_not_be_read_is_not_offered_until_a_read_finds_it() {
         reading: None,
         reload: None,
         suspended: false,
+        keyboard: None,
+        opener: None,
     };
     let stored = Some(External::Stored {
         reference: reference.clone(),
@@ -1075,6 +1085,8 @@ fn the_viewer_says_a_previewed_pictures_full_size_copy_is_unavailable() {
         reading: None,
         reload: None,
         suspended: false,
+        keyboard: None,
+        opener: None,
     };
     drop(gallery.read(ViewerHost::Dialog));
     let (serial, id) = gallery.awaiting();
@@ -1152,6 +1164,8 @@ fn the_viewer_keeps_only_the_shown_pictures_whole_read() {
         reading: None,
         reload: None,
         suspended: false,
+        keyboard: None,
+        opener: None,
     };
     // A read the viewer has moved on from, or one for an earlier viewer,
     // is not kept.

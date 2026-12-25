@@ -102,7 +102,7 @@ pub struct UpdateSummary {
     /// its release notes and the command to copy.
     pub installer: Option<(String, String)>,
     /// Why this window would refuse to apply `available` right now.
-    pub apply_blocker: Option<&'static str>,
+    pub apply_blocker: Option<Cow<'static, str>>,
     pub detail: String,
 }
 
@@ -537,7 +537,7 @@ fn default_account_choice<'a>(
 ) -> Setting<'a, Action> {
     use agent::Provider;
 
-    // The group says how the choice works; only an exception is said here.
+    // Only what differs from the other agents is said here.
     let detail = if provider == Provider::Antigravity {
         "Open chats keep their account when it runs out."
     } else {
@@ -802,7 +802,7 @@ fn settings_category_controls<'a>(
             }
             fields.push(setting_field(
                 "Updates",
-                match updates.apply_blocker {
+                match &updates.apply_blocker {
                     Some(reason) => format!("{} {reason}", updates.detail),
                     None => updates.detail.clone(),
                 },
@@ -863,27 +863,20 @@ vec![settings_group("", "", fields),            settings_group(
             )]
         }
         SettingsCategory::Accounts => {
-            let mut settings: Vec<Setting<'a, Action>> = context
+            let defaults: Vec<Setting<'a, Action>> = context
                 .accounts
                 .iter()
                 .filter(|(_, choices)| !choices.is_empty())
                 .map(|(provider, choices)| default_account_choice(*provider, choices))
                 .collect();
-            let explanation = if settings.is_empty() {
-                ""
+            // The choices say the rest. That a chosen account is not used
+            // strictly shows nowhere else, and matters once there are others
+            // to stand in for it.
+            let explanation = if context.accounts.iter().any(|(_, choices)| choices.len() > 1) {
+                "When the account you choose runs out, another stands in until it’s back."
             } else {
-                "Automatic picks by what each account has left, and moves to another when one runs out. An account you choose comes first, and others stand in only while it is out. A project can choose its own, and keeps to it."
+                ""
             };
-            settings.push(
-                setting_field(
-                    "All accounts",
-                    "Sign in, rename or remove accounts, and compare what each has left.",
-                    ui_controls::button::secondary("Open Accounts")
-                        .on_press(Action::OpenAccounts)
-                        .into(),
-                )
-                .keywords("manage accounts add login"),
-            );
             let providers = context
                 .providers
                 .iter()
@@ -906,9 +899,23 @@ vec![settings_group("", "", fields),            settings_group(
                 settings_group(
                     "New chats use",
                     explanation,
-                    settings,
+                    defaults,
                 )
-                .keywords("default accounts"),
+                .keywords("default accounts automatic picks what is left runs out project"),
+                settings_group(
+                    "",
+                    "",
+                    vec![
+                        setting_field(
+                            "Add, rename or remove accounts",
+                            "",
+                            ui_controls::button::secondary("Open Accounts")
+                                .on_press(Action::OpenAccounts)
+                                .into(),
+                        )
+                        .keywords("all default manage sign in login compare what is left"),
+                    ],
+                ),
                 settings_group(
                     "Usage limits",
                     "",
@@ -923,10 +930,10 @@ vec![settings_group("", "", fields),            settings_group(
                 ),
                 settings_group(
                     "Agents",
-                    "One you turn off is no longer offered or checked. Its open chats keep running.",
+                    "Open chats keep running when you turn one off.",
                     providers,
                 )
-                .keywords("providers"),
+                .keywords("providers offered checked"),
             ]
         }
         SettingsCategory::Projects => {
@@ -1702,7 +1709,7 @@ fn save_status<'a>(
             .into()
     };
     Some(match feedback? {
-        SettingsFeedback::Saved => design::caption(SAVED).into(),
+        SettingsFeedback::Saved => design::announced(design::caption(SAVED)).into(),
         SettingsFeedback::Pending => design::caption(SAVING).into(),
         SettingsFeedback::Invalid => refused_text(match refused {
             1 => "1 setting not saved".to_owned(),
@@ -1785,6 +1792,7 @@ fn settings_layout<'a>(
             let picker = ui_controls::field::select(labels, selected, move |index| {
                 Action::SelectSettingsCategory(listed[index])
             })
+            .name("Settings page")
             .width(Length::Fill)
             .into();
             // The report keeps the room of every fixed-length one, so the
@@ -1913,18 +1921,26 @@ fn settings_layout<'a>(
     } else if results.is_empty() {
         results.push(design::body("No matching settings").into());
     }
-    if let Some(SettingsFeedback::Error(message)) = feedback {
-        // Not any one field's fault, so it leads the page rather than
-        // sitting under a control.
-        results.insert(
-            0,
+    // Not any one field's fault, so it leads the page rather than sitting
+    // under a control. Its place is there without it too: were it one more
+    // section, each control below would take its neighbour's focus. The notice
+    // of the same words is what a screen reader hears.
+    let failed: Element<'a, Action> = if let Some(SettingsFeedback::Error(message)) = feedback {
+        widget::container(
             design::body(message)
                 .class(cosmic::theme::Text::Custom(design::destructive_text))
                 .wrapping(iced::widget::text::Wrapping::Word)
-                .width(Length::Fill)
-                .into(),
-        );
-    }
+                .width(Length::Fill),
+        )
+        .padding(iced::Padding {
+            bottom: design::rhythm::SECTION_TO_SECTION,
+            ..iced::Padding::ZERO
+        })
+        .width(Length::Fill)
+        .into()
+    } else {
+        iced::widget::Space::new().into()
+    };
     // The page title outranks the section titles under it. A narrow page
     // leaves the category's name, and its save state, to the picker above it.
     let titled = searching || !narrow;
@@ -1996,10 +2012,15 @@ fn settings_layout<'a>(
     });
     let scroll = widget::scrollable(
         widget::container(
-            widget::column::with_children(results)
-                .spacing(design::rhythm::SECTION_TO_SECTION)
-                .width(Length::Fill)
-                .max_width(content_max_width),
+            widget::column::with_children(vec![
+                failed,
+                widget::column::with_children(results)
+                    .spacing(design::rhythm::SECTION_TO_SECTION)
+                    .width(Length::Fill)
+                    .into(),
+            ])
+            .width(Length::Fill)
+            .max_width(content_max_width),
         )
         .padding(iced::Padding {
             top: design::rhythm::PAGE_TO_SECTION,
@@ -2356,6 +2377,7 @@ fn keyboard_groups<'a>(
                 selection,
                 move |index| Action::SelectConflictLayout(layouts[index]),
             )
+            .name("Conflict layout")
             .into(),
         ));
     }
@@ -2450,6 +2472,11 @@ fn keyboard_groups<'a>(
     groups
 }
 
+/// The Reset button of a shortcut row.
+fn reset_shortcut_button(field: SettingsField) -> widget::Id {
+    widget::Id::new(format!("settings.shortcut.reset.{field:?}"))
+}
+
 /// The Record button of a shortcut row.
 pub fn record_shortcut_button(field: SettingsField) -> widget::Id {
     widget::Id::new(format!("settings.shortcut.record.{field:?}"))
@@ -2534,6 +2561,7 @@ fn shortcut_input<'a>(
                     .on_press(Action::RecordShortcut(field))
                     .into(),
                 ui_controls::icon_button(Icon::Undo, format!("Reset {label} shortcut"))
+                    .id(reset_shortcut_button(field))
                     .compact()
                     .on_press_maybe((value != default).then_some(Action::SettingsDraftChanged {
                         field,
@@ -2588,13 +2616,25 @@ fn shortcut_input<'a>(
         .min_label(SHORTCUT_LABEL_MIN_WIDTH)
         .spacing(2.0)
         .label_gap(space::S);
-    let mut children = vec![row.into()];
+    // The last of the keys to go, or Reset once there is nothing to reset,
+    // hands the keyboard to the button beside it.
+    let row = interaction::region_focus_fallback(
+        row,
+        interaction::Watch::Leaving,
+        record_shortcut_button(field),
+    );
+    let mut children = vec![interaction::focus_fallbacks(
+        row,
+        vec![(
+            (value != default).then(|| reset_shortcut_button(field)),
+            record_shortcut_button(field),
+        )],
+    )];
     let (feedback, keywords) = if let Some(reason) = error {
         (
-            Some(
-                design::caption(reason)
-                    .class(cosmic::theme::Text::Custom(design::destructive_text)),
-            ),
+            Some(design::announced(design::caption(reason).class(
+                cosmic::theme::Text::Custom(design::destructive_text),
+            ))),
             "conflicts unsaved",
         )
     } else if let Some(warning) = warning {
@@ -3831,6 +3871,57 @@ mod keyboard_table_tests {
         }
     }
 
+    /// The choices speak for themselves, so the page says only that another
+    /// account stands in for a chosen one, once there is another. A search
+    /// for what it no longer says still finds each row.
+    #[test]
+    fn default_accounts_say_only_what_the_choices_cannot() {
+        let settings = AppSettings::default();
+        let draft = SettingsDraft::from_settings(&settings);
+        let invalid = HashMap::new();
+        let mut context = test_context(&invalid, DictationSettings::default());
+        let choices = |count: usize| {
+            (0..count)
+                .map(|index| DefaultChoice {
+                    id: account::Account::system(agent::Provider::Claude).id(),
+                    label: format!("Account {index}"),
+                    standing: None,
+                    selected: false,
+                })
+                .collect::<Vec<_>>()
+        };
+        let shown = |context: &SettingsContext<'_>, query: &str| {
+            settings_category_controls(SettingsCategory::Accounts, &draft, context, false)
+                .into_iter()
+                .filter_map(|group| group.view("Accounts", query))
+                .count()
+        };
+        let detail = |context: &SettingsContext<'_>| {
+            settings_category_controls(SettingsCategory::Accounts, &draft, context, false)
+                .into_iter()
+                .find(|group| group.title() == "New chats use")
+                .map(|mut group| group.untitled())
+                .unwrap()
+        };
+        context.accounts = vec![(agent::Provider::Claude, choices(1))];
+        assert_eq!(detail(&context), "");
+        context.accounts = vec![(agent::Provider::Claude, choices(2))];
+        assert_eq!(
+            detail(&context),
+            "When the account you choose runs out, another stands in until it’s back."
+        );
+        for query in [
+            "automatic",
+            "project account",
+            "all accounts",
+            "sign in",
+            "compare",
+            "offered",
+        ] {
+            assert!(shown(&context, query) > 0, "{query:?} finds nothing");
+        }
+    }
+
     /// A saved value the menus and steppers don't offer is shown as it is.
     #[test]
     fn values_saved_by_an_earlier_version_are_shown_as_they_are() {
@@ -4265,5 +4356,163 @@ mod keyboard_table_tests {
                 .any(|label| label.contains("Settings could not be saved:")),
             "must not double-prefix SettingsFeedback::Error: {labels:#?}"
         );
+    }
+
+    /// The names of the controls that have the keyboard on `page`, after it
+    /// was given to `focus`.
+    fn keyboard_after(
+        tree: &mut iced::advanced::widget::Tree,
+        page: &mut Element<'_, Action>,
+        focus: Option<widget::Id>,
+    ) -> Vec<Option<widget::Id>> {
+        use iced::advanced::{
+            Layout, layout,
+            widget::{Operation, operation},
+        };
+        struct Focused(Vec<Option<widget::Id>>);
+        impl Operation for Focused {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+            fn focusable(
+                &mut self,
+                id: Option<&widget::Id>,
+                _: iced::Rectangle,
+                state: &mut dyn operation::Focusable,
+            ) {
+                if state.is_focused() {
+                    self.0.push(id.cloned());
+                }
+            }
+        }
+        let renderer = ui_controls::accessibility_probe::headless_renderer();
+        tree.diff(page.as_widget_mut());
+        let node = page.as_widget_mut().layout(
+            tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(900.0, 4000.0)),
+        );
+        if let Some(focus) = focus {
+            let mut focus = operation::focusable::focus::<()>(focus);
+            page.as_widget_mut()
+                .operate(tree, Layout::new(&node), &renderer, &mut focus);
+        }
+        let mut focused = Focused(Vec::new());
+        page.as_widget_mut()
+            .operate(tree, Layout::new(&node), &renderer, &mut focused);
+        focused.0
+    }
+
+    /// Reset has nothing to do once it is pressed, and a key's button goes
+    /// with its key: the keyboard goes on from the row's Record button.
+    #[test]
+    fn a_shortcut_that_is_reset_or_removed_keeps_the_keyboard_in_its_row() {
+        let field = SettingsField::ShortcutRenamePane;
+        let default = AppSettings::default();
+        assert_eq!(default.keyboard_shortcuts.rename_pane.len(), 1);
+        let mut changed = default.clone();
+        changed.keyboard_shortcuts.rename_pane = vec!["Ctrl+Alt+F9".into()];
+        let changed = SettingsDraft::from_settings(&changed);
+        let default = SettingsDraft::from_settings(&default);
+        let invalid = HashMap::new();
+        let context = test_context(&invalid, DictationSettings::default());
+        let page = |draft| settings_layout(SettingsCategory::Keyboard, draft, "", &context, 900.0);
+
+        let mut before = page(&changed);
+        let mut tree = iced::advanced::widget::Tree::new(before.as_widget());
+        let reset = reset_shortcut_button(field);
+        assert_eq!(
+            keyboard_after(&mut tree, &mut before, Some(reset.clone())),
+            [Some(reset)]
+        );
+        assert_eq!(
+            keyboard_after(&mut tree, &mut page(&default), None),
+            [Some(record_shortcut_button(field))]
+        );
+    }
+
+    /// The message above the page moves no control's focus to another.
+    #[test]
+    fn a_failed_save_leaves_the_keyboard_where_it_is() {
+        let draft = SettingsDraft::from_settings(&AppSettings::default());
+        let invalid = HashMap::new();
+        let failed = SettingsFeedback::Error("Couldn’t save your settings.".to_owned());
+        let page = |feedback| {
+            let mut context = test_context(&invalid, DictationSettings::default());
+            context.feedback = feedback;
+            settings_layout(SettingsCategory::Keyboard, &draft, "", &context, 900.0)
+        };
+        let record = record_shortcut_button(SettingsField::ShortcutRenamePane);
+        let before = page(None);
+        let mut tree = iced::advanced::widget::Tree::new(before.as_widget());
+        let mut focus = Some(record.clone());
+        for feedback in [None, Some(&failed), None] {
+            assert_eq!(
+                keyboard_after(&mut tree, &mut page(feedback), focus.take()),
+                [Some(record.clone())]
+            );
+        }
+    }
+
+    /// A setting that couldn't be saved says why without the keyboard leaving
+    /// it, and the choices drawn beside no label have a name.
+    #[test]
+    fn a_refused_setting_is_announced_and_every_menu_is_named() {
+        use iced::advanced::{Layout, layout, mouse, widget::Tree};
+        let renderer = ui_controls::accessibility_probe::headless_renderer();
+        let draft = SettingsDraft::from_settings(&AppSettings::default());
+        // What a page says, whether it has a value, as a menu has, and
+        // whether it is said by itself.
+        let read = |category, query: &str, invalid: &HashMap<_, _>, width| {
+            let context = test_context(invalid, DictationSettings::default());
+            let mut element = settings_layout(category, &draft, query, &context, width);
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(width, 4000.0)),
+            );
+            let nodes = element.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            nodes
+                .root()
+                .iter()
+                .chain(nodes.children())
+                .filter_map(|node| {
+                    let node = node.node();
+                    Some((
+                        node.label()?.to_owned(),
+                        node.value().is_some(),
+                        node.live().is_some(),
+                    ))
+                })
+                .collect::<Vec<_>>()
+        };
+        let spoken = |said: &[(String, bool, bool)]| -> Vec<String> {
+            said.iter()
+                .filter(|(_, _, live)| *live)
+                .map(|(text, _, _)| text.clone())
+                .collect()
+        };
+        let menu = |said: &[(String, bool, bool)], name: &str| {
+            said.iter().any(|(text, chosen, _)| *chosen && text == name)
+        };
+
+        let none = HashMap::new();
+        let page = read(SettingsCategory::Keyboard, "conflicts", &none, 900.0);
+        assert_eq!(spoken(&page), Vec::<String>::new());
+        assert!(menu(&page, "Conflict layout"));
+
+        let reason = "This shortcut can’t be used.";
+        let shortcut = SettingsField::SHORTCUTS[0];
+        let refused = HashMap::from([(shortcut, reason.to_owned())]);
+        let page = read(SettingsCategory::Keyboard, "", &refused, 900.0);
+        assert_eq!(spoken(&page), [reason]);
+
+        let page = read(SettingsCategory::General, "", &none, 420.0);
+        assert!(menu(&page, "Settings page"));
     }
 }

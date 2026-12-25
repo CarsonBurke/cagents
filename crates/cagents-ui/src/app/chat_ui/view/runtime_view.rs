@@ -1501,7 +1501,6 @@ impl Runtime {
                 severity,
                 body.into(),
                 notice_actions,
-                false,
             ))
             .max_width(super::super::layout::READING_COLUMN)
             .into(),
@@ -1760,6 +1759,22 @@ impl Runtime {
         })
     }
 
+    /// Reads what is selected in the transcript shown, for `purpose`.
+    pub(in crate::app::chat_ui) fn take_selection(
+        &self,
+        purpose: selection::Purpose,
+    ) -> Task<Message> {
+        // Notes that the document changed, where it has since it was shown.
+        drop(self.ready_selection_catalog());
+        let document = self.find_navigation.document_epoch();
+        let bookmark = *self.selection_bookmark().borrow();
+        if bookmark.unverified_in(document) {
+            return Task::none();
+        }
+        selection::CopyRequest::of(bookmark, document, purpose)
+            .map_or_else(Task::none, |request| self.request_selection_copy(request))
+    }
+
     pub(in crate::app::chat_ui) fn request_selection_copy(
         &self,
         request: selection::CopyRequest,
@@ -1770,7 +1785,7 @@ impl Runtime {
             return Task::none();
         }
         if let Some(catalog) = catalog {
-            return request.copy(move || catalog);
+            return request.copy(self.target, move || catalog);
         }
 
         let key = self.selection_key();
@@ -1786,7 +1801,7 @@ impl Runtime {
         // the current immutable source, even if the view changes again while
         // it waits for the clipboard.
         let source = self.selection_source();
-        request.copy(move || source.build(None))
+        request.copy(self.target, move || source.build(None))
     }
 
     pub(in crate::app::chat_ui) fn accept_selection_catalog(
@@ -1806,11 +1821,9 @@ impl Runtime {
         if self.visible.load(Ordering::Relaxed) && build.key == key {
             document.built = Some((build.key, catalog.clone()));
         }
-        Some(
-            build
-                .copy
-                .map_or_else(Task::none, |request| request.copy(move || catalog)),
-        )
+        Some(build.copy.map_or_else(Task::none, |request| {
+            request.copy(self.target, move || catalog)
+        }))
     }
 
     #[cfg(test)]
@@ -2900,28 +2913,32 @@ impl Runtime {
                     cagents_ui_kit::retained_subtree::live::<TranscriptSubtreeKey, Message>(
                         crate::ui_memory::gate(crate::context_tree::keep(
                             (target, self.selected_subagent.clone()),
-                            selection::transcript_virtualized(
-                                scroll::transcript_observed_with_aliases(
-                                    transcript,
+                            selection::with_menu(
+                                selection::transcript_virtualized(
+                                    scroll::transcript_observed_with_aliases(
+                                        transcript,
+                                        target,
+                                        self.selected_subagent.as_deref().map(Cow::Borrowed),
+                                        Vec::new(),
+                                        follow_end,
+                                        aliases,
+                                        self.observed_scroll.clone(),
+                                        self.scroll_memory.clone(),
+                                        restoration_pending,
+                                        preparing,
+                                        Some(self.find_navigation.guard()),
+                                        scroll::History {
+                                            covered,
+                                            ..scroll::History::default()
+                                        },
+                                    ),
                                     target,
                                     self.selected_subagent.as_deref().map(Cow::Borrowed),
-                                    Vec::new(),
-                                    follow_end,
-                                    aliases,
-                                    self.observed_scroll.clone(),
-                                    self.scroll_memory.clone(),
-                                    restoration_pending,
-                                    preparing,
-                                    Some(self.find_navigation.guard()),
-                                    scroll::History {
-                                        covered,
-                                        ..scroll::History::default()
-                                    },
+                                    catalog,
+                                    request_context,
+                                    bookmark.clone(),
                                 ),
                                 target,
-                                self.selected_subagent.as_deref().map(Cow::Borrowed),
-                                catalog,
-                                request_context,
                                 bookmark,
                             ),
                         )),
@@ -2983,9 +3000,9 @@ impl Runtime {
         // composer below doesn't move as it opens or closes.
         let transcript_layer = crate::interaction::exclusive_layer(
             transcript_layer,
-            self.image_viewer
-                .as_ref()
-                .map(|gallery| gallery.pane_view(target, transcript_clearance)),
+            self.image_viewer.as_ref().map(|gallery| {
+                gallery.pane_view(target, transcript_clearance, self.has_keyboard.get())
+            }),
         );
         // Keep the retained transcript subtree pinned at fixed sibling slot 1
         // so opening or closing optional chrome above it (Find, Changes, Plan,
@@ -3517,7 +3534,7 @@ impl Runtime {
             // A press while one is already on its way back is still about
             // the queue, and is not left to fall through to that walk.
             let take_back =
-                !recall_newer && (self.newest_take_back().is_some() || !self.recalling.is_empty());
+                !recall_newer && (self.newest_take_back().is_some() || self.awaits_recall());
             let take_back_all = self.take_back_all_answers();
             let viewing = self.image_viewer.is_some();
             let side_question = self.side_question.is_some();
@@ -3747,8 +3764,9 @@ impl Runtime {
                             Action::HistoryNewer(target)
                         })));
                     }
-                    let binding =
-                        word_delete(&press).or_else(|| text_editor::Binding::from_key_press(press));
+                    let selected = self.composer.selection_span().selection.is_some();
+                    let binding = crate::repository_widget::text_editor::deletion(&press, selected)
+                        .or_else(|| text_editor::Binding::from_key_press(press));
                     match binding {
                         Some(text_editor::Binding::Paste) => {
                             Some(text_editor::Binding::Custom(action(Action::Paste(target))))
@@ -4220,6 +4238,14 @@ impl Runtime {
             crate::interaction::Watch::Leaving,
             card_control_id(target.card, "chat-composer"),
             transcript_slot_id,
+            // The key that took the control away, pressed twice, sends no
+            // draft. Here rather than in what each control does, so that
+            // none that goes is left out.
+            move || {
+                self.rest_composer_keys();
+                self.composer_keys_rest()
+                    .then(|| action(Action::ComposerRests))
+            },
         );
         let pane = widget::container(arrange(
             body,
