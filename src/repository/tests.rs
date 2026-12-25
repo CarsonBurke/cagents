@@ -979,6 +979,88 @@ mod git_contracts {
     }
 
     #[test]
+    fn status_summary_counts_untracked_files_without_descending_into_untracked_dirs() {
+        struct TooManyNormalUntracked;
+
+        impl ProcessExecutor for TooManyNormalUntracked {
+            fn execute(
+                &self,
+                command: &CommandSpec,
+                cancellation: &CancellationToken,
+            ) -> Result<ProcessOutput, ProcessFailure> {
+                if command
+                    .arguments
+                    .iter()
+                    .any(|argument| argument == "--untracked-files=normal")
+                {
+                    return Err(ProcessFailure {
+                        kind: ProcessFailureKind::OutputLimit,
+                        program: command.program.clone(),
+                        exit_code: None,
+                        signal: None,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        message: "too much".into(),
+                        started: true,
+                    });
+                }
+                IsolatedExecutor.execute(command, cancellation)
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        git(root, &["init", "-b", "main"]);
+        fs::write(root.join("tracked.txt"), "one\n").unwrap();
+        fs::write(root.join(".gitignore"), "ignored.txt\nignored-dir/\n").unwrap();
+        git(root, &["add", "tracked.txt", ".gitignore"]);
+        git(root, &["commit", "-m", "initial"]);
+
+        fs::write(root.join("auth.py"), "def check(): pass\n").unwrap();
+        fs::create_dir_all(root.join("nested")).unwrap();
+        fs::write(root.join("nested/a.py"), "a\n").unwrap();
+        fs::write(root.join("nested/b.py"), "b\n").unwrap();
+        fs::write(root.join("ignored.txt"), "skip\n").unwrap();
+        fs::create_dir_all(root.join("ignored-dir")).unwrap();
+        fs::write(root.join("ignored-dir/skip.txt"), "skip\n").unwrap();
+
+        let command = service().status_summary_command(root);
+        assert!(
+            command
+                .arguments
+                .contains(&OsString::from("--untracked-files=normal"))
+        );
+        assert!(
+            !command
+                .arguments
+                .contains(&OsString::from("--untracked-files=all"))
+        );
+
+        let status = service()
+            .status_summary(root, &CancellationToken::new())
+            .unwrap();
+        assert!(!status.untracked_omitted);
+        assert!(!status.untracked_overflow);
+        assert!(status.entries.is_empty());
+        assert!(status.dirty.is_dirty());
+        assert_eq!(status.dirty.staged, 0);
+        assert_eq!(status.dirty.unstaged, 0);
+        assert_eq!(status.dirty.submodule, 0);
+        // `auth.py` and the collapsed `nested/` directory; ignored entries are excluded.
+        assert_eq!(status.dirty.untracked, 2);
+
+        fs::write(root.join("tracked.txt"), "two\n").unwrap();
+        let limited = RepositoryService::new("git", Arc::new(TooManyNormalUntracked));
+        let fallback = limited
+            .status_summary(root, &CancellationToken::new())
+            .unwrap();
+        assert!(fallback.untracked_omitted && fallback.untracked_overflow);
+        assert!(fallback.entries.is_empty());
+        assert_eq!(fallback.dirty.unstaged, 1);
+        assert_eq!(fallback.dirty.untracked, 0);
+    }
+
+    #[test]
     fn commit_navigation_reads_root_renames_and_deletions_from_immutable_objects() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
