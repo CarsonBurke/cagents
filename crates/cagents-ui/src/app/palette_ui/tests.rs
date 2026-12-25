@@ -1257,6 +1257,10 @@ fn what_is_typed_finds_what_it_means_first() {
         ("next workspace", "Next channel or worktree"),
         ("previous workspace", "Previous channel or worktree"),
         ("fix login", "Open channel: Fix the login page · cagents"),
+        ("new worktree", "New worktree…"),
+        ("worktree", "New worktree…"),
+        ("browser", super::super::start_ui::NEW_BROWSER),
+        ("copy path", "Copy path"),
         ("onboard", "Open channel: New onboarding · cagents"),
         ("fix-sidebar", "Open worktree: fix-sidebar · cagents"),
     ] {
@@ -1405,6 +1409,76 @@ fn a_command_is_offered_only_while_it_would_do_something() {
         assert!(!offers(&empty, idle), "{idle}: nothing is open");
     }
     assert!(offers(&empty, "Open project folder"));
+}
+
+/// What a button or a tab's menu does is offered as well, only where that
+/// would do something for the pane or the project in front (#1110).
+#[test]
+fn a_menu_s_command_is_offered_only_where_it_applies() {
+    use super::super::{start_ui::NEW_BROWSER, tests::context_inspector_test_app};
+    let detail = |app: &Cagents, wanted: &str| {
+        app.palette_entries()
+            .into_iter()
+            .find(|(label, ..)| label.as_str() == wanted)
+            .map(|(_, detail, _)| detail)
+    };
+    let offers = |app: &Cagents, wanted: &str| detail(app, wanted).is_some();
+
+    let empty = context_inspector_test_app(false);
+    assert!(offers(&empty, NEW_BROWSER), "a page needs nothing open");
+    for idle in [
+        "New worktree…",
+        "Copy path",
+        "Close other panes",
+        "Fork chat…",
+    ] {
+        assert!(!offers(&empty, idle), "{idle}: nothing is open");
+    }
+
+    let (mut app, _directory) = ranked_app();
+    assert!(offers(&app, "Copy path"));
+    assert!(!offers(&app, "Close other panes"), "it is the only one");
+    let project = app.sidebar_model.projects[0].clone();
+    let (_, _, message) = app
+        .palette_entries()
+        .into_iter()
+        .find(|(label, ..)| label.as_str() == "New worktree…")
+        .unwrap();
+    assert!(matches!(
+        message,
+        Message::Sidebar(SidebarAction::NewWorktree { project_id, repository })
+            if project_id == project.id && repository == project.repository
+    ));
+    app.sidebar_model.projects[0].kind = ProjectKind::Folder;
+    assert!(!offers(&app, "New worktree…"), "a folder has no worktrees");
+    // An application page works in no folder.
+    drop(app.open_utility_card(CardKind::Settings));
+    assert!(!offers(&app, "Copy path"));
+
+    let (mut four, ids) = super::super::tests::four_terminals();
+    assert!(
+        matches!(detail(&four, "Close other panes"), Some(Detail::Text(panes)) if panes == "3 panes")
+    );
+    // The workspace's other slots belong to other places.
+    four.slots_ui.slots.open(ids[0], None);
+    four.slots_ui.installed = true;
+    assert!(!offers(&four, "Close other panes"));
+
+    let mut chat = context_inspector_test_app(false);
+    let card = super::super::chat_ui::tests::draft_chat(&mut chat);
+    assert!(!offers(&chat, "Fork chat…"), "nothing was said yet");
+    let CardRuntime::Chat(runtime) = chat.cards.get_mut(&card).unwrap() else {
+        unreachable!("the card holds a chat")
+    };
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.ready = true;
+    snapshot.capabilities.branch = true;
+    assert!(offers(&chat, "Fork chat…"));
+    let CardRuntime::Chat(runtime) = chat.cards.get_mut(&card).unwrap() else {
+        unreachable!("the card holds a chat")
+    };
+    Arc::make_mut(&mut runtime.snapshot).busy = true;
+    assert!(!offers(&chat, "Fork chat…"), "a turn is under way");
 }
 
 /// A page of Settings opens on the page, whichever was shown last.
@@ -2834,6 +2908,20 @@ fn recent_ranks_match_entry_key_for_every_entry_kind() {
         Message::ContextSection(context_sections::Action::Commit(card)),
         Message::AccountUi(account_ui::Action::OpenPane),
         Message::Palette(Action::OpenSettingsPage(SettingsCategory::Keyboard)),
+        Message::Sidebar(SidebarAction::NewWorktree {
+            project_id: project,
+            repository: PathBuf::from("/tmp/recent-ranks-repo"),
+        }),
+        Message::NewBrowser,
+        Message::ChromeUi(chrome_ui::Action::CopyPath(card)),
+        Message::ChromeUi(chrome_ui::Action::CloseOthers(card)),
+        Message::ChatUi(chat_ui::Action::BranchPicker(
+            chat_ui::Target {
+                card,
+                generation: 1,
+            },
+            true,
+        )),
     ];
     let recents: Vec<String> = messages.iter().filter_map(entry_key).collect();
     let ranks = RecentRanks::from_recents(&recents);
