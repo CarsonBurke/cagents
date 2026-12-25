@@ -260,7 +260,12 @@ fn a_provider_warning_tones_only_the_window_it_leads_with() {
     };
     for narrow in [false, true] {
         let texts = rendered_texts(session_meter(session, narrow), METER_WIDTH);
-        assert!(texts.contains(&countdown), "{narrow}: {texts:?}");
+        let warns = if narrow {
+            countdown.clone()
+        } else {
+            format!("resets {countdown}")
+        };
+        assert!(texts.contains(&warns), "{narrow}: {texts:?}");
         assert!(
             !texts.iter().any(|text| text.contains("low")),
             "{narrow}: {texts:?}"

@@ -404,7 +404,12 @@ pub(super) fn meter<'a>(
     // When the window resets, which the glyph's tone warns of by itself. A
     // window with no reset to give has only the word.
     let warning = if running_low {
-        Some(countdown.clone().unwrap_or_else(|| "low".to_owned()))
+        Some(match &countdown {
+            // Beside "out 3h" elsewhere, a bare time would read as one.
+            Some(countdown) if !narrow => format!("resets {countdown}"),
+            Some(countdown) => countdown.clone(),
+            None => "low".to_owned(),
+        })
     } else {
         warning.map(|when| match &countdown {
             // A meter that reads empty has said that it is out.
