@@ -5,7 +5,7 @@ use std::{
     cell::LazyCell,
     collections::{BTreeMap, BTreeSet},
     os::unix::net::UnixStream,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::OnceLock,
     time::{Duration, Instant},
 };
@@ -23,12 +23,13 @@ use crate::{
         state::{ClientId, SharedHost},
     },
     model::TerminalId,
+    supervisor::CantReplace,
     terminal_ipc::{
         ClientRequest, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode, SHUTDOWN_VERSION,
         ServerResponse, ShutdownOperation, ShutdownOutcome, ShutdownState, StartupState,
         any_version::{
             Accepted, Answer, Asked, HELLO, Hello, PREPARE, Refused, STATUS, STOP, Session, Status,
-            WORK, Work, read_ask, write_any_version,
+            UPDATE, UpdateFailed, WORK, Work, read_ask, write_any_version,
         },
     },
 };
@@ -37,7 +38,7 @@ use crate::{
 const PATIENCE: Duration = Duration::from_secs(5);
 
 /// What this service can be asked.
-const ASKS: [&str; 5] = [HELLO, STATUS, WORK, STOP, PREPARE];
+const ASKS: [&str; 6] = [HELLO, STATUS, WORK, STOP, UPDATE, PREPARE];
 
 /// More than any person has open, and what one answer surely holds.
 const MOST_SESSIONS: usize = 1000;
@@ -84,7 +85,7 @@ pub(super) fn serve<F: FnOnce() -> Peer>(
                 status: Some(status(host)),
                 ..none
             },
-            WORK | STOP | PREPARE if peer.requires_session_authority => Answer {
+            WORK | STOP | UPDATE | PREPARE if peer.requires_session_authority => Answer {
                 refused: Some(Refused::because(
                     Refused::CALLER,
                     "An agent's own programs can't ask for this; use the cagents command",
@@ -107,6 +108,16 @@ pub(super) fn serve<F: FnOnce() -> Peer>(
             },
             STOP => match stop(host, client, stream, ask.anyway) {
                 Ok(()) => return,
+                Err(refused) => Answer {
+                    refused: Some(refused),
+                    ..none
+                },
+            },
+            UPDATE => match update(host, ask.to.as_deref()) {
+                Ok(()) => Answer {
+                    update: Some(Accepted { accepted: true }),
+                    ..none
+                },
                 Err(refused) => Answer {
                     refused: Some(refused),
                     ..none
@@ -159,15 +170,17 @@ fn serving(host: &SharedHost) -> bool {
 /// The folder of the version that runs, whose `bin` holds this executable.
 fn tree() -> Option<PathBuf> {
     static TREE: OnceLock<Option<PathBuf>> = OnceLock::new();
-    TREE.get_or_init(|| {
-        let executable = crate::process::current_executable().ok()?;
-        let bin = executable.parent()?;
-        if bin.file_name()? != "bin" {
-            return None;
-        }
-        Some(bin.parent()?.to_owned())
-    })
-    .clone()
+    TREE.get_or_init(|| tree_of(crate::process::current_executable().ok()?))
+        .clone()
+}
+
+/// The folder of the version that `program` belongs to.
+fn tree_of(program: PathBuf) -> Option<PathBuf> {
+    let bin = program.parent()?;
+    if bin.file_name()? != "bin" {
+        return None;
+    }
+    Some(bin.parent()?.to_owned())
 }
 
 /// Gets the newest version ready, or `version` first.
@@ -203,6 +216,13 @@ fn status(host: &SharedHost) -> Status {
         stopping: shutdown != ShutdownState::Running,
         returning,
         trouble,
+        updating: host.services().supervisor().wanted().and_then(tree_of),
+        update_failed: host.services().supervisor().unfit().and_then(|unfit| {
+            Some(UpdateFailed {
+                to: tree_of(unfit.program)?,
+                why: unfit.reason,
+            })
+        }),
         ..Status::default()
     };
     if let Some(handle) = host.services().next_version() {
@@ -315,6 +335,36 @@ fn work(host: &SharedHost) -> Work {
     }
 }
 
+/// Has the version in the folder `to` take this one's place. This one serves
+/// until that one is ready, and [`status`] says so if it never is.
+pub(in crate::host) fn update(host: &SharedHost, to: Option<&Path>) -> Result<(), Refused> {
+    let cant = |why: &str, retry| Refused {
+        why: why.into(),
+        retry,
+        reason: None,
+    };
+    let program = to
+        .map(|tree| tree.join("bin/cagentsd"))
+        .filter(|program| program.is_absolute() && program.is_file())
+        .ok_or_else(|| cant("There is no version of cagents in that folder", false))?;
+    if host.shutdown_state() != ShutdownState::Running {
+        return Err(cant("The background service is stopping", true));
+    }
+    host.services()
+        .supervisor()
+        .replace(program)
+        .map_err(|error| match error {
+            CantReplace::Unsupervised => cant(
+                "The background service can't be replaced while it runs",
+                false,
+            ),
+            CantReplace::Underway => Refused {
+                retry: true,
+                ..Refused::because(Refused::UPDATE, "Another version is taking over just now")
+            },
+        })
+}
+
 /// Stops as `cagents daemon stop` does, and answers that it does.
 fn stop(
     host: &SharedHost,
@@ -410,6 +460,11 @@ fn stop(
     };
     match response {
         ServerResponse::ShutdownOutcome(ShutdownOutcome::Accepted { .. }) => {
+            // Before the answer, since whoever has it may end the daemon at
+            // once.
+            host.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .stay_away();
             reply(stream, &accepted());
             host.lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
