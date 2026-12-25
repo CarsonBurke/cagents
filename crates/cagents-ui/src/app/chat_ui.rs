@@ -1259,6 +1259,9 @@ pub(super) struct State {
     /// workspace snapshot saves this stash across a restart.
     drafts: HashMap<CardId, String>,
     draft_attachments: HashMap<CardId, Vec<Attachment>>,
+    /// Older drafts that gave way to a later save, waiting to be offered in
+    /// the composer's prompt history when each card's runtime opens.
+    aside_drafts: HashMap<CardId, Vec<cagents_ui_composer::history::Prompt>>,
     /// Attachments a device didn't receive, of cards whose chat runtime has
     /// been dropped, until the next one opens. What they were made from is on
     /// this computer, so only this window can still send them.
@@ -1426,6 +1429,7 @@ impl Default for State {
             hidden_returns: HashSet::new(),
             drafts: HashMap::new(),
             draft_attachments: HashMap::new(),
+            aside_drafts: HashMap::new(),
             unsent_attachments: HashMap::new(),
             kept_attachments: HashMap::new(),
             recovered_draft_selections: HashMap::new(),
@@ -1529,6 +1533,7 @@ impl State {
             default_chats,
             peer_started,
             draft_models,
+            aside_drafts,
             held_for_start,
             held_for_update,
             held_until_saved,
@@ -1625,6 +1630,7 @@ impl State {
         default_chats.remove(&card);
         peer_started.remove(&card);
         draft_models.remove(&card);
+        aside_drafts.remove(&card);
         held_for_start.remove(&card);
         held_for_update.remove(&card);
         held_until_saved.remove(&card);
@@ -4715,6 +4721,9 @@ pub(super) struct Runtime {
     stopped_turn: Option<status::StoppedTurn>,
     /// The scheduled run whose details the inspector shows beneath its row.
     schedule_shown: Option<view::ScheduleStop>,
+    /// The commands left running that the reader pressed Stop for, and what
+    /// became of each.
+    task_stops: view::TaskStops,
     changes: changes::State,
     /// Joins the parts of a long message back into one before presentation.
     logical_prose: logical_prose::State,

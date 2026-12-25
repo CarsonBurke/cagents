@@ -570,22 +570,32 @@ fn source_control_header_parts_scoped<'a>(
         // diffs, not for browsing. An empty list has nothing to arrange.
         PanelView::Git(tab) if lists_changed_files(source, tab) => {
             if tab == ChangesTab::Changes && state.stashes(key).is_some() {
-                // It would take files along that nobody was shown.
-                let unlisted = source.untracked_overflow;
-                controls.push(
-                    scale(crate::ui_controls::icon_button(
-                        Icon::Inbox,
-                        if unlisted {
+                let refusal = source.stash_refusal().or_else(|| {
+                    // It would take files along that nobody was shown.
+                    if source.untracked_overflow {
+                        Some(
                             "Too many untracked files to stash. Add their folder to .gitignore."
-                        } else {
-                            "Stash changes"
-                        },
-                    ))
-                    .on_press_maybe(gated(
-                        SidebarAction::Stash { key: key.clone() },
-                        modal_open || unlisted || !source.can_stash(),
-                    ))
-                    .id(scope.entity("panel.stash", key.worktree_id))
+                                .into(),
+                        )
+                    } else if source.totals.untracked_omitted {
+                        Some("Open Untracked to see which new files a stash would take.".into())
+                    } else {
+                        None
+                    }
+                });
+                let stash = scale(crate::ui_controls::icon_button(
+                    Icon::Inbox,
+                    "Stash changes",
+                ))
+                .id(scope.entity("panel.stash", key.worktree_id));
+                controls.push(
+                    match refusal {
+                        Some(reason) => stash.disabled_reason(reason),
+                        None => stash.on_press_maybe(gated(
+                            SidebarAction::Stash { key: key.clone() },
+                            modal_open,
+                        )),
+                    }
                     .into(),
                 );
             }
@@ -2657,17 +2667,15 @@ fn changes_section<'a>(
             operation_banner(source, operation, modal_open, scope)
         })));
     if source.groups().iter().all(ChangeGroup::is_empty) {
-        column = column.push(design::caption(
-            if source.untracked_overflow || !state.section_expanded(PanelSection::Untracked) {
-                "No tracked changes."
-            } else if source.operation.is_some() {
-                // Under a banner that asks for a commit, "clean" would read
-                // as nothing left to do.
-                "No changes in the working tree."
-            } else {
-                "Nothing to commit."
-            },
-        ));
+        column = column.push(design::caption(if source.totals.untracked_omitted {
+            "No tracked changes."
+        } else if source.operation.is_some() {
+            // Under a banner that asks for a commit, "clean" would read
+            // as nothing left to do.
+            "No changes in the working tree."
+        } else {
+            "Nothing to commit."
+        }));
         // With nothing to commit the commit box is gone, but the last commit
         // can still be reworded: amending brings the box back for it. Not
         // once it is pushed, where amending would split the branch from its
@@ -2809,6 +2817,10 @@ fn stashes_view<'a>(
                 _ => when,
             };
             let suffix = format!("{}.{}", source.key.worktree_id, stash.oid.as_str());
+            let restore =
+                crate::ui_controls::icon_button(Icon::Undo, format!("Restore {}", stash.message))
+                    .dense()
+                    .id(scope.entity("panel.stash.restore", &suffix));
             widget::row::with_children(vec![
                 widget::column::with_children(vec![
                     crate::ui_controls::fade_text(&*stash.message)
@@ -2822,18 +2834,17 @@ fn stashes_view<'a>(
                 .into(),
                 command(
                     STASH_RESTORE,
-                    panel_icon_action(
-                        Icon::Undo,
-                        format!("Restore {}", stash.message),
-                        gated(
+                    match source.stash_refusal() {
+                        Some(reason) => restore.disabled_reason(reason),
+                        None => restore.on_press_maybe(gated(
                             SidebarAction::RestoreStash {
                                 key: source.key.clone(),
                                 stash: stash.oid.clone(),
                             },
-                            modal_open || !source.can_stash(),
-                        ),
-                        scope.entity("panel.stash.restore", &suffix),
-                    ),
+                            modal_open,
+                        )),
+                    }
+                    .into(),
                 ),
                 command(
                     STASH_DELETE,
@@ -3392,6 +3403,20 @@ pub(super) fn change_menu(
         };
         entries.push(Some((label, command.icon, command.action, Some(shown))));
     }
+    // No line of a `.gitignore` can name a file with a line break in its name.
+    if !several && row.entry.kind == ChangeKind::Untracked && !path.as_bytes().contains(&b'\n') {
+        let ignore = SidebarAction::FileCommand {
+            key: key.clone(),
+            path: path.clone(),
+            command: FileCommand::AddToGitignore,
+        };
+        entries.push(Some((
+            "Add to .gitignore".to_owned(),
+            Icon::Hide,
+            gated(ignore, source.busy()),
+            None,
+        )));
+    }
     if area != ChangeArea::Conflict {
         let gesture = |label: &str, gesture, shown| {
             let select = SidebarAction::SelectChanges {
@@ -3433,7 +3458,10 @@ pub(super) fn change_menu(
             FileCommand::CopyPath | FileCommand::CopyRelativePath => true,
             // A deleted file is nowhere to show.
             FileCommand::RevealInFileManager => row.entry.kind != ChangeKind::Deleted,
-            FileCommand::Rename | FileCommand::CopyFile | FileCommand::Delete => false,
+            FileCommand::Rename
+            | FileCommand::CopyFile
+            | FileCommand::Delete
+            | FileCommand::AddToGitignore => false,
         });
         entries.extend(paths.map(|(label, icon, command)| {
             let action = SidebarAction::FileCommand {
@@ -4356,7 +4384,7 @@ fn pull_choice<'a>(
             .id(pull_how_focus_id(scope, key, how));
         if uncommitted && how == PullHow::Rebase {
             return button
-                .disabled_reason("Commit your changes to rebase")
+                .disabled_reason("Commit or stash your changes to rebase")
                 .into();
         }
         crate::interaction::tooltip(
@@ -4404,7 +4432,9 @@ fn pull_choice<'a>(
         widget::column::with_capacity(3)
             .spacing(space::XS)
             .push_maybe(standing.map(caption))
-            .push_maybe(uncommitted.then(|| caption("Commit your changes to rebase.".to_owned())))
+            .push_maybe(
+                uncommitted.then(|| caption("Commit or stash your changes to rebase.".to_owned())),
+            )
             .push(choices)
             .into(),
     )
@@ -4646,6 +4676,12 @@ fn changes_footer<'a>(
     };
     let submit = commit_action.clone();
     let subject_submit = commit_action.clone();
+    let subject_selected = draft
+        .subject_composer
+        .0
+        .selection_span()
+        .selection
+        .is_some();
     let mut subject_input =
         crate::ui_controls::field::editor("Commit subject", &draft.subject_composer.0)
             .placeholder("Commit subject")
@@ -4661,20 +4697,13 @@ fn changes_footer<'a>(
             .padding([space::S, 10.0])
             .style(commit_description_style)
             .key_binding(move |press| {
-                if matches!(
-                    press.key,
-                    cosmic::iced::keyboard::Key::Named(cosmic::iced::keyboard::key::Named::Enter)
-                ) {
-                    if press.modifiers.command() && can_commit {
-                        Some(cosmic::iced::widget::text_editor::Binding::Custom(
-                            subject_submit.clone(),
-                        ))
-                    } else {
-                        None
-                    }
-                } else {
-                    cosmic::iced::widget::text_editor::Binding::from_key_press(press)
-                }
+                commit_subject_key_binding_for(
+                    press,
+                    can_commit,
+                    &subject_submit,
+                    subject_selected,
+                    cfg!(target_os = "macos"),
+                )
             });
     if !modal_open {
         let key = key.clone();
@@ -4694,6 +4723,7 @@ fn changes_footer<'a>(
         .push(passing_to_rows(key, subject_input));
     let has_subject = !draft.subject.trim().is_empty();
 
+    let description_selected = draft.composer.0.selection_span().selection.is_some();
     let mut commit_input =
         crate::ui_controls::field::editor("Commit description", &draft.composer.0)
             .placeholder("Description (optional)")
@@ -4710,19 +4740,13 @@ fn changes_footer<'a>(
             .size(design::TEXT_BODY)
             .padding([space::XS, space::S])
             .key_binding(move |press| {
-                if press.modifiers.command()
-                    && matches!(
-                        press.key,
-                        cosmic::iced::keyboard::Key::Named(
-                            cosmic::iced::keyboard::key::Named::Enter
-                        )
-                    )
-                {
-                    can_commit
-                        .then(|| cosmic::iced::widget::text_editor::Binding::Custom(submit.clone()))
-                } else {
-                    cosmic::iced::widget::text_editor::Binding::from_key_press(press)
-                }
+                commit_description_key_binding_for(
+                    press,
+                    can_commit,
+                    &submit,
+                    description_selected,
+                    cfg!(target_os = "macos"),
+                )
             });
     if !modal_open {
         let cursor_key = input_key.clone();
@@ -4777,7 +4801,14 @@ fn changes_footer<'a>(
             "Nothing is staged; commit every changed file"
         }
     } else if !source.has_commit_content() && !amending {
-        "Stage changes to commit"
+        if source.operation.is_none()
+            && source.totals.untracked_omitted
+            && !source.untracked_overflow
+        {
+            "Stage changes, or open Untracked to commit every file"
+        } else {
+            "Stage changes to commit"
+        }
     } else if !amending
         && source
             .operation
@@ -5135,7 +5166,7 @@ fn history_section_scoped<'a>(
     let mut rows = widget::column::with_capacity(source.history.len());
     for row in &source.history {
         let chrome = &row.chrome;
-        rows = rows.push(crate::interaction::keyboard_list_row(
+        let commit = crate::interaction::keyboard_list_row(
             button::custom(
                 widget::row::with_children(vec![
                     widget::container(Icon::Commit.handle().icon().size(ROW_ICON_SIZE))
@@ -5163,7 +5194,12 @@ fn history_section_scoped<'a>(
                 modal_open,
             ))
             .width(Length::Fill),
-        ));
+        );
+        rows = rows.push(if modal_open {
+            commit
+        } else {
+            change_context_controls(commit, move || commit_menu(key, &row.oid))
+        });
     }
     column = column.push(rows);
     column = column.push(slot((!source.history_complete && !source.unborn).then(
@@ -5194,6 +5230,34 @@ fn history_section_scoped<'a>(
         },
     )));
     column.into()
+}
+
+/// The entries of a commit's menu in `History`.
+pub(super) fn commit_menu(key: &ActiveWorktreeKey, oid: &Oid) -> Vec<ChangeEntry> {
+    let entry = |label: &str, icon, command| {
+        let action = SidebarAction::CommitCommand {
+            key: key.clone(),
+            oid: oid.clone(),
+            command,
+        };
+        Some((label.to_owned(), icon, Some(action), None))
+    };
+    let open = SidebarAction::OpenCommit {
+        key: key.clone(),
+        oid: oid.clone(),
+    };
+    vec![
+        Some(("Open".to_owned(), Icon::Commit, Some(open), None)),
+        None,
+        entry("Copy commit ID", Icon::Copy, CommitCommand::CopyId),
+        entry("Copy message", Icon::Copy, CommitCommand::CopyMessage),
+        None,
+        entry(
+            "New worktree from here…",
+            Icon::WorktreeAdd,
+            CommitCommand::NewWorktree,
+        ),
+    ]
 }
 
 /// What the `History` section says instead of, or above, its commit rows.
@@ -5925,4 +5989,206 @@ pub fn focus_and_reveal_file_row<T: Send + 'static>(
         in_target: false,
         bounds: None,
     })
+}
+
+fn commit_subject_key_binding_for(
+    press: cosmic::iced::widget::text_editor::KeyPress,
+    can_commit: bool,
+    submit: &SidebarAction,
+    selected: bool,
+    macos: bool,
+) -> Option<cosmic::iced::widget::text_editor::Binding<SidebarAction>> {
+    if matches!(
+        press.key,
+        cosmic::iced::keyboard::Key::Named(cosmic::iced::keyboard::key::Named::Enter)
+    ) {
+        if press.modifiers.command() && can_commit {
+            Some(cosmic::iced::widget::text_editor::Binding::Custom(
+                submit.clone(),
+            ))
+        } else {
+            None
+        }
+    } else {
+        crate::repository_widget::text_editor::deletion_for(&press, selected, macos)
+            .or_else(|| cosmic::iced::widget::text_editor::Binding::from_key_press(press))
+    }
+}
+
+fn commit_description_key_binding_for(
+    press: cosmic::iced::widget::text_editor::KeyPress,
+    can_commit: bool,
+    submit: &SidebarAction,
+    selected: bool,
+    macos: bool,
+) -> Option<cosmic::iced::widget::text_editor::Binding<SidebarAction>> {
+    if press.modifiers.command()
+        && matches!(
+            press.key,
+            cosmic::iced::keyboard::Key::Named(cosmic::iced::keyboard::key::Named::Enter)
+        )
+    {
+        can_commit.then(|| cosmic::iced::widget::text_editor::Binding::Custom(submit.clone()))
+    } else {
+        crate::repository_widget::text_editor::deletion_for(&press, selected, macos)
+            .or_else(|| cosmic::iced::widget::text_editor::Binding::from_key_press(press))
+    }
+}
+
+#[cfg(test)]
+mod commit_editor_key_binding_tests {
+    use super::*;
+    use cosmic::iced::{
+        keyboard::{Key, Modifiers, key::Named},
+        widget::text_editor::{Binding, KeyPress, Motion, Status},
+    };
+
+    fn focused(named: Named, modifiers: Modifiers) -> KeyPress {
+        KeyPress {
+            key: Key::Named(named),
+            modified_key: Key::Named(named),
+            physical_key: cosmic::iced::keyboard::key::Physical::Unidentified(
+                cosmic::iced::keyboard::key::NativeCode::Unidentified,
+            ),
+            modifiers,
+            text: None,
+            status: Status::Focused { is_hovered: false },
+            repeat: false,
+            composing: false,
+        }
+    }
+
+    #[test]
+    fn commit_subject_and_description_wire_platform_deletions() {
+        let submit = SidebarAction::Refresh;
+
+        for binding in [
+            commit_subject_key_binding_for(
+                focused(Named::Backspace, Modifiers::ALT),
+                true,
+                &submit,
+                false,
+                true,
+            ),
+            commit_description_key_binding_for(
+                focused(Named::Backspace, Modifiers::ALT),
+                true,
+                &submit,
+                false,
+                true,
+            ),
+        ] {
+            assert_eq!(
+                binding,
+                Some(Binding::Sequence(vec![
+                    Binding::Select(Motion::WordLeft),
+                    Binding::Backspace,
+                ])),
+            );
+        }
+
+        for binding in [
+            commit_subject_key_binding_for(
+                focused(Named::Backspace, Modifiers::LOGO),
+                true,
+                &submit,
+                false,
+                true,
+            ),
+            commit_description_key_binding_for(
+                focused(Named::Backspace, Modifiers::LOGO),
+                true,
+                &submit,
+                false,
+                true,
+            ),
+        ] {
+            assert_eq!(
+                binding,
+                Some(Binding::Sequence(vec![
+                    Binding::Select(Motion::Home),
+                    Binding::Backspace,
+                ])),
+            );
+        }
+
+        for binding in [
+            commit_subject_key_binding_for(
+                focused(Named::Delete, Modifiers::LOGO),
+                true,
+                &submit,
+                false,
+                true,
+            ),
+            commit_description_key_binding_for(
+                focused(Named::Delete, Modifiers::LOGO),
+                true,
+                &submit,
+                false,
+                true,
+            ),
+        ] {
+            assert_eq!(
+                binding,
+                Some(Binding::Sequence(vec![
+                    Binding::Select(Motion::End),
+                    Binding::Delete,
+                ])),
+            );
+        }
+
+        assert_eq!(
+            commit_subject_key_binding_for(
+                focused(Named::Backspace, Modifiers::ALT),
+                true,
+                &submit,
+                true,
+                true,
+            ),
+            Some(Binding::Backspace),
+        );
+        assert_eq!(
+            commit_description_key_binding_for(
+                focused(Named::Backspace, Modifiers::CTRL),
+                true,
+                &submit,
+                false,
+                false,
+            ),
+            Some(Binding::Sequence(vec![
+                Binding::Select(Motion::WordLeft),
+                Binding::Backspace,
+            ])),
+        );
+        assert_eq!(
+            commit_subject_key_binding_for(
+                focused(Named::Enter, Modifiers::empty()),
+                true,
+                &submit,
+                false,
+                true,
+            ),
+            None,
+        );
+        assert_eq!(
+            commit_subject_key_binding_for(
+                focused(Named::Enter, Modifiers::COMMAND),
+                true,
+                &submit,
+                false,
+                cfg!(target_os = "macos"),
+            ),
+            Some(Binding::Custom(submit.clone())),
+        );
+        assert_eq!(
+            commit_description_key_binding_for(
+                focused(Named::Enter, Modifiers::COMMAND),
+                true,
+                &submit,
+                false,
+                cfg!(target_os = "macos"),
+            ),
+            Some(Binding::Custom(submit)),
+        );
+    }
 }
