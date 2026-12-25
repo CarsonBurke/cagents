@@ -163,6 +163,7 @@ fn a_key_hands_over_what_it_types_without_ctrl() {
         keyboard::Modifiers::CTRL,
         Some("\u{3}"),
         false,
+        false,
     );
     assert_eq!(press.key, TerminalKey::Character('c'));
     assert!(press.modifiers.control);
@@ -188,11 +189,90 @@ fn backspace_is_a_key_and_never_text() {
             modifiers,
             Some("\u{7f}"),
             false,
+            true,
         );
         assert_eq!(press.key, TerminalKey::Backspace);
         assert_eq!(press.text, None, "{modifiers:?}");
         assert_eq!(press.modifiers, map_iced_modifiers(modifiers));
     }
+}
+
+/// `Option` held over the 8, which types `{` on a German Mac, and over the P.
+/// The window's keyboard decides what it is: a terminal's device never enters
+/// into it.
+#[test]
+fn option_types_or_is_alt_as_the_keyboard_has_it() {
+    use keyboard::{
+        Modifiers,
+        key::{Code, Named, Physical},
+    };
+    let character = |text: &str| keyboard::Key::Character(text.into());
+    let press = |key: &str, typed: &str, code, modifiers, option_types| {
+        key_press(
+            &character(key),
+            &character(typed),
+            Physical::Code(code),
+            modifiers,
+            Some(typed),
+            false,
+            option_types,
+        )
+    };
+    let shift = Modifiers::ALT | Modifiers::SHIFT;
+
+    // A German Mac: the character, with nothing left of the keys behind it.
+    for (key, typed, code, modifiers) in [
+        ("8", "{", Code::Digit8, Modifiers::ALT),
+        ("7", "\\", Code::Digit7, shift),
+    ] {
+        let press = press(key, typed, code, modifiers, true);
+        assert_eq!(press.text.as_deref(), Some(typed));
+        assert_eq!(press.modifiers, KeyModifiers::default(), "{typed}");
+        assert_eq!(press.unshifted_codepoint, key.chars().next());
+        let release = key_release(
+            &character(key),
+            &character(typed),
+            Physical::Code(code),
+            modifiers,
+            true,
+        );
+        assert_eq!(release.modifiers, press.modifiers, "{typed}");
+    }
+
+    // A Linux window, and a Mac with a US layout: Alt and what the key types
+    // without it.
+    for (typed, modifiers) in [("p", Modifiers::ALT), ("P", shift)] {
+        let press = press("p", typed, Code::KeyP, modifiers, false);
+        assert_eq!(press.key, TerminalKey::Character('p'));
+        assert_eq!(press.text.as_deref(), Some(typed));
+        assert_eq!(press.modifiers, map_iced_modifiers(modifiers));
+    }
+
+    // Control makes a chord of it on every layout, and a key that types
+    // nothing has Alt.
+    let control = Modifiers::ALT | Modifiers::CTRL;
+    assert_eq!(
+        press("8", "{", Code::Digit8, control, true).modifiers,
+        map_iced_modifiers(control)
+    );
+    let left = keyboard::Key::Named(Named::ArrowLeft);
+    let arrow = key_press(
+        &left,
+        &left,
+        Physical::Code(Code::ArrowLeft),
+        Modifiers::ALT,
+        None,
+        false,
+        true,
+    );
+    assert!(arrow.modifiers.alt);
+}
+
+/// Alt is Alt in a window on Linux, whatever device its terminal is on.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_linux_windows_alt_is_never_an_option_that_types() {
+    assert!(!option_types());
 }
 
 /// Num Lock is a modifier to the toolkit, so a keypad key's unmodified name is
@@ -209,6 +289,7 @@ fn a_keypad_key_is_what_num_lock_makes_it() {
             Physical::Code(code),
             keyboard::Modifiers::empty(),
             text,
+            false,
             false,
         )
     };
@@ -272,6 +353,7 @@ fn a_non_latin_layout_names_the_latin_key_in_its_place() {
         keyboard::Modifiers::CTRL,
         Some("с"),
         false,
+        false,
     );
     assert_eq!(press.key, TerminalKey::Character('c'));
     assert_eq!(press.text.as_deref(), Some("с"));
@@ -283,6 +365,7 @@ fn a_non_latin_layout_names_the_latin_key_in_its_place() {
         &key("с"),
         physical(keyboard::key::Code::KeyC),
         keyboard::Modifiers::CTRL,
+        false,
     );
     assert_eq!(release.action, KeyAction::Release);
     assert_eq!(release.key, press.key);

@@ -5642,11 +5642,11 @@ fn control_c_interrupts_whatever_keyboard_protocol_the_shell_left_behind() {
     }
 }
 
-/// A German Mac types `{` with Option+8 and `\` with Option+Shift+7. Option
-/// is no Alt there, whichever keyboard protocol the program asked for; Alt
-/// elsewhere is, and so is Option where it types nothing.
+/// Alt is a chord on every device. The window has already taken it off a
+/// character that a Mac's Option typed, which is then text whichever keyboard
+/// protocol the program asked for.
 #[test]
-fn a_macs_option_types_and_alt_elsewhere_is_a_chord() {
+fn alt_is_a_chord_on_every_device() {
     let mut terminal = Terminal::new(TerminalOptions {
         cols: 80,
         rows: 24,
@@ -5654,30 +5654,30 @@ fn a_macs_option_types_and_alt_elsewhere_is_a_chord() {
     })
     .unwrap();
     let mut encoder = KeyEncoder::new().unwrap();
-    let mut encode = |terminal: &Terminal<'_>, key, text, unshifted, shift| {
+    let mut encode = |terminal: &Terminal<'_>, key, text, unshifted, alt| {
         let mut input = key_input(KeyAction::Press, key, text, unshifted);
-        input.modifiers.alt = true;
-        input.modifiers.shift = shift;
+        input.modifiers.alt = alt;
         String::from_utf8(encode_key_input(terminal, &mut encoder, input).unwrap()).unwrap()
     };
-    let digit = TerminalKey::Character;
-    for (protocol, brace, backslash) in [
-        (&b""[..], "\x1b{", "\x1b\\"),
-        (b"\x1b[=1u", "\x1b[56;3u", "\x1b[55;4u"),
-        (b"\x1b[=5u", "\x1b[56;3u", "\x1b[55:92;4u"),
+    let character = TerminalKey::Character;
+    for (protocol, chord) in [
+        (&b""[..], "\x1bp"),
+        (b"\x1b[=1u", "\x1b[112;3u"),
+        (b"\x1b[=5u", "\x1b[112;3u"),
     ] {
         terminal.vt_write(protocol);
-        let typed = [
-            encode(&terminal, digit('8'), Some("{"), Some('8'), false),
-            encode(&terminal, digit('7'), Some("\\"), Some('7'), true),
-        ];
-        if cfg!(target_os = "macos") {
-            assert_eq!(typed, ["{", "\\"], "{protocol:?}");
-        } else {
-            assert_eq!(typed, [brace, backslash], "{protocol:?}");
-        }
         assert_eq!(
-            encode(&terminal, TerminalKey::ArrowLeft, None, None, false),
+            encode(&terminal, character('p'), Some("p"), Some('p'), true),
+            chord,
+            "{protocol:?}"
+        );
+        assert_eq!(
+            encode(&terminal, character('8'), Some("{"), Some('8'), false),
+            "{",
+            "{protocol:?}"
+        );
+        assert_eq!(
+            encode(&terminal, TerminalKey::ArrowLeft, None, None, true),
             "\x1b[1;3D",
             "{protocol:?}"
         );

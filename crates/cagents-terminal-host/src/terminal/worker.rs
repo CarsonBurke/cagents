@@ -2799,13 +2799,16 @@ fn encode_key_input(
         .set_action(map_key_action(input.action, report_events))
         .set_key(map_key(key))
         .set_mods(map_modifiers(input.modifiers))
-        .set_consumed_mods(modifiers_typed(input.modifiers))
         .set_utf8(input.text);
     if let Some(codepoint) = unshifted_codepoint {
         event.set_unshifted_codepoint(codepoint);
     }
 
-    encoder.set_options_from_terminal(terminal);
+    // The window has settled what a Mac's Option was: Alt here is Alt, on
+    // whichever system this device and the window run.
+    encoder
+        .set_options_from_terminal(terminal)
+        .set_option_as_alt(true);
     let mut encoded = Vec::with_capacity(capacity);
     encoder.encode_to_vec(&event, &mut encoded)?;
     // Legacy shells cannot distinguish Ctrl+Backspace's BS from Ctrl+H.
@@ -3036,21 +3039,6 @@ fn map_modifiers(input: KeyModifiers) -> key::Mods {
     output.set(key::Mods::CTRL, input.control);
     output.set(key::Mods::SUPER, input.super_key);
     output.set(key::Mods::CAPS_LOCK, input.caps_lock);
-    output
-}
-
-/// The modifiers that only chose which character a key typed.
-///
-/// On a Mac, Option types the layout's further characters, among them `{`,
-/// `[`, `|` and `@` on many layouts, some of them with Shift. A program using
-/// the kitty protocol would otherwise be told of Option+8 instead of the `{`.
-/// With Control or Command the key is a chord, and Option part of it.
-fn modifiers_typed(input: KeyModifiers) -> key::Mods {
-    let mut output = key::Mods::empty();
-    if cfg!(target_os = "macos") && input.alt && !input.control && !input.super_key {
-        output.set(key::Mods::ALT, true);
-        output.set(key::Mods::SHIFT, input.shift);
-    }
     output
 }
 

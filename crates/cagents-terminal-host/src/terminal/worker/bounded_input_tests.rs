@@ -1150,18 +1150,13 @@ fn keypad_and_modifier_keys_are_told_apart_only_where_the_program_asked() {
         encode(&terminal, TerminalKey::Enter, None, true)
     );
     assert_eq!(encode(&terminal, shift, None, false), "");
-    // As on the main keyboard, Alt prefixes what the key types, and a Mac's
-    // Option only chooses it.
+    // As on the main keyboard, Alt prefixes what the key types.
     let mut alt = key_input(KeyAction::Press, one, None, None);
     alt.text = Some("1".into());
     alt.modifiers.alt = true;
     assert_eq!(
         encode_key_input(&terminal, &mut KeyEncoder::new().unwrap(), alt).unwrap(),
-        if cfg!(target_os = "macos") {
-            &b"1"[..]
-        } else {
-            b"\x1b1"
-        }
+        b"\x1b1"
     );
 
     // Disambiguate: text stays text, and the keypad's other keys have names.
