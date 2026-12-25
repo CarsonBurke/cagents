@@ -2,11 +2,14 @@ use super::*;
 use crate::agent::Provider;
 use chat_ui::{
     Action, add_project,
-    kept_draft_tests::{close, saved},
-    tests::{attach_start, chat_runtime, live_chat, live_chat_in, write},
+    kept_draft_tests::{close, saved, switch_to_terminal},
+    tests::{attach_start, chat_runtime, live_chat, live_chat_for_provider, live_chat_in, write},
 };
 use chats::tests::{Window, open_panes, replaced};
 use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+/// A conversation that can go on in a terminal.
+const THREAD: &str = "68f91b66-a707-41cc-8a69-d55bc9fc1d2e";
 
 /// What is offered to be sent again in `card`, pictures by what they hold.
 fn offered(app: &Cagents, card: CardId) -> Vec<String> {
@@ -258,6 +261,47 @@ fn what_a_closed_chats_device_has_not_received_stays_with_it() {
                 !known || heard
             );
             assert_eq!(open_panes(&app).is_empty(), !known || heard);
+        }
+    }
+}
+
+/// A chat that becomes a terminal keeps what its device hasn't received with
+/// the closed chat made for that terminal, and not on the terminal pane too.
+#[test]
+fn what_a_chat_owed_that_became_a_terminal_stays_with_its_kept_draft() {
+    for provider in [Provider::Claude, Provider::Codex] {
+        for saved in [false, true] {
+            let mut window = Window::new();
+            let mut app = window.open();
+            let card = live_chat_for_provider(&mut app, provider, Some(THREAD));
+            let on_disk = picture(&app, "a picture");
+            app.owe_device_for_test(card, vec![on_disk], false);
+            window.save(&mut app);
+            let (_, terminal) = switch_to_terminal(&mut app, card);
+            let origin = app.terminal_return_draft(terminal.id, None).unwrap();
+            assert_eq!(offered(&app, origin), ["a picture"], "{provider:?}");
+            assert_eq!(app.owed_to_devices().count(), 1, "{provider:?}");
+            if saved {
+                window.save(&mut app);
+            }
+            let mut next = window.killed(&mut app);
+            for _ in 0..2 {
+                let mut opened = next.open();
+                assert_eq!(
+                    opened.terminal_return_draft(terminal.id, None),
+                    Some(origin),
+                    "{provider:?} {saved}"
+                );
+                assert_eq!(
+                    offered(&opened, origin),
+                    ["a picture"],
+                    "{provider:?} {saved}"
+                );
+                assert_eq!(opened.owed_to_devices().count(), 1, "{provider:?} {saved}");
+                assert!(opened.durable.kept_chat_drafts[&origin].unsent_attachments);
+                assert!(opened.kept_chat_entry(origin).is_some());
+                next = next.killed(&mut opened);
+            }
         }
     }
 }
