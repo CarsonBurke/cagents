@@ -461,16 +461,52 @@ where
                             }
                             Control::CreateWindow {
                                 id,
-                                settings,
+                                mut settings,
                                 title,
                                 scale_factor,
                                 monitor,
                                 on_open,
                             } => {
+                                // A Wayland compositor places a window itself, and
+                                // tells it how large it can be.
+                                #[cfg(target_os = "linux")]
+                                let places_itself = !winit::platform::wayland::ActiveEventLoopExtWayland::is_wayland(event_loop);
+                                #[cfg(not(target_os = "linux"))]
+                                let places_itself = true;
+                                if places_itself {
+                                    let monitors: Vec<_> = event_loop
+                                        .primary_monitor()
+                                        .into_iter()
+                                        .chain(event_loop.available_monitors())
+                                        .collect();
+                                    // On X11 a place in logical pixels means
+                                    // nothing between monitors that scale
+                                    // differently.
+                                    let scale = monitors
+                                        .first()
+                                        .map(|monitor| monitor.scale_factor());
+                                    if platform_specific::is_x11()
+                                        && monitors.iter().any(|monitor| {
+                                            Some(monitor.scale_factor())
+                                                != scale
+                                        })
+                                    {
+                                        settings.position =
+                                            core::window::Position::Default;
+                                    }
+                                    let monitors: Vec<_> = monitors
+                                        .iter()
+                                        .filter_map(conversion::monitor_bounds)
+                                        .collect();
+                                    settings =
+                                        conversion::within(&monitors, settings);
+                                }
+
                                 let exit_on_close_request =
                                     settings.exit_on_close_request;
 
                                 let visible = settings.visible;
+                                let maximized = settings.maximized;
 
                                 #[cfg(target_arch = "wasm32")]
                                 let target =
@@ -578,6 +614,7 @@ where
                                         window,
                                         exit_on_close_request,
                                         make_visible: visible,
+                                        maximized,
                                         on_open,
                                         resize_border,
                                     }),
@@ -900,6 +937,7 @@ enum Event<Message: 'static> {
         window: Arc<dyn winit::window::Window>,
         exit_on_close_request: bool,
         make_visible: bool,
+        maximized: bool,
         on_open: oneshot::Sender<window::Id>,
         resize_border: u32,
     },
@@ -1125,6 +1163,7 @@ async fn run_instance<P>(
                 window,
                 exit_on_close_request,
                 make_visible,
+                maximized,
                 on_open,
                 resize_border,
             } => {
@@ -1217,6 +1256,11 @@ async fn run_instance<P>(
 
                 if make_visible {
                     window.raw.set_visible(true);
+                    // X11 window managers disregard what a window asked for
+                    // before it was shown.
+                    if maximized && platform_specific::is_x11() {
+                        window.raw.set_maximized(true);
+                    }
                 }
                 x11_visibility.watch(id, window.raw.as_ref());
 
@@ -3037,13 +3081,15 @@ where
             }
             window::Action::GetMode(id, channel) => {
                 if let Some(window) = window_manager.get_mut(id) {
-                    let mode = if window.raw.is_visible().unwrap_or(true) {
-                        conversion::mode(window.raw.fullscreen())
+                    if window.raw.is_visible().unwrap_or(true) {
+                        x11_visibility.answer_mode(
+                            id,
+                            conversion::mode(window.raw.fullscreen()),
+                            channel,
+                        );
                     } else {
-                        core::window::Mode::Hidden
-                    };
-
-                    let _ = channel.send(mode);
+                        let _ = channel.send(core::window::Mode::Hidden);
+                    }
                 }
             }
             window::Action::ToggleMaximize(id) => {

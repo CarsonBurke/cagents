@@ -114,6 +114,7 @@ mod settings_persistence;
 mod source_control_binding;
 mod streams;
 mod terminal_launch;
+mod window_frame;
 mod window_lifecycle;
 mod window_state;
 mod workspace_persistence;
@@ -138,6 +139,8 @@ use terminal_launch::*;
 pub(super) use terminal_launch::{Relaunch, fresh_terminal_session, terminal_relaunch_plan};
 pub use terminal_launch::{RestoredAgentAttachment, StartedTerminal, TerminalStartIntent};
 use terminal_notices::TerminalRequest;
+use window_frame::WindowFrame;
+pub use window_frame::WindowNow;
 use window_lifecycle::StripAttempt;
 pub(crate) use window_state::Bootstrap;
 use window_state::*;
@@ -1124,19 +1127,6 @@ impl Cagents {
         view: Option<WindowView>,
         scope_project: Option<ProjectId>,
     ) -> Task<Message> {
-        let restored = self.restore_window_view_and_scope(view, scope_project);
-        // The scope was shown first, so a removed one falls back as it
-        // would anywhere; then the workspace, if the window showed it.
-        self.slots_ui.ready = true;
-        let workspace = self.reconcile_slots().unwrap_or_else(Task::none);
-        Task::batch([restored, workspace])
-    }
-
-    fn restore_window_view_and_scope(
-        &mut self,
-        view: Option<WindowView>,
-        scope_project: Option<ProjectId>,
-    ) -> Task<Message> {
         if let Some(view) = &view {
             self.worktree_offsets.clone_from(&view.worktree_offsets);
             self.channel_offsets.clone_from(&view.channel_offsets);
@@ -1152,9 +1142,20 @@ impl Cagents {
             self.durable.active_worktree.clone(),
             self.durable.active_channel,
         );
+        // The window's saved slots are loaded now, so restoring the saved
+        // scope installs the workspace strip directly when it was shown. That
+        // preserves `durable.focused` and binds source control to the
+        // restored focused slot before the sidebar view is applied.
+        self.slots_ui.ready = true;
         let scope = self.restore_workspace_scope(view.is_some(), scope_project);
+        let workspace = self.reconcile_slots().unwrap_or_else(Task::none);
+        let entered_from = if self.slots_shown() {
+            self.ensure_slots_entered_from()
+        } else {
+            Task::none()
+        };
         let Some(view) = view else {
-            return scope;
+            return Task::batch([scope, workspace, entered_from]);
         };
         // Binding the restored scope cleared the panel's worktree-local
         // state, which the view now puts back, but only when the window
@@ -1170,12 +1171,16 @@ impl Cagents {
         let kept_binding = view.sidebar_binding.as_ref().is_none_or(|binding| {
             binding.worktree.as_ref() == self.sidebar_state.active_worktree()
         });
-        self.sidebar_state
-            .restore_view(if kept_scope && kept_binding {
-                view.sidebar
-            } else {
-                view.sidebar.without_worktree_panel()
-            });
+        let keep_worktree_panel = if self.slots_shown() && view.sidebar_binding.is_some() {
+            kept_binding
+        } else {
+            kept_scope && kept_binding
+        };
+        self.sidebar_state.restore_view(if keep_worktree_panel {
+            view.sidebar
+        } else {
+            view.sidebar.without_worktree_panel()
+        });
         // A page this build no longer has, such as Experimental once its
         // last experiment retires, leaves the current one.
         if let Some(category) = view.settings_category.filter(|category| category.shown()) {
@@ -1197,7 +1202,7 @@ impl Cagents {
             }
             _ => Task::none(),
         };
-        Task::batch([scope, reload])
+        Task::batch([scope, workspace, entered_from, reload])
     }
 
     fn rebuild_workspace(state: &WorkspaceState) -> Workspace {
@@ -1604,6 +1609,10 @@ impl Application for Cagents {
             session.save_worktrees(retired);
         }
         let window_view = startup.window_view;
+        let opens = WindowFrame::of(window_view.as_ref());
+        // The window is created with it, and says its size in it from the
+        // first: the action that applies it otherwise can come after that.
+        core.set_scale_factor(settings.ui_scale);
         let inspector_open_by_default = settings.inspector_open_by_default;
         if let Some(view) = &window_view {
             settings.sidebar_width = sidebar::clamp_expanded_width(view.sidebar_width);
@@ -1772,7 +1781,7 @@ impl Application for Cagents {
             browser_parent_lifetime: None,
             system_url_opener: file_manager::SystemUrlOpener::default(),
             external_opens: file_ui::ExternalOpensState::default(),
-            window_geometry: window_lifecycle::WindowGeometry::default(),
+            window_geometry: window_lifecycle::WindowGeometry::opening(opens),
             settings_path,
             settings_write_blocked,
             notices: NoticeLog::default(),
@@ -2134,6 +2143,7 @@ impl Application for Cagents {
             ),
             part!("document tone", self.document_tone_subscription()),
             part!("update", self.update_subscription()),
+            part!("window moves", self.window_moves_subscription()),
             #[cfg(target_os = "linux")]
             part!("chrome popup", self.chrome_popup_subscription()),
             #[cfg(target_os = "linux")]
