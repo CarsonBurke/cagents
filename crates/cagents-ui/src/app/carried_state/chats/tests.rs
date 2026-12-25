@@ -145,14 +145,14 @@ fn a_draft_and_its_selection_survive_a_kill() {
     composed(&mut app, card, Action::Move(Motion::DocumentStart));
     composed(&mut app, card, Action::Move(Motion::Down));
     composed(&mut app, card, Action::Select(Motion::Right));
-    let caret = chat_runtime(&app, card).composer.cursor();
-    assert!(caret.selection.is_some());
+    let caret = app.caret_in_pane(card, TEXT);
+    assert!(caret.is_some());
     // Also through a process in which nobody touches it.
     for _ in 0..2 {
         window = window.killed(&mut app);
         app = window.open();
         assert_eq!(shown(&app, card).0, TEXT);
-        assert_eq!(chat_runtime(&app, card).composer.cursor(), caret);
+        assert_eq!(app.caret_in_pane(card, TEXT), caret);
     }
 
     composed(&mut app, card, Action::SelectAll);

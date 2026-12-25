@@ -24,11 +24,11 @@ use thiserror::Error;
 
 use crate::{
     model::{
-        BootId, BrowserRestoreFidelity, BrowserSession, CardId, CardKind, CardState, Cards,
-        ChannelId, Existence, HostSessionProof, KeptChatDraft, OperationId, ProjectChannel,
-        ProjectId, ProjectState, SavedQueue, TerminalContinuity, TerminalId, TerminalSession,
-        Tombstone, TranscriptMetadata, WorkspaceDestination, WorkspaceId, WorkspaceState,
-        WorktreeId, WorktreeState, normalize_project_channels,
+        BootId, BrowserRestoreFidelity, BrowserSession, CardId, CardKind, CardState, ChannelId,
+        Existence, HostSessionProof, KeptChatDraft, OperationId, ProjectChannel, ProjectId,
+        ProjectState, SavedQueue, TerminalContinuity, TerminalId, TerminalSession, Tombstone,
+        TranscriptMetadata, WorkspaceDestination, WorkspaceId, WorkspaceState, WorktreeId,
+        WorktreeState, normalize_project_channels,
     },
     secure_file::{
         migrate_existing_private_file, prepare_private_directory, validate_and_privatize_open_file,

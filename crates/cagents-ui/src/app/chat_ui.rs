@@ -17,6 +17,7 @@ use crate::terminal_ipc::RemovedAccount;
 use crate::update::in_flight::ResumePoint;
 use base64::Engine as _;
 use cagents_ui_composer::{admission as draft_input, history::message_key};
+use cagents_window_store::CarriedBarrier;
 use cosmic::widget::text_editor;
 use std::collections::VecDeque;
 use std::sync::{
