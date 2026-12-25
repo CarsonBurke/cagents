@@ -5913,6 +5913,74 @@ mod keyboard_table_tests {
         }
     }
 
+    #[test]
+    fn interface_and_chat_font_settings_warn_when_missing_and_clear_when_installed() {
+        let installed = vec!["Inter".to_owned(), "Source Serif 4".to_owned()];
+        let invalid = HashMap::new();
+        for (field, unset, warning) in [
+            (
+                SettingsField::InterfaceFontFamily,
+                "System default",
+                MISSING_INTERFACE_FONT_WARNING,
+            ),
+            (
+                SettingsField::ChatFontFamily,
+                "Same as the interface",
+                MISSING_CHAT_FONT_WARNING,
+            ),
+        ] {
+            let warned = announced_in(
+                settings_group(
+                    "Text",
+                    "",
+                    vec![font_setting_with_families(
+                        "Missing Sans",
+                        unset,
+                        "Pick an installed font, or type any family name.",
+                        warning,
+                        "font",
+                        field,
+                        &invalid,
+                        &installed,
+                        false,
+                    )],
+                )
+                .view("Text", "")
+                .unwrap(),
+            );
+            assert!(
+                warned.iter().any(|control| control.name == warning),
+                "{field:?} should show {warning:?}: {warned:#?}"
+            );
+
+            for clear in ["Inter", "inter", ""] {
+                let cleared = announced_in(
+                    settings_group(
+                        "Text",
+                        "",
+                        vec![font_setting_with_families(
+                            clear,
+                            unset,
+                            "Pick an installed font, or type any family name.",
+                            warning,
+                            "font",
+                            field,
+                            &invalid,
+                            &installed,
+                            false,
+                        )],
+                    )
+                    .view("Text", "")
+                    .unwrap(),
+                );
+                assert!(
+                    !cleared.iter().any(|control| control.name == warning),
+                    "{field:?} with {clear:?} should clear {warning:?}: {cleared:#?}"
+                );
+            }
+        }
+    }
+
     /// Trust descriptions use the canonical `docs/words.md` term ("agent")
     /// instead of "provider", while Settings search still matches old words
     /// like "provider" and "sessions".

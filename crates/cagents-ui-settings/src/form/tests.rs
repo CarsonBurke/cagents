@@ -1065,3 +1065,45 @@ fn resume_sessions_refusal_uses_chats_and_agents_wording() {
         )
     );
 }
+
+#[test]
+fn interface_and_chat_font_size_step_within_bounds_and_reset() {
+    let settings = AppSettings::default();
+    let SettingsDecision::Persist(ui_up) =
+        settings_update(&settings, SettingsField::InterfaceFontSize, "16")
+    else {
+        panic!("stepping interface font size must persist");
+    };
+    assert_eq!(ui_up.interface_font_size, 16.0);
+    assert_eq!(ui_up.chat_font_size(), 17.0);
+    assert!(matches!(
+        settings_update(&ui_up, SettingsField::InterfaceFontSize, "9"),
+        SettingsDecision::Invalid(_)
+    ));
+    assert!(matches!(
+        settings_update(&ui_up, SettingsField::InterfaceFontSize, "23"),
+        SettingsDecision::Invalid(_)
+    ));
+
+    let SettingsDecision::Persist(chat_set) =
+        settings_update(&ui_up, SettingsField::ChatFontSize, "20")
+    else {
+        panic!("explicit chat font size must persist");
+    };
+    assert_eq!(chat_set.chat_font_size, Some(20.0));
+    assert!(matches!(
+        settings_update(&chat_set, SettingsField::ChatFontSize, "7"),
+        SettingsDecision::Invalid(_)
+    ));
+    assert!(matches!(
+        settings_update(&chat_set, SettingsField::ChatFontSize, "41"),
+        SettingsDecision::Invalid(_)
+    ));
+    let SettingsDecision::Persist(chat_reset) =
+        settings_update(&chat_set, SettingsField::ChatFontSize, "")
+    else {
+        panic!("clearing chat font size must persist");
+    };
+    assert_eq!(chat_reset.chat_font_size, None);
+    assert_eq!(chat_reset.chat_font_size(), 17.0);
+}

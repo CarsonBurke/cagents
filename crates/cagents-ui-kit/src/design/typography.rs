@@ -126,6 +126,71 @@ impl TypographyConfig {
             chat_size: settings.chat_font_size(),
         }
     }
+
+    pub fn resolved_interface_font(self) -> Font {
+        self.interface_font.unwrap_or_else(cosmic::font::default)
+    }
+
+    pub fn resolved_chat_font(self) -> Font {
+        self.chat_font
+            .unwrap_or_else(|| self.resolved_interface_font())
+    }
+
+    pub fn text_body(self) -> f32 {
+        self.interface_size
+    }
+
+    pub fn line_body(self) -> f32 {
+        (self.text_body() * 1.385).round()
+    }
+
+    pub fn text_description(self) -> f32 {
+        (self.text_body() - 1.0).max(9.0)
+    }
+
+    pub fn line_description(self) -> f32 {
+        (self.text_description() * 1.333).round()
+    }
+
+    pub fn text_caption(self) -> f32 {
+        (self.text_body() - 2.0).max(8.0)
+    }
+
+    pub fn line_caption(self) -> f32 {
+        (self.text_caption() * 1.545).round()
+    }
+
+    pub fn text_option_description(self) -> f32 {
+        (self.text_body() - 1.5).max(8.5)
+    }
+
+    pub fn line_option_description(self) -> f32 {
+        (self.text_option_description() * 1.304).round()
+    }
+
+    pub fn text_title(self) -> f32 {
+        self.text_body() + 3.0
+    }
+
+    pub fn line_title(self) -> f32 {
+        (self.text_title() * 1.375).round()
+    }
+
+    pub fn text_display(self) -> f32 {
+        self.text_body() + 7.0
+    }
+
+    pub fn line_display(self) -> f32 {
+        (self.text_display() * 1.3).round()
+    }
+
+    pub fn text_transcript(self) -> f32 {
+        self.chat_size
+    }
+
+    pub fn line_transcript(self) -> f32 {
+        self.text_transcript() + 6.0
+    }
 }
 
 impl Default for TypographyConfig {
@@ -185,25 +250,23 @@ fn optional_named_font(family: &str, base: Font) -> Option<Font> {
 
 /// The active interface font family (custom override or COSMIC default).
 pub fn interface_font() -> Font {
-    typography()
-        .interface_font
-        .unwrap_or_else(cosmic::font::default)
+    typography().resolved_interface_font()
 }
 
 /// The active chat and Markdown prose font family (custom override, interface
 /// override, or COSMIC default).
 pub fn chat_font() -> Font {
-    typography().chat_font.unwrap_or_else(interface_font)
+    typography().resolved_chat_font()
 }
 
 /// Active interface body font size in logical pixels.
 pub fn text_body() -> f32 {
-    typography().interface_size
+    typography().text_body()
 }
 
 /// Active interface body line height in logical pixels.
 pub fn line_body() -> f32 {
-    (text_body() * 1.385).round()
+    typography().line_body()
 }
 
 /// Active interface heading font size in logical pixels.
@@ -213,62 +276,62 @@ pub fn text_heading() -> f32 {
 
 /// Active interface description font size in logical pixels.
 pub fn text_description() -> f32 {
-    (text_body() - 1.0).max(9.0)
+    typography().text_description()
 }
 
 /// Active interface description line height in logical pixels.
 pub fn line_description() -> f32 {
-    (text_description() * 1.333).round()
+    typography().line_description()
 }
 
 /// Active interface caption font size in logical pixels.
 pub fn text_caption() -> f32 {
-    (text_body() - 2.0).max(8.0)
+    typography().text_caption()
 }
 
 /// Active interface caption line height in logical pixels.
 pub fn line_caption() -> f32 {
-    (text_caption() * 1.545).round()
+    typography().line_caption()
 }
 
 /// Active option description font size in logical pixels.
 pub fn text_option_description() -> f32 {
-    (text_body() - 1.5).max(8.5)
+    typography().text_option_description()
 }
 
 /// Active option description line height in logical pixels.
 pub fn line_option_description() -> f32 {
-    (text_option_description() * 1.304).round()
+    typography().line_option_description()
 }
 
 /// Active section title font size in logical pixels.
 pub fn text_title() -> f32 {
-    text_body() + 3.0
+    typography().text_title()
 }
 
 /// Active section title line height in logical pixels.
 pub fn line_title() -> f32 {
-    (text_title() * 1.375).round()
+    typography().line_title()
 }
 
 /// Active page display title font size in logical pixels.
 pub fn text_display() -> f32 {
-    text_body() + 7.0
+    typography().text_display()
 }
 
 /// Active page display title line height in logical pixels.
 pub fn line_display() -> f32 {
-    (text_display() * 1.3).round()
+    typography().line_display()
 }
 
 /// Active chat transcript font size in logical pixels.
 pub fn text_transcript() -> f32 {
-    typography().chat_size
+    typography().text_transcript()
 }
 
 /// Active chat transcript line height in logical pixels.
 pub fn line_transcript() -> f32 {
-    text_transcript() + 6.0
+    typography().line_transcript()
 }
 
 fn weighted(weight: Weight) -> Font {
@@ -538,29 +601,30 @@ mod tests {
     }
 
     #[test]
-    fn typography_config_updates_sizes_and_markdown_font() {
-        let original = typography();
+    fn typography_config_scales_roles_and_markdown_font() {
         let custom_ui = named_font("Inter", Font::default());
         let custom_chat = named_font("Source Serif 4", Font::default());
-        set_typography(TypographyConfig {
+        let config = TypographyConfig {
             interface_font: Some(custom_ui),
             interface_size: 16.0,
             chat_font: Some(custom_chat),
             chat_size: 18.0,
-        });
-        assert_eq!(interface_font(), custom_ui);
-        assert_eq!(text_body(), 16.0);
-        assert_eq!(text_description(), 15.0);
-        assert_eq!(text_caption(), 14.0);
-        assert_eq!(chat_font(), custom_chat);
-        assert_eq!(text_transcript(), 18.0);
-        assert_eq!(line_transcript(), 24.0);
+        };
+        assert_eq!(config.resolved_interface_font(), custom_ui);
+        assert_eq!(config.text_body(), 16.0);
+        assert_eq!(config.text_description(), 15.0);
+        assert_eq!(config.text_caption(), 14.0);
+        assert_eq!(config.resolved_chat_font(), custom_chat);
+        assert_eq!(config.text_transcript(), 18.0);
+        assert_eq!(config.line_transcript(), 24.0);
 
-        let settings = markdown_settings(&cosmic::theme::active(), text_transcript());
+        let settings = markdown_settings_with_font(
+            &cosmic::theme::active(),
+            config.text_transcript(),
+            config.resolved_chat_font(),
+        );
         assert_eq!(settings.style.font, custom_chat);
         assert_eq!(settings.text_size, cosmic::iced::Pixels(18.0));
         assert_eq!(settings.h1_size, cosmic::iced::Pixels(22.0));
-
-        set_typography(original);
     }
 }

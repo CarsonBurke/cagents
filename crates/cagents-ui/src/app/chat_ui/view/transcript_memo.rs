@@ -3705,4 +3705,26 @@ mod tests {
             after_prose.iter().take(6).collect::<Vec<_>>()
         );
     }
+
+    #[test]
+    fn changing_chat_font_family_or_size_invalidates_prose_appearance_fingerprint() {
+        let theme = cosmic::theme::active();
+        let base = design::markdown_settings_with_font(&theme, 14.0, iced::Font::default());
+        let larger = design::markdown_settings_with_font(&theme, 18.0, iced::Font::default());
+        let serif = design::markdown_settings_with_font(
+            &theme,
+            14.0,
+            design::named_font("Source Serif 4", iced::Font::default()),
+        );
+        assert_ne!(
+            hash_value(&prose::appearance(&base)),
+            hash_value(&prose::appearance(&larger)),
+            "changing chat font size must invalidate retained prose rows"
+        );
+        assert_ne!(
+            hash_value(&prose::appearance(&base)),
+            hash_value(&prose::appearance(&serif)),
+            "changing chat font family must invalidate retained prose rows"
+        );
+    }
 }
