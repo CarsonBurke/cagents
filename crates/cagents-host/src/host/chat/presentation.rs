@@ -1054,6 +1054,13 @@ impl SharedChatPresentation {
         publish(&self.proof, queues.iter().map(Arc::as_ref), || message);
     }
 
+    /// Has every window that shows `chat_id` read it again.
+    pub(super) fn announce_changed(&self, chat_id: TerminalId) {
+        if let Some(stream) = self.stream(chat_id) {
+            self.broadcast_stream(&stream.lock(), true, ServerMessage::ChatChanged { chat_id });
+        }
+    }
+
     pub(in crate::host) fn is_live_chat(&self, chat_id: TerminalId) -> bool {
         self.stream(chat_id)
             .is_some_and(|stream| stream.lock().is_live_chat())
