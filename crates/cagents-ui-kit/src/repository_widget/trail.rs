@@ -494,11 +494,16 @@ mod tests {
     const TEXT: &str = "one\ntwo\nthree\nfour\nfive\n";
 
     fn load(runtime: &mut RepositoryRuntime, card: CardId, path: &str) {
+        load_from(runtime, card, path, path);
+    }
+
+    /// Reads the file at `path`, a link where that is not `source`.
+    fn load_from(runtime: &mut RepositoryRuntime, card: CardId, path: &str, source: &str) {
         let identity = runtime.current_identity(card, path.into());
         drop(runtime.update(RepositoryAction::FileLoaded {
             identity,
             result: Ok(LoadedFile {
-                source: path.into(),
+                source: source.into(),
                 content: crate::editor::FileContent::Editable {
                     content_hash: blake3::hash(TEXT.as_bytes()),
                     text: TEXT.into(),
@@ -828,6 +833,45 @@ mod tests {
         assert_eq!(runtime.diff_basis, branch(2));
         answer_changes(&mut runtime, card, "new\nnew\n");
         assert_eq!(top_text(&runtime), "line 120");
+    }
+
+    /// Where a symbolic link leads is not known until it is read, and Git may
+    /// have compared the link itself by then.
+    #[test]
+    fn a_link_shows_the_changes_of_its_target() {
+        use super::super::{test_support::read_line, tests::top_text};
+        let card = CardId::new();
+        let mut runtime = browser(card, &["b.rs", "link.rs"]);
+        let open_link = |runtime: &mut RepositoryRuntime| {
+            drop(runtime.update(RepositoryAction::OpenFile {
+                card,
+                path: "link.rs".into(),
+            }));
+        };
+        open_link(&mut runtime);
+        load_from(&mut runtime, card, "link.rs", "real.rs");
+        choose(&mut runtime, card, branch(1));
+        read_line(&mut runtime, card, 120);
+        open(&mut runtime, card, "b.rs");
+
+        travel(&mut runtime, card, Travel::Back);
+        assert_eq!(runtime.diff_pathspec(), Some("link.rs".into()));
+        answer_changes(&mut runtime, card, "");
+        load_from(&mut runtime, card, "link.rs", "real.rs");
+        assert_eq!(runtime.diff_pathspec(), Some("real.rs".into()));
+        // Panics unless the target is asked about.
+        answer_changes(&mut runtime, card, "");
+        assert_eq!(runtime.diff_basis, branch(1));
+        assert_eq!(top_text(&runtime), "line 120");
+
+        // Read again in place, the link is asked about as itself once more.
+        open_link(&mut runtime);
+        runtime.set_diff_state(branch(1), DiffState::ready(changes("")));
+        load_from(&mut runtime, card, "link.rs", "real.rs");
+        assert!(!matches!(
+            runtime.diff_state(&branch(1)),
+            Some(DiffState::Ready(..))
+        ));
     }
 
     /// Links give a pane that holds one file others in its place, whose

@@ -1336,6 +1336,17 @@ impl RepositoryRuntime {
         self.expect_git_comparison();
     }
 
+    /// Drops the comparisons of `compared`, the file Git was asked about until
+    /// now, once the buffer turns out to be another. Before it is read, a
+    /// symbolic link is asked about as itself; the buffer is its target, whose
+    /// changes in any commit are others too.
+    pub(super) fn drop_diffs_of_another_file(&mut self, compared: Option<&Path>) {
+        if self.diff_pathspec().as_deref() != compared {
+            self.diffs.clear();
+            self.expect_git_comparison();
+        }
+    }
+
     /// A comparison kept on screen may now be out of date in what it
     /// compares, not just in its style, so only Git may replace it.
     pub(super) fn expect_git_comparison(&mut self) {

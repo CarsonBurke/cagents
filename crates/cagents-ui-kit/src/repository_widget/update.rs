@@ -700,6 +700,7 @@ impl RepositoryRuntime {
                     self.last_editor_input = input;
                 }
                 self.original_read_attested = false;
+                let compared = self.diff_pathspec();
                 if self.rejects_reload_replacement(&result) {
                     let DocumentState::Loading { predecessor } = &mut self.document else {
                         unreachable!("only a retained reload rejects its replacement");
@@ -728,6 +729,7 @@ impl RepositoryRuntime {
                     self.refresh_find_matches();
                     // The kept comparison is asked for again, as on any
                     // landing.
+                    self.drop_diffs_of_another_file(compared.as_deref());
                     return Task::batch([
                         self.restore_visible_scroll(),
                         self.ensure_current_diff(identity.card),
@@ -794,6 +796,7 @@ impl RepositoryRuntime {
                         });
                     // The open asked Git again for the comparison it kept on
                     // screen, as the reader asked for a fresh read.
+                    self.drop_diffs_of_another_file(compared.as_deref());
                     return Task::batch([
                         line.unwrap_or_else(Task::none),
                         self.restore_visible_scroll(),
@@ -981,12 +984,7 @@ impl RepositoryRuntime {
                 // to re-render, so the page reconciles with the shell as it is
                 // now. Nothing to reconcile renders nothing.
                 let retone = self.retone_document(identity.card, &cosmic::theme::active());
-                // The row may already have asked Git about itself, which for a
-                // symbolic link is the link. The buffer is the target, so that
-                // comparison is discarded and read again from the target.
-                if self.followed_source().is_some() {
-                    self.drop_mutable_diffs();
-                }
+                self.drop_diffs_of_another_file(compared.as_deref());
                 // The comparison the shown buffer reads: Diff's rows, or the
                 // index baseline Edit marks the uncommitted lines against.
                 let reload = self.ensure_current_diff(identity.card);
