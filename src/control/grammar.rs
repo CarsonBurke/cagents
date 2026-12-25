@@ -469,6 +469,17 @@ pub enum TopCommand {
         #[command(subcommand)]
         command: ChatCommand,
     },
+    /// Update cagents to its newest release.
+    #[command(
+        after_help = "Your chats, agents and terminals carry on. Windows close and open again. If the new version doesn't start, the one you have comes back."
+    )]
+    Update {
+        /// Update to this release instead of the newest.
+        version: Option<String>,
+        /// Go back to the version you had before.
+        #[arg(long, conflicts_with = "version")]
+        back: bool,
+    },
     /// Manage the background service, which keeps chats and terminals running.
     Daemon {
         #[command(subcommand)]
