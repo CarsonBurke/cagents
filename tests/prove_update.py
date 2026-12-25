@@ -17,7 +17,9 @@ import struct
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -56,6 +58,15 @@ class Route(unittest.TestCase):
             for values in ([folder], [f"a={folder}", f"a={folder}"], [f"a={folder}/nowhere"]):
                 with self.assertRaises(ValueError):
                     proof.parse_versions(values)
+
+
+class Environment(unittest.TestCase):
+    def test_a_service_that_is_asked_to_update_has_its_supervisor(self):
+        for way, expected in (("update", {}), ("kill", {"CAGENTS_DAEMON_SUPERVISOR": "off"})):
+            run = object.__new__(proof.Proof)
+            run.options = SimpleNamespace(way=way)
+            with patch.object(proof.torture.TortureRun, "env", return_value={"CAGENTS_DAEMON_SUPERVISOR": "off"}):
+                self.assertEqual(run.env(), expected)
 
 
 class Past(unittest.TestCase):

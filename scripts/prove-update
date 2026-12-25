@@ -597,6 +597,13 @@ class Proof(torture.TortureRun):
     def daemon_programs(self):
         return {(path / "cagentsd").resolve() for path in self.versions.values()}
 
+    def env(self, extra=None):
+        result = super().env(extra)
+        if self.options.way == "update":
+            # The supervisor is what replaces a service that runs.
+            del result["CAGENTS_DAEMON_SUPERVISOR"]
+        return result
+
     def hold_turns(self, kill_index):
         """Give every chat a turn that is still going when the service changes."""
         # Each step starts a program, so many chats take few and long ones.
@@ -950,7 +957,8 @@ class InstalledProof(Proof):
 
     def env(self, extra=None):
         result = super().env()
-        del result["CAGENTS_DEVELOPMENT_INSTANCE"]
+        for name in ("CAGENTS_DEVELOPMENT_INSTANCE", "CAGENTS_DAEMON_SUPERVISOR"):
+            result.pop(name, None)
         result.update({
             "XDG_CONFIG_HOME": str(self.home / ".config"),
             "XDG_CACHE_HOME": str(self.home / ".cache"),
