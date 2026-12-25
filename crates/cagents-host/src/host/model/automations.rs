@@ -3914,9 +3914,8 @@ fn accept_firing(
     let instructions = match followed {
         Some(choice) => match command_instructions(tx, choice, &launch.target.directory)? {
             Ok(now)
-                if firing
-                    .agreed_command
-                    .is_some_and(|agreed| agreed != now.revision) =>
+                if matches!(firing.trigger, crate::automations::Trigger::Manual { .. })
+                    && firing.agreed_command != Some(now.revision) =>
             {
                 let why = format!(
                     "The saved command \"{}\" was changed while this run waited to start, so it didn't. Read what it says now, then run it again.",
