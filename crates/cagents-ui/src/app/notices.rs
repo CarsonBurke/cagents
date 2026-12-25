@@ -155,8 +155,8 @@ pub(super) enum NoticeKey {
     /// Sending a pasted image or dropped files to a terminal's device: one
     /// key per transfer, so the first to finish withdraws only its own.
     TerminalTransfer(uuid::Uuid),
-    /// Creating a pull request: one key per submission, so the first to be
-    /// answered withdraws only its own.
+    /// Creating a pull request, and publishing its branch first: one key per
+    /// submission, so the first to be answered withdraws only its own.
     PullRequestCreation(uuid::Uuid),
     /// An incoming shared change held behind this editor's unsaved work.
     SharedEditorChange(CardId),
