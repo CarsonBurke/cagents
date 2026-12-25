@@ -1095,6 +1095,12 @@ pub trait Adapter: Send {
     fn compaction_pending(&self) -> bool {
         false
     }
+    /// The provider has yet to answer a stop that can still reach a turn it
+    /// began by itself. What is sent meanwhile could join that turn and end
+    /// with it, so it waits.
+    fn stop_unconfirmed(&self) -> bool {
+        false
+    }
     /// Whether the provider says it is compacting the conversation now, by
     /// itself or when asked to: the snapshot's `compacting`, which tells the
     /// reader why what the turn is to take in waits. Read after each step,

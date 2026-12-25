@@ -223,6 +223,12 @@ impl Adapter for Codex {
                 .any(|pending| matches!(pending, Pending::Compact))
     }
 
+    fn stop_unconfirmed(&self) -> bool {
+        self.pending
+            .values()
+            .any(|pending| matches!(pending, Pending::GoalStop { .. }))
+    }
+
     fn compacting(&self) -> bool {
         self.compaction_item.as_ref().is_some_and(|(turn, _)| {
             self.activity.is_busy() && self.turn_boundary.current() == Some(turn)
@@ -430,6 +436,8 @@ impl Adapter for Codex {
             }
             operation @ (Command::RemoveQueued { .. } | Command::StartQueued { .. }) => {
                 if !self.queue_available || !self.direct_input { return Err("Codex queue controls are unavailable".into()); }
+                // It would join the turn that the stop can still interrupt.
+                if matches!(operation, Command::StartQueued { .. }) && self.stop_unconfirmed() { return Err(STILL_STOPPING.into()); }
                 let (method, id, pending) = match operation {
                     Command::RemoveQueued { id } => ("thread/queue/delete", id.clone(), Pending::QueueDelete(id)),
                     Command::StartQueued { id } => ("thread/queue/start", id, Pending::QueueStart),
@@ -592,6 +600,8 @@ impl Adapter for Codex {
     }
 }
 
+const STILL_STOPPING: &str = "Codex is still stopping. Try again in a moment.";
+
 impl Codex {
     fn send_prompt(
         &mut self,
@@ -609,6 +619,15 @@ impl Codex {
             PromptMode::Send if self.activity.is_busy() => {
                 return Err("A Codex turn is active; explicitly steer or queue instead".into());
             }
+            // The goal can have begun another turn, which the stop then
+            // interrupts together with any message Codex added to it. In the
+            // queue it waits for that.
+            PromptMode::Steer | PromptMode::Queue
+                if self.stop_unconfirmed() && self.queue_available =>
+            {
+                PromptMode::Queue
+            }
+            _ if self.stop_unconfirmed() => return Err(STILL_STOPPING.into()),
             // Written for a turn that has just ended, it starts the next one.
             PromptMode::Steer if !self.activity.is_busy() => PromptMode::Send,
             // Codex has yet to name the turn a steered message must target.

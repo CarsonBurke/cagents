@@ -470,12 +470,14 @@ impl Codex {
             Some(error) => step.events.push(not_paused(reason(error))),
         }
         if !self.activity.is_busy() {
-            if interrupted.is_some() {
+            self.read_stopped_queue(step);
+            if interrupted.is_some()
+                && let Some(stopped) = &self.stopped
+                && stopped.written.is_empty()
+            {
                 // The turn ended before the stop reached it, and Codex goes on
                 // to its queue.
                 self.stopped = None;
-            } else {
-                self.read_stopped_queue(step);
             }
         }
         Ok(())
