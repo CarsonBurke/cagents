@@ -7,6 +7,7 @@ import json
 import os
 import pty
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -112,10 +113,6 @@ class PruneWorktreesTest(unittest.TestCase):
         git(self.repo, "checkout", "main")
         git(self.repo, "merge", "--no-ff", "-m", "merge chore", "chore/merged-only")
         git(self.repo, "push", "origin", "main")
-        # Stale admin entry (directory manually deleted)
-        vanished_wt = self.add_worktree("vanished", "--detach", "HEAD~1")
-        shutil.rmtree(vanished_wt)
-
         # Default min-age-seconds keeps freshly created worktrees as "recent"
         default_dry = run_prune(self.repo, "--json")
         self.assertEqual(default_dry.returncode, 0, default_dry.stderr)
@@ -155,7 +152,6 @@ class PruneWorktreesTest(unittest.TestCase):
         self.assertEqual(wt_by_path[str(evidence_wt)], ("keep", "reserved"))
         self.assertEqual(wt_by_path[str(install_wt)], ("keep", "reserved"))
         self.assertEqual(wt_by_path[str(kept_wt)], ("keep", "kept"))
-        self.assertEqual(len(plan["prunable_admin"]), 1)
 
         br_by_name = {entry["branch"]: (entry["action"], entry["reason"]) for entry in plan["branches"]}
         self.assertEqual(br_by_name["main"], ("keep", "protected"))
@@ -171,7 +167,7 @@ class PruneWorktreesTest(unittest.TestCase):
         self.assertTrue(merged_wt.exists())
         self.assertTrue(detached_wt.exists())
 
-        # Apply removes only eligible worktrees/branches and stale admin records
+        # Apply removes only eligible worktrees/branches
         applied = run_prune(
             self.repo,
             "--apply",
@@ -222,7 +218,6 @@ class PruneWorktreesTest(unittest.TestCase):
         second_plan = json.loads(second.stdout)
         self.assertEqual([w for w in second_plan["worktrees"] if w["action"] == "remove"], [])
         self.assertEqual([b for b in second_plan["branches"] if b["action"] == "delete"], [])
-        self.assertEqual(second_plan["prunable_admin"], [])
 
     def merged_worktree(self, name: str) -> Path:
         """A worktree whose one commit is on main, which has moved on since."""
@@ -538,11 +533,53 @@ class PruneWorktreesTest(unittest.TestCase):
 
         return script_loader.load_script("prune_worktrees_mod", SCRIPT)
 
+    def test_the_record_of_a_missing_worktree_stays_with_what_was_staged_there(self) -> None:
+        removed, theirs, locked, bare = (self.merged_worktree(name) for name in ("done", "it's", "locked", "bare"))
+        (theirs / "staged.txt").write_text("the only copy\n")
+        git(theirs, "add", "staged.txt")
+        # As a Git told not to quote such characters gives them.
+        git(self.repo, "config", "core.quotePath", "false")
+        git(self.repo, "worktree", "lock", "--reason", "the disk is\u2028away\u009b2J", str(locked))
+        shutil.rmtree(theirs)
+        shutil.rmtree(locked)
+        (bare / ".git").unlink()
+        for apply in ([], ["--apply"]):
+            result = run_prune(self.repo, *apply, "--min-age-seconds", "0")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f"Keep worktree: {theirs} (feat/it's) [its folder is gone; "
+                          f"`git worktree remove --force {shlex.quote(str(theirs))}` drops", result.stdout)
+            self.assertIn("[its folder is gone and it is locked: the disk is?away?2J]\n", result.stdout)
+            self.assertIn("[its .git file is gone; `git worktree repair` makes it again]", result.stdout)
+        self.assertFalse(removed.exists())
+        self.assertIn("staged.txt", git(self.repo, "--git-dir", str(self.repo / ".git/worktrees/it's"),
+                                        "ls-files").stdout)
+        self.assertIn("feat/it's", git(self.repo, "branch", "--list", "feat/it's").stdout)
+        # Each command named does what it says.
+        reasons = {item["path"]: item["reason"] for item in json.loads(run_prune(self.repo, "--json").stdout)["worktrees"]}
+        for path in (theirs, bare):
+            subprocess.run(reasons[str(path)].split("`")[1], shell=True, cwd=self.repo, check=True, capture_output=True)
+        listed = git(self.repo, "worktree", "list", "--porcelain").stdout
+        self.assertNotIn(str(theirs), listed)
+        self.assertIn(str(locked), listed)
+        self.assertTrue((bare / ".git").exists())
+
+    def test_a_worktree_deleted_by_hand_after_planning_is_not_called_removed(self) -> None:
+        mod = self.script()
+        path = self.merged_worktree("late")
+        worktrees, branches = mod.plan_prune(
+            repo=self.repo, base_ref="origin/main", cwd=self.repo, keep_paths=set(), keep_branches=set(),
+            include_gone=False, min_age_seconds=0, process_cwds=set(),
+        )
+        shutil.rmtree(path)
+        [refused] = mod.apply_prune(self.repo, worktrees, branches, base_ref="origin/main")
+        self.assertIn(f"kept worktree {path}: its folder is gone; ", refused)
+        self.assertIn("feat/late", git(self.repo, "branch", "--list", "feat/late").stdout)
+
     def test_apply_refuses_if_an_ignored_file_appears_after_planning(self) -> None:
         mod = self.script()
         self.ignore(".env")
         path = self.merged_worktree("late")
-        worktrees, branches, prunable_admin = mod.plan_prune(
+        worktrees, branches = mod.plan_prune(
             repo=self.repo,
             base_ref="origin/main",
             cwd=self.repo,
@@ -554,7 +591,7 @@ class PruneWorktreesTest(unittest.TestCase):
         )
         self.assertEqual([item.path for item in worktrees if item.action == "remove"], [str(path)])
         (path / ".env").write_text("TOKEN=1\n")
-        refused = mod.apply_prune(self.repo, worktrees, branches, prunable_admin, base_ref="origin/main")
+        refused = mod.apply_prune(self.repo, worktrees, branches, base_ref="origin/main")
         reason = "changed after planning: ignored files (.env)"
         self.assertEqual(refused, [f"kept worktree {path}: {reason}"])
         self.assertIn((str(path), "keep", reason), [(item.path, item.action, item.reason) for item in worktrees])
@@ -687,7 +724,7 @@ exec {shutil.which("git")} "$@"
         git(self.repo, "merge", "--ff-only", "feat/toctou")
         git(self.repo, "push", "origin", "main")
 
-        worktrees, branches, prunable_admin = mod.plan_prune(
+        worktrees, branches = mod.plan_prune(
             repo=self.repo,
             base_ref="origin/main",
             cwd=self.repo,
@@ -702,7 +739,7 @@ exec {shutil.which("git")} "$@"
         git(wt, "add", "new-work.txt")
         git(wt, "commit", "-m", "concurrent commit")
 
-        refused = mod.apply_prune(self.repo, worktrees, branches, prunable_admin, base_ref="origin/main")
+        refused = mod.apply_prune(self.repo, worktrees, branches, base_ref="origin/main")
         self.assertEqual(refused, [f"kept worktree {wt}: HEAD moved after planning"])
         self.assertTrue(wt.exists())
 
