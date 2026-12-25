@@ -16,6 +16,7 @@ asks for the newest finished runs, at most once an INTERVAL, and keeps in
   found            each thing that failed, by what makes it the same in another
                    run, with what `remark` says of it
   recovery         what to say of the run that passed
+  idle             the newest run of a daily workflow that no machine took
 
 A cancelled run, or one GitHub replaced with a newer one, says nothing. Each run
 is of the whole workflow, so one pass clears all that failed. Some workflows run
@@ -38,8 +39,10 @@ that go on, with what their failed jobs `said` so far. That stands beside what
 WORKFLOWS last said until the run or a later one is judged, and clears nothing.
 
 GitHub starts some workflows by itself each day, or leaves one out without a word.
-`read` starts one that is an hour late. `daily` has the last time each was due that
-its run `came` for, and when starting one was last `tried`.
+`read` starts one that is an hour late. One that GitHub gave up on, as it had no
+machine for it, says nothing of main either, and is started again an hour later.
+`daily` has the last time each was due that its run `came` for, when starting one was
+last `tried`, and the newest that was `idle`.
 
 One request lists every workflow's runs, conditionally, so that an unchanged
 answer costs no quota. Only a failed run is asked for its jobs and their logs,
@@ -77,6 +80,8 @@ EVENTS = {RUST: ("push", "workflow_run"),
           ".github/workflows/pages.yml": ("push", "workflow_dispatch"),
           ".github/workflows/script-contracts-daily.yml": ("schedule", "workflow_dispatch"),
           ".github/workflows/macos.yml": ("schedule", "workflow_dispatch")}
+# Those that GitHub is to start each day, and `read` where it hasn't.
+DAILIES = [path for path, events in EVENTS.items() if "schedule" in events]
 # As rust.yml titles a run that one started: the commit it checked, and whether only some lanes compile there.
 RUN_TITLE = re.compile(r"Rust at ([0-9a-f]{40})(, where it compiles)?")
 # The steps of its jobs that fail for the code, when no log says why.
@@ -512,13 +517,22 @@ def failure(checkout, repository, run, jobs, before, logs):
     return entry
 
 
+def untaken(jobs):
+    """Whether GitHub found no machine for one of a run's JOBS, which it then cancels, and none failed."""
+    return (any(job["conclusion"] == "cancelled" and not job.get("steps") for job in jobs)
+            and not any(job["conclusion"] in FAILED for job in jobs))
+
+
 def judge(checkout, repository, run, before, logs):
     """What to keep of RUN, the newest that passed or failed, after what BEFORE says of its workflow."""
     entry = {"number": run["run_number"], "attempt": run["run_attempt"], "passed": before.get("passed")}
     if run["conclusion"] == "success":
         return entry | {"passed": run["head_sha"], "detail": None,
                         "recovery": f"GitHub's {link_to(run)} passed at `{run['head_sha']}`."}
-    return entry | failure(checkout, repository, run, fetch(jobs_of(repository, run))["jobs"], before, logs)
+    jobs = fetch(jobs_of(repository, run))["jobs"]
+    if run["path"] in DAILIES and untaken(jobs):
+        return {"detail": None, "recovery": ""} | before | entry | {"idle": run["run_number"]}
+    return entry | failure(checkout, repository, run, jobs, before, logs)
 
 
 def tested(run):
@@ -590,14 +604,15 @@ def due(repository, runs, path, said):
     """Those of the RUNS of main's workflow at PATH to judge after what is SAID of it, oldest first,
     and those that have to wait. The newest that passed or failed says it all, unless it tested only
     the lanes that compile. Then it takes each such run since the newest that tested every lane, and
-    one waits for any before it that is yet to say how the others do."""
+    one waits for any before it that is yet to say how the others do. It takes each daily one too,
+    as there may have been no machine for the newest."""
     found, waiting, behind = [], [], False
     for run in sorted(on_main(repository, runs, path), key=lambda run: run["run_number"]):
         if run["status"] != "completed":
             behind = behind or not run.get("partly")
         elif run["conclusion"] in ("success", *FAILED):
             if not run.get("partly"):
-                found, waiting, behind = [], [], False
+                found, waiting, behind = found if path in DAILIES else [], [], False
             (waiting if behind else found).append(run)
     return [run for run in found if later(run, said)], waiting
 
@@ -714,16 +729,18 @@ def standing(known, noted):
     return stands
 
 
-def created_since(repository, runs, path, moment):
-    """Whether one of RUNS is of main's own workflow at PATH, and from MOMENT or later."""
-    return any(calendar.timegm(time.strptime(run["created_at"], "%Y-%m-%dT%H:%M:%SZ")) >= moment for run in on_main(repository, runs, path))
+def created_since(repository, runs, path, moment, idle):
+    """Whether one of RUNS is of main's own workflow at PATH, from MOMENT or later, and newer than its run IDLE."""
+    return any(run["run_number"] > idle and calendar.timegm(time.strptime(run["created_at"], "%Y-%m-%dT%H:%M:%SZ")) >= moment
+               for run in on_main(repository, runs, path))
 
 
-def start_missed(checkout, repository, runs, daily, keep):
-    """Starts each of main's daily workflows that GitHub hasn't LATE after its time, calling KEEP
-    before it asks for anything. DAILY is what is known of their runs, and RUNS main's newest ones."""
+def start_missed(checkout, repository, runs, known, daily, keep):
+    """Starts each of main's daily workflows that GitHub hasn't LATE after its time, or whose run no
+    machine took, calling KEEP before it asks for anything. DAILY is what is known of their runs,
+    beside what KNOWN says of each workflow, and RUNS main's newest ones."""
     now = int(time.time())
-    for path in [path for path, events in EVENTS.items() if "schedule" in events]:
+    for path in DAILIES:
         workflow = subprocess.run(["git", "-C", str(checkout), "show", f"origin/main:{path}"],
                                   capture_output=True, text=True, errors="replace").stdout
         if not (at := DAILY.search(workflow)):
@@ -731,10 +748,13 @@ def start_missed(checkout, repository, runs, daily, keep):
         # The last time it was due, unless that is less than LATE ago.
         due_at = now - LATE - (now - LATE - (int(at[2]) * 60 + int(at[1])) * 60) % DAY
         said = daily.setdefault(path, {})
+        if (idle := known.get(path, {}).get("idle", 0)) > said.get("idle", 0):
+            # Another right away would find no machine either.
+            said.update(came=None, idle=idle, tried=now)
         # Not one due earlier or later: a clock that was ahead may have saved a time that has yet to come.
         if said.get("came") == due_at:
             continue
-        if not created_since(repository, runs, path, due_at):
+        if not created_since(repository, runs, path, due_at, said.get("idle", 0)):
             if now < said.get("tried", 0) + LATE <= now + LONGEST_WAIT:
                 continue
             said["tried"] = now
@@ -742,7 +762,7 @@ def start_missed(checkout, repository, runs, daily, keep):
             workflow = f"repos/{repository}/actions/workflows/{path.rpartition('/')[2]}"
             try:
                 # Its last run may have left the list of main's newest.
-                if not created_since(repository, fetch(f"{workflow}/runs?branch=main&per_page=20")["workflow_runs"], path, due_at):
+                if not created_since(repository, fetch(f"{workflow}/runs?branch=main&per_page=20")["workflow_runs"], path, due_at, said.get("idle", 0)):
                     status, _, body = ask(f"{workflow}/dispatches", "--method", "POST", "-f", "ref=main")
                     if status != 204:
                         raise Refused(f"HTTP {status} {body[:LINE_CHARACTERS]}")
@@ -840,7 +860,7 @@ def read(checkout, directory, repository, not_before=0):
         state.pop("error", None)
         keep()
         read_under_way(checkout, repository, known, under_way, keep)
-        start_missed(checkout, repository, runs, state.setdefault("daily", {}), keep)
+        start_missed(checkout, repository, runs, known, state.setdefault("daily", {}), keep)
         keep()
     except Refused as error:
         state["again"] = max(state["again"], error.retry_at)
