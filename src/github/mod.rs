@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use crate::repository::CancellationToken;
+use crate::process::{CancellationToken, ProcessExecutor};
 
 pub use cagents_repository::github::*;
 
@@ -33,7 +33,17 @@ pub mod review_requests {
     }
 }
 
+/// The repository `worktree` pushes `branch` to.
 pub fn worktree_head_repository(
+    worktree: &Path,
+    branch: &str,
+    cancellation: &CancellationToken,
+) -> Option<GitHubRepoKey> {
+    pushed_repository(&GitHubService::system("gh"), worktree, branch, cancellation)
+}
+
+fn pushed_repository<E: ProcessExecutor>(
+    gh: &GitHubService<E>,
     worktree: &Path,
     branch: &str,
     cancellation: &CancellationToken,
@@ -42,16 +52,34 @@ pub fn worktree_head_repository(
     let remote = crate::repository::RepositoryService::system("git")
         .branch_remote(worktree, &branch, cancellation)
         .ok()??;
-    remote
-        .push_url
-        .as_deref()
-        .or(remote.fetch_url.as_deref())
-        .and_then(remote_repository_key)
+    let url = remote.push_url.as_deref().or(remote.fetch_url.as_deref())?;
+    gh.remote_repository(worktree, url, cancellation)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::process::{CommandSpec, ProcessFailure, ProcessOutput};
+
+    /// An SSH configuration in which every host is an alias of GitHub's.
+    struct Aliased;
+
+    impl ProcessExecutor for Aliased {
+        fn execute(
+            &self,
+            command: &CommandSpec,
+            _: &CancellationToken,
+        ) -> Result<ProcessOutput, ProcessFailure> {
+            assert_eq!(command.program.as_os_str(), "ssh");
+            Ok(ProcessOutput {
+                success: true,
+                exit_code: Some(0),
+                signal: None,
+                stdout: b"hostname github.com\n".to_vec(),
+                stderr: Vec::new(),
+            })
+        }
+    }
 
     #[test]
     fn local_head_identity_uses_git_configuration_and_push_url() {
@@ -98,6 +126,19 @@ mod tests {
             .unwrap();
         assert_eq!(key.owner, "ActualPublisher");
         assert_eq!(key.name, "example-project");
+        // Its pull requests are GitHub's, however SSH is told to get there.
+        git(&[
+            "config",
+            "remote.origin.pushurl",
+            "git@github-work:ActualPublisher/example-project.git",
+        ]);
+        let aliased = pushed_repository(
+            &GitHubService::new("gh", std::sync::Arc::new(Aliased)),
+            temp.path(),
+            "Feature/Case",
+            &CancellationToken::new(),
+        );
+        assert_eq!(aliased, Some(key));
         git(&["config", "branch.Feature/Case.pushRemote", "unknown"]);
         assert!(
             worktree_head_repository(temp.path(), "Feature/Case", &CancellationToken::new())

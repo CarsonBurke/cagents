@@ -82,6 +82,8 @@ impl Cagents {
             // saved ones it couldn't be asked about.
             self.release_owed_terminals(),
             self.recheck_unavailable_saved_terminals(),
+            // The closed chats it couldn't be asked to stop.
+            self.resume_stopping_chats_on(crate::device::DeviceKey::Primary),
         ])
     }
 
@@ -419,6 +421,7 @@ impl Cagents {
                 rows.push(notice_detail(format!(
                     "What their agents are doing stops, with any subagents and commands. You can resume a chat afterwards if its agent saved it. Files and drafts on {device} are kept."
                 )));
+                rows.push(notice_detail(GOES_ON));
             }
             rows.push(notice_detail(forced_stop(&state.health)));
             rows
@@ -428,6 +431,7 @@ impl Cagents {
                 notice_body(
                     "Its chats and terminals close, and what their agents are doing stops, with any subagents and commands. You can resume a chat afterwards if its agent saved it. Files and drafts are kept.",
                 ),
+                notice_detail(GOES_ON),
                 notice_detail(forced_stop(&state.health)),
             ]
         };
@@ -589,6 +593,10 @@ fn forced_stop(health: &daemon_health::State) -> &'static str {
 fn nothing_runs(review: &Review) -> bool {
     review.sessions == Some(0) && review.background_subagents == Some(0)
 }
+
+/// What a restart may not end for good, which the dialog says beside what it
+/// stops.
+const GOES_ON: &str = "Agents given a task by another agent, the command line or a phone may go on by themselves afterwards.";
 
 /// What restarting `device`'s daemon stops, as that device counted it. Its
 /// daemon also hosts work this window doesn't show, so an unknown count says
@@ -1942,6 +1950,7 @@ mod tests {
         for expected in [
             "Restart the background service on build-host?",
             stops.as_str(),
+            GOES_ON,
         ] {
             assert!(
                 dialog.iter().any(|text| text == expected),

@@ -700,6 +700,86 @@ fn feedback_failure_is_retryable_with_one_anchored_timeline_event() {
     assert_eq!(events.last(), Some(&receipt.event));
 }
 
+/// The person's own feedback is nothing new to them, though they leave the page
+/// before it reads again. A commit they haven't looked at is, and so is
+/// feedback that didn't arrive.
+#[test]
+fn own_feedback_leaves_a_candidate_as_seen_as_it_was() {
+    let (_temp, host, _repo, worktree) = fixture();
+    let handle = host.services().candidates().unwrap();
+    let message = MessageId::from_uuid(Uuid::new_v4());
+    let sent = FeedbackDelivery::Sent { message };
+    let agent = crate::model::AgentId::new();
+    let started = FeedbackDelivery::Started {
+        agent,
+        session: None,
+    };
+    let unstarted = FeedbackDelivery::FailedToStart {
+        agent,
+        reason: "no agent".into(),
+    };
+    let failed = FeedbackDelivery::Failed("stopped".into());
+    // Whether it was seen before, whether a commit lands during the delivery,
+    // how that ends, and whether it is seen after each step.
+    for (viewed, commit, delivery, begun, finished) in [
+        (true, false, sent.clone(), true, true),
+        (true, false, started, true, true),
+        (true, false, failed, true, false),
+        (true, false, unstarted, true, false),
+        (true, true, sent.clone(), true, false),
+        (false, false, sent, false, false),
+    ] {
+        let id = Uuid::new_v4();
+        let created = create(&host, id, &worktree);
+        if viewed {
+            send(
+                &host,
+                Request::MarkViewed {
+                    id,
+                    through_ms: created.updated_ms,
+                },
+            );
+        }
+        let seen = || {
+            let candidate = handle.store().candidate(id).unwrap();
+            candidate
+                .last_viewed_ms
+                .is_some_and(|viewed| viewed >= candidate.updated_ms)
+        };
+        let feedback_id = Uuid::new_v4();
+        let event = handle
+            .store()
+            .begin_feedback(
+                id,
+                feedback_id,
+                EventKind::Feedback {
+                    id: feedback_id,
+                    feedback: Feedback::Comment("Add a test".into()),
+                    destination: FeedbackDestination::Author,
+                    delivery: FeedbackDelivery::Pending,
+                },
+            )
+            .unwrap();
+        assert_eq!(seen(), begun, "{delivery:?}");
+        if commit {
+            let tips = handle.store().branch_tips(id).unwrap();
+            let observed = git::Observation {
+                head: "a".repeat(40),
+                base: "b".repeat(40),
+                commits: vec!["a".repeat(40)],
+                diff_stat: None,
+            };
+            let recorded = handle.store().observe(id, tips.as_ref(), observed);
+            assert!(recorded.unwrap());
+        }
+        handle
+            .store()
+            .finish_feedback(id, event, delivery.clone())
+            .unwrap();
+        assert_eq!(seen(), finished, "{delivery:?}, commit: {commit}");
+    }
+}
+
 fn install_execution_registry(host: &SharedHost, path: &Path) {
     host.services()
         .set_execution_registry(Some(Arc::new(Mutex::new(Registry::at(path).unwrap()))));
