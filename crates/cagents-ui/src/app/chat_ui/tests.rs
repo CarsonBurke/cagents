@@ -8324,7 +8324,7 @@ fn typing_for_a_lost_pane_does_nothing_to_the_candidates_in_its_place() {
             KeyPress::character("a"),
             KeyPress::character("c"),
             KeyPress::character("t"),
-            KeyPress::named(Named::Space),
+            KeyPress::character(" "),
             KeyPress::named(Named::Enter),
         ] {
             if on_tab {

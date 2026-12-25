@@ -4,6 +4,7 @@ use super::*;
 use crate::github::{
     PullRequestConversation, PullRequestReviewThread, ReviewEvent, SubmitReviewRequest,
 };
+use crate::repository_widget::CommentRoom;
 use cosmic::iced::widget::{markdown, text_editor};
 
 #[derive(Debug, Clone)]
@@ -36,6 +37,11 @@ pub enum Action {
     Undo,
     /// Goes to the comment being written.
     ShowComposer,
+    /// [`Self::ShowComposer`] on this file, for a comment that shows above
+    /// every file while the one open can't show it.
+    ShowComposerOn(RepoPath),
+    /// Puts the comment being written on the clipboard.
+    CopyComposer,
     /// Lets go of it, and offers the one before it.
     Forget,
     Save,
@@ -1335,12 +1341,19 @@ impl State {
                     composer.destination = place.clone();
                 }
                 self.discussion.composer = Some(composer);
-                return self.show_composer(place);
+                return self.show_composer(place, None);
             }
             Action::ShowComposer => {
                 let place =
                     (self.discussion.composer.as_ref()).and_then(|composer| self.place(composer));
-                return self.show_composer(place);
+                return self.show_composer(place, None);
+            }
+            Action::ShowComposerOn(path) => return self.show_composer(None, Some(path)),
+            Action::CopyComposer => {
+                return self
+                    .discussion
+                    .composer_text()
+                    .map_or_else(ActionTask::none, iced::clipboard::write);
             }
             Action::Forget => drop(self.discussion.cancelled.pop()),
             Action::OpenLink(raw) => {
@@ -1383,7 +1396,10 @@ impl State {
                                 "Found its line in the latest changes. Check it before posting."
                                     .into(),
                             );
-                            return self.update_discussion(Action::ShowComposer);
+                            // The person may be typing elsewhere by now.
+                            let place = (self.discussion.composer.as_ref())
+                                .and_then(|composer| self.place(composer));
+                            self.bring_composer(place, None);
                         }
                     }
                     Err(error) => self.notice = Some(error),
@@ -2237,20 +2253,32 @@ impl State {
         )
     }
 
-    /// Goes to the comment being written, which is at `place`. In another file
-    /// than the one open it isn't there until that file's changes are read, so
-    /// the keyboard follows then.
-    fn show_composer(&mut self, place: Option<Destination>) -> ActionTask {
-        let Some(composer) = &self.discussion.composer else {
+    /// Goes to the comment being written, which is at `place`, and gives it the
+    /// keyboard. In another file than the one open it isn't there until that
+    /// file's changes are read, so the keyboard follows then.
+    fn show_composer(&mut self, place: Option<Destination>, on: Option<RepoPath>) -> ActionTask {
+        if self.discussion.composer.is_none() {
             return ActionTask::none();
+        }
+        self.bring_composer(place, on);
+        let waits = self.discussion.focus_waits;
+        let focus = self.focus_composer();
+        self.discussion.focus_waits = waits;
+        focus
+    }
+
+    /// Brings the comment being written, which is at `place`, on screen, on
+    /// the file `on` if one is given. It gets the keyboard once the changes it
+    /// is on are read, if no other control has it.
+    fn bring_composer(&mut self, place: Option<Destination>, on: Option<RepoPath>) {
+        let Some(composer) = &self.discussion.composer else {
+            return;
         };
-        let reveal = match (&composer.destination, place) {
-            // Above the diff, until its line is found again.
-            (Destination::Line(_) | Destination::File(_), _) if self.composer_stale(composer) => {
-                Some(Effect::RevealFileDiscussion)
-            }
-            (_, Some(Destination::File(_))) => Some(Effect::RevealFileDiscussion),
-            (_, Some(Destination::Line(anchor))) => {
+        let adrift = self.adrift(composer);
+        let reveal = match place {
+            _ if adrift => Some(Effect::RevealFileDiscussion),
+            Some(Destination::File(_)) => Some(Effect::RevealFileDiscussion),
+            Some(Destination::Line(anchor)) => {
                 u32::try_from(anchor.line)
                     .ok()
                     .map(|line| Effect::RevealLineDiscussion {
@@ -2260,21 +2288,28 @@ impl State {
             }
             _ => None,
         };
-        let path = match self.draft_path() {
-            // Any file shows a comment whose own is gone.
-            Some(path) if !self.lists(path) => match &self.selected {
-                Some(_) => None,
-                None => self.files.first().map(|file| file.entry.path.clone()),
-            },
-            path => path.and_then(|path| RepoPath::parse(path).ok()),
+        let own = self
+            .draft_path()
+            .filter(|path| self.lists(path))
+            .and_then(|path| RepoPath::parse(path).ok());
+        // Any file shows a comment whose own is gone.
+        let any = || match &self.selected {
+            Some(selected) => Some(selected.clone()),
+            None => (self.files.first())
+                .filter(|_| adrift)
+                .map(|file| file.entry.path.clone()),
         };
-        if let Some(path) = path.filter(|path| self.selected.as_ref() != Some(path)) {
+        // A file that waits to be compared opens now that it is asked for, or
+        // this would scroll in the changes still on screen.
+        let opens = |path: &RepoPath| self.opening_waits || self.selected.as_ref() != Some(path);
+        if let Some(path) = on.or(own).or_else(any).filter(opens) {
             self.select_file(path);
         }
         self.effects.extend(reveal);
-        let focus = self.focus_composer();
+        if let Some(composer) = &mut self.discussion.composer {
+            composer.preview = false;
+        }
         self.discussion.focus_waits = true;
-        focus
     }
 
     /// Settles what waited for the changes `runtime` shows, to be called when
@@ -2443,15 +2478,80 @@ impl State {
     /// Where the words are that were left half written on another file. It
     /// comes and goes as files are chosen, so [`Self::file_list`] has it
     /// beneath the files; a shell that hides those shows it beneath the diff.
-    pub fn left_draft_notice(&self, modal_open: bool) -> Option<Element<'_, super::Action>> {
-        let path = self.left_draft()?;
-        let name = path.rsplit('/').next().unwrap_or(path);
-        let row = Self::notice_row(
-            format!("Your comment on {name} isn’t sent yet.").into(),
-            crate::ui_controls::button::quiet("Go to it")
-                .on_press_maybe((!modal_open).then(|| self.review_action(Action::ShowComposer))),
-        );
-        Some(crate::interaction::tooltip_above(row, path))
+    /// `room` is what the file open there leaves for them.
+    pub fn left_draft_notice(
+        &self,
+        modal_open: bool,
+        room: CommentRoom,
+    ) -> Option<Element<'_, super::Action>> {
+        let composer = self.discussion.composer.as_ref()?;
+        if !self.left_draft(room) {
+            return None;
+        }
+        let what = match composer.destination {
+            Destination::Reply(_) => "Your reply",
+            Destination::Edit(_) => "Your edited comment",
+            Destination::Line(_) | Destination::File(_) => "Your comment",
+        };
+        let path = self.draft_path();
+        let said = match path {
+            Some(path) => {
+                let name = path.rsplit('/').next().unwrap_or(path);
+                format!("{what} on {name} isn’t sent yet.")
+            }
+            None => format!("{what} isn’t sent yet."),
+        };
+        let control = |label: &'static str, action: Option<Action>| {
+            crate::ui_controls::button::quiet(label).on_press_maybe(
+                action
+                    .filter(|_| !modal_open)
+                    .map(|action| self.review_action(action)),
+            )
+        };
+        let ways_out: Element<'_, super::Action> = match self.way_to_draft(room) {
+            Some(way) => control("Go to it", Some(way)).into(),
+            // No file is left that can show it.
+            None => widget::row::with_children(vec![
+                control("Copy", Some(Action::CopyComposer)).into(),
+                control("Cancel", self.can_discard_draft().then_some(Action::Cancel)).into(),
+            ])
+            .spacing(space::XS)
+            .into(),
+        };
+        let row = Self::notice_row(said.into(), ways_out);
+        Some(match path {
+            Some(path) => crate::interaction::tooltip_above(row, path),
+            None => row,
+        })
+    }
+
+    /// What goes to the words [`Self::left_draft`] tells of: to their own file,
+    /// or past an open one that can't show them. `None` where no file can.
+    fn way_to_draft(&self, room: CommentRoom) -> Option<Action> {
+        let Some(selected) = self
+            .selected
+            .as_ref()
+            .filter(|_| room == CommentRoom::Failed)
+        else {
+            return (!self.files.is_empty()).then_some(Action::ShowComposer);
+        };
+        let elsewhere = self
+            .draft_path()
+            .is_some_and(|path| self.lists(path) && selected.as_path() != Path::new(path));
+        if elsewhere {
+            return Some(Action::ShowComposer);
+        }
+        let at = self
+            .files
+            .iter()
+            .position(|file| file.entry.path == *selected);
+        let (before, after) = self.files.split_at(at.map_or(0, |at| at + 1));
+        after
+            .iter()
+            .chain(before)
+            .map(|file| &file.entry.path)
+            .find(|path| *path != selected)
+            .map(|path| Action::ShowComposerOn(path.clone()))
     }
 }
 
@@ -2690,43 +2790,64 @@ impl State {
                 .chain(self.draft_path())
                 .map(str::to_owned)
                 .collect(),
-            everywhere: self.discussion.composer.as_ref().is_some_and(|composer| {
-                matches!(
-                    composer.destination,
-                    Destination::Line(_) | Destination::File(_)
-                ) && self.composer_stale(composer)
-            }),
+            everywhere: (self.discussion.composer.as_ref())
+                .is_some_and(|composer| self.adrift(composer)),
         }
     }
 
-    /// The file at `path` when words written on it wait to be sent. A comment
-    /// with nothing new in it has nothing to lose, and one that was sent waits
-    /// for GitHub, not for the reader.
-    pub(super) fn written_on(&self, path: Option<&Path>) -> Option<&str> {
+    /// The comment being written, when words in it wait to be sent. One with
+    /// nothing new in it has nothing to lose, and one that was sent waits for
+    /// GitHub, not for the reader.
+    fn written(&self) -> Option<&Composer> {
         let composer = self.discussion.composer.as_ref()?;
         let sent = self.discussion.sent == Some(cache::Sent::Composer) && !self.can_discard_draft();
-        self.draft_path()
-            .filter(|draft| path == Some(Path::new(draft)))
-            .filter(|_| !sent && self.is_written(composer))
+        (!sent && self.is_written(composer)).then_some(composer)
     }
 
-    /// The file other than the selected one that has words the reader can still
-    /// send. Those whose place moved are shown above every file.
-    fn left_draft(&self) -> Option<&str> {
-        let composer = self.discussion.composer.as_ref()?;
-        let path = self.written_on(self.draft_path().map(Path::new))?;
-        let anchored = matches!(
-            composer.destination,
-            Destination::Line(_) | Destination::File(_)
-        );
-        let shown = self
-            .selected
-            .as_ref()
-            .is_some_and(|selected| selected.as_path() == Path::new(path))
-            || (self.selected.is_some() && anchored && self.composer_stale(composer));
-        let reachable = self.lists(path)
-            || (anchored && self.composer_stale(composer) && !self.files.is_empty());
-        (reachable && !shown).then_some(path)
+    /// Whether the reader can still send words that aren't on what is open,
+    /// which leaves `room` for the ones shown above every file.
+    fn left_draft(&self, room: CommentRoom) -> bool {
+        let Some(composer) = self.written() else {
+            return false;
+        };
+        let Some(selected) = &self.selected else {
+            return self.adrift(composer) || self.draft_path().is_some_and(|path| self.lists(path));
+        };
+        if self.adrift(composer) {
+            return room != CommentRoom::Shown;
+        }
+        self.draft_path()
+            .is_some_and(|path| self.lists(path) && selected.as_path() != Path::new(path))
+    }
+
+    /// Whether `composer` has no place of its own in the changes any more, and
+    /// so shows above every file.
+    fn adrift(&self, composer: &Composer) -> bool {
+        match composer.destination {
+            Destination::Line(_) | Destination::File(_) => self.composer_stale(composer),
+            Destination::Reply(_) | Destination::Edit(_) => self.orphaned(composer),
+        }
+    }
+
+    /// Whether the discussion `composer` answers, or the comment it edits, is
+    /// gone from GitHub or on a file the pull request doesn't change.
+    fn orphaned(&self, composer: &Composer) -> bool {
+        let Some(conversation) = &self.discussion.conversation else {
+            return false;
+        };
+        let thread = match &composer.destination {
+            Destination::Reply(id) => self.thread(id),
+            Destination::Edit(id) => self.comment(id).map(|(thread, _)| thread),
+            Destination::Line(_) | Destination::File(_) => return false,
+        };
+        match thread {
+            Some(thread) => self.context.is_some() && !self.lists(&thread.path),
+            // What wasn't read isn't gone.
+            None => {
+                !conversation.threads_truncated
+                    && !conversation.threads.iter().any(|thread| thread.truncated)
+            }
+        }
     }
 
     /// Whether the pull request changes the file at `path`.
@@ -2798,12 +2919,16 @@ impl State {
                     }
             }
             Destination::File(file) => leading && (file == path || self.composer_stale(composer)),
-            Destination::Reply(id) => self
-                .threads_at(path, old, new, leading, bounds)
-                .any(|t| &t.id == id),
-            Destination::Edit(id) => self
-                .threads_at(path, old, new, leading, bounds)
-                .any(|t| t.comments.iter().any(|c| c.id.as_ref() == Some(id))),
+            Destination::Reply(id) => {
+                self.threads_at(path, old, new, leading, bounds)
+                    .any(|t| &t.id == id)
+                    || (leading && self.orphaned(composer))
+            }
+            Destination::Edit(id) => {
+                self.threads_at(path, old, new, leading, bounds)
+                    .any(|t| t.comments.iter().any(|c| c.id.as_ref() == Some(id)))
+                    || (leading && self.orphaned(composer))
+            }
         }
     }
 
@@ -3087,6 +3212,7 @@ impl State {
                 Destination::Edit(_) => "Edit pending comment".into(),
             };
             rows.push(design::heading(label).into());
+            let written = !composer.content.text().trim().is_empty();
             let stale = matches!(
                 composer.destination,
                 Destination::Line(_) | Destination::File(_)
@@ -3098,24 +3224,55 @@ impl State {
                         .zip(self.range.as_ref())
                         .is_none_or(|(a, b)| a.merge_base != b.merge_base)
             });
+            let copy = || {
+                crate::ui_controls::button::secondary("Copy")
+                    .on_press_maybe(written.then_some(Action::CopyComposer))
+            };
             if stale {
                 let (explanation, update) = moved_draft(&composer.destination);
                 rows.push(design::caption(explanation).into());
                 rows.push(
-                    crate::ui_controls::button::secondary(update)
-                        .on_press_maybe(enabled.then_some(Action::Reanchor))
-                        .into(),
+                    widget::row::with_children(vec![
+                        crate::ui_controls::button::secondary(update)
+                            .on_press_maybe(enabled.then_some(Action::Reanchor))
+                            .into(),
+                        copy().into(),
+                    ])
+                    .spacing(space::S)
+                    .wrap()
+                    .into(),
                 );
             }
+            // GitHub still takes a reply on a file that isn't changed.
+            let orphaned = self.orphaned(composer);
+            let gone = orphaned && self.draft_path().is_none();
+            if orphaned {
+                rows.push(
+                    design::caption(match (self.draft_path(), &composer.destination) {
+                        (Some(path), _) => {
+                            format!("This is on {path}, which isn’t in the latest changes.")
+                        }
+                        (None, Destination::Edit(_)) => {
+                            "This comment is gone from GitHub, so your edit can’t be saved. Copy it before you cancel it.".into()
+                        }
+                        (None, _) => {
+                            "The discussion this answers is gone from GitHub, so it can’t be sent. Copy it before you cancel it.".into()
+                        }
+                    })
+                    .wrapping(iced::widget::text::Wrapping::Word)
+                    .into(),
+                );
+                rows.push(copy().into());
+            }
             let editing = matches!(composer.destination, Destination::Edit(_));
-            let written = !composer.content.text().trim().is_empty();
             let commit = if editing || has_pending_review {
                 Action::Save
             } else {
                 Action::SaveNow
             };
-            let commit = (enabled && !stale && (editing || !pending_on_old_head) && written)
-                .then_some(commit);
+            let commit =
+                (enabled && !stale && !gone && (editing || !pending_on_old_head) && written)
+                    .then_some(commit);
             if composer.preview {
                 rows.push(
                     crate::code_fence::view(
@@ -3177,13 +3334,15 @@ impl State {
                     self.read_only_reason(
                         crate::ui_controls::button::secondary("Add to review")
                             .instead("Comment now", has_pending_review)
-                            .on_press_maybe((enabled && !stale && !editing && written).then_some(
-                                if has_pending_review {
-                                    Action::SaveNow
-                                } else {
-                                    Action::Save
-                                },
-                            )),
+                            .on_press_maybe(
+                                (enabled && !stale && !gone && !editing && written).then_some(
+                                    if has_pending_review {
+                                        Action::SaveNow
+                                    } else {
+                                        Action::Save
+                                    },
+                                ),
+                            ),
                     ),
                     // Local to the draft, so live through a background
                     // refresh, as typing is; only a write in flight holds them.
