@@ -388,7 +388,7 @@ fn a_shortcut_is_held_to_the_gates_of_the_message_it_stands_for() {
         assert_eq!(
             app.notices
                 .entries
-                .last()
+                .back()
                 .map(|entry| entry.notice.message.as_str()),
             Some("Wait for the files to be changed, then try again.")
         );
