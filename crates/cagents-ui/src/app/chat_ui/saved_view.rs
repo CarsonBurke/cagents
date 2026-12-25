@@ -648,7 +648,7 @@ mod tests {
         drop(found_before_the_window(&mut app, target));
         drop(find_navigation::step_for_test(&mut app, target, true));
         let runtime = chat_runtime(&app, card);
-        assert_eq!(runtime.find_count(), "1 of 1");
+        assert_eq!(runtime.find_count(), "message 1 of 1");
         assert!(runtime.commands.repeats(&Command::Seek { index: 100 }));
     }
 
