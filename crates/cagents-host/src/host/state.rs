@@ -1851,6 +1851,15 @@ impl SharedClientStanding {
         self.lock().peers.get(&client).and_then(|peer| peer.pid)
     }
 
+    /// The processes that are connected.
+    pub(in crate::host) fn peer_pids(&self) -> BTreeSet<u32> {
+        self.lock()
+            .peers
+            .values()
+            .filter_map(|peer| peer.pid)
+            .collect()
+    }
+
     pub(in crate::host) fn peer_process(
         &self,
         client: ClientId,
@@ -2538,6 +2547,11 @@ impl HostState {
             // The existing writer closes both stream directions when this
             // already-closed queue drains; its reader cannot hang final join.
             delivery.close_after_drain();
+            return delivery;
+        }
+        // Whoever comes too late for this daemon asks the next one.
+        if self.control_gate.is_closed() {
+            delivery.part(super::parting::last_word(self.proof()));
             return delivery;
         }
         self.clients.insert(client_id, Arc::clone(&delivery));

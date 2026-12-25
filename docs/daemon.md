@@ -599,8 +599,10 @@ copies of its listening socket and its lease. They outlast the daemon, so
 clients that connect meanwhile wait for the next daemon instead of being
 refused, and no other daemon can take the place. The supervisor starts the same
 program again, waiting longer each time daemons in a row end within a minute of
-their start. It gives up after three in a row that ended before they served, and
-whoever starts the next daemon then learns why it fails. Between two daemons the
+their start, up to a minute, or five seconds once a client waits. From the third
+in a row, the next daemon says so in its answer to `status`. The supervisor gives
+up after three in a row that ended before they served, and whoever starts the
+next daemon then learns why it fails. Between two daemons the
 lease names the supervisor, so `SIGTERM` to the process it names and `cagents
 daemon stop-for-rebuild` then stop the supervisor instead, and none comes back.
 `cagents daemon stop` asks a daemon that serves, so it works again with the next
