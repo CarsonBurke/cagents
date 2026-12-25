@@ -38,8 +38,9 @@ impl Runtime {
                 .reader()
                 .and_then(|handle| handle.resident_snapshot_with_clock())
                 .is_some_and(|(snapshot, _)| {
-                    self.logical_prose
-                        .has_projected(self.with_kept_place(&snapshot))
+                    self.over_saved_view_already(&snapshot).is_some_and(|read| {
+                        self.logical_prose.has_projected(self.with_kept_place(read))
+                    })
                 })
     }
 

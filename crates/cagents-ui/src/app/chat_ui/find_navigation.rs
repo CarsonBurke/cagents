@@ -85,10 +85,13 @@ pub(super) struct State {
     /// How much of the transcript's height the list of matches took when it
     /// was last seen to it that the match the reader is at is clear of it.
     covers: f32,
-    /// Whether the reader moved on from the match they were last brought to.
+    /// Whether the reader has moved on by themselves since they last asked for
+    /// a match. Find brings them nowhere until they ask again.
     moved: Arc<AtomicBool>,
     /// See [`State::moves`].
     moves: Arc<AtomicU64>,
+    /// How many of those were only that the chat went out of sight.
+    leaves: u64,
     /// See [`State::trip`].
     trips: Arc<AtomicU64>,
     /// How large the transcript was when last drawn with Find open, and how
@@ -139,6 +142,10 @@ enum List {
     Taken,
 }
 impl State {
+    /// Whether Find is open with the list of its matches.
+    pub(super) fn lists_matches(&self) -> bool {
+        self.list == List::Open
+    }
     #[cfg(test)]
     pub(super) fn pending(&self) -> bool {
         self.pending.is_some()
@@ -201,6 +208,33 @@ impl State {
     /// Counts one more of [`Self::moves`].
     pub(super) fn reader_moved(&self) {
         self.moves.fetch_add(1, Ordering::AcqRel);
+    }
+    /// The reader asks for a match, from wherever they have moved to since.
+    fn asked(&mut self) {
+        if self.moved.swap(false, Ordering::AcqRel) {
+            self.forget_presses();
+            self.whole.stay();
+        }
+    }
+    /// The transcript is no longer drawn. A reader on the way to a match is
+    /// brought there once it is again.
+    pub(super) fn hide(&mut self) {
+        // One whose window was resized meanwhile is on the way all the same.
+        if self.pending.as_ref().is_some_and(|pending| !pending.counts)
+            && !self.moved.load(Ordering::Acquire)
+        {
+            self.whole.return_to_match();
+        }
+        self.cancel_all();
+    }
+    /// The chat goes out of the reader's sight.
+    pub(super) fn reader_left(&mut self) {
+        self.reader_moved();
+        self.leaves += 1;
+    }
+    /// How many of [`Self::moves`] they made with the chat before them.
+    pub(super) fn moves_in_sight(&self) -> u64 {
+        self.moves() - self.leaves
     }
     /// Nothing is looked for any more. A reader who was going to no match goes
     /// on to wherever else they are going.
@@ -871,7 +905,6 @@ impl Cagents {
         runtime.scroll_memory.cancel_history_wheel();
         runtime.find_navigation.cancel_navigation();
         runtime.find_navigation.reader_moved();
-        (runtime.find_navigation.moved).store(false, Ordering::Release);
         let anchor = runtime.find_plan_anchor(&key, &item);
         let (mut pending, deadline) = set_out(runtime, (key, item), false);
         pending.resume = Some(false);
@@ -1125,7 +1158,6 @@ impl Cagents {
         };
         Task::batch([navigation, whole])
     }
-
     /// Shows `selected`'s transcript, or the conversation's own with `None`,
     /// and searches it for what Find has open. The reader stays where they are.
     pub(super) fn show_subagent(
@@ -1173,6 +1205,25 @@ impl Cagents {
         runtime.search_for(last);
         runtime.find_navigation.whole.stay();
         self.find_wanted(target)
+    }
+    /// Opens Find with `query` as another process of the window left it, with
+    /// its list if that was `listed`. `None` where it is open already.
+    pub(super) fn reopen_find(
+        &mut self,
+        target: Target,
+        query: String,
+        listed: bool,
+    ) -> Option<Task<Message>> {
+        let runtime = self.chat_runtime_mut(target)?;
+        if runtime.find.is_some() {
+            return None;
+        }
+        runtime.find_navigation.last = query;
+        let opened = self.open_find(target);
+        if !listed && let Some(runtime) = self.chat_runtime_mut(target) {
+            runtime.find_navigation.list = List::Taken;
+        }
+        Some(opened)
     }
     /// Finds `query` and goes to its first match, as opening Find, typing it
     /// and pressing Enter does. The keyboard stays where it is.
@@ -1259,6 +1310,7 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
+        runtime.find_navigation.asked();
         runtime.refresh_find();
         let past = runtime.find_navigation.press(back);
         if past == 0 {
@@ -1315,6 +1367,7 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
+        runtime.find_navigation.asked();
         if runtime.find_navigation.list == List::Taken {
             runtime.find_navigation.list = List::Open;
         }
@@ -1332,6 +1385,7 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
+        runtime.find_navigation.asked();
         // With no match listed, the last line is the only one there is.
         let whole = &runtime.find_navigation.whole;
         let listed = runtime.find_list_open() && whole.len() > 0;
@@ -1350,6 +1404,7 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
+        runtime.find_navigation.asked();
         runtime.refresh_find();
         runtime.find_navigation.list = List::Taken;
         runtime.find_navigation.whole.choose(item);
@@ -1611,12 +1666,24 @@ impl Cagents {
             })
     }
     /// Goes to the match the reader wants, bringing the window to it first
-    /// where it is not loaded. What they see stays until it is.
+    /// where it is not loaded. What they see stays until it is. One whose
+    /// transcript isn't drawn goes once it is, and one who has moved on since
+    /// they asked stays where they are.
     fn go_to_match(&mut self, target: Target) -> Task<Message> {
-        let Some(runtime) = self.chat_runtime_mut(target) else {
+        let Some(runtime) = self
+            .chat_runtime_mut(target)
+            .filter(|runtime| runtime.is_visible() && !runtime.presentation_evicted)
+        else {
             return Task::none();
         };
         let navigation = &mut runtime.find_navigation;
+        if navigation.moved.load(Ordering::Acquire) {
+            navigation.forget_presses();
+            if navigation.whole.stay_put() {
+                navigation.arrive_at_row();
+            }
+            return Task::none();
+        }
         let awaited = navigation.whole.awaits();
         let row = navigation.whole.go();
         if row.is_some() {
@@ -2465,6 +2532,7 @@ impl Runtime {
     /// Has everything searched for `query` anew.
     fn search_for(&mut self, query: String) {
         self.find_navigation.reader_moved();
+        self.find_navigation.asked();
         self.find_navigation.cancel_all();
         self.restore_find_disclosures();
         if query.is_empty() {
@@ -3511,7 +3579,12 @@ impl Cagents {
     /// Searches again for what a search left out.
     pub(super) fn try_whole_find_again(&mut self, target: Target) -> Task<Message> {
         if let Some(runtime) = self.chat_runtime_mut(target) {
-            runtime.find_navigation.whole.try_again();
+            let navigation = &mut runtime.find_navigation;
+            // They ask for the match they weren't brought to.
+            if navigation.whole.unreached() {
+                navigation.moved.store(false, Ordering::Release);
+            }
+            navigation.whole.try_again();
         }
         self.follow_whole_find(target)
     }

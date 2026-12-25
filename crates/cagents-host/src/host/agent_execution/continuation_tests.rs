@@ -3732,6 +3732,51 @@ impl Limited {
     }
 }
 
+/// What a later version marked is neither said to go on here nor started, and
+/// that holds where only the agent of the waiting conversation is marked.
+#[test]
+fn a_wait_marked_for_a_newer_version_is_left_to_it() {
+    if isolated("host::agent_execution::continuation::tests::a_wait_marked_for_a_newer_version_is_left_to_it").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|accounts, _| {
+        accounts.keep(&accounts.other, UsageStatus::Limited, 1.0);
+    });
+    agent.waiting_run();
+    let chat = &agent.chat;
+    let waiting = chat.wait().unwrap();
+    registry(&chat.host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .hold_for_newer(&agent.agent.to_string());
+    let request = |change| LimitWaits {
+        chats: vec![waiting.session.id],
+        change,
+    };
+    // Nothing here has it go on, which a window would otherwise see to itself.
+    let shown = plan(&chat.host, &request(None)).unwrap().waits;
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].state, LimitWaitState::Ended);
+    let refused = plan(&chat.host, &request(Some(LimitWaitChange::Start))).unwrap_err();
+    assert!(refused.message.contains("newer version"), "{refused:?}");
+    // One of no run goes by the agent too.
+    chat.change_wait(|wait| wait.run = None);
+    chat.reset_passed(RECHECK);
+    let prompts = chat.prompts().len();
+    // Its usage is back, so only the mark keeps it.
+    chat.account_is_back();
+    for _ in 0..3 {
+        chat.look_now();
+        chat.scan();
+    }
+    eventually("the look ending", || {
+        !chat.continuations().continuations().moving()
+    });
+    assert_eq!(chat.prompts().len(), prompts);
+    assert!(chat.wait().is_some());
+}
+
 /// An agent someone asked for, whose account runs out during its second run.
 struct LimitedAgent {
     chat: Limited,
@@ -3997,6 +4042,237 @@ fn an_agent_cut_off_by_a_reboot_goes_on_with_what_it_had() {
     assert!(prompts[2].contains("(attempt 1 of 3)"), "{prompts:?}");
     let opened = agent.chat.handle(session(&agent.chat.host, agent.agent));
     assert_eq!(opened.permission_mode().as_deref(), Some("plan"));
+}
+
+/// How an agent at work on a prompt loses its process.
+struct Loses {
+    /// Whose words the prompt is, by the key it was sent with.
+    key: String,
+    /// Has the computer go down without being shut down.
+    power: bool,
+    /// What Claude's file has of the prompt afterwards, given its row.
+    saved: fn(String) -> String,
+    /// Whether the file that came with the prompt is still there.
+    keeps_file: bool,
+}
+
+impl LimitedAgent {
+    /// The run, and the prompt its conversation gets once cagents serves again.
+    fn asked_after(&mut self, loses: Loses) -> (RunId, String) {
+        let accounts = &self.chat.accounts;
+        accounts.keep(&accounts.default, UsageStatus::Ok, 0.1);
+        let run = with_registry(&self.chat.host, |registry| {
+            let request = Submit {
+                idempotency_key: loses.key,
+                ..follow_up(self.agent, "HOLD_UNTIL_INTERRUPT")
+            };
+            registry
+                .submit_agent(&crate::agent_execution::Origin::User, &request, now())
+                .map_err(|error| error.to_string())
+        })
+        .unwrap()
+        .run
+        .id;
+        let file = self.chat.root.join("attached-notes.txt");
+        std::fs::write(&file, "THE_ATTACHED_WORDS").unwrap();
+        let attached = serde_json::to_string(&[chat::Attachment::file(&file)]).unwrap();
+        rusqlite::Connection::open(self.chat.root.join("registry.sqlite3"))
+            .unwrap()
+            .execute(
+                "UPDATE agent_runs SET request = json_set(request, '$.attachments', json(?2))
+                 WHERE id = ?1",
+                [run.to_string(), attached],
+            )
+            .unwrap();
+        self.chat.scan();
+        let open = self.chat.root.join("turn-open");
+        eventually("the turn beginning", || open.exists());
+        eventually("the turn being recorded", || {
+            self.registry(|registry| registry.agent_run(run).unwrap().state) == RunState::Running
+        });
+        self.chat.keep_history(&[]);
+        let path = self.chat.history(&self.chat.accounts.default);
+        let asked: serde_json::Value = serde_json::from_str(&self.chat.prompts()[1]).unwrap();
+        let row = serde_json::json!({
+            "type": "user", "sessionId": path.file_stem().unwrap().to_str().unwrap(),
+            "uuid": asked["uuid"], "parentUuid": null,
+            "timestamp": "2026-11-01T00:00:01.000Z",
+            "message": {"role": "user", "content": "HOLD_UNTIL_INTERRUPT"},
+        });
+        let kept = std::fs::read_to_string(&path).unwrap() + &(loses.saved)(format!("{row}\n"));
+        std::fs::write(path, kept).unwrap();
+        // What names the conversation once its process is gone.
+        self.chat.save_pane(self.chat.session(self.chat.chat.id));
+        self.chat.courier = None;
+        if loses.power {
+            with_registry(&self.chat.host, |registry| registry.lose_power(now())).unwrap();
+        } else {
+            cut_off_at_exit(&self.chat.host);
+        }
+        std::fs::remove_file(open).unwrap();
+        if !loses.keeps_file {
+            std::fs::remove_file(file).unwrap();
+        }
+        self.chat.reboot();
+        eventually("it being asked to go on", || self.chat.prompts().len() == 3);
+        let prompt = self.chat.prompts().pop().unwrap();
+        (run, prompt)
+    }
+
+    /// What the reader sees of what was asked last, once it is shown.
+    fn shows_asked(&self) -> chat::ItemContent {
+        let handle = self.chat.handle(session(&self.chat.host, self.agent));
+        let mut last = None;
+        eventually("what was asked being shown", || {
+            let snapshot = handle.snapshot(None).unwrap();
+            let asked = snapshot.items.iter().filter(|item| {
+                item.role == chat::Role::User
+                    && matches!(
+                        item.content,
+                        chat::ItemContent::Text { .. } | chat::ItemContent::Delivery { .. }
+                    )
+            });
+            // Those the file has are there first.
+            last = asked.skip(1).last().map(|item| item.content.clone());
+            last.is_some()
+        });
+        last.unwrap()
+    }
+
+    /// The run goes on in the turn it was asked in, until it is stopped.
+    fn stops(&self, run: RunId) {
+        eventually("its turn beginning", || {
+            self.registry(|registry| registry.agent_run(run).unwrap().state) == RunState::Running
+        });
+        self.interrupt();
+        assert_eq!(run_ended(&self.chat.host, run).state, RunState::Cancelled);
+        assert_eq!(self.chat.prompts().len(), 3, "it is asked once");
+    }
+}
+
+/// What the power cut left of Claude's file has no word of the prompt, or only
+/// a part of one that nobody can read. The agent gets it as it was, with the
+/// files it came with, and is told that it may be done already. The reader sees
+/// their prompt, and nothing they didn't write.
+fn goes_again(name: &str, saved: fn(String) -> String, keeps_file: bool) {
+    if isolated(name).is_some() {
+        return;
+    }
+    let mut agent = LimitedAgent::new(|_, _| {});
+    let (run, prompt) = agent.asked_after(Loses {
+        key: "follow-up".into(),
+        power: true,
+        saved,
+        keeps_file,
+    });
+    let frame: serde_json::Value = serde_json::from_str(&prompt).unwrap();
+    let text = frame["message"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("HOLD_UNTIL_INTERRUPT\n\n"), "{text}");
+    assert!(text.contains(chat::CONTINUE_AFTER_CUT), "{text}");
+    assert!(text.contains("stands above once more"), "{text}");
+    let attached = prompt.contains("THE_ATTACHED_WORDS") || prompt.contains("attached-notes.txt");
+    assert_eq!(attached, keeps_file, "{prompt}");
+    let shown = agent.shows_asked();
+    assert!(
+        matches!(&shown, chat::ItemContent::Text { text, .. } if text == "HOLD_UNTIL_INTERRUPT"),
+        "{shown:?}"
+    );
+    agent.stops(run);
+}
+
+#[test]
+fn a_prompt_lost_with_the_power_goes_to_its_agent_again() {
+    goes_again(
+        "host::agent_execution::continuation::tests::a_prompt_lost_with_the_power_goes_to_its_agent_again",
+        |_| String::new(),
+        true,
+    );
+}
+
+#[test]
+fn a_prompt_goes_again_without_a_file_that_is_lost_too() {
+    goes_again(
+        "host::agent_execution::continuation::tests::a_prompt_goes_again_without_a_file_that_is_lost_too",
+        |_| String::new(),
+        false,
+    );
+}
+
+#[test]
+fn a_prompt_half_written_when_the_power_went_goes_to_its_agent_again() {
+    goes_again(
+        "host::agent_execution::continuation::tests::a_prompt_half_written_when_the_power_went_goes_to_its_agent_again",
+        |row| row[..row.len() - 20].to_owned(),
+        true,
+    );
+}
+
+/// It stays the message of whoever sent it.
+#[test]
+fn an_agents_prompt_lost_with_the_power_goes_again_under_its_name() {
+    if isolated("host::agent_execution::continuation::tests::an_agents_prompt_lost_with_the_power_goes_again_under_its_name").is_some() {
+        return;
+    }
+    let mut agent = LimitedAgent::new(|_, _| {});
+    let sender = TerminalId::new();
+    let (run, prompt) = agent.asked_after(Loses {
+        key: crate::agent_execution::owner_run_key(sender, "next"),
+        power: true,
+        saved: |_| String::new(),
+        keeps_file: true,
+    });
+    assert!(
+        prompt.contains("[cagents message from session "),
+        "{prompt}"
+    );
+    assert!(prompt.contains(chat::GIVEN_AGAIN), "{prompt}");
+    let shown = agent.shows_asked();
+    assert!(
+        matches!(&shown, chat::ItemContent::Delivery { sender: from, body, .. }
+            if sender.to_string().starts_with(from.as_str()) && body == "HOLD_UNTIL_INTERRUPT"),
+        "{shown:?}"
+    );
+    agent.stops(run);
+}
+
+/// A conversation that has the prompt is only asked to go on. So is one whose
+/// process was ended, whatever its file seems to have: that had time to write
+/// it.
+fn goes_on_alone(name: &str, power: bool, saved: fn(String) -> String) {
+    if isolated(name).is_some() {
+        return;
+    }
+    let mut agent = LimitedAgent::new(|_, _| {});
+    let (run, prompt) = agent.asked_after(Loses {
+        key: "follow-up".into(),
+        power,
+        saved,
+        keeps_file: true,
+    });
+    assert!(prompt.contains(chat::CONTINUE_AFTER_CUT), "{prompt}");
+    assert!(!prompt.contains("HOLD_UNTIL_INTERRUPT"), "{prompt}");
+    assert!(!prompt.contains("stands above once more"), "{prompt}");
+    let ended = run_ended(&agent.chat.host, run);
+    assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
+    assert_eq!(agent.chat.prompts().len(), 3, "it is asked once");
+}
+
+#[test]
+fn a_prompt_that_outlived_the_power_cut_is_not_sent_again() {
+    goes_on_alone(
+        "host::agent_execution::continuation::tests::a_prompt_that_outlived_the_power_cut_is_not_sent_again",
+        true,
+        |row| row,
+    );
+}
+
+#[test]
+fn a_prompt_is_not_sent_again_where_only_its_process_ended() {
+    goes_on_alone(
+        "host::agent_execution::continuation::tests::a_prompt_is_not_sent_again_where_only_its_process_ended",
+        false,
+        |_| String::new(),
+    );
 }
 
 /// The person stops a run that was cut off before it goes on, whoever started
@@ -5043,6 +5319,81 @@ fn an_agents_run_that_waits_outlives_a_reboot() {
     let prompts = agent.chat.prompts();
     assert_eq!(prompts.len(), 3, "{prompts:?}");
     assert!(prompts[2].contains(chat::CARRY_ON), "{prompts:?}");
+}
+
+/// A later release can save a run in a way this one can't read, which doesn't
+/// end what it waits for.
+#[test]
+fn a_run_that_cannot_be_read_still_waits() {
+    if isolated("host::agent_execution::continuation::tests::a_run_that_cannot_be_read_still_waits")
+        .is_some()
+    {
+        return;
+    }
+    let agent = LimitedAgent::new(|accounts, _| {
+        accounts.keep(&accounts.other, UsageStatus::Limited, 1.0);
+    });
+    let run = agent.waiting_run();
+    let changed = agent.registry(|registry| {
+        registry.fixture_connection().execute(
+            "UPDATE agent_runs SET record = json_set(record, '$.state', 'Later') WHERE id = ?1",
+            [run.to_string()],
+        )
+    });
+    assert_eq!(changed.unwrap(), 1);
+    agent.chat.look_now();
+    agent.chat.scan();
+    assert!(agent.is_held(run));
+    assert_eq!(agent.chat.wait().and_then(|wait| wait.run), Some(run));
+}
+
+/// Nor does saving how the run goes on that way, whether or not a daemon hosts
+/// its conversation. It goes on as that says once it can be read again.
+#[test]
+fn a_run_whose_wait_cannot_be_read_still_waits() {
+    if isolated(
+        "host::agent_execution::continuation::tests::a_run_whose_wait_cannot_be_read_still_waits",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let mut agent = LimitedAgent::new(|accounts, _| {
+        accounts.keep(&accounts.other, UsageStatus::Limited, 1.0);
+    });
+    let run = agent.waiting_run();
+    let save_phase = |agent: &LimitedAgent, phase: &str| {
+        let changed = agent.registry(|registry| {
+            registry.fixture_connection().execute(
+                "UPDATE chat_limit_waits SET record = json_set(record, '$.phase', ?1)",
+                [phase],
+            )
+        });
+        assert_eq!(changed.unwrap(), 1);
+    };
+    save_phase(&agent, "Later");
+    agent.chat.look_now();
+    agent.chat.scan();
+    assert!(agent.is_held(run));
+    agent.chat.reboot();
+    agent.chat.scan();
+    assert!(agent.is_held(run));
+    assert_eq!(agent.chat.wait(), None);
+
+    save_phase(&agent, "Waiting");
+    agent
+        .chat
+        .accounts
+        .keep(&agent.chat.accounts.other, UsageStatus::Ok, 0.0);
+    eventually("the run going on", || {
+        agent.chat.look_now();
+        agent.chat.scan();
+        !agent.is_held(run)
+    });
+    let ended = run_ended(&agent.chat.host, run);
+    assert_eq!(ended.state, RunState::Succeeded, "{ended:?}");
+    let prompts = agent.chat.prompts();
+    assert_eq!(prompts.len(), 3, "{prompts:?}");
 }
 
 /// Taking back the prompt that carries a run on, as a Stop does while its

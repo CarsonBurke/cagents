@@ -16,6 +16,12 @@ impl OutcomesBroker {
         self.0.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
+    pub(in crate::host) fn forget(&self, id: TerminalId) {
+        if let Some(broker) = self.broker() {
+            broker.0.forget(id);
+        }
+    }
+
     pub(super) fn get_or_spawn(&self, host: &SharedHost) -> Option<Broker> {
         let mut slot = self.0.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(broker) = slot.as_ref() {
@@ -25,6 +31,7 @@ impl OutcomesBroker {
         let worker_lifetime = Arc::new(());
         let inbox = Arc::new(Inbox {
             pending: Mutex::new(BTreeSet::new()),
+            removed: Mutex::new(BTreeSet::new()),
             wake: Condvar::new(),
             #[cfg(test)]
             worker_lifetime: Arc::downgrade(&worker_lifetime),
@@ -53,6 +60,7 @@ impl OutcomesBroker {
 
 pub(super) struct Inbox {
     pub(super) pending: Mutex<BTreeSet<TerminalId>>,
+    pub(super) removed: Mutex<BTreeSet<TerminalId>>,
     pub(super) wake: Condvar,
     #[cfg(test)]
     pub(super) worker_lifetime: Weak<()>,
@@ -65,6 +73,22 @@ impl Inbox {
             .unwrap_or_else(|p| p.into_inner())
             .insert(id);
         self.wake.notify_one();
+    }
+
+    pub(super) fn forget(&self, id: TerminalId) {
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            pending.remove(&id);
+            self.removed
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(id);
+        }
+        self.wake.notify_one();
+    }
+
+    fn take_removed(&self) -> BTreeSet<TerminalId> {
+        std::mem::take(&mut *self.removed.lock().unwrap_or_else(|p| p.into_inner()))
     }
 }
 
@@ -94,6 +118,12 @@ pub(in crate::host) fn wake(host: &SharedHost, id: TerminalId) {
     broker.0.push(id);
 }
 
+/// How soon an actor whose drain returned an error is retried, doubling up to
+/// [`MAX_ERROR_RETRY`] so one slow or unreachable helper yields to healthy
+/// siblings instead of starving them behind repeated timeouts.
+pub(super) const ERROR_RETRY: Duration = Duration::from_secs(1);
+pub(super) const MAX_ERROR_RETRY: Duration = Duration::from_secs(8);
+
 /// How soon an actor whose drain panicked is drained again, doubling while it
 /// keeps panicking. The helper retains every unacknowledged outcome, so a retry
 /// recommits from the helper's outbox rather than from anything the panic left.
@@ -104,10 +134,14 @@ pub(super) struct Outcomes<D> {
     pub(super) host: Weak<HostLock>,
     pub(super) inbox: Arc<Inbox>,
     pub(super) drain: D,
-    /// Actors with another page, or whose last drain failed: revisited each
-    /// second.
+    /// Actors with another page of outcomes to drain.
     pub(super) retry: BTreeSet<TerminalId>,
     pub(super) warned: BTreeSet<TerminalId>,
+    /// Actors whose last drain returned an error, held back until their capped
+    /// exponential backoff ends so one failing helper yields to healthy actors.
+    pub(super) failed: BTreeMap<TerminalId, (Instant, crate::host::service::Backoff)>,
+    pub(super) error_retry: Duration,
+    pub(super) error_retry_max: Duration,
     /// Actors whose last drain panicked, held back until their backoff ends so
     /// a deterministic panic neither spins nor floods diagnostics. They stay
     /// here, rather than being dropped, until a drain returns.
@@ -123,6 +157,9 @@ impl<D: FnMut(&SharedHost, TerminalId) -> Result<bool, String>> Outcomes<D> {
             drain,
             retry: BTreeSet::new(),
             warned: BTreeSet::new(),
+            failed: BTreeMap::new(),
+            error_retry: ERROR_RETRY,
+            error_retry_max: MAX_ERROR_RETRY,
             panicked: BTreeMap::new(),
             panic_retry: PANIC_RETRY,
         }
@@ -150,7 +187,8 @@ impl<D: FnMut(&SharedHost, TerminalId) -> Result<bool, String>> Outcomes<D> {
 
     pub(super) fn next_work(&mut self) -> BTreeSet<TerminalId> {
         let mut pending = self.inbox.pending.lock().unwrap_or_else(|p| p.into_inner());
-        if pending.is_empty() {
+        let mut forgotten = self.inbox.take_removed();
+        if pending.is_empty() && forgotten.is_empty() {
             let idle = if self.retry.is_empty() {
                 Duration::from_secs(5)
             } else {
@@ -158,22 +196,32 @@ impl<D: FnMut(&SharedHost, TerminalId) -> Result<bool, String>> Outcomes<D> {
             };
             let now = Instant::now();
             let timeout = self
-                .panicked
+                .failed
                 .values()
+                .chain(self.panicked.values())
                 .map(|(due, _)| due.saturating_duration_since(now))
                 .fold(idle, Duration::min);
-            pending = self
-                .inbox
-                .wake
-                .wait_timeout(pending, timeout)
-                .unwrap_or_else(|p| p.into_inner())
-                .0;
+            if !timeout.is_zero() {
+                pending = self
+                    .inbox
+                    .wake
+                    .wait_timeout(pending, timeout)
+                    .unwrap_or_else(|p| p.into_inner())
+                    .0;
+                forgotten.extend(self.inbox.take_removed());
+            }
         }
         let mut work = std::mem::take(&mut *pending);
         drop(pending);
+        for id in forgotten {
+            self.retry.remove(&id);
+            self.warned.remove(&id);
+            self.failed.remove(&id);
+            self.panicked.remove(&id);
+        }
         work.append(&mut self.retry);
         let now = Instant::now();
-        for (&id, (due, _)) in &self.panicked {
+        for (&id, (due, _)) in self.failed.iter().chain(self.panicked.iter()) {
             if *due <= now {
                 work.insert(id);
             } else {
@@ -190,6 +238,7 @@ impl<D: FnMut(&SharedHost, TerminalId) -> Result<bool, String>> Outcomes<D> {
         match drained {
             Ok(Ok(more)) => {
                 self.warned.remove(&id);
+                self.failed.remove(&id);
                 self.panicked.remove(&id);
                 if more {
                     self.retry.insert(id);
@@ -197,12 +246,27 @@ impl<D: FnMut(&SharedHost, TerminalId) -> Result<bool, String>> Outcomes<D> {
             }
             Ok(Err(error)) => {
                 self.panicked.remove(&id);
+                let (due, backoff) = self.failed.entry(id).or_insert_with(|| {
+                    (
+                        Instant::now(),
+                        crate::host::service::Backoff::new(self.error_retry),
+                    )
+                });
+                let wait = backoff
+                    .fail()
+                    .min(self.error_retry_max.max(self.error_retry));
+                *due = Instant::now() + wait;
                 if self.warned.insert(id) {
-                    tracing::warn!(%id, %error, "retained actor outcome is not committed; helper retains it for retry");
+                    tracing::warn!(
+                        %id,
+                        %error,
+                        retry_seconds = wait.as_secs_f64(),
+                        "retained actor outcome is not committed; helper retains it for retry"
+                    );
                 }
-                self.retry.insert(id);
             }
             Err(panicked) => {
+                self.failed.remove(&id);
                 let (due, backoff) = self.panicked.entry(id).or_insert_with(|| {
                     (
                         Instant::now(),
@@ -228,6 +292,7 @@ mod outcome_broker_tests {
     pub(super) fn inbox() -> Arc<Inbox> {
         Arc::new(Inbox {
             pending: Mutex::new(BTreeSet::new()),
+            removed: Mutex::new(BTreeSet::new()),
             wake: Condvar::new(),
             worker_lifetime: Weak::new(),
         })
@@ -313,6 +378,133 @@ mod outcome_broker_tests {
             outcomes.panicked.contains_key(&id),
             "the outcome is still owed"
         );
+    }
+
+    #[test]
+    pub(super) fn a_failing_actor_backs_off_without_starving_healthy_siblings() {
+        let host = crate::host::service::test_host();
+        let inbox = inbox();
+        // Ordered ids: `failing` precedes `healthy`, so a 0s retry would block
+        // the sibling behind repeated failing drains on every wake.
+        let [failing, healthy] = [1, 2].map(|id| TerminalId::from_uuid(uuid::Uuid::from_u128(id)));
+        let drains = Arc::new(Mutex::new(Vec::new()));
+        let mut outcomes = Outcomes::new(Arc::downgrade(&host), inbox.clone(), {
+            let drains = drains.clone();
+            move |_: &SharedHost, id: TerminalId| -> Result<bool, String> {
+                drains.lock().unwrap().push(id);
+                if id == failing {
+                    Err("drain fixture times out".into())
+                } else {
+                    Ok(false)
+                }
+            }
+        });
+        outcomes.error_retry = Duration::from_secs(60 * 60);
+
+        inbox.push(failing);
+        assert_eq!(outcomes.step(), crate::host::service::Next::Continue);
+        assert!(outcomes.failed.contains_key(&failing));
+        assert!(outcomes.retry.is_empty());
+        assert_eq!(*drains.lock().unwrap(), [failing]);
+
+        // Healthy sibling wakes drain immediately without re-running `failing`.
+        inbox.push(healthy);
+        assert_eq!(outcomes.step(), crate::host::service::Next::Continue);
+        inbox.pending.lock().unwrap().extend([failing, healthy]);
+        assert_eq!(outcomes.step(), crate::host::service::Next::Continue);
+        assert_eq!(
+            *drains.lock().unwrap(),
+            [failing, healthy, healthy],
+            "failing actor must wait out its backoff instead of starving siblings"
+        );
+        assert!(outcomes.failed.contains_key(&failing));
+    }
+
+    #[test]
+    pub(super) fn a_failing_actor_retries_after_backoff_and_resets_on_success_or_removal() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // 1. Consecutive errors double up to the cap, reset on Ok(Ok(_)), and
+        // clear immediately when the actor is explicitly removed.
+        let host = crate::host::service::test_host();
+        let inbox = inbox();
+        let failing = TerminalId::new();
+        let should_fail = Arc::new(AtomicBool::new(true));
+        let mut outcomes = Outcomes::new(Arc::downgrade(&host), inbox.clone(), {
+            let should_fail = should_fail.clone();
+            move |_: &SharedHost, _: TerminalId| -> Result<bool, String> {
+                if should_fail.load(Ordering::Acquire) {
+                    Err("helper unreachable".into())
+                } else {
+                    Ok(false)
+                }
+            }
+        });
+        for seconds in [1, 2, 4, 8, 8] {
+            let expected = Duration::from_secs(seconds);
+            let before = Instant::now();
+            outcomes.drain_one(&host, failing);
+            let after = Instant::now();
+            let due = outcomes.failed[&failing].0;
+            assert!(due >= before + expected);
+            assert!(due <= after + expected);
+        }
+
+        should_fail.store(false, Ordering::Release);
+        outcomes.drain_one(&host, failing);
+        assert!(!outcomes.failed.contains_key(&failing));
+        assert!(!outcomes.warned.contains(&failing));
+
+        // After a successful drain, a later error starts back at ERROR_RETRY.
+        should_fail.store(true, Ordering::Release);
+        let before = Instant::now();
+        outcomes.drain_one(&host, failing);
+        let after = Instant::now();
+        let due = outcomes.failed[&failing].0;
+        assert!(due >= before + ERROR_RETRY);
+        assert!(due <= after + ERROR_RETRY);
+
+        // Explicit removal clears backoff and warning state on the next step.
+        inbox.forget(failing);
+        assert_eq!(outcomes.step(), crate::host::service::Next::Continue);
+        assert!(!outcomes.failed.contains_key(&failing));
+        assert!(!outcomes.warned.contains(&failing));
+
+        // 2. Live worker wakes on the earliest error backoff deadline without
+        // another external wake and recovers once the failing actor succeeds.
+        let host = crate::host::service::test_host();
+        let inbox = self::inbox();
+        let (acknowledged, acknowledgements) = mpsc::channel();
+        let [failing, healthy] = [1, 2].map(|id| TerminalId::from_uuid(uuid::Uuid::from_u128(id)));
+        let mut outcomes = Outcomes::new(Arc::downgrade(&host), inbox.clone(), {
+            let mut failures = 0;
+            move |_: &SharedHost, id: TerminalId| {
+                if id == failing && failures < 2 {
+                    failures += 1;
+                    return Err("transient helper timeout".into());
+                }
+                acknowledged.send(id).unwrap();
+                Ok(false)
+            }
+        });
+        outcomes.error_retry = Duration::from_millis(20);
+        outcomes.error_retry_max = Duration::from_millis(40);
+        let broker = crate::host::service::spawn(
+            "outcome-broker-error-test",
+            Duration::from_millis(1),
+            move || outcomes.step(),
+        )
+        .unwrap();
+
+        inbox.pending.lock().unwrap().extend([failing, healthy]);
+        inbox.wake.notify_one();
+        assert_eq!(acknowledgements.recv_timeout(PROMPT), Ok(healthy));
+        assert_eq!(acknowledgements.recv_timeout(PROMPT), Ok(failing));
+        assert!(!broker.is_finished());
+
+        host.lock().unwrap().set_shutting_down(true);
+        inbox.wake.notify_one();
+        broker.join().expect("the broker stops only for shutdown");
     }
 }
 

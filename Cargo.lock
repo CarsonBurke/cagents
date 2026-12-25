@@ -1072,6 +1072,7 @@ dependencies = [
  "cagents",
  "cagents-mobile-api",
  "cagents-terminal-client",
+ "cagents-window-keeper",
  "cagents-work-client",
  "clap",
  "clap_complete",
@@ -1176,6 +1177,7 @@ dependencies = [
  "cagents-fixture-workspace",
  "cagents-git-watch",
  "cagents-source-control",
+ "cagents-stage",
  "cagents-terminal-client",
  "cagents-terminal-host",
  "cagents-window-store",
@@ -1245,6 +1247,7 @@ dependencies = [
  "cagents-os",
  "ed25519-dalek",
  "libc",
+ "semver",
  "serde",
  "serde_json",
  "sha2",
@@ -1432,6 +1435,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "wayland-server",
+ "winit-wayland",
  "zbus",
  "zeroize",
 ]
@@ -1571,6 +1575,15 @@ dependencies = [
  "unicode-segmentation",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "cagents-window-keeper"
+version = "0.0.0"
+dependencies = [
+ "cagents-os",
+ "libc",
+ "serde_json",
 ]
 
 [[package]]

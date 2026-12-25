@@ -12503,7 +12503,7 @@ pub(super) fn draft_chat_in(app: &mut Cagents, provider: Provider, directory: &P
     card
 }
 
-pub(super) fn chat_runtime(app: &Cagents, card: CardId) -> &Runtime {
+pub(in crate::app) fn chat_runtime(app: &Cagents, card: CardId) -> &Runtime {
     match app.cards.get(&card) {
         Some(CardRuntime::Chat(runtime)) => runtime,
         _ => panic!("the card holds a chat"),
@@ -12516,6 +12516,15 @@ pub(in crate::app) fn chat_runtime_mut(app: &mut Cagents, card: CardId) -> &mut 
         Some(CardRuntime::Chat(runtime)) => runtime,
         _ => panic!("the card holds a chat"),
     }
+}
+
+/// Lets the chat in `card` be forked, unless a turn is under way in it, as
+/// `busy` says.
+pub(in crate::app) fn set_forkable(app: &mut Cagents, card: CardId, busy: bool) {
+    let snapshot = Arc::make_mut(&mut chat_runtime_mut(app, card).snapshot);
+    snapshot.ready = true;
+    snapshot.capabilities.branch = true;
+    snapshot.busy = busy;
 }
 
 /// A fresh test app holding the chat `open` makes, with its card and target.
@@ -16392,7 +16401,10 @@ fn enter_while_a_pane_changes_says_what_it_waits_for() {
             &connecting,
             "Connecting to this chat. Try sending in a moment; your message is kept.",
         ),
-        (&closing, "This chat is closing, so it can't take messages."),
+        (
+            &closing,
+            "This chat is closing, so it can't take messages. Your message is kept for when you open it again.",
+        ),
     ];
     for (phase, said) in cases {
         for press in ["Enter", "Send"] {
@@ -17693,9 +17705,10 @@ fn loading_device_paste(
 ) -> attachment_inserts::Work<draft_input::Image> {
     let runtime = app.chat_runtime_mut(target).unwrap();
     let job = runtime.begin_image_paste();
-    runtime
-        .attachment_inserts
-        .keep_source(job.id(), attachment_inserts::Source::Image(clipboard_png()));
+    runtime.attachment_inserts.keep_source(
+        job.id(),
+        attachment_inserts::Source::Image(clipboard_png().into()),
+    );
     let _ = app.handle_chat_ui(Action::AttachmentProgress(job.id(), 0, 4 << 20));
     job
 }
@@ -22107,7 +22120,7 @@ fn cancel_confirmation_does_not_cross_a_coalesced_turn_boundary() {
 }
 
 /// Answers the command `card` is waiting on with `result`.
-pub(super) fn settle(app: &mut Cagents, card: CardId, result: Result<(), String>) {
+pub(in crate::app) fn settle(app: &mut Cagents, card: CardId, result: Result<(), String>) {
     let runtime = chat_runtime(app, card);
     let id = runtime
         .commands
@@ -23923,7 +23936,7 @@ fn sending_a_parked_chat_resumes_with_the_composer_intact() {
     assert_eq!(
         runtime.idle_resume,
         Some((
-            attempt.target,
+            Some(attempt.target),
             IdleResumeAction::Submit {
                 revision,
                 mode: PromptMode::Send,
@@ -23961,7 +23974,7 @@ fn a_send_refused_during_idle_retirement_resumes_the_original_draft() {
     assert_eq!(
         runtime.idle_resume,
         Some((
-            attempt.target,
+            Some(attempt.target),
             IdleResumeAction::Submit {
                 revision: runtime.revision,
                 mode: PromptMode::Send,
@@ -24390,6 +24403,7 @@ fn non_parked_stopped_auth_disconnected_and_saved_history_keep_recovery_controls
         target,
         Wake::Disconnected("Connection closed".into()),
     )));
+    app.chat_loss_shows_for_test(card);
     assert!(!chat_runtime(&app, card).silently_parked());
     let labels = visible_text(&app, card);
     assert!(
@@ -25369,6 +25383,9 @@ fn reopen_with(
     session.proof = Some(daemon_proof(daemon));
     drop(app.insert_chat_card(session.clone(), None, None));
     let card = app.workspace.focused().unwrap();
+    // What was saved with the workspace is there before its panes open.
+    app.chat_forget(card);
+    app.cards.remove(&card);
     app.chat_ui.drafts.insert(card, "typed after".into());
     app.chat_ui.waiting.insert(
         card,
@@ -25380,6 +25397,7 @@ fn reopen_with(
             restored: None,
         },
     );
+    drop(app.open_placed_chat(card, session.clone()));
     let target = chat_runtime_attempt(&app, card);
     // The fixture daemon is "fixture"; the saved session names `daemon`.
     session.proof = Some(daemon_proof("fixture"));
@@ -25941,6 +25959,10 @@ fn stopped_and_disconnected_cards_label_an_action_that_works() {
     runtime.disconnected = false;
     Arc::make_mut(&mut runtime.snapshot).session_id = None;
     let offer = runtime.stopped(false, false);
+    assert!(
+        offer.guidance.ends_with(blocked_recovery::RETRY_OR_FRESH),
+        "{offer:?}"
+    );
     assert_eq!(
         offer.primary,
         Some(("Try again", stopped::Press::Reconnect, true))
@@ -42297,6 +42319,19 @@ pub(in crate::app) fn sent(app: &Cagents, card: CardId) -> Option<String> {
         .commands
         .iter()
         .find_map(|pending| pending.sent.clone())
+}
+
+/// Holds what is in the composer of `card` for the turn after the one at work.
+pub(in crate::app) fn hold_for_the_next_turn(app: &mut Cagents, card: CardId) {
+    let runtime = chat_runtime(app, card);
+    let (target, handle) = (runtime.target, runtime.handle().unwrap().clone());
+    publish(app, target, &handle, |snapshot| {
+        snapshot.capabilities.queue = false;
+        snapshot.busy = true;
+        snapshot.turn_generation += 1;
+    });
+    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Queue))));
+    assert!(held(app, card).is_some());
 }
 
 /// What the conversation in `card` holds to send once its provider can

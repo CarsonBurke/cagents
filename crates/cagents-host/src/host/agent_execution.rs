@@ -11,7 +11,7 @@ use super::{
 use crate::{
     agent_execution::{
         AcceptanceError, Accepted, Agent, Authority, Destination, HostedSession, Interrupted,
-        Lineage, Origin, Run, Spec, Start, State, Submit, Surface, Update,
+        Lineage, Origin, Run, Spec, Start, State, Submit, Surface, Update, WAITS_FOR_NEWER,
     },
     chat::{self, Command, PromptMode, runtime::Rejection},
     model::{AgentId, RunId, TerminalId},
@@ -36,7 +36,12 @@ mod consoles;
 pub(super) mod continuation;
 pub(super) use commands::{command_recipient_mode, submit_command};
 mod directory;
-pub(super) use directory::{Live, live_session, live_sessions, named, standings_of, tally};
+#[cfg(test)]
+pub(super) use directory::fixture_chat;
+pub(super) use directory::{
+    Live, everything_live, lineage_home, live_session, live_sessions, named, standings_of, tally,
+};
+pub(super) mod holds;
 pub(super) mod mailbox;
 pub(super) mod observations;
 pub(super) mod owed_modes;
@@ -49,7 +54,9 @@ pub(super) mod sandbox;
 mod saved_conversation;
 pub(in crate::host) mod settings;
 mod starting;
-pub(super) use resume::{reopen_ended, resume_after_boot, stage_stopped_login_prompt};
+pub(super) use resume::{
+    reopen_ended, resume_after_boot, send_refused_prompt_once_signed_in, stage_stopped_login_prompt,
+};
 pub(super) use starting::Unnamed;
 pub(super) mod terminals;
 mod transcript;
@@ -2510,7 +2517,7 @@ fn dispatch(
         .agent_run_resumes_after_update(accepted.run.id)
         .map_err(before)?;
     // What asks the conversation to carry on, where the run does.
-    let carry_on = if resumes {
+    let mut carry_on = if resumes {
         continues_after_update(&registry, accepted)?;
         let (past_limit, cut) = {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -2542,7 +2549,7 @@ fn dispatch(
                 .into(),
         ));
     }
-    let (request, attachments) = {
+    let (request, mut attachments) = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         let run = accepted.run.id;
         (
@@ -2914,7 +2921,9 @@ fn dispatch(
     {
         return Err((State::Cancelled, UNDELIVERED_CANCELLATION.into()));
     }
-    let owner_prompt = if carry_on.is_none() {
+    let asks_again =
+        carry_on.is_some() && lost_its_prompt(host, &registry, accepted.run.id, &session)?;
+    let owner_prompt = if carry_on.is_none() || asks_again {
         owner_run_prompt(host, accepted, &request, &handle).map_err(before)?
     } else {
         None
@@ -2926,9 +2935,21 @@ fn dispatch(
     super::client::ensure_control_open(host)
         .map_err(|error| (State::Interrupted, error.message))?;
     let run = accepted.run.id;
+    // What a message is given with; a prompt says it in its own words below.
+    let again = if asks_again {
+        registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .ask_agent_run_again(run)
+            .map_err(before)?;
+        chat::GIVEN_AGAIN
+    } else {
+        ""
+    };
     // A run carrying on a stopped turn asks its conversation to go on: the
-    // provider already has its prompt, or its message.
-    let submission = if let Some(text) = carry_on {
+    // provider already has its prompt, or its message, unless the computer
+    // went down before that was written out.
+    let submission = if let Some(text) = carry_on.take_if(|_| !asks_again) {
         submit_work(Some(host), session.id, &handle, || {
             handle.command_for_run(
                 run,
@@ -2943,16 +2964,28 @@ fn dispatch(
         .idempotency_key
         .starts_with(crate::agent_execution::MESSAGE_RUN_KEY)
     {
-        let late = mailbox::given_late(&registry, &request, now());
+        let late = mailbox::given_late(&registry, &request, now()) + again;
         mailbox::deliver_run(host, session.id, run, &handle, request.prompt, &late)
     } else if let Some(prompt) = owner_prompt {
-        mailbox::deliver_run(host, session.id, run, &handle, prompt, "")
+        mailbox::deliver_run(host, session.id, run, &handle, prompt, again)
     } else {
+        if asks_again {
+            // One that was only in memory went with the power. The provider
+            // would refuse the prompt for it, and the run would be over.
+            attachments.retain(|attachment| {
+                chat::attachment_assets::resolve(attachment).is_ok_and(|found| found.path.exists())
+            });
+        }
+        let prompt = chat::naming_images(request.prompt, &attachments);
+        let text = match &carry_on {
+            Some(notice) => chat::ask_again(&prompt, notice),
+            None => prompt,
+        };
         submit_work(Some(host), session.id, &handle, || {
             handle.command_for_run(
                 run,
                 Command::Prompt {
-                    text: chat::naming_images(request.prompt, &attachments),
+                    text,
                     attachments,
                     mode: PromptMode::Send,
                 },
@@ -3145,6 +3178,36 @@ fn settle_cut_turn(
     }
 }
 
+/// Whether the conversation in `chat` may be without the prompt of `run`,
+/// which is to go on there. Its provider had it, but writes nothing out before
+/// it goes on, so what it was asked last is gone where the computer went down
+/// in the seconds after. A prompt it gets twice is better than none, so this
+/// is so then unless the provider's file has it.
+fn lost_its_prompt(
+    host: &SharedHost,
+    registry: &SharedRegistry,
+    run: RunId,
+    chat: &chat::Session,
+) -> Result<bool, (State, String)> {
+    let failed = |message: String| (State::Failed, message);
+    let at_risk = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agent_run_prompt_at_risk(run)
+        .map_err(failed)?;
+    let Some(key) = at_risk else {
+        return Ok(false);
+    };
+    let chat = named_chat(registry, chat).map_err(failed)?;
+    // Read outside the registry, as a long conversation takes a while.
+    Ok(
+        !transcript::has_prompt(host, &chat, &key).unwrap_or_else(|error| {
+            tracing::warn!(%run, %error, "cannot tell whether a conversation still has its prompt");
+            false
+        }),
+    )
+}
+
 /// The prompt of a run an agent session gave an agent it started, framed
 /// as that session's message; `None` keeps the prompt as it came.
 ///
@@ -3212,8 +3275,8 @@ fn framed_or_bare(linked: bool, framed: Option<String>) -> Result<Option<String>
 /// not keep the provider, or an abandoned update, would otherwise leave the
 /// agent and its pane pointing at no conversation. `hosted` is the actor this
 /// daemon is running, so the bound descriptor is authenticated by being the
-/// same process; only the ID and its native continuity change. Retained Claude
-/// helpers save theirs through the outcome broker under their census instead.
+/// same process; only the ID and its native continuity change. Retained helpers
+/// save theirs through the outcome broker under their census instead.
 fn save_confirmed_identity(
     host: &SharedHost,
     registry: &SharedRegistry,
@@ -3256,12 +3319,14 @@ pub(super) fn persist_confirmed_identity(
     let Some(confirmed) = confirmed else {
         return Ok(false);
     };
-    if !matches!(
-        hosted.launch.provider,
-        crate::agent::Provider::Codex
-            | crate::agent::Provider::Antigravity
-            | crate::agent::Provider::Muse
-    ) {
+    if continuity.is_retained_actor()
+        || !matches!(
+            hosted.launch.provider,
+            crate::agent::Provider::Codex
+                | crate::agent::Provider::Antigravity
+                | crate::agent::Provider::Muse
+        )
+    {
         return Ok(false);
     }
     let Some(agent) = store.agent_for_session(hosted.id)? else {
@@ -3541,10 +3606,17 @@ fn note_takeover(registry: &Registry, run: &mut Run) -> Result<(), String> {
 }
 
 /// Tells whoever reads an unfinished `run` that it was cut off and cagents has
-/// it go on by itself. One that ended says so in its result.
+/// it go on by itself, or that it waits for a newer version of cagents. One
+/// that ended says in its result that it was cut off.
 fn note_cut(registry: &Registry, run: &mut Run) -> Result<(), String> {
-    if let Some(cut) = registry.agent_run_cut(run.id)? {
-        let said = cut.said(&crate::moment::Calendar::now());
+    let said = if run.state == State::Accepted && registry.agent_run_waits_for_newer(run.id)? {
+        Some(WAITS_FOR_NEWER.into())
+    } else {
+        registry
+            .agent_run_cut(run.id)?
+            .map(|cut| cut.said(&crate::moment::Calendar::now()))
+    };
+    if let Some(said) = said {
         run.result.diagnostic = Some(match run.result.diagnostic.take() {
             Some(other) => format!("{other}\n{said}"),
             None => said,
@@ -4872,9 +4944,11 @@ pub(super) fn process(
                 registry
                     .agents(Some(&origin))?
                     .into_iter()
-                    .map(|agent| {
-                        let (run, state) = registry.standing_agent_run_state(agent.id)?;
-                        Ok(Summary { agent, run, state })
+                    .filter_map(|agent| {
+                        // One that is over in a state this version has no word
+                        // for is left out, as the reply can't say so.
+                        let standing = registry.standing_agent_run_state(agent.id).transpose()?;
+                        Some(standing.map(|(run, state)| Summary { agent, run, state }))
                     })
                     .collect::<Result<Vec<_>, String>>()?
             };
@@ -5854,11 +5928,11 @@ pub(in crate::host) fn losses(
         let Some(why) = unfinished.lost(session) else {
             continue;
         };
-        let (_, state) = registry
+        let standing = registry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .standing_agent_run_state(agent.id)?;
-        if state.is_terminal() {
+        if standing.is_some_and(|(_, state)| state.is_terminal()) {
             losses.push(crate::terminal_ipc::named::AgentLost {
                 agent: agent.id,
                 why,
@@ -5870,8 +5944,8 @@ pub(in crate::host) fn losses(
 }
 
 /// Why an agent may only refuse `request` rather than give it `choice`, and
-/// what to do instead: its provider marks it for a person, or the agent is
-/// `limited` to its own mode, in which it is asked itself.
+/// what to do instead: its provider marks it for a person, this version of
+/// cagents can't read all of it, or the agent is `limited` to its own mode, in which it is asked itself.
 fn withheld_from_agent(
     request: &chat::Request,
     choice: &chat::Choice,
@@ -5881,10 +5955,14 @@ fn withheld_from_agent(
 ) -> Option<String> {
     const INSTEAD: &str = "Refuse it, or ask the person to answer it in the child's pane in cagents; the child stays yours.";
     if request.is_marked_for_a_person() {
+        let why = if request.is_unread() {
+            "cagents can't read everything it says".to_owned()
+        } else {
+            format!("{} marks it for a person", provider.label())
+        };
         return Some(format!(
-            "{} other than to refuse it, as {} marks it for a person. {INSTEAD}",
-            chat::PERSON_ONLY,
-            provider.label()
+            "{} other than to refuse it, as {why}. {INSTEAD}",
+            chat::PERSON_ONLY
         ));
     }
     if !limited {
@@ -5962,10 +6040,7 @@ fn create_console(
             .ok_or("The provider changed before opening its console")?;
         record.console_recipe = Some(recipe.clone());
     }
-    let mut retained_before = session.clone();
-    retained_before.launch.session_id = handle.confirmed_session_id();
-    chat::protocol::align_resume_identity(&mut retained_before.launch)?;
-    retained_before.native_continuity = handle.native_continuity();
+    let retained_before = handle.confirmed_source(session)?;
     let terminal = crate::model::TerminalSession {
         id: session.id,
         launch: recipe.clone(),

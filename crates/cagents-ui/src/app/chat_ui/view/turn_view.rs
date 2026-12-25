@@ -1834,6 +1834,8 @@ impl Runtime {
                     QueueTiming::Leaving
                 } else if followup.restored == Some(update_held::Restored::Doubtful) {
                     QueueTiming::Check
+                } else if self.disconnected && followup.until_connected {
+                    QueueTiming::OnceConnected
                 } else if self.followups_stopped && !self.snapshot.busy {
                     QueueTiming::Held
                 } else if self.update_holds {
@@ -1881,6 +1883,7 @@ impl Runtime {
                 timing: match waiting.waits {
                     For::Usage => QueueTiming::WithUsage,
                     For::Access => QueueTiming::ForAccess,
+                    For::Newer => QueueTiming::ForNewer,
                     For::Slot => QueueTiming::ForSlot,
                     For::Turn if self.update_holds => QueueTiming::AfterUpdate,
                     For::Turn if waiting.after_person && own_wait => QueueTiming::AfterReader,
@@ -2057,6 +2060,7 @@ impl Runtime {
                     QueueTiming::AfterUpdate
                     | QueueTiming::WithUsage
                     | QueueTiming::OnceRunning
+                    | QueueTiming::OnceConnected
                     | QueueTiming::Held
                     | QueueTiming::Check,
                 ) => send_now != Some(chat::SendNow::Declined),
