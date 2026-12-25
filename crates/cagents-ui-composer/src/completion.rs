@@ -440,11 +440,6 @@ impl State {
         self.offset.get()
     }
 
-    /// Sets the tracked scroll offset directly.
-    pub fn set_offset(&self, offset: f32) {
-        self.offset.set(offset);
-    }
-
     /// Replaces the tracked scroll offset and returns the previous value.
     pub fn replace_offset(&self, offset: f32) -> f32 {
         self.offset.replace(offset)
