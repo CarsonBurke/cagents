@@ -8,14 +8,18 @@ use super::{FrameError, read_frame_decoding};
 use crate::device::DeviceId;
 
 const MAGIC: [u8; 4] = *b"CAC1";
-/// The longest list of names a hello may carry. Readers up to 0.2.19 refuse a
-/// longer one, and with it every name in it.
-#[cfg(test)]
-const MAX_SENT_NAMES_BYTES: usize = 2048;
-/// How much of a list is read. It leaves room for later versions to send more
-/// once the readers above are no longer in use; names past it are ignored, as
-/// unknown ones are.
+/// How much of a list of names is read. Names past it are ignored, as unknown
+/// ones are.
 const MAX_READ_NAMES_BYTES: usize = 16 * 1024;
+/// The longest list a hello may carry. Lists are read only between equal
+/// protocol versions, and a daemon of protocol 330 built before
+/// [`MAX_READ_NAMES_BYTES`] refuses a client that sends more than 2048 bytes.
+#[cfg(test)]
+const MAX_SENT_NAMES_BYTES: usize = if crate::terminal_ipc::PROTOCOL_VERSION > 330 {
+    MAX_READ_NAMES_BYTES
+} else {
+    2048
+};
 
 /// A capability name identifies an immutable revision of an optional operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -534,7 +538,7 @@ mod tests {
         assert_eq!(hello.capabilities.unwrap(), None);
     }
 
-    /// Readers up to 0.2.19 get every name sent only while the list fits.
+    /// Adding a name past the limit needs a new protocol version.
     #[test]
     fn every_capability_has_its_own_bit_and_all_fit_in_one_hello() {
         let mut bits = 0;
@@ -577,10 +581,9 @@ mod tests {
         assert!(!names.contains(Capability::PrepareTerminalTranscript));
     }
 
-    /// A later version may know more names than fit in what 0.2.19 reads.
     #[test]
-    fn a_longer_hello_from_a_later_version_is_read() {
-        let mut names = "future.v1\n".repeat(MAX_SENT_NAMES_BYTES / 8);
+    fn a_hello_of_more_than_2048_bytes_is_read() {
+        let mut names = "future.v1\n".repeat(256);
         names.push_str("workspace.sequence.v1");
         let mut frame = Vec::new();
         write_frame(&mut frame, &(283_u16, MAGIC, names)).unwrap();
