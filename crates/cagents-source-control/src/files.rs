@@ -13,6 +13,9 @@ use cagents::repository::editor_file::{
 use cagents::repository::{RepoPath, RepositoryError};
 use std::path::Path;
 
+mod ignore;
+pub use ignore::add_to_gitignore;
+
 fn failure(message: impl Into<String>) -> RepositoryError {
     RepositoryError::File(message.into())
 }

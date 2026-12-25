@@ -8384,8 +8384,48 @@ fn a_changed_files_menu_is_about_the_files_picked_with_it() {
     );
     assert_eq!(
         labels(&state, ChangeArea::Untracked, "n.rs"),
-        with_paths(&["Open", "Stage", "Discard changes…", "Select", "Select all"])
+        with_paths(&[
+            "Open",
+            "Stage",
+            "Discard changes…",
+            "Add to .gitignore",
+            "Select",
+            "Select all"
+        ])
     );
+}
+
+/// It waits for Git's work on the checkout, and isn't offered for a name
+/// that `.gitignore` has no way to hold.
+#[test]
+fn an_untracked_file_is_added_to_gitignore_from_its_menu() {
+    let entry = |path: &str| {
+        let kind = ChangeKind::Untracked;
+        changed(repo_path(path), ChangeArea::Untracked, kind, None)
+    };
+    let mut snapshot = snapshot();
+    snapshot.status.entries = vec![entry("n.rs"), entry("line\nbreak")];
+    let mut source = SourceControlModel::ready(main_key(), &snapshot);
+    let offered = |source: &SourceControlModel, path: &str| {
+        let area = ChangeArea::Untracked;
+        let rows = &source.group(area).unwrap().rows;
+        let row = rows.iter().find(|row| row.entry.path == repo_path(path));
+        let picked = PickedChanges::default();
+        let menus = FileMenus::default();
+        worktree_panel::change_menu(source, area, row.unwrap(), false, picked, menus)
+            .into_iter()
+            .flatten()
+            .find(|(label, ..)| label == "Add to .gitignore")
+            .map(|(_, _, action, _)| action)
+    };
+    assert!(matches!(
+        offered(&source, "n.rs"),
+        Some(Some(SidebarAction::FileCommand { path, command: FileCommand::AddToGitignore, .. }))
+            if path == repo_path("n.rs")
+    ));
+    assert_eq!(offered(&source, "line\nbreak"), None);
+    source.set_mutation(Some(MutationKind::Fetch));
+    assert_eq!(offered(&source, "n.rs"), Some(None));
 }
 
 #[test]

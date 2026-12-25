@@ -196,6 +196,12 @@ pub enum RepositoryRequest {
     /// the conflict back as it was. A request of its own, so that a device
     /// from before it refuses it. Appended.
     ResolveConflict(ResolveConflictRequest),
+    /// Adds an untracked file or folder to the `.gitignore` at the top of its
+    /// checkout. Appended.
+    AddToGitignore {
+        worktree: PathBuf,
+        path: RepoPath,
+    },
 }
 
 /// Work put aside in the stash, which all worktrees of a repository share.
@@ -338,7 +344,8 @@ impl RepositoryRequest {
             | Self::Stash { worktree, .. }
             | Self::RestoreStash { worktree, .. }
             | Self::DropStash { worktree, .. }
-            | Self::Statuses { worktree, .. } => worktree,
+            | Self::Statuses { worktree, .. }
+            | Self::AddToGitignore { worktree, .. } => worktree,
             Self::ReadFile(request) => &request.worktree,
             Self::WriteFile(request) => &request.worktree,
             Self::History(request) => &request.worktree,
@@ -412,6 +419,7 @@ impl RepositoryRequest {
             | Self::Stash { worktree, .. }
             | Self::RestoreStash { worktree, .. }
             | Self::DropStash { worktree, .. }
+            | Self::AddToGitignore { worktree, .. }
             // Its Git and gh run in the checkout the lock is taken for.
             | Self::Review { worktree, .. } => worktree,
             Self::Discard(_)
@@ -861,6 +869,10 @@ mod tests {
             RepositoryRequest::Statuses {
                 worktree: "/srv/demo".into(),
                 checkouts: vec!["/srv/demo".into(), "/srv/demo-fix".into()],
+            },
+            RepositoryRequest::AddToGitignore {
+                worktree: "/srv/demo".into(),
+                path: RepoPath::from_bytes(b"out/\xff.log").unwrap(),
             },
         ]);
         for request in requests {

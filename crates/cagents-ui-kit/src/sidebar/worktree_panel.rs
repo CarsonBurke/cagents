@@ -3369,6 +3369,20 @@ pub(super) fn change_menu(
         };
         entries.push(Some((label, command.icon, command.action, Some(shown))));
     }
+    // No line of a `.gitignore` can name a file with a line break in its name.
+    if !several && row.entry.kind == ChangeKind::Untracked && !path.as_bytes().contains(&b'\n') {
+        let ignore = SidebarAction::FileCommand {
+            key: key.clone(),
+            path: path.clone(),
+            command: FileCommand::AddToGitignore,
+        };
+        entries.push(Some((
+            "Add to .gitignore".to_owned(),
+            Icon::Hide,
+            gated(ignore, source.busy()),
+            None,
+        )));
+    }
     if area != ChangeArea::Conflict {
         let gesture = |label: &str, gesture, shown| {
             let select = SidebarAction::SelectChanges {
@@ -3410,7 +3424,10 @@ pub(super) fn change_menu(
             FileCommand::CopyPath | FileCommand::CopyRelativePath => true,
             // A deleted file is nowhere to show.
             FileCommand::RevealInFileManager => row.entry.kind != ChangeKind::Deleted,
-            FileCommand::Rename | FileCommand::CopyFile | FileCommand::Delete => false,
+            FileCommand::Rename
+            | FileCommand::CopyFile
+            | FileCommand::Delete
+            | FileCommand::AddToGitignore => false,
         });
         entries.extend(paths.map(|(label, icon, command)| {
             let action = SidebarAction::FileCommand {

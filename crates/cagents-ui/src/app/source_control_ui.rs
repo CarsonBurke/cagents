@@ -493,6 +493,7 @@ impl Cagents {
             MutationKind::Stash => Some("Stashed your changes"),
             MutationKind::RestoreStash => Some("Restored the stash"),
             MutationKind::DropStash => Some("Deleted the stash"),
+            MutationKind::AddToGitignore => Some("Added to .gitignore"),
             // Git may have stopped again at a later step.
             MutationKind::Continue => Some("Continued past that step"),
             MutationKind::Skip => Some("Skipped that step"),
@@ -541,7 +542,8 @@ impl Cagents {
             | MutationKind::Skip
             | MutationKind::Stash
             | MutationKind::RestoreStash
-            | MutationKind::DropStash => None,
+            | MutationKind::DropStash
+            | MutationKind::AddToGitignore => None,
         };
         self.source_control_mutations.remove(&key.canonical_path);
         if committed && let Some(revision) = mutation.commit_revision {

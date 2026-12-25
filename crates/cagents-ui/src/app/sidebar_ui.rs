@@ -1328,6 +1328,27 @@ impl Cagents {
                 sidebar::FileCommand::Rename
                 | sidebar::FileCommand::CopyFile
                 | sidebar::FileCommand::Delete => Task::none(),
+                sidebar::FileCommand::AddToGitignore => {
+                    let Some(operation) =
+                        self.begin_mutation(&key, MutationKind::AddToGitignore, None)
+                    else {
+                        return ControlFlow::Break(Task::none());
+                    };
+                    let action = MutationOperation::AddToGitignore;
+                    let request = RepositoryRequest::AddToGitignore {
+                        worktree: key.canonical_path.clone(),
+                        path,
+                    };
+                    self.mutation_task(key, operation, action, request, move |reply| {
+                        (
+                            mutation_report(
+                                action,
+                                reply.and_then(RepositoryReply::into_mutation),
+                            ),
+                            false,
+                        )
+                    })
+                }
             },
             SidebarAction::NewEntry { .. } => Task::none(),
             // Hiding removes the control that did it.

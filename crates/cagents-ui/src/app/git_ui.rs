@@ -991,7 +991,8 @@ impl Cagents {
             | MutationKind::RestoreDiscarded
             | MutationKind::ResolveConflict
             | MutationKind::Stash
-            | MutationKind::RestoreStash => MutationRefresh::WorktreeOnly,
+            | MutationKind::RestoreStash
+            | MutationKind::AddToGitignore => MutationRefresh::WorktreeOnly,
             MutationKind::Commit
             | MutationKind::Push
             | MutationKind::Fetch

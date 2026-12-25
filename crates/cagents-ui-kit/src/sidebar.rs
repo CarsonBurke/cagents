@@ -3195,6 +3195,8 @@ pub enum MutationKind {
     RestoreStash,
     /// Deleting a stash.
     DropStash,
+    /// Adding a path to `.gitignore`.
+    AddToGitignore,
 }
 
 impl MutationKind {
@@ -3215,6 +3217,7 @@ impl MutationKind {
             Self::Stash => "Stashing…",
             Self::RestoreStash => "Restoring…",
             Self::DropStash => "Deleting…",
+            Self::AddToGitignore => "Adding to .gitignore…",
         }
     }
 }
@@ -4393,6 +4396,9 @@ pub enum FileCommand {
     /// Removes a file or a folder, to the trash where the desktop has one,
     /// once the host has asked.
     Delete,
+    /// Adds an untracked change to the checkout's `.gitignore`. Only the
+    /// Changes list offers it.
+    AddToGitignore,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -15841,6 +15841,11 @@ fn a_stash_or_an_operation_s_step_says_what_became_of_it() {
             "Deleted the stash",
         ),
         (
+            MutationKind::AddToGitignore,
+            MutationOperation::AddToGitignore,
+            "Added to .gitignore",
+        ),
+        (
             MutationKind::Continue,
             MutationOperation::Continue(None),
             "Continued past that step",
@@ -15859,6 +15864,26 @@ fn a_stash_or_an_operation_s_step_says_what_became_of_it() {
         source_control_mutated(&mut app, &key, id, None, false);
         assert_eq!(latest_notice(&app).message.as_str(), said);
     }
+}
+
+/// It runs as any change to the checkout does, one at a time, and the list is
+/// read again after it.
+#[test]
+fn adding_a_file_to_gitignore_is_a_change_to_the_checkout() {
+    let mut app = context_inspector_test_app(false);
+    let key = install_panel(&mut app);
+    app.active_workspace = Some(key.canonical_path.clone());
+    drop(app.update(Message::Sidebar(SidebarAction::FileCommand {
+        key: key.clone(),
+        path: crate::repository::RepoPath::parse("out/a.log").unwrap(),
+        command: sidebar::FileCommand::AddToGitignore,
+    })));
+    let running = &app.source_control_mutations[&key.canonical_path];
+    assert_eq!(running.kind, MutationKind::AddToGitignore);
+    assert!(
+        app.begin_mutation(&key, MutationKind::Fetch, None)
+            .is_none()
+    );
 }
 
 /// Git keeps the commits of the steps already done, and is out of the

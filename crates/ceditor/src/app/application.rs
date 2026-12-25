@@ -1835,6 +1835,13 @@ impl Application for Editor {
                             FileCommand::Rename | FileCommand::CopyFile | FileCommand::Delete => {
                                 self.begin_file_command(id, path.as_path(), command)
                             }
+                            FileCommand::AddToGitignore => self.git_command(
+                                id,
+                                MutationKind::AddToGitignore,
+                                move |_, root| {
+                                    cagents_source_control::add_to_gitignore(root, path, None)
+                                },
+                            ),
                         },
                         SidebarAction::NewEntry {
                             parent, directory, ..

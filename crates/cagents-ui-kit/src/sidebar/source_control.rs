@@ -1009,6 +1009,7 @@ pub enum MutationOperation {
     Stash,
     RestoreStash,
     DropStash,
+    AddToGitignore,
 }
 
 impl MutationOperation {
@@ -1030,6 +1031,7 @@ impl MutationOperation {
             Self::Stash => "Stashing",
             Self::RestoreStash => "Restoring the stash",
             Self::DropStash => "Deleting the stash",
+            Self::AddToGitignore => "Adding to .gitignore",
         }
     }
 }
@@ -1415,6 +1417,9 @@ impl MutationReport {
                         format!("Couldn't restore the stash{in_loc}.")
                     }
                     MutationOperation::DropStash => format!("Couldn't delete the stash{in_loc}."),
+                    MutationOperation::AddToGitignore => {
+                        format!("Couldn't add to .gitignore{in_loc}.")
+                    }
                 }
             }
             MutationReportOutcome::SucceededWithWarnings { warnings } => {
@@ -1549,6 +1554,7 @@ impl MutationReport {
                 | MutationOperation::Stash
                 | MutationOperation::RestoreStash
                 | MutationOperation::DropStash
+                | MutationOperation::AddToGitignore
                 | MutationOperation::ResolveConflict => format!(
                     "{}{in_loc} may or may not have finished. Checking what Git holds now.",
                     self.operation.noun()
