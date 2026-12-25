@@ -3150,6 +3150,13 @@ mod tests {
         assert_eq!(kept.outgoing.prompt.text(), "Held");
         assert_eq!(kept.doubt, Doubt::ToAsk);
         assert!(runtime.composer.text().trim().is_empty());
+
+        // Up brings it back, whatever the conversation comes to show.
+        publish(&mut app, card, |snapshot| {
+            snapshot.items = vec![user_text("before", "Asked before")];
+        });
+        drop(app.handle_chat_ui(Action::HistoryOlder(target)));
+        assert_eq!(chat_runtime(&app, card).composer.text().trim(), "Held");
     }
 
     /// A message not confirmed is not taken for an older one that reads the

@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 
 use cagents::{
     agent::Provider,
@@ -10,7 +10,9 @@ pub use cagents::{chat::unanswered::message_key, model::RecoveredChatPrompt as P
 
 /// Sent prompts, recoverable submissions, and the draft set aside during recall.
 pub struct History<Editor> {
-    entries: Vec<Prompt>,
+    entries: Vec<Entry>,
+    /// The conversation whose messages `entries` name.
+    thread: Option<String>,
     recoverable: BTreeMap<RecoverySource, Vec<Prompt>>,
     checkpointed: BTreeMap<RecoveredChatPromptScope, Vec<Prompt>>,
     recovery_source: RecoverySource,
@@ -18,6 +20,63 @@ pub struct History<Editor> {
     /// Drafts that edited prompts took the place of, oldest first. A walk
     /// meets them between the sent prompts and the recoverable submissions.
     set_aside: Vec<Prompt>,
+}
+
+/// How many sent prompts are kept once the transcript no longer shows them,
+/// the oldest going first. Together their text is also at most a window's.
+const ENTRIES: usize = 128;
+
+struct Entry {
+    prompt: Prompt,
+    /// Which message of the transcript this is, once a page has shown it.
+    key: Option<String>,
+}
+
+impl Entry {
+    /// Takes what a page shows of its message. A page can end between a
+    /// message's words and its files, so one at its `edge` takes none away.
+    fn show(&mut self, message: Sent<'_>, edge: bool) {
+        if self.key.as_deref() != Some(message.key) {
+            self.key = Some(message.key.to_owned());
+        }
+        if message.cut {
+            return;
+        }
+        // Reuse existing prompt storage when a refresh keeps the same text.
+        if self.prompt.text != message.text {
+            self.prompt.text.clear();
+            self.prompt.text.push_str(&message.text);
+        }
+        if !edge || message.attachments.len() >= self.prompt.attachments.len() {
+            self.prompt.attachments = message.attachments;
+        }
+    }
+}
+
+impl From<Sent<'_>> for Entry {
+    fn from(message: Sent<'_>) -> Self {
+        Self {
+            prompt: Prompt {
+                text: message.text.into_owned(),
+                attachments: message.attachments,
+            },
+            key: Some(message.key.to_owned()),
+        }
+    }
+}
+
+/// One message the reader sent, as a page of the transcript shows it.
+struct Sent<'a> {
+    first: &'a chat::Item,
+    key: &'a str,
+    /// The item its words are, which can take several rows.
+    words: Option<&'a str>,
+    text: Cow<'a, str>,
+    /// How long the words are in full, where the page says so.
+    bytes: u64,
+    attachments: Vec<Attachment>,
+    /// Whether the page lacks some of its words or the files before these.
+    cut: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -65,6 +124,7 @@ impl<Editor> Default for History<Editor> {
     fn default() -> Self {
         Self {
             entries: Vec::new(),
+            thread: None,
             recoverable: BTreeMap::new(),
             checkpointed: BTreeMap::new(),
             recovery_source: RecoverySource::Unscoped(None),
@@ -155,7 +215,8 @@ impl<Editor> History<Editor> {
         None
     }
 
-    /// Consecutive sends of the same text and files form one history entry.
+    /// Consecutive sends of the same text and files form one history entry,
+    /// as does a message that the transcript showed before it was confirmed.
     pub fn remember(&mut self, text: String, attachments: Vec<Attachment>) {
         let prompt = Prompt { text, attachments };
         if !self.is_browsing()
@@ -163,13 +224,24 @@ impl<Editor> History<Editor> {
         {
             recoverable.retain(|recovered| recovered != &prompt);
         }
-        if self.entries.last() != Some(&prompt) {
+        let images = |prompt: &Prompt| {
+            let attachments = prompt.attachments.iter();
+            attachments
+                .filter(|attachment| attachment.reference.is_some())
+                .count()
+        };
+        if !self.entries.last().is_some_and(|newest| {
+            newest.prompt == prompt
+                || newest.key.is_some()
+                    && same_words(&newest.prompt.text, &prompt.text)
+                    && images(&newest.prompt) == images(&prompt)
+        }) {
             if let Some(browse) = &mut self.browse
                 && browse.index >= self.entries.len()
             {
                 browse.index += 1;
             }
-            self.entries.push(prompt);
+            self.entries.push(Entry { prompt, key: None });
         }
     }
 
@@ -418,7 +490,7 @@ impl<Editor> History<Editor> {
             }
         }
         let browse = self.browse.as_ref().expect("active history walk");
-        let Some(prompt) = self.entries.get(browse.index) else {
+        let Some(Entry { prompt, .. }) = self.entries.get(browse.index) else {
             let unsent = browse.index - self.entries.len();
             let held = self
                 .set_aside
@@ -443,15 +515,15 @@ impl<Editor> History<Editor> {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn entries(&self) -> &[Prompt] {
-        &self.entries
+    pub fn entries(&self) -> Vec<&Prompt> {
+        self.entries.iter().map(|entry| &entry.prompt).collect()
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn texts(&self) -> Vec<&str> {
         self.entries
             .iter()
-            .map(|prompt| prompt.text.as_str())
+            .map(|entry| entry.prompt.text.as_str())
             .collect()
     }
 
@@ -459,9 +531,12 @@ impl<Editor> History<Editor> {
     pub fn seed_texts(&mut self, texts: &[&str]) {
         self.entries = texts
             .iter()
-            .map(|&text| Prompt {
-                text: text.to_owned(),
-                attachments: Vec::new(),
+            .map(|&text| Entry {
+                prompt: Prompt {
+                    text: text.to_owned(),
+                    attachments: Vec::new(),
+                },
+                key: None,
             })
             .collect();
     }
@@ -471,82 +546,234 @@ impl<Editor> History<Editor> {
         self.browse.as_ref().map(|browse| browse.index)
     }
 
-    /// Reuse existing prompt storage when a refresh keeps the same text.
-    fn reuse_entry(&mut self, index: usize, text: &str) {
-        if let Some(record) = self.entries.get_mut(index) {
-            if record.text != text {
-                record.text.clear();
-                record.text.push_str(text);
-            }
-            record.attachments.clear();
-        } else {
-            self.entries.push(Prompt {
-                text: text.to_owned(),
-                attachments: Vec::new(),
-            });
-        }
-    }
-
-    /// Restored and paged conversations carry their own prompt history.
+    /// Restored and paged conversations carry their own prompt history. A page
+    /// is only part of one, so what it says nothing about stays.
     /// Preserve a recalled index while the reader is walking it.
-    pub fn refresh(&mut self, provider: Provider, items: &[Arc<chat::Item>]) {
+    pub fn refresh(&mut self, provider: Provider, page: &chat::Snapshot) {
         if self.is_browsing() {
             return;
         }
-        let mut prompt_count = 0;
-        let mut prompt = None;
-        for item in items {
-            match (&item.role, &item.content) {
-                (chat::Role::User, ItemContent::Text { text, .. }) => {
+        if let Some(thread) = &page.session_id
+            && self.thread.as_ref() != Some(thread)
+            && self.thread.replace(thread.clone()).is_some()
+        {
+            self.entries.retain(|entry| entry.key.is_none());
+        }
+        let starts = !page.has_earlier && page.history.earlier() == 0 && !page.history_loading;
+        let ends = !page.has_later;
+        let mut sent = sent(provider, page, starts);
+        let names = |entry: &Entry, message: &Sent<'_>| entry.key.as_deref() == Some(message.key);
+        // Part of a message is another message, and no use to send again.
+        sent.retain(|message| {
+            !message.cut || self.entries.iter().any(|entry| names(entry, message))
+        });
+        if sent.is_empty() {
+            return;
+        }
+        let known = |entry: &Entry| sent.iter().any(|message| names(entry, message));
+        let first = self.entries.iter().position(known);
+        let last = self.entries.iter().rposition(known);
+        // The entries this page decides about. It knows best from the first
+        // message it shares with them, which is how a rewound one goes.
+        let decided = match (first, last) {
+            _ if starts && ends => 0..self.entries.len(),
+            (Some(first), Some(last)) => {
+                let from = if starts { 0 } else { first };
+                from..if ends { self.entries.len() } else { last + 1 }
+            }
+            _ if ends => 0..self.entries.len(),
+            // Before all others, or the only ones known.
+            _ if starts || self.entries.iter().all(|entry| entry.key.is_none()) => 0..0,
+            // How far back it is can't be told.
+            _ => return,
+        };
+        // Nothing shared with the end of the conversation: all of it is newer,
+        // or the provider names the same messages anew.
+        let apart = ends && !starts && first.is_none();
+        let later = self.entries.split_off(decided.end);
+        let old = self.entries.split_off(decided.start);
+
+        // Which message of the page each of them is, in the page's order.
+        let mut places = vec![None; old.len()];
+        let mut before = sent.len();
+        for (place, entry) in places.iter_mut().zip(&old).rev() {
+            *place = sent[..before]
+                .iter()
+                .rposition(|message| names(entry, message));
+            before = place.unwrap_or(before);
+        }
+        if ends {
+            // One sent from here has no name until the page shows it, which it
+            // does after the messages before it.
+            for index in (0..old.len()).rev() {
+                let nameless = apart || old[index].key.is_none();
+                if places[index].is_some() || !nameless {
+                    continue;
+                }
+                let from = places[..index].iter().flatten().next_back();
+                let from = from.map_or(0, |place| place + 1);
+                let to = places[index + 1..].iter().flatten().next();
+                let to = to.copied().unwrap_or(sent.len());
+                places[index] = sent[from..to]
+                    .iter()
+                    .rposition(|message| same_words(&message.text, &old[index].prompt.text))
+                    .map(|place| from + place);
+            }
+        }
+
+        let count = sent.len();
+        let mut sent = sent.into_iter();
+        let mut next = 0;
+        if places.iter().all(Option::is_none) && old.iter().all(|entry| entry.key.is_none()) {
+            // Those known were sent since, by a chat that kept none before.
+            self.entries.extend(sent.by_ref().map(Entry::from));
+        }
+        for (mut entry, place) in old.into_iter().zip(places) {
+            if let Some(place) = place {
+                self.entries
+                    .extend(sent.by_ref().take(place - next).map(Entry::from));
+                next = place + 1;
+                if let Some(message) = sent.next() {
+                    let edge = place == 0 && !starts || next == count && !ends;
+                    entry.show(message, edge);
+                }
+            } else if entry.key.is_some() && !apart {
+                // The conversation no longer has it.
+                continue;
+            }
+            self.entries.push(entry);
+        }
+        self.entries.extend(sent.map(Entry::from));
+        self.entries.extend(later);
+
+        let mut bytes = 0;
+        let kept = self
+            .entries
+            .iter()
+            .rev()
+            .take(ENTRIES)
+            .take_while(|entry| {
+                bytes += entry.prompt.text.len();
+                bytes <= chat::TRANSCRIPT_WINDOW_BYTES
+            })
+            .count()
+            .max(1);
+        self.entries.drain(..self.entries.len() - kept);
+    }
+}
+
+/// Whether two prompts say the same, however their words are spaced.
+fn same_words(one: &str, other: &str) -> bool {
+    one.split_whitespace().eq(other.split_whitespace())
+}
+
+/// The item a row shows, which is one of several when its text is long.
+fn whole(id: &str) -> &str {
+    chat::TranscriptPart::parse(id).map_or(id, |part| part.item)
+}
+
+/// The messages of the reader's on `page`, each whole where the page has all
+/// of it. `starts` says that the conversation begins there.
+fn sent<'a>(provider: Provider, page: &'a chat::Snapshot, starts: bool) -> Vec<Sent<'a>> {
+    let sources = &page.text_copy_sources.conversation;
+    let aligned = sources.len() == page.items.len();
+    let begin = |first: &'a chat::Item| {
+        let id = whole(&first.id);
+        Sent {
+            first,
+            key: message_key(provider, id).unwrap_or(id),
+            words: None,
+            text: Cow::Borrowed(""),
+            bytes: 0,
+            attachments: Vec::new(),
+            cut: false,
+        }
+    };
+    let mut sent: Vec<Sent<'a>> = Vec::new();
+    // Whether what follows can be more of the last message.
+    let mut open = false;
+    for (index, item) in page.items.iter().enumerate() {
+        if item.role != chat::Role::User {
+            open = false;
+            continue;
+        }
+        match &item.content {
+            ItemContent::Text { text, .. } => {
+                let id = whole(&item.id);
+                match sent.last_mut() {
+                    Some(message) if open && message.words == Some(id) => {
+                        message.text.to_mut().push_str(text);
+                    }
                     // A blank original user block still starts a fresh
                     // image-only prompt instead of borrowing older prose.
-                    let index = prompt_count;
-                    prompt_count += 1;
-                    self.reuse_entry(index, text);
-                    let key = message_key(provider, &item.id).unwrap_or(&item.id);
-                    prompt = Some((key, index, text.trim().is_empty()));
+                    _ => sent.push(Sent {
+                        words: Some(id),
+                        text: Cow::Borrowed(text),
+                        bytes: aligned
+                            .then(|| sources[index].as_ref())
+                            .flatten()
+                            .map_or(0, |source| source.bytes),
+                        cut: id != item.id,
+                        ..begin(item)
+                    }),
                 }
-                (
-                    chat::Role::User,
-                    ItemContent::Image {
-                        path,
-                        reference: Some(reference),
-                        ..
-                    },
-                ) if reference.validate().is_ok() => {
-                    let key = message_key(provider, &item.id).unwrap_or(&item.id);
-                    let (index, image_only) = match prompt {
-                        Some((current, index, image_only)) if current == key => (index, image_only),
-                        _ => {
-                            let index = prompt_count;
-                            prompt_count += 1;
-                            self.reuse_entry(index, "");
-                            prompt = Some((key, index, true));
-                            (index, true)
-                        }
-                    };
-                    let record = &mut self.entries[index];
-                    if image_only {
-                        if !record.text.is_empty() {
-                            record.text.push(' ');
-                        }
-                        record.text.push_str(&reference.token());
-                    }
+                open = true;
+            }
+            ItemContent::Image {
+                path,
+                reference: Some(reference),
+                ..
+            } if reference.validate().is_ok() => {
+                if !open
+                    || !sent
+                        .last()
+                        .is_some_and(|message| one_message(provider, message.first, item))
+                {
+                    sent.push(begin(item));
+                    open = true;
+                }
+                if let Some(message) = sent.last_mut() {
                     // Snapshot paths belong to the producing backend. Replay
                     // resolves the immutable receipt on that backend.
-                    record.attachments.push(Attachment {
+                    message.attachments.push(Attachment {
                         path: path.into(),
                         reference: Some(reference.clone()),
                     });
                 }
-                (chat::Role::User, _) => {}
-                _ => prompt = None,
+            }
+            _ => {}
+        }
+    }
+    for message in &mut sent {
+        message.cut |= message.bytes > message.text.len() as u64;
+        if message.text.trim().is_empty() {
+            // An image is named in the text it goes with.
+            for reference in message
+                .attachments
+                .iter()
+                .filter_map(|attachment| attachment.reference.as_ref())
+            {
+                let text = message.text.to_mut();
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                text.push_str(&reference.token());
             }
         }
-        self.entries.truncate(prompt_count);
-        self.entries
-            .retain(|record| !record.text.trim().is_empty() || !record.attachments.is_empty());
     }
+    // The page can begin among the files of a message.
+    if !starts
+        && let Some(item) = page.items.first()
+        && matches!(item.content, ItemContent::Image { .. })
+        && !(message_key(provider, &item.id).is_some()
+            && (item.id.ends_with(":0") || item.id.ends_with("/0")))
+        && let Some(message) = sent.first_mut()
+        && (std::ptr::eq(message.first, &**item) || one_message(provider, item, message.first))
+    {
+        message.cut = true;
+    }
+    sent.retain(|message| !message.text.trim().is_empty() || !message.attachments.is_empty());
+    sent
 }
 
 /// Whether `later`, the reader's item right after `earlier`, is another part of
@@ -715,7 +942,7 @@ mod tests {
             );
 
             // The reader can still walk this exact history after a refresh.
-            history.refresh(Provider::Codex, &[]);
+            history.refresh(Provider::Codex, &chat::Snapshot::default());
             let Step::Recall { text, .. } = history.step(true, || unreachable!()) else {
                 panic!("previous prompt should be recalled")
             };
@@ -745,6 +972,33 @@ mod tests {
             assert_eq!(draft.attachments, [draft_image, kept_file]);
             assert!(!history.is_browsing());
         });
+    }
+
+    #[test]
+    fn a_bounded_number_of_sent_prompts_outlives_the_window() {
+        let mut history = History::<String>::default();
+        for turn in 0..=ENTRIES {
+            let page = chat::Snapshot {
+                has_earlier: true,
+                items: vec![Arc::new(chat::Item {
+                    id: format!("{turn}/input/0"),
+                    role: chat::Role::User,
+                    content: ItemContent::Text {
+                        text: format!("message {turn}"),
+                        thinking: false,
+                        phase: chat::Phase::default(),
+                    },
+                    at: None,
+                    started_at: None,
+                })],
+                ..chat::Snapshot::default()
+            };
+            history.refresh(Provider::Codex, &page);
+        }
+        let texts = history.texts();
+        assert_eq!(texts.len(), ENTRIES);
+        assert_eq!(texts[0], "message 1");
+        assert_eq!(texts[ENTRIES - 1], format!("message {ENTRIES}"));
     }
 
     #[test]

@@ -16899,6 +16899,166 @@ fn identical_history_prose_does_not_borrow_an_earlier_turns_image_authority() {
     });
 }
 
+/// What Up brings into the composer, newest first. Leaves the draft as it was.
+fn recalled(app: &mut Cagents, target: Target) -> Vec<(String, Vec<Attachment>)> {
+    let mut recalled = Vec::new();
+    while chat_runtime(app, target.card).history.index() != Some(0) {
+        drop(app.handle_chat_ui(Action::HistoryOlder(target)));
+        let runtime = chat_runtime(app, target.card);
+        if !runtime.history.is_browsing() {
+            break;
+        }
+        recalled.push((
+            runtime.composer.text().trim_end().to_owned(),
+            runtime.attachments.clone(),
+        ));
+    }
+    while chat_runtime(app, target.card).history.is_browsing() {
+        drop(app.handle_chat_ui(Action::HistoryNewer(target)));
+    }
+    recalled
+}
+
+/// The words of what Up brings into the composer, newest first.
+fn recalled_words(app: &mut Cagents, target: Target) -> Vec<String> {
+    let recalled = recalled(app, target).into_iter();
+    recalled.map(|(words, _)| words).collect()
+}
+
+/// A message of the reader's in a Codex transcript.
+fn codex_message(turn: &str, words: &str) -> Arc<chat::Item> {
+    item(format!("{turn}/input/0"), chat::Role::User, text(words))
+}
+
+/// A window's worth of what an agent says while it works.
+fn long_work() -> Vec<Arc<chat::Item>> {
+    (0..128)
+        .map(|step| presentation_text(&format!("step-{step}"), "Working"))
+        .collect()
+}
+
+#[test]
+fn up_recalls_a_message_that_a_long_turn_pushed_out_of_the_window() {
+    // The transcript can show a message before its sending is confirmed.
+    for shown_first in [false, true] {
+        let (mut app, card, target, handle) = history_app();
+        write(&mut app, card, "Fix the build");
+        submit(&mut app, card);
+        let show = |app: &mut Cagents| {
+            publish(app, target, &handle, |snapshot| {
+                snapshot.items = vec![codex_message("first", "Fix the build")];
+            });
+        };
+        if shown_first {
+            show(&mut app);
+        }
+        settle(&mut app, card, Ok(()));
+        if !shown_first {
+            show(&mut app);
+        }
+        assert_eq!(recalled_words(&mut app, target), ["Fix the build"]);
+
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.items = long_work();
+        });
+        assert_eq!(recalled_words(&mut app, target), ["Fix the build"]);
+
+        // What arrives while the reader looks through them waits.
+        drop(app.handle_chat_ui(Action::HistoryOlder(target)));
+        let next = |snapshot: &mut Snapshot| {
+            snapshot.items.remove(0);
+            snapshot
+                .items
+                .push(codex_message("second", "Run the tests"));
+        };
+        publish(&mut app, target, &handle, next);
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.composer.text().trim_end(), "Fix the build");
+        drop(app.handle_chat_ui(Action::HistoryNewer(target)));
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.items.remove(0);
+            snapshot.items.push(presentation_text("ran", "They pass"));
+        });
+        assert_eq!(
+            recalled_words(&mut app, target),
+            ["Run the tests", "Fix the build"],
+            "shown first: {shown_first}"
+        );
+    }
+}
+
+#[test]
+fn up_recalls_what_the_conversation_still_has_in_its_order() {
+    let (mut app, _, target, handle) = history_app();
+    let show = |app: &mut Cagents, has_later, items: &[Arc<chat::Item>]| {
+        publish(app, target, &handle, |snapshot| {
+            snapshot.has_later = has_later;
+            snapshot.items = items.to_vec();
+        });
+        recalled_words(app, target)
+    };
+    let one = codex_message("one", "Plan it");
+    let answer = presentation_text("answer", "Done");
+    let latest = [
+        one.clone(),
+        answer.clone(),
+        codex_message("two", "Go on"),
+        presentation_text("again", "Done"),
+        codex_message("three", "Go on"),
+    ];
+    let all = ["Go on", "Go on", "Plan it"];
+    assert_eq!(show(&mut app, false, &latest), all);
+    // How far back a page is that shares nothing with these can't be told.
+    let distant = [codex_message("zero", "Long ago"), answer.clone()];
+    assert_eq!(show(&mut app, true, &distant), all);
+    let before = [codex_message("half", "Look around"), one.clone()];
+    assert_eq!(
+        show(&mut app, true, &before),
+        ["Go on", "Go on", "Plan it", "Look around"]
+    );
+    // A rewind took the last two.
+    let rewound = [one, answer];
+    assert_eq!(show(&mut app, false, &rewound), ["Plan it", "Look around"]);
+}
+
+#[test]
+fn up_recalls_only_messages_of_the_thread_shown() {
+    let (mut app, _, target, handle) = history_app();
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.items = vec![codex_message("one", "Plan it")];
+    });
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.session_id = Some("0199a2b4-5c6d-7e8f-9a0b-1c2d3e4f5a6c".into());
+        snapshot.items = vec![codex_message("other", "Try another way")];
+    });
+    assert_eq!(recalled_words(&mut app, target), ["Try another way"]);
+}
+
+#[test]
+fn up_recalls_a_message_shown_in_parts_whole_and_once() {
+    let (mut app, _, target, handle) = history_app();
+    let long = "Words that go on. ".repeat(chat::TRANSCRIPT_PART_BYTES / 16);
+    let long = long.trim_end();
+    let parts = |turn: &str, window| {
+        logical_prose::parts(&format!("{turn}/input/0"), long, window)
+            .iter()
+            .map(|part| item(part.id.clone(), chat::Role::User, part.content.clone()))
+            .collect::<Vec<_>>()
+    };
+    // The second time, its start has left the window.
+    for window in [0..2, 1..2] {
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.items = parts("long", window);
+        });
+        assert!(recalled_words(&mut app, target) == [long]);
+    }
+    // Only the end of another is no message to send.
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.items = parts("other", 1..2);
+    });
+    assert!(recalled_words(&mut app, target) == [long]);
+}
+
 #[test]
 fn refreshed_history_keeps_identical_prose_turns_separate_and_replays_all_image_only_inputs() {
     chat::attachment_assets::with_test_image(|first| {
@@ -17006,11 +17166,14 @@ fn refreshed_history_keeps_identical_prose_turns_separate_and_replays_all_image_
 
         let handle = runtime.handle().unwrap().clone();
         let publication = runtime.snapshot.as_ref().clone();
-        let history = runtime.history.entries().to_vec();
+        let history: Vec<_> = runtime.history.entries().into_iter().cloned().collect();
         runtime.set_visible(false).unwrap();
         runtime.cool();
         assert_eq!(runtime.history.index(), Some(0));
-        assert_eq!(runtime.history.entries(), history);
+        assert_eq!(
+            runtime.history.entries(),
+            history.iter().collect::<Vec<_>>()
+        );
         assert_eq!(runtime.attachments, [first.clone()]);
         assert_eq!(runtime.unsent_attachments(), [draft.clone()]);
         assert_eq!(runtime.unsent_text(), "Unsent image draft");
@@ -17031,7 +17194,10 @@ fn refreshed_history_keeps_identical_prose_turns_separate_and_replays_all_image_
         runtime.set_visible(true).unwrap();
         handle.replace_snapshot_for_test(publication);
         runtime.refresh();
-        assert_eq!(runtime.history.entries(), history);
+        assert_eq!(
+            runtime.history.entries(),
+            history.iter().collect::<Vec<_>>()
+        );
         assert_eq!(runtime.attachments, [draft]);
     });
 }
@@ -19152,6 +19318,9 @@ pub(in crate::app) fn live_chat_in(
     settle(app, card, Ok(()));
     if let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) {
         preparation::drain_fixture(runtime);
+        // No fixture transcript shows the message that started it, so Up
+        // doesn't offer it either.
+        runtime.history.release_if_idle();
     }
     assert!(chat_runtime(app, card).queued.is_none());
     card
