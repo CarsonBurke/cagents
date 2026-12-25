@@ -8,12 +8,15 @@
 //! that stops ends every process below it first. A daemon that ran below an
 //! earlier one is therefore gone, with everything it ran. An update, a crash or
 //! a stop of cagents alone leaves the manager as it is, and so does a logout
-//! while lingering is on.
+//! while lingering is on. A `user@.service` changed to `KillMode=process` would
+//! let processes outlive their manager; then only what each conversation's own
+//! record shows keeps it from starting twice.
 //!
 //! Each daemon adds itself to a record in the data directory. Only the daemons
 //! named there are taken to have ended, so whatever is unknown, such as a
 //! daemon that predates the record or ran outside the manager, proves nothing.
-//! Where there is no systemd nothing is recorded.
+//! Nor does another user's record, as in a copied or shared home directory:
+//! their manager may still run. Where there is no systemd nothing is recorded.
 
 use std::{
     path::{Path, PathBuf},
@@ -32,6 +35,8 @@ const DAEMONS: usize = 512;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Record {
+    /// Whose service manager it is.
+    user: u32,
     boot: BootId,
     /// The invocation ID of the user's service manager.
     manager: String,
@@ -147,7 +152,9 @@ impl Login {
 }
 
 fn entered(earlier: Option<Record>, proof: &HostSessionProof, manager: String) -> Record {
-    let mut record = match earlier.filter(|earlier| earlier.boot == proof.boot_id) {
+    let user = crate::daemon::current_uid();
+    let earlier = earlier.filter(|earlier| earlier.user == user && earlier.boot == proof.boot_id);
+    let mut record = match earlier {
         // The person came back before the manager was ended.
         Some(same) if same.manager == manager => Record {
             closing_at: None,
@@ -159,6 +166,7 @@ fn entered(earlier: Option<Record>, proof: &HostSessionProof, manager: String) -
             Record { manager, ..before }
         }
         None => Record {
+            user,
             boot: proof.boot_id.clone(),
             manager,
             daemons: Vec::new(),
@@ -339,6 +347,37 @@ mod tests {
         let second = daemon("boot", "b");
         let login = Login::enter_at(path, &second, Some("second".into())).unwrap();
         assert!(!login.followed_a_logout());
+    }
+
+    /// Two users can come to share a record through a copied or shared home
+    /// directory. Each has a manager, and neither's says anything of the other's.
+    #[test]
+    fn only_a_record_of_the_same_user_tells_what_ended() {
+        let data = tempfile::tempdir().unwrap();
+        let path = data.path().join(RECORD);
+        let enter = |id: &str, manager: &str| {
+            let directory = data.path().to_path_buf();
+            Login::enter_at(directory, &daemon("boot", id), Some(manager.into())).unwrap()
+        };
+        let change = |change: &dyn Fn(&mut serde_json::Value)| {
+            let mut record = private_store::load(&path).ok().flatten().unwrap();
+            change(&mut record);
+            private_store::save(&path, &record).unwrap();
+        };
+        enter("a", "first");
+        assert_eq!(ended(&enter("b", "second")), ["a"]);
+
+        change(&|record| record["user"] = (crate::daemon::current_uid() ^ 1).into());
+        assert!(!enter("c", "third").followed_a_logout());
+        // From here on the record is this user's.
+        assert_eq!(ended(&enter("d", "fourth")), ["c"]);
+
+        // One that doesn't say whose it is.
+        change(&|record| {
+            record.as_object_mut().unwrap().remove("user").unwrap();
+        });
+        assert!(!enter("e", "fifth").followed_a_logout());
+        assert_eq!(ended(&enter("f", "sixth")), ["e"]);
     }
 
     #[test]
