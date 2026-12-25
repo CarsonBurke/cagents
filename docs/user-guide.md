@@ -680,9 +680,24 @@ isn't met, or a repository your account can't merge in holds it back, and the
 question says what to do. Rules an administrator could pass over are left to
 GitHub.
 
-Only you can merge this way: cagents refuses agents, whatever their permissions,
-on this computer and on linked ones. That covers merging from cagents only. An
-agent that may run `gh` can still merge with it, as one can for work you marked
+`cagents work merge` does the same from a shell:
+
+```sh
+cagents work merge 123 --dry-run        # what merging it would do; merges nothing
+cagents work merge 123 --yes            # merge when nothing stands against it
+cagents work merge 123 --anyway --yes   # merge despite a failed check or a request for changes
+```
+
+It takes a pull request's number, its URL, or a card's branch or worktree. What
+holds a merge back here holds it back there too. `--head COMMIT` merges only if
+the pull request is still at that commit, and `--title` and `--body` change what
+the merge's commit says.
+
+An agent with **Full approvals** on this computer can merge with that command, by
+the same rules, and the background service's log says which agent did. cagents
+refuses other agents, and every agent on a linked computer. That covers merging
+from cagents only. An agent that may run `gh` can still merge with it, as one can
+for work you marked
 [**Steward and merge**](#automations-that-work-through-the-steward-queue).
 
 From your phone, open the pull request under **Work** and press **Merge…**. It

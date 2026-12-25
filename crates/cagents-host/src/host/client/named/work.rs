@@ -47,24 +47,29 @@ pub(super) fn show(
     reply::<WorkShow>(frame, proof, WorkShowReply(shown), Vec::new())
 }
 
-/// Asks about merging a pull request, or merges it. The person's alone: every
-/// agent is refused before GitHub is asked anything.
+/// Asks about merging a pull request, or merges it, for the person or an agent
+/// with Full approvals. Any other agent is refused before GitHub is asked
+/// anything.
 pub(super) fn merge(
     host: &SharedHost,
     client_id: ClientId,
     frame: &NamedEnvelope,
     proof: &HostSessionProof,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
-    use crate::host::agent_execution::terminals::{Guardrail, admit_person_only};
+    use crate::{github::merging::Request, host::agent_execution::terminals::admit_person_or_full};
     let asked = std::time::Instant::now();
     ensure_open(host, None)?;
+    let MergePullRequest(request) = payload::<MergePullRequest>(frame)?;
+    let named = match &request {
+        Request::Ask(_) => "ask_about_merging",
+        Request::Merge(_) => "merge_pull_request",
+    };
     {
         // Held only to admit it: GitHub can take minutes to answer.
         let gate = control_gate(host);
         let _shared = gate.shared();
-        admit_person_only(host, client_id, Guardrail::Merging)?;
+        admit_person_or_full(host, client_id, named)?;
     }
-    let MergePullRequest(request) = payload::<MergePullRequest>(frame)?;
     let work = host.services().work().ok_or_else(|| {
         ProtocolError::new(
             ProtocolErrorCode::Internal,

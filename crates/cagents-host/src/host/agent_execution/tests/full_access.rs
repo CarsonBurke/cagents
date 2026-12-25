@@ -344,7 +344,6 @@ fn a_full_agent_arranges_other_sessions_but_a_limited_one_and_consent_stay_bound
     for guardrail in [
         super::terminals::Guardrail::Permissions,
         super::terminals::Guardrail::Attention,
-        super::terminals::Guardrail::Merging,
         super::terminals::Guardrail::WorktreeSetup,
     ] {
         for client in [FULL, LIMITED] {
@@ -353,6 +352,19 @@ fn a_full_agent_arranges_other_sessions_but_a_limited_one_and_consent_stay_bound
             )));
         }
         super::terminals::admit_person_only(&host, USER, guardrail).unwrap();
+    }
+    // It may merge a pull request and ask about it, as the person may.
+    for request in ["ask_about_merging", "merge_pull_request"] {
+        for client in [FULL, USER] {
+            super::terminals::admit_person_or_full(&host, client, request).unwrap();
+        }
+        let message = refusal(super::terminals::admit_person_or_full(
+            &host, LIMITED, request,
+        ));
+        assert!(
+            message.contains("because its approvals are limited"),
+            "{message}"
+        );
     }
     // Reading the person's notifications is open to it; acknowledging one,
     // which hides it from them, is not.

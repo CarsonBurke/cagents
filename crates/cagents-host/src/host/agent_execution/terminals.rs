@@ -98,8 +98,6 @@ pub(in crate::host) enum Guardrail {
     Attention,
     /// The person's review of a candidate and their go-ahead to land it.
     CandidateReview,
-    /// Merging a pull request, or asking what a merge would do.
-    Merging,
     /// Accepting what removing a worktree from the Work board would lose.
     WorkRemoval,
     /// Operating a cagents agent from its conversation, which takes it over
@@ -151,10 +149,6 @@ impl Guardrail {
             Self::CandidateReview => (
                 "Only the person reviews a candidate and gives the go-ahead to land it",
                 "Comment on the candidate with `cagents candidates comment` instead.",
-            ),
-            Self::Merging => (
-                "Only the person merges a pull request from cagents",
-                "Ask the person to merge it, from its page or its Work row.",
             ),
             Self::WorkRemoval => (
                 "Only the person accepts what removing a worktree would lose",
@@ -697,17 +691,37 @@ pub(in crate::host) fn admit_person_only(
     client_id: ClientId,
     guardrail: Guardrail,
 ) -> Result<(), ProtocolError> {
+    admit_named(host, client_id, Access::Person(guardrail), "named request")
+}
+
+/// [`admit`] for a named operation the person and an agent with Full
+/// approvals may ask for, as a baseline request classified [`Access::Shared`]
+/// does. An agent's is recorded as that agent's `request`.
+pub(in crate::host) fn admit_person_or_full(
+    host: &SharedHost,
+    client_id: ClientId,
+    request: &'static str,
+) -> Result<(), ProtocolError> {
+    admit_named(host, client_id, Access::Shared, request)
+}
+
+fn admit_named(
+    host: &SharedHost,
+    client_id: ClientId,
+    access: Access<'_>,
+    request: &'static str,
+) -> Result<(), ProtocolError> {
     let standing = connection_authority(host, client_id)?;
     let dummy = ClientRequest::DaemonStatus;
     admit_access(
         host,
         client_id,
         standing,
-        Access::Person(guardrail),
+        access,
         &dummy,
         OwnWorkMode::Refuse,
         || false,
-        || "named request",
+        || request,
         |_| Ok(()),
     )
     .map(|_| ())

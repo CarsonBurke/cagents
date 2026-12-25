@@ -2826,6 +2826,18 @@ fn caller_is_person_in_shell() -> bool {
     client.supports(cagents::terminal_ipc::capabilities::Capability::PersonStanding)
 }
 
+/// Asks the daemon whether the caller `client` connected as may change more
+/// than its own sessions, as the person and an agent with Full approvals may.
+/// It is a quick read that only they get; anyone else is refused in the
+/// daemon's own words.
+fn confirm_shared_reach(client: &mut ControlClient) -> Result<(), ControlError> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    match client.request_with_deadline(ClientRequest::ChatCapacityInspect, deadline)? {
+        ServerResponse::ChatCapacity { .. } => Ok(()),
+        response => Err(unexpected_response("chat capacity", &response)),
+    }
+}
+
 /// The authority to present to the active daemon: when a command runs from the
 /// person's local cagents shell against a remote `--device`, omit the local
 /// shell's session token so the remote daemon treats it as the person.

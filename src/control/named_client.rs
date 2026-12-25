@@ -611,8 +611,8 @@ impl ControlClient {
     }
 
     /// What merging a pull request would do, or the merge itself, for the
-    /// person; see [`crate::github::merging`]. `Ok(None)` from a daemon that
-    /// can't merge, which is sent nothing.
+    /// person or an agent with Full approvals; see [`crate::github::merging`].
+    /// `Ok(None)` from a daemon that can't merge, which is sent nothing.
     pub fn merge_pull_request(
         &mut self,
         request: cagents_repository::github::merging::Request,

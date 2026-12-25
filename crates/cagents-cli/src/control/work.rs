@@ -56,6 +56,17 @@ impl Daemon {
         Ok(Self { client })
     }
 
+    /// [`Self::connect`] for a command that checks for long, or asks GitHub,
+    /// before it changes anything. A caller that may change only its own
+    /// sessions hears that from the daemon now rather than at the end.
+    fn connect_to_change(context: &ServiceRequestContext) -> Result<Self, AppError> {
+        let mut daemon = Self::connect(context, true)?;
+        if context.scoped() {
+            super::confirm_shared_reach(&mut daemon.client).map_err(protocol_error)?;
+        }
+        Ok(daemon)
+    }
+
     /// The projects a command covers: the open project `project` names, or
     /// else the one [`Self::here`] finds, or else every project.
     fn scope(&mut self, project: Option<PathBuf>) -> Result<Scope, AppError> {
@@ -159,6 +170,7 @@ pub(super) fn execute_with_context(
             project,
         } => pin(item, Some(column), project, context),
         WorkCommand::Unpin { item, project } => pin(item, None, project, context),
+        WorkCommand::Merge(arguments) => merge::merge(arguments, context),
         WorkCommand::Rm(arguments) if arguments.landed => landed::remove(arguments, context),
         WorkCommand::Rm(arguments) => remove(arguments, context),
         WorkCommand::Restore { snapshot, project } => restore::restore(&snapshot, project, context),
@@ -1720,6 +1732,7 @@ fn sessions(sessions: &[cagents::work::Session]) -> String {
 }
 
 mod landed;
+mod merge;
 mod restore;
 #[cfg(test)]
 mod tests;

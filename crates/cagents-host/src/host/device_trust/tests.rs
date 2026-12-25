@@ -613,10 +613,10 @@ fn a_linked_session_with_full_approvals_still_changes_only_its_own() {
     let relay: ClientId = 8;
     host.peers().lock().issue_relay(relay, peer);
     for client in [client, relay] {
-        let error = super::super::agent_execution::terminals::admit_person_only(
+        let error = super::super::agent_execution::terminals::admit_person_or_full(
             &host,
             client,
-            super::super::agent_execution::terminals::Guardrail::Merging,
+            "merge_pull_request",
         )
         .unwrap_err();
         assert_eq!(error.code, ProtocolErrorCode::PermissionDenied);
