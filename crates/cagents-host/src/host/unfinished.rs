@@ -1134,7 +1134,12 @@ impl Handle {
             commands: Vec::new(),
             changed_at: now(),
         };
-        self.change(|record| record.put(id, entry));
+        self.change(|record| {
+            // One that did knows better.
+            if !record.entries.contains_key(&id) {
+                record.put(id, entry);
+            }
+        });
     }
 
     /// The chat's provider is gone, and `asked` says whether that was meant.

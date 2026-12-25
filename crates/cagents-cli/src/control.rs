@@ -439,7 +439,12 @@ fn connect_ready_daemon_client() -> Result<ControlClient, AppError> {
 /// Says why this command takes longer and windows close, if it is the first
 /// after a package manager put this version over a running one.
 fn announce_package_upgrade() {
-    if human_output() && cagents::update::package_upgrade_waits() {
+    // A command uses that one's service as long as it can.
+    let unusable = || {
+        !cagents::device::is_remote()
+            && daemon_socket_path().is_ok_and(|socket| ControlClient::connect(&socket).is_err())
+    };
+    if human_output() && cagents::update::package_upgrade_waits() && unusable() {
         eprintln!(
             "Switching to cagents {}. Open windows close and open again.",
             cagents::version()

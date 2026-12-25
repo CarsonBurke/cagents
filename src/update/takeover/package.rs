@@ -72,8 +72,7 @@ pub fn finish_package_upgrade() -> Result<bool, UpdateError> {
     }
     // Files, because that process goes on if this one ends, and in memory,
     // because the disk may be full.
-    let runtime = RuntimePaths::discover().map_err(|error| invalid(error.to_string()))?;
-    let output = installed::StartupOutput::create(&runtime.directory)?;
+    let output = installed::StartupOutput::create(&crate::instance::runtime_directory()?)?;
     output.attach(&mut command)?;
     let status = command.spawn()?.wait()?;
     let mut log = Vec::new();
@@ -95,32 +94,43 @@ pub fn run_package_upgrade() -> Result<bool, UpdateError> {
     let Some(package) = Package::of_running()? else {
         return Ok(false);
     };
-    let mut guard = UiUpdateGuard::acquire_waiting(PACKAGE_UPGRADE_LIMIT)?;
+    let deadline = Instant::now() + PACKAGE_UPGRADE_LIMIT;
+    let (mut guard, unfinished) = loop {
+        // Another one may have finished it, and the windows it opens need the
+        // fence.
+        let Some(unfinished) = package.unfinished(package.service.running()?) else {
+            return Ok(false);
+        };
+        match UiUpdateGuard::acquire() {
+            Ok(guard) => break (guard, unfinished),
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(250));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
     let kept = &package.service.kept;
     let begun = kept.began();
-    let Some(unfinished) = package.unfinished(package.service.running()?) else {
-        return Ok(false);
-    };
     let ui = Product::Ui.beside(&package.daemon)?;
     guard.set_fallback_executable(ui.clone());
     if let Err(error) = package.switch(&unfinished, &mut guard) {
         let serving = package.service.running().ok().flatten();
-        if serving.is_some_and(|it| replaced_by(&it, &package.daemon)) {
-            // It was never stopped, and its windows open again with the guard's
-            // end.
-            if !begun {
-                kept.remove()?;
-            }
-        } else {
-            // The next start tries again and opens them.
-            guard.defer_reopening_to_recovery();
+        let untouched = !guard.has_closed_windows()
+            && serving.is_some_and(|it| replaced_by(&it, &package.daemon));
+        // Each would begin this again. The next start does, and opens them.
+        guard.defer_reopening_to_recovery();
+        if untouched && !begun {
+            kept.remove()?;
         }
         return Err(error);
     }
     let closed = kept.windows();
-    // They look for it as they start.
-    if let Err(error) = kept.remove() {
+    if let Err(error) = kept.finish() {
         eprintln!("Could not remove what a package upgrade kept: {error}");
+        // Each window would begin this again as it opens.
+        return Ok(true);
     }
     let slots: Vec<_> = closed.slots.into_iter().collect();
     guard.set_window_displays(closed.displays)?;
@@ -227,6 +237,18 @@ impl Kept {
         self.directory.exists()
     }
 
+    /// Has the upgrade over at once. What was kept for it may take a while to
+    /// remove, or stay.
+    fn finish(&self) -> io::Result<()> {
+        let done = self.directory.with_extension("done");
+        optional(fs::remove_dir_all(&done))?;
+        fs::rename(&self.directory, &done)?;
+        if let Err(error) = fs::remove_dir_all(&done) {
+            eprintln!("Could not remove {}: {error}", done.display());
+        }
+        Ok(())
+    }
+
     fn windows(&self) -> ClosedWindows {
         optional(fs::read(self.directory.join("windows.json")))
             .and_then(|note| match note {
@@ -331,8 +353,30 @@ mod tests {
             ["one", "primary", "two"].map(String::from).into()
         );
 
-        kept.remove().unwrap();
+        kept.finish().unwrap();
         assert!(!kept.began());
+        assert_eq!(fs::read_dir(data.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn an_upgrade_goes_on_after_a_reboot_that_cleared_the_runtime_directory() {
+        let data = tempfile::tempdir().unwrap();
+        let runtime = tempfile::tempdir().unwrap();
+        let directory = runtime.path().join("cagents");
+        let service = Service {
+            paths: RuntimePaths {
+                socket: directory.join("cagentsd.sock"),
+                lock: directory.join("cagentsd.lock"),
+                directory,
+            },
+            kept: Kept::beside(data.path().to_path_buf(), "package"),
+        };
+        assert!(service.running().unwrap().is_none());
+        let lease = service.lease().unwrap();
+        // It is this process's now.
+        assert!(LeaseHandoff::try_acquire(&service.paths).unwrap().is_none());
+        drop(lease);
+        service.lease().unwrap();
     }
 
     #[test]
