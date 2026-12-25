@@ -156,6 +156,11 @@ impl Swap {
                 acts
             }
 
+            // The person did something in the old window that it has to see
+            // to itself.
+            (Stage::Taking, Event::Old(Word::Withdraw)) => {
+                self.back("the window no longer wanted it")
+            }
             (Stage::Taking, Event::Old(Word::Closing) | Event::New(Word::Closing)) => {
                 self.closed = true;
                 Vec::new()
@@ -377,6 +382,24 @@ mod tests {
                 assert_eq!(host.sees(Event::OldEnded), []);
             }
         }
+    }
+
+    /// Also when it has let go already: it gets everything back.
+    #[test]
+    fn a_window_can_call_it_off_until_the_new_one_shows_it() {
+        let mut host = Host::taking();
+        assert_eq!(
+            host.sees(Event::Old(Word::Withdraw)),
+            [
+                Act::EndNew,
+                Act::TellOld(Word::Stay(ASK)),
+                back("the window no longer wanted it")
+            ]
+        );
+        assert!(host.swap.idle());
+
+        // Each time the person asks for it.
+        assert_eq!(host.sees(Event::Old(Word::Withdraw)), []);
     }
 
     /// The old program leaves as soon as it is told, so the new one must have

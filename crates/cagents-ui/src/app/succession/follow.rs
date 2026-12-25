@@ -179,7 +179,7 @@ fn serving(socket: &Path) -> Option<(Hello, PinnedProcess)> {
 
 /// Held by the window that goes to its next program: only one does at a time,
 /// so that many windows don't start as many programs at once.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Turn {
     _lock: Option<OwnedLock>,
 }

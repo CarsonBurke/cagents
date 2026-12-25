@@ -254,16 +254,15 @@ impl State {
         let Stage::Leaving { since, .. } = &mut self.stage else {
             return Some(message);
         };
-        let closes = match &message {
-            Message::Succession(_) => return Some(message),
-            Message::TerminationRequested => true,
-            Message::WindowCloseRequested(window) => main == Some(*window),
-            _ => false,
-        };
+        if matches!(message, Message::Succession(_)) {
+            return Some(message);
+        }
+        let closes = closes(&message, main);
         since.push(message);
         if closes {
-            // The next program closes it then, or this one if it stays.
-            self.tell_host(Word::Closing);
+            // This program sees to it, which may ask something first: only a
+            // window that does go says that it closes.
+            self.tell_host(Word::Withdraw);
         }
         None
     }
@@ -327,6 +326,15 @@ fn tell(speaker: &Speaker, word: Word) {
     if let Err(error) = speaker.say(word) {
         // Its end is heard as well.
         tracing::debug!(%error, "nobody hears what this window says");
+    }
+}
+
+/// Whether `message` asks for the end of `main`, the window.
+fn closes(message: &Message, main: Option<window::Id>) -> bool {
+    match message {
+        Message::TerminationRequested => true,
+        Message::WindowCloseRequested(window) => main == Some(*window),
+        _ => false,
     }
 }
 
@@ -624,17 +632,29 @@ impl Cagents {
             Stage::Leaving { since, .. } => since,
             _ => Vec::new(),
         };
-        self.successor_failed();
+        let main = self.core.main_window_id();
+        let closes = since.iter().any(|message| closes(message, main));
         match how {
             How::Kept => {
                 self.settle_settings_save(settings);
                 // In the order it came, as if this program had been busy.
                 let since =
                     iced::Task::stream(iced::futures::stream::iter(since)).map(cosmic::Action::App);
-                since.chain(self.follow())
+                since.chain(if closes {
+                    // It may yet stay open.
+                    self.succession.following.calls_off();
+                    self.follow_later()
+                } else {
+                    self.successor_failed();
+                    self.follow()
+                })
             }
             How::Replaced => self.end_at_once(),
             How::Taken => {
+                self.succession.closes();
+                self.end_at_once()
+            }
+            How::Lost if closes => {
                 self.succession.closes();
                 self.end_at_once()
             }
@@ -671,4 +691,86 @@ fn later(wait: Duration, event: Event) -> Task<Message> {
         tokio::time::sleep(wait).await;
         Message::Succession(event)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use cosmic::iced::futures::{FutureExt as _, StreamExt as _};
+
+    use super::super::tests::alt_tab_test_app;
+    use super::*;
+
+    /// `app` while its window is let go, and its host's ears.
+    fn leaves(app: &mut Cagents) -> Listener {
+        let (mine, host) = window_words::pair().unwrap();
+        let (speaker, _) = window_words::on(mine).unwrap();
+        app.succession.host = Some(Host { speaker, own: None });
+        app.succession.enter(Stage::Leaving {
+            _turn: Arc::default(),
+            answer: mpsc::channel().0,
+            since: Vec::new(),
+        });
+        window_words::on(host).unwrap().1
+    }
+
+    fn word(host: &mut Listener) -> Option<Word> {
+        match host.hear(Some(Instant::now())) {
+            Heard::Word(word, _) => Some(word),
+            _ => None,
+        }
+    }
+
+    /// A close may lead to a question the person answers with no, and a crash
+    /// after that must not pass for a window that was closed.
+    #[test]
+    fn closing_a_window_that_is_let_go_keeps_it_and_closes_it_here() {
+        let main = window::Id::unique();
+        for close in [
+            Message::WindowCloseRequested(main),
+            Message::TerminationRequested,
+        ] {
+            let (mut app, _) = alt_tab_test_app();
+            app.core.set_main_window_id(Some(main));
+            let mut host = leaves(&mut app);
+            drop(app.update(close));
+            assert_eq!(word(&mut host), Some(Word::Withdraw));
+            assert!(app.window_exit.exit.is_none());
+
+            let since = app.left(Left {
+                settings: Err("nothing to save".into()),
+                how: How::Kept,
+            });
+            let mut since = iced::runtime::task::into_stream(since).unwrap();
+            let first = since.next().now_or_never().flatten();
+            let Some(iced::runtime::Action::Output(cosmic::Action::App(first))) = first else {
+                panic!("what the person did meanwhile is lost");
+            };
+            assert!(closes(&first, Some(main)));
+            assert_eq!(word(&mut host), None);
+
+            drop(app.update(first));
+            app.succession.closes();
+            assert_eq!(word(&mut host), Some(Word::Closing));
+            assert_eq!(word(&mut host), None);
+        }
+    }
+
+    /// Another surface of this window, such as a menu, is no reason to stay.
+    #[test]
+    fn what_happens_while_a_window_is_let_go_waits_in_order() {
+        let (mut app, _) = alt_tab_test_app();
+        app.core.set_main_window_id(Some(window::Id::unique()));
+        let mut host = leaves(&mut app);
+        let menu = window::Id::unique();
+        drop(app.update(Message::WindowCloseRequested(menu)));
+        drop(app.update(Message::LifecycleSweep));
+        assert_eq!(word(&mut host), None);
+        let Stage::Leaving { since, .. } = &app.succession.stage else {
+            panic!("the window is no longer let go");
+        };
+        assert!(matches!(
+            since[..],
+            [Message::WindowCloseRequested(window), Message::LifecycleSweep] if window == menu
+        ));
+    }
 }
