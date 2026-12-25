@@ -2283,7 +2283,8 @@ or repeat an alert: desktop delivery and local persistence are not one transacti
   you opened the diff from, to the chat you used last among the panes beside
   the diff that work in the same folder, or to a new one. The status bar says
   while the chat is being found. If you go on to another file meanwhile, the
-  lines are added and you stay where you are. If you go to another pane,
+  lines are added and you stay where you are, unless they need a new chat,
+  which opens with them. If you go to another pane,
   nothing is added and a notice says so. They stand folded above what you
   write, each quote as one chip: press it to see the lines, and its **×** or
   Delete to take it off. Several can go in one message, and so can lines

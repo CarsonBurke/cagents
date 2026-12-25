@@ -1413,6 +1413,8 @@ impl Cagents {
                 })
                 .map(|from| repository_widget::OpenedFrom {
                     file: path.to_owned(),
+                    // The chat reported that one file, not those beside it.
+                    reported: from.reported && from.file == path,
                     ..from.clone()
                 })
         } else {

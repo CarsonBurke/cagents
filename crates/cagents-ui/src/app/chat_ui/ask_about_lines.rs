@@ -263,15 +263,23 @@ impl Cagents {
             return Task::none();
         };
         let target = runtime.target;
-        let quoted = self.handle_chat_ui(Action::Quote(target, quote));
+        let quoted = self.handle_chat_ui(Action::Quote(target, quote.clone()));
         self.persist();
-        self.status = Some(TransientNotice::success(
-            Raised::Asked,
-            format!(
-                "The lines are in the message box of {}.",
-                self.pane_name(chat)
-            ),
-        ));
+        // An automation run's chat takes them only once it has opened.
+        let arrived = matches!(
+            self.cards.get(&chat),
+            Some(CardRuntime::Chat(runtime))
+                if runtime.composer.text().contains(quote.trim_end())
+        );
+        if arrived {
+            self.status = Some(TransientNotice::success(
+                Raised::Asked,
+                format!(
+                    "The lines are in the message box of {}.",
+                    self.pane_name(chat)
+                ),
+            ));
+        }
         quoted
     }
 
@@ -540,6 +548,8 @@ mod tests {
         let worktree = folder.path().to_owned();
         let task =
             app.put_diff_lines_in_agents_chat(diff, Some(diff), QUOTE.into(), worktree, &workers);
+        let executor = crate::app::tests::current_thread_runtime();
+        let _entered = executor.enter();
         let after = crate::app::tests::ready_app_messages(task);
         assert!(
             !after

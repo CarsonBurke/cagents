@@ -573,6 +573,8 @@ mod tests {
         pane.asking_about[0].file = Some("src/a.rs".into());
         let task =
             app.put_lines_in_agents_chat(card, Some(card), LINES.into(), ask.target, &workers);
+        let executor = crate::app::tests::current_thread_runtime();
+        let _entered = executor.enter();
         let after = crate::app::tests::ready_app_messages(task);
         assert!(
             !after
