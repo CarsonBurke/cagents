@@ -3734,7 +3734,7 @@ fn diff_basis_controls(
     ])
 }
 
-fn diff_review_controls<'a>(
+pub(super) fn diff_review_controls<'a>(
     card: CardId,
     runtime: &'a RepositoryRuntime,
     chords: &crate::shortcut_hints::EditorChords,
@@ -3884,29 +3884,29 @@ fn diff_review_controls<'a>(
                 .into(),
         ])
     };
+    let refreshing = runtime.mutation_refresh_pending
+        || runtime.finds_change()
+        || (runtime.stale_diff.is_some()
+            && matches!(
+                runtime.diff_state(&runtime.diff_basis),
+                Some(DiffState::Loading { .. })
+            ));
+    let spinner_slot = widget::container(if refreshing {
+        crate::ui_controls::activity_spinner(
+            f32::from(crate::design::ROW_ICON_SIZE),
+            crate::design::muted_icon_color,
+        )
+    } else {
+        iced::widget::Space::new().into()
+    })
+    .width(crate::design::ROW_ICON_SIZE)
+    .height(crate::design::ROW_ICON_SIZE);
     let mut controls = vec![
-        crate::interaction::tooltip(
-            widget::container(
-                if runtime.mutation_refresh_pending
-                    || runtime.finds_change()
-                    || (runtime.stale_diff.is_some()
-                        && matches!(
-                            runtime.diff_state(&runtime.diff_basis),
-                            Some(DiffState::Loading { .. })
-                        ))
-                {
-                    crate::ui_controls::activity_spinner(
-                        f32::from(crate::design::ROW_ICON_SIZE),
-                        crate::design::muted_icon_color,
-                    )
-                } else {
-                    iced::widget::Space::new().into()
-                },
-            )
-            .width(crate::design::ROW_ICON_SIZE)
-            .height(crate::design::ROW_ICON_SIZE),
-            "Refreshing diff",
-        ),
+        if refreshing {
+            crate::interaction::tooltip(spinner_slot, "Refreshing diff")
+        } else {
+            crate::interaction::tipless_tooltip(spinner_slot)
+        },
         mode,
         options,
         // Navigation commands are a plain cluster, distinct from mode choices.
