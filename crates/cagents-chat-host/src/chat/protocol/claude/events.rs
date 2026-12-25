@@ -262,6 +262,7 @@ impl Claude {
                 send_now_advertised,
                 saved_root,
                 saved_source,
+                saved_outputs,
                 plans,
                 mode_before_plan,
                 history_only,
