@@ -22,6 +22,31 @@ fn cli(arguments: &[&str], directory: &Path) -> Vec<u8> {
         .stdout
 }
 
+/// Whoever started the command, such as a window that was closed meanwhile,
+/// may be gone by the time it fails.
+#[test]
+fn a_failure_keeps_its_exit_status_when_nobody_reads_the_error() {
+    let directory = tempfile::tempdir().unwrap();
+    for arguments in [&["no-such-command"][..], &["--json", "no-such-command"]] {
+        let (reader, stderr) = std::io::pipe().unwrap();
+        drop(reader);
+        let status = std::process::Command::new(env!("CARGO_BIN_EXE_cagents"))
+            .args(arguments)
+            .env("HOME", directory.path())
+            .env("XDG_CONFIG_HOME", directory.path().join("config"))
+            .env("XDG_DATA_HOME", directory.path().join("data"))
+            .env("XDG_CACHE_HOME", directory.path().join("cache"))
+            .env("XDG_RUNTIME_DIR", directory.path().join("runtime"))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(stderr)
+            .status()
+            .unwrap();
+        // A panic would exit with 101.
+        assert_eq!(status.code(), Some(2), "{arguments:?}");
+    }
+}
+
 #[test]
 fn standalone_help_and_shell_completions_work_without_a_device_or_daemon() {
     let directory = tempfile::tempdir().unwrap();
