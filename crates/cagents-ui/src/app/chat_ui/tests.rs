@@ -14567,7 +14567,8 @@ fn permission_navigation_messages(
     let task = app.chat_picker_key(event).unwrap();
     let card = app.workspace.focused().unwrap();
     let renderer = crate::app::tests::headless_renderer();
-    let mut element = chat_runtime(app, card).permissions_view(enabled, 520.0, None, None);
+    let runtime = chat_runtime(app, card);
+    let mut element = runtime.permissions_view(enabled, 520.0, None, app.default_footer(runtime));
     let mut tree = Tree::new(element.as_widget());
     let viewport = Rectangle::with_size(Size::new(520.0, 1600.0));
     let node = element.as_widget_mut().layout(
@@ -14935,20 +14936,22 @@ fn permission_picker_keyboard_navigation_selects_a_mode_on_enter() {
         keyboard::key::Code::ArrowDown,
     );
     let original = chat_runtime(&app, card).snapshot.permission_mode.clone();
-    let count = chat_runtime(&app, card).permission_controls(true).len();
+    let ring = app.permission_picker_controls(chat_runtime(&app, card));
+    let count = ring.len();
     assert!(count > 1);
     let initial = chat_runtime(&app, card).picker_focus;
     assert!(app.chat_picker_key(&down).is_some());
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.picker_focus, (initial + 1) % count);
     assert_eq!(runtime.snapshot.permission_mode, original);
-    // The close control now participates in traversal too. Continue to
-    // the next mode when the current mode was the last visible control.
-    if runtime.picker_focus == 0 {
+    // Make default and Close take part in the traversal too. Continue to the
+    // next mode when the current one was the last.
+    let modes = runtime.permission_controls(true).split_off(1);
+    while !modes.contains(&ring[chat_runtime(&app, card).picker_focus]) {
         drop(app.chat_picker_key(&down));
     }
     let runtime = chat_runtime(&app, card);
-    let chosen_id = runtime.permission_controls(true)[runtime.picker_focus].clone();
+    let chosen_id = ring[runtime.picker_focus].clone();
     let chosen = runtime
         .snapshot
         .capabilities
@@ -23919,6 +23922,138 @@ fn a_parked_chat_wakes_to_answer_a_side_question() {
     assert!(runtime.idle_resume.is_none());
     assert!(runtime.side_question.is_some());
     assert!(runtime.composer.text().trim().is_empty());
+}
+
+/// A resting Claude chat says that its permission settings aren't loaded and
+/// offers to load them. Only the press starts Claude, and the page they were
+/// asked for on is still open when they come.
+#[test]
+fn a_parked_chat_loads_its_permission_settings_when_asked() {
+    use crate::app::tests::Keyboard;
+    use cosmic::iced::keyboard::key::Named;
+    let shown = |app: &Cagents, card: CardId, enabled: bool| {
+        texts(
+            chat_runtime(app, card).permissions_view(enabled, 520.0, None, None),
+            iced::Size::new(520.0, 900.0),
+        )
+    };
+    let says = |shown: &[String], words: &str| shown.iter().any(|text| text.contains(words));
+    for page in [permissions::Page::Rules, permissions::Page::Environment] {
+        let (mut app, card, target) = parked_claude_chat();
+        drop(app.workspace.resize_viewport(1600.0));
+        drop(app.handle_chat_ui(Action::PermissionPicker(target, true)));
+        drop(app.handle_chat_ui(Action::PermissionPage(target, page)));
+        assert!(app.chat_ui.attempt(card).is_none(), "{page:?} starts it");
+        let resting = shown(&app, card, true);
+        assert!(says(&resting, "starts Claude again"), "{resting:?}");
+        assert!(!says(&resting, "this running chat"), "{resting:?}");
+
+        let mut keyboard = Keyboard::new(&mut app);
+        keyboard.focus(&card_control_id(card, "chat-permission-load"));
+        let (pressed, _) = keyboard.deliver(Named::Enter);
+        let [Message::ChatUi(asked)] = pressed.as_slice() else {
+            panic!("{} messages", pressed.len());
+        };
+        assert!(matches!(
+            asked,
+            Action::Command(_, Command::RefreshPermissions)
+        ));
+        drop(app.handle_chat_ui(asked.clone()));
+        assert!(app.chat_ui.attempt(card).is_some());
+        assert!(says(&shown(&app, card, false), "Loading…"));
+
+        let live = finish_parked_resume(&mut app, card, true);
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.permission_picker);
+        assert_eq!(runtime.permissions_form.page, page);
+        assert!(runtime.commands.repeats(&Command::RefreshPermissions));
+        assert!(says(&shown(&app, card, true), "Loading…"));
+
+        // The provider has the request, and has yet to answer it.
+        settle(&mut app, card, Ok(()));
+        assert!(chat_runtime(&app, card).commands.is_idle());
+        assert!(says(&shown(&app, card, true), "Loading…"));
+        let mut loaded = (*live.snapshot()).clone();
+        loaded.generation += 1;
+        loaded.permissions = Some(chat::PermissionSettings::default());
+        live.publish_snapshot_for_test(loaded);
+        let target = chat_runtime(&app, card).target;
+        drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+        let runtime = chat_runtime(&app, card);
+        assert!(!runtime.commands.permission_settings_coming());
+        let loaded = shown(&app, card, true);
+        assert!(!says(&loaded, "Loading…"), "{loaded:?}");
+        assert!(!says(&loaded, "aren't loaded"), "{loaded:?}");
+    }
+
+    // A chat that can't start by itself says when they can be loaded.
+    let (mut app, card, target) = parked_claude_chat();
+    drop(app.handle_chat_ui(Action::PermissionPage(target, permissions::Page::Rules)));
+    let away = shown(&app, card, false);
+    assert!(says(&away, "once this chat is running"), "{away:?}");
+    assert!(!says(&away, "Load settings"), "{away:?}");
+}
+
+/// Permission settings asked for, or a change to them, read as loading until
+/// the chat reports them. An error, the chat's end or time brings back the
+/// way to ask again.
+#[test]
+fn permission_settings_that_never_come_can_be_asked_for_again() {
+    let change = Command::UpdatePermissionSettings {
+        update: chat::PermissionSettingsUpdate::AddRule {
+            behavior: chat::PermissionBehavior::Allow,
+            rule: "Bash(npm test)".into(),
+        },
+    };
+    for command in [Command::RefreshPermissions, change] {
+        for ending in ["error", "exit", "time"] {
+            let (mut app, card, target) = live_app_for(Provider::Claude, Some("settings"));
+            let live = {
+                let runtime = app.chat_runtime_mut(target).unwrap();
+                runtime.show(true);
+                runtime.handle().unwrap().clone()
+            };
+            let mut ready = (*live.snapshot()).clone();
+            ready.generation += 1;
+            ready.ready = true;
+            ready.error = Some("An earlier failure".into());
+            live.publish_snapshot_for_test(ready.clone());
+            drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+            let coming = |app: &Cagents| {
+                chat_runtime(app, card)
+                    .commands
+                    .permission_settings_coming()
+            };
+            assert!(!coming(&app));
+            drop(app.chat_send(target, command.clone(), false));
+            assert!(coming(&app), "{ending}");
+            settle(&mut app, card, Ok(()));
+
+            // A report that says nothing of them ends nothing.
+            ready.generation += 1;
+            live.publish_snapshot_for_test(ready.clone());
+            drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+            assert!(coming(&app), "{ending}");
+
+            ready.generation += 1;
+            match ending {
+                "error" => {
+                    ready.error = Some("Claude couldn't report its permission settings".into());
+                }
+                "exit" => ready.exited = true,
+                _ => chat_runtime_mut(&mut app, card)
+                    .commands
+                    .age(commands::CHOICE_PATIENCE),
+            }
+            if ending == "time" {
+                drop(app.handle_chat_ui(Action::CommandsDue(target)));
+            } else {
+                live.publish_snapshot_for_test(ready);
+                drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+            }
+            assert!(!coming(&app), "{ending}");
+        }
+    }
 }
 
 #[test]
