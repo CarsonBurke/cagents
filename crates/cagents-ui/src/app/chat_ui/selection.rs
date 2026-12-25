@@ -138,13 +138,22 @@ impl CopyRequest {
 }
 
 /// The link the menu over a conversation's text was opened on, if any.
-pub(super) type MenuLink = Rc<RefCell<Option<(Target, markdown::Uri)>>>;
+pub(super) type MenuLink = Rc<RefCell<Option<OfferedLink>>>;
+
+/// A link that a menu is for.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct OfferedLink {
+    target: Target,
+    address: markdown::Uri,
+    /// Whether the menu is for what is selected too.
+    with_selection: bool,
+}
 
 /// An entry of the menu over a conversation's text.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MenuEntry<'a> {
-    Open(&'a (Target, markdown::Uri)),
-    CopyLink(&'a (Target, markdown::Uri)),
+    Open(&'a OfferedLink),
+    CopyLink(&'a OfferedLink),
     Take(Target, Purpose),
 }
 
@@ -154,15 +163,15 @@ impl widget::menu::Action for MenuEntry<'_> {
     fn message(&self) -> Message {
         action(match *self {
             // What a click on the link sends, so it is checked and opened alike.
-            Self::Open((target, link)) => Action::OpenSharedDocument(*target, link.clone()),
-            Self::CopyLink((target, link)) => Action::CopyLink(*target, link.clone()),
+            Self::Open(link) => Action::OpenSharedDocument(link.target, link.address.clone()),
+            Self::CopyLink(link) => Action::CopyLink(link.target, link.address.clone()),
             Self::Take(target, purpose) => Action::TakeSelection(target, purpose),
         })
     }
 }
 
-/// `transcript`, with a menu for the link it is opened on, and for what is
-/// selected in it or the paragraph it is opened on.
+/// `transcript`, with a menu for the link it is opened on, for what is selected
+/// in it, or else for the paragraph it is opened on.
 pub(super) fn with_menu<'a>(
     transcript: Element<'a, Message>,
     target: Target,
@@ -174,7 +183,7 @@ pub(super) fn with_menu<'a>(
         let link = link.borrow();
         let mut entries = Vec::new();
         if let Some(link) = link.as_ref() {
-            let (open, copy) = if crate::app::file_ui::names_file(&link.1) {
+            let (open, copy) = if crate::app::file_ui::names_file(&link.address) {
                 ("Open file", "Copy path")
             } else {
                 ("Open link", "Copy link")
@@ -182,7 +191,8 @@ pub(super) fn with_menu<'a>(
             entries.push(Item::Button(open, None, MenuEntry::Open(link)));
             entries.push(Item::Button(copy, None, MenuEntry::CopyLink(link)));
         }
-        if bookmark.borrow().range().is_some() {
+        let of_text = link.as_ref().is_none_or(|link| link.with_selection);
+        if of_text && bookmark.borrow().range().is_some() {
             if !entries.is_empty() {
                 entries.push(Item::Divider);
             }
@@ -329,16 +339,22 @@ impl Selection<'_> {
         })
     }
 
-    /// Has the menu about to open offer `link`.
-    fn offer_link(&self, link: Option<(Target, markdown::Uri)>) {
+    /// Has the menu about to open offer `link`, and what is selected with it
+    /// if `with_selection`.
+    fn offer_link(&self, link: Option<(Target, markdown::Uri)>, with_selection: bool) {
         if let Some(offered) = &self.menu_link {
-            *offered.borrow_mut() = link;
+            *offered.borrow_mut() = link.map(|(target, address)| OfferedLink {
+                target,
+                address,
+                with_selection,
+            });
         }
     }
 
     /// Selects what a menu opened at `cursor` is about: what is selected, if
     /// it was opened on that, or else the paragraph there. Opened beside the
-    /// text it is for what is selected. It also offers the link there.
+    /// text it is for what is selected. On a link it is for that link, and
+    /// leaves what is selected as it is.
     fn select_for_menu(
         &mut self,
         tree: &mut Tree,
@@ -348,7 +364,7 @@ impl Selection<'_> {
         shell: &mut Shell<'_, Message>,
         visible: Rectangle,
     ) {
-        self.offer_link(None);
+        self.offer_link(None, false);
         let state = tree.state.downcast_mut::<State>();
         if state.dragging {
             return;
@@ -361,10 +377,6 @@ impl Selection<'_> {
         let Some(block) = read.endpoint(true) else {
             return;
         };
-        self.offer_link(block.link.clone());
-        if state.pending.is_some() {
-            return;
-        }
         let hit = block.start + block.hit;
         let identity = block.identity;
         // The far half of the last letter selected, and the space after it,
@@ -377,8 +389,12 @@ impl Selection<'_> {
                         || range.end == hit && !block.plain[..block.hit].ends_with('\n'))
             })
         });
+        if block.link.is_some() {
+            self.offer_link(block.link.clone(), inside);
+            return;
+        }
         let range = block.paragraph();
-        if inside || range.is_empty() {
+        if inside || state.pending.is_some() || range.is_empty() {
             return;
         }
         let at = |byte| Endpoint { identity, byte };
@@ -1760,7 +1776,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selection<'_> {
                     return;
                 }
                 Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Right)) => {
-                    self.offer_link(menu.link);
+                    self.offer_link(menu.link, true);
                     return;
                 }
                 _ => {}

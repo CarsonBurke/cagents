@@ -283,7 +283,11 @@ fn a_right_click_on_a_link_offers_that_link() {
             let mut chat = Conversation::of_links();
             let at = chat.with(|ui, renderer| tab_to(ui, renderer, address));
             chat.right_click(at);
-            assert_eq!(chat.entries(), [offered, OF_TEXT].concat(), "{address}");
+            assert_eq!(chat.entries(), offered, "{address}");
+            assert!(
+                chat.bookmark.borrow().range().is_none(),
+                "it selects nothing"
+            );
             let messages = chat.with(|ui, renderer| choose(ui, renderer, index));
             assert_eq!(asked(&messages), [(does, address.to_owned())]);
             assert!(chat.entries().is_empty(), "the menu closed");
@@ -292,6 +296,32 @@ fn a_right_click_on_a_link_offers_that_link() {
             chat.right_click(plain);
             assert_eq!(chat.entries(), OF_TEXT, "no link is there");
         }
+    }
+}
+
+/// Copying an address costs nobody what they had selected. Selected with the
+/// text around it, a link has a menu for both.
+#[test]
+fn a_right_click_on_a_link_keeps_what_is_selected() {
+    let mut chat = Conversation::of_links();
+    let at = chat.with(|ui, renderer| tab_to(ui, renderer, DOCS));
+    for (words, offered) in [
+        ("Nothing to follow", OF_LINK.to_vec()),
+        ("See ", [OF_LINK, OF_TEXT].concat()),
+    ] {
+        // The menu of plain text selects its paragraph.
+        let start = chat.start_of(words).unwrap();
+        chat.right_click(start);
+        assert_eq!(chat.entries(), OF_TEXT, "{words}");
+        chat.with(|ui, renderer| press(ui, renderer, key(Named::Escape, Code::Escape)));
+        assert!(chat.entries().is_empty(), "{words}");
+        let selected = chat.bookmark.borrow().range();
+        assert!(selected.is_some(), "{words}");
+
+        chat.right_click(at);
+        assert_eq!(chat.entries(), offered, "{words}");
+        assert!(chat.bookmark.borrow().range() == selected, "{words}");
+        chat.with(|ui, renderer| press(ui, renderer, key(Named::Escape, Code::Escape)));
     }
 }
 

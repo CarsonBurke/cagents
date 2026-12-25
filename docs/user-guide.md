@@ -2994,9 +2994,10 @@ and path so the producer can supply a concrete supported image.
   searched.
 - Right-click the text of a chat to **Copy** it or to **Quote in your message**,
   which puts it there as a quotation to write under. The menu is for what is
-  selected, or for the paragraph you clicked where nothing is. On a link it
-  starts with **Open link** and **Copy link**, or for a file **Open file** and
-  **Copy path**, which copies the full path without the line. The **Menu** key
+  selected, or for the paragraph you clicked where nothing is. On a link it has
+  **Open link** and **Copy link** instead, or for a file **Open file** and
+  **Copy path**, which copies the full path without the line. What you had
+  selected stays selected, and a link inside it has all four. The **Menu** key
   and `Shift+F10` open the same menu for the link that has the keyboard, or else
   for the text you selected, even once you have scrolled away from it.
 - **Home** and **End** go to the start and end of the chat while the
