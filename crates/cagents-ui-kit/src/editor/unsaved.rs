@@ -15,6 +15,7 @@
 //! and the last copy known to be there stays until the next one is.
 
 use std::{
+    cmp::Reverse,
     ffi::{OsStr, OsString},
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Read, Write},
@@ -97,9 +98,9 @@ impl Place {
 
 /// What the name of a copy says of the text in it.
 ///
-/// Every version of the editor reads the place and the base, and that all of
-/// the file is the text. The copies of versions that have only one for each
-/// buffer end with something else that makes their name unique.
+/// Copies from versions that keep only one for each buffer end in a UUID after
+/// the base, and say nothing of the rest. Those versions read the place and
+/// the base of these too, and take all of the file for the text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CopyName {
     place: blake3::Hash,
@@ -116,6 +117,13 @@ struct Written {
     buffer: u32,
     /// Counts the copies of that buffer.
     number: u32,
+}
+
+impl Written {
+    /// Orders a process's copies by buffer, and those of one as it wrote them.
+    fn turn(&self) -> (u32, u32) {
+        (self.buffer, self.number)
+    }
 }
 
 impl CopyName {
@@ -180,7 +188,7 @@ pub(crate) fn find(place: &Place) -> Option<Recovered> {
 pub fn find_other_than(text: &str, place: &Place) -> Option<Recovered> {
     let found = find(place)?;
     if found.text == text {
-        found.copies.iter().for_each(|copy| remove(copy));
+        found.left.remove();
         return None;
     }
     Some(found)
@@ -190,22 +198,39 @@ pub fn find_other_than(text: &str, place: &Place) -> Option<Recovered> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recovered {
     pub text: String,
-    /// The version of the file the text was an edit of.
-    base: blake3::Hash,
-    /// What a save under way was putting in the file while the text was
-    /// edited on.
-    saving: Option<blake3::Hash>,
-    /// The one the text was read from, and any earlier ones.
-    copies: Vec<PathBuf>,
+    left: Left,
 }
 
 impl Recovered {
     /// The version of the file the text is an edit of, where the file now is
     /// the version `now`.
     pub fn base(&self, now: blake3::Hash) -> blake3::Hash {
-        self.saving
+        let name = &self.left.name;
+        // What a save under way was putting in the file while the text was
+        // edited on.
+        name.saving
             .filter(|saved| *saved == now)
-            .unwrap_or(self.base)
+            .unwrap_or(name.base)
+    }
+}
+
+/// The copies a buffer left, wherever its file was then. All are settled with
+/// the newest, or an older one would come back after it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Left {
+    /// The newest whole one, which the text was read from.
+    copy: PathBuf,
+    name: CopyName,
+    /// The others, the oldest first.
+    others: Vec<PathBuf>,
+}
+
+impl Left {
+    /// Removes them, the newest last: cut short, this leaves no older text to
+    /// come back.
+    fn remove(&self) {
+        self.others.iter().for_each(|copy| remove(copy));
+        remove(&self.copy);
     }
 }
 
@@ -275,35 +300,37 @@ impl Store {
 
     fn find(&self, place: &Place) -> Option<Recovered> {
         let place = place.hash();
-        let mut found: Vec<_> = self
+        let mut buffers: Vec<_> = self
             .abandoned()
-            .flat_map(|directory| copies(&directory))
-            .filter_map(|(written, copy)| {
-                let name = CopyName::of(&copy).filter(|name| name.place == place)?;
-                Some((written, copy, name))
-            })
+            .flat_map(|directory| buffers(&directory))
+            .filter(|copies| copies.iter().any(|copy| copy.name.place == place))
             .collect();
-        found.sort_unstable_by(|left, right| (right.0, &right.1).cmp(&(left.0, &left.1)));
-        // One that can't be read, or isn't whole, doesn't hide an older one.
-        found.into_iter().find_map(|(_, copy, name)| {
-            let mut text = String::new();
-            File::open(&copy)
-                .and_then(|file| {
-                    file.take(MAX_EDITABLE_FILE_BYTES + 1)
-                        .read_to_string(&mut text)
-                })
-                .inspect_err(|error| tracing::warn!(%error, "could not read an unsaved copy"))
-                .ok()?;
-            let whole = text.len() as u64 <= MAX_EDITABLE_FILE_BYTES
-                && name
-                    .written
-                    .as_ref()
-                    .is_none_or(|written| written.check == check(&text));
-            whole.then(|| Recovered {
+        // The one written last comes first.
+        buffers.sort_by_key(|copies| Reverse(copies.iter().map(|copy| copy.written).max()));
+        buffers.into_iter().find_map(|mut copies| {
+            // One that can't be read, or isn't whole, doesn't hide an older
+            // one.
+            let (newest, text) = copies
+                .iter()
+                .enumerate()
+                .find_map(|(at, copy)| Some((at, copy.whole_text()?)))?;
+            let FoundCopy { path, mut name, .. } = copies.remove(newest);
+            // Its file has moved since the others were written.
+            if name.place != place {
+                return None;
+            }
+            name.written.get_or_insert_with(|| Written {
+                check: check(&text),
+                buffer: 0,
+                number: 0,
+            });
+            Some(Recovered {
                 text,
-                base: name.base,
-                saving: name.saving,
-                copies: copies_of_its_buffer(copy, &name),
+                left: Left {
+                    copy: path,
+                    name,
+                    others: copies.into_iter().rev().map(|copy| copy.path).collect(),
+                },
             })
         })
     }
@@ -336,21 +363,61 @@ impl Store {
     }
 }
 
-/// `copy` and the others its buffer left, wherever its file was then: all are
-/// settled with the newest, or an older one would come back after it.
-fn copies_of_its_buffer(copy: PathBuf, name: &CopyName) -> Vec<PathBuf> {
-    let (Some(written), Some(directory)) = (&name.written, copy.parent()) else {
-        return vec![copy];
-    };
-    copies(directory)
+/// A copy in the directory of a process that is gone.
+struct FoundCopy {
+    path: PathBuf,
+    name: CopyName,
+    written: SystemTime,
+}
+
+impl FoundCopy {
+    fn whole_text(&self) -> Option<String> {
+        let mut text = String::new();
+        File::open(&self.path)
+            .and_then(|file| {
+                file.take(MAX_EDITABLE_FILE_BYTES + 1)
+                    .read_to_string(&mut text)
+            })
+            .inspect_err(|error| tracing::warn!(%error, "could not read an unsaved copy"))
+            .ok()?;
+        let whole = text.len() as u64 <= MAX_EDITABLE_FILE_BYTES
+            && self
+                .name
+                .written
+                .as_ref()
+                .is_none_or(|written| written.check == check(&text));
+        whole.then_some(text)
+    }
+}
+
+/// The copies in one process's directory, together with those of the same
+/// buffer and the newest first. That goes by their numbers, as a clock can be
+/// set back between two of them.
+fn buffers(directory: &Path) -> Vec<Vec<FoundCopy>> {
+    let mut found: Vec<_> = copies(directory)
         .into_iter()
-        .map(|(_, path)| path)
-        .filter(|path| {
-            CopyName::of(path)
-                .and_then(|other| other.written)
-                .is_some_and(|other| other.buffer == written.buffer)
+        .filter_map(|(written, path)| {
+            let name = CopyName::of(&path)?;
+            Some(FoundCopy {
+                path,
+                name,
+                written,
+            })
         })
-        .collect()
+        .collect();
+    let turn = |copy: &FoundCopy| copy.name.written.as_ref().map(Written::turn);
+    found.sort_by_key(|copy| Reverse(turn(copy)));
+    let mut buffers: Vec<Vec<FoundCopy>> = Vec::new();
+    for copy in found {
+        let buffer = |copy: &FoundCopy| turn(copy).map(|(buffer, _)| buffer);
+        match buffers.last_mut() {
+            Some(copies) if buffer(&copy).is_some() && buffer(&copies[0]) == buffer(&copy) => {
+                copies.push(copy);
+            }
+            _ => buffers.push(vec![copy]),
+        }
+    }
+    buffers
 }
 
 /// The finished copies in one process's directory, with when each was made.
@@ -490,12 +557,19 @@ struct Copy {
     synced: Option<PathBuf>,
     /// When the last one was, unless the next is to follow at once.
     last_sync: Option<Instant>,
-    /// The copies this text was recovered from, kept until one of this
-    /// buffer's own is on the disk itself.
-    recovered: Vec<PathBuf>,
+    /// The copies this text was recovered from, until they are this buffer's
+    /// own ([`adopt`]).
+    recovered: Option<Left>,
 }
 
 impl Copy {
+    fn buffer(&mut self) -> u32 {
+        static BUFFERS: AtomicU32 = AtomicU32::new(0);
+        *self
+            .buffer
+            .get_or_insert_with(|| BUFFERS.fetch_add(1, Ordering::Relaxed))
+    }
+
     /// `older`, which another copy took the place of, unless it is still
     /// needed for another reason.
     fn unneeded(&self, older: Option<PathBuf>) -> Option<PathBuf> {
@@ -534,7 +608,7 @@ impl UnsavedCopy {
     pub fn recovered(from: Recovered) -> Self {
         Self(Arc::new(Shared {
             copy: Mutex::new(Copy {
-                recovered: from.copies,
+                recovered: Some(from.left),
                 ..Copy::default()
             }),
             ..Shared::default()
@@ -590,7 +664,9 @@ impl UnsavedCopy {
     ) -> Option<impl Future<Output = ()> + Send + 'static> {
         {
             let mut copy = lock(&self.0.copy);
-            if copy.next.is_none() || std::mem::replace(&mut copy.writing, true) {
+            // One written by [`Unwritten`] may still have to be synced.
+            let idle = copy.next.is_none() && !copy.sync_due;
+            if idle || std::mem::replace(&mut copy.writing, true) {
                 return None;
             }
         }
@@ -643,11 +719,16 @@ impl UnsavedCopy {
         copy.next = None;
         copy.cleared += 1;
         copy.sync_due = false;
-        let mut copies = std::mem::take(&mut copy.recovered);
-        copies.extend(copy.written.take());
-        copies.extend(copy.syncing.take());
-        copies.extend(copy.synced.take());
-        copies.iter().for_each(|copy| remove(copy));
+        if let Some(left) = copy.recovered.take() {
+            left.remove();
+        }
+        // The newest last, as in [`Left::remove`].
+        for copy in [copy.synced.take(), copy.syncing.take(), copy.written.take()]
+            .into_iter()
+            .flatten()
+        {
+            remove(&copy);
+        }
     }
 }
 
@@ -701,10 +782,46 @@ fn write_unfinished(directory: &Path, text: &str) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+/// Makes the copy the text was recovered from the first of this buffer's own.
+/// Where this process is killed too, the next one then finds all of the text's
+/// copies together, and what is settled there leaves none to come back later.
+fn adopt(store: &Store, shared: &Shared) {
+    let (left, buffer) = {
+        let mut copy = lock(&shared.copy);
+        let Some(left) = copy.recovered.clone() else {
+            return;
+        };
+        (left, copy.buffer())
+    };
+    // The write this comes before says what is wrong.
+    let Ok(directory) = store.session() else {
+        return;
+    };
+    left.others.iter().for_each(|other| remove(other));
+    let mut name = left.name;
+    if let Some(written) = &mut name.written {
+        (written.buffer, written.number) = (buffer, 0);
+    }
+    let own = directory.join(name.to_string());
+    // One that can't be moved is still removed with the others.
+    let own = match fs::rename(&left.copy, &own) {
+        Ok(()) => own,
+        Err(_) => left.copy,
+    };
+    let mut copy = lock(&shared.copy);
+    if copy.recovered.take().is_some() {
+        copy.synced = Some(own);
+    } else {
+        // The text was saved or given up meanwhile.
+        drop(copy);
+        remove(&own);
+    }
+}
+
 /// Writes the newest text asked for.
 fn write_next(store: &Store, shared: &Shared) -> Turn {
-    static BUFFERS: AtomicU32 = AtomicU32::new(0);
     let _turn = lock(&shared.writing);
+    adopt(store, shared);
     let (asked, edits, cleared, buffer, number) = {
         let mut copy = lock(&shared.copy);
         let Some((asked, edits)) = copy.next.take() else {
@@ -714,9 +831,7 @@ fn write_next(store: &Store, shared: &Shared) -> Turn {
                 Turn::NothingLeft
             };
         };
-        let buffer = *copy
-            .buffer
-            .get_or_insert_with(|| BUFFERS.fetch_add(1, Ordering::Relaxed));
+        let buffer = copy.buffer();
         copy.count = copy.count.wrapping_add(1);
         (asked, edits, copy.cleared, buffer, copy.count)
     };
@@ -755,7 +870,7 @@ fn write_next(store: &Store, shared: &Shared) -> Turn {
             return Turn::Failed;
         }
     };
-    // Typing waits for the lock, so not for this.
+    // Removing a file can be slow, and typing waits for this lock.
     drop(copy);
     if let Some(unneeded) = unneeded {
         remove(&unneeded);
@@ -780,12 +895,8 @@ fn sync_copy(shared: &Shared, path: &Path) {
     let Some(path) = copy.syncing.take_if(|syncing| syncing.as_path() == path) else {
         return;
     };
-    let mut unneeded = Vec::new();
     let older = match synced {
-        Ok(()) => {
-            unneeded = std::mem::take(&mut copy.recovered);
-            copy.synced.replace(path)
-        }
+        Ok(()) => copy.synced.replace(path),
         // Trying again says nothing: the system forgets what it could not
         // write. The next copy is written afresh.
         Err(error) => {
@@ -793,9 +904,11 @@ fn sync_copy(shared: &Shared, path: &Path) {
             Some(path)
         }
     };
-    unneeded.extend(copy.unneeded(older));
+    let unneeded = copy.unneeded(older);
     drop(copy);
-    unneeded.iter().for_each(|copy| remove(copy));
+    if let Some(unneeded) = unneeded {
+        remove(&unneeded);
+    }
 }
 
 #[cfg(test)]
@@ -849,10 +962,9 @@ mod tests {
         sync(copy);
     }
 
-    /// The copy the text of `found` was read from.
-    fn newest(found: &Recovered) -> &Path {
-        let read = |copy: &&PathBuf| fs::read_to_string(copy).is_ok_and(|text| text == found.text);
-        found.copies.iter().find(read).unwrap()
+    fn set_written(copy: &Path, time: SystemTime) {
+        let copy = File::options().write(true).open(copy).unwrap();
+        copy.set_modified(time).unwrap();
     }
 
     /// Ends the process `store` stands for, which lets its lock go. A child
@@ -879,10 +991,8 @@ mod tests {
         let found = after.find(file).expect("the unsaved text");
         assert_eq!(found.text, "second");
         assert_eq!(found.base(version("something else")), version("base"));
-        assert_eq!(found.copies.len(), 1, "only the newest text is kept");
-        let [copy] = &found.copies[..] else {
-            unreachable!()
-        };
+        assert!(found.left.others.is_empty(), "only the newest text is kept");
+        let copy = &found.left.copy;
         // Files opened together look for theirs at the same time.
         let looking = File::open(copy.with_file_name(LOCK)).unwrap();
         looking.try_lock_shared().unwrap();
@@ -897,9 +1007,18 @@ mod tests {
         // the disk itself, and then only that one is left.
         let recovered = UnsavedCopy::recovered(found.clone());
         write(&recovered, after, file, 1, "second, and more");
-        assert!(copy.exists());
+        assert!(!copy.exists(), "it is that window's now");
+        let held = || {
+            let mut held: Vec<_> = copies(&after.session().unwrap())
+                .into_iter()
+                .map(|(_, copy)| fs::read_to_string(copy).unwrap())
+                .collect();
+            held.sort();
+            held
+        };
+        assert_eq!(held(), ["second", "second, and more"]);
         sync(&recovered);
-        assert!(!copy.exists());
+        assert_eq!(held(), ["second, and more"]);
         end(after);
         let last = store(root.path()).find(file).unwrap();
         assert_eq!(last.text, "second, and more");
@@ -928,9 +1047,13 @@ mod tests {
 
             let found = after.find(file).unwrap();
             assert_eq!(found.text, "typed on further");
-            assert_eq!(found.copies.len(), 2);
+            assert_eq!(found.left.others.len(), 1);
+            // Also where the clock was set back in between.
+            let earlier = SystemTime::now() - Duration::from_secs(60);
+            set_written(&found.left.copy, earlier);
+            assert_eq!(after.find(file).as_ref(), Some(&found));
             let found = if cut {
-                fs::write(newest(&found), "typed").unwrap();
+                fs::write(&found.left.copy, "typed").unwrap();
                 after.find(file).unwrap()
             } else {
                 found
@@ -939,6 +1062,27 @@ mod tests {
             UnsavedCopy::recovered(found).clear();
             assert_eq!(after.find(file), None);
         }
+    }
+
+    /// A window killed just after it took over what another left leaves all of
+    /// it as one buffer's, so that what is settled then stays settled.
+    #[test]
+    fn text_left_by_two_windows_in_a_row_comes_back_once() {
+        let root = tempfile::tempdir().unwrap();
+        let [first, second, third] = [0; 3].map(|_| store(root.path()));
+        let file = &here("/project/notes.txt");
+        let copy = UnsavedCopy::default();
+        keep(&copy, first, file, 1, "typed");
+        write(&copy, first, file, 2, "typed on");
+        end(first);
+        let taken = UnsavedCopy::recovered(second.find(file).unwrap());
+        write(&taken, second, file, 1, "typed on further");
+        end(second);
+
+        let found = third.find(file).unwrap();
+        assert_eq!(found.text, "typed on further");
+        UnsavedCopy::recovered(found).clear();
+        assert_eq!(third.find(file), None);
     }
 
     /// Text typed on while it was being saved is an edit of whichever of the
@@ -971,7 +1115,7 @@ mod tests {
         keep(&UnsavedCopy::default(), before, file, 1, "all of it");
         end(before);
         let whole = after.find(file).unwrap();
-        let copy = &whole.copies[0];
+        let copy = &whole.left.copy;
 
         let unfinished = write_unfinished(copy.parent().unwrap(), "all o").unwrap();
         assert_eq!(after.find(file).as_ref(), Some(&whole));
@@ -985,12 +1129,7 @@ mod tests {
             uuid::Uuid::new_v4()
         ));
         fs::write(&broken, [0xc3]).unwrap();
-        File::options()
-            .write(true)
-            .open(&broken)
-            .unwrap()
-            .set_modified(SystemTime::now() + Duration::from_secs(60))
-            .unwrap();
+        set_written(&broken, SystemTime::now() + Duration::from_secs(60));
         assert_eq!(after.find(file).as_ref(), Some(&whole));
 
         after.prune();
@@ -1015,6 +1154,12 @@ mod tests {
         assert!(copy.write_soon_in(before).is_none(), "one at a time");
         copy.clear();
         assert_eq!(write_next(before, &copy.0), Turn::NothingLeft);
+        // Nor while it is put on the disk itself.
+        write(&copy, before, file, 2, "typed on");
+        let syncing = lock(&copy.0.copy).next_sync().unwrap();
+        copy.clear();
+        sync_copy(&copy.0, &syncing);
+        assert_eq!(lock(&copy.0.copy).synced, None);
         end(before);
         assert_eq!(after.find(file), None);
     }
@@ -1042,8 +1187,10 @@ mod tests {
         let (old, new) = (&here("/project/old"), &here("/project/new"));
         let copy = UnsavedCopy::default();
         keep(&copy, before, old, 1, "typed");
-        // Nothing was typed since, and a write may be under way.
-        keep(&copy, before, new, 1, "typed");
+        // Nothing was typed since, and a write may be under way. The copy that
+        // says so goes to the disk itself at once.
+        write(&copy, before, new, 1, "typed");
+        assert!(lock(&copy.0.copy).next_sync().is_some());
         end(before);
         assert_eq!(after.find(old), None);
         assert_eq!(after.find(new).unwrap().text, "typed");
@@ -1058,13 +1205,10 @@ mod tests {
         keep(&first, before, old, 1, "old");
         keep(&second, before, recent, 1, "recent");
         end(before);
-        let found = after.find(old).unwrap();
-        File::options()
-            .write(true)
-            .open(newest(&found))
-            .unwrap()
-            .set_modified(SystemTime::now() - KEPT_FOR - Duration::from_secs(60))
-            .unwrap();
+        set_written(
+            &after.find(old).unwrap().left.copy,
+            SystemTime::now() - KEPT_FOR - Duration::from_secs(60),
+        );
         after.prune();
         assert_eq!(after.find(old), None);
         assert_eq!(after.find(recent).unwrap().text, "recent");

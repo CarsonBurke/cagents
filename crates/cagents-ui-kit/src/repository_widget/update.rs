@@ -454,7 +454,12 @@ impl RepositoryRuntime {
                     )),
                     Err(error) => Err(error),
                 };
-                let opening = matches!(self.document, DocumentState::Loading { predecessor: None });
+                // Nothing of the file was shown before, also where an earlier
+                // read of it failed.
+                let opening = matches!(
+                    self.document,
+                    DocumentState::Loading { predecessor: None } | DocumentState::Failed { .. }
+                );
                 // This pane was opened for one file, not to browse its
                 // directory, so a link out of that directory is followed the
                 // way any editor follows one: the pane is the target's.

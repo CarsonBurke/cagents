@@ -3479,10 +3479,12 @@ impl Cagents {
                         UnconfirmedFileSave {
                             root,
                             path,
-                            submissions: HashSet::new(),
+                            submissions: Vec::new(),
                         }
                     });
-                    save.submissions.insert(blake3::hash(content.as_bytes()));
+                    let submitted = blake3::hash(content.as_bytes());
+                    save.submissions.retain(|earlier| *earlier != submitted);
+                    save.submissions.push(submitted);
                 }
                 self.device_ui.notice = Some(failure.message);
                 return Task::none();
