@@ -143,10 +143,13 @@ would have started such a daemon shows that error instead. An update keeps the
 claim for its successor without handing over another descriptor: the updater
 holds the outgoing daemon's lease, and the successor inherits it. A daemon that
 can't take the claim for any other reason, such as a read-only data directory,
-starts without it and logs a warning. A window
-claims its own saved window the same way, so a window in another session cannot
-open it twice; a new window there takes the next free one. Closed fresh device
-windows can be [archived during offline maintenance](persistence.md#retiring-closed-device-windows).
+starts without it and logs a warning. When the record itself can't be read,
+nobody can tell whether the saved data is free, so cagents refuses to start and
+names the file. Move that file away only once no window, background service or
+update is running on this data in any session; the next start writes a new one.
+A window claims its own saved window the same way, so a window in another
+session cannot open it twice; a new window there takes the next free one. Closed
+fresh device windows can be [archived during offline maintenance](persistence.md#retiring-closed-device-windows).
 
 Each window holds an exclusive slot lease and its own session database, and a
 shared compatibility fence excludes older single-window UIs. Startup rejects an
