@@ -2099,7 +2099,8 @@ impl Cagents {
     }
 
     /// Moves the unsent text and attachments of chat `from`, about to be
-    /// retired, to chat `to`, whose own draft is empty.
+    /// retired, to chat `to`, whose own draft is empty. Messages not confirmed
+    /// go along, for [`Self::ask_moved_unconfirmed`] to ask about.
     pub(in crate::app) fn move_unsent_chat(&mut self, from: CardId, to: CardId) {
         self.stash_unsent_chat(from);
         self.chat_ui.recovered_draft_selections.remove(&from);
@@ -2165,6 +2166,18 @@ impl Cagents {
         }
         if let Some(sending) = sending {
             self.chat_ui.sending_on_close.insert(to, sending);
+        }
+    }
+
+    /// Asks the daemon what became of the messages [`Self::move_unsent_chat`]
+    /// put in `card`. A pane that has yet to connect asks once it does.
+    pub(in crate::app) fn ask_moved_unconfirmed(&mut self, card: CardId) -> Task<Message> {
+        match self.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime)) if runtime.is_connected_live() => {
+                let target = runtime.target;
+                self.ask_unconfirmed(target)
+            }
+            _ => Task::none(),
         }
     }
 

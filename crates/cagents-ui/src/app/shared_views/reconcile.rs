@@ -530,8 +530,16 @@ impl Cagents {
                 .flat_map(|view| view.panes.iter().map(|pane| pane.id))
                 .collect::<HashSet<_>>()
         };
+        // Panes that took over what another pane of their chat left unsent.
+        let mut took_unsent = Vec::new();
         if let Some(topology) = topology {
-            let adoptions = self.prepare_shared_aliases_in(&views, &owned, selected, topology);
+            let adoptions = self.prepare_shared_aliases_in(
+                &views,
+                &owned,
+                selected,
+                topology,
+                &mut took_unsent,
+            );
             self.publish_adopted_seed_layouts(&mut views, &mut owned, selected, &adoptions);
             // A seed's layout already carries its panes' names.
             self.publish_carried_names(&mut views);
@@ -651,6 +659,11 @@ impl Cagents {
         if !presentation {
             phase.mark("shared_project");
         }
+        // Projecting a view can put a pane back to connecting, and one that
+        // connects asks by itself, so only now is it known which are to ask.
+        for card in took_unsent {
+            tasks.push(self.ask_moved_unconfirmed(card));
+        }
         tasks.push(self.finish_shared_viewport_projection(front, viewport));
         phase.mark(stage("selected_project", "shared_viewport"));
         self.shared_views.applying = false;
@@ -719,18 +732,27 @@ impl Cagents {
     #[cfg(test)]
     pub(super) fn prepare_shared_aliases(&mut self, views: &[View], owned: &HashSet<CardId>) {
         let kept = self.kept_view_topology();
-        let _ = self.prepare_shared_aliases_in(views, owned, None, &kept.scope_topology());
+        let _ = self.prepare_shared_aliases_in(
+            views,
+            owned,
+            None,
+            &kept.scope_topology(),
+            &mut Vec::new(),
+        );
         // Outside a reconciliation, no projection follows to take the
         // detached aliases out of the strip.
         self.remove_detached_from_strip();
     }
 
+    /// Adds each pane that takes over an alias's unsent text and messages to
+    /// `took_unsent`.
     pub(super) fn prepare_shared_aliases_in(
         &mut self,
         views: &[View],
         owned: &HashSet<CardId>,
         selected: Option<&HashSet<Scope>>,
         topology: &ViewScopeTopology<'_>,
+        took_unsent: &mut Vec<CardId>,
     ) -> HashMap<Scope, HashMap<CardId, CardId>> {
         self.shared_views.reset_blocked_scopes();
         let display_index = views::ManagedDisplayIndex::new(&self.workspace_model);
@@ -868,6 +890,7 @@ impl Cagents {
                     runtime.restore_unsent_after_recall();
                 }
                 self.move_unsent_chat(alias, shared.id);
+                took_unsent.push(shared.id);
             }
             if let CardKind::Terminal(session) = &shared.kind {
                 if !self.rekey_shared_terminal_draft(alias, shared.id) {
